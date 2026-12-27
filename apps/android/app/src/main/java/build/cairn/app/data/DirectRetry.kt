@@ -17,13 +17,7 @@ internal class DirectRetry(private val now: () -> Long = SystemClock::elapsedRea
     }
 
     @Synchronized
-    fun connected() {
-        interval = 15000L
-        retryAt = null
-    }
-
-    @Synchronized
-    fun networkChanged() {
+    fun reset() {
         interval = 15000L
         retryAt = null
     }

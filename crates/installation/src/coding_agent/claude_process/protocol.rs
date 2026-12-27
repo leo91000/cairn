@@ -1,11 +1,5 @@
 use super::*;
 
-/// Releases from the first one tested against the native side-question protocol. CI
-/// qualifies every release Cairn ships before it does (ADR-0093).
-pub(super) fn answers_side_questions(version: &str) -> bool {
-    crate::chats::side_questions::qualified(version, crate::chats::side_questions::CLAUDE_MINIMUM)
-}
-
 /// Prefix of the context usage requests this adapter sends Claude Code.
 pub(super) const CONTEXT_REQUEST: &str = "cairn-context-";
 
@@ -136,11 +130,6 @@ pub(super) async fn emit(events: &mpsc::Sender<Value>, value: Value) -> Result<(
         .map_err(|_| Error::unavailable("Claude output stopped."))
 }
 
-/// An execution that compacts the native context instead of delivering a message.
-pub(super) fn compacting(plan: &Value) -> bool {
-    plan["execution"]["operation"] == "compact"
-}
-
 pub(super) fn delivered(id: &str) -> Value {
     json!({ "type": "chat.delivered", "messageId": id })
 }
@@ -156,7 +145,12 @@ pub(super) fn control_response(request_id: &Value, response: &Value) -> Value {
     })
 }
 
-pub(super) fn image_type(path: &Path) -> &'static str {
+fn image_type(path: &Path, bytes: &[u8]) -> &'static str {
+    if let Some(media) = crate::artifacts::file::image_media_type(bytes) {
+        return media;
+    }
+
+    // Keep the extension fallback for images without a recognized header.
     let extension = path
         .extension()
         .and_then(|s| s.to_str())
@@ -188,7 +182,7 @@ pub(super) async fn input(message: &Value, directory: &Path) -> Result<Value> {
                 "type": "image",
                 "source": {
                     "type": "base64",
-                    "media_type": image_type(path),
+                    "media_type": image_type(path, &bytes),
                     "data": STANDARD.encode(bytes),
                 },
             }));
@@ -200,6 +194,28 @@ pub(super) async fn input(message: &Value, directory: &Path) -> Result<Value> {
         "message": { "role": "user", "content": content },
         "parent_tool_use_id": null,
     }))
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn image_input_uses_the_uploaded_bytes_even_when_the_filename_is_misleading() {
+    let inbox = tempfile::tempdir().unwrap();
+    let directory = inbox.path().join("attachments/photo");
+    std::fs::create_dir_all(&directory).unwrap();
+
+    let jpeg = [0xff, 0xd8, 0xff, 0xd9];
+    for name in ["photo", "photo.png"] {
+        std::fs::write(directory.join(name), jpeg).unwrap();
+        let message = json!({
+            "id": "request",
+            "text": "Describe this.",
+            "attachments": [{ "id": "photo", "name": name, "kind": "image" }],
+        });
+        let frame = input(&message, inbox.path()).await.unwrap();
+        let source = &frame["message"]["content"][2]["source"];
+        assert_eq!(source["media_type"], "image/jpeg");
+        assert_eq!(source["data"], STANDARD.encode(jpeg));
+    }
 }
 
 pub(super) fn strings(value: &Value) -> impl Iterator<Item = &str> {
@@ -310,9 +326,7 @@ pub fn args(plan: &Value, instructions: &Path) -> Vec<String> {
     } else if plan["sandbox"] == "read-only" {
         denied.extend(["Write", "Edit", "NotebookEdit"].map(str::to_owned));
     }
-    if !denied.is_empty() {
-        args.extend(["--disallowedTools".into(), denied.join(",")]);
-    }
+    args.extend(["--disallowedTools".into(), denied.join(",")]);
     args
 }
 

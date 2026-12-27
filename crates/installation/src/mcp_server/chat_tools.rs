@@ -1,9 +1,10 @@
 //! Chat management shared by public MCP and revocable installation grants.
+use super::chat_files::active_chat;
 use crate::{
     capabilities::conversations::ChatOperationId,
     chats,
     config::now,
-    conversation_lifecycle::{is_active, require_active},
+    conversation_lifecycle::require_active,
     error::{Error, Result, required},
     installation_mcp::management_authorization,
     service::Service,
@@ -39,11 +40,13 @@ fn summary(chat: &Value) -> Result<Value> {
         "updatedAt",
         "finishedAt",
         "readAt",
+        "turnReturned",
         "pendingQuestions",
         "requestedBy",
         "requester",
         "contextUsage",
         "compaction",
+        "codingAgentSwitch",
         "goal",
         "followups",
         "scheduledTimes",
@@ -66,7 +69,9 @@ fn summary(chat: &Value) -> Result<Value> {
         "waitResume",
         "resolvedDeliveryIds",
     ] {
-        result[key] = chat[key].clone();
+        if let Some(value) = chat.get(key) {
+            result[key] = value.clone();
+        }
     }
     if chat["waitResume"]["state"] == "environment_lost"
         && let Some(wakeup) = wakeup_summary(chat)
@@ -149,10 +154,9 @@ fn wait_outcome_preview(outcome: &Value) -> Value {
 
 /// Unread state and previews describe `reader`, the account that authorized the call.
 fn list(db: &Db<'_>, args: &Value, reader: Option<&str>) -> Result<Value> {
-    let mut chats = chats::list_all(db)?;
+    let mut chats = chats::list(db)?;
     chats.retain(|chat| {
-        is_active(chat)
-            && (args["agentId"].is_null() || chat["agentId"] == args["agentId"])
+        (args["agentId"].is_null() || chat["agentId"] == args["agentId"])
             && (args["projectId"].is_null() || chat["projectId"] == args["projectId"])
     });
     chats.sort_by(|a, b| {
@@ -224,14 +228,10 @@ fn detail(db: &Db<'_>, args: &Value, reader: Option<&str>) -> Result<Value> {
     } else {
         None
     };
-    let offset = args["offset"].as_u64().unwrap() as usize;
-    let limit = args["limit"].as_u64().unwrap() as usize;
     let values = detail["messages"].as_array().unwrap();
-    let mut messages = Vec::new();
-    let mut bytes = 0;
-    for value in values.iter().skip(offset).take(limit) {
-        let message: cairn_contracts::ChatMessage = serde_json::from_value(value.clone())?;
-        let size = serde_json::to_vec(&message)?.len();
+    let (messages, next) = sized_page(values, args, |value| {
+        let message: cairn_contracts::ChatMessage = serde_json::from_value(value)?;
+        let size = super::encoded_size(&message)?;
         let item = if size <= PAGE_BYTES {
             ChatMessagePage::Complete {
                 message: Box::new(message),
@@ -249,68 +249,68 @@ fn detail(db: &Db<'_>, args: &Value, reader: Option<&str>) -> Result<Value> {
                     .map_err(|_| Error::bad("Message is too large."))?,
             }
         };
-        let size = serde_json::to_vec(&item)?.len();
-        if !messages.is_empty() && bytes + size > PAGE_BYTES {
-            break;
-        }
-        messages.push(item);
-        bytes += size;
-    }
-    let next = offset + messages.len();
+        let size = super::encoded_size(&item)?;
+        Ok((item, size))
+    })?;
+
     Ok(serde_json::to_value(GetChatOutput {
         chat: serde_json::from_value(detail["chat"].clone())?,
         messages,
         history,
-        next_offset: (next < values.len()).then_some(next as u32),
-        has_more: next < values.len(),
+        next_offset: next.map(|offset| offset as u32),
+        has_more: next.is_some(),
     })?)
 }
 
-fn question_page(values: &[Value], args: &Value) -> Result<Value> {
+fn sized_page<T>(
+    values: &[Value],
+    args: &Value,
+    convert: impl Fn(Value) -> Result<(T, usize)>,
+) -> Result<(Vec<T>, Option<usize>)> {
     let offset = args["offset"].as_u64().unwrap() as usize;
     let limit = args["limit"].as_u64().unwrap() as usize;
-    let mut questions = Vec::new();
+    let mut items = Vec::new();
     let mut bytes = 0;
     for value in values.iter().skip(offset).take(limit) {
-        let question: cairn_contracts::ChatQuestion = serde_json::from_value(value.clone())?;
-        let size = serde_json::to_vec(&question)?.len();
-        if !questions.is_empty() && bytes + size > PAGE_BYTES {
+        let (item, size) = convert(value.clone())?;
+        if !items.is_empty() && bytes + size > PAGE_BYTES {
             break;
         }
-        questions.push(question);
+        items.push(item);
         bytes += size;
     }
-    let next = offset + questions.len();
+
+    let next = offset + items.len();
+    Ok((items, (next < values.len()).then_some(next)))
+}
+
+fn sized_question<T: serde::de::DeserializeOwned + serde::Serialize>(
+    value: Value,
+) -> Result<(T, usize)> {
+    let question: T = serde_json::from_value(value)?;
+    let size = super::encoded_size(&question)?;
+    Ok((question, size))
+}
+
+fn question_page(values: &[Value], args: &Value) -> Result<Value> {
+    let (questions, next) = sized_page(values, args, sized_question)?;
     Ok(serde_json::to_value(
         cairn_contracts::ListChatQuestionsOutput {
             questions,
-            next_offset: (next < values.len()).then_some(next as u32),
-            has_more: next < values.len(),
+            next_offset: next.map(|offset| offset as u32),
+            has_more: next.is_some(),
         },
     )?)
 }
 
 fn side_question_page(detail: &Value, args: &Value) -> Result<Value> {
     let values = detail["sideQuestions"].as_array().unwrap();
-    let offset = args["offset"].as_u64().unwrap() as usize;
-    let limit = args["limit"].as_u64().unwrap() as usize;
-    let mut side_questions = Vec::new();
-    let mut bytes = 0;
-    for value in values.iter().skip(offset).take(limit) {
-        let question: cairn_contracts::ChatSideQuestion = serde_json::from_value(value.clone())?;
-        let size = serde_json::to_vec(&question)?.len();
-        if !side_questions.is_empty() && bytes + size > PAGE_BYTES {
-            break;
-        }
-        side_questions.push(question);
-        bytes += size;
-    }
-    let next = offset + side_questions.len();
+    let (side_questions, next) = sized_page(values, args, sized_question)?;
     Ok(serde_json::to_value(
         cairn_contracts::ListChatSideQuestionsOutput {
             side_questions,
-            next_offset: (next < values.len()).then_some(next as u32),
-            has_more: next < values.len(),
+            next_offset: next.map(|offset| offset as u32),
+            has_more: next.is_some(),
             can_ask_side_question: detail["canAskSideQuestion"] == true,
             side_question_reason: detail["sideQuestionReason"].as_str().map(str::to_owned),
             side_question_unavailable: serde_json::from_value(
@@ -343,25 +343,12 @@ fn record_preview(record: Value, fields: &[&str]) -> Result<(Value, usize)> {
 }
 
 pub(super) fn page(values: &[Value], args: &Value, key: &str) -> Result<Value> {
-    let offset = args["offset"].as_u64().unwrap() as usize;
-    let limit = args["limit"].as_u64().unwrap() as usize;
-    let mut items = Vec::new();
-    let mut bytes = 0;
-    for value in values.iter().skip(offset).take(limit) {
-        let (value, size) = record_preview(
-            value.clone(),
-            &["id", "chatId", "status", "createdAt", "blocking"],
-        )?;
-        if !items.is_empty() && bytes + size > PAGE_BYTES {
-            break;
-        }
-        items.push(value);
-        bytes += size;
-    }
-    let next = offset + items.len();
+    let (items, next) = sized_page(values, args, |value| {
+        record_preview(value, &["id", "chatId", "status", "createdAt", "blocking"])
+    })?;
     let mut result = json!({
-        "nextOffset": (next < values.len()).then_some(next),
-        "hasMore": next < values.len(),
+        "nextOffset": next,
+        "hasMore": next.is_some(),
     });
     result[key] = items.into();
     Ok(result)
@@ -370,13 +357,9 @@ pub(super) fn page(values: &[Value], args: &Value, key: &str) -> Result<Value> {
 fn content(db: &Db<'_>, args: &Value) -> Result<Value> {
     let input: cairn_contracts::ReadChatContentInput =
         serde_json::from_value(args.clone()).map_err(|error| Error::bad(error.to_string()))?;
-    if input.table_index.is_some() && input.entry_id.is_none() {
-        return Err(Error::bad("Table export requires a reply entryId."));
-    }
     if input.event_id.is_some() || input.entry_id.is_some() || input.timeline_snapshot.is_some() {
         let chat_id = input.chat_id.to_string();
-        let chat = required(db.conversation_boundary(&chat_id)?, "Chat not found")?;
-        require_active(&chat)?;
+        active_chat(db, &chat_id)?;
         return super::read_chat_event_content(db, &input);
     }
     let data = readable(db, &input.chat_id.to_string())?.to_string();
@@ -387,8 +370,7 @@ fn history(db: &Db<'_>, args: &Value) -> Result<Value> {
     let input: cairn_contracts::ReadChatHistoryInput =
         serde_json::from_value(args.clone()).map_err(|error| Error::bad(error.to_string()))?;
     let chat_id = input.chat_id.to_string();
-    let chat = required(db.conversation_boundary(&chat_id)?, "Chat not found")?;
-    require_active(&chat)?;
+    active_chat(db, &chat_id)?;
     let page = crate::live::history_page(db, &chat_id, input.before, &input.history, false)?;
     Ok(serde_json::to_value(super::bounded_history_window(page)?)?)
 }
@@ -396,10 +378,8 @@ fn history(db: &Db<'_>, args: &Value) -> Result<Value> {
 fn activity(db: &Db<'_>, args: &Value) -> Result<Value> {
     let input: cairn_contracts::ReadChatActivityInput =
         serde_json::from_value(args.clone()).map_err(|error| Error::bad(error.to_string()))?;
-    input.validate().map_err(Error::bad)?;
     let chat_id = input.chat_id.to_string();
-    let chat = required(db.conversation_boundary(&chat_id)?, "Chat not found")?;
-    require_active(&chat)?;
+    active_chat(db, &chat_id)?;
     Ok(serde_json::to_value(crate::live::activity_page(
         db, &input,
     )?)?)
@@ -409,8 +389,7 @@ fn timeline(db: &Db<'_>, args: &Value) -> Result<Value> {
     let input: cairn_contracts::ReadChatTimelineInput =
         serde_json::from_value(args.clone()).map_err(|error| Error::bad(error.to_string()))?;
     let chat_id = input.chat_id.to_string();
-    let chat = required(db.conversation_boundary(&chat_id)?, "Chat not found")?;
-    require_active(&chat)?;
+    active_chat(db, &chat_id)?;
     Ok(serde_json::to_value(super::chat_timeline(
         db, &chat_id, &input,
     )?)?)
@@ -923,6 +902,36 @@ pub(crate) async fn invoke(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn summary_preserves_returned_turns_and_pending_switches() {
+        let mut chat = json!({ "id": "chat" });
+        assert!(summary(&chat).unwrap().get("turnReturned").is_none());
+
+        chat["turnReturned"] = true.into();
+        assert_eq!(summary(&chat).unwrap()["turnReturned"], true);
+
+        chat["codingAgentSwitch"] = json!({ "provider": "codex", "error": null });
+        assert_eq!(
+            summary(&chat).unwrap()["codingAgentSwitch"],
+            chat["codingAgentSwitch"]
+        );
+    }
+
+    #[test]
+    fn sized_pages_keep_an_oversized_first_item_and_resume_after_it() {
+        let values = [json!("skipped"), json!("large"), json!("last")];
+        let args = json!({ "offset": 1, "limit": 2 });
+        let (items, next) =
+            sized_page(&values, &args, |value| Ok((value, PAGE_BYTES + 1))).unwrap();
+        assert_eq!(items, [json!("large")]);
+        assert_eq!(next, Some(2));
+
+        let args = json!({ "offset": next, "limit": 2 });
+        let (items, next) = sized_page(&values, &args, |value| Ok((value, 1))).unwrap();
+        assert_eq!(items, [json!("last")]);
+        assert_eq!(next, None);
+    }
 
     #[test]
     fn retired_wait_preview_stays_bounded_with_large_plugin_observations() {

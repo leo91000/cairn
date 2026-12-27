@@ -98,13 +98,6 @@ mod tests {
         .unwrap()
     }
 
-    fn round_trip<T: serde::de::DeserializeOwned + Serialize>(values: &Value) {
-        for value in values.as_array().unwrap() {
-            let decoded: T = serde_json::from_value(value.clone()).unwrap();
-            assert_eq!(&serde_json::to_value(decoded).unwrap(), value);
-        }
-    }
-
     /// Serde decodes the structure; the server applies the schema's bounds.
     fn mark(value: &Value) -> bool {
         serde_json::from_value::<MarkReadInput>(value.clone()).is_ok_and(|input| {
@@ -121,23 +114,18 @@ mod tests {
     #[test]
     fn personal_and_settings_corpus_keeps_its_wire_meaning() {
         let corpus = corpus();
-        round_trip::<MarkReadInput>(&corpus["marks"]);
-        round_trip::<SetConversationSnoozeInput>(&corpus["snoozes"]);
-        round_trip::<SetConversationSnoozeOutput>(&corpus["snoozeOutputs"]);
-        round_trip::<InstallationSettings>(&corpus["settings"]);
-        round_trip::<InstallationOverview>(&corpus["overviews"]);
-        round_trip::<ListAuditOutput>(&corpus["audits"]);
+        fixtures::round_trip::<MarkReadInput>(&corpus["marks"]);
+        fixtures::round_trip::<SetConversationSnoozeInput>(&corpus["snoozes"]);
+        fixtures::round_trip::<SetConversationSnoozeOutput>(&corpus["snoozeOutputs"]);
+        fixtures::round_trip::<InstallationSettings>(&corpus["settings"]);
+        fixtures::round_trip::<InstallationOverview>(&corpus["overviews"]);
+        fixtures::round_trip::<ListAuditOutput>(&corpus["audits"]);
         for value in corpus["marks"].as_array().unwrap() {
             assert!(mark(value));
         }
         for value in corpus["invalidMarks"].as_array().unwrap() {
             assert!(!mark(value), "{value}");
         }
-        for value in corpus["invalidSnoozes"].as_array().unwrap() {
-            assert!(
-                serde_json::from_value::<SetConversationSnoozeInput>(value.clone()).is_err(),
-                "{value}"
-            );
-        }
+        fixtures::rejected::<SetConversationSnoozeInput>(&corpus["invalidSnoozes"]);
     }
 }

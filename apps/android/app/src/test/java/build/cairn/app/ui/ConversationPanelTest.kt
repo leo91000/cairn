@@ -7,6 +7,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -212,34 +213,52 @@ class ConversationPanelTest {
         assertEquals(listOf("close", "message:0"), events)
     }
 
+    @Composable
+    private fun HistoryPanel(
+        timeline: List<TimelineEntry> = prompts(),
+        more: Boolean = false,
+        oldest: Long = 0,
+        load: () -> Unit = {},
+        ready: Boolean = true,
+        jump: (String) -> Unit = {},
+    ) {
+        MaterialTheme {
+            ConversationPanel(
+                title = "Titre",
+                status = "Prêt",
+                agent = "Nova",
+                agentKey = "nova",
+                working = false,
+                failed = false,
+                timeline = timeline,
+                more = more,
+                loading = false,
+                loadFailed = false,
+                oldest = oldest,
+                load = load,
+                ready = ready,
+                close = {},
+                jump = jump,
+            )
+        }
+    }
+
     @Test
     fun olderMessagesLoadAsTheEndOfTheListComesNear() {
         var loads = 0
         var timeline by mutableStateOf((30..59).map { prompt(it, "Demande $it", it * 1000L) })
         compose.setContent {
             var more by remember { mutableStateOf(true) }
-            MaterialTheme {
-                ConversationPanel(
-                    "Titre",
-                    "Prêt",
-                    "Nova",
-                    "nova",
-                    false,
-                    false,
-                    timeline = timeline,
-                    more = more,
-                    loading = false,
-                    loadFailed = false,
-                    oldest = timeline.first().card!!.position,
-                    load = {
-                        loads++
-                        timeline = (0..29).map { prompt(it, "Demande $it", it * 1000L) } + timeline
-                        more = false
-                    },
-                    close = {},
-                    jump = {},
-                )
-            }
+            HistoryPanel(
+                timeline = timeline,
+                more = more,
+                oldest = timeline.first().card!!.position,
+                load = {
+                    loads++
+                    timeline = (0..29).map { prompt(it, "Demande $it", it * 1000L) } + timeline
+                    more = false
+                },
+            )
         }
         compose.openPanelTab("Messages 30+")
         compose.waitForIdle()
@@ -257,24 +276,7 @@ class ConversationPanelTest {
     fun pagesWithoutAnyMessageKeepLoadingEvenWhenTheirLoadingStateNeverShows() {
         var oldest by mutableStateOf(100L)
         compose.setContent {
-            MaterialTheme {
-                ConversationPanel(
-                    "Titre",
-                    "Prêt",
-                    "Nova",
-                    "nova",
-                    false,
-                    false,
-                    timeline = prompts(),
-                    more = oldest > 0,
-                    loading = false,
-                    loadFailed = false,
-                    oldest = oldest,
-                    load = { oldest -= 25 },
-                    close = {},
-                    jump = {},
-                )
-            }
+            HistoryPanel(more = oldest > 0, oldest = oldest, load = { oldest -= 25 })
         }
         compose.openPanelTab("Messages")
         compose.waitUntil(5000) { compose.runOnIdle { oldest == 0L } }
@@ -285,24 +287,7 @@ class ConversationPanelTest {
     fun aLongRunWithoutAnyMessageWaitsToBeAsked() {
         var oldest by mutableStateOf(100L)
         compose.setContent {
-            MaterialTheme {
-                ConversationPanel(
-                    "Titre",
-                    "Prêt",
-                    "Nova",
-                    "nova",
-                    false,
-                    false,
-                    timeline = prompts(),
-                    more = true,
-                    loading = false,
-                    loadFailed = false,
-                    oldest = oldest,
-                    load = { oldest-- },
-                    close = {},
-                    jump = {},
-                )
-            }
+            HistoryPanel(more = true, oldest = oldest, load = { oldest-- })
         }
         compose.openPanelTab("Messages")
         compose.waitForIdle()
@@ -359,24 +344,7 @@ class ConversationPanelTest {
         val jumps = mutableListOf<String>()
         compose.setContent {
             val current = generation
-            MaterialTheme {
-                ConversationPanel(
-                    "Titre",
-                    "Prêt",
-                    "Nova",
-                    "nova",
-                    false,
-                    false,
-                    timeline = prompts(),
-                    more = false,
-                    loading = false,
-                    loadFailed = false,
-                    oldest = 0,
-                    load = {},
-                    close = {},
-                    jump = { jumps += "$it@$current" },
-                )
-            }
+            HistoryPanel(jump = { jumps += "$it@$current" })
         }
         compose.openPanelTab("Messages")
         compose.waitForIdle()
@@ -419,25 +387,13 @@ class ConversationPanelTest {
         var ready by mutableStateOf(false)
         var loads = 0
         compose.setContent {
-            MaterialTheme {
-                ConversationPanel(
-                    "Titre",
-                    "Prêt",
-                    "Nova",
-                    "nova",
-                    false,
-                    false,
-                    timeline = listOf(prompt(1, "Demande 1", 1000L)),
-                    more = loads == 0,
-                    loading = false,
-                    loadFailed = false,
-                    oldest = 1,
-                    load = { loads++ },
-                    ready = ready,
-                    close = {},
-                    jump = {},
-                )
-            }
+            HistoryPanel(
+                timeline = listOf(prompt(1, "Demande 1", 1000L)),
+                more = loads == 0,
+                oldest = 1,
+                load = { loads++ },
+                ready = ready,
+            )
         }
         compose.openPanelTab("Messages 1+")
         compose.waitForIdle()

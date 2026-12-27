@@ -1,5 +1,14 @@
 use super::*;
 
+async fn bounded_sse_frame(event: Event) -> String {
+    let response =
+        Sse::new(futures_util::stream::once(async { Ok::<_, Error>(event) })).into_response();
+    let body = axum::body::to_bytes(response.into_body(), LIST_PAGE_BYTES + 64)
+        .await
+        .unwrap();
+    String::from_utf8(body.to_vec()).unwrap()
+}
+
 #[test]
 fn list_frames_bound_encoded_bytes_even_for_fewer_than_256_changes() {
     let rows: Vec<_> = (0..200)
@@ -34,12 +43,7 @@ async fn one_oversized_row_is_split_without_losing_unicode_or_neighboring_rows()
     let mut decoded = Vec::new();
     let mut fragments = Vec::new();
     while let Some(event) = pages.next().unwrap() {
-        let response =
-            Sse::new(futures_util::stream::once(async { Ok::<_, Error>(event) })).into_response();
-        let body = axum::body::to_bytes(response.into_body(), LIST_PAGE_BYTES + 64)
-            .await
-            .unwrap();
-        let frame = std::str::from_utf8(&body).unwrap();
+        let frame = bounded_sse_frame(event).await;
         if frame.starts_with("event: batch") {
             assert!(decoded == rows);
             assert!(pages.next().unwrap().is_none());
@@ -82,12 +86,7 @@ async fn the_combined_detail_and_list_or_delta_share_one_frame_budget() {
         let mut committed = false;
         while let Some(event) = pages.next().unwrap() {
             assert!(!committed);
-            let response = Sse::new(futures_util::stream::once(async { Ok::<_, Error>(event) }))
-                .into_response();
-            let body = axum::body::to_bytes(response.into_body(), LIST_PAGE_BYTES + 64)
-                .await
-                .unwrap();
-            let frame = std::str::from_utf8(&body).unwrap();
+            let frame = bounded_sse_frame(event).await;
             assert!(frame.starts_with("event: batch"));
             let data = frame
                 .lines()
@@ -128,22 +127,30 @@ fn a_reference_invalidates_the_streamed_reply_baseline() {
     ));
 }
 
+fn cpu_micros() -> u128 {
+    let mut time = std::mem::MaybeUninit::<libc::timespec>::uninit();
+    // SAFETY: a successful clock_gettime initializes the supplied timespec.
+    assert_eq!(
+        unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, time.as_mut_ptr()) },
+        0
+    );
+    // SAFETY: the successful call above initialized every field.
+    let time = unsafe { time.assume_init() };
+    time.tv_sec as u128 * 1_000_000 + time.tv_nsec as u128 / 1_000
+}
+
+fn gzip(bytes: &[u8]) -> usize {
+    use std::io::Write;
+
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(bytes).unwrap();
+    encoder.finish().unwrap().len()
+}
+
 #[tokio::test]
 #[ignore = "explicit conversation list and live-page read measurements"]
 async fn measure_conversation_reads_by_count_and_snapshot_size() {
     use serde_json::json;
-
-    fn cpu_micros() -> u128 {
-        let mut time = std::mem::MaybeUninit::<libc::timespec>::uninit();
-        // SAFETY: a successful clock_gettime initializes the supplied timespec.
-        assert_eq!(
-            unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, time.as_mut_ptr()) },
-            0
-        );
-        // SAFETY: the successful call above initialized every field.
-        let time = unsafe { time.assume_init() };
-        time.tv_sec as u128 * 1_000_000 + time.tv_nsec as u128 / 1_000
-    }
 
     for count in [1, 100, 300] {
         for kib in [0, 128, 512] {
@@ -395,6 +402,34 @@ async fn concurrent_list_subscribers_share_one_rebuild_without_blocking_sqlite_a
 
 #[tokio::test]
 async fn a_blocked_conversation_read_does_not_block_another_tabs_events() {
+    fn read_with_list(
+        connection: &rusqlite::Connection,
+        id: &str,
+        lists: &ConversationLists,
+        permit: tokio::sync::OwnedMutexGuard<()>,
+    ) -> Page {
+        let scope = Scope {
+            with_list: true,
+            ..Scope::new(id, "account")
+        };
+        let tx = connection.unchecked_transaction().unwrap();
+        read_page(
+            &Db(&tx),
+            &scope,
+            Request {
+                after: 0,
+                expected: None,
+                window: true,
+                recent: false,
+                resume: true,
+            },
+            lists,
+            1,
+            Some(permit),
+        )
+        .unwrap()
+    }
+
     let root = tempfile::tempdir().unwrap();
     let store = crate::store::Store::open(root.path()).unwrap();
     store.transaction(|db| {
@@ -440,26 +475,7 @@ CREATE VIEW chat_messages AS SELECT rowid AS rowid,id,chat_id,revision,
                 },
             )
             .unwrap();
-        let scope = Scope {
-            with_list: true,
-            ..Scope::new("slow", "account")
-        };
-        let tx = connection.unchecked_transaction().unwrap();
-        read_page(
-            &Db(&tx),
-            &scope,
-            Request {
-                after: 0,
-                expected: None,
-                window: true,
-                recent: false,
-                resume: true,
-            },
-            &reader_lists,
-            1,
-            Some(permit),
-        )
-        .unwrap();
+        read_with_list(&connection, "slow", &reader_lists, permit);
     });
     tokio::time::timeout(Duration::from_secs(2), blocked_rx)
         .await
@@ -483,27 +499,7 @@ CREATE VIEW chat_messages AS SELECT rowid AS rowid,id,chat_id,revision,
                 |ctx| ctx.get::<String>(0),
             )
             .unwrap();
-        let scope = Scope {
-            with_list: true,
-            ..Scope::new("fast", "account")
-        };
-        let tx = connection.unchecked_transaction().unwrap();
-        read_page(
-            &Db(&tx),
-            &scope,
-            Request {
-                after: 0,
-                expected: None,
-                window: true,
-                recent: false,
-                resume: true,
-            },
-            &lists,
-            1,
-            Some(permit),
-        )
-        .unwrap()
-        .events
+        read_with_list(&connection, "fast", &lists, permit).events
     })
     .await;
     release_tx.send(()).unwrap();
@@ -666,28 +662,42 @@ async fn oversized_plan_user_reference_restores_provenance_from_source() {
         .unwrap();
 }
 
+fn running_conversation(db: &Db<'_>, id: &str, title: &str) -> Result<()> {
+    use serde_json::json;
+
+    let chat: crate::chats::Conversation = serde_json::from_value(json!({
+        "id": id,
+        "slug": id,
+        "title": title,
+        "agentId": "agent",
+        "createdAt": 1,
+        "updatedAt": 1,
+        "revision": "r1",
+    }))?;
+    db.save_conversation(&chat)?;
+
+    let state = serde_json::from_value(json!({
+        "id": id,
+        "chatId": id,
+        "status": "running",
+    }))?;
+    db.admit_run(&state, None, &json!({}))?;
+    Ok(())
+}
+
 /// Opening a long, tool-heavy conversation transfers summaries, not tool output.
 /// Fails when the opening window or an older page outgrows its byte budget.
 #[tokio::test]
 async fn opening_a_tool_heavy_conversation_stays_within_its_byte_budget() {
     use cairn_contracts::EventKind;
     use serde_json::json;
-    use std::io::Write;
 
     const RUN: &str = "heavy-run";
     let root = tempfile::tempdir().unwrap();
     let store = crate::store::Store::open(root.path()).unwrap();
     store
         .transaction(|db| {
-            let chat: crate::chats::Conversation = serde_json::from_value(json!({
-                "id": RUN, "slug": RUN, "title": "Heavy", "agentId": "agent",
-                "createdAt": 1, "updatedAt": 1, "revision": "r1",
-            }))?;
-            db.save_conversation(&chat)?;
-            let state = serde_json::from_value(json!({
-                "id": RUN, "chatId": RUN, "status": "running",
-            }))?;
-            db.admit_run(&state, None, &json!({}))?;
+            running_conversation(db, RUN, "Heavy")?;
             let item = |db: &Db<'_>, kind: EventKind, item: Value| {
                 let event = json!({ "type": kind.as_str(), "item": item });
                 db.event(RUN, &kind, "", Some(&event))
@@ -715,11 +725,6 @@ async fn opening_a_tool_heavy_conversation_stays_within_its_byte_budget() {
         .await
         .unwrap();
 
-    let gzip = |bytes: &[u8]| {
-        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-        encoder.write_all(bytes).unwrap();
-        encoder.finish().unwrap().len()
-    };
     let (window, older, raw) = store
         .read(|db| {
             let window = db.live_window(RUN)?;
@@ -792,15 +797,7 @@ async fn older_pages_skip_long_runs_of_subagent_steps_in_few_reads() {
     let store = crate::store::Store::open(root.path()).unwrap();
     store
         .transaction(|db| {
-            let chat: crate::chats::Conversation = serde_json::from_value(json!({
-                "id": RUN, "slug": RUN, "title": "Steps", "agentId": "agent",
-                "createdAt": 1, "updatedAt": 1, "revision": "r1",
-            }))?;
-            db.save_conversation(&chat)?;
-            let state = serde_json::from_value(json!({
-                "id": RUN, "chatId": RUN, "status": "running",
-            }))?;
-            db.admit_run(&state, None, &json!({}))?;
+            running_conversation(db, RUN, "Steps")?;
             db.event(RUN, &EventKind::ChatUser, "Review everything", None)?;
             for step in 0..10_000 {
                 let event = json!({"type": "item.completed", "item": {
@@ -849,15 +846,7 @@ async fn older_pages_cut_to_their_budget_leave_no_gap() {
     let store = crate::store::Store::open(root.path()).unwrap();
     let ids = store
         .transaction(|db| {
-            let chat: crate::chats::Conversation = serde_json::from_value(json!({
-                "id": RUN, "slug": RUN, "title": "Large", "agentId": "agent",
-                "createdAt": 1, "updatedAt": 1, "revision": "r1",
-            }))?;
-            db.save_conversation(&chat)?;
-            let state = serde_json::from_value(json!({
-                "id": RUN, "chatId": RUN, "status": "running",
-            }))?;
-            db.admit_run(&state, None, &json!({}))?;
+            running_conversation(db, RUN, "Large")?;
             // Replies arrive whole: incompressible ones fill the budget in a few events.
             let mut seed = 7_u64;
             for reply in 0..120 {
@@ -913,15 +902,7 @@ async fn opened_folded_runs_keep_starts_across_pages_and_stay_bounded() {
     let store = crate::store::Store::open(root.path()).unwrap();
     store
         .transaction(|db| {
-            let chat: crate::chats::Conversation = serde_json::from_value(json!({
-                "id": RUN, "slug": RUN, "title": "Fold", "agentId": "agent",
-                "createdAt": 1, "updatedAt": 1, "revision": "r1",
-            }))?;
-            db.save_conversation(&chat)?;
-            let state = serde_json::from_value(json!({
-                "id": RUN, "chatId": RUN, "status": "running",
-            }))?;
-            db.admit_run(&state, None, &json!({}))?;
+            running_conversation(db, RUN, "Fold")?;
             db.event(
                 RUN,
                 &EventKind::TurnStarted,
@@ -1002,26 +983,10 @@ async fn opened_folded_runs_keep_starts_across_pages_and_stay_bounded() {
 fn measure_summarized_activity_storage() {
     use cairn_contracts::EventKind;
     use serde_json::json;
-    use std::io::Write;
     use std::time::Instant;
 
     const RUN: &str = "00000000-0000-4000-8000-00000000ae5d";
-    fn cpu_micros() -> u128 {
-        let mut time = std::mem::MaybeUninit::<libc::timespec>::uninit();
-        // SAFETY: a successful clock_gettime initializes the supplied timespec.
-        assert_eq!(
-            unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, time.as_mut_ptr()) },
-            0
-        );
-        // SAFETY: the successful call above initialized every field.
-        let time = unsafe { time.assume_init() };
-        time.tv_sec as u128 * 1_000_000 + time.tv_nsec as u128 / 1_000
-    }
-    fn gzip(bytes: &[u8]) -> usize {
-        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-        encoder.write_all(bytes).unwrap();
-        encoder.finish().unwrap().len()
-    }
+
     fn median(mut samples: Vec<u128>) -> (u128, u128) {
         samples.sort_unstable();
         (
@@ -1130,15 +1095,7 @@ fn measure_summarized_activity_storage() {
                 .unwrap();
         }
         let db = Db(&connection);
-        let chat: crate::chats::Conversation = serde_json::from_value(json!({
-            "id": RUN, "slug": RUN, "title": "Measure", "agentId": "agent",
-            "createdAt": 1, "updatedAt": 1, "revision": "r1",
-        }))
-        .unwrap();
-        db.save_conversation(&chat).unwrap();
-        let state =
-            serde_json::from_value(json!({"id": RUN, "chatId": RUN, "status": "running"})).unwrap();
-        db.admit_run(&state, None, &json!({})).unwrap();
+        running_conversation(&db, RUN, "Measure").unwrap();
 
         // Writes: one transaction per event, as the writer actor commits them.
         let mut writes = Vec::new();

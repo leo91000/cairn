@@ -328,53 +328,14 @@ fn category(kind: &str) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_support::{ATTEMPT, Logs, RUN};
     use super::*;
     use serde_json::json;
-    use std::{
-        io::Write,
-        sync::{Arc, Mutex},
-    };
-
-    const RUN: &str = "11111111-1111-4111-8111-111111111111";
-    const ATTEMPT: &str = "22222222-2222-4222-8222-222222222222";
-
-    #[derive(Clone, Default)]
-    struct Logs(Arc<Mutex<Vec<u8>>>);
-
-    impl Write for Logs {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl Logs {
-        fn subscriber(&self) -> impl tracing::Subscriber + Send + Sync + 'static {
-            let writer = self.clone();
-            tracing_subscriber::fmt()
-                .json()
-                .without_time()
-                .with_writer(move || writer.clone())
-                .finish()
-        }
-
-        fn events(&self) -> Vec<Value> {
-            let bytes = self.0.lock().unwrap();
-            String::from_utf8_lossy(&bytes)
-                .lines()
-                .map(|line| serde_json::from_str::<Value>(line).unwrap()["fields"].clone())
-                .collect()
-        }
-    }
 
     #[tokio::test(start_paused = true)]
     async fn a_silent_open_tool_reports_its_age_without_restarting_or_logging_content() {
         let logs = Logs::default();
-        let _subscriber = tracing::subscriber::set_default(logs.subscriber());
+        let _subscriber = logs.capture();
         let mut activity = Activity::new(RUN, ATTEMPT, "adapter", AgentProvider::Codex);
         activity.observe(&json!({"type":"turn.started"}));
         tokio::time::advance(Duration::from_secs(5)).await;
@@ -410,7 +371,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn streaming_deltas_are_quiet_in_logs_and_new_turns_reset_first_message_and_open_items() {
         let logs = Logs::default();
-        let _subscriber = tracing::subscriber::set_default(logs.subscriber());
+        let _subscriber = logs.capture();
         let mut activity = Activity::new(RUN, ATTEMPT, "worker", AgentProvider::Codex);
         activity.observe(&json!({"type":"turn.started"}));
         tokio::time::advance(Duration::from_secs(2)).await;
@@ -457,21 +418,29 @@ mod tests {
         );
         assert_eq!(activity.run_id, "unknown");
         assert_eq!(activity.attempt_id, "unknown");
+
+        activity.observe(&json!({
+            "type": "item.started",
+            "item": {
+                "id": "x".repeat(MAX_ID_BYTES + 1),
+                "type": "command_execution",
+            },
+        }));
+        assert!(activity.items.is_empty());
+
         for id in 0..500 {
             activity.observe(&json!({"type":"item.started","item":{"id":id.to_string(),"type":"secret-category"}}));
         }
         assert_eq!(activity.items.len(), MAX_ITEMS);
         assert_eq!(activity.skipped_items, 500 - MAX_ITEMS as u64);
         assert!(activity.items.values().all(|item| item.category == "other"));
-        activity.observe(&json!({"type":"item.started","item":{"id":"x".repeat(MAX_ID_BYTES+1),"type":"command_execution"}}));
-        assert_eq!(activity.items.len(), MAX_ITEMS);
     }
 
     #[tokio::test(start_paused = true)]
     async fn claude_uses_an_explicitly_labeled_initialization_boundary_without_a_protocol_turn_start()
      {
         let logs = Logs::default();
-        let _subscriber = tracing::subscriber::set_default(logs.subscriber());
+        let _subscriber = logs.capture();
         let mut activity = Activity::new(RUN, ATTEMPT, "adapter", AgentProvider::Claude);
         activity.observe(&json!({"type":"thread.started"}));
         tokio::time::advance(Duration::from_secs(7)).await;
@@ -490,7 +459,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn background_waits_are_reported_until_the_agent_continues() {
         let logs = Logs::default();
-        let _subscriber = tracing::subscriber::set_default(logs.subscriber());
+        let _subscriber = logs.capture();
         let mut activity = Activity::new(RUN, ATTEMPT, "adapter", AgentProvider::Claude);
         activity.observe(&json!({ "type": "thread.started" }));
         activity.observe(&json!({
@@ -520,7 +489,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_slow_output_write_still_reports_progress_and_completes_without_a_timeout() {
         let logs = Logs::default();
-        let _subscriber = tracing::subscriber::set_default(logs.subscriber());
+        let _subscriber = logs.capture();
         let result = super::super::wait("stdout_write", async {
             tokio::time::sleep(Duration::from_secs(65)).await;
             42

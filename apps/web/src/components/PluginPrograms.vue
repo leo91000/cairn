@@ -20,24 +20,24 @@ const heading = ref<HTMLElement>()
 useBusyFocus(() => busy.value, () => heading.value)
 let requested = 0
 
-async function load() {
+async function load(failure = refreshError) {
   const request = ++requested
-  const result = await listPluginPrograms(api, { pluginId: props.plugin })
-  if (!stopped && request === requested) {
-    programs.value = result.programs
-    refreshError.value = ''
+  try {
+    const result = await listPluginPrograms(api, { pluginId: props.plugin })
+    if (!stopped && request === requested) {
+      programs.value = result.programs
+      refreshError.value = ''
+    }
+  }
+  catch (e) {
+    if (!stopped && request === requested)
+      failure.value = (e as Error).message
   }
 }
 
 async function refresh() {
-  try {
-    if (!busy.value)
-      await load()
-  }
-  catch (e) {
-    if (!stopped)
-      refreshError.value = (e as Error).message
-  }
+  if (!busy.value)
+    await load()
 
   if (!stopped)
     timer = setTimeout(refresh, 5000)
@@ -61,7 +61,7 @@ async function act(program: ProgramState, action: 'check' | 'install' | 'rollbac
           digest: program.digest!,
         }
       : { kind: action, pluginId: props.plugin, program: program.name })
-    await load()
+    await load(error)
   }
   catch (e) {
     error.value = (e as Error).message

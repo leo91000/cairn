@@ -1,6 +1,6 @@
 import {
-  signIn as authenticateWorkspace,
   expect,
+  signIn,
   test,
   useRelayForHttpMocks,
   workspacePath,
@@ -86,8 +86,7 @@ test('a plugin project source handles retry, search, keyboard selection and impo
     payload = route.request().postDataJSON()
     await route.fulfill({ json: { id: 'imported-project', path: '/workspaces/selected', sourceMode: 'remote' } })
   })
-  await page.goto(workspacePath('/projects'))
-  await authenticateWorkspace(page)
+  await signIn(page, '/projects')
   await page.setViewportSize({ width: 390, height: 844 })
   await page.getByRole('button', { name: 'Add a project', exact: true }).click()
   const dialog = page.getByRole('dialog')
@@ -125,7 +124,10 @@ test('a plugin project source handles retry, search, keyboard selection and impo
 
   // Another account lists its own projects from the first page.
   await dialog.getByRole('combobox', { name: 'Account' }).click()
-  await page.getByRole('option', { name: 'Personal', exact: true }).click()
+  const personal = page.getByRole('option', { name: 'Personal', exact: true })
+  await expect(personal).toBeVisible()
+  await expect(page.getByRole('option', { name: 'Paused', exact: true })).toHaveCount(0)
+  await personal.click()
   await expect(dialog.getByRole('option', { name: /team\/existing/ })).toBeVisible()
   expect(requested).toContain('personal:1')
   await search.fill('selected')
@@ -157,8 +159,7 @@ test('project rows keep readable names beside the sidebar at 680 px', async ({ p
   })
   try {
     await page.setViewportSize({ width: 680, height: 900 })
-    await page.goto(workspacePath('/projects'))
-    await authenticateWorkspace(page)
+    await signIn(page, '/projects')
     const name = page.getByRole('link', { name: 'Platform Workspace Service', exact: true })
     await expect(name).toBeVisible()
     expect((await name.boundingBox())?.width ?? 0).toBeGreaterThanOrEqual(80)
@@ -171,12 +172,11 @@ test('project rows keep readable names beside the sidebar at 680 px', async ({ p
       await page.setViewportSize({ width, height: 900 })
       const grid = page.getByRole('main').getByRole('list').filter({ has: page.locator('[data-agent-card]') })
       await expect(grid).toBeVisible()
-      const tracks = await grid.evaluate(el => getComputedStyle(el).gridTemplateColumns.trim().split(/\s+/).length)
-      expect(tracks).toBe(1)
+      await expect(grid).toHaveCSS('display', 'grid')
+      await expect(grid).toHaveCSS('grid-template-columns', /^\d+(?:\.\d+)?px$/)
     }
 
     // Plugins and Nodes headers wrap cleanly beside the sidebar at 680 px without horizontal overflow.
-    await page.setViewportSize({ width: 680, height: 900 })
     for (const [path, heading] of [['/plugins', 'Plugins'], ['/nodes', 'Machines']] as const) {
       await page.goto(workspacePath(path))
       await expect(page.getByRole('heading', { name: heading, exact: true, level: 1 })).toBeVisible()

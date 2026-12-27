@@ -1,7 +1,7 @@
 //! Model-provider API keys for OpenCode. Keys are encrypted on the manager and
 //! obtained through the existing run-scoped broker, never saved in native sessions.
 use super::{
-    Account, Driver, Lease, Login, broker, remove_file, save,
+    Account, Driver, Lease, Login, broker, remove_file,
     usage::{Usage, Window},
 };
 use crate::{
@@ -186,7 +186,7 @@ async fn refresh_at(s: &Service, id: &str, endpoint: &str) -> Result<()> {
                 }
                 Err(error) if error.status == 400 => {
                     account.usage = Some(usage);
-                    save(s, &account).await?;
+                    s.store.save_coding_account(&account).await?;
                     return Err(error);
                 }
                 Err(_) => usage.set_error(Some(USAGE_ERROR)),
@@ -196,7 +196,7 @@ async fn refresh_at(s: &Service, id: &str, endpoint: &str) -> Result<()> {
     } else {
         account.mark_ready();
     }
-    save(s, &account).await
+    s.store.save_coding_account(&account).await
 }
 
 pub(super) struct Opencode;
@@ -251,36 +251,19 @@ impl Driver for Opencode {
         account.model_provider = Some(model_provider.into());
         account.model_provider_name = provider["name"].as_str().map(str::to_owned);
         account.plan = Some("API key".into());
-        account.usage = None;
-        account.exhausted = None;
-        account.mark_ready();
-        let vault = s.vault.clone();
         let credential = json!({
             "modelProvider": model_provider,
             "key": api_key,
         });
-        s.store
-            .transaction(move |db| {
-                if super::stored(db)?.iter().any(|a| {
-                    a.id != account.id
-                        && a.provider == Provider::Opencode
-                        && a.identity == account.identity
-                }) {
-                    return Err(Error::conflict(
-                        "This API key is already connected. Edit the existing account instead.",
-                    ));
-                }
-                vault.set_in(db, &secret_id(&account.id), &credential)?;
-                db.save_coding_account(&account)?;
-                db.audit(
-                    "account.api-key-saved",
-                    &json!({
-                        "id": account.id,
-                        "provider": account.provider,
-                    }),
-                )
-            })
-            .await
+        super::save_api_key(
+            s,
+            account,
+            Provider::Opencode,
+            secret_id,
+            credential,
+            "This API key is already connected. Edit the existing account instead.",
+        )
+        .await
     }
 
     async fn initialize(&self, _s: &Service) -> Result<()> {
@@ -442,16 +425,9 @@ mod tests {
         let root = TempDir::new().unwrap();
         let (url, _, task) = endpoint(current_reading(100)).await;
         let s = service(&root, &url).await;
-        let account = serde_json::to_value(
-            s.accounts
-                .connect_api_key(&s, Provider::Opencode, "Go", "opencode-go", KEY, None)
-                .await
-                .unwrap(),
-        )
-        .unwrap();
-        let id = text(&account, "id");
-        s.accounts.refresh(&s, id).await.unwrap();
-        let usage = s.accounts.account(&s, id).await.unwrap().usage();
+        let id = connect_go(&s).await;
+        s.accounts.refresh(&s, &id).await.unwrap();
+        let usage = s.accounts.account(&s, &id).await.unwrap().usage();
         assert_eq!(usage.remaining(""), Some(0.0), "Go quotas must be readable");
         assert_eq!(usage.windows.len(), 3);
         assert_eq!(usage.windows[0].resets_at, Some(1_798_768_800));
@@ -488,31 +464,19 @@ mod tests {
 
     #[test]
     fn incomplete_or_unrecognized_usage_never_becomes_zero_usage() {
-        for value in [
-            json!({}),
-            json!({ "useBalance": false }),
-            {
-                let mut v = reading(30, false);
-                v["rollingUsage"]["status"] = "unknown".into();
-                v
-            },
-            {
-                let mut v = reading(30, false);
-                v["weeklyUsage"]["resetInSec"] = (-1).into();
-                v
-            },
-            {
-                let mut v = reading(30, false);
-                v["monthlyUsage"]["usagePercent"] = 101.into();
-                v
-            },
-            {
-                let mut v = reading(30, false);
-                v["rollingUsage"]["usagePercent"] = Value::Null;
-                v
-            },
-        ] {
+        for value in [json!({}), json!({ "useBalance": false })] {
             assert!(normalize(&serde_json::to_vec(&value).unwrap(), now()).is_err());
+        }
+
+        for (path, invalid) in [
+            ("/rollingUsage/status", json!("unknown")),
+            ("/weeklyUsage/resetInSec", json!(-1)),
+            ("/monthlyUsage/usagePercent", json!(101)),
+            ("/rollingUsage/usagePercent", Value::Null),
+        ] {
+            let mut malformed = reading(30, false);
+            *malformed.pointer_mut(path).unwrap() = invalid;
+            assert!(normalize(&serde_json::to_vec(&malformed).unwrap(), now()).is_err());
         }
     }
 
@@ -541,28 +505,56 @@ mod tests {
 
     async fn service(root: &TempDir, endpoint: &str) -> Arc<Service> {
         Service::new(Config {
-            data_dir: root.path().join("data"),
-            home: root.path().join("home"),
-            workspace_roots: vec![root.path().to_owned()],
-            public_url: "http://localhost:4310".into(),
-            host: "127.0.0.1".into(),
-            port: 0,
-            codex_bin: "codex".into(),
-            claude_bin: "claude".into(),
-            opencode_bin: concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../tests/fixtures/opencode.mjs"
-            )
-            .into(),
+            opencode_bin: crate::common::fixture("opencode.mjs"),
             opencode_go_usage_url: endpoint.into(),
-            antigravity_bin: "agy".into(),
-            concurrency: 1,
-            logger: false,
-            worker_enabled: false,
-            runner_url: String::new(),
+            ..Config::for_test(root.path())
         })
         .await
         .unwrap()
+    }
+
+    async fn connect_go(s: &Service) -> String {
+        s.accounts
+            .connect_api_key(s, Provider::Opencode, "Go", "opencode-go", KEY, None)
+            .await
+            .unwrap()
+            .id
+    }
+
+    async fn connect_zen(s: &Service) -> String {
+        s.accounts
+            .connect_api_key(
+                s,
+                Provider::Opencode,
+                "Zen",
+                "opencode",
+                "synthetic-zen-key",
+                None,
+            )
+            .await
+            .unwrap()
+            .id
+    }
+
+    async fn ordered_accounts(s: &Service) -> [String; 2] {
+        let ids = [connect_go(s).await, connect_zen(s).await];
+        s.accounts
+            .reorder(s, Provider::Opencode, &ids)
+            .await
+            .unwrap();
+        s.opencode.models(s).await.unwrap();
+        ids
+    }
+
+    async fn assert_selection(s: &Service, run: &str, expected: &str) {
+        let lease = s
+            .accounts
+            .acquire(s, run, Provider::Opencode, MODEL)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(lease.account_id, expected);
+        s.accounts.release(s, &lease).await.unwrap();
     }
 
     async fn expire(s: &Service, id: &str) {
@@ -570,7 +562,7 @@ mod tests {
         if let Some(usage) = &mut account.usage {
             usage.attempted_at = Some(now() - USAGE_TTL - 1);
         }
-        save(s, &account).await.unwrap();
+        s.store.save_coding_account(&account).await.unwrap();
     }
 
     #[tokio::test]
@@ -578,61 +570,15 @@ mod tests {
         let root = TempDir::new().unwrap();
         let (url, response, task) = endpoint(reading(85, false)).await;
         let s = service(&root, &url).await;
-        let go = serde_json::to_value(
-            s.accounts
-                .connect_api_key(&s, Provider::Opencode, "Go", "opencode-go", KEY, None)
-                .await
-                .unwrap(),
-        )
-        .unwrap();
-        let zen = serde_json::to_value(
-            s.accounts
-                .connect_api_key(
-                    &s,
-                    Provider::Opencode,
-                    "Zen",
-                    "opencode",
-                    "synthetic-zen-key",
-                    None,
-                )
-                .await
-                .unwrap(),
-        )
-        .unwrap();
-        let go_id = text(&go, "id");
-        serde_json::to_value(
-            s.accounts
-                .reorder(
-                    &s,
-                    Provider::Opencode,
-                    &[go_id.into(), text(&zen, "id").into()],
-                )
-                .await
-                .unwrap(),
-        )
-        .unwrap();
-        s.opencode.models(&s).await.unwrap();
+        let [go, zen] = ordered_accounts(&s).await;
+        let (go_id, zen_id) = (go.as_str(), zen.as_str());
         s.accounts.refresh(&s, go_id).await.unwrap();
-        let lease = s
-            .accounts
-            .acquire(&s, "before-limit", Provider::Opencode, MODEL)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(lease.account_id, go_id);
-        s.accounts.release(&s, &lease).await.unwrap();
+        assert_selection(&s, "before-limit", go_id).await;
 
         *response.lock().unwrap() = (StatusCode::OK, reading(100, false).to_string());
         expire(&s, go_id).await;
         s.accounts.refresh(&s, go_id).await.unwrap();
-        let lease = s
-            .accounts
-            .acquire(&s, "after-limit", Provider::Opencode, MODEL)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(lease.account_id, text(&zen, "id"));
-        s.accounts.release(&s, &lease).await.unwrap();
+        assert_selection(&s, "after-limit", zen_id).await;
         let listed = crate::account_fixture::account_values(s.accounts.list(&s).await.unwrap());
         let limited = listed.iter().find(|a| a["id"] == go_id).unwrap();
         assert_eq!(limited["status"], "waiting");
@@ -656,26 +602,12 @@ mod tests {
         s.accounts.refresh(&s, go_id).await.unwrap();
         let recovered = s.accounts.account(&s, go_id).await.unwrap();
         assert!(recovered.exhausted.is_none());
-        let lease = s
-            .accounts
-            .acquire(&s, "after-reset", Provider::Opencode, MODEL)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(lease.account_id, go_id);
-        s.accounts.release(&s, &lease).await.unwrap();
+        assert_selection(&s, "after-reset", go_id).await;
 
         *response.lock().unwrap() = (StatusCode::OK, reading(100, true).to_string());
         expire(&s, go_id).await;
         s.accounts.refresh(&s, go_id).await.unwrap();
-        let lease = s
-            .accounts
-            .acquire(&s, "with-balance", Provider::Opencode, MODEL)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(lease.account_id, go_id);
-        s.accounts.release(&s, &lease).await.unwrap();
+        assert_selection(&s, "with-balance", go_id).await;
         let usage = s.accounts.account(&s, go_id).await.unwrap().usage();
         assert_eq!(usage.remaining(MODEL), Some(0.0));
         assert!(usage.available(MODEL));
@@ -697,18 +629,11 @@ mod tests {
                 .exhausted
                 .is_some()
         );
-        let lease = s
-            .accounts
-            .acquire(&s, "balance-limited", Provider::Opencode, MODEL)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(lease.account_id, text(&zen, "id"));
-        s.accounts.release(&s, &lease).await.unwrap();
+        assert_selection(&s, "balance-limited", zen_id).await;
 
         let mut account = s.accounts.account(&s, go_id).await.unwrap();
         account.exhausted.as_mut().unwrap().at = now() - Opencode.fresh_for() - 1;
-        save(&s, &account).await.unwrap();
+        s.store.save_coding_account(&account).await.unwrap();
         expire(&s, go_id).await;
         s.accounts.refresh(&s, go_id).await.unwrap();
         assert!(
@@ -719,14 +644,7 @@ mod tests {
                 .exhausted
                 .is_none()
         );
-        let lease = s
-            .accounts
-            .acquire(&s, "balance-retry", Provider::Opencode, MODEL)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(lease.account_id, go_id);
-        s.accounts.release(&s, &lease).await.unwrap();
+        assert_selection(&s, "balance-retry", go_id).await;
 
         let replaced = serde_json::to_value(
             s.accounts
@@ -751,44 +669,15 @@ mod tests {
         let root = TempDir::new().unwrap();
         let (url, _response, task) = endpoint(reading(85, false)).await;
         let s = service(&root, &url).await;
-        let go = serde_json::to_value(
-            s.accounts
-                .connect_api_key(&s, Provider::Opencode, "Go", "opencode-go", KEY, None)
-                .await
-                .unwrap(),
-        )
-        .unwrap();
-        let zen = serde_json::to_value(
-            s.accounts
-                .connect_api_key(
-                    &s,
-                    Provider::Opencode,
-                    "Zen",
-                    "opencode",
-                    "synthetic-zen-key",
-                    None,
-                )
-                .await
-                .unwrap(),
-        )
-        .unwrap();
-        let go_id = text(&go, "id");
-        let zen_id = text(&zen, "id");
-        serde_json::to_value(
-            s.accounts
-                .reorder(&s, Provider::Opencode, &[go_id.into(), zen_id.into()])
-                .await
-                .unwrap(),
-        )
-        .unwrap();
-        s.opencode.models(&s).await.unwrap();
+        let [go, zen] = ordered_accounts(&s).await;
+        let (go_id, zen_id) = (go.as_str(), zen.as_str());
 
         for (monthly, rejected) in [(100, false), (85, true), (30, false)] {
             let mut account = s.accounts.account(&s, go_id).await.unwrap();
             account.mark_ready();
             account.usage =
                 Some(normalize(&serde_json::to_vec(&reading(85, false)).unwrap(), now()).unwrap());
-            save(&s, &account).await.unwrap();
+            s.store.save_coding_account(&account).await.unwrap();
 
             // Hold exactly the lock used during a provider request. Wait until
             // admission has selected its snapshot and queued behind this lock.
@@ -831,7 +720,7 @@ mod tests {
             }
             let expected_usage = account.usage();
             let expected_state = account.state;
-            save(&s, &account).await.unwrap();
+            s.store.save_coding_account(&account).await.unwrap();
             drop(guard);
 
             let lease = admission.await.unwrap().unwrap().unwrap();
@@ -971,18 +860,11 @@ mod tests {
     async fn other_providers_never_call_the_go_usage_endpoint() {
         let root = TempDir::new().unwrap();
         let s = service(&root, "http://127.0.0.1:1/must-not-be-called").await;
-        let account = serde_json::to_value(
-            s.accounts
-                .connect_api_key(&s, Provider::Opencode, "Zen", "opencode", "zen-key", None)
-                .await
-                .unwrap(),
-        )
-        .unwrap();
-        let id = text(&account, "id");
-        refresh_at(&s, id, "http://127.0.0.1:1/must-not-be-called")
+        let id = connect_zen(&s).await;
+        refresh_at(&s, &id, "http://127.0.0.1:1/must-not-be-called")
             .await
             .unwrap();
-        let account = s.accounts.account(&s, id).await.unwrap();
+        let account = s.accounts.account(&s, &id).await.unwrap();
         assert!(account.usage.is_none());
         assert!(!Opencode.due(&s, &account, 0).await.unwrap());
     }

@@ -183,15 +183,13 @@ async fn serve(
     // Packages with their own connection report its state; others are ready now.
     let transport = async {
         if package.manifest.permits_capability("socket") {
-            super::socket::run(s, connection, package, stop).await
-        } else if package.manifest.permits_capability("inbound") {
-            stop.cancelled().await;
-            Ok(())
-        } else {
-            status(s, connection, PluginState::Connected).await;
-            stop.cancelled().await;
-            Ok(())
+            return super::socket::run(s, connection, package, stop).await;
         }
+        if !package.manifest.permits_capability("inbound") {
+            status(s, connection, PluginState::Connected).await;
+        }
+        stop.cancelled().await;
+        Ok(())
     };
     let events = async {
         let mut owner_check = tokio::time::Instant::now();

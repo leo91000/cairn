@@ -5,20 +5,20 @@ import { readFile, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { connectClaude, limits, seedCodexAccount } from './accounts'
 import {
-  signIn as authenticateWorkspace,
   createAgent,
   expect,
   expectPanelStatus,
   expectSingleScroll,
   grantFullAccess,
   openAgentSection,
+  signIn,
   test,
   useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
 import { expectHelp } from './help'
 import { filList, showWholeFil } from './navigation'
-import { startConversation } from './schedule-fixture'
+import { runSchedule, scheduleDefinition } from './schedule-fixture'
 
 let existingAccountIds: Set<string>
 let existingChatIds: Set<string>
@@ -65,6 +65,33 @@ test.afterEach(async ({ workspace }) => {
   }
 })
 
+async function ensureClaude(workspace: Workspace) {
+  if (!(await workspace.api('/api/accounts')).accounts.some((account: { provider: string }) => account.provider === 'claude'))
+    expect((await connectClaude(workspace)).state).toBe('complete')
+}
+
+async function startSpendLimitChat(workspace: Workspace, text: string) {
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  const messageId = crypto.randomUUID()
+  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: messageId, text: `${text} fixture:spend-limit`, provider: 'claude' })
+  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.accountWaitReason, { timeout: 30000 }).toContain('Usage exhausted.')
+  return { chat, messageId }
+}
+
+async function completePlan(workspace: Workspace, text: string) {
+  await ensureClaude(workspace)
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  const initial = crypto.randomUUID()
+  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', {
+    id: initial,
+    text: `fixture:plan-turn ${text}`,
+    provider: 'claude',
+    plan: true,
+  })
+  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status, { timeout: 30000 }).toBe('succeeded')
+  return { chat, initial }
+}
+
 test('a Claude spend limit waits automatically and appears once in the real conversation', async ({ page, workspace }, testInfo) => {
   test.setTimeout(120000)
   expect((await connectClaude(workspace, 'Quota test', 'fixture-code:quota@example.test')).state).toBe('complete')
@@ -74,8 +101,7 @@ test('a Claude spend limit waits automatically and appears once in the real conv
     await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.accountWaitReason, { timeout: 30000 }).toContain('Usage exhausted.')
     await page.setViewportSize({ width: 390, height: 844 })
     await page.emulateMedia({ colorScheme: 'dark' })
-    await page.goto(workspacePath(`/chats/${chat.id}`))
-    await authenticateWorkspace(page)
+    await signIn(page, `/chats/${chat.id}`)
     const card = page.getByRole('status', { name: 'Coding agent quota reached' })
     await expect(card).toBeVisible()
     await expect(card).toHaveCount(1)
@@ -116,16 +142,11 @@ for (const initial of ['unavailable', 'error'] as const) {
     await connectClaude(workspace, `Quota alternatives ${initial}`, `fixture-code:alternatives-${initial}@example.test`)
     await seedCodexAccount(workspace, 'Available alternative', limits(10, 20))
     await workspace.api('/api/accounts/refresh', 'POST')
-    const chat = await workspace.api('/api/chats', 'POST', {})
-    await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: crypto.randomUUID(), text: 'Preserve my request. fixture:spend-limit', provider: 'claude' })
-    await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.accountWaitReason, { timeout: 30000 }).toContain('Usage exhausted.')
+    const { chat } = await startSpendLimitChat(workspace, 'Preserve my request.')
     await useRelayForHttpMocks(page)
     let attempts = 0
     let alternativesAvailable = false
-    let releaseInitialReads: () => void = () => {}
-    const initialReads = new Promise<void>((resolve) => {
-      releaseInitialReads = resolve
-    })
+    const { promise: initialReads, resolve: releaseInitialReads } = Promise.withResolvers<void>()
     await page.route(`**/chats/${chat.id}/coding-agent`, async (route) => {
       attempts++
       const offerAlternatives = alternativesAvailable
@@ -147,8 +168,7 @@ for (const initial of ['unavailable', 'error'] as const) {
       await route.fulfill({ response, json: { ...await response.json(), choices: [] } })
     })
     try {
-      await page.goto(workspacePath(`/chats/${chat.id}`))
-      await authenticateWorkspace(page)
+      await signIn(page, `/chats/${chat.id}`)
       const card = page.getByRole('status', { name: 'Coding agent quota reached' })
       await expect(card).toBeVisible()
       await expect.poll(() => attempts).toBeGreaterThan(0)
@@ -187,14 +207,9 @@ test('a quota switch response does not restart alternatives polling after leavin
   await connectClaude(workspace, 'Leaving quota switch', 'fixture-code:leaving-switch@example.test')
   await seedCodexAccount(workspace, 'Available while leaving', limits(10, 20))
   await workspace.api('/api/accounts/refresh', 'POST')
-  const chat = await workspace.api('/api/chats', 'POST', {})
-  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: crypto.randomUUID(), text: 'Keep this request. fixture:spend-limit', provider: 'claude' })
-  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.accountWaitReason, { timeout: 30000 }).toContain('Usage exhausted.')
+  const { chat } = await startSpendLimitChat(workspace, 'Keep this request.')
   await useRelayForHttpMocks(page)
-  let releaseSwitch: () => void = () => {}
-  const switchResponse = new Promise<void>((resolve) => {
-    releaseSwitch = resolve
-  })
+  const { promise: switchResponse, resolve: releaseSwitch } = Promise.withResolvers<void>()
   let reads = 0
   let switchDelivered = false
   await page.route(`**/chats/${chat.id}/coding-agent`, async (route) => {
@@ -210,8 +225,7 @@ test('a quota switch response does not restart alternatives polling after leavin
   })
   try {
     await page.setViewportSize({ width: 1440, height: 900 })
-    await page.goto(workspacePath(`/chats/${chat.id}`))
-    await authenticateWorkspace(page)
+    await signIn(page, `/chats/${chat.id}`)
     const card = page.getByRole('status', { name: 'Coding agent quota reached' })
     await card.getByRole('button', { name: 'Continue with Codex', exact: true }).click()
     await expect(card.getByText('Switching to Codex…', { exact: true })).toBeVisible()
@@ -235,18 +249,14 @@ test('the quota card continues the pending request with Codex once, preserving f
   await connectClaude(workspace, 'Exhausted for switching', 'fixture-code:switch-running@example.test')
   await seedCodexAccount(workspace, 'Available', limits(10, 20))
   await workspace.api('/api/accounts/refresh', 'POST')
-  const chat = await workspace.api('/api/chats', 'POST', {})
-  const messageId = crypto.randomUUID()
-  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: messageId, text: 'Inspect the workspace and preserve my work. fixture:spend-limit', provider: 'claude' })
-  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.accountWaitReason, { timeout: 30000 }).toContain('Usage exhausted.')
+  const { chat, messageId } = await startSpendLimitChat(workspace, 'Inspect the workspace and preserve my work.')
   const before = (await workspace.api(`/api/chats/${chat.id}`)).execution
   const marker = path.join(before.workspace, 'keep-quota-work.txt')
   await writeFile(marker, 'Work done before quota')
   await workspace.api(`/api/chats/${chat.id}/pause`, 'POST', { paused: true })
   const followupId = crypto.randomUUID()
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: followupId, text: 'Keep this follow-up paused', mode: 'queue' })
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${chat.id}`)
   const card = page.getByRole('status', { name: 'Coding agent quota reached' })
   const continueButton = card.getByRole('button', { name: 'Continue with Codex', exact: true })
   await expect(continueButton).toBeVisible()
@@ -270,9 +280,11 @@ test('the quota card continues the pending request with Codex once, preserving f
   expect(after.execution.chatExecution.messageId).toBe(messageId)
   expect(await readFile(marker, 'utf8')).toBe('Work done before quota')
   expect(workspace.service.store.chatMessages(chat.id).filter((m: { id: string }) => m.id === messageId)).toHaveLength(1)
+  const codexPicker = page.getByRole('button', { name: /^Agent, model, reasoning and speed: Codex/ })
+  await expect(codexPicker).toBeVisible()
   await expect(card).toHaveCount(0)
-  await expect(page.getByRole('button', { name: /^Agent, model, reasoning and speed: Codex/ })).toBeVisible()
   await page.reload()
+  await expect(codexPicker).toBeVisible()
   await expect(card).toHaveCount(0)
 })
 
@@ -337,8 +349,7 @@ test('a saved quota failure really resumes its session from the inline card', as
   workspace.service.store.put('chats', { ...workspace.service.store.get('chats', chat.id)!, paused: true })
   workspace.service.store.event(chat.id, 'turn.failed', message, { type: 'turn.failed', error: { message } })
   workspace.service.store.event(chat.id, 'status', 'failed')
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${chat.id}`)
   const card = page.getByRole('status', { name: 'Coding agent quota reached' })
   await expect(card).toBeVisible()
   await expect(page.locator('.chat-notice')).toHaveCount(0)
@@ -360,8 +371,7 @@ test('Claude agents, chats, questions and scheduled work run on a connected Clau
   await workspace.restart()
   test.setTimeout(120000)
   expect((await connectClaude(workspace)).state).toBe('complete')
-  await page.goto(workspacePath('/agents'))
-  await authenticateWorkspace(page)
+  await signIn(page, '/agents')
   await page.getByRole('link', { name: 'New agent', exact: true }).click()
   await page.getByLabel('Name', { exact: true }).fill('Claude engineer')
   await grantFullAccess(page)
@@ -386,6 +396,8 @@ test('Claude agents, chats, questions and scheduled work run on a connected Clau
   await page.goto(workspacePath(`/chats/${chat.id}`))
   await expect(page.getByText('Claude fixture completed', { exact: true })).toHaveCount(2)
   await expectSingleScroll(page)
+  await page.setViewportSize({ width: 390, height: 844 })
+  await expectSingleScroll(page)
   await page.screenshot({ path: testInfo.outputPath('claude-chat-mobile.png') })
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: crypto.randomUUID(), text: 'fixture:cairn-question' })
   await expect.poll(async () => {
@@ -398,23 +410,30 @@ test('Claude agents, chats, questions and scheduled work run on a connected Clau
   await workspace.api(`/api/chats/${chat.id}/questions/${question.id}/answer`, 'POST', { id: crypto.randomUUID(), answers: { approach: { selected: ['small'], comment: 'Keep it focused' } } })
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).questions.find((q: { id: string }) => q.id === question.id)?.status).toBe('answered')
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status, { timeout: 20000 }).toBe('succeeded')
-  const { chat: scheduled } = await startConversation(workspace, 'Claude scheduled work', 'Review the workspace', agent.id)
-  await expect.poll(async () => (await workspace.api(`/api/chats/${scheduled.id}`)).execution?.status, { timeout: 20000 }).toBe('succeeded')
-  // The conversation is recorded with the Claude account it used.
-  const completed = (await workspace.api(`/api/chats/${scheduled.id}`)).execution
-  const account = (await workspace.api('/api/accounts')).accounts.find((a: { id: string }) => a.id === completed.accountId)
-  expect(account?.provider).toBe('claude')
+
+  const definition = scheduleDefinition('Claude scheduled work', agent.id, 'Review the workspace')
+  // Keep the next automatic tick outside this manual run.
+  const hour = (new Date().getUTCHours() + 6) % 24
+  definition.trigger = { type: 'clock', cron: `0 ${hour} * * *`, timezone: 'UTC' }
+  const rule = await workspace.api('/api/hook-rules', 'POST', { definition, enabled: true })
+  try {
+    const scheduled = await runSchedule(workspace, rule)
+    await expect.poll(async () => (await workspace.api(`/api/chats/${scheduled.id}`)).execution?.status, { timeout: 20000 }).toBe('succeeded')
+    const completed = (await workspace.api(`/api/chats/${scheduled.id}`)).execution
+    const account = (await workspace.api('/api/accounts')).accounts.find((a: { id: string }) => a.id === completed.accountId)
+    expect(account?.provider).toBe('claude')
+  }
+  finally {
+    await workspace.api(`/api/hook-rules/${rule.id}`, 'DELETE')
+  }
 })
 
 test('switching coding agents preserves one chat, context and provider selection after reload', async ({ page, workspace }, testInfo) => {
   test.setTimeout(120000)
   await seedCodexAccount(workspace, 'Provider switching', limits(10, 20))
   await workspace.api('/api/accounts/refresh', 'POST')
-  if (!(await workspace.api('/api/accounts')).accounts.some((a: { provider: string }) => a.provider === 'claude'))
-    expect((await connectClaude(workspace)).state).toBe('complete')
-  await page.goto(workspacePath('/connections'))
-  await authenticateWorkspace(page)
-  // Password verification can be slow in an unoptimized native test build.
+  await ensureClaude(workspace)
+  await signIn(page, '/connections')
   await expect(page.getByRole('region', { name: 'Claude Code accounts' })).toBeVisible({ timeout: 30000 })
   const chat = await workspace.api('/api/chats', 'POST', {})
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: crypto.randomUUID(), text: 'Preserve the existing design. Work on this conversation.' })
@@ -487,12 +506,10 @@ test('switching coding agents preserves one chat, context and provider selection
 test('an agent idle until its background build finishes says it is waiting, not working', async ({ page, workspace }, testInfo) => {
   test.setTimeout(120000)
   await useRelayForHttpMocks(page)
-  if (!(await workspace.api('/api/accounts')).accounts.some((a: { provider: string }) => a.provider === 'claude'))
-    expect((await connectClaude(workspace)).state).toBe('complete')
+  await ensureClaude(workspace)
   const chat = await workspace.api('/api/chats', 'POST', {})
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: crypto.randomUUID(), text: 'fixture:background-slow', provider: 'claude' })
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${chat.id}`)
   const waiting = page.locator('.agent-waiting')
   await expect(waiting).toBeVisible({ timeout: 20000 })
   await expect(waiting).toHaveAccessibleName('Waiting for a background task: Wait for build. The agent resumes when it finishes.')
@@ -508,12 +525,10 @@ test('an agent idle until its background build finishes says it is waiting, not 
 test('Claude retries and warnings read as the engine reported them, not as failures', async ({ page, workspace }, testInfo) => {
   test.setTimeout(120000)
   await useRelayForHttpMocks(page)
-  if (!(await workspace.api('/api/accounts')).accounts.some((a: { provider: string }) => a.provider === 'claude'))
-    expect((await connectClaude(workspace)).state).toBe('complete')
+  await ensureClaude(workspace)
   const chat = await workspace.api('/api/chats', 'POST', {})
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: crypto.randomUUID(), text: 'fixture:engine-retry-slow', provider: 'claude' })
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${chat.id}`)
   const retry = page.locator('.chat-notice').filter({ hasText: 'Claude Code is retrying the request · attempt 1/10' })
   await expect(retry).toBeVisible({ timeout: 20000 })
   await expect(retry.getByText('Servers overloaded · HTTP 529 · next attempt after under a second')).toBeVisible()
@@ -537,8 +552,7 @@ test('a Claude limit that stops requests waits for an account and shows the repo
   try {
     // The provider's wording is not a known quota message: only the engine's report says so.
     await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.accountWaitReason, { timeout: 30000 }).toContain('Usage exhausted.')
-    await page.goto(workspacePath(`/chats/${chat.id}`))
-    await authenticateWorkspace(page)
+    await signIn(page, `/chats/${chat.id}`)
     const card = page.getByRole('status', { name: 'Coding agent quota reached' })
     await expect(card).toBeVisible()
     const reset = await page.evaluate(() => new Date(1893499200000).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' }))
@@ -583,8 +597,7 @@ test('Claude default names follow available metadata without pinning the model',
       error: '',
     },
   }))
-  await page.goto(workspacePath('/agents/new'))
-  await authenticateWorkspace(page)
+  await signIn(page, '/agents/new')
   await page.getByLabel('Name', { exact: true }).fill('Claude default labels')
   await openAgentSection(page, 'Model')
   const picker = page.getByRole('button', { name: /^Agent, model, reasoning and speed/ })
@@ -639,8 +652,7 @@ test('plan drafts keep their mode across conversation switches and reloads', asy
     await workspace.api(`/api/chats/${chat.id}/pause`, 'POST', { paused: true })
   }
 
-  await page.goto(workspacePath(`/chats/${first.slug}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${first.slug}`)
   const message = page.getByRole('textbox', { name: 'Message' })
   const toggle = page.getByRole('button', { name: 'Plan first' })
   const fil = filList(page)
@@ -704,8 +716,7 @@ test('a Plan draft never becomes ordinary when its engine resolves to OpenCode',
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status, { timeout: 30000 }).toBe('succeeded')
   await workspace.api(`/api/chats/${chat.id}/pause`, 'POST', { paused: true })
   await useRelayForHttpMocks(page)
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${chat.id}`)
   const picker = page.getByRole('button', { name: /^Agent, model, reasoning and speed:/ })
   const choose = async (provider: string) => {
     await picker.click()
@@ -751,14 +762,12 @@ test('a plan turn proposes without changes and Implement continues the same chat
   test.setTimeout(120000)
   // This scenario orders competing requests at the HTTP acceptance boundary.
   await useRelayForHttpMocks(page)
-  if (!(await workspace.api('/api/accounts')).accounts.some((a: { provider: string }) => a.provider === 'claude'))
-    expect((await connectClaude(workspace)).state).toBe('complete')
+  await ensureClaude(workspace)
   const chat = await workspace.api('/api/chats', 'POST', {})
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: crypto.randomUUID(), text: 'Inspect this workspace', provider: 'claude' })
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status, { timeout: 30000 }).toBe('succeeded')
   const conversation = chat.id
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${chat.id}`)
 
   await page.getByRole('textbox', { name: 'Message', exact: true }).focus()
   await waitForClaudeModel(page)
@@ -872,13 +881,9 @@ test('the quota card switches to OpenCode with an available model and preserves 
     modelProvider: 'opencode',
     apiKey: 'synthetic-quota-zen-key',
   })
-  const chat = await workspace.api('/api/chats', 'POST', {})
-  const messageId = crypto.randomUUID()
-  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: messageId, text: 'Continue my work. fixture:spend-limit', provider: 'claude' })
-  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.accountWaitReason, { timeout: 30000 }).toContain('Usage exhausted.')
+  const { chat, messageId } = await startSpendLimitChat(workspace, 'Continue my work.')
   const before = (await workspace.api(`/api/chats/${chat.id}`)).execution
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${chat.id}`)
   const card = page.getByRole('status', { name: 'Coding agent quota reached' })
   await card.getByRole('button', { name: 'Continue with OpenCode', exact: true }).click()
   await expect.poll(async () => {
@@ -895,16 +900,7 @@ test('the quota card switches to OpenCode with an available model and preserves 
 
 for (const [status, content] of [['failed', 'Review is still incomplete'], ['cancelled', 'Review is still incomplete'], ['failed', ''], ['cancelled', '']] as const) {
   test(`an interrupted proposal cannot approve or alter Plan after ${status}, empty=${!content}`, async ({ page, workspace }) => {
-    if (!(await workspace.api('/api/accounts')).accounts.some((a: { provider: string }) => a.provider === 'claude'))
-      expect((await connectClaude(workspace)).state).toBe('complete')
-    const chat = await workspace.api('/api/chats', 'POST', {})
-    await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', {
-      id: crypto.randomUUID(),
-      text: 'fixture:plan-turn Inspect the design',
-      provider: 'claude',
-      plan: true,
-    })
-    await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status, { timeout: 30000 }).toBe('succeeded')
+    const { chat } = await completePlan(workspace, 'Inspect the design')
     // A newer unfinished root proposal must also suppress the older completed card.
     workspace.service.store.event(chat.id, 'item.started', '', {
       item: {
@@ -916,8 +912,7 @@ for (const [status, content] of [['failed', 'Review is still incomplete'], ['can
     })
     workspace.service.store.updateRun(chat.id, { status })
     workspace.service.store.event(chat.id, 'status', status)
-    await page.goto(workspacePath(`/chats/${chat.id}`))
-    await authenticateWorkspace(page)
+    await signIn(page, `/chats/${chat.id}`)
     if (content)
       await expect(page.getByTestId('proposed-plan').filter({ hasText: content })).toBeVisible()
     else
@@ -956,17 +951,7 @@ async function expectImplementation(workspace: Workspace, chatId: string, messag
 
 test('a replayed proposal retains its authored request boundary after clarification', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
-  if (!(await workspace.api('/api/accounts')).accounts.some((a: { provider: string }) => a.provider === 'claude'))
-    expect((await connectClaude(workspace)).state).toBe('complete')
-  const chat = await workspace.api('/api/chats', 'POST', {})
-  const initial = crypto.randomUUID()
-  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', {
-    id: initial,
-    text: 'fixture:plan-turn Review the design',
-    provider: 'claude',
-    plan: true,
-  })
-  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status, { timeout: 30000 }).toBe('succeeded')
+  const { chat, initial } = await completePlan(workspace, 'Review the design')
   const original = workspace.service.store.events(chat.id)
     .filter(event => event.type === 'item.completed')
     .map(event => event.payload?.item as Record<string, unknown> | undefined)
@@ -976,8 +961,7 @@ test('a replayed proposal retains its authored request boundary after clarificat
   workspace.service.store.event(chat.id, 'chat.user', 'Include the tests', { messageId: clarification, text: 'Include the tests' })
   // The recovery event has a new manager ID, but no newly authored approach.
   workspace.service.store.event(chat.id, 'item.completed', '', { item: original })
-  await page.goto(workspacePath('/'))
-  await authenticateWorkspace(page)
+  await signIn(page, '/')
   await page.goto(workspacePath(`/chats/${chat.id}`))
   const originalProposals = page.getByTestId('proposed-plan').filter({ hasText: 'Change main.rs' })
   // Recovery replays the same authored item, so the timeline folds it to one card.
@@ -1003,16 +987,7 @@ test('a replayed proposal retains its authored request boundary after clarificat
 
 test('a proposal completed after steering remains implementable across history folding', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
-  if (!(await workspace.api('/api/accounts')).accounts.some((a: { provider: string }) => a.provider === 'claude'))
-    expect((await connectClaude(workspace)).state).toBe('complete')
-  const chat = await workspace.api('/api/chats', 'POST', {})
-  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', {
-    id: crypto.randomUUID(),
-    text: 'fixture:plan-turn Review the design',
-    provider: 'claude',
-    plan: true,
-  })
-  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status, { timeout: 30000 }).toBe('succeeded')
+  const { chat } = await completePlan(workspace, 'Review the design')
   const clarification = crypto.randomUUID()
   workspace.service.store.event(chat.id, 'item.started', '', {
     item: { id: 'clarified-plan', type: 'proposed_plan', text: 'Initial revision' },
@@ -1031,8 +1006,7 @@ test('a proposal completed after steering remains implementable across history f
     },
   })
   const completion = Math.max(...workspace.service.store.events(chat.id).filter(event => event.type === 'item.completed').map(event => event.id))
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${chat.id}`)
   const proposal = page.getByTestId('proposed-plan').filter({ hasText: 'Clarified plan including tests' })
   await expect(proposal.getByRole('button', { name: 'Implement', exact: true })).toBeEnabled()
   await page.reload()
@@ -1047,13 +1021,11 @@ test('a proposal completed after steering remains implementable across history f
 test('an attachment-only Plan request keeps its badge after server history reload', async ({ page, workspace }) => {
   test.setTimeout(120000)
   await useRelayForHttpMocks(page)
-  if (!(await workspace.api('/api/accounts')).accounts.some((account: { provider: string }) => account.provider === 'claude'))
-    await connectClaude(workspace)
+  await ensureClaude(workspace)
   const chat = await workspace.api('/api/chats', 'POST', {})
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: crypto.randomUUID(), text: 'Prepare the conversation', provider: 'claude' })
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status, { timeout: 30000 }).toBe('succeeded')
-  await page.goto(workspacePath(`/chats/${chat.slug}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${chat.slug}`)
   await page.getByRole('textbox', { name: 'Message', exact: true }).focus()
   await waitForClaudeModel(page)
   await page.getByRole('button', { name: 'Plan first', exact: true }).click()
@@ -1087,8 +1059,8 @@ for (const [fromPlan, toPlan] of [[true, false], [false, true]] as const) {
       await workspace.api(`/api/chats/${chat.id}/pause`, 'POST', { paused: true })
     }
 
-    await page.goto(workspacePath(`/chats/${second.slug}`))
-    await authenticateWorkspace(page)
+    await useRelayForHttpMocks(page)
+    await signIn(page, `/chats/${second.slug}`)
     const toggle = page.getByRole('button', { name: 'Plan first', exact: true })
     const message = page.getByRole('textbox', { name: 'Message', exact: true })
     const fil = filList(page)
@@ -1110,29 +1082,36 @@ for (const [fromPlan, toPlan] of [[true, false], [false, true]] as const) {
       mimeType: 'text/plain',
       buffer: Buffer.from('Review before execution'),
     }])
-    let release!: () => void
-    let started!: () => void
-    let delivered!: () => void
-    const gate = new Promise<void>((resolve) => {
-      release = resolve
+    const { promise: gate, resolve: release } = Promise.withResolvers<void>()
+    const { promise: uploadStarted, resolve: started } = Promise.withResolvers<void>()
+
+    // Route fulfillment precedes XHR onload. Wait for its response and the send
+    // continuation to run in the browser before checking for message submissions.
+    const upload = await page.evaluateHandle(() => {
+      const { promise, resolve } = Promise.withResolvers<number>()
+      const send = XMLHttpRequest.prototype.send
+      XMLHttpRequest.prototype.send = function (body) {
+        if (body instanceof File && body.name === 'held-design.txt') {
+          XMLHttpRequest.prototype.send = send
+          this.addEventListener('loadend', () => requestAnimationFrame(() => resolve(this.status)), { once: true })
+        }
+
+        send.call(this, body)
+      }
+
+      return { promise }
     })
-    const uploadStarted = new Promise<void>((resolve) => {
-      started = resolve
-    })
-    const uploadDelivered = new Promise<void>((resolve) => {
-      delivered = resolve
-    })
-    const posts: unknown[] = []
+
+    const posts: string[] = []
     page.on('request', (request) => {
-      if (request.method() === 'POST' && request.url().endsWith(`/chats/${first.id}/messages`))
-        posts.push(request.postDataJSON())
+      if (request.method() === 'POST' && /\/chats\/[^/]+\/messages$/.test(new URL(request.url()).pathname))
+        posts.push(request.url())
     })
     await page.route(`**/chats/${first.id}/attachments/**`, async (route) => {
       const response = await route.fetch()
       started()
       await gate
       await route.fulfill({ response })
-      delivered()
     })
     try {
       await page.getByRole('button', { name: 'Queue', exact: true }).click()
@@ -1142,12 +1121,18 @@ for (const [fromPlan, toPlan] of [[true, false], [false, true]] as const) {
       await expect(message).toHaveValue('Destination draft must remain unchanged')
       await expect(toggle).toHaveAttribute('aria-pressed', String(toPlan))
       release()
-      await uploadDelivered
-      // The original send's finally has completed before inspecting absence of a POST.
+      const status = await upload.evaluate(({ promise }) => promise)
+      expect(status).toBeGreaterThanOrEqual(200)
+      expect(status).toBeLessThan(300)
       await expect(page.getByRole('button', { name: 'Queue', exact: true })).toBeEnabled()
-      expect(posts).toEqual([])
-      expect((await workspace.api(`/api/chats/${first.id}`)).messages.some((item: { text: string }) => item.text === original)).toBe(false)
       await expect(message).toHaveValue('Destination draft must remain unchanged')
+      await expect(toggle).toHaveAttribute('aria-pressed', String(toPlan))
+      for (const chat of [first, second]) {
+        const { messages } = await workspace.api(`/api/chats/${chat.id}`)
+        expect(messages.some((item: { text: string }) => item.text === original)).toBe(false)
+      }
+
+      expect(posts).toEqual([])
     }
     finally {
       release()
@@ -1158,8 +1143,7 @@ for (const [fromPlan, toPlan] of [[true, false], [false, true]] as const) {
 test('installation Plan opt-in controls the composer live and preserves an explicit draft choice', async ({ page, workspace }) => {
   const current = await workspace.api('/api/settings/chat-plan')
   await workspace.api('/api/settings/chat-plan', 'PUT', { ...current, enabled: false })
-  await page.goto(workspacePath('/chats'))
-  await authenticateWorkspace(page)
+  await signIn(page, '/chats')
   await expect(page.getByTestId('plan-toggle')).toHaveCount(0)
   await page.goto(workspacePath('/settings/installation'))
   const enable = page.getByRole('switch', { name: 'Offer Plan in the composer' })
@@ -1191,8 +1175,7 @@ test('disabling Plan preserves editing for an accepted queued Plan request', asy
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id, text: 'Accepted plan request', plan: true })
   const enabled = await workspace.api('/api/settings/chat-plan')
   await workspace.api('/api/settings/chat-plan', 'PUT', { ...enabled, enabled: false })
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${chat.id}`)
   await page.getByRole('button', { name: 'Queued message options: Accepted plan request' }).click()
   await page.getByRole('dialog', { name: 'Queued message' }).getByRole('button', { name: 'Edit', exact: true }).click()
   await page.getByRole('textbox', { name: 'Message' }).fill('Accepted plan request with more context')

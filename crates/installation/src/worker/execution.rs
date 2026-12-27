@@ -119,7 +119,8 @@ pub(super) async fn load_to_start(
         .read(move |db| {
             let mut saved = RunCheckpoint::load_in(db, &id)?;
             if let (Some(saved), Some(run)) = (&mut saved, db.run(&id)?)
-                && super::idle::left_no_hold(db, &id, &run, saved)?
+                && super::idle::left_no_hold(saved)
+                && super::idle::took(db, &id, &run)?
             {
                 saved.held_environment = None;
             }
@@ -477,18 +478,10 @@ async fn observe_codex_exit(
 }
 
 #[cfg(test)]
-pub(super) async fn record_failure_fixture(
-    s: &Service,
-    checkpoint: &Checkpoint,
-    cancel: &CancellationToken,
-    error: &Error,
-    sensitive: &[String],
-) -> Result<()> {
-    record_failure(s, checkpoint, cancel, error, sensitive).await
-}
+pub(super) use record_failure as record_failure_fixture;
 
 #[cfg(test)]
-async fn record_failure(
+pub(super) async fn record_failure(
     s: &Service,
     checkpoint: &Checkpoint,
     cancel: &CancellationToken,
@@ -796,23 +789,6 @@ fn can_recover_controller(
         && (mode_change || run.state.session_id.is_some())
         && !(run.state.session_id.is_none() && saved.antigravity_start_unconfirmed())
         && !stopped
-}
-
-#[cfg(test)]
-async fn recovers_controller(
-    s: &Service,
-    checkpoint: &Checkpoint,
-    saved: &RunCheckpoint,
-    cancel: &CancellationToken,
-    error: &Error,
-) -> Result<bool> {
-    let run = s.store.run_record(&checkpoint.id).await?;
-    Ok(can_recover_controller(
-        saved,
-        &run,
-        error.is_unavailable(),
-        checkpoint.expired() || cancel.is_cancelled() || s.shutdown.is_cancelled(),
-    ))
 }
 
 /// A run whose VM may still be running stays queued for recovery; its final

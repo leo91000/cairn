@@ -1,4 +1,5 @@
 -- Pub/Sub wakes a single durable mailbox history cursor. A daily watch renewal also reconciles missed notifications.
+local api = require("./lib/api")
 local GMAIL = "https://gmail.googleapis.com/gmail/v1/users/me"
 
 local INTERVAL = 60
@@ -22,7 +23,7 @@ local CALL_BUDGET = 80
 local settings: any = {}
 local generation = 0
 local spent = 0
-local labelNames: any = nil
+local labelNames: any = {}
 local labelsReadAt = 0
 
 local function text(value: any, limit: number?): string?
@@ -35,12 +36,6 @@ local function text(value: any, limit: number?): string?
     end
     local cut = utf8.offset(value, 0, max + 1) or (max + 1)
     return string.sub(value, 1, cut - 1)
-end
-
-local function encode(value: string): string
-    return (string.gsub(value, "[^%w%-_%.~]", function(c)
-        return string.format("%%%02X", string.byte(c))
-    end))
 end
 
 local function get(path: string): (any, number)
@@ -75,28 +70,24 @@ local function has(list: { string }, wanted: string): boolean
     return table.find(list, wanted) ~= nil
 end
 
--- Custom labels have opaque IDs; their names are read again when an unknown one appears,
--- once a minute at most, so a failing read is not repeated for every change.
+-- Renaming a label keeps its ID. Refresh on label changes at most once a minute.
 local function names(labels: { string }): any
-    local unknown = labelNames == nil
-    for _, id in labels do
-        if labelNames and labelNames[id] == nil and string.match(id, "^Label_") then
-            unknown = true
-        end
-    end
-    if unknown and os.time() - labelsReadAt >= 60 then
-        labelsReadAt = os.time()
-        labelNames = {}
+    local now = os.time()
+    if now - labelsReadAt >= 60 then
+        labelsReadAt = now
         local answer = get("/labels")
-        for _, label in if type(answer) == "table" then answer.labels or {} else {} do
-            if type(label.id) == "string" and type(label.name) == "string" then
-                labelNames[label.id] = text(label.name, 200)
+        if type(answer) == "table" and type(answer.labels) == "table" then
+            labelNames = {}
+            for _, label in answer.labels do
+                if type(label.id) == "string" and type(label.name) == "string" then
+                    labelNames[label.id] = text(label.name, 200)
+                end
             end
         end
     end
     local list = {}
     for _, id in labels do
-        table.insert(list, labelNames and labelNames[id] or id)
+        table.insert(list, labelNames[id] or id)
     end
     return cairn.array(list)
 end
@@ -126,7 +117,7 @@ local function message(id: string, thread: string, labels: { string }, details: 
         return payload
     end
     local headers = "&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Cc&metadataHeaders=Subject&metadataHeaders=Date"
-    local answer = get("/messages/" .. encode(id) .. "?format=metadata" .. headers)
+    local answer = get("/messages/" .. api.encode(id) .. "?format=metadata" .. headers)
     if type(answer) ~= "table" then
         return payload
     end
@@ -174,7 +165,8 @@ local function changes(record: any, budget: any): boolean
     local key = if type(record.id) == "string" then record.id else ""
     for _, added in record.messagesAdded or {} do
         local value = added.message or {}
-        local labels = ids(value.labelIds)
+        -- Classify using every label, even those beyond the hook payload limit.
+        local labels = if type(value.labelIds) == "table" then value.labelIds else {}
         if type(value.id) == "string" and type(value.threadId) == "string" and not has(labels, "DRAFT") then
             local name = if has(labels, "SENT") then "message-sent"
                 elseif has(labels, "INBOX") and not has(labels, "SPAM") then "message-received"
@@ -186,7 +178,7 @@ local function changes(record: any, budget: any): boolean
                 end
                 budget.details -= 1
                 local id = (if name == "message-sent" then "sent:" else "received:") .. value.id
-                if not emit(name, id, message(value.id, value.threadId, labels, budget.details >= 0)) then
+                if not emit(name, id, message(value.id, value.threadId, ids(labels), budget.details >= 0)) then
                     return false
                 end
             end
@@ -244,8 +236,8 @@ local function read(state: any): number?
         if os.clock() - began > READ_BUDGET or spent + 10 > CALL_BUDGET then
             break
         end
-        local path = "/history?maxResults=100&startHistoryId=" .. encode(start)
-            .. (if token then "&pageToken=" .. encode(token) else "")
+        local path = "/history?maxResults=100&startHistoryId=" .. api.encode(start)
+            .. (if token then "&pageToken=" .. api.encode(token) else "")
         local answer, status = get(path)
         if status == 404 then
             -- Keep the expired cursor until the profile provides a replacement.
@@ -285,7 +277,6 @@ local function read(state: any): number?
         save("history", state)
     end
     -- Pages still to read resume after the last record handled, a second later.
-    state.historyId = last or state.historyId
     return 1
 end
 

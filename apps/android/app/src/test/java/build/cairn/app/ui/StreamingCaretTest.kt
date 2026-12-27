@@ -2,9 +2,6 @@ package build.cairn.app.ui
 
 import android.text.Spanned
 import android.text.SpannedString
-import android.view.View
-import android.view.ViewGroup
-import android.view.inspector.WindowInspector
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -31,16 +28,6 @@ import org.robolectric.shadows.ShadowLooper
 class StreamingCaretTest {
     @get:Rule val compose = createComposeRule()
 
-    private fun views(): List<MarkdownTextView> {
-        fun collect(view: View): List<MarkdownTextView> =
-            when (view) {
-                is MarkdownTextView -> listOf(view)
-                is ViewGroup -> (0 until view.childCount).flatMap { collect(view.getChildAt(it)) }
-                else -> emptyList()
-            }
-        return WindowInspector.getGlobalWindowViews().flatMap(::collect)
-    }
-
     /** The system animator duration scale, as the developer options set it. */
     private fun animatorScale(scale: Float) {
         android.animation.ValueAnimator::class
@@ -53,15 +40,15 @@ class StreamingCaretTest {
         compose.setContent {
             CairnTheme("dark") { Markdown("Le train reste", streaming = streaming(), reply = true) }
         }
-        compose.waitUntil(20000) { views().size == 1 }
-        return views().single()
+        compose.waitUntil(20000) { markdownTextViews().size == 1 }
+        return markdownTextViews().single()
     }
 
     @Test
     fun `streaming Markdown outside a reply has no caret`() {
         compose.setContent { CairnTheme("dark") { Markdown("Le train reste", streaming = true) } }
-        compose.waitUntil(20000) { views().size == 1 }
-        compose.runOnIdle { assertEquals(0f, views().single().caretAlpha) }
+        compose.waitUntil(20000) { markdownTextViews().size == 1 }
+        compose.runOnIdle { assertEquals(0f, markdownTextViews().single().caretAlpha) }
     }
 
     @Test
@@ -109,8 +96,8 @@ class StreamingCaretTest {
                 CairnTheme("dark") { Markdown("Restored", streaming = streaming, reply = true) }
             }
         }
-        compose.waitUntil(20000) { views().size == 1 }
-        val view = views().single()
+        compose.waitUntil(20000) { markdownTextViews().size == 1 }
+        val view = markdownTextViews().single()
         compose.mainClock.autoAdvance = false
         compose.runOnUiThread {
             live = true

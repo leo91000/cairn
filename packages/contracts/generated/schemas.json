@@ -257,7 +257,6 @@
           "description": "Codex's own credit objects, kept verbatim.",
           "items": {
             "additionalProperties": true,
-            "description": "Validated against the selected package's manifest, never used for Cairn policy.",
             "type": "object",
             "x-cairn-json-object": true
           },
@@ -2094,7 +2093,7 @@
         "model": {
           "default": "",
           "maxLength": 120,
-          "pattern": "^[\\w./:\\[\\]-]*$",
+          "pattern": "^(?:[\\w./:\\[\\]-]*|[\\w-]+/[\\w./:\\[\\]@+-]+)$",
           "type": "string"
         },
         "plan": {
@@ -3954,7 +3953,7 @@
         },
         "model": {
           "maxLength": 120,
-          "pattern": "^[\\w./:\\[\\]-]*$",
+          "pattern": "^(?:[\\w./:\\[\\]-]*|[\\w-]+/[\\w./:\\[\\]@+-]+)$",
           "type": [
             "string",
             "null"
@@ -4489,7 +4488,7 @@
         "model": {
           "default": "",
           "maxLength": 120,
-          "pattern": "^[\\w./:\\[\\]-]*$",
+          "pattern": "^(?:[\\w./:\\[\\]-]*|[\\w-]+/[\\w./:\\[\\]@+-]+)$",
           "type": "string"
         },
         "plan": {

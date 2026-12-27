@@ -9,7 +9,6 @@ import {
 } from '../icons'
 import Icon from './Icon.vue'
 
-// Where the agent changed its plan: what it finished, started, added or dropped.
 defineProps<{ change: PlanChange, progress: PlanProgress }>()
 </script>
 

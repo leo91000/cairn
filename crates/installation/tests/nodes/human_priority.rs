@@ -63,7 +63,7 @@ impl Fleet {
         self.owner
             .service
             .store
-            .update_run_boundary_fixture(text(run, "chatId"), json!({ "queuedAt": queued_at }))
+            .change_run_fixture(text(run, "chatId"), json!({ "queuedAt": queued_at }))
             .await
             .unwrap();
     }

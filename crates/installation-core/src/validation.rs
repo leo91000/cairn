@@ -101,21 +101,31 @@ pub fn uuid(value: &str) -> Result<()> {
         .map_err(|_| Error::bad("Invalid UUID"))
 }
 
+/// A sink for measuring encoded output without retaining it.
+#[derive(Default)]
+pub struct CountBytes(usize);
+
+impl CountBytes {
+    pub fn bytes_written(&self) -> usize {
+        self.0
+    }
+}
+
+impl std::io::Write for CountBytes {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Count wire bytes without allocating a second buffer for large raw engine
 /// payloads. Sizing a page must not decode or copy those payloads again.
 pub fn encoded_size(value: &impl Serialize) -> Result<usize> {
-    struct Counter(usize);
-    impl std::io::Write for Counter {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0 += bytes.len();
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut counter = Counter(0);
+    let mut counter = CountBytes::default();
     serde_json::to_writer(&mut counter, value)?;
-    Ok(counter.0)
+    Ok(counter.bytes_written())
 }

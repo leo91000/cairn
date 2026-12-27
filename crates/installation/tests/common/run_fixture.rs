@@ -128,6 +128,15 @@ pub async fn add_conversation_run_fixture(store: &Store, record: &mut Value) {
         .unwrap();
 }
 
+fn take_run_snapshot(payload: &mut Value) -> Option<Value> {
+    let fields = payload.as_object_mut().unwrap();
+    let snapshot = fields.remove("snapshot");
+    for key in cairn_installation::runs::RUN_FIELDS {
+        fields.remove(*key);
+    }
+    snapshot.as_ref().map(complete_snapshot_fixture)
+}
+
 pub trait DbRunFixture {
     fn update_run_boundary_fixture(&self, id: &str, patch: &Value) -> Result<Value>;
 
@@ -154,16 +163,7 @@ impl DbRunFixture for Db<'_> {
         let state: ExecutionState = serde_json::from_value(normalized.clone())?;
         let mut payload = normalized;
         complete_placement_fixture(&mut payload);
-        for key in cairn_installation::runs::RUN_FIELDS {
-            if *key != "snapshot" {
-                payload.as_object_mut().unwrap().remove(*key);
-            }
-        }
-        let snapshot = payload
-            .as_object_mut()
-            .unwrap()
-            .remove("snapshot")
-            .map(|s| complete_snapshot_fixture(&s));
+        let snapshot = take_run_snapshot(&mut payload);
         let mut state = state;
         if state.provider.is_none() {
             state.provider = snapshot
@@ -208,16 +208,7 @@ pub fn change_run_fixture(db: &Db<'_>, id: &str, input: &Value) -> Result<Value>
     merge(&mut current, &normalize_execution_input(input));
     complete_placement_fixture(&mut current);
     let mut state: ExecutionState = serde_json::from_value(current.clone())?;
-    for key in cairn_installation::runs::RUN_FIELDS {
-        if *key != "snapshot" {
-            current.as_object_mut().unwrap().remove(*key);
-        }
-    }
-    let snapshot = current
-        .as_object_mut()
-        .unwrap()
-        .remove("snapshot")
-        .map(|value| complete_snapshot_fixture(&value));
+    let snapshot = take_run_snapshot(&mut current);
     if let Some(snapshot) = snapshot {
         if let Some(provider) = snapshot["agent"]["provider"]
             .as_str()
@@ -273,12 +264,6 @@ pub fn change_run_fixture(db: &Db<'_>, id: &str, input: &Value) -> Result<Value>
 }
 
 pub trait RunFixture {
-    fn update_run_boundary_fixture(
-        &self,
-        id: &str,
-        patch: Value,
-    ) -> impl std::future::Future<Output = Result<Value>>;
-
     fn change_run_fixture(
         &self,
         id: &str,
@@ -287,10 +272,6 @@ pub trait RunFixture {
 }
 
 impl RunFixture for Store {
-    async fn update_run_boundary_fixture(&self, id: &str, patch: Value) -> Result<Value> {
-        self.change_run_fixture(id, patch).await
-    }
-
     async fn change_run_fixture(&self, id: &str, input: Value) -> Result<Value> {
         let id = id.to_owned();
         self.transaction(move |db| change_run_fixture(db, &id, &input))

@@ -489,70 +489,50 @@ pub(crate) fn operations() -> &'static [Value] {
 }
 
 fn build_operations() -> Vec<Value> {
-    let mut operations: Vec<Value> = crate::capabilities::CHAT_RESOURCE_OPERATIONS
-        .iter()
-        .map(crate::capabilities::ChatResourceOperation::descriptor)
-        .collect();
+    use crate::capabilities::{
+        artifacts::ArtifactOperation, conversations::ChatOperation, personal::PersonalOperation,
+        plugin_packages::PluginPackageOperation, settings::SettingsOperation, *,
+    };
+    use crate::rules::{RULE_OPERATIONS, RuleOperation};
+
+    let mut operations = Vec::new();
     operations.extend(
-        crate::capabilities::AGENT_OPERATIONS
+        CHAT_RESOURCE_OPERATIONS
             .iter()
-            .map(crate::capabilities::AgentOperation::descriptor),
+            .map(ChatResourceOperation::descriptor),
+    );
+    operations.extend(AGENT_OPERATIONS.iter().map(AgentOperation::descriptor));
+    operations.extend(MCP_OPERATIONS.iter().map(McpOperation::descriptor));
+    operations.extend(ACCOUNT_OPERATIONS.iter().map(AccountOperation::descriptor));
+    operations.push(MANAGE_PLUGIN.descriptor());
+    operations.extend(
+        PLUGIN_PACKAGE_OPERATIONS
+            .iter()
+            .map(PluginPackageOperation::descriptor),
+    );
+    operations.extend(NODE_OPERATIONS.iter().map(NodeOperation::descriptor));
+    operations.extend(CHAT_OPERATIONS.iter().map(ChatOperation::mcp_descriptor));
+    operations.extend(PROJECT_OPERATIONS.iter().map(ProjectOperation::descriptor));
+    operations.extend(RULE_OPERATIONS.iter().map(RuleOperation::descriptor));
+    operations.extend(
+        PERSONAL_OPERATIONS
+            .iter()
+            .map(PersonalOperation::descriptor),
     );
     operations.extend(
-        crate::capabilities::MCP_OPERATIONS
+        SETTINGS_OPERATIONS
             .iter()
-            .map(crate::capabilities::McpOperation::descriptor),
+            .map(SettingsOperation::descriptor),
     );
     operations.extend(
-        crate::capabilities::ACCOUNT_OPERATIONS
+        RESOURCE_OPERATIONS
             .iter()
-            .map(crate::capabilities::AccountOperation::descriptor),
-    );
-    operations.push(crate::capabilities::MANAGE_PLUGIN.descriptor());
-    operations.extend(
-        crate::capabilities::PLUGIN_PACKAGE_OPERATIONS
-            .iter()
-            .map(crate::capabilities::plugin_packages::PluginPackageOperation::descriptor),
+            .map(ResourceOperation::descriptor),
     );
     operations.extend(
-        crate::capabilities::NODE_OPERATIONS
+        ARTIFACT_OPERATIONS
             .iter()
-            .map(crate::capabilities::NodeOperation::descriptor),
-    );
-    operations.extend(
-        crate::capabilities::CHAT_OPERATIONS
-            .iter()
-            .map(crate::capabilities::conversations::ChatOperation::mcp_descriptor),
-    );
-    operations.extend(
-        crate::capabilities::PROJECT_OPERATIONS
-            .iter()
-            .map(crate::capabilities::ProjectOperation::descriptor),
-    );
-    operations.extend(
-        crate::rules::RULE_OPERATIONS
-            .iter()
-            .map(crate::rules::RuleOperation::descriptor),
-    );
-    operations.extend(
-        crate::capabilities::PERSONAL_OPERATIONS
-            .iter()
-            .map(crate::capabilities::personal::PersonalOperation::descriptor),
-    );
-    operations.extend(
-        crate::capabilities::SETTINGS_OPERATIONS
-            .iter()
-            .map(crate::capabilities::settings::SettingsOperation::descriptor),
-    );
-    operations.extend(
-        crate::capabilities::RESOURCE_OPERATIONS
-            .iter()
-            .map(crate::capabilities::ResourceOperation::descriptor),
-    );
-    operations.extend(
-        crate::capabilities::ARTIFACT_OPERATIONS
-            .iter()
-            .map(crate::capabilities::artifacts::ArtifactOperation::descriptor),
+            .map(ArtifactOperation::descriptor),
     );
     operations
 }
@@ -648,34 +628,32 @@ fn event_preview(event: cairn_contracts::ChatEvent) -> Result<cairn_contracts::C
     let ChatEventPage::Complete { event } = complete else {
         unreachable!()
     };
-    let mut preview = ChatEventPage::Truncated {
-        total_bytes,
-        preview: EventPreview {
-            id: event.id,
-            chat_id: event.chat_id,
-            created_at: event.created_at,
-            kind: None,
-            text: None,
-        },
+
+    let mut preview = EventPreview {
+        id: event.id,
+        chat_id: event.chat_id,
+        created_at: event.created_at,
+        kind: None,
+        text: None,
     };
-    if let ChatEventPage::Truncated {
-        preview: fields, ..
-    } = &mut preview
-    {
-        // Unknown adapter markers can themselves be oversized. The full event
-        // remains addressable by ID; omit fields that do not fit the preview.
-        let marker = event.kind.as_str().to_owned();
-        let remaining = RUN_PAGE_BYTES - 1024;
-        let marker_bytes = encoded_size(&marker)?;
-        let text_bytes = encoded_size(&event.text)?;
-        if marker_bytes <= remaining {
-            fields.kind = Some(marker);
-        }
-        if marker_bytes.saturating_add(text_bytes) <= remaining {
-            fields.text = Some(event.text);
-        }
+
+    // Unknown adapter markers can themselves be oversized. The full event
+    // remains addressable by ID; omit fields that do not fit the preview.
+    let marker = event.kind.as_str().to_owned();
+    let remaining = RUN_PAGE_BYTES - 1024;
+    let marker_bytes = encoded_size(&marker)?;
+    let text_bytes = encoded_size(&event.text)?;
+    if marker_bytes <= remaining {
+        preview.kind = Some(marker);
     }
-    Ok(preview)
+    if marker_bytes.saturating_add(text_bytes) <= remaining {
+        preview.text = Some(event.text);
+    }
+
+    Ok(ChatEventPage::Truncated {
+        total_bytes,
+        preview,
+    })
 }
 
 /// Keep the newest contiguous suffix of the UI window. A preview retains its
@@ -719,16 +697,11 @@ pub(crate) fn chat_timeline(
     const PREVIEW_BYTES: usize = 1024;
     let (first, newest) = crate::live::event_bounds(db, chat)?;
     let history = crate::live::history_token(db, chat, first)?;
-    let changes = input.changes.as_ref();
-    if changes.is_some_and(|cursor| cursor.history != history || cursor.revision > newest) {
-        return Err(Error::conflict(
-            "Timeline history changed; restart from the newest page.",
-        ));
-    }
-    if input
-        .snapshot
-        .as_ref()
-        .is_some_and(|cursor| cursor.history != history || cursor.revision > newest)
+    let changes = &input.changes;
+    if changes
+        .iter()
+        .chain(input.snapshot.iter())
+        .any(|cursor| cursor.history != history || cursor.revision > newest)
     {
         return Err(Error::conflict(
             "Timeline history changed; restart from the newest page.",
@@ -833,7 +806,9 @@ pub(crate) fn read_chat_event_content(
     let chat_id = args.chat_id.to_string();
     let id = chat_id.as_str();
     let data = if let Some(snapshot) = &args.timeline_snapshot {
-        if args.entry_id.as_deref() != Some(snapshot.id.as_str())
+        if args.entry_id.as_ref().is_some_and(|id| id != &snapshot.id)
+            || snapshot.id.is_empty()
+            || snapshot.id.chars().count() > 1024
             || args.event_id.is_some()
             || encoded_size(snapshot)? > RUN_PAGE_BYTES - 1024
         {
@@ -898,7 +873,11 @@ pub(crate) fn chunk_chat_content(
     let chunk = cairn_contracts::ChatContentOutput {
         chat_id,
         event_id: args.event_id,
-        entry_id: args.entry_id.clone(),
+        entry_id: args.entry_id.clone().or_else(|| {
+            args.timeline_snapshot
+                .as_ref()
+                .map(|snapshot| snapshot.id.clone())
+        }),
         encoding: "utf-8".into(),
         format: if args.table_index.is_some() {
             "csv"
@@ -1109,18 +1088,16 @@ mod run_scoped_browser_tests {
             .await
             .unwrap();
 
-        let run_a = crate::config::id();
-        let run_b = crate::config::id();
-        for run_id in [&run_a, &run_b] {
+        let create_chat = || async {
             let chat = s
                 .chat_create(json!({ "agentId": crate::config::MAIN_AGENT_ID }))
                 .await
                 .unwrap();
-            let _ = chat;
-            let _ = run_id;
-        }
-        let chats = s.store.read(|db| db.conversations()).await.unwrap();
-        let (chat_a, chat_b) = (chats[0].id.clone(), chats[1].id.clone());
+            chat["id"].as_str().unwrap().to_owned()
+        };
+        let chat_a = create_chat().await;
+        let chat_b = create_chat().await;
+
         for chat_id in [&chat_a, &chat_b] {
             s.chat_send(
                 chat_id,
@@ -1164,11 +1141,9 @@ mod run_scoped_browser_tests {
                 .unwrap()
         };
 
-        // Cross-run bearer on run_a's channel must be rejected with 401.
         let cross = run_scoped(&s, &chat_a, make_req(&tok_b)).await.unwrap_err();
         assert_eq!(cross.status, 401);
 
-        // Matching bearer on run_a's channel succeeds.
         let ok = run_scoped(&s, &chat_a, make_req(&tok_a)).await.unwrap();
         assert_eq!(ok.status(), axum::http::StatusCode::OK);
     }

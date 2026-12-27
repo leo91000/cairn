@@ -211,6 +211,17 @@ pub(super) enum Step {
     Done,
 }
 
+impl<'a> StepRecord<'a> {
+    fn completed(input: Option<&'a Json>, result: Option<&'a Json>) -> Self {
+        Self {
+            status: HookRuleStepStatus::Completed,
+            input,
+            result,
+            error: None,
+        }
+    }
+}
+
 /// Runs one action, then returns the slot so another rule can progress. Only a
 /// successful nonterminal action releases its lease; ambiguous effects never replay.
 pub(super) async fn run(s: &Arc<Service>, id: &str) -> Result<()> {
@@ -493,7 +504,8 @@ pub(super) fn guard(db: &Db<'_>, t: &Triggering) -> Result<bool> {
     let Some(row) = db.hook_rule(&t.rule_id)? else {
         return Ok(true);
     };
-    for number in [row.version, t.version] {
+    let pinned = (t.version != row.version).then_some(t.version);
+    for number in std::iter::once(row.version).chain(pinned) {
         let version = required(
             db.hook_rule_version(&t.rule_id, number)?,
             "Rule version not found",
@@ -795,7 +807,7 @@ pub(super) async fn step(s: &Arc<Service>, id: &str) -> Result<Step> {
             let go = s
                 .store
                 .transaction(move |db| {
-                    if db.hook_triggering(&triggering.id)?.is_none() || guard(db, &triggering)? {
+                    if guard(db, &triggering)? {
                         return Ok(None);
                     }
                     if prepared.tool_calls > validation::MAX_TOOL_CALLS {
@@ -904,14 +916,8 @@ pub(super) async fn step(s: &Arc<Service>, id: &str) -> Result<Step> {
                             return Ok(Step::Done);
                         }
                     }
-                    let completed = StepRecord {
-                        status: HookRuleStepStatus::Completed,
-                        input: None,
-                        result: kept,
-                        error: None,
-                    };
+                    let completed = StepRecord::completed(None, kept);
                     db.record_step(&prepared.id, position, &node, attempts, completed)?;
-                    prepared.cursor.steps.insert(node.id().to_owned(), result?);
                     prepared.pending = None;
                     db.save_hook_triggering(
                         &prepared,
@@ -931,7 +937,7 @@ pub(super) async fn step(s: &Arc<Service>, id: &str) -> Result<Step> {
             let name = name.clone();
             s.store
                 .transaction(move |db| {
-                    if db.hook_triggering(&triggering.id)?.is_none() || guard(db, &triggering)? {
+                    if guard(db, &triggering)? {
                         return Ok(Step::Done);
                     }
                     // An older builder version may still be running after conversion.
@@ -965,14 +971,8 @@ pub(super) async fn step(s: &Arc<Service>, id: &str) -> Result<Step> {
                          ON CONFLICT(rule_id,name) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
                     )?
                     .execute(params![row.id, name, input.to_string(), now()])?;
-                    let completed = StepRecord {
-                        status: HookRuleStepStatus::Completed,
-                        input: Some(&input),
-                        result: Some(&input),
-                        error: None,
-                    };
+                    let completed = StepRecord::completed(Some(&input), Some(&input));
                     db.record_step(&stored.id, position, &node, 1, completed)?;
-                    stored.cursor.steps.insert(node.id().to_owned(), input.clone());
                     db.save_hook_triggering(&stored, HookRuleTriggeringStatus::Running, None, None)?;
                     Ok(Step::Continue)
                 })
@@ -988,7 +988,7 @@ pub(super) async fn step(s: &Arc<Service>, id: &str) -> Result<Step> {
             };
             s.store
                 .transaction(move |db| {
-                    if db.hook_triggering(&triggering.id)?.is_none() || guard(db, &triggering)? {
+                    if guard(db, &triggering)? {
                         return Ok(Step::Done);
                     }
                     let waiting = waiting_count(db, &row.id, &triggering.id)?;
@@ -1010,14 +1010,8 @@ pub(super) async fn step(s: &Arc<Service>, id: &str) -> Result<Step> {
                     conversations::record_authors(db, &waiting)?;
                     let resumes = now() + (seconds * 1000.0) as i64;
                     let result = json!({ "resumesAt": resumes });
-                    let completed = StepRecord {
-                        status: HookRuleStepStatus::Completed,
-                        input: None,
-                        result: Some(&result),
-                        error: None,
-                    };
+                    let completed = StepRecord::completed(None, Some(&result));
                     db.record_step(&waiting.id, position, &node, 1, completed)?;
-                    waiting.cursor.steps.insert(node.id().to_owned(), result);
                     waiting.verify = true;
                     db.save_hook_triggering(
                         &waiting,
@@ -1155,7 +1149,7 @@ pub(super) async fn act(s: &Arc<Service>, acting: Act) -> Result<Step> {
     let (step, result) = s
         .store
         .transaction(move |db| {
-            if db.hook_triggering(&triggering.id)?.is_none() || guard(db, &triggering)? {
+            if guard(db, &triggering)? {
                 return Ok((Step::Done, None));
             }
             // Input can arrive for the earlier conversation during preparation.
@@ -1181,14 +1175,8 @@ pub(super) async fn act(s: &Arc<Service>, acting: Act) -> Result<Step> {
                 acting.actions += 1;
                 acting.cursor.skipped += 1;
                 let result = json!({ "started": false, "skipped": true });
-                let skipped = StepRecord {
-                    status: HookRuleStepStatus::Completed,
-                    input: Some(&input),
-                    result: Some(&result),
-                    error: None,
-                };
+                let skipped = StepRecord::completed(Some(&input), Some(&result));
                 db.record_step(&acting.id, position, &node, 1, skipped)?;
-                acting.cursor.steps.insert(node.id().to_owned(), result);
                 db.save_hook_triggering(&acting, HookRuleTriggeringStatus::Running, None, None)?;
                 return Ok((Step::Continue, None));
             }
@@ -1229,17 +1217,8 @@ pub(super) async fn act(s: &Arc<Service>, acting: Act) -> Result<Step> {
                     if meters {
                         conversations::record_conversation(db, &acting, position)?;
                     }
-                    let completed = StepRecord {
-                        status: HookRuleStepStatus::Completed,
-                        input: Some(&input),
-                        result: Some(&result),
-                        error: None,
-                    };
+                    let completed = StepRecord::completed(Some(&input), Some(&result));
                     db.record_step(&acting.id, position, &node, 1, completed)?;
-                    acting
-                        .cursor
-                        .steps
-                        .insert(node.id().to_owned(), result.clone());
                     db.save_hook_triggering(
                         &acting,
                         HookRuleTriggeringStatus::Running,
@@ -1296,15 +1275,6 @@ pub(super) fn details_visible(
     definition: &cairn_contracts::HookRuleDefinition,
     viewer: &super::super::Viewer,
 ) -> Result<bool> {
-    details_visible_for_agent(db, row, &definition.execution_agent_id.to_string(), viewer)
-}
-
-fn details_visible_for_agent(
-    db: &Db<'_>,
-    row: &RuleRow,
-    agent: &str,
-    viewer: &super::super::Viewer,
-) -> Result<bool> {
     let Some(account) = &viewer.account else {
         return Ok(true);
     };
@@ -1315,7 +1285,7 @@ fn details_visible_for_agent(
         account: account.clone(),
         owner: false,
     }
-    .uses_agent(db, agent)
+    .uses_agent(db, &definition.execution_agent_id.to_string())
 }
 
 /// Every member can read an active conversation (ADR-0075). The link is a
@@ -1556,19 +1526,19 @@ pub(crate) fn list(
         triggerings.push(entry);
     }
 
-    let without_effect: i64 =
+    let (without_effect, not_admitted): (i64, u32) =
         db.0.prepare_cached(
-            "SELECT coalesce(sum(count),0) FROM hook_rule_quiet_hours WHERE rule_id=? AND hour>=?",
+            "SELECT coalesce(sum(count),0),coalesce(sum(not_admitted),0) \
+             FROM hook_rule_quiet_hours WHERE rule_id=? AND hour>=?",
         )?
-        .query_row(params![rule, now() / 3_600_000 - 23], |row| row.get(0))?;
+        .query_row(params![rule, now() / 3_600_000 - 23], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
     Ok(cairn_contracts::ListHookRuleTriggeringsOutput {
         triggerings,
         without_effect: u32::try_from(without_effect).unwrap_or(u32::MAX),
         next_cursor,
-        not_admitted: Some(db.0.query_row(
-            "SELECT coalesce(sum(not_admitted),0) FROM hook_rule_quiet_hours WHERE rule_id=? AND hour>=?",
-            params![rule, now()/3_600_000 - 23], |row| row.get::<_, u32>(0),
-        )?),
+        not_admitted: Some(not_admitted),
     })
 }
 
@@ -1632,6 +1602,7 @@ pub(crate) fn runs(db: &Db<'_>, rule: &RuleRow, from: i64, to: i64) -> Result<Ru
 
     // Finished triggerings older than the newest ones kept are pruned. An older one that still
     // works or waits stays, so the oldest entry of all says nothing about them.
+    // The cutoff millisecond is inclusive because pruning breaks ties by ID.
     let (kept, oldest): (i64, Option<i64>) =
         db.0.prepare_cached(
             "SELECT count(*),min(created_at) FROM (SELECT created_at FROM hook_rule_triggerings \
@@ -1644,7 +1615,7 @@ pub(crate) fn runs(db: &Db<'_>, rule: &RuleRow, from: i64, to: i64) -> Result<Ru
     Ok(RunHistory {
         runs,
         latest,
-        truncated: kept >= super::KEPT && from < to && oldest.is_some_and(|oldest| oldest > from),
+        truncated: kept >= super::KEPT && from < to && oldest.is_some_and(|oldest| oldest >= from),
     })
 }
 

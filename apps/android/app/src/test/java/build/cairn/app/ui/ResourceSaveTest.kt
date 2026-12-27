@@ -2,9 +2,8 @@ package build.cairn.app.ui
 
 import android.app.Application
 import androidx.test.core.app.ApplicationProvider
-import androidx.work.Configuration
-import androidx.work.testing.SynchronousExecutor
 import androidx.work.testing.WorkManagerTestInitHelper
+import build.cairn.app.initializeSynchronousWorkManager
 import org.junit.After
 import org.junit.Before
 import org.junit.runner.RunWith
@@ -16,10 +15,7 @@ import org.robolectric.annotation.Config
 class ResourceSaveTest : ResourceSaveCases() {
     @Before
     fun initializeWork() {
-        WorkManagerTestInitHelper.initializeTestWorkManager(
-            ApplicationProvider.getApplicationContext<Application>(),
-            Configuration.Builder().setExecutor(SynchronousExecutor()).build(),
-        )
+        initializeSynchronousWorkManager(ApplicationProvider.getApplicationContext<Application>())
     }
 
     @After

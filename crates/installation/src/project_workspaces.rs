@@ -175,6 +175,12 @@ impl Projects {
     }
 }
 
+fn import_timeout() -> Error {
+    Error::gateway_timeout(
+        "Project transfer or import timed out. Retry open_project; a completed import will be reused.",
+    )
+}
+
 /// Asks the run's VM to import the prepared project seed.
 async fn import(
     s: &Service,
@@ -202,9 +208,7 @@ async fn import(
         .await
         .map_err(|error| {
             if error.is_timeout() {
-                Error::gateway_timeout(
-                    "Project transfer or import timed out. Retry open_project; a completed import will be reused.",
-                )
+                import_timeout()
             } else {
                 Error::unavailable(
                     "Project transfer was interrupted. Retry open_project; a completed import will be reused.",
@@ -214,9 +218,7 @@ async fn import(
     authorization.recheck().await?;
     if !response.status().is_success() {
         if response.status() == reqwest::StatusCode::GATEWAY_TIMEOUT {
-            return Err(Error::gateway_timeout(
-                "Project transfer or import timed out. Retry open_project; a completed import will be reused.",
-            ));
+            return Err(import_timeout());
         }
         return Err(Error::unavailable(
             "The execution node could not import this project. Retry open_project.",
@@ -224,9 +226,7 @@ async fn import(
     }
     let response: Value = response.json().await.map_err(|error| {
         if error.is_timeout() {
-            Error::gateway_timeout(
-                "Project transfer or import timed out. Retry open_project; a completed import will be reused.",
-            )
+            import_timeout()
         } else {
             Error::internal(error)
         }
@@ -561,13 +561,11 @@ mod tests {
             }
         }));
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let config = serde_json::from_value(json!({
-            "dataDir": root.path().join("data"), "home": root.path().join("home"),
-            "workspaceRoots": [root.path()], "publicUrl": "http://localhost:4310",
-            "host": "127.0.0.1", "port": 0, "codexBin": "unused", "concurrency": 1,
-            "logger": false, "workerEnabled": false, "runnerUrl": format!("http://{address}"),
-        }))
-        .unwrap();
+        let config = crate::config::Config {
+            codex_bin: "unused".into(),
+            runner_url: format!("http://{address}"),
+            ..crate::common::config(root.path())
+        };
         let s = Service::new(config).await.unwrap();
         let live = Arc::new(AtomicBool::new(true));
         let entered = Arc::new(tokio::sync::Notify::new());

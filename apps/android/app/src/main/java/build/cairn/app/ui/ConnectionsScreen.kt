@@ -191,6 +191,17 @@ fun ConnectionsScreen(
     // Services.
     var catalog by remember { mutableStateOf<PluginCatalog?>(null) }
     var catalogFailed by remember { mutableStateOf(false) }
+    val display =
+        pluginAgentDisplay(
+            vm,
+            state,
+            kind.shows(ConnectionKind.Services) &&
+                catalog?.connections.orEmpty().any { connection ->
+                    catalog?.packages.orEmpty().any {
+                        it.id == connection.pluginId && it.manifest?.agentAccess != null
+                    }
+                },
+        )
     Poll("plugins", 10_000) {
         try {
             catalog = vm.api.listPluginPackages(ListPluginPackagesInput())
@@ -234,7 +245,7 @@ fun ConnectionsScreen(
         }
 
     // A conversation may run on another coding agent than its agent's own.
-    val chats = LocalFilSnapshot.current?.conversations?.state?.chats
+    val chats = LocalFilSnapshot.current?.state?.chats
     val awaited = remember(chats) { awaitedProviders(chats.orEmpty()) }
 
     val accounts = view?.accounts.orEmpty()
@@ -323,7 +334,7 @@ fun ConnectionsScreen(
                     ?.packages
                     .orEmpty()
                     .filter { kind.shows(ConnectionKind.Services) && it.matches(text) }
-                    .map { it to it.summary(catalog?.connections.orEmpty()) }
+                    .map { it to it.summary(catalog?.connections.orEmpty(), display) }
                     .partition { it.second.needsOwner() }
             val mcps =
                 state.mcps

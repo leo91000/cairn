@@ -13,7 +13,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
@@ -63,7 +62,7 @@ internal fun SettingsScreen(
         RowDivider()
         AppearanceRow(vm)
         RowDivider()
-        SettingLink(
+        SpaceRow(
             "Mises à jour et diagnostic",
             "Version ${BuildConfig.VERSION_NAME}",
             CairnIcons.DeviceUpdate,
@@ -93,10 +92,6 @@ internal fun SettingsScreen(
             vm.perform { logout() }
         }
 }
-
-@Composable
-private fun SettingLink(title: String, subtitle: String, icon: ImageVector, open: () -> Unit) =
-    SignalRow(title, subtitle, leading = { RowMark(icon) }, onClick = open)
 
 @Composable
 private fun AccountRows(
@@ -207,7 +202,7 @@ private fun AppearanceRow(vm: CairnViewModel) {
 @Composable
 private fun InstallationRows(state: Workspace, navigate: (String) -> Unit) {
     SignalSection("Installation")
-    SettingLink(
+    SpaceRow(
         "Agents de code",
         "Valeurs par défaut et Mode Plan",
         CairnIcons.Code,
@@ -215,7 +210,7 @@ private fun InstallationRows(state: Workspace, navigate: (String) -> Unit) {
         navigate("settings/coding-agents")
     }
     RowDivider()
-    SettingLink(
+    SpaceRow(
         "Stockage et nettoyage",
         "Limite par tâche, environnements inactifs",
         CairnIcons.Hourglass,
@@ -224,7 +219,7 @@ private fun InstallationRows(state: Workspace, navigate: (String) -> Unit) {
     }
     if (hasWebAddress(state)) {
         RowDivider()
-        SettingLink(
+        SpaceRow(
             "Adresse web",
             "Sous-domaine de l’installation",
             CairnIcons.External,
@@ -233,12 +228,12 @@ private fun InstallationRows(state: Workspace, navigate: (String) -> Unit) {
         }
     }
     RowDivider()
-    SettingLink("Serveur", "Version, adresse et dossiers", CairnIcons.Server) {
+    SpaceRow("Serveur", "Version, adresse et dossiers", CairnIcons.Server) {
         navigate("settings/server")
     }
 
     SignalSection("Accès")
-    SettingLink(
+    SpaceRow(
         "Assistants et jetons",
         "Autoriser un assistant, créer un jeton",
         CairnIcons.Key,
@@ -246,7 +241,7 @@ private fun InstallationRows(state: Workspace, navigate: (String) -> Unit) {
         navigate("settings/access")
     }
     RowDivider()
-    SettingLink("Journal d’audit", "Ce qui a été fait, et quand", CairnIcons.Log) {
+    SpaceRow("Journal d’audit", "Ce qui a été fait, et quand", CairnIcons.Log) {
         navigate("settings/audit")
     }
 }

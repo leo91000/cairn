@@ -210,7 +210,7 @@ async fn unlisted_conversation_links_expire_revoke_and_include_private_files() {
             StatusCode::BAD_REQUEST
         );
     }
-    relay.stop.cancel();
+    relay.close().await;
 }
 
 #[tokio::test]
@@ -235,7 +235,7 @@ async fn deleting_a_conversation_revokes_its_link_and_files() {
                 .contains("noindex")
         );
     }
-    relay.stop.cancel();
+    relay.close().await;
 }
 
 #[tokio::test]
@@ -276,14 +276,10 @@ async fn public_mcp_sharing_requires_manage_scope_and_matches_the_apps() {
                     .contains("manage scope"),
                 "{response}"
             );
-            assert!(
-                change(&relay, &chat, reqwest::Method::GET, json!({}))
-                    .await
-                    .json::<Value>()
-                    .await
-                    .unwrap()["publicUrl"]
-                    .is_null()
-            );
+            let response = change(&relay, &chat, reqwest::Method::GET, json!({})).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let inactive: Value = response.json().await.unwrap();
+            assert_eq!(inactive.get("publicUrl"), Some(&Value::Null));
             continue;
         }
         assert_ne!(response["result"]["isError"], true, "{response}");
@@ -301,7 +297,7 @@ async fn public_mcp_sharing_requires_manage_scope_and_matches_the_apps() {
             .expect_status(StatusCode::OK)
             .await;
     }
-    relay.stop.cancel();
+    relay.close().await;
 }
 
 #[tokio::test]
@@ -388,5 +384,5 @@ async fn oversized_replies_remain_readable_in_bounded_utf8_sections() {
         .get(part)
         .expect_status(StatusCode::BAD_REQUEST)
         .await;
-    relay.stop.cancel();
+    relay.close().await;
 }

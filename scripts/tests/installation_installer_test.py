@@ -13,6 +13,17 @@ from supervisor_fixture import write_supervisors
 REPO = Path(__file__).resolve().parents[2]
 
 
+def run_supervisor(root, *, installation=None, binaries=None, claim_code='a' * 64):
+    env = {**os.environ, 'CAIRN_INSTALLATION_ROOT': str(installation or root)}
+    if binaries is not None:
+        env['PATH'] = str(binaries) + os.pathsep + env['PATH']
+
+    return subprocess.run(
+        ['python3', str(write_supervisors(root)[0]),
+         'https://cairn.example.test', '--claim-code', claim_code],
+        env=env, capture_output=True, text=True)
+
+
 class Installer(unittest.TestCase):
     def test_truncated_download_never_starts_the_installer(self):
         script = (REPO / 'deploy/installations/install.sh').read_text()
@@ -42,11 +53,7 @@ if 'up' in sys.argv:
                 'origin': 'https://cairn.example.test',
                 'image': 'ghcr.io/leo91000/cairn@sha256:' + '1' * 64,
             }))
-            result = subprocess.run(
-                ['python3', str(write_supervisors(Path(directory))[0]),
-                 'https://cairn.example.test', '--claim-code', 'a' * 64],
-                env={**os.environ, 'PATH': str(binaries) + ':' + os.environ['PATH'],
-                     'CAIRN_INSTALLATION_ROOT': directory}, capture_output=True, text=True)
+            result = run_supervisor(root, binaries=binaries)
             self.assertNotEqual(result.returncode, 0)
             self.assertTrue((root / 'cleaned').exists())
             self.assertFalse((root / 'claim.env').exists())
@@ -65,11 +72,7 @@ if 'up' in sys.argv:
                 'origin': 'https://cairn.example.test',
                 'image': 'ghcr.io/leo91000/cairn@sha256:' + '1' * 64,
             }))
-            result = subprocess.run(
-                ['python3', str(write_supervisors(Path(directory))[0]),
-                 'https://cairn.example.test', '--claim-code', 'a' * 64],
-                env={**os.environ, 'PATH': str(binaries) + ':' + os.environ['PATH'],
-                     'CAIRN_INSTALLATION_ROOT': str(installation)}, capture_output=True, text=True)
+            result = run_supervisor(root, installation=installation, binaries=binaries)
             self.assertNotEqual(result.returncode, 0)
             self.assertFalse((installation / 'claim.env').exists())
             self.assertNotIn('a' * 64, result.stdout + result.stderr)
@@ -80,11 +83,7 @@ if 'up' in sys.argv:
             identity = root / 'data/installation-relay/identity.json'
             identity.parent.mkdir(parents=True)
             identity.touch(mode=0o600)
-            result = subprocess.run(
-                ['python3', str(write_supervisors(Path(directory))[0]),
-                 'https://cairn.example.test', '--claim-code', 'a' * 64],
-                env={**os.environ, 'CAIRN_INSTALLATION_ROOT': directory},
-                capture_output=True, text=True)
+            result = run_supervisor(root)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn('incomplete', result.stderr)
             self.assertIn('Restore', result.stderr)
@@ -93,11 +92,7 @@ if 'up' in sys.argv:
 
     def test_invalid_claim_code_has_an_actionable_message(self):
         with tempfile.TemporaryDirectory() as directory:
-            result = subprocess.run(
-                ['python3', str(write_supervisors(Path(directory))[0]),
-                 'https://cairn.example.test', '--claim-code', 'invalid'],
-                env={**os.environ, 'CAIRN_INSTALLATION_ROOT': directory},
-                capture_output=True, text=True)
+            result = run_supervisor(Path(directory), claim_code='invalid')
             self.assertNotEqual(result.returncode, 0)
             self.assertIn('Copy a new command', result.stderr)
             self.assertNotIn('invalid', result.stderr)
@@ -143,8 +138,6 @@ if 'up' in args:
         assert claim['CAIRN_INSTALLATION_CLAIM_CODE'] == 'a' * 64
         identity.touch(mode=0o600)
         identity.write_text(json.dumps({'origin': os.environ['FIXTURE_BEACON_ORIGIN'], 'installationId': '00000000-0000-4000-8000-000000000001', 'token': 'fixture-only'}))
-if 'exec' in args:
-    sys.exit(0)
 """)
             docker.chmod(0o755)
             server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Beacon)

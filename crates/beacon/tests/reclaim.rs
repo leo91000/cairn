@@ -10,16 +10,7 @@ use std::time::Duration;
 #[tokio::test]
 async fn detach_revokes_the_tunnel_and_keeps_installation_data() {
     let relay = RelayedInstallation::new(axum::Router::new()).await;
-    let response = relay
-        .app
-        .client
-        .post(format!("{}/chats", relay.base))
-        .header("origin", &relay.app.url)
-        .header("cookie", &relay.cookie)
-        .header("x-csrf-token", relay.session["csrf"].as_str().unwrap())
-        .json(&json!({}))
-        .expect_status(StatusCode::OK)
-        .await;
+    let response = relay.create_chat().await;
     let chat: Value = response.json().await.unwrap();
     let id = relay.session["installations"][0]["id"].as_str().unwrap();
     let endpoint = format!("{}/api/installations/{id}/detach", relay.app.url);

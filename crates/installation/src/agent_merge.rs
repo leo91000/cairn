@@ -278,14 +278,9 @@ mod tests {
     #[tokio::test]
     async fn a_prepared_edit_cannot_recreate_an_agent_removed_before_its_commit() {
         let root = tempfile::tempdir().unwrap();
-        let s = Service::new(crate::config::Config {
-            codex_bin: "codex".into(),
-            claude_bin: "claude".into(),
-            opencode_bin: "opencode".into(),
-            ..crate::config::Config::for_test(root.path())
-        })
-        .await
-        .unwrap();
+        let s = Service::new(crate::common::config(root.path()))
+            .await
+            .unwrap();
         let source = s
             .agent_fixture(json!({ "name": "Source" }), None)
             .await

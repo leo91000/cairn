@@ -34,7 +34,7 @@ import build.cairn.app.data.Skill
 // Mirrors `skills::mentions` on the server: `$name` after a boundary, outside code.
 private val mentionPattern = Regex("""(?<![\w$\\])\$([a-z0-9][a-z0-9-]{0,63})(?![\w-])""")
 private val codePattern = Regex("""```[\s\S]*?```|`[^`\n]*`""")
-private val typingPattern = Regex("""(?<![\w$\\])\$([a-z0-9-]*)$""")
+private val typingPattern = Regex("""(?<![\w$\\])\$([a-z0-9-]*)\z""")
 
 data class SkillOption(
     val name: String,
@@ -78,7 +78,7 @@ fun mentionAt(text: String, caret: Int): SkillMention? {
     val rest = Regex("^[a-z0-9-]*").find(text.substring(cursor))!!.value
     val next = text.getOrNull(cursor + rest.length)
     if (next != null && (next.isLetterOrDigit() || next == '_' || next == '$')) return null
-    return SkillMention(cursor - match.value.length, cursor + rest.length, match.groupValues[1])
+    return SkillMention(match.range.first, cursor + rest.length, match.groupValues[1])
 }
 
 private fun rank(skill: SkillOption, query: String): Int {

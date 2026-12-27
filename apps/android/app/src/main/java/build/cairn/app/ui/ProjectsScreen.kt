@@ -12,7 +12,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
@@ -439,7 +438,7 @@ private fun ProjectRepository(
     navigate: (String) -> Unit,
     edit: () -> Unit,
 ) {
-    val context = LocalContext.current
+    val openLink = rememberExternalLinkOpener()
     Column(Modifier.widthIn(max = 760.dp).fillMaxWidth().padding(horizontal = 20.dp)) {
         SignalSection("Dépôt")
         if (project.description.isNotBlank()) Note(project.description)
@@ -460,8 +459,8 @@ private fun ProjectRepository(
                 if (project.origin.startsWith("https://"))
                     TextButton(
                         onClick = {
-                            browse(context, project.origin)
-                            Analytics.track("project_repository_opened")
+                            if (openLink(project.origin))
+                                Analytics.track("project_repository_opened")
                         }
                     ) {
                         Text("Ouvrir")
@@ -713,8 +712,14 @@ internal fun ProjectEditor(
                 }
             }
         }
-        Field("Nom", form.name, { form = form.copy(name = it) })
-        Field("Description", form.description, { form = form.copy(description = it) }, 3)
+        Field("Nom", form.name, { form = form.copy(name = it) }, enabled = !state.busy)
+        Field(
+            "Description",
+            form.description,
+            { form = form.copy(description = it) },
+            lines = 3,
+            enabled = !state.busy,
+        )
         if (!importing) {
             Choice(
                 "Démarrer depuis",
@@ -723,6 +728,7 @@ internal fun ProjectEditor(
                     "remote" to "Dernière branche distante",
                     "local" to "Instantané de la branche locale",
                 ),
+                enabled = !state.busy,
                 help =
                     "Dernière branche distante : une copie fraîche de la branche distante ; les fichiers locaux restent intacts.\n\nInstantané de la branche locale : utilise les fichiers commités de la branche locale.",
             ) {
@@ -732,6 +738,7 @@ internal fun ProjectEditor(
                 "Chemin sur le serveur",
                 form.path,
                 { form = form.copy(path = it) },
+                enabled = !state.busy,
                 keyboardOptions = InputKeyboards.Literal,
             )
         }
@@ -742,6 +749,7 @@ internal fun ProjectEditor(
                 baseBranch = it
                 saveError = null
             },
+            enabled = !state.busy,
             keyboardOptions = InputKeyboards.Literal,
         )
     }

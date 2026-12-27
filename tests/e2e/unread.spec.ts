@@ -8,6 +8,7 @@ import {
   expectSingleScroll,
   isolatedWorkspaceTest,
   test,
+  unreadOf,
   useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
@@ -18,7 +19,7 @@ import { startConversation } from './schedule-fixture'
 async function seed(workspace: Workspace) {
   await workspace.api('/api/chats')
   const agent = workspace.service.agent({ name: 'Writer' })
-  const { chat: notes, execution: done } = await startConversation(workspace, 'Weekly release notes', 'Summarize what shipped this week.', agent.id)
+  const { chat: notes } = await startConversation(workspace, 'Weekly release notes', 'Summarize what shipped this week.', agent.id)
   const { chat: failedChat } = await startConversation(workspace, 'Nightly security audit', 'Audit dependencies. fixture:fail', agent.id)
   await expect.poll(() => workspace.service.chats.detail(notes.id).execution?.status, { timeout: 30000 }).toBe('succeeded')
   await expect.poll(() => workspace.service.chats.detail(failedChat.id).execution?.status, { timeout: 30000 }).toBe('failed')
@@ -28,10 +29,21 @@ async function seed(workspace: Workspace) {
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).status, { timeout: 30000 }).toBe('succeeded')
   return {
     chat,
-    done,
     failedChat,
     notes,
   }
+}
+
+async function holdConversationStream(page: Page, slug: string) {
+  const stream = `**/api/chats/${slug}/stream*`
+  const started = Promise.withResolvers<void>()
+  const held = Promise.withResolvers<void>()
+  await page.route(stream, async (route) => {
+    started.resolve()
+    await held.promise
+    await route.continue()
+  })
+  return { stream, started: started.promise, release: held.resolve }
 }
 
 async function capture(page: Page, testInfo: TestInfo, name: string) {
@@ -41,15 +53,12 @@ async function capture(page: Page, testInfo: TestInfo, name: string) {
   await page.screenshot({ path: testInfo.outputPath(`${name}.png`) })
 }
 
-const unreadOf = async (workspace: Workspace, id: string) => (await workspace.api('/api/chats')).find((chat: { id: string }) => chat.id === id)?.unread
-
 isolatedWorkspaceTest('Mark as read has a visible keyboard outline on an unread highlighted row', async ({ page, workspace }) => {
   await page.setViewportSize({ width: 1440, height: 844 })
   const { notes } = await seed(workspace)
   await expect.poll(() => unreadOf(workspace, notes.id)).toBe(true)
   await useRelayForHttpMocks(page)
-  await page.goto(workspacePath('/'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/')
 
   const row = filList(page).locator(`[data-fil-key="chat:${notes.id}"]`)
   await expect(row).toHaveAttribute('data-unread', '')
@@ -68,8 +77,7 @@ isolatedWorkspaceTest('E on the Rules link never acknowledges a previously focus
   await page.setViewportSize({ width: 1440, height: 800 })
   const { chat } = await seed(workspace)
   await useRelayForHttpMocks(page)
-  await page.goto(workspacePath('/'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/')
   const row = filList(page).locator(`[data-fil-key="chat:${chat.id}"]`)
   await expect(row).toHaveAttribute('data-unread', '')
   await row.getByRole('button', { name: /^Open “/ }).focus()
@@ -103,17 +111,9 @@ isolatedWorkspaceTest('E on workspace Search or blank sidebar space leaves an op
   await expect.poll(() => workspace.service.chats.detail(chat.id).execution?.status, { timeout: 30000 }).toBe('succeeded')
   await page.setViewportSize({ width: 1440, height: 800 })
   await useRelayForHttpMocks(page)
-  await page.goto(workspacePath('/'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/')
 
-  const stream = `**/api/chats/${chat.slug}/stream*`
-  const started = Promise.withResolvers<void>()
-  const held = Promise.withResolvers<void>()
-  await page.route(stream, async (route) => {
-    started.resolve()
-    await held.promise
-    await route.continue()
-  })
+  const { started, release } = await holdConversationStream(page, chat.slug)
   const readRequests: string[] = []
   page.on('request', (request) => {
     if (request.method() === 'POST' && new URL(request.url()).pathname.endsWith('/api/reads'))
@@ -125,7 +125,7 @@ isolatedWorkspaceTest('E on workspace Search or blank sidebar space leaves an op
     await expect(row).toHaveAttribute('data-unread', '')
     await row.getByRole('button', { name: /^Open “/ }).click()
     await expect(page).toHaveURL(workspacePath(`/chats/${chat.slug}`))
-    await started.promise
+    await started
 
     const search = page.getByRole('button', { name: 'Search workspace', exact: true })
     await search.focus()
@@ -151,7 +151,7 @@ isolatedWorkspaceTest('E on workspace Search or blank sidebar space leaves an op
     expect(readRequests).toHaveLength(1)
   }
   finally {
-    held.resolve()
+    release()
   }
 })
 
@@ -163,8 +163,7 @@ isolatedWorkspaceTest('a live update keeps the focused Unread row visible in a s
   await expect.poll(() => workspace.service.chats.detail(chat.id).execution?.status, { timeout: 30000 }).toBe('succeeded')
   await page.setViewportSize({ width: 720, height: 320 })
   await page.emulateMedia({ reducedMotion: 'reduce' })
-  await page.goto(workspacePath('/'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/')
 
   const unread = filList(page).getByRole('region', { name: 'Unread', exact: true })
   await expect(unread.locator('[data-fil-key]')).toHaveCount(1)
@@ -195,13 +194,12 @@ test('Fil sections acknowledge results and errors on desktop and phone', async (
   const { chat, notes } = await seed(workspace)
   await useRelayForHttpMocks(page)
   await page.emulateMedia({ colorScheme: 'dark' })
-  await page.goto(workspacePath('/'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/')
   const inbox = filList(page)
   const conversation = inbox.getByRole('region', { name: 'Unread', exact: true }).locator(`[data-fil-key="chat:${chat.id}"]`)
   await expect(conversation).toHaveAttribute('data-unread', '')
   await expect(conversation.getByRole('img', { name: 'Unread' })).toBeVisible()
-  await expect(page.locator('.fil-preview')).toHaveCount(0)
+  await expect(page.getByRole('tooltip')).toHaveCount(0)
   await expect(inbox.getByText('Nightly security audit', { exact: true })).toBeVisible()
   await expect(inbox.locator('[data-unread]')).toHaveCount(3)
   await expectSingleScroll(page)
@@ -214,16 +212,7 @@ test('Fil sections acknowledge results and errors on desktop and phone', async (
   await capture(page, testInfo, 'compact-fil-mobile')
   await page.setViewportSize({ width: 1440, height: 900 })
 
-  let release!: () => void
-  let requested!: () => void
-  const held = new Promise<void>(resolve => release = resolve)
-  const started = new Promise<void>(resolve => requested = resolve)
-  const streamRoute = `**/api/chats/${chat.slug}/stream*`
-  await page.route(streamRoute, async (route) => {
-    requested()
-    await held
-    await route.continue()
-  })
+  const { stream, started, release } = await holdConversationStream(page, chat.slug)
   try {
     await conversation.getByRole('button', { name: /^Open “/ }).click()
     await started
@@ -233,7 +222,7 @@ test('Fil sections acknowledge results and errors on desktop and phone', async (
   }
   finally {
     release()
-    await page.unroute(streamRoute)
+    await page.unroute(stream)
   }
 
   // Read, it leaves Unread for Recent, still listed while it is open.
@@ -261,8 +250,7 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 
     test.setTimeout(150000)
     const { chat } = await seed(workspace)
     await page.setViewportSize(viewport)
-    await page.goto(workspacePath('/'))
-    await authenticateWorkspace(page)
+    await authenticateWorkspace(page, '/')
     const row = page.locator(`[data-fil-key="chat:${chat.id}"]`)
     await expect(row).toHaveAttribute('data-unread', '')
     const check = row.getByRole('button', { name: /^Mark “.*” as read$/ })
@@ -291,8 +279,7 @@ test.describe('native touch search selection', () => {
     const finished = await workspace.api('/api/chats', 'POST', {})
     await workspace.api(`/api/chats/${finished.id}/messages`, 'POST', { id: randomUUID(), text: 'Native touch finished result' })
     await expect.poll(() => workspace.service.chats.detail(finished.id).execution?.status).toBe('succeeded')
-    await page.goto(workspacePath('/chats'))
-    await authenticateWorkspace(page)
+    await authenticateWorkspace(page, '/chats')
     const composer = page.getByRole('textbox', { name: 'Message', exact: true })
     await composer.fill('Keep the touch draft until selection')
     await showWholeFil(page)
@@ -335,8 +322,7 @@ test.describe('native touch search selection', () => {
 isolatedWorkspaceTest('filtered Mark read acknowledges only visible matching unread conversations', async ({ page, workspace }) => {
   test.setTimeout(120000)
   const { chat, notes } = await seed(workspace)
-  await page.goto(workspacePath('/'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/')
   const inbox = filList(page)
   const unreadSection = inbox.getByRole('region', { name: 'Unread', exact: true })
   await expect(unreadSection.locator(`[data-fil-key="chat:${chat.id}"]`)).toBeVisible()
@@ -382,8 +368,7 @@ isolatedWorkspaceTest('Fil section and header actions keep focus at the 640 px b
   const { chat: working } = await startConversation(workspace, 'Working focus fixture', 'Follow the build. fixture:chat-hang', agent.id)
   await expect.poll(() => workspace.service.chats.detail(working.id).execution?.status, { timeout: 30000 }).toBe('running')
   await page.setViewportSize({ width: 641, height: 844 })
-  await page.goto(workspacePath('/'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/')
 
   const unread = filList(page).getByRole('region', { name: 'Unread', exact: true })
   const filter = page.getByRole('button', { name: 'Filter the Fil', exact: true })
@@ -416,8 +401,7 @@ isolatedWorkspaceTest('E acknowledges the focused Fil row after Tab and stays di
     await workspace.api(`/api/chats/${extra.id}`, 'PUT', { title: `Extra recent ${index + 1}`, revision: extra.revision })
   }
 
-  await page.goto(workspacePath('/'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/')
   const inbox = filList(page)
   const unreadSection = inbox.getByRole('region', { name: 'Unread', exact: true })
   const firstRow = unreadSection.locator(`[data-fil-key="chat:${chat.id}"]`)
@@ -444,25 +428,24 @@ isolatedWorkspaceTest('E acknowledges the focused Fil row after Tab and stays di
   await notesUnreadMore.focus()
   await expect(notesUnreadMore).toBeFocused()
   const observedNotes = (await workspace.api('/api/chats')).find((entry: { id: string }) => entry.id === notes.id)
-  await workspace.api('/api/snoozes', 'POST', {
-    chatId: notes.id,
-    action: { kind: 'snooze', finishedAt: observedNotes.readAt ?? observedNotes.updatedAt, until: Date.now() + 60000 },
-  })
   const notesWaitingMore = inbox.getByRole('region', { name: 'Waiting', exact: true }).locator(`[data-fil-key="chat:${notes.id}"]`).getByRole('button', { name: /^More actions for “/ })
-  await expect(notesWaitingMore).toBeFocused()
-  await workspace.api('/api/snoozes', 'POST', { chatId: notes.id, action: { kind: 'restore' } })
-  await expect(notesUnreadMore).toBeFocused()
+
+  async function snoozeAndRestoreNotes() {
+    await workspace.api('/api/snoozes', 'POST', {
+      chatId: notes.id,
+      action: { kind: 'snooze', finishedAt: observedNotes.readAt ?? observedNotes.updatedAt, until: Date.now() + 60000 },
+    })
+    await expect(notesWaitingMore).toBeFocused()
+    await workspace.api('/api/snoozes', 'POST', { chatId: notes.id, action: { kind: 'restore' } })
+    await expect(notesUnreadMore).toBeFocused()
+  }
+
+  await snoozeAndRestoreNotes()
 
   // Opening a row's More actions menu and letting another tab regroup that row keeps keyboard focus inside the Fil.
   await notesUnreadMore.click()
   await expect(page.getByRole('menuitem', { name: 'Mark as read', exact: true })).toBeFocused()
-  await workspace.api('/api/snoozes', 'POST', {
-    chatId: notes.id,
-    action: { kind: 'snooze', finishedAt: observedNotes.readAt ?? observedNotes.updatedAt, until: Date.now() + 60000 },
-  })
-  await expect(notesWaitingMore).toBeFocused()
-  await workspace.api('/api/snoozes', 'POST', { chatId: notes.id, action: { kind: 'restore' } })
-  await expect(notesUnreadMore).toBeFocused()
+  await snoozeAndRestoreNotes()
 
   // Resizing across 640 px in either direction preserves focus on a Fil conversation row.
   const desktopNotesOpen = page.locator(`aside[aria-label="Sidebar"] [data-fil-key="chat:${notes.id}"]`).getByRole('button', { name: /^Open “/ })

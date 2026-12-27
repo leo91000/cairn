@@ -229,9 +229,7 @@ impl Worker {
     ) -> Result<()> {
         let QueuedRun { state, run, turn } = queued;
         let run_id = state.chat_id.clone();
-        if state.status != RunStatus::Queued
-            || locked_projects(s, &run).any(|project| pass.projects.contains(&project))
-        {
+        if locked_projects(s, &run).any(|project| pass.projects.contains(&project)) {
             return Ok(());
         }
 
@@ -768,7 +766,7 @@ async fn report_account_wait(
         .then_some(provider);
     let patch = crate::runs::RunChanges {
         account_wait_reason: Some(Some((error.message).to_owned())),
-        account_required: Some(serde_json::from_value(serde_json::json!(required))?),
+        account_required: Some(required.map(Into::into)),
         ..Default::default()
     };
     let message = error.message.clone();
@@ -1644,20 +1642,10 @@ async fn recover(s: &Service, run: &Value) -> Result<bool> {
         saved.process = None;
     }
     if recovery_deadline.is_some() {
-        let expected = if fenced.is_ok() {
-            expected_fenced.as_ref()
-        } else {
-            expected_checkpoint.as_ref()
-        };
-        recovery_deadline = refresh_recovery_pause(s, run_id, expected).await?;
+        recovery_deadline = refresh_recovery_pause(s, run_id, expected_fenced.as_ref()).await?;
     }
     if let Some(deadline) = recovery_deadline {
-        let expected = if fenced.is_ok() {
-            expected_fenced.as_ref()
-        } else {
-            expected_checkpoint.as_ref()
-        };
-        update_if_same_execution(s, run_id, expected, move |_, _, current| {
+        update_if_same_execution(s, run_id, expected_fenced.as_ref(), move |_, _, current| {
             current.remaining_ms = Some(Some(deadline.saturating_sub(now()).max(0)));
             Ok(true)
         })
@@ -2223,7 +2211,6 @@ fn finish_recovery_in(
                 error: Some(None),
                 retry: Some(None),
                 summary: Some((summary).to_owned()),
-                boundary: Some(json!({})),
                 ..Default::default()
             };
             // A compaction completed during restart preserves the preceding reply.
@@ -2317,57 +2304,49 @@ fn finish_recovery_in(
             db.change_run(id, settlement_changes(&settled))?;
             return Ok(false);
         }
-    }
-    if let Some(saved) = checkpoint
-        && saved.confirmed_codex_quota()
-    {
-        // The fence has retired the old attempt. Its successful Close must
-        // never look like the replacement provider exited without a result.
-        let mut next = saved.clone();
-        next.turn_pending = Some(true);
-        next.terminal_code = Some(None);
-        next.provider_failed = None;
-        next.provider_failure_attempt = None;
-        next.controller_turn_id = None;
-        next.turn_failure_confirmed = None;
-        next.held_environment = None;
-        if next.native_history.is_some() {
-            if let Some(super::checkpoint::NativeResume::Dispatched { deadline }) =
-                next.native_resume
-            {
-                if next.native_steering_ready == Some(true) {
-                    next.acknowledge_native_input();
+
+        if checkpoint.confirmed_codex_quota() {
+            // The fence has retired the old attempt. Its successful Close must
+            // never look like the replacement provider exited without a result.
+            let mut next = checkpoint.clone();
+            next.turn_pending = Some(true);
+            next.terminal_code = Some(None);
+            next.provider_failed = None;
+            next.provider_failure_attempt = None;
+            next.controller_turn_id = None;
+            next.turn_failure_confirmed = None;
+            next.held_environment = None;
+            if next.native_history.is_some() {
+                if let Some(super::checkpoint::NativeResume::Dispatched { deadline }) =
+                    next.native_resume
+                {
+                    if next.native_steering_ready == Some(true) {
+                        next.acknowledge_native_input();
+                    }
+                    next.native_resume = deadline
+                        .map(|deadline| super::checkpoint::NativeResume::Preparing { deadline });
                 }
-                next.native_resume = deadline
-                    .map(|deadline| super::checkpoint::NativeResume::Preparing { deadline });
+            } else {
+                next.native_resume = None;
+                next.native_resume_quota_required = None;
             }
-        } else {
-            next.native_resume = None;
-            next.native_resume_quota_required = None;
+            next.native_recovery_turn = None;
+            next.native_steering_ready = None;
+            next.last_error = None;
+            next.store_in(db, id)?;
+        } else if checkpoint.managed()
+            && checkpoint.start_rejected != Some(true)
+            && checkpoint.runner_id().is_some()
+            && checkpoint.turn_pending != Some(true)
+            && !checkpoint.preparing_paused_native_input(&record.boundary)
+            && !checkpoint.has_controller_recovery_reservation()
+            && !provider_paid
+        {
+            let mut paid = checkpoint.clone();
+            paid.controller_recoveries = Some(checkpoint.controller_recoveries() + 1);
+            paid.controller_recovery_reservation = checkpoint.runner_id().map(str::to_owned);
+            paid.store_in(db, id)?;
         }
-        next.native_recovery_turn = None;
-        next.native_steering_ready = None;
-        next.last_error = None;
-        next.store_in(db, id)?;
-    } else if let Some(saved) = checkpoint
-        && saved.managed()
-        && saved.start_rejected != Some(true)
-        && saved.runner_id().is_some()
-        && saved.turn_pending != Some(true)
-        && !saved.preparing_paused_native_input(&record.boundary)
-        && !saved.has_controller_recovery_reservation()
-        && !provider_recovery_authorized(saved, current)
-        && !RunCheckpoint::load_in(db, id)?
-            .as_ref()
-            .is_some_and(|persisted| {
-                recovery::same_execution(Some(persisted), Some(saved))
-                    && provider_recovery_authorized(persisted, current)
-            })
-    {
-        let mut paid = saved.clone();
-        paid.controller_recoveries = Some(saved.controller_recoveries() + 1);
-        paid.controller_recovery_reservation = saved.runner_id().map(str::to_owned);
-        paid.store_in(db, id)?;
     }
     db.change_run(
         id,

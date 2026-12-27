@@ -3,7 +3,6 @@ import { ref, useId } from 'vue'
 import { useSectionFocus } from '../navigation-focus'
 import UiHelp from './UiHelp.vue'
 
-// One subject of the settings: its title and its action over a card that holds it.
 withDefaults(defineProps<{
   title: string
   /** What must be known before acting. The rest goes to `help`. */

@@ -16,7 +16,6 @@ const toggled = ref<boolean | null>(null)
 const finished = computed(() => planFinished(props.plan.steps))
 const progress = computed(() => planProgress(props.plan.steps))
 const open = computed(() => toggled.value ?? !finished.value)
-// A finished plan says how long the agent took to follow it.
 const summary = computed(() => {
   const steps = progress.value.total === 1 ? '1 step' : `${progress.value.total} steps`
   if (!finished.value)
@@ -34,7 +33,6 @@ const summary = computed(() => {
       :aria-controls="listId"
       @click="toggled = !open"
     >
-      <!-- A plan completed while shown fades its list out as its check pops in. -->
       <span
         class="grid size-7.5 shrink-0 place-items-center rounded-lg transition-colors duration-(--duration-base) motion-reduce:transition-none"
         :class="finished ? 'bg-variant text-success' : 'bg-soft text-accent'"

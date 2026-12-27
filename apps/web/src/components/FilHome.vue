@@ -2,6 +2,7 @@
 import type { ChatQuestion } from '../../../../packages/contracts/chats'
 import type { HookRuleSummary } from '../../../../packages/contracts/generated/typescript/HookRuleSummary'
 import type { QuestionOption } from '../../../../packages/contracts/generated/typescript/QuestionOption'
+import type { CardQuestions } from '../fil-home'
 import type { FilItem } from '../signal'
 import {
   computed,
@@ -19,7 +20,12 @@ import { getChat } from '../../../../packages/contracts/generated/getChat'
 import { listHookRules } from '../../../../packages/contracts/generated/listHookRules'
 import { analytics } from '../analytics'
 import { api, state } from '../api'
-import { comingUp, needsAnswer, quickQuestion } from '../fil-home'
+import {
+  cardQuestion,
+  comingUp,
+  needsAnswer,
+  questionVersion,
+} from '../fil-home'
 import { ArrowUpRight, MessageCircle } from '../icons'
 import { focusAndReveal } from '../navigation-focus'
 import { shownProject } from '../new-conversation'
@@ -43,14 +49,14 @@ const cards = computed(() => waiting.value.slice(0, SHOWN))
 
 // The list only counts pending questions: each card reads its conversation again when
 // a question joins them or leaves.
-const questions = shallowRef<Record<string, { version: string, questions: ChatQuestion[] }>>({})
+const questions = shallowRef<Record<string, CardQuestions>>({})
 const answered = ref<Record<string, true>>({})
 const reading = new Map<string, string>()
 let disposed = false
 onBeforeUnmount(() => disposed = true)
 watch(cards, (items) => {
   for (const item of items) {
-    const version = `${item.readAt ?? item.at}:${item.pendingQuestions}`
+    const version = questionVersion(item)
     if (item.kind !== 'question' || questions.value[item.chatId]?.version === version || reading.get(item.chatId) === version)
       continue
 
@@ -70,7 +76,7 @@ watch(cards, (items) => {
   }
 }, { immediate: true })
 
-const quick = (item: FilItem) => item.kind === 'question' ? quickQuestion(questions.value[item.chatId]?.questions ?? []) : null
+const quick = (item: FilItem) => cardQuestion(item, questions.value[item.chatId])
 
 const busy = ref<string>()
 const failed = ref<{ chatId: string, message: string }>()

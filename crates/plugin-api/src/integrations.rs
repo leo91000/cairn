@@ -443,9 +443,6 @@ impl super::Manifest {
             }
             names.push(&source.name);
         }
-        if !self.conditions.is_empty() && self.agent_access.is_none() {
-            return Err("Plugin conditions need agentAccess.");
-        }
         if self.project_sources.len() > 4 || self.skill_sources.len() > 4 {
             return Err("Plugin manifest declares too many sources.");
         }
@@ -605,7 +602,7 @@ mod tests {
             "git": [{ "url": "https://forge.example", "username": "x-access-token", "password": "{{credential}}" }],
             "gitIdentity": { "name": "{{settings.name}}", "email": "{{settings.email}}" },
         });
-        manifest(json!({ "runCredentials": run.clone() })).unwrap();
+        let mut without_access = manifest(json!({ "runCredentials": run })).unwrap();
         for path in [
             "../escape",
             "/etc/passwd",
@@ -639,14 +636,12 @@ mod tests {
         let mut invalid = run.clone();
         invalid["git"][0]["url"] = json!("https://undeclared.example");
         assert!(manifest(json!({ "runCredentials": invalid })).is_err());
-        let mut without_access = run;
-        without_access["files"] = json!([]);
-        let value = json!({
-            "id": "forge", "name": "Forge", "version": "1", "apiVersion": 2,
-            "capabilities": [], "runCredentials": without_access,
-        });
-        let parsed: Manifest = serde_json::from_value(value).unwrap();
-        assert!(parsed.validate().is_err());
+
+        without_access.agent_access = None;
+        assert_eq!(
+            without_access.validate(),
+            Err("Plugin run credentials need agentAccess.")
+        );
     }
 
     #[test]
@@ -676,12 +671,14 @@ mod tests {
             "inputSchema": { "type": "object", "properties": { "prNumber": { "type": "integer" } } },
             "project": true,
         });
-        let parsed = manifest(json!({ "conditions": [condition.clone()] })).unwrap();
+        let mut parsed = manifest(json!({ "conditions": [condition.clone()] })).unwrap();
         assert_eq!(
             parsed.condition_type(&parsed.conditions[0]),
             "forge_pr_checks"
         );
         assert!(parsed.condition_of_type("forge_pr_checks").is_some());
+        parsed.agent_access = None;
+        assert!(parsed.validate().is_err());
         let mut reserved = condition.clone();
         reserved["inputSchema"]["properties"]["projectId"] = json!({ "type": "string" });
         assert!(manifest(json!({ "conditions": [reserved] })).is_err());

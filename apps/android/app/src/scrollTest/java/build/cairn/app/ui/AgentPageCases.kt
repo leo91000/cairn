@@ -12,7 +12,9 @@ import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.test.core.app.ApplicationProvider
 import build.cairn.app.data.*
+import build.cairn.contracts.AgentBrowserProfile
 import build.cairn.contracts.AgentPluginGrants
+import build.cairn.contracts.CreateAgentInput
 import build.cairn.contracts.ListPluginResourcesOutput
 import build.cairn.contracts.PluginArgument
 import build.cairn.contracts.PluginCommand
@@ -28,6 +30,7 @@ import build.cairn.contracts.PluginResourceType
 import build.cairn.contracts.PluginRunCredentials
 import build.cairn.contracts.PluginTool
 import build.cairn.contracts.ResolvePluginResourceOutput
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
@@ -96,6 +99,8 @@ abstract class AgentPageCases {
             """{"id":"475328ca-1491-5a74-abfb-fb52c2e04160","name":"gpu-box","status":"online","accepting":true,"executionReady":true,"tags":["475328ca-1491-5a74-abfb-fb52c2e04160","linux"]},""" +
             """{"id":"17ce976c-733b-5e32-9840-7888af8907c0","name":"mac-mini","status":"offline","accepting":true,"tags":["macos"]},""" +
             """{"id":"aa3fdfe2-c3db-5061-bfdc-7aeeeceb3503","name":"desk-native","status":"online","accepting":true,"executionReady":true,"capabilities":{"backend":"native"}}]"""
+
+    private val supportId = "66666666-6666-4666-8666-666666666666"
 
     private val catalog =
         PluginCatalog(
@@ -265,7 +270,7 @@ abstract class AgentPageCases {
                         enabled = true,
                     ),
                     PluginConnection(
-                        id = "66666666-6666-4666-8666-666666666666",
+                        id = supportId,
                         pluginId = "grant-ui",
                         name = "Support",
                         settings = kotlinx.serialization.json.JsonObject(emptyMap()),
@@ -286,81 +291,80 @@ abstract class AgentPageCases {
             capabilities = emptyList(),
         )
 
-    /** The server's refusal of two accounts of a package whose runs use their credentials. */
-    private val oneInstance =
-        "Grant one GitHub instance per agent: its runs use that instance's credentials."
+    private fun selectedSupportGrants(
+        contributions: List<PluginContributionGrant>,
+        supplier: String? = null,
+        revision: String = release.revision,
+    ) =
+        AgentPluginGrants(
+            agentId = release.id,
+            grants = listOf(PluginInstanceGrant(PluginGrantAccess.B(contributions), supportId)),
+            revision = revision,
+            runCredentialInstances = listOfNotNull(supplier),
+        )
 
-    private class Fixture(
-        val server: MockWebServer,
-        val saved: CopyOnWriteArrayList<Pair<String, JsonObject>>,
-        val agents: AtomicReference<List<Agent>>,
-        val conflict: AtomicBoolean,
-        val loseCreation: AtomicBoolean,
+    private fun seededBrowserProfile(
+        agentId: String,
+        enabled: Boolean = false,
+        inUse: Boolean = false,
+        sizeBytes: Long = 4096,
+        revision: String = "rev-1",
+    ) =
+        AgentBrowserProfile(
+            agentId = agentId,
+            enabled = enabled,
+            hasProfile = true,
+            inUse = inUse,
+            sizeBytes = sizeBytes,
+            revision = revision,
+            updatedAt = 1_700_000_000_000,
+            lastUsedAt = 1_700_000_000_000,
+        )
+
+    private class Fixture(catalog: PluginCatalog, initialAgents: List<Agent>) {
+        val server = MockWebServer()
+        val saved = CopyOnWriteArrayList<Pair<String, JsonObject>>()
+        val agents = AtomicReference(initialAgents)
+        val conflict = AtomicBoolean(false)
+        val loseCreation = AtomicBoolean(false)
         /** The preview reports the delegation as suspended by an earlier change. */
-        val alreadySuspended: AtomicBoolean = AtomicBoolean(false),
+        val alreadySuspended = AtomicBoolean(false)
         /** The next agent update is rejected. */
-        val rejectUpdate: AtomicBoolean = AtomicBoolean(false),
+        val rejectUpdate = AtomicBoolean(false)
         /** Workspace reloads fail. */
-        val failRefresh: AtomicBoolean = AtomicBoolean(false),
+        val failRefresh = AtomicBoolean(false)
         /** The machine list fails to load. */
-        val failNodes: AtomicBoolean = AtomicBoolean(false),
+        val failNodes = AtomicBoolean(false)
         /** The plugin catalog fails to load. */
-        val failPlugins: AtomicBoolean = AtomicBoolean(false),
+        val failPlugins = AtomicBoolean(false)
         /** The installation's MCP connections, as `GET /mcps` returns them. */
-        val mcps: AtomicReference<String> = AtomicReference("[]"),
+        val mcps = AtomicReference("[]")
         /** Members allowed to use the agent, and the access changes the page sent. */
-        val allowed: AtomicReference<List<String>> = AtomicReference(emptyList()),
-        val accessChanges: CopyOnWriteArrayList<String> = CopyOnWriteArrayList(),
+        val allowed = AtomicReference<List<String>>(emptyList())
+        val accessChanges = CopyOnWriteArrayList<String>()
         /** The Beacon cannot list the installation's members. */
-        val failMembers: AtomicBoolean = AtomicBoolean(false),
-        /** An installation older than account access: it has no `/agents/{id}/accounts`. */
+        val failMembers = AtomicBoolean(false)
         /** Holds access changes until released, as a slow installation would. */
-        val heldAccess: AtomicReference<java.util.concurrent.CountDownLatch?> =
-            AtomicReference(null),
-        val grantSaves: CopyOnWriteArrayList<JsonObject> = CopyOnWriteArrayList(),
+        val heldAccess = AtomicReference<CountDownLatch?>(null)
+        val grantSaves = CopyOnWriteArrayList<JsonObject>()
         /** The next read of an agent's plugin grants fails. */
-        val failGrantReads: AtomicBoolean = AtomicBoolean(false),
-        val pluginCatalog: AtomicReference<PluginCatalog>,
-        val grantState: ConcurrentHashMap<String, build.cairn.contracts.AgentPluginGrants>,
-        val grantReadBarrier: AtomicReference<GrantReadBarrier?> = AtomicReference(null),
-        val refreshWorkspace: AtomicReference<(() -> Unit)?> = AtomicReference(null),
-        val failGrantWrites: AtomicBoolean = AtomicBoolean(false),
-        val modelConnections: ConcurrentHashMap<String, Boolean>,
-        val browserProfiles: ConcurrentHashMap<String, build.cairn.contracts.AgentBrowserProfile> =
-            ConcurrentHashMap(),
-        val browserProfileDeletes: CopyOnWriteArrayList<String> = CopyOnWriteArrayList(),
-    )
+        val failGrantReads = AtomicBoolean(false)
+        val pluginCatalog = AtomicReference(catalog)
+        val grantState = ConcurrentHashMap<String, AgentPluginGrants>()
+        val grantReadBarrier = AtomicReference<GrantReadBarrier?>(null)
+        val refreshWorkspace = AtomicReference<(() -> Unit)?>(null)
+        val failGrantWrites = AtomicBoolean(false)
+        val modelConnections = ConcurrentHashMap(mapOf("antigravity" to false))
+        val browserProfiles = ConcurrentHashMap<String, AgentBrowserProfile>()
+        val browserProfileDeletes = CopyOnWriteArrayList<String>()
+    }
 
     private class GrantReadBarrier {
         val started = CountDownLatch(1)
         val release = CountDownLatch(1)
     }
 
-    private fun fixture(): Fixture {
-        val saved = CopyOnWriteArrayList<Pair<String, JsonObject>>()
-        val grantSaves = CopyOnWriteArrayList<JsonObject>()
-        val grantState = ConcurrentHashMap<String, build.cairn.contracts.AgentPluginGrants>()
-        val pluginCatalog = AtomicReference(catalog)
-        val agents = AtomicReference(listOf(main, release))
-        val conflict = AtomicBoolean(false)
-        val loseCreation = AtomicBoolean(false)
-        val alreadySuspended = AtomicBoolean(false)
-        val rejectUpdate = AtomicBoolean(false)
-        val failRefresh = AtomicBoolean(false)
-        val failNodes = AtomicBoolean(false)
-        val failPlugins = AtomicBoolean(false)
-        val failGrantReads = AtomicBoolean(false)
-        val failGrantWrites = AtomicBoolean(false)
-        val modelConnections = ConcurrentHashMap(mapOf("antigravity" to false))
-        val browserProfiles = ConcurrentHashMap<String, build.cairn.contracts.AgentBrowserProfile>()
-        val browserProfileDeletes = CopyOnWriteArrayList<String>()
-        val grantReadBarrier = AtomicReference<GrantReadBarrier?>(null)
-        val mcps = AtomicReference("[]")
-        val allowed = AtomicReference<List<String>>(emptyList())
-        val accessChanges = CopyOnWriteArrayList<String>()
-        val failMembers = AtomicBoolean(false)
-        val heldAccess = AtomicReference<java.util.concurrent.CountDownLatch?>(null)
-        val server = MockWebServer()
+    private fun Fixture.start() {
         server.dispatcher =
             object : Dispatcher() {
                 override fun dispatch(request: RecordedRequest): MockResponse {
@@ -370,13 +374,12 @@ abstract class AgentPageCases {
                             .removePrefix("/api/installations/fixture/api")
                     val text = request.body.readUtf8()
                     val response = MockResponse().setHeader("Content-Type", "application/json")
-                    // Like the installation: members allowed to use one agent, changed one by one.
                     Regex("^/agents/([^/]+)/browser-profile$").find(path)?.let { match ->
                         val (agent) = match.destructured
                         val currentAgent = agents.get().find { it.id == agent }
                         val current =
                             browserProfiles[agent]
-                                ?: build.cairn.contracts.AgentBrowserProfile(
+                                ?: AgentBrowserProfile(
                                     agentId = agent,
                                     enabled = currentAgent?.access?.browser == true,
                                     hasProfile = false,
@@ -446,12 +449,7 @@ abstract class AgentPageCases {
                         if (request.method == "GET" && failGrantReads.getAndSet(false))
                             return response
                                 .setResponseCode(503)
-                                .setBody(
-                                    nodeWireFixture(
-                                        request.path,
-                                        """{"error":"Plugin grant state unavailable"}""",
-                                    )
-                                )
+                                .setBody("""{"error":"Plugin grant state unavailable"}""")
                         if (request.method == "GET") {
                             grantReadBarrier.get()?.let { barrier ->
                                 barrier.started.countDown()
@@ -459,10 +457,7 @@ abstract class AgentPageCases {
                                     return response
                                         .setResponseCode(503)
                                         .setBody(
-                                            nodeWireFixture(
-                                                request.path,
-                                                """{"error":"Timed out waiting to release test grant read"}""",
-                                            )
+                                            """{"error":"Timed out waiting to release test grant read"}"""
                                         )
                             }
                         }
@@ -495,21 +490,11 @@ abstract class AgentPageCases {
                             if (failGrantWrites.getAndSet(false))
                                 return response
                                     .setResponseCode(503)
-                                    .setBody(
-                                        nodeWireFixture(
-                                            request.path,
-                                            """{"error":"Grant update failed"}""",
-                                        )
-                                    )
+                                    .setBody("""{"error":"Grant update failed"}""")
                             if (input.revision != agent.revision)
                                 return response
                                     .setResponseCode(409)
-                                    .setBody(
-                                        nodeWireFixture(
-                                            request.path,
-                                            """{"error":"Agent changed"}""",
-                                        )
-                                    )
+                                    .setBody("""{"error":"Agent changed"}""")
                             val next =
                                 before.copy(
                                     grants = input.grants,
@@ -533,15 +518,10 @@ abstract class AgentPageCases {
                                     else it
                                 }
                             )
-                            return response.setBody(
-                                nodeWireFixture(request.path, wireJson.encodeToString(next))
-                            )
+                            return response.setBody(wireJson.encodeToString(next))
                         }
                         return response.setBody(
-                            nodeWireFixture(
-                                request.path,
-                                wireJson.encodeToString(before.copy(revision = agent.revision)),
-                            )
+                            wireJson.encodeToString(before.copy(revision = agent.revision))
                         )
                     }
                     if (request.method == "GET" && Regex("^/agents/[^/]+$").matches(path)) {
@@ -555,58 +535,26 @@ abstract class AgentPageCases {
                     if (request.method == "POST" && path == "/agents") {
                         val body = wireJson.parseToJsonElement(text).jsonObject
                         saved += path to body
+                        val input = wireJson.decodeFromJsonElement<CreateAgentInput>(body)
+                        val id = input.creationId ?: UUID.randomUUID().toString()
                         // A replayed creation identity returns the agent it already created.
                         val created =
-                            agents.get().find { it.id == "625c462a-fcff-5985-b84a-e212b3ac665d" }
-                                ?: wireJson
-                                    .decodeFromJsonElement<Agent>(
-                                        JsonObject(
-                                            body["settings"]!!.jsonObject +
-                                                mapOf(
-                                                    "id" to
-                                                        JsonPrimitive(
-                                                            "ecf23b20-8841-5456-a8d8-1e43edc19cb9"
-                                                        ),
-                                                    "revision" to JsonPrimitive("c1"),
-                                                    "createdAt" to JsonPrimitive(0),
-                                                )
-                                        )
-                                    )
-                                    .copy(
-                                        id = "625c462a-fcff-5985-b84a-e212b3ac665d",
-                                        revision = "c1",
-                                    )
-                                    .also { agents.set(agents.get() + it) }
+                            agents.get().find { it.id == id }
+                                ?: agentFixture(input.settings, id, "c1").also {
+                                    agents.set(agents.get() + it)
+                                }
                         if (loseCreation.getAndSet(false))
                             return MockResponse()
                                 .setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST)
-                        return response.setBody(
-                            nodeWireFixture(request.path, wireJson.encodeToString(created))
-                        )
+                        return response.setBody(wireJson.encodeToString(created))
                     }
                     if (request.method == "PUT" && path.startsWith("/agents/")) {
                         val body = wireJson.parseToJsonElement(text).jsonObject
                         saved += path to body
-                        // Like the server: runs use one account's credentials per package.
-                        val github =
-                            body["settings"]!!.jsonObject["plugins"]?.jsonArray.orEmpty().count {
-                                it.jsonPrimitive.content.startsWith("gh-")
-                            }
-                        if (github > 1)
-                            return response
-                                .setResponseCode(400)
-                                .setBody(
-                                    nodeWireFixture(request.path, """{"error":"$oneInstance"}""")
-                                )
                         if (rejectUpdate.getAndSet(false))
                             return response
                                 .setResponseCode(429)
-                                .setBody(
-                                    nodeWireFixture(
-                                        request.path,
-                                        """{"error":"Trop de requêtes"}""",
-                                    )
-                                )
+                                .setBody("""{"error":"Trop de requêtes"}""")
                         // Like the server: a stale revision is refused, an absent one is not
                         // checked.
                         val sent = body["revision"]?.jsonPrimitive?.content.orEmpty()
@@ -617,51 +565,25 @@ abstract class AgentPageCases {
                             return response
                                 .setResponseCode(409)
                                 .setBody(
-                                    nodeWireFixture(
-                                        request.path,
-                                        """{"error":"This agent was changed elsewhere. Reload it before saving."}""",
-                                    )
+                                    """{"error":"This agent was changed elsewhere. Reload it before saving."}"""
                                 )
                         val updated =
-                            wireJson
-                                .decodeFromJsonElement<Agent>(
-                                    JsonObject(
-                                        body["settings"]!!.jsonObject +
-                                            mapOf(
-                                                "id" to
-                                                    JsonPrimitive(path.removePrefix("/agents/")),
-                                                "revision" to JsonPrimitive("saved"),
-                                                "createdAt" to JsonPrimitive(0),
-                                            )
-                                    )
-                                )
-                                .copy(
-                                    id = path.removePrefix("/agents/"),
-                                    revision = "saved-${saved.size}",
-                                )
+                            agentFixture(
+                                wireJson.decodeFromJsonElement(body.getValue("settings")),
+                                path.removePrefix("/agents/"),
+                                "saved-${saved.size}",
+                            )
                         agents.set(agents.get().map { if (it.id == updated.id) updated else it })
-                        return response.setBody(
-                            nodeWireFixture(request.path, wireJson.encodeToString(updated))
-                        )
+                        return response.setBody(wireJson.encodeToString(updated))
                     }
                     if (path == "/skills" && failRefresh.get())
                         return response
                             .setResponseCode(409)
-                            .setBody(
-                                nodeWireFixture(
-                                    request.path,
-                                    """{"error":"Rechargement impossible"}""",
-                                )
-                            )
+                            .setBody("""{"error":"Rechargement impossible"}""")
                     if (path == "/plugins" && failPlugins.get())
                         return response
                             .setResponseCode(409)
-                            .setBody(
-                                nodeWireFixture(
-                                    request.path,
-                                    """{"error":"Plugins indisponibles"}""",
-                                )
-                            )
+                            .setBody("""{"error":"Plugins indisponibles"}""")
                     if (path == "/nodes" && failNodes.get())
                         return response
                             .setResponseCode(409)
@@ -707,9 +629,7 @@ abstract class AgentPageCases {
                                 if (resourceType == "channel" && query.isBlank() && page == 1) 2
                                 else null,
                             )
-                        return response.setBody(
-                            nodeWireFixture(request.path, wireJson.encodeToString(output))
-                        )
+                        return response.setBody(wireJson.encodeToString(output))
                     }
                     if (
                         request.method == "GET" &&
@@ -733,9 +653,7 @@ abstract class AgentPageCases {
                             if (resourceType == "server") emptyList()
                             else listOf(PluginResource("guild", "Team", resourceType = "server"))
                         val output = ResolvePluginResourceOutput(ancestors, resource)
-                        return response.setBody(
-                            nodeWireFixture(request.path, wireJson.encodeToString(output))
-                        )
+                        return response.setBody(wireJson.encodeToString(output))
                     }
                     val body =
                         when {
@@ -763,53 +681,12 @@ abstract class AgentPageCases {
                                 """{"models":[],"connected":$connected}"""
                             }
                             path.endsWith("/overview") -> installationOverviewFixture()
-                            else ->
-                                if (
-                                    request.requestUrl?.encodedPath?.endsWith("/api/projects") ==
-                                        true
-                                )
-                                    """{"projects":[]}"""
-                                else if (
-                                    request.requestUrl?.encodedPath?.endsWith("/api/agents") == true
-                                )
-                                    """{"agents":[]}"""
-                                else if (
-                                    request.requestUrl?.encodedPath?.endsWith("/api/mcps") == true
-                                )
-                                    """{"mcps":[]}"""
-                                else "[]"
+                            else -> emptyCollectionBody(request.requestUrl?.encodedPath)
                         }
                     return response.setBody(nodeWireFixture(request.path, body))
                 }
             }
         server.start()
-        return Fixture(
-            server,
-            saved,
-            agents,
-            conflict,
-            loseCreation,
-            alreadySuspended,
-            rejectUpdate,
-            failRefresh,
-            failNodes,
-            failPlugins,
-            mcps,
-            allowed,
-            accessChanges,
-            failMembers,
-            heldAccess,
-            grantSaves,
-            failGrantReads,
-            pluginCatalog,
-            grantState,
-            grantReadBarrier,
-            AtomicReference(null),
-            failGrantWrites,
-            modelConnections,
-            browserProfiles,
-            browserProfileDeletes,
-        )
     }
 
     private var backDispatcher: OnBackPressedDispatcher? = null
@@ -828,17 +705,16 @@ abstract class AgentPageCases {
         navigate: (String) -> Unit = {},
         body: (Fixture) -> Unit,
     ) {
-        val fixture = fixture().also(prepare)
+        val fixture = Fixture(catalog, listOf(main, release))
+        fixture.start()
+        prepare(fixture)
+
         fixture.server.use {
             FixtureUi(compose).use { ui ->
                 val vm =
                     CairnViewModel(
                         ApplicationProvider.getApplicationContext<Application>(),
-                        object : SessionVault {
-                            override fun read(origin: String): String? = null
-
-                            override fun write(origin: String, cookie: String?) {}
-                        },
+                        NoOpSessionVault(),
                         beaconOrigin = "",
                     )
                 fixture.refreshWorkspace.set { vm.perform { refresh() } }
@@ -999,6 +875,17 @@ abstract class AgentPageCases {
     private fun waitForEnabled(text: String) {
         compose.waitUntil(20000) {
             compose.onAllNodes(hasText(text) and isEnabled()).fetchSemanticsNodes().isNotEmpty()
+        }
+    }
+
+    private fun openProductionGrantReview() {
+        open(AgentSection.Plugins)
+        waitForDescription("Accès à Production")
+        compose.onNodeWithContentDescription("Accès à Production").performClick()
+        back()
+        compose.onNodeWithText("Enregistrer").performClick()
+        compose.waitUntil(15000) {
+            compose.onAllNodesWithTag("agent-review").fetchSemanticsNodes().isNotEmpty()
         }
     }
 
@@ -1261,11 +1148,7 @@ abstract class AgentPageCases {
             compose.onNodeWithText("2. gpu-box").assertExists()
             back()
             compose.onNodeWithText("Enregistrer").performClick()
-            compose.waitUntil(15000) {
-                fixture.saved.isNotEmpty() ||
-                    compose.onAllNodesWithTag("agent-review").fetchSemanticsNodes().isNotEmpty()
-            }
-            if (fixture.saved.isEmpty()) confirmReview()
+            confirmReview()
             compose.waitUntil(15000) { fixture.saved.isNotEmpty() }
             val settings = fixture.saved.single().second["settings"]!!.jsonObject
             assertEquals(
@@ -1367,14 +1250,7 @@ abstract class AgentPageCases {
             )
 
             // When a grant opens it, the delegation is listed unchecked.
-            open(AgentSection.Plugins)
-            waitForDescription("Accès à Production")
-            compose.onNodeWithContentDescription("Accès à Production").performClick()
-            back()
-            compose.onNodeWithText("Enregistrer").performClick()
-            compose.waitUntil(15000) {
-                compose.onAllNodesWithTag("agent-review").fetchSemanticsNodes().isNotEmpty()
-            }
+            openProductionGrantReview()
             // Reapproving would also approve the earlier, unreviewed change: it stays unchecked.
             compose.onNodeWithText("Réapprouver les nouveaux accès pour « #support »").assertIsOff()
             compose
@@ -1392,14 +1268,7 @@ abstract class AgentPageCases {
     fun aGrantOnlyEditAppliesAnExplicitReapprovalOfAnEarlierSuspension() {
         journey(release.id) { fixture ->
             fixture.alreadySuspended.set(true)
-            open(AgentSection.Plugins)
-            waitForDescription("Accès à Production")
-            compose.onNodeWithContentDescription("Accès à Production").performClick()
-            back()
-            compose.onNodeWithText("Enregistrer").performClick()
-            compose.waitUntil(15000) {
-                compose.onAllNodesWithTag("agent-review").fetchSemanticsNodes().isNotEmpty()
-            }
+            openProductionGrantReview()
             val reapproval =
                 compose.onNodeWithText("Réapprouver les nouveaux accès pour « #support »")
             reapproval.assertIsOff().performScrollTo().performClick().assertIsOn()
@@ -1498,23 +1367,12 @@ abstract class AgentPageCases {
 
     @Test
     fun profileEditDoesNotGrantFullPluginAccessWhenGrantSaveFails() {
-        val support = "66666666-6666-4666-8666-666666666666"
         journey(
             release.id,
             prepare = { fixture ->
                 fixture.grantState[release.id] =
-                    AgentPluginGrants(
-                        release.id,
-                        listOf(
-                            PluginInstanceGrant(
-                                PluginGrantAccess.B(
-                                    listOf(PluginContributionGrant("tool", "read", emptyList()))
-                                ),
-                                support,
-                            )
-                        ),
-                        release.revision,
-                        emptyList(),
+                    selectedSupportGrants(
+                        listOf(PluginContributionGrant("tool", "read", emptyList()))
                     )
                 fixture.failGrantWrites.set(true)
             },
@@ -1556,30 +1414,20 @@ abstract class AgentPageCases {
 
     @Test
     fun retappingSelectedModePreservesContributionsResourcesAndCredentialSupplier() {
-        val support = "66666666-6666-4666-8666-666666666666"
         journey(
             release.id,
             prepare = { fixture ->
                 fixture.grantState[release.id] =
-                    AgentPluginGrants(
-                        release.id,
+                    selectedSupportGrants(
                         listOf(
-                            PluginInstanceGrant(
-                                PluginGrantAccess.B(
-                                    listOf(
-                                        PluginContributionGrant(
-                                            "tool",
-                                            "read",
-                                            listOf(PluginResourceRef("support", "channel")),
-                                        ),
-                                        PluginContributionGrant("runCredentials", "", emptyList()),
-                                    )
-                                ),
-                                support,
-                            )
+                            PluginContributionGrant(
+                                "tool",
+                                "read",
+                                listOf(PluginResourceRef("support", "channel")),
+                            ),
+                            PluginContributionGrant("runCredentials", "", emptyList()),
                         ),
-                        release.revision,
-                        listOf(support),
+                        supplier = supportId,
                     )
             },
         ) { fixture ->
@@ -1878,9 +1726,6 @@ abstract class AgentPageCases {
                 .assertIsOn()
             back()
             compose.onNodeWithText("Enregistrer").performClick()
-            compose.waitUntil(15000) {
-                compose.onAllNodesWithTag("agent-review").fetchSemanticsNodes().isNotEmpty()
-            }
             confirmReview()
             compose.waitUntil(15000) { fixture.saved.isNotEmpty() }
             val access =
@@ -2116,7 +1961,6 @@ abstract class AgentPageCases {
 
     @Test
     fun removedContributionCanBeRevokedWithoutDroppingOtherPluginGrants() {
-        val support = "66666666-6666-4666-8666-666666666666"
         val staleTool = PluginContributionGrant("tool", "read", emptyList())
         val command = PluginContributionGrant("command", "post", emptyList())
         val credentials = PluginContributionGrant("runCredentials", "", emptyList())
@@ -2136,16 +1980,9 @@ abstract class AgentPageCases {
                     )
                 )
                 fixture.grantState[release.id] =
-                    build.cairn.contracts.AgentPluginGrants(
-                        release.id,
-                        listOf(
-                            build.cairn.contracts.PluginInstanceGrant(
-                                PluginGrantAccess.B(listOf(staleTool, command, credentials)),
-                                support,
-                            )
-                        ),
-                        release.revision,
-                        listOf(support),
+                    selectedSupportGrants(
+                        listOf(staleTool, command, credentials),
+                        supplier = supportId,
                     )
             },
         ) { fixture ->
@@ -2178,7 +2015,7 @@ abstract class AgentPageCases {
                 contributions.map { it.jsonObject["kind"]!!.jsonPrimitive.content },
             )
             assertEquals(
-                listOf(support),
+                listOf(supportId),
                 saved["runCredentialInstances"]!!.jsonArray.map { it.jsonPrimitive.content },
             )
         }
@@ -2186,7 +2023,6 @@ abstract class AgentPageCases {
 
     @Test
     fun removedResourceTypeIsShownAsStaleUntilItsRestrictionIsRemoved() {
-        val support = "66666666-6666-4666-8666-666666666666"
         val read =
             PluginContributionGrant(
                 "tool",
@@ -2214,18 +2050,7 @@ abstract class AgentPageCases {
                             }
                     )
                 )
-                fixture.grantState[release.id] =
-                    build.cairn.contracts.AgentPluginGrants(
-                        release.id,
-                        listOf(
-                            build.cairn.contracts.PluginInstanceGrant(
-                                PluginGrantAccess.B(listOf(read)),
-                                support,
-                            )
-                        ),
-                        release.revision,
-                        emptyList(),
-                    )
+                fixture.grantState[release.id] = selectedSupportGrants(listOf(read))
             },
         ) {
             open(AgentSection.Plugins)
@@ -2339,7 +2164,6 @@ abstract class AgentPageCases {
 
     @Test
     fun workspaceRevisionRefreshReloadsPluginGrantsBeforeEditing() {
-        val support = "66666666-6666-4666-8666-666666666666"
         val general = PluginResourceRef("general", "channel")
         val previousGrant =
             PluginContributionGrant(
@@ -2351,18 +2175,7 @@ abstract class AgentPageCases {
         journey(
             release.id,
             prepare = { fixture ->
-                fixture.grantState[release.id] =
-                    build.cairn.contracts.AgentPluginGrants(
-                        release.id,
-                        listOf(
-                            build.cairn.contracts.PluginInstanceGrant(
-                                PluginGrantAccess.B(listOf(previousGrant)),
-                                support,
-                            )
-                        ),
-                        release.revision,
-                        emptyList(),
-                    )
+                fixture.grantState[release.id] = selectedSupportGrants(listOf(previousGrant))
             },
         ) { fixture ->
             open(AgentSection.Plugins)
@@ -2374,18 +2187,9 @@ abstract class AgentPageCases {
                 }
             )
             fixture.grantState[release.id] =
-                build.cairn.contracts.AgentPluginGrants(
-                    release.id,
-                    listOf(
-                        build.cairn.contracts.PluginInstanceGrant(
-                            PluginGrantAccess.B(
-                                listOf(previousGrant.copy(resources = listOf(general)))
-                            ),
-                            support,
-                        )
-                    ),
-                    refreshedRevision,
-                    emptyList(),
+                selectedSupportGrants(
+                    listOf(previousGrant.copy(resources = listOf(general))),
+                    revision = refreshedRevision,
                 )
             fixture.refreshWorkspace.get()!!.invoke()
 
@@ -2408,7 +2212,7 @@ abstract class AgentPageCases {
             val saved = fixture.grantSaves.single()
             val grants = saved["grants"]!!.jsonArray
             val selected = grants.single {
-                it.jsonObject["instanceId"]!!.jsonPrimitive.content == support
+                it.jsonObject["instanceId"]!!.jsonPrimitive.content == supportId
             }
             val contributions =
                 selected.jsonObject["access"]!!.jsonObject["contributions"]!!.jsonArray
@@ -2499,22 +2303,13 @@ abstract class AgentPageCases {
             waitForEnabled("Créer l’agent")
             compose.onNodeWithText("Créer l’agent").performClick()
             compose.waitUntil(15000) { left.get() }
+            val id = fixture.saved.first().second["creationId"]!!.jsonPrimitive.content
+            assertEquals(id, fixture.saved[1].second["creationId"]!!.jsonPrimitive.content)
             assertEquals(
-                listOf(
-                    "/agents",
-                    "/agents",
-                    "/agents/625c462a-fcff-5985-b84a-e212b3ac665d",
-                    "/agents/625c462a-fcff-5985-b84a-e212b3ac665d",
-                ),
+                listOf("/agents", "/agents", "/agents/$id", "/agents/$id"),
                 fixture.saved.map { it.first },
             )
-            assertEquals(
-                listOf("Agent de release"),
-                fixture.agents
-                    .get()
-                    .filter { it.id == "625c462a-fcff-5985-b84a-e212b3ac665d" }
-                    .map { it.name },
-            )
+            assertEquals("Agent de release", fixture.agents.get().single { it.id == id }.name)
         }
     }
 
@@ -2782,12 +2577,11 @@ abstract class AgentPageCases {
             waitForText("Sauvegarde de l’agent non confirmée", substring = true)
 
             val id = fixture.saved.single().second["creationId"]!!.jsonPrimitive.content
+            assertEquals("Gestionnaire", fixture.agents.get().single { it.id == id }.name)
             val supplier = "44444444-4444-4444-8444-444444444444"
             fixture.agents.set(
                 fixture.agents.get().map {
-                    if (it.name == "Gestionnaire")
-                        it.copy(id = id, revision = "c2", plugins = listOf(supplier))
-                    else it
+                    if (it.id == id) it.copy(revision = "c2", plugins = listOf(supplier)) else it
                 }
             )
             fixture.grantState[id] =
@@ -2888,6 +2682,7 @@ abstract class AgentPageCases {
             waitForText("Sauvegarde de l’agent non confirmée", substring = true)
             val id = fixture.saved.single().second["creationId"]!!.jsonPrimitive.content
             val createdAgent = fixture.agents.get().single { it.name == "Gestionnaire" }
+            assertEquals(id, createdAgent.id)
             assertTrue(createdAgent.access.browser)
             if (disableAdministration) {
                 open(AgentSection.Powers)
@@ -2901,7 +2696,6 @@ abstract class AgentPageCases {
                 fixture.agents.get().map {
                     if (it.id == createdAgent.id)
                         it.copy(
-                            id = id,
                             revision = "c2",
                             access =
                                 it.access.copy(
@@ -2922,17 +2716,7 @@ abstract class AgentPageCases {
             assertFalse(recovered.access.browser)
 
             fixture.allowed.set(listOf("member-ada"))
-            fixture.browserProfiles[id] =
-                build.cairn.contracts.AgentBrowserProfile(
-                    agentId = id,
-                    enabled = false,
-                    hasProfile = true,
-                    inUse = false,
-                    sizeBytes = 4096,
-                    revision = "rev-1",
-                    updatedAt = 1_700_000_000_000,
-                    lastUsedAt = 1_700_000_000_000,
-                )
+            fixture.browserProfiles[id] = seededBrowserProfile(id)
             compose.onNodeWithText("Recharger").performClick()
             compose.waitUntil(15000) {
                 compose.onAllNodesWithText("Recharger").fetchSemanticsNodes().isEmpty()
@@ -2975,18 +2759,9 @@ abstract class AgentPageCases {
             assertEquals(2, fixture.saved.size)
             val id = fixture.saved.last().second["creationId"]!!.jsonPrimitive.content
             assertEquals(id, fixture.saved.first().second["creationId"]!!.jsonPrimitive.content)
-            assertTrue(
-                fixture.agents
-                    .get()
-                    .single { it.name == "Gestionnaire" }
-                    .access
-                    .agentAdministration == true
-            )
-            fixture.agents.set(
-                fixture.agents.get().map {
-                    if (it.name == "Gestionnaire") it.copy(id = id) else it
-                }
-            )
+            val committed = fixture.agents.get().single { it.name == "Gestionnaire" }
+            assertEquals(id, committed.id)
+            assertTrue(committed.access.agentAdministration == true)
             open(AgentSection.Powers)
             compose
                 .onNodeWithText("Accorder les droits administrateur natifs")
@@ -3089,21 +2864,16 @@ abstract class AgentPageCases {
             waitForEnabled("Créer l’agent")
             compose.onNodeWithText("Créer l’agent").performClick()
             compose.waitUntil(15000) { left.get() }
-            assertEquals("625c462a-fcff-5985-b84a-e212b3ac665d", created.get())
+            val creation = fixture.saved.first().second
+            val id = creation["creationId"]!!.jsonPrimitive.content
+            assertEquals(id, created.get())
             val requests = fixture.saved.map { it.first }
             assertEquals(
-                listOf(
-                    "/agents",
-                    "/agents",
-                    "/agents/625c462a-fcff-5985-b84a-e212b3ac665d",
-                    "/agents/625c462a-fcff-5985-b84a-e212b3ac665d",
-                ),
+                listOf("/agents", "/agents", "/agents/$id", "/agents/$id"),
                 requests,
             )
             assertEquals("c1", fixture.saved[3].second["revision"]!!.jsonPrimitive.content)
-            val creation = fixture.saved[0].second
             assertEquals(creation["creationId"], fixture.saved[1].second["creationId"])
-            assertNotNull(creation["creationId"])
             assertFalse("revision" in creation)
             val access = creation["settings"]!!.jsonObject["access"]!!.jsonObject
             assertEquals(JsonArray(emptyList()), access["projects"])
@@ -3115,13 +2885,7 @@ abstract class AgentPageCases {
                 "Agent de release",
                 fixture.saved[3].second["settings"]!!.jsonObject["name"]!!.jsonPrimitive.content,
             )
-            assertEquals(
-                listOf("Agent de release"),
-                fixture.agents
-                    .get()
-                    .filter { it.id == "625c462a-fcff-5985-b84a-e212b3ac665d" }
-                    .map { it.name },
-            )
+            assertEquals("Agent de release", fixture.agents.get().single { it.id == id }.name)
         }
     }
 
@@ -3130,17 +2894,7 @@ abstract class AgentPageCases {
         journey(
             release.id,
             prepare = { fixture ->
-                fixture.browserProfiles[release.id] =
-                    build.cairn.contracts.AgentBrowserProfile(
-                        agentId = release.id,
-                        enabled = false,
-                        hasProfile = true,
-                        inUse = false,
-                        sizeBytes = 4096,
-                        revision = "rev-1",
-                        updatedAt = 1_700_000_000_000,
-                        lastUsedAt = 1_700_000_000_000,
-                    )
+                fixture.browserProfiles[release.id] = seededBrowserProfile(release.id)
             },
         ) { fixture ->
             open(AgentSection.Powers)
@@ -3181,15 +2935,12 @@ abstract class AgentPageCases {
             release.id,
             prepare = { fixture ->
                 fixture.browserProfiles[release.id] =
-                    build.cairn.contracts.AgentBrowserProfile(
-                        agentId = release.id,
+                    seededBrowserProfile(
+                        release.id,
                         enabled = true,
-                        hasProfile = true,
                         inUse = true,
                         sizeBytes = 2048,
                         revision = "rev-2",
-                        updatedAt = 1_700_000_000_000,
-                        lastUsedAt = 1_700_000_000_000,
                     )
             },
         ) { _ ->

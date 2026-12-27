@@ -17,6 +17,7 @@ import {
   shortVersion,
   skillChanges,
   skillFileKind,
+  skillPathsOverlap,
   stageChanges,
   stagedWrites,
   syncManifestName,
@@ -62,6 +63,13 @@ describe('skill bundle files', () => {
     expect(validateSkillPath('scripts/.env')).toMatch(/dot/)
     expect(validateSkillPath('a/b/c/d/e/f/g/h/i.md')).toMatch(/levels/)
     expect(validateSkillPath(`${'x'.repeat(241)}`)).toMatch(/bytes/)
+  })
+
+  it('blocks restoring a file over another file, a folder or a parent file', () => {
+    expect(skillPathsOverlap('x', 'x')).toBe(true)
+    expect(skillPathsOverlap('x', 'x/y')).toBe(true)
+    expect(skillPathsOverlap('x/y', 'x')).toBe(true)
+    expect(skillPathsOverlap('x/y', 'x/yy')).toBe(false)
   })
 
   it('preserves a UTF-8 BOM when decoding an upload', () => {
@@ -119,17 +127,18 @@ describe('skill change sets', () => {
     const draft = draftFromBundle(saved)
     draft[1]!.path = b
     draft[2]!.path = a
-    const occupied = new Set(saved.map(file => file.path))
+    const origins = new Map(saved.map(file => [file.path, file.path]))
     for (const change of skillChanges(saved, draft)) {
       if (change.op !== 'move')
         continue
       expect(validateSkillPath(change.to)).toBeNull()
-      expect(occupied.has(change.to)).toBe(false)
-      expect(occupied.delete(change.from)).toBe(true)
-      occupied.add(change.to)
+      expect(origins.has(change.to)).toBe(false)
+      const origin = origins.get(change.from)
+      expect(origins.delete(change.from)).toBe(true)
+      origins.set(change.to, origin!)
     }
 
-    expect(occupied).toEqual(new Set(['SKILL.md', a, b]))
+    expect(origins).toEqual(new Map([['SKILL.md', 'SKILL.md'], [a, b], [b, a]]))
   })
 
   it('allows unchanged legacy files and totals while refusing new growth', () => {
@@ -264,6 +273,28 @@ describe('skill change sets', () => {
       { op: 'move', from: 'guide', to: 'cairn-move-1' },
       { op: 'move', from: 'cairn-move-1', to: 'guide/index.md' },
     ])
+  })
+
+  it('frees the parent blocking both moves without parking the first file repeatedly', () => {
+    const files = [file('a'), file('b')]
+    const draft = draftFromBundle(files)
+    draft[1]!.path = 'b/b'
+    draft[0]!.path = 'b/a'
+    expect(skillChanges(files, draft)).toEqual([
+      { op: 'move', from: 'b', to: 'cairn-move-1' },
+      { op: 'move', from: 'a', to: 'b/a' },
+      { op: 'move', from: 'cairn-move-1', to: 'b/b' },
+    ])
+  })
+
+  it('keeps temporary files out of future folders', () => {
+    const files = [file('a'), file('b')]
+    const draft = draftFromBundle(files)
+    draft[0]!.path = 'a/a'
+    draft[1]!.path = 'cairn-move-1/b'
+    draft[1]!.origin = null
+    draft[1]!.content = ''
+    expect(skillChanges(files, draft)).toContainEqual({ op: 'move', from: 'a', to: 'cairn-move-2' })
   })
 
   it('reports nothing for an untouched draft', () => {

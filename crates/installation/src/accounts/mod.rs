@@ -16,6 +16,7 @@ mod sign_in;
 pub mod sql;
 pub mod usage;
 
+pub(crate) use crate::storage::remove_file_if_present as remove_file;
 pub use record::{Account, AccountState, Exhaustion};
 pub use sign_in::{Login, Phase, Progress, SignInState};
 
@@ -210,21 +211,12 @@ use cairn_contracts::{
     CodingAgentAccounts,
 };
 
-fn stored(db: &Db<'_>) -> Result<Vec<Account>> {
-    db.coding_accounts()
-}
-
-pub(crate) async fn save(s: &Service, account: &Account) -> Result<()> {
-    s.store.save_coding_account(account).await?;
-    Ok(())
-}
-
 /// Saves a signed-in account unless another account of its coding agent has the same identity.
 /// Both are checked and saved together, even when two sign-ins finish together.
 pub(crate) async fn claim(s: &Service, account: Account) -> Result<()> {
     s.store
         .transaction(move |db| {
-            let duplicate = stored(db)?.iter().any(|a| {
+            let duplicate = db.coding_accounts()?.iter().any(|a| {
                 a.id != account.id
                     && a.provider == account.provider
                     && a.identity == account.identity
@@ -236,6 +228,41 @@ pub(crate) async fn claim(s: &Service, account: Account) -> Result<()> {
             }
             db.save_coding_account(&account)?;
             Ok(())
+        })
+        .await
+}
+
+/// Save a validated API key and its account together under the caller's account locks.
+async fn save_api_key(
+    s: &Service,
+    mut account: Account,
+    provider: Provider,
+    secret_id: fn(&str) -> String,
+    credential: Value,
+    duplicate_message: &'static str,
+) -> Result<()> {
+    account.usage = None;
+    account.exhausted = None;
+    account.mark_ready();
+
+    let vault = s.vault.clone();
+    s.store
+        .transaction(move |db| {
+            if db.coding_accounts()?.iter().any(|a| {
+                a.id != account.id && a.provider == provider && a.identity == account.identity
+            }) {
+                return Err(Error::conflict(duplicate_message));
+            }
+
+            vault.set_in(db, &secret_id(&account.id), &credential)?;
+            db.save_coding_account(&account)?;
+            db.audit(
+                "account.api-key-saved",
+                &json!({
+                    "id": account.id,
+                    "provider": account.provider,
+                }),
+            )
         })
         .await
 }
@@ -328,14 +355,6 @@ fn valid_name(name: &str) -> Result<&str> {
     Ok(name)
 }
 
-pub(crate) async fn remove_file(path: &Path) -> Result<()> {
-    match tokio::fs::remove_file(path).await {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e.into()),
-    }
-}
-
 pub(crate) async fn remove_directory(path: &Path) -> Result<()> {
     match tokio::fs::remove_dir_all(path).await {
         Ok(()) => Ok(()),
@@ -402,19 +421,11 @@ impl Accounts {
         required(s.store.coding_account(id).await?, "Account not found.")
     }
 
-    async fn find(&self, s: &Service, id: &str) -> Result<Option<Account>> {
-        s.store.coding_account(id).await
-    }
-
     /// The accounts of `provider`, most recently saved first.
     pub async fn of(&self, s: &Service, provider: Provider) -> Result<Vec<Account>> {
-        let mut accounts = self.all(s).await?;
+        let mut accounts = s.store.coding_accounts().await?;
         accounts.retain(|a| a.provider == provider);
         Ok(accounts)
-    }
-
-    async fn all(&self, s: &Service) -> Result<Vec<Account>> {
-        s.store.read(|db| stored(db)).await
     }
 
     pub async fn lease(&self, s: &Service, run_id: &str) -> Result<Option<Lease>> {
@@ -583,7 +594,7 @@ impl Accounts {
             let _guard = self.lock(&candidate.id).await;
             // Refresh or edits can finish while admission waits for the lock.
             // Use the current record for both eligibility and last-used updates.
-            let Some(mut account) = self.find(s, &candidate.id).await? else {
+            let Some(mut account) = s.store.coding_account(&candidate.id).await? else {
                 continue;
             };
             let leases = s.store.read(|db| db.account_leases()).await?;
@@ -608,12 +619,11 @@ impl Accounts {
             timing.next("prepare_home");
             driver.prepare(s, &lease.account_id, &lease.home).await?;
             account.last_used_at = Some(now());
-            let saved = account.clone();
             let reserved = lease.clone();
             if let Err(error) = s
                 .store
                 .transaction(move |db| {
-                    db.save_coding_account(&saved)?;
+                    db.save_coding_account(&account)?;
                     db.reserve_account_lease(&reserved)
                 })
                 .await
@@ -644,7 +654,7 @@ impl Accounts {
             }
         }
         let leases = s.store.read(|db| db.account_leases()).await?;
-        let full = |a: &&Account| a.enabled && running(&leases, &a.id) >= a.parallel_runs();
+        let full = |a: &&Account| running(&leases, &a.id) >= a.parallel_runs();
         let message = if ready.is_empty() && accounts.iter().any(|a| a.state == AccountState::Error)
         {
             format!("Reconnect your {label} account in Connections to continue.")
@@ -783,7 +793,7 @@ impl Accounts {
         };
         self.initialize(s).await?;
         let mut due = Vec::new();
-        for account in self.all(s).await? {
+        for account in s.store.coding_accounts().await? {
             if account.state == AccountState::Pending {
                 continue;
             }
@@ -812,7 +822,7 @@ impl Accounts {
 
     pub async fn refresh(&self, s: &Service, id: &str) -> Result<()> {
         let _guard = self.lock(id).await;
-        let Some(account) = self.find(s, id).await? else {
+        let Some(account) = s.store.coding_account(id).await? else {
             return Ok(());
         };
         if self.busy(s, id).await? {
@@ -846,19 +856,19 @@ impl Accounts {
                     provider.label()
                 )
             };
-            return save(s, &account).await;
+            return s.store.save_coding_account(&account).await;
         }
         let mut account = self.account(s, id).await?;
         if account.exhausted.is_some() {
             replenish(&mut account, driver);
-            save(s, &account).await?;
+            s.store.save_coding_account(&account).await?;
         }
         Ok(())
     }
 
     /// Accounts as shown on Connections. `status` summarizes what the account needs or does.
     pub async fn list(&self, s: &Service) -> Result<Vec<CodingAgentAccount>> {
-        let mut accounts = self.all(s).await?;
+        let mut accounts = s.store.coding_accounts().await?;
         accounts.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.name.cmp(&b.name)));
         let leases = s.store.read(|db| db.account_leases()).await?;
         let mut next = Vec::new();
@@ -909,7 +919,8 @@ impl Accounts {
         let name = valid_name(name)?.to_owned();
         s.store
             .transaction(move |db| {
-                let count = stored(db)?
+                let count = db
+                    .coding_accounts()?
                     .iter()
                     .filter(|a| a.provider == provider)
                     .count();
@@ -1056,8 +1067,8 @@ impl Accounts {
             }
         }
         if sign_in.created
-            && self
-                .find(s, &sign_in.account_id)
+            && s.store
+                .coding_account(&sign_in.account_id)
                 .await?
                 .is_some_and(|a| a.state == AccountState::Pending)
         {
@@ -1205,7 +1216,7 @@ impl Accounts {
         s.store
             .transaction(move |db| {
                 authorize.authorize(db)?;
-                let mut accounts = stored(db)?;
+                let mut accounts = db.coding_accounts()?;
                 accounts.retain(|a| a.provider == provider);
                 let mut expected = accounts.iter().map(|a| a.id.as_str()).collect::<Vec<_>>();
                 let mut given = ids.iter().map(String::as_str).collect::<Vec<_>>();

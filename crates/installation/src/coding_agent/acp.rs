@@ -365,16 +365,12 @@ impl<W: AsyncWrite + Unpin> Client<W> {
             Ok(result) => Wire::Result { id, result },
             Err(error) => Wire::Error { id, error },
         };
-        self.send(Frame::strict(response)).await
+        self.write(&encode(&Frame::strict(response))?).await
     }
 
     pub async fn receive(&mut self) -> Result<Option<Message>> {
         self.require_connection()?;
         self.input.recv().await.transpose()
-    }
-
-    async fn send(&mut self, value: Frame) -> Result<()> {
-        self.write(&encode(&value)?).await
     }
 
     /// Release the writer without interrupting the reader.
@@ -548,28 +544,32 @@ mod tests {
 
     #[tokio::test]
     async fn forks_only_accept_distinct_ids_and_fall_back_only_for_missing_methods() {
-        for (reply, fallback, success) in [
-            (json!({ "result": { "sessionId": "branch" } }), false, true),
-            (json!({ "result": { "sessionId": "source" } }), false, false),
-            (json!({ "result": {} }), false, false),
+        for (reply, expected) in [
+            (json!({ "result": { "sessionId": "branch" } }), Ok("branch")),
+            (
+                json!({ "result": { "sessionId": "source" } }),
+                Err(invalid_message()),
+            ),
+            (json!({ "result": {} }), Err(invalid_message())),
             (
                 json!({ "error": { "code": -32601, "message": "missing" } }),
-                true,
-                true,
+                Ok("source"),
             ),
             (
                 json!({ "error": { "code": -32603, "message": "failed" } }),
-                false,
-                false,
+                Err(Error::coded(
+                    502,
+                    "acp_-32603",
+                    "ACP session/fork failed (error -32603).",
+                )),
             ),
         ] {
-            let (io, agent) = tokio::io::duplex(4096);
-            let (input, output) = tokio::io::split(io);
+            let (output, agent_input) = tokio::io::duplex(4096);
+            let (input, mut agent_output) = tokio::io::duplex(4096);
             let mut client = Client::new(output, input, |_, _| async { unreachable!() });
             client.capabilities = json!({ "sessionCapabilities": { "fork": {}, "resume": {} } });
             let agent = async {
-                let (input, mut output) = tokio::io::split(agent);
-                let mut lines = BufReader::new(input).lines();
+                let mut lines = BufReader::new(agent_input).lines();
                 for method in ["session/fork", "session/resume"] {
                     let request: Value =
                         serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
@@ -582,20 +582,33 @@ mod tests {
                     } else {
                         frame["result"] = json!({ "sessionId": "source" });
                     }
-                    output
+                    agent_output
                         .write_all(format!("{frame}\n").as_bytes())
                         .await
                         .unwrap();
-                    if !fallback {
+                    if !matches!(expected, Ok("source")) {
                         break;
                     }
                 }
+                assert!(lines.next_line().await.unwrap().is_none());
             };
-            let ((), result) = tokio::join!(
-                agent,
-                client.fork_or_resume_copy(Path::new("/private"), "source")
-            );
-            assert_eq!(result.is_ok(), success);
+            let fork = async {
+                let result = client
+                    .fork_or_resume_copy(Path::new("/private"), "source")
+                    .await;
+                client.close_output();
+                result
+            };
+            let ((), result) = tokio::join!(agent, fork);
+            match expected {
+                Ok(id) => assert_eq!(result.unwrap()["sessionId"], id),
+                Err(expected) => {
+                    let error = result.unwrap_err();
+                    assert_eq!(error.status, expected.status);
+                    assert_eq!(error.code, expected.code);
+                    assert_eq!(error.message, expected.message);
+                }
+            }
         }
     }
 

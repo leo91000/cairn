@@ -42,9 +42,18 @@ async fn seeded_store(root: &std::path::Path) -> Store {
     store
 }
 
+fn all_entries(db: &Db<'_>, run: &str) -> Result<Vec<TimelineEntry>> {
+    entries(
+        db,
+        run,
+        "t.chat_id=?1 ORDER BY t.position,t.id",
+        params![run],
+    )
+}
+
 async fn cards(store: &Store, run: &str) -> Vec<TimelineEntry> {
     let run = run.to_owned();
-    store.read(move |db| window(db, &run, 0)).await.unwrap()
+    store.read(move |db| all_entries(db, &run)).await.unwrap()
 }
 
 #[tokio::test]
@@ -231,24 +240,17 @@ async fn checkpoint_keeps_no_failure_text_and_still_folds_truncated_reasons() {
     let store = seeded_store(root.path()).await;
     let db = Connection::open(root.path().join("manager.db")).unwrap();
     let message = "private diagnostic with a long tail";
-    store
-        .event(
-            CODEX,
-            &EventKind::TurnFailed,
-            message,
-            Some(serde_json::json!({"error":{"message":message}})),
-        )
-        .await
-        .unwrap();
-    store
-        .event(
-            CODEX,
-            &EventKind::TurnFailed,
-            message,
-            Some(serde_json::json!({"error":{"message":message}})),
-        )
-        .await
-        .unwrap();
+    for _ in 0..2 {
+        store
+            .event(
+                CODEX,
+                &EventKind::TurnFailed,
+                message,
+                Some(serde_json::json!({"error":{"message":message}})),
+            )
+            .await
+            .unwrap();
+    }
     let latest: i64 = db
         .query_row(
             "SELECT max(id) FROM events WHERE chat_id=?",
@@ -543,9 +545,11 @@ async fn live_batches_full_replay_and_checkpoint_restart_build_the_same_timeline
     .unwrap();
     drop(db);
     let mut batch = Vec::new();
+    let event_count = corpus.len();
     for (index, event) in corpus.into_iter().enumerate() {
         batch.push(event);
-        if index % 3 != 2 && index % 7 != 0 {
+        let flush = index % 3 == 2 || index.is_multiple_of(7) || index + 1 == event_count;
+        if !flush {
             continue;
         }
         let events = std::mem::take(&mut batch);
@@ -568,25 +572,6 @@ async fn live_batches_full_replay_and_checkpoint_restart_build_the_same_timeline
             .await
             .unwrap();
     }
-    let events = std::mem::take(&mut batch);
-    store
-        .write(move |db| {
-            for (run, created_at, kind, text, payload) in events {
-                let payload = payload
-                    .map(|p| serde_json::from_str::<Value>(&p))
-                    .transpose()?;
-                db.event_at(
-                    &run,
-                    &EventKind::from_adapter(&kind),
-                    &text,
-                    payload.as_ref(),
-                    created_at,
-                )?;
-            }
-            Ok(())
-        })
-        .await
-        .unwrap();
     drop(store);
 
     let db = Connection::open(root.path().join("manager.db")).unwrap();
@@ -692,7 +677,7 @@ async fn shared_client_corpus_matches_the_server_timeline() {
                     db.event_page(&id, 0, 1000)?,
                     crate::live::wire::Shape::Live,
                 );
-                Ok((events, window(db, &id, 0)?))
+                Ok((events, all_entries(db, &id)?))
             })
             .await
             .unwrap();
@@ -1011,6 +996,21 @@ fn reconnect_diagnostics_recover_and_event_shaped_stderr_stays_process_output() 
     );
 }
 
+async fn active_background_notices(store: &Store) -> Vec<TimelineNotice> {
+    cards(store, CODEX)
+        .await
+        .into_iter()
+        .filter_map(|entry| match entry.content {
+            TimelineContent::Notice { notice }
+                if notice.code == NoticeCode::BackgroundTasks && notice.waiting_since.is_some() =>
+            {
+                Some(*notice)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 #[tokio::test]
 async fn background_wait_tracks_changes_resumption_and_restart() {
     let root = tempfile::tempdir().unwrap();
@@ -1027,22 +1027,10 @@ async fn background_wait_tracks_changes_resumption_and_restart() {
         )
         .await
         .unwrap();
-    let first = cards(&store, CODEX)
-        .await
-        .into_iter()
-        .filter_map(|entry| match entry.content {
-            TimelineContent::Notice { notice }
-                if notice.code == NoticeCode::BackgroundTasks && notice.waiting_since.is_some() =>
-            {
-                Some((entry.id, notice))
-            }
-            _ => None,
-        })
-        .next_back()
-        .unwrap();
-    let since = first.1.waiting_since.unwrap();
-    assert_eq!(first.1.tasks, vec!["Build", ""]);
-    assert_eq!(first.1.task_ids, vec!["one", "two"]);
+    let first = active_background_notices(&store).await.pop().unwrap();
+    let since = first.waiting_since.unwrap();
+    assert_eq!(first.tasks, vec!["Build", ""]);
+    assert_eq!(first.task_ids, vec!["one", "two"]);
     store
         .event(
             CODEX,
@@ -1063,18 +1051,7 @@ async fn background_wait_tracks_changes_resumption_and_restart() {
         )
         .await
         .unwrap();
-    let active = cards(&store, CODEX)
-        .await
-        .into_iter()
-        .filter_map(|entry| match entry.content {
-            TimelineContent::Notice { notice }
-                if notice.code == NoticeCode::BackgroundTasks && notice.waiting_since.is_some() =>
-            {
-                Some(notice)
-            }
-            _ => None,
-        })
-        .collect::<Vec<_>>();
+    let active = active_background_notices(&store).await;
     assert_eq!(active.len(), 1);
     assert_eq!(active[0].waiting_since, Some(since));
     assert_eq!(active[0].tasks, vec!["Watch"]);
@@ -1089,9 +1066,7 @@ async fn background_wait_tracks_changes_resumption_and_restart() {
         )
         .await
         .unwrap();
-    assert!(cards(&store, CODEX).await.into_iter().all(|entry| !matches!(entry.content,
-        TimelineContent::Notice { notice } if notice.code == NoticeCode::BackgroundTasks && notice.waiting_since.is_some()
-    )));
+    assert!(active_background_notices(&store).await.is_empty());
     store
         .event(
             CODEX,
@@ -1101,9 +1076,7 @@ async fn background_wait_tracks_changes_resumption_and_restart() {
         )
         .await
         .unwrap();
-    assert!(cards(&store, CODEX).await.into_iter().all(|entry| !matches!(entry.content,
-        TimelineContent::Notice { notice } if notice.code == NoticeCode::BackgroundTasks && notice.waiting_since.is_some()
-    )));
+    assert!(active_background_notices(&store).await.is_empty());
 }
 
 #[tokio::test]
@@ -1129,18 +1102,7 @@ async fn empty_wait_ends_the_interval_and_a_new_wait_gets_a_new_start() {
         })
         .await
         .unwrap();
-    let active = cards(&store, CODEX)
-        .await
-        .into_iter()
-        .filter_map(|entry| match entry.content {
-            TimelineContent::Notice { notice }
-                if notice.code == NoticeCode::BackgroundTasks && notice.waiting_since.is_some() =>
-            {
-                Some(notice)
-            }
-            _ => None,
-        })
-        .collect::<Vec<_>>();
+    let active = active_background_notices(&store).await;
     assert_eq!(active.len(), 1);
     assert_eq!(active[0].waiting_since, Some(3000));
     assert_eq!(active[0].tasks, vec!["second"]);
@@ -1155,9 +1117,7 @@ async fn empty_wait_ends_the_interval_and_a_new_wait_gets_a_new_start() {
         )
         .await
         .unwrap();
-    assert!(cards(&store, CODEX).await.into_iter().all(|entry| !matches!(entry.content,
-        TimelineContent::Notice { notice } if notice.code == NoticeCode::BackgroundTasks && notice.waiting_since.is_some()
-    )));
+    assert!(active_background_notices(&store).await.is_empty());
 }
 
 #[tokio::test]
@@ -1331,7 +1291,7 @@ async fn turn_timing_ignores_a_recovered_summary_after_restart() {
             let before = state(db, "chat")?.timing.unwrap();
             db.restore_chat_summaries(None)?;
             assert!(
-                window(db, "chat", 0)?
+                all_entries(db, "chat")?
                     .iter()
                     .any(|entry| matches!(entry.content, TimelineContent::AgentMessage { .. }))
             );

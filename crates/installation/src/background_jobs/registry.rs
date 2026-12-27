@@ -1,5 +1,5 @@
 #[cfg(unix)]
-use crate::platform::{libc, net::UnixStream, os::fd::AsRawFd};
+use crate::platform::net::UnixStream;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -248,10 +248,7 @@ impl Registry {
     fn spawn_helper(&self) -> Result<(tokio::process::Child, UnixStream)> {
         use std::process::Stdio;
 
-        let (parent, child_control) = crate::platform::os::unix::net::UnixStream::pair()?;
-        parent.set_nonblocking(true)?;
-        let control = UnixStream::from_std(parent)?;
-        let descriptor = child_control.as_raw_fd();
+        let (control, child_control) = super::process::control_socket()?;
         let mut process = crate::process::command(
             self.executable
                 .to_str()
@@ -267,20 +264,10 @@ impl Registry {
             process.env(super::request::SUDO_FALLBACK, "1");
         }
         process
-            .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(false);
-        unsafe {
-            process.pre_exec(move || {
-                if libc::dup2(descriptor, 3) < 0 || libc::fcntl(3, libc::F_SETFD, 0) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        let child = process.spawn()?;
-        drop(child_control);
+        let child = super::process::spawn_helper(process, child_control)?;
         Ok((child, control))
     }
 
@@ -288,22 +275,21 @@ impl Registry {
         self.jobs.get(call_id).map(|job| job.id.clone())
     }
 
-    pub fn status(&self, id: &str) -> Result<Outcome> {
+    fn job_by_id(&self, id: &str) -> Result<&Job> {
         self.jobs
             .values()
             .find(|job| job.id == id)
-            .map(|job| job.result.borrow().clone())
             .ok_or_else(|| Error::not_found("Job does not belong to this environment."))
+    }
+
+    pub fn status(&self, id: &str) -> Result<Outcome> {
+        Ok(self.job_by_id(id)?.result.borrow().clone())
     }
 
     /// Internal environment observation; callers cannot infer another run's job
     /// IDs because this registry belongs to exactly one admitted environment.
     pub fn subscribe(&self, id: &str) -> Result<watch::Receiver<Outcome>> {
-        self.jobs
-            .values()
-            .find(|job| job.id == id)
-            .map(|job| job.result.clone())
-            .ok_or_else(|| Error::not_found("Job does not belong to this environment."))
+        Ok(self.job_by_id(id)?.result.clone())
     }
 
     pub(crate) fn executable(&self) -> &Path {
@@ -444,10 +430,7 @@ mod tests {
 
     #[tokio::test]
     async fn cancelled_before_delivery_never_sends_command() {
-        let (parent, child_socket) = crate::platform::os::unix::net::UnixStream::pair().unwrap();
-        parent.set_nonblocking(true).unwrap();
-        let mut parent = UnixStream::from_std(parent).unwrap();
-        let fd = child_socket.as_raw_fd();
+        let (mut parent, child_socket) = super::super::process::control_socket().unwrap();
         let directory = tempfile::tempdir().unwrap();
         let marker = directory.path().join("unexpected");
         let mut command = tokio::process::Command::new("/bin/bash");
@@ -457,16 +440,7 @@ mod tests {
             "job-test",
             marker.to_str().unwrap(),
         ]);
-        unsafe {
-            command.pre_exec(move || {
-                if libc::dup2(fd, 3) < 0 || libc::fcntl(3, libc::F_SETFD, 0) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        let child = command.spawn().unwrap();
-        drop(child_socket);
+        let child = super::super::process::spawn_helper(command, child_socket).unwrap();
         let stop = CancellationToken::new();
         stop.cancel();
         let result = tokio::time::timeout(

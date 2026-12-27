@@ -4,7 +4,6 @@ import {
   onBeforeUnmount,
   onMounted,
   ref,
-  watch,
 } from 'vue'
 import { getHookRuleTriggering } from '../../../../packages/contracts/generated/getHookRuleTriggering'
 import { listHookRuleTriggerings } from '../../../../packages/contracts/generated/listHookRuleTriggerings'
@@ -32,6 +31,8 @@ const loading = ref(true)
 const error = ref('')
 const open = ref<string | null>(null)
 const detail = ref<HookRuleTriggering | null>(null)
+const detailError = ref('')
+let pendingDetail: symbol | undefined
 const now = ref(Date.now())
 const paged = ref(false)
 const paging = ref(false)
@@ -43,10 +44,9 @@ async function load(more = false) {
   if (more)
     paging.value = true
   const asked = ++generation
-  const ruleId = props.ruleId
   try {
     const output = await listHookRuleTriggerings(api, { ruleId: props.ruleId, cursor: more ? next.value : null })
-    if (disposed || asked !== generation || props.ruleId !== ruleId)
+    if (disposed || asked !== generation)
       return
     if (more)
       paged.value = true
@@ -69,17 +69,24 @@ async function load(more = false) {
 }
 
 async function loadDetail(id: string) {
+  const request = Symbol('triggering detail')
+  pendingDetail = request
+  const current = () => !disposed && pendingDetail === request && open.value === id
   try {
     const loaded = await getHookRuleTriggering(api, { triggeringId: id })
-    if (!disposed && open.value === id) {
+    if (current()) {
       detail.value = loaded
       triggerings.value = triggerings.value.map(entry => entry.id === id ? loaded : entry)
-      error.value = ''
+      detailError.value = ''
     }
   }
   catch (e) {
-    if (!disposed && open.value === id)
-      error.value = (e as Error).message
+    if (current())
+      detailError.value = (e as Error).message || 'The triggering could not be loaded.'
+  }
+  finally {
+    if (pendingDetail === request)
+      pendingDetail = undefined
   }
 }
 
@@ -91,6 +98,7 @@ async function toggle(triggering: HookRuleTriggering) {
 
   open.value = triggering.id
   detail.value = null
+  detailError.value = ''
   await loadDetail(triggering.id)
 }
 
@@ -101,19 +109,12 @@ const tones: Record<string, string> = {
   active: 'bg-accent',
 }
 
-watch(() => props.ruleId, () => {
-  loading.value = true
-  open.value = null
-  paged.value = false
-  paging.value = false
-  void load()
-})
 onMounted(() => {
   void load()
   timer = setInterval(() => {
     now.value = Date.now()
     if (!document.hidden) {
-      if (open.value && detail.value && ['running', 'waiting', 'retrying'].includes(detail.value.status))
+      if (open.value && !pendingDetail && (!detail.value || ['running', 'waiting', 'retrying'].includes(detail.value.status)))
         void loadDetail(open.value)
       else if (!open.value && !paged.value && !paging.value)
         void load()
@@ -171,9 +172,14 @@ const pretty = (value: unknown) => JSON.stringify(value, null, 2)
         </button>
         <RuleOverlapNotice v-if="triggering.overlap" :overlap="triggering.overlap" :check-only="triggering.actions === 0" />
         <div v-if="open === triggering.id" class="grid gap-3 border-t border-line p-3.5">
-          <p v-if="!detail" class="m-0! text-sm text-muted">
-            Loading…
+          <p v-if="detailError" class="m-0! text-sm text-coral" role="alert">
+            {{ detailError }}
           </p>
+          <template v-if="!detail">
+            <p v-if="!detailError" class="m-0! text-sm text-muted">
+              Loading…
+            </p>
+          </template>
           <p v-else-if="!detail.detailsVisible" class="m-0! flex items-center gap-2 text-sm text-muted">
             <Icon :name="Lock" :size="15" />Its event and actions are visible to the rule’s creator, the owner and the members who can use its execution agent.
           </p>

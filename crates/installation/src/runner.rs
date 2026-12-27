@@ -276,7 +276,7 @@ mod tests {
     }
 
     /// An attempt that is still starting: it has no guest socket yet.
-    fn starting_attempt(run: &str) -> (watch::Sender<bool>, Attempt) {
+    pub(super) fn starting_attempt(run: &str) -> (watch::Sender<bool>, Attempt) {
         let (done, receiver) = watch::channel(false);
         let attempt = Attempt {
             stop: CancellationToken::new(),
@@ -316,29 +316,26 @@ mod tests {
         let (_done, active) = starting_attempt(&run);
         broker.active.lock().await.insert(attempt.clone(), active);
         let app = router(broker.clone());
+        let storage_status = async || {
+            let response = app
+                .clone()
+                .oneshot(authorized_post(
+                    format!("/disks/{run}/storage-status"),
+                    Body::empty(),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            let bytes = axum::body::to_bytes(response.into_body(), 65536)
+                .await
+                .unwrap();
+            serde_json::from_slice::<Value>(&bytes).unwrap()
+        };
         for enabled in [true, false] {
             suspension::set_reason(&broker.state, &attempt, &Reason::Storage, enabled)
                 .await
                 .unwrap();
-            let response = app
-                .clone()
-                .oneshot(
-                    axum::http::Request::builder()
-                        .method("POST")
-                        .uri(format!("/disks/{run}/storage-status"))
-                        .header("authorization", format!("Bearer {SECRET}"))
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(response.status(), 200);
-            let value: Value = serde_json::from_slice(
-                &axum::body::to_bytes(response.into_body(), 65536)
-                    .await
-                    .unwrap(),
-            )
-            .unwrap();
+            let value = storage_status().await;
             assert_eq!(
                 value["imageBytes"],
                 crate::storage::reservation::raw_bytes(&disk).unwrap()
@@ -354,23 +351,7 @@ mod tests {
             );
         }
         broker.active.lock().await.remove(&attempt);
-        let response = app
-            .oneshot(
-                axum::http::Request::builder()
-                    .method("POST")
-                    .uri(format!("/disks/{run}/storage-status"))
-                    .header("authorization", format!("Bearer {SECRET}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let value: Value = serde_json::from_slice(
-            &axum::body::to_bytes(response.into_body(), 65536)
-                .await
-                .unwrap(),
-        )
-        .unwrap();
+        let value = storage_status().await;
         assert_eq!(value.get("waitingFor"), Some(&Value::Null));
     }
 
@@ -450,6 +431,27 @@ mod tests {
         assert_eq!(health["pool"]["quarantined"], true);
     }
 
+    async fn assert_pending_observations(
+        app: &Router,
+        request: impl Fn() -> axum::http::Request<Body>,
+    ) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            futures_util::future::join_all((0..64).map(|_| async {
+                let response = app.clone().oneshot(request()).await.unwrap();
+                assert_eq!(response.status(), axum::http::StatusCode::ACCEPTED);
+                assert!(
+                    axum::body::to_bytes(response.into_body(), 1024)
+                        .await
+                        .unwrap()
+                        .is_empty()
+                );
+            }))
+            .await;
+        })
+        .await
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn pending_codex_close_observations_release_their_response_slots() {
         let root = tempfile::tempdir().unwrap();
@@ -459,32 +461,19 @@ mod tests {
         broker.active.lock().await.insert(id.clone(), attempt);
         std::fs::write(broker.state_file(&id, "exit"), "0").unwrap();
         let app = router(broker.clone());
-        let observe = || {
-            app.clone().oneshot(authorized_post(
+        let request = || {
+            authorized_post(
                 format!("/runs/{id}/wait?{CODEX_CLOSE_WAIT_QUERY}"),
                 Body::empty(),
-            ))
+            )
         };
 
         // A full complement of observations must leave no unfinished bodies
         // occupying the transport while the node still needs to deliver Close.
-        let pending = tokio::time::timeout(Duration::from_secs(2), async {
-            futures_util::future::join_all((0..64).map(|_| async {
-                let response = observe().await.unwrap();
-                assert_eq!(response.status(), axum::http::StatusCode::ACCEPTED);
-                assert!(
-                    axum::body::to_bytes(response.into_body(), 1024)
-                        .await
-                        .unwrap()
-                        .is_empty()
-                );
-            }))
-            .await
-        });
-        pending.await.unwrap();
+        assert_pending_observations(&app, request).await;
 
         broker.active.lock().await.remove(&id);
-        let response = observe().await.unwrap();
+        let response = app.oneshot(request()).await.unwrap();
         assert_eq!(response.status(), axum::http::StatusCode::OK);
         let body = axum::body::to_bytes(response.into_body(), 1024)
             .await
@@ -534,25 +523,7 @@ mod tests {
             .unwrap();
         assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
 
-        tokio::time::timeout(Duration::from_secs(2), async {
-            futures_util::future::join_all((0..64).map(|_| async {
-                let pending = app
-                    .clone()
-                    .oneshot(request(&turn, &query, SECRET))
-                    .await
-                    .unwrap();
-                assert_eq!(pending.status(), StatusCode::ACCEPTED);
-                assert!(
-                    axum::body::to_bytes(pending.into_body(), 1024)
-                        .await
-                        .unwrap()
-                        .is_empty()
-                );
-            }))
-            .await;
-        })
-        .await
-        .unwrap();
+        assert_pending_observations(&app, || request(&turn, &query, SECRET)).await;
 
         let wait = app.clone().oneshot(request(&turn, "", SECRET));
         tokio::pin!(wait);
@@ -588,6 +559,18 @@ mod tests {
         }
     }
 
+    async fn drain_wait_body(mut body: axum::body::BodyDataStream) -> Vec<u8> {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let mut bytes = Vec::new();
+            while let Some(chunk) = body.next().await {
+                bytes.extend_from_slice(&chunk.unwrap());
+            }
+            bytes
+        })
+        .await
+        .unwrap()
+    }
+
     #[tokio::test]
     async fn wait_does_not_report_completion_until_the_attempt_is_released() {
         let root = tempfile::tempdir().unwrap();
@@ -614,15 +597,7 @@ mod tests {
         );
 
         broker.active.lock().await.remove(&id);
-        let bytes = tokio::time::timeout(Duration::from_secs(2), async {
-            let mut bytes = Vec::new();
-            while let Some(chunk) = body.next().await {
-                bytes.extend_from_slice(&chunk.unwrap());
-            }
-            bytes
-        })
-        .await
-        .unwrap();
+        let bytes = drain_wait_body(body).await;
         assert_eq!(
             serde_json::from_slice::<Value>(&bytes).unwrap(),
             json!({ "StatusCode": 0 })
@@ -672,15 +647,7 @@ mod tests {
         std::fs::remove_file(hardlink).unwrap();
         assert!(other.is_err());
         broker.active.lock().await.remove(&id);
-        let bytes = tokio::time::timeout(Duration::from_secs(2), async {
-            let mut bytes = Vec::new();
-            while let Some(chunk) = body.next().await {
-                bytes.extend_from_slice(&chunk.unwrap());
-            }
-            bytes
-        })
-        .await
-        .unwrap();
+        let bytes = drain_wait_body(body).await;
         assert_eq!(
             serde_json::from_slice::<Value>(&bytes).unwrap(),
             json!({ "StatusCode": 70, "FinalizationFailed": true })
@@ -734,18 +701,7 @@ mod tests {
         std::fs::write(directory.join("data.ext4"), b"old disk").unwrap();
         let active = broker.active.lock().await;
         let app = router(broker.clone());
-        let caller = tokio::spawn(
-            app.oneshot(
-                axum::http::Request::builder()
-                    .method("POST")
-                    .uri(format!("/disks/{run}/delete"))
-                    .header("authorization", format!("Bearer {SECRET}"))
-                    .body(Body::from(
-                        json!({ "retirementId": retirement }).to_string(),
-                    ))
-                    .unwrap(),
-            ),
-        );
+        let caller = tokio::spawn(app.oneshot(retirement_request(&run, &retirement)));
         let receipts = state.join("disk-retirements").join(&run);
         tokio::time::timeout(Duration::from_secs(5), async {
             while !receipts.join("lock").exists() {
@@ -972,18 +928,18 @@ mod tests {
         restarted_server.abort();
     }
 
+    fn retirement_request(run: &str, id: &str) -> axum::http::Request<Body> {
+        authorized_post(
+            format!("/disks/{run}/delete"),
+            Body::from(json!({ "retirementId": id }).to_string()),
+        )
+    }
+
     #[tokio::test]
     async fn late_retirement_retry_preserves_the_next_vm_environment() {
         async fn retire(app: &Router, run: &str, id: &str) -> axum::response::Response {
             app.clone()
-                .oneshot(
-                    axum::http::Request::builder()
-                        .method("POST")
-                        .uri(format!("/disks/{run}/delete"))
-                        .header("authorization", format!("Bearer {SECRET}"))
-                        .body(Body::from(json!({ "retirementId": id }).to_string()))
-                        .unwrap(),
-                )
+                .oneshot(retirement_request(run, id))
                 .await
                 .unwrap()
         }
@@ -1130,21 +1086,9 @@ mod tests {
     #[tokio::test]
     async fn workspace_disk_deletion_uses_authenticated_http_and_preserves_the_lock() {
         let root = tempfile::TempDir::new().unwrap();
-        let data = root.path().join("data");
-        let state = root.path().join("state");
-        private_dir(&data).await.unwrap();
-        private_dir(&state).await.unwrap();
-        std::fs::write(data.join("runner-secret"), SECRET).unwrap();
-        let stop = CancellationToken::new();
-        let pool = Pool::new(
-            state.clone(),
-            root.path().join("unused-image"),
-            stop.clone(),
-            1,
-        )
-        .await
-        .unwrap();
-        let app = router(Broker::new(data.clone(), state.clone(), pool, stop));
+        let broker = fixture_broker(root.path()).await;
+        let state = broker.state.clone();
+        let app = router(broker);
         let run = crate::config::id();
         let failed_attempt = crate::config::id();
         std::fs::write(state.join(format!("{failed_attempt}.run")), &run).unwrap();

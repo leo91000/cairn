@@ -1,5 +1,4 @@
 import type { Locator, Page, TestInfo } from '@playwright/test'
-import type { ChatEvent } from '../../packages/contracts/contracts'
 import type { Workspace } from './fixtures'
 import { randomUUID } from 'node:crypto'
 import {
@@ -50,8 +49,7 @@ async function checkMobileLayouts(page: Page, workspace: Workspace, testInfo: Te
   test.setTimeout(180000)
   const errors: string[] = []
   page.on('pageerror', error => errors.push(error.message))
-  await page.goto(workspacePath('/'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/')
   await expect(page.locator('.shell')).toBeVisible()
   const chats = await page.request.get(`/api/installations/${workspace.installationId}/api/chats`).then(response => response.json())
   const chat = chats.find((item: { status: string }) => item.status === 'succeeded')
@@ -71,7 +69,6 @@ async function checkMobileLayouts(page: Page, workspace: Workspace, testInfo: Te
       '/skills': 'Skills',
       '/connections': 'Connections',
       '/mcps': 'Connections',
-      '/settings': 'Account',
       '/settings/installation': 'Installation',
     }
     const sidebar = page.getByRole('complementary', { name: 'Sidebar', exact: true })
@@ -110,7 +107,6 @@ async function checkMobileLayouts(page: Page, workspace: Workspace, testInfo: Te
       '/projects': 'Projects',
       '/skills': 'Skills',
       '/connections': 'Connections',
-      '/settings': 'Settings',
       '/settings/installation': 'Settings',
       '/mcps': 'MCP servers',
     }
@@ -385,71 +381,26 @@ async function checkMobileLayouts(page: Page, workspace: Workspace, testInfo: Te
     await expect(sheet).toBeVisible()
   }
 
-  const outcomeEvents: ChatEvent[] = [
+  workspace.service.store.seedEvents(outcomeChat.id, [
     {
-      id: 1,
-      chatId: outcomeChat.id,
-      createdAt: 1000,
       type: 'error',
       text: '',
       payload: { message: 'WebSocket connection failed: 503 Service Unavailable' },
     },
-    {
-      id: 2,
-      chatId: outcomeChat.id,
-      createdAt: 2000,
+    ...['rg needle src', 'diff before after', 'pnpm test'].map(command => ({
       type: 'item.completed',
       text: '',
       payload: {
         item: {
           type: 'command_execution',
-          command: 'rg needle src',
+          command,
           exit_code: 1,
           status: 'failed',
         },
       },
-    },
-    {
-      id: 3,
-      chatId: outcomeChat.id,
-      createdAt: 3000,
-      type: 'item.completed',
-      text: '',
-      payload: {
-        item: {
-          type: 'command_execution',
-          command: 'diff before after',
-          exit_code: 1,
-          status: 'failed',
-        },
-      },
-    },
-    {
-      id: 4,
-      chatId: outcomeChat.id,
-      createdAt: 4000,
-      type: 'item.completed',
-      text: '',
-      payload: {
-        item: {
-          type: 'command_execution',
-          command: 'pnpm test',
-          exit_code: 1,
-          status: 'failed',
-        },
-      },
-    },
-    {
-      id: 5,
-      chatId: outcomeChat.id,
-      createdAt: 5000,
-      type: 'turn.completed',
-      text: '',
-      payload: {},
-    },
-  ]
-  for (const event of outcomeEvents)
-    workspace.service.store.event(outcomeChat.id, event.type, event.text, event.payload)
+    })),
+    { type: 'turn.completed', text: '', payload: {} },
+  ])
   await navigate(`/chats/${outcomeChat.id}`)
   // Expected outcomes and a recovered connection are not failures: only the test run counts.
   await expect(page.getByTestId('agent-actions')).toContainText('1 failure')
@@ -477,22 +428,14 @@ test('large agent selector layouts', async ({ page, workspace }, testInfo) => {
   const errors: string[] = []
   page.on('pageerror', error => errors.push(error.message))
   const agents = Array.from({ length: 10000 }, (_, index) => ({
-    id: `virtual-${index}`,
+    agentId: `virtual-${index}`,
     name: index === 4999 ? 'Équipe sécurité' : `Agent ${index.toString().padStart(5, '0')}`,
-    description: `Maintains project ${index}`,
-    // A current installation marks its agents as holding their live grants.
-    model: '',
-    reasoning: 'high',
-    access: {
-      projects: null,
-      skills: null,
-      sandbox: 'yolo',
-    },
+    native: false,
   }))
   await page.route('**/api/hook-rules/catalog', async (route) => {
     const response = await route.fetch()
     const catalog = await response.json()
-    await route.fulfill({ json: { ...catalog, agents: agents.map(agent => ({ agentId: agent.id, name: agent.name, native: false })) } })
+    await route.fulfill({ json: { ...catalog, agents } })
   })
   await page.goto(workspacePath('/rules'))
   await workspace.signIn(page)

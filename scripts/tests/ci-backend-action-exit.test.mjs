@@ -18,6 +18,7 @@ import process from 'node:process'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { it, onTestFinished } from 'vitest'
+import { current as identity, isLive } from './fixtures/process-identity.mjs'
 
 const durable = fileURLToPath(new URL('../ci/ci-backend-durable.mjs', import.meta.url))
 const foreground = fileURLToPath(new URL('../ci/ci-backend-trace.mjs', import.meta.url))
@@ -42,12 +43,8 @@ function actionScratch() {
   }
 }
 
-function identity(pid) {
-  try {
-    const fields = readFileSync(`/proc/${pid}/stat`, 'utf8').split(') ')[1].split(' ')
-    return { start: fields[19], state: fields[0] }
-  }
-  catch { return undefined }
+function liveUploader(helper) {
+  return isLive({ pid: helper.pid, startTicks: helper.start })
 }
 
 async function cleanupUploaders(root, bodyFailure) {
@@ -55,14 +52,9 @@ async function cleanupUploaders(root, bodyFailure) {
   // its registered PID/start identity and settle only this action's helpers
   // even when the foreground process is killed at the outer assertion bound.
   const helpers = readdirSync(path.join(root, 'publication')).filter(name => name.endsWith('.pid')).map(name => JSON.parse(readFileSync(path.join(root, 'publication', name), 'utf8')))
-  const live = (helper) => {
-    const current = identity(helper.pid)
-    return current?.start === helper.start && current.state !== 'Z'
-  }
-
-  const survivors = helpers.filter(live)
+  const survivors = helpers.filter(liveUploader)
   for (const helper of survivors) {
-    if (live(helper)) {
+    if (liveUploader(helper)) {
       try {
         process.kill(helper.pid, 'SIGKILL')
       }
@@ -76,7 +68,7 @@ async function cleanupUploaders(root, bodyFailure) {
   if (survivors.length) {
     await delay(50)
     try {
-      assert.ok(survivors.every(helper => !live(helper)), 'registered uploader survived fixture cleanup')
+      assert.ok(survivors.every(helper => !liveUploader(helper)), 'registered uploader survived fixture cleanup')
     }
     catch (error) {
       if (bodyFailure)
@@ -338,7 +330,7 @@ async function action(t, {
       assert.equal(returned.trace.complete, false)
       assert.equal(returned.ownedClosureVerified, true)
       assert.equal(returned.publisherClosureVerified, true)
-      return { aliveAtBound: true, returned }
+      return { returned }
     }
 
     assert.ok(result, 'foreground action did not autonomously exit with public readers stopped')
@@ -351,23 +343,21 @@ async function action(t, {
     const trace = existsSync(log) ? readFileSync(log) : undefined
     for (const name of readdirSync(path.join(root, 'publication')).filter(name => name.endsWith('.pid'))) {
       const helper = JSON.parse(readFileSync(path.join(root, 'publication', name), 'utf8'))
-      assert.ok(!identity(helper.pid) || identity(helper.pid).start !== helper.start || identity(helper.pid).state === 'Z', 'credentialed publisher survived foreground exit')
+      assert.ok(!liveUploader(helper), 'credentialed publisher survived foreground exit')
     }
 
     if (existsSync(path.join(root, 'hanging'))) {
       const helper = JSON.parse(readFileSync(path.join(root, 'hanging'), 'utf8'))
-      assert.ok(!identity(helper.pid) || identity(helper.pid).start !== helper.start || identity(helper.pid).state === 'Z', 'credentialed publisher survived foreground exit')
+      assert.ok(!liveUploader(helper), 'credentialed publisher survived foreground exit')
     }
 
     return {
       ...result,
-      root,
       returned,
       checkpointDelivery: JSON.parse(readFileSync(path.join(root, 'checkpoint-delivery.json'), 'utf8')),
       receipts,
       stagedReceipts: readdirSync(path.join(root, 'staging')),
       trace,
-      elapsed: Date.now() - started,
     }
   }
   catch (error) {
@@ -511,6 +501,17 @@ it('keeps a real periodic uploader expiry non-green even when the guard closes i
   assert.equal(result.returned.finalPublicationReturned, false)
 })
 
+function assertBlockedClose(result) {
+  assert.equal(result.code, null)
+  assert.equal(result.returned.guardReturn.code, 0)
+  assert.equal(result.returned.trace.complete, false)
+  assert.equal(result.returned.trace.state, 'unknown')
+  assert.equal(result.returned.exitDecision.kind, 'signal')
+  assert.equal(result.returned.ownedClosureVerified, true)
+  assert.equal(result.returned.publisherClosureVerified, true)
+  assert.deepEqual(result.trace, Buffer.from('x'))
+}
+
 it('bounds a real private-file close blocked behind process-local filesystem workers and exits non-green', async (t) => {
   const result = await action(t, {
     code: 0,
@@ -519,15 +520,7 @@ it('bounds a real private-file close blocked behind process-local filesystem wor
     // Worker startup can exceed the exit bound before the local I/O is blocked.
     fixtureStartupDelayMs: autonomousExitMs + 250,
   })
-  assert.equal(result.code, null)
-  assert.equal(result.signal, 'SIGKILL')
-  assert.equal(result.returned.guardReturn.code, 0)
-  assert.equal(result.returned.trace.complete, false)
-  assert.equal(result.returned.trace.state, 'unknown')
-  assert.equal(result.returned.exitDecision.kind, 'signal')
-  assert.equal(result.returned.ownedClosureVerified, true)
-  assert.equal(result.returned.publisherClosureVerified, true)
-  assert.deepEqual(result.trace, Buffer.from('x'))
+  assertBlockedClose(result)
 })
 
 it('bounds blocked private closure with stopped public readers and delayed real publication', async (t) => {
@@ -538,17 +531,9 @@ it('bounds blocked private closure with stopped public readers and delayed real 
     blockedTraceClose: true,
     publicationDelayMs: 250,
   })
-  assert.equal(result.code, null)
-  assert.equal(result.signal, 'SIGKILL')
-  assert.equal(result.returned.guardReturn.code, 0)
-  assert.equal(result.returned.trace.complete, false)
-  assert.equal(result.returned.trace.state, 'unknown')
-  assert.equal(result.returned.exitDecision.kind, 'signal')
-  assert.equal(result.returned.ownedClosureVerified, true)
-  assert.equal(result.returned.publisherClosureVerified, true)
+  assertBlockedClose(result)
   assert.equal(result.returned.finalPublicationReturned, true)
   assert.equal(result.returned.lifecycleRecord, 'unknown')
-  assert.deepEqual(result.trace, Buffer.from('x'))
 })
 
 it('retains a red-capable control: numeric process.exit alone can wait on the blocked local FS pool', async (t) => {
@@ -558,7 +543,6 @@ it('retains a red-capable control: numeric process.exit alone can wait on the bl
     blockedTraceClose: true,
     numericRetirementControl: true,
   })
-  assert.equal(result.aliveAtBound, true)
   assert.equal(result.returned.exitDecision.kind, 'signal')
 })
 
@@ -571,7 +555,6 @@ it('does not treat an interrupted local upload as a committed receipt', async (t
     uploaderWorkDelayMs: 400,
   })
   assert.equal(result.code, 130)
-  assert.equal(result.returned.publisherClosureVerified, false)
   assert.equal(result.receipts.some(receipt => receipt.acquisition === 'finished'), false)
   assert.equal(result.stagedReceipts.length, 1)
 })

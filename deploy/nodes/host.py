@@ -10,7 +10,6 @@ import signal
 import subprocess
 import sys
 import time
-import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -239,12 +238,11 @@ def update(config, release):
                            prepare, launch)
     if updated is None:
         return
-    if not updated:
+    if updated:
+        config.update(image=image, previousImage=previous, failedImage=None, updateError=None, pendingCompletion=True, pendingSupervisor=True)
+    else:
         config.update(failedImage=image, pendingCompletion=True, updateError='Update health check failed; previous image restored')
-        atomic(ROOT / 'config.json', config)
-        reconcile(config)
-        return
-    config.update(image=image, previousImage=previous, failedImage=None, updateError=None, pendingCompletion=True, pendingSupervisor=True)
+
     atomic(ROOT / 'config.json', config)
     reconcile(config)
 

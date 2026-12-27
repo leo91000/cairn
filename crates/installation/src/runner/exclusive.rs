@@ -49,8 +49,8 @@ impl Acquisition {
         Ok(duration)
     }
 
-    fn validate(&self, time: i64) -> Result<()> {
-        self.duration_ms(time)?;
+    fn validate(&self, time: i64) -> Result<u64> {
+        let duration = self.duration_ms(time)?;
         uuid(&self.id)?;
         uuid(&self.owner_attempt_id)?;
         let mut members = std::collections::HashSet::new();
@@ -69,7 +69,7 @@ impl Acquisition {
         {
             return Err(Error::bad("Invalid exclusive reservation."));
         }
-        Ok(())
+        Ok(duration)
     }
 
     fn contains(&self, attempt: &str) -> bool {
@@ -258,9 +258,8 @@ pub(crate) trait Reservations: Send + Sync + Sized {
             .minimum_available_memory_mi_b
             .filter(|value| *value > 0);
         let received_at = now();
-        request.validate(received_at)?;
-        let (received_boot_ms, deadline_boot_ms) =
-            boot_deadline(request.duration_ms(received_at)?)?;
+        let duration = request.validate(received_at)?;
+        let (received_boot_ms, deadline_boot_ms) = boot_deadline(duration)?;
         let _admission = self.admission().lock().await;
         let mut ledger = self.ledger().lock().await;
         self.read_exclusive(&mut ledger).await?;
@@ -334,33 +333,21 @@ pub(crate) trait Reservations: Send + Sync + Sized {
             self.transition_exclusive(&attempt, &request.pause_reason(), true)
                 .await?;
         }
-        self.validate_members(&request).await?;
-        if ledger
-            .reservation
-            .as_ref()
-            .unwrap()
-            .expired(crate::nodes::boot_ms())
-            || self.stop_token().is_cancelled()
-        {
-            return Err(Error::conflict(
-                "Exclusive acquisition expired before confirmation.",
-            ));
-        }
+
+        let validate_acquisition = async |message: &'static str| {
+            self.validate_members(&request).await?;
+            let reservation = ledger.reservation.as_ref().unwrap();
+            if reservation.expired(crate::nodes::boot_ms()) || self.stop_token().is_cancelled() {
+                return Err(Error::conflict(message));
+            }
+            Ok(())
+        };
+
+        validate_acquisition("Exclusive acquisition expired before confirmation.").await?;
         if let Some(required) = request.minimum_available_memory_mi_b {
             self.qualify_exclusive_memory(ledger, required).await?;
         }
-        self.validate_members(&request).await?;
-        if ledger
-            .reservation
-            .as_ref()
-            .unwrap()
-            .expired(crate::nodes::boot_ms())
-            || self.stop_token().is_cancelled()
-        {
-            return Err(Error::conflict(
-                "Exclusive acquisition expired during memory qualification.",
-            ));
-        }
+        validate_acquisition("Exclusive acquisition expired during memory qualification.").await?;
         self.check_exclusive()?;
         ledger.reservation.as_mut().unwrap().state = "acquired".into();
         self.save_exclusive(ledger).await
@@ -666,6 +653,25 @@ mod tests {
         }
     }
 
+    fn single_owner_request(owner: String) -> Acquisition {
+        Acquisition {
+            owner_attempt_id: owner,
+            member_attempt_ids: Vec::new(),
+            expires_at: now() + 60_000,
+            ..request()
+        }
+    }
+
+    async fn release(broker: &Broker, request: &Acquisition) {
+        broker
+            .release_exclusive(Release {
+                id: request.id.clone(),
+                epoch: request.epoch,
+            })
+            .await
+            .unwrap();
+    }
+
     #[test]
     fn acquisition_is_bounded_and_members_are_distinct() {
         let mut value = request();
@@ -707,8 +713,7 @@ mod tests {
         let mut value = request();
         value.remaining_ms = Some(60_000);
         for clock in [-7_200_000, 0, 7_200_000] {
-            value.validate(clock).unwrap();
-            assert_eq!(value.duration_ms(clock).unwrap(), 60_000);
+            assert_eq!(value.validate(clock).unwrap(), 60_000);
         }
         value.remaining_ms = Some(0);
         assert!(value.validate(0).is_err());
@@ -858,10 +863,7 @@ mod tests {
         let changes: Arc<tokio::sync::Mutex<Vec<String>>> = Arc::default();
         let owner = active_vm(&broker, changes.clone()).await;
         let peer = active_vm(&broker, changes.clone()).await;
-        let mut request = request();
-        request.owner_attempt_id = owner.clone();
-        request.member_attempt_ids.clear();
-        request.expires_at = now() + 60_000;
+        let request = single_owner_request(owner.clone());
         let response = broker.acquire_exclusive(request.clone()).await.unwrap();
         assert_eq!(response["reservation"]["state"], "acquired");
         assert!(
@@ -886,20 +888,8 @@ mod tests {
         let mut renewed = request.clone();
         renewed.expires_at += 1;
         broker.acquire_exclusive(renewed).await.unwrap();
-        broker
-            .release_exclusive(Release {
-                id: request.id.clone(),
-                epoch: request.epoch,
-            })
-            .await
-            .unwrap();
-        broker
-            .release_exclusive(Release {
-                id: request.id,
-                epoch: request.epoch,
-            })
-            .await
-            .unwrap();
+        release(&broker, &request).await;
+        release(&broker, &request).await;
         assert_eq!(
             changes.lock().await.as_slice(),
             &[
@@ -958,13 +948,7 @@ mod tests {
                     .deadline_boot_ms,
                 initial_deadline
             );
-            broker
-                .release_exclusive(Release {
-                    id: acquisition.id,
-                    epoch: acquisition.epoch,
-                })
-                .await
-                .unwrap();
+            release(&broker, &acquisition).await;
         }
     }
 
@@ -974,10 +958,7 @@ mod tests {
         let broker = broker(root.path()).await;
         let changes: Arc<tokio::sync::Mutex<Vec<String>>> = Arc::default();
         let owner = active_vm(&broker, changes).await;
-        let mut request = request();
-        request.owner_attempt_id = owner;
-        request.member_attempt_ids.clear();
-        request.expires_at = now() + 60_000;
+        let mut request = single_owner_request(owner);
         broker.acquire_exclusive(request.clone()).await.unwrap();
         let replacement = Broker::new(
             broker.data.clone(),
@@ -1004,24 +985,12 @@ mod tests {
             broker.inspect_exclusive().await.unwrap()["reservation"]["id"],
             request.id
         );
-        broker
-            .release_exclusive(Release {
-                id: request.id.clone(),
-                epoch: request.epoch,
-            })
-            .await
-            .unwrap();
+        release(&broker, &request).await;
         assert!(broker.acquire_exclusive(request.clone()).await.is_err());
         request.id = crate::config::id();
         request.epoch += 1;
         broker.acquire_exclusive(request.clone()).await.unwrap();
-        broker
-            .release_exclusive(Release {
-                id: request.id,
-                epoch: request.epoch,
-            })
-            .await
-            .unwrap();
+        release(&broker, &request).await;
     }
 
     #[tokio::test]
@@ -1030,27 +999,16 @@ mod tests {
         let broker = broker(root.path()).await;
         let mut request = request();
         request.expires_at = now() + 60_000;
-        broker
-            .release_exclusive(Release {
-                id: request.id.clone(),
-                epoch: request.epoch,
-            })
-            .await
-            .unwrap();
-        broker
-            .release_exclusive(Release {
-                id: request.id.clone(),
-                epoch: request.epoch,
-            })
-            .await
-            .unwrap();
+        release(&broker, &request).await;
+        release(&broker, &request).await;
         let restored = Broker::new(
             broker.data.clone(),
             broker.state.clone(),
             broker.pool.clone(),
             broker.stop.clone(),
         );
-        assert!(restored.acquire_exclusive(request).await.is_err());
+        let error = restored.acquire_exclusive(request).await.unwrap_err();
+        assert_eq!(error.message, "The exclusive reservation epoch is stale.");
         restored
             .allow_exclusive_admission(&crate::config::id())
             .await
@@ -1067,18 +1025,9 @@ mod tests {
         suspension::set_reason(&broker.state, &peer, &Reason::Storage, true)
             .await
             .unwrap();
-        let mut request = request();
-        request.owner_attempt_id = owner;
-        request.member_attempt_ids.clear();
-        request.expires_at = now() + 60_000;
+        let request = single_owner_request(owner);
         broker.acquire_exclusive(request.clone()).await.unwrap();
-        broker
-            .release_exclusive(Release {
-                id: request.id,
-                epoch: request.epoch,
-            })
-            .await
-            .unwrap();
+        release(&broker, &request).await;
         let status = suspension::inspect(&broker.state, &peer).await.unwrap();
         assert!(status.paused);
         assert!(status.acknowledged);
@@ -1101,10 +1050,7 @@ mod tests {
         let changes: Arc<tokio::sync::Mutex<Vec<String>>> = Arc::default();
         let owner = active_vm(&broker, changes.clone()).await;
         let peer = active_vm(&broker, changes.clone()).await;
-        let mut request = request();
-        request.owner_attempt_id = owner;
-        request.member_attempt_ids.clear();
-        request.expires_at = now() + 60_000;
+        let mut request = single_owner_request(owner);
         request.minimum_available_memory_mi_b = Some(1);
         assert!(broker.acquire_exclusive(request).await.is_err());
         assert!(broker.inspect_exclusive().await.unwrap()["reservation"].is_null());

@@ -46,7 +46,9 @@ fun AppUpdatePrompt(vm: UpdateViewModel) {
         },
         confirmButton = {
             TextButton(
-                enabled = !state.downloading && !state.installing,
+                enabled =
+                    if (state.ready == null) state.downloadTarget != null
+                    else !state.downloading && !state.installing,
                 onClick = {
                     if (state.ready == null) vm.download()
                     else if (!context.packageManager.canRequestPackageInstalls()) {

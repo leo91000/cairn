@@ -1,5 +1,6 @@
 import type { Locator, Page } from '@playwright/test'
 import type { ExecutionNode } from '../../packages/contracts/nodes'
+import type { Workspace } from './fixtures'
 import { randomUUID } from 'node:crypto'
 import { MAIN_AGENT_ID } from '../../packages/contracts/constants'
 import {
@@ -252,12 +253,47 @@ test('shows disk accounting and keeps the storage draft revision through invento
   expect(Object.keys(requests[1]!.storage).sort()).toEqual(['reserveMiB', 'reservePercent'])
 })
 
+type NodeBackend = ExecutionNode['capabilities']['backend']
+
+async function enrollNode(
+  page: Page,
+  workspace: Workspace,
+  name: string,
+  options: { code?: string | null, backend?: NodeBackend, diskTotalMiB?: number } = {},
+): Promise<{ nodeId: string, token: string }> {
+  const { backend = 'firecracker', diskTotalMiB = 65536 } = options
+  let { code } = options
+  if (code === undefined) {
+    const invitation = await workspace.api('/api/nodes/enrollments', 'POST', backend === 'native' ? { name, backend } : { name })
+    code = invitation.code
+  }
+
+  const response = await page.request.post(`${workspace.installationUrl}/internal/nodes/enroll`, {
+    data: {
+      code,
+      name,
+      runtimeId: 'development',
+      capabilities: {
+        os: 'linux',
+        arch: 'x86_64',
+        backend,
+        kvm: backend === 'firecracker',
+        cpu: 8,
+        memoryMiB: 16384,
+        diskMiB: 65536,
+        diskTotalMiB,
+      },
+    },
+  })
+  expect(response.ok()).toBe(true)
+  return response.json()
+}
+
 test('registers, configures and revokes a node through the owner interface', async ({ page, workspace }) => {
   test.setTimeout(60000)
   // Requests are observed below, so they must go through HTTP.
   await useRelayForHttpMocks(page)
-  await page.goto(workspacePath('/'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/')
   await expect(page.locator('.shell')).toBeVisible({ timeout: 30000 })
   await page.goto(workspacePath('/nodes'))
   await page.getByRole('button', { name: 'Add a machine', exact: true }).click()
@@ -267,24 +303,7 @@ test('registers, configures and revokes a node through the owner interface', asy
   await page.getByRole('button', { name: 'Create enrollment code' }).click()
   const code = await page.getByLabel('Single-use enrollment code').textContent()
   expect(code).toHaveLength(43)
-  const response = await page.request.post(`${workspace.installationUrl}/internal/nodes/enroll`, {
-    data: {
-      code,
-      name: 'Browser Linux',
-      runtimeId: 'development',
-      capabilities: {
-        os: 'linux',
-        arch: 'x86_64',
-        backend: 'firecracker',
-        kvm: true,
-        cpu: 8,
-        memoryMiB: 16384,
-        diskMiB: 65536,
-        diskTotalMiB: 131072,
-      },
-    },
-  })
-  expect(response.ok()).toBe(true)
+  await enrollNode(page, workspace, 'Browser Linux', { code, diskTotalMiB: 131072 })
   // Once the machine connects, the last step asks who may use it; nothing is preselected.
   const grant = page.getByRole('dialog', { name: 'Who can use “Browser Linux”?' })
   await expect(grant).toBeVisible({ timeout: 20000 })
@@ -404,26 +423,7 @@ test('conversation placement distinguishes a preference from a strict pin and sh
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Inspect the fixture' })
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status, { timeout: 20000 }).toBe('succeeded')
   const detail = await workspace.api(`/api/chats/${chat.id}`)
-  const invitation = await workspace.api('/api/nodes/enrollments', 'POST', { name: 'Recovery server' })
-  const response = await page.request.post(`${workspace.installationUrl}/internal/nodes/enroll`, {
-    data: {
-      code: invitation.code,
-      name: 'Recovery server',
-      runtimeId: 'development',
-      capabilities: {
-        os: 'linux',
-        arch: 'x86_64',
-        backend: 'firecracker',
-        kvm: true,
-        cpu: 8,
-        memoryMiB: 16384,
-        diskMiB: 65536,
-        diskTotalMiB: 65536,
-      },
-    },
-  })
-  expect(response.ok()).toBe(true)
-  const node = await response.json()
+  const node = await enrollNode(page, workspace, 'Recovery server')
   const heartbeat = async () => {
     // Legacy seeds bypass the manager's writer. A node heartbeat supplies a
     // real commit notification instead of relying on an empty scheduler pass.
@@ -434,31 +434,11 @@ test('conversation placement distinguishes a preference from a strict pin and sh
     expect(reply.ok()).toBe(true)
   }
 
-  const destinationInvitation = await workspace.api('/api/nodes/enrollments', 'POST', { name: 'Destination server' })
-  const destinationResponse = await page.request.post(`${workspace.installationUrl}/internal/nodes/enroll`, {
-    data: {
-      code: destinationInvitation.code,
-      name: 'Destination server',
-      runtimeId: 'development',
-      capabilities: {
-        os: 'linux',
-        arch: 'x86_64',
-        backend: 'firecracker',
-        kvm: true,
-        cpu: 8,
-        memoryMiB: 16384,
-        diskMiB: 65536,
-        diskTotalMiB: 65536,
-      },
-    },
-  })
-  expect(destinationResponse.ok()).toBe(true)
-  const destinationNode = await destinationResponse.json()
+  const destinationNode = await enrollNode(page, workspace, 'Destination server')
   const agent = (await workspace.api('/api/agents')).find((agent: { id: string }) => agent.id === detail.execution.snapshot.agent.id)
   await workspace.api(`/api/agents/${agent.id}`, 'PUT', { ...agent, access: { ...agent.access, nodes: [node.nodeId, destinationNode.nodeId] } })
   workspace.service.store.updateRun(chat.id, { nodeId: node.nodeId, resources: { cpu: 2, memoryMiB: 4096, diskMiB: 32768 } } as any)
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, `/chats/${chat.id}`)
   const overview = page.getByRole('button', { name: 'Conversation panel', exact: true })
   await overview.click()
   const runner = page.getByRole('button', { name: 'Execution machine', exact: true })
@@ -470,13 +450,11 @@ test('conversation placement distinguishes a preference from a strict pin and sh
   await page.getByRole('button', { name: 'Close conversation panel' }).click()
   // Routine local storage stays out of the header; the menu names the node.
   const chip = page.locator('.chat-header').getByRole('button', { name: /^Execution machine/ })
-  const details = overview
-  const nodeAction = runner
-  await details.click()
-  await expect(nodeAction).toHaveAccessibleDescription(/^Recovery server · /)
-  await expect(nodeAction).toHaveAccessibleDescription('Recovery server · Local disk', { timeout: 30000 })
+  await overview.click()
+  await expect(runner).toHaveAccessibleDescription(/^Recovery server · /)
+  await expect(runner).toHaveAccessibleDescription('Recovery server · Local disk', { timeout: 30000 })
   await expect(chip).toHaveCount(0)
-  await nodeAction.click()
+  await runner.click()
   const panel = placementDialog.or(page.getByRole('dialog', { name: 'Execution machine', exact: true }))
   await expect(panel).toContainText('Local workspace storage')
   // The placement choices share the panel's full width.
@@ -500,19 +478,14 @@ test('conversation placement distinguishes a preference from a strict pin and sh
   await expect.poll(async () => (await workspace.api(`/api/nodes/placement/${chat.id}`)).pinnedNodeId).toBe(node.nodeId)
   await page.keyboard.press('Escape')
   await expect(panel).toHaveCount(0)
-  await expect(nodeAction).toBeFocused()
-  // A legacy native file workspace is only saved once execution stops.
+  await expect(runner).toBeFocused()
   workspace.service.store.updateRun(chat.id, {
     status: 'running',
     executionBackend: 'native',
     storage: { mode: 'native', localBytes: 191392768 },
   } as any)
   await heartbeat()
-  await expect(nodeAction).toHaveAccessibleDescription(/Local disk/, { timeout: 15000 })
-  // A running native conversation synchronizes like a VM: its last sync stays visible.
-  workspace.service.store.updateRun(chat.id, { storage: { mode: 'native', localBytes: 191392768 } } as any)
-  await heartbeat()
-  await expect(nodeAction).toHaveAccessibleDescription(/Local disk/, { timeout: 15000 })
+  await expect(runner).toHaveAccessibleDescription(/Local disk/, { timeout: 15000 })
   await expect(chip).toHaveCount(0)
   const nativePlacement = await workspace.api(`/api/nodes/placement/${chat.id}`)
   let privilegeStatus = 'pending'
@@ -534,27 +507,42 @@ test('conversation placement distinguishes a preference from a strict pin and sh
           }),
     },
   }))
-  await nodeAction.click()
+  await runner.click()
   await expect(panel).toContainText('Last execution: Native protected · shared host GPU · checkpoints between turns')
   await expect(panel).toContainText('Machine privilege change in progress; current privileges are unconfirmed. New placements are blocked.')
   privilegeStatus = 'failed'
   await expect(panel).toContainText('Machine privilege change failed; current privileges are unconfirmed. New placements are blocked.')
+  // A placement refresh can remove the chosen destination while another is still available.
+  await panel.getByRole('button', { name: 'Move…' }).click()
+  const move = page.getByRole('dialog', { name: 'Move to another machine', exact: true })
+  const destination = move.getByRole('combobox', { name: 'Destination', exact: true })
+  await destination.click()
+  await move.getByRole('option', { name: 'Destination server · Firecracker VM', exact: true }).click()
+  await expect(move.getByRole('button', { name: 'Move now' })).toBeEnabled()
+  nativePlacement.nodes = nativePlacement.nodes.map((candidate: { id: string }) => candidate.id === destinationNode.nodeId
+    ? { ...candidate, id: randomUUID(), name: 'Replacement' }
+    : candidate)
   privilegeStatus = 'applied'
+  await expect(destination).toHaveValue('')
+  await expect(move.getByRole('button', { name: 'Move now' })).toBeDisabled()
+  await move.getByRole('button', { name: 'Close dialog' }).click()
   await expect(panel).toContainText('Confirmed machine mode: Native administrator')
   await expect(panel).toContainText('Last execution: Native protected')
   await page.keyboard.press('Escape')
   await expect(panel).toHaveCount(0)
   await page.unroute(`**/nodes/placement/${chat.id}`)
-  workspace.service.store.updateRun(chat.id, { status: 'succeeded', sessionId: null, executionBackend: null } as any)
   workspace.service.store.updateRun(chat.id, {
+    status: 'succeeded',
+    sessionId: null,
+    executionBackend: null,
     storage: {
       mode: 'vm-image',
       localBytes: 191392768,
     },
   } as any)
   await heartbeat()
-  await expect(nodeAction).toHaveAccessibleDescription('Recovery server · Local disk', { timeout: 15000 })
-  await nodeAction.click()
+  await expect(runner).toHaveAccessibleDescription('Recovery server · Local disk', { timeout: 15000 })
+  await runner.click()
   await expect(panel).toContainText('Local VM disk image')
   await expect(panel).toContainText('182.5 MiB on this machine')
   workspace.service.store.updateRun(chat.id, {
@@ -571,22 +559,22 @@ test('conversation placement distinguishes a preference from a strict pin and sh
   await expect(panel).toContainText('Paused until disk space is available.')
   await page.screenshot({ path: 'test-results/execution-desktop.png' })
   await page.keyboard.press('Escape')
-  await expect(nodeAction).toBeFocused()
+  await expect(runner).toBeFocused()
   await page.getByRole('button', { name: 'Close conversation panel' }).click()
   for (const width of [1440, 700]) {
     await page.setViewportSize({ width, height: 720 })
-    await expect(details).toHaveAccessibleDescription(/Disk full/)
+    await expect(overview).toHaveAccessibleDescription(/Disk full/)
     await expect(chip).toHaveCount(0)
   }
 
   await page.setViewportSize({ width: 1280, height: 720 })
   // A node problem already there when the conversation opens is not news.
   await page.reload()
-  await expect(details).toHaveAccessibleDescription(/Disk full/)
+  await expect(overview).toHaveAccessibleDescription(/Disk full/)
   await page.waitForTimeout(1500)
   await expect(page.locator('.chat-header .sr-only[role="status"]')).toHaveText('')
-  await details.click()
-  await nodeAction.click()
+  await overview.click()
+  await runner.click()
   await expect(panel).toBeVisible()
   workspace.service.store.updateRun(chat.id, {
     storage: {
@@ -600,13 +588,13 @@ test('conversation placement distinguishes a preference from a strict pin and sh
   await page.keyboard.press('Escape')
   await expect(panel).toHaveCount(0)
   await expect(chip).toHaveCount(0)
-  await expect(nodeAction).toBeFocused()
+  await expect(runner).toBeFocused()
   await page.getByRole('button', { name: 'Close conversation panel' }).click()
   await page.setViewportSize({ width: 390, height: 844 })
   // Phones reach the runner from the conversation menu and the Connection sheet, not above the conversation.
   const header = page.getByRole('button', { name: 'Execution machine', exact: true }).filter({ visible: true })
   await expect(header).toHaveCount(0)
-  await details.click()
+  await overview.click()
   const sheet = page.getByTestId('conversation-panel')
   await expect(sheet.getByRole('button', { name: 'Execution machine', exact: true })).toHaveAccessibleDescription(/^Recovery server · /)
   // Execution replaces the menu without stacking a second sheet.
@@ -615,7 +603,7 @@ test('conversation placement distinguishes a preference from a strict pin and sh
   await expect(sheet.getByRole('region', { name: 'Execution machine' })).toBeVisible()
   await page.keyboard.press('Escape')
   await expect(panel).toHaveCount(0)
-  await expect(nodeAction).toBeFocused()
+  await expect(runner).toBeFocused()
   await sheet.getByRole('button', { name: 'Connection', exact: true }).click()
   const connection = page.getByRole('dialog', { name: 'Connection', exact: true })
   await expect(connection.getByRole('button', { name: 'Execution machine', exact: true })).toContainText('Recovery server')
@@ -630,7 +618,6 @@ test('conversation placement distinguishes a preference from a strict pin and sh
   expect(await panel.evaluate(element => element.scrollHeight - element.clientHeight)).toBeLessThanOrEqual(1)
   await expect(panel.getByRole('button', { name: 'Save preference' })).toBeInViewport()
   await panel.getByRole('button', { name: 'Move…' }).click()
-  const move = page.getByRole('dialog', { name: 'Move to another machine', exact: true })
   await expect(move.getByText('The current turn stops and open questions close.', { exact: true })).toBeVisible()
   await move.getByRole('button', { name: 'About Moving to another machine', exact: true }).click()
   await expect(move.getByText('Cairn keeps that wait, its recorded results and queued messages until your next message')).toBeVisible()
@@ -644,11 +631,9 @@ test('conversation placement distinguishes a preference from a strict pin and sh
   const movePath = `**/nodes/placement/${chat.id}/move`
   let expiredChoice = false
   await page.route(movePath, async (route) => {
-    expect(route.request().postDataJSON()).not.toHaveProperty('requiredTags')
-    if (expiredChoice)
-      expect(route.request().postDataJSON().discardWorkingFiles).toBe(false)
-    else
-      expect(route.request().postDataJSON().discardWorkingFiles).toBe(true)
+    const request = route.request().postDataJSON()
+    expect(request).not.toHaveProperty('requiredTags')
+    expect(request.discardWorkingFiles).toBe(!expiredChoice)
     await route.fulfill({ json: { status: 'moving', nodeId: destinationNode.nodeId } })
   })
   await expect(move).toContainText('This conversation\'s working files will be lost. Its history, attachments and artifacts are kept.')
@@ -740,8 +725,7 @@ test('finishing the first step keeps an agent allowed while it was open', async 
   })
   // The finishing request is observed below, so it must go through HTTP.
   await useRelayForHttpMocks(page)
-  await page.goto(workspacePath('/'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/')
   await expect(page.locator('.shell')).toBeVisible({ timeout: 30000 })
   await page.goto(workspacePath('/nodes'))
   await page.getByRole('button', { name: 'Add a machine', exact: true }).click()
@@ -750,25 +734,7 @@ test('finishing the first step keeps an agent allowed while it was open', async 
   await page.getByLabel('Direct manager address', { exact: true }).fill(workspace.url)
   await page.getByRole('button', { name: 'Create enrollment code' }).click()
   const code = await page.getByLabel('Single-use enrollment code').textContent()
-  const response = await page.request.post(`${workspace.installationUrl}/internal/nodes/enroll`, {
-    data: {
-      code,
-      name: 'Shared Linux',
-      runtimeId: 'development',
-      capabilities: {
-        os: 'linux',
-        arch: 'x86_64',
-        backend: 'firecracker',
-        kvm: true,
-        cpu: 8,
-        memoryMiB: 16384,
-        diskMiB: 65536,
-        diskTotalMiB: 65536,
-      },
-    },
-  })
-  expect(response.ok()).toBe(true)
-  const { nodeId } = await response.json()
+  const { nodeId } = await enrollNode(page, workspace, 'Shared Linux', { code })
   const grant = page.getByRole('dialog', { name: 'Who can use “Shared Linux”?' })
   await expect(grant).toBeVisible({ timeout: 20000 })
   const night = grant.getByRole('checkbox', { name: /^Night shift/ })
@@ -798,38 +764,17 @@ test('finishing the first step keeps an agent allowed while it was open', async 
   expect(saved.agents.map((item: { id: string }) => item.id).sort()).toEqual([MAIN_AGENT_ID, nightShift.id].sort())
 })
 
-const nativeCapabilities = {
-  backend: 'native',
-  os: 'linux',
-  arch: 'x86_64',
-  cpu: 8,
-  memoryMiB: 16384,
-  diskMiB: 65536,
-  diskTotalMiB: 65536,
-  kvm: false,
-}
-
 test('shows native supervisor recovery in the fleet and node overview', async ({ page, workspace }) => {
   const name = 'Previous supervisor'
-  const invitation = await workspace.api('/api/nodes/enrollments', 'POST', { name, backend: 'native' })
+  const { token } = await enrollNode(page, workspace, name, { backend: 'native' })
   const nodes = `${workspace.installationUrl}/internal/nodes`
-  const enrollment = await page.request.post(`${nodes}/enroll`, {
-    data: {
-      code: invitation.code,
-      name,
-      runtimeId: 'development',
-      capabilities: nativeCapabilities,
-    },
-  })
-  expect(enrollment.ok()).toBe(true)
-  const headers = { authorization: `Bearer ${(await enrollment.json()).token}` }
+  const headers = { authorization: `Bearer ${token}` }
   const release = await page.request.post(`${nodes}/native-release`, { headers, data: {} })
   expect(release.status()).toBe(422)
   const heartbeat = await page.request.post(`${nodes}/heartbeat`, { headers, data: { runtimeId: 'previous-release' } })
   expect(heartbeat.status()).toBe(422)
 
-  await page.goto(workspacePath('/nodes'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/nodes')
   const recovery = 'Rerun the installation command shown by the manager, then restart cairn-native-node when the machine is idle.'
   const row = nodeRow(page, name)
   await expect(row).toContainText(recovery)
@@ -841,20 +786,10 @@ test('shows native supervisor recovery in the fleet and node overview', async ({
 test('native enrollment requires explicit people and native agent grants', async ({ page, workspace }) => {
   test.setTimeout(90000)
   // A native agent already runs on another native machine.
-  const laptopInvitation = await workspace.api('/api/nodes/enrollments', 'POST', { name: 'Native laptop', backend: 'native' })
-  const laptop = await page.request.post(`${workspace.installationUrl}/internal/nodes/enroll`, {
-    data: {
-      code: laptopInvitation.code,
-      name: 'Native laptop',
-      runtimeId: 'development',
-      capabilities: nativeCapabilities,
-    },
-  })
-  expect(laptop.ok()).toBe(true)
-  const agent = await workspace.api('/api/agents', 'POST', { name: 'Native worker', access: { backend: 'native', nodes: [(await laptop.json()).nodeId] } })
+  const laptop = await enrollNode(page, workspace, 'Native laptop', { backend: 'native' })
+  const agent = await workspace.api('/api/agents', 'POST', { name: 'Native worker', access: { backend: 'native', nodes: [laptop.nodeId] } })
   await useRelayForHttpMocks(page)
-  await page.goto(workspacePath('/nodes'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/nodes')
   await page.getByRole('button', { name: 'Add a machine', exact: true }).click()
   const enrollment = page.getByRole('dialog', { name: 'Add a machine', exact: true })
   await enrollment.getByRole('combobox', { name: 'Execution backend' }).click()
@@ -865,16 +800,7 @@ test('native enrollment requires explicit people and native agent grants', async
   await enrollment.getByLabel('Direct manager address', { exact: true }).fill(workspace.url)
   await enrollment.getByRole('button', { name: 'Create enrollment code' }).click()
   const code = await enrollment.getByLabel('Single-use enrollment code').textContent()
-  const response = await page.request.post(`${workspace.installationUrl}/internal/nodes/enroll`, {
-    data: {
-      code,
-      name: 'Native desktop',
-      runtimeId: 'development',
-      capabilities: nativeCapabilities,
-    },
-  })
-  expect(response.ok()).toBe(true)
-  const desktop = (await response.json()).nodeId as string
+  const { nodeId: desktop } = await enrollNode(page, workspace, 'Native desktop', { code, backend: 'native' })
 
   // Once connected, the machine is configured first: trusted people, then who may use it.
   const dialog = page.getByRole('dialog', { name: 'Configure machine' })
@@ -951,9 +877,8 @@ test('native enrollment requires explicit people and native agent grants', async
   await expect(dialog).toHaveCount(0)
   // Configuring it again does not ask who may use it.
   await expect(grant).toHaveCount(0)
-  expect((await workspace.api('/api/nodes')).find((value: { id: string }) => value.id === desktop).nativeEnabled).toBe(false)
-  expect((await workspace.api('/api/nodes')).find((value: { id: string }) => value.id === desktop).browserGpuDisabled).toBe(true)
-  expect((await workspace.api('/api/nodes')).find((value: { id: string }) => value.id === desktop).slots).toBe(6)
+  const saved = (await workspace.api('/api/nodes')).find((value: { id: string }) => value.id === desktop)
+  expect(saved).toMatchObject({ nativeEnabled: false, browserGpuDisabled: true, slots: 6 })
 })
 
 test('switching a machine to native enrolls it again and retires the previous node', async ({ page, workspace }) => {
@@ -962,36 +887,13 @@ test('switching a machine to native enrolls it again and retires the previous no
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Inspect the fixture' })
   // Only its placement matters here: earlier journeys may leave the main agent without a free node.
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.chatId, { timeout: 20000 }).toBeTruthy()
-  const enroll = async (code: string, capabilities: Record<string, unknown>) => {
-    const response = await page.request.post(`${workspace.installationUrl}/internal/nodes/enroll`, {
-      data: {
-        code,
-        name: 'Workstation',
-        runtimeId: 'development',
-        capabilities,
-      },
-    })
-    expect(response.ok()).toBe(true)
-    return (await response.json()).nodeId as string
-  }
-
-  const machine = {
-    os: 'linux',
-    arch: 'x86_64',
-    backend: 'firecracker',
-    cpu: 8,
-    memoryMiB: 16384,
-    diskMiB: 65536,
-    diskTotalMiB: 65536,
-  }
-  const vm = await enroll((await workspace.api('/api/nodes/enrollments', 'POST', { name: 'Workstation' })).code, { ...machine, kvm: true })
+  const { nodeId: vm } = await enrollNode(page, workspace, 'Workstation')
   const main = (await workspace.api('/api/agents')).find((agent: { id: string }) => agent.id === MAIN_AGENT_ID)
   await workspace.api(`/api/agents/${MAIN_AGENT_ID}`, 'PUT', { ...main, access: { ...main.access, nodes: [...main.access.nodes, vm] } })
   await workspace.api(`/api/nodes/placement/${chat.id}`, 'PUT', { selection: { pinnedNodeId: vm, preferredNodeId: null } })
 
   await useRelayForHttpMocks(page)
-  await page.goto(workspacePath('/nodes'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/nodes')
   const workstation = await openNode(page, 'Workstation', 'Settings')
   await workstation.getByRole('button', { name: 'Switch to native', exact: true }).click()
   // The panel closes: the switch continues in its own steps.
@@ -1006,23 +908,14 @@ test('switching a machine to native enrolls it again and retires the previous no
   await switching.getByRole('button', { name: 'Create enrollment code' }).click()
   const code = await switching.getByLabel('Single-use enrollment code').textContent()
   // A different invitation can connect first, even with the same name and backend.
-  const other = await workspace.api('/api/nodes/enrollments', 'POST', { name: 'Workstation', backend: 'native' })
-  const unrelated = await enroll(other.code, {
-    ...machine,
-    backend: 'native',
-    kvm: false,
-  })
+  const { nodeId: unrelated } = await enrollNode(page, workspace, 'Workstation', { backend: 'native' })
   await page.waitForResponse(async response => response.request().method() === 'GET'
     && new URL(response.url()).pathname.endsWith('/api/nodes')
     && (await response.json()).some((node: { id: string }) => node.id === unrelated))
   await expect(switching).toBeVisible()
   await expect(page.getByRole('dialog', { name: 'Configure machine' })).toHaveCount(0)
   await expect(page.getByRole('dialog', { name: 'Retire the previous Firecracker VM runtime?', exact: true })).toHaveCount(0)
-  const native = await enroll(code!, {
-    ...machine,
-    backend: 'native',
-    kvm: false,
-  })
+  const { nodeId: native } = await enrollNode(page, workspace, 'Workstation', { code, backend: 'native' })
 
   // The new runtime is configured and offered agents first, then the previous node can be retired.
   const configure = page.getByRole('dialog', { name: 'Configure machine' })
@@ -1061,10 +954,15 @@ for (const { automatic, expired } of [{ automatic: false, expired: false }, { au
     await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Keep this conversation' })
     await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status, { timeout: 20000 }).toBe('succeeded')
     await page.route('**/nodes/placement/*', route => route.fulfill({ json: { nodes: [{ id: 'native-fixture', name: 'Desktop GPU', capabilities: { backend: 'native' } }], pinnedNodeId: null, preferredNodeId: null } }))
-    let phase = 'ready'
+    const exerciseErrors = !automatic && !expired
+    let phase = exerciseErrors ? 'unavailable' : 'ready'
     let requestBody: unknown
     await page.route('**/nodes/placement/*/backend-migration', async (route) => {
+      if (phase === 'unavailable')
+        return route.fulfill({ status: 500, json: { error: 'Could not load destinations.' } })
       if (route.request().method() === 'POST') {
+        if (phase === 'refused')
+          return route.fulfill({ status: 409, json: { error: 'Destination unavailable.' } })
         requestBody = route.request().postDataJSON()
         phase = 'pending'
         await route.fulfill({ json: { status: 'migrating' } })
@@ -1084,9 +982,15 @@ for (const { automatic, expired } of [{ automatic: false, expired: false }, { au
         },
       })
     })
-    await page.goto(workspacePath(`/chats/${chat.id}`))
-    await authenticateWorkspace(page)
+    await authenticateWorkspace(page, `/chats/${chat.id}`)
     await (await openChatDetails(page)).action('Execution machine').click()
+    if (exerciseErrors) {
+      const section = page.getByRole('region', { name: 'Change execution backend' })
+      await expect(section.getByRole('alert')).toHaveText('Could not load destinations.')
+      phase = 'refused'
+      await section.getByRole('button', { name: 'Retry loading migration details' }).click()
+    }
+
     await page.getByRole('button', { name: 'Migrate this conversation…', exact: true }).click()
     const confirm = page.getByRole('dialog', { name: 'Migrate this conversation?', exact: true })
     await expectHelp(confirm, 'Migrating this conversation', 'fresh engine session')
@@ -1105,7 +1009,14 @@ for (const { automatic, expired } of [{ automatic: false, expired: false }, { au
 
     expect(requestBody).toBeUndefined()
     await page.screenshot({ path: `test-results/backend-migration-confirm-${expired ? 'expired' : automatic ? 'automatic' : 'fixed'}.png` })
-    await confirm.getByRole('button', { name: expired ? 'Confirm backend change' : 'Stop and migrate', exact: true }).click()
+    const submit = confirm.getByRole('button', { name: expired ? 'Confirm backend change' : 'Stop and migrate', exact: true })
+    if (exerciseErrors) {
+      await submit.click()
+      await expect(confirm.getByRole('alert')).toHaveText('Destination unavailable.')
+      phase = 'ready'
+    }
+
+    await submit.click()
     await expect(page.getByRole('status').filter({ hasText: 'Migrating to native execution' })).toBeVisible()
     expect(requestBody).toEqual({
       nodeId: 'native-fixture',
@@ -1126,34 +1037,52 @@ for (const { automatic, expired } of [{ automatic: false, expired: false }, { au
   })
 }
 
-test('previews node administrator powers and keeps failed transitions visibly blocked', async ({ page, workspace: _workspace }) => {
-  await useRelayForHttpMocks(page)
-  const node: any = {
+function nodeResponse(name: string, backend: NodeBackend = 'firecracker') {
+  return {
     id: randomUUID(),
-    name: 'Disposable administrator',
+    name,
     local: false,
     accepting: true,
-    status: 'online',
     revoked: false,
-    nativeEnabled: true,
-    nativeAccounts: ['trusted'],
+    status: 'online',
+    executionReady: true,
     tags: [],
     slots: 2,
-    occupiedSlots: 2,
-    availableSlots: 0,
-    executionReady: true,
+    occupiedSlots: 0,
+    availableSlots: 2,
     agents: [{ id: 'builder', name: 'Builder', allNodes: true }],
+    limits: { cpu: 2, memoryMiB: 4096, diskMiB: 32768 },
     capabilities: {
       os: 'linux',
       arch: 'x86_64',
-      backend: 'native',
-      kvm: false,
+      backend,
+      kvm: backend === 'firecracker',
       cpu: 4,
       memoryMiB: 8192,
       diskMiB: 65536,
       diskTotalMiB: 65536,
     },
-    limits: { cpu: 2, memoryMiB: 4096, diskMiB: 32768 },
+    ...(backend === 'native' && { nativeEnabled: true, nativeAccounts: ['trusted'] }),
+  }
+}
+
+function listedNode(name: string, backend?: NodeBackend) {
+  return {
+    ...nodeResponse(name, backend),
+    revision: 'fixture',
+    systemTags: [],
+    exclusiveAgents: [],
+    staleDisks: { count: 0, diskMiB: 0 },
+    storage: { reserveMiB: 10240, reservePercent: 5 },
+  }
+}
+
+test('previews node administrator powers and keeps failed transitions visibly blocked', async ({ page, workspace: _workspace }) => {
+  await useRelayForHttpMocks(page)
+  const node: any = {
+    ...nodeResponse('Disposable administrator', 'native'),
+    occupiedSlots: 2,
+    availableSlots: 0,
     nativeModeObserved: { mode: 'protected', generation: null, status: 'applied' },
   }
   const requests: any[] = []
@@ -1194,8 +1123,7 @@ test('previews node administrator powers and keeps failed transitions visibly bl
       },
     })
   })
-  await page.goto(workspacePath('/nodes'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/nodes')
   const row = nodeRow(page, 'Disposable administrator')
   await expect(row).toContainText('Full')
   await expect(row).toContainText('All 2 slots in use')
@@ -1220,7 +1148,6 @@ test('previews node administrator powers and keeps failed transitions visibly bl
   await expect(page.getByTestId('fleet-summary')).toContainText('1 needs attention')
   await expect(card).toContainText('Last confirmed: Native protected')
   await expect(card).toContainText('Current privileges are unconfirmed')
-  await expect(card).toContainText('Native protected')
   expect(requests[1]).toEqual({ mode: 'administrator', previewId: 'preview-one', confirm: true })
   await card.getByRole('button', { name: 'Switch to Native administrator', exact: true }).click()
   expect(requests.at(-1)).toEqual({ mode: 'administrator', previewId: null, confirm: false })
@@ -1228,65 +1155,23 @@ test('previews node administrator powers and keeps failed transitions visibly bl
 
 test('the overview links an agent\'s privilege request to its review, and keeps other machines\' errors out', async ({ page, workspace: _workspace }) => {
   await useRelayForHttpMocks(page)
-  const machine = (name: string, extra: object) => ({
-    id: randomUUID(),
-    name,
-    revision: 'fixture',
-    local: false,
-    accepting: true,
-    status: 'online',
-    revoked: false,
-    executionReady: true,
-    tags: [],
-    systemTags: [],
-    slots: 2,
-    occupiedSlots: 0,
-    availableSlots: 2,
+  const requested = {
+    ...listedNode('Requested host', 'native'),
     agents: [{ id: 'builder', name: 'Builder', allNodes: false }],
-    exclusiveAgents: [],
-    staleDisks: { count: 0, diskMiB: 0 },
-    storage: {
-      reserveMiB: 10240,
-      reservePercent: 5,
-    },
-    limits: { cpu: 2, memoryMiB: 4096, diskMiB: 32768 },
     lastSeen: Date.now(),
-    ...extra,
-  })
-  const requested = machine('Requested host', {
-    nativeEnabled: true,
-    nativeAccounts: ['trusted'],
-    capabilities: {
-      os: 'linux',
-      arch: 'x86_64',
-      backend: 'native',
-      kvm: false,
-      cpu: 4,
-      memoryMiB: 8192,
-      diskMiB: 65536,
-      diskTotalMiB: 65536,
-    },
     nativeModeObserved: { mode: 'protected', generation: null, status: 'applied' },
     nativeModeProposal: { previewId: 'proposal', mode: 'administrator', status: 'pending' },
-  })
-  const other = machine('Other host', {
-    capabilities: {
-      os: 'linux',
-      arch: 'x86_64',
-      backend: 'firecracker',
-      kvm: true,
-      cpu: 4,
-      memoryMiB: 8192,
-      diskMiB: 65536,
-      diskTotalMiB: 65536,
-    },
+  }
+  const other = {
+    ...listedNode('Other host'),
+    agents: [{ id: 'builder', name: 'Builder', allNodes: false }],
+    lastSeen: Date.now(),
     staleDisks: { count: 1, diskMiB: 1024 },
-  })
+  }
   await page.route('**/api/nodes', route => route.fulfill({ json: [requested, other] }))
   await page.route('**/api/nodes/native-callers', route => route.fulfill({ json: [] }))
   await page.route(`**/api/nodes/${other.id}/stale-disks/delete`, route => route.fulfill({ status: 503, json: { error: 'Other host is unreachable.' } }))
-  await page.goto(workspacePath('/nodes'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/nodes')
 
   // A pending request needs the owner, even on a machine that otherwise takes work.
   await expect(nodeRow(page, 'Requested host')).toContainText('An agent requested Native administrator')
@@ -1307,9 +1192,7 @@ test('the overview links an agent\'s privilege request to its review, and keeps 
   await cleaning.getByRole('button', { name: 'Close dialog', exact: true }).click()
   await expect(failing.getByRole('alert')).toContainText('Other host is unreachable.')
   await page.keyboard.press('Escape')
-  await nodeButton(page, 'Requested host').click()
-  const unrelated = page.getByRole('dialog', { name: /^Requested host/ })
-  await expect(unrelated).toBeVisible()
+  const unrelated = await openNode(page, 'Requested host')
   await expect(unrelated.getByRole('alert')).toHaveCount(0)
   // The page still names the failed machine; reopening that machine starts clean.
   await page.keyboard.press('Escape')
@@ -1321,60 +1204,25 @@ test('the overview links an agent\'s privilege request to its review, and keeps 
 
 test('a silent built-in runner needs attention, and cards open and return focus from the keyboard', async ({ page, workspace: _workspace }) => {
   await useRelayForHttpMocks(page)
-  const base = {
-    revision: 'fixture',
-    accepting: true,
-    revoked: false,
-    executionReady: true,
-    tags: [],
-    systemTags: [],
-    slots: 2,
-    occupiedSlots: 0,
-    availableSlots: 2,
-    agents: [{ id: 'builder', name: 'Builder', allNodes: true }],
-    exclusiveAgents: [],
-    staleDisks: { count: 0, diskMiB: 0 },
-    storage: {
-      reserveMiB: 10240,
-      reservePercent: 5,
-    },
-    limits: { cpu: 2, memoryMiB: 4096, diskMiB: 32768 },
-    capabilities: {
-      os: 'linux',
-      arch: 'x86_64',
-      backend: 'firecracker',
-      kvm: true,
-      cpu: 4,
-      memoryMiB: 8192,
-      diskMiB: 65536,
-      diskTotalMiB: 65536,
-    },
-  }
   // Server time comes from the online machine: the device clock does not matter.
   const server = Date.now() - 3_600_000
   const nodes = [
     {
-      ...base,
+      ...listedNode('This server'),
       usage: { memoryMiB: 1024, diskMiB: 28672 },
       id: '00000000-0000-4000-8000-000000000002',
-      name: 'This server',
       local: true,
       status: 'local',
       lastSeen: server - 5 * 60_000,
     },
     {
-      ...base,
+      ...listedNode('Online host'),
       usage: { memoryMiB: 1024, diskMiB: 28672 },
-      id: randomUUID(),
-      name: 'Online host',
-      local: false,
-      status: 'online',
       lastSeen: server,
     },
   ]
   await page.route('**/api/nodes', route => route.fulfill({ json: nodes }))
-  await page.goto(workspacePath('/nodes'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/nodes')
 
   const runner = nodeRow(page, 'This server (built-in runner)')
   await expect(runner).toContainText('Needs attention')
@@ -1428,36 +1276,9 @@ test('a silent built-in runner needs attention, and cards open and return focus 
 test('trusted people read more slowly than the machines still arrive', async ({ page, workspace: _workspace }) => {
   await useRelayForHttpMocks(page)
   const machine = {
-    id: randomUUID(),
-    name: 'Studio',
-    revision: 'fixture',
-    local: false,
-    accepting: true,
-    revoked: false,
-    status: 'online',
-    executionReady: true,
-    tags: [],
-    systemTags: [],
-    slots: 2,
-    occupiedSlots: 0,
-    availableSlots: 2,
+    ...listedNode('Studio', 'native'),
     agents: [],
-    exclusiveAgents: [],
-    staleDisks: { count: 0, diskMiB: 0 },
-    storage: { reserveMiB: 10240, reservePercent: 5 },
-    limits: { cpu: 2, memoryMiB: 4096, diskMiB: 32768 },
-    nativeEnabled: true,
     nativeAccounts: [],
-    capabilities: {
-      os: 'linux',
-      arch: 'x86_64',
-      backend: 'native',
-      kvm: false,
-      cpu: 4,
-      memoryMiB: 8192,
-      diskMiB: 65536,
-      diskTotalMiB: 65536,
-    },
     lastSeen: Date.now(),
   }
   const slow = Promise.withResolvers<string>()
@@ -1477,8 +1298,7 @@ test('trusted people read more slowly than the machines still arrive', async ({ 
   })
 
   try {
-    await page.goto(workspacePath('/nodes'))
-    await authenticateWorkspace(page)
+    await authenticateWorkspace(page, '/nodes')
     await expect.poll(() => reads).toBe(1)
     for (const poll of [2, 3]) {
       await page.clock.fastForward(10_000)
@@ -1506,37 +1326,7 @@ test('trusted people read more slowly than the machines still arrive', async ({ 
 test('slow listings still show the machines, and an older answer never replaces a newer one', async ({ page, workspace: _workspace }) => {
   await useRelayForHttpMocks(page)
   const machine = {
-    id: randomUUID(),
-    name: 'Slow host',
-    revision: 'fixture',
-    local: false,
-    accepting: true,
-    revoked: false,
-    status: 'online',
-    executionReady: true,
-    tags: [],
-    systemTags: [],
-    slots: 2,
-    occupiedSlots: 0,
-    availableSlots: 2,
-    agents: [{ id: 'builder', name: 'Builder', allNodes: true }],
-    exclusiveAgents: [],
-    staleDisks: { count: 0, diskMiB: 0 },
-    storage: {
-      reserveMiB: 10240,
-      reservePercent: 5,
-    },
-    limits: { cpu: 2, memoryMiB: 4096, diskMiB: 32768 },
-    capabilities: {
-      os: 'linux',
-      arch: 'x86_64',
-      backend: 'firecracker',
-      kvm: true,
-      cpu: 4,
-      memoryMiB: 8192,
-      diskMiB: 65536,
-      diskTotalMiB: 65536,
-    },
+    ...listedNode('Slow host'),
     lastSeen: Date.now(),
   }
 
@@ -1559,8 +1349,7 @@ test('slow listings still show the machines, and an older answer never replaces 
   }
 
   try {
-    await page.goto(workspacePath('/nodes'))
-    await authenticateWorkspace(page)
+    await authenticateWorkspace(page, '/nodes')
     await expect.poll(() => listings).toBe(1)
 
     // Each slow answer must still render while the next poll is pending.
@@ -1597,38 +1386,8 @@ test('slow listings still show the machines, and an older answer never replaces 
 test('a failed refresh is reported on the page and in the panel, then clears', async ({ page, workspace: _workspace }) => {
   await useRelayForHttpMocks(page)
   const machine = {
-    id: randomUUID(),
-    name: 'Refreshed host',
-    revision: 'fixture',
-    local: false,
-    accepting: true,
-    revoked: false,
-    status: 'online',
-    executionReady: true,
-    tags: [],
-    systemTags: [],
-    slots: 2,
-    occupiedSlots: 0,
-    availableSlots: 2,
-    agents: [{ id: 'builder', name: 'Builder', allNodes: true }],
-    exclusiveAgents: [],
+    ...listedNode('Refreshed host'),
     staleDisks: { count: 1, diskMiB: 2048 },
-    storage: {
-      reserveMiB: 10240,
-      reservePercent: 5,
-    },
-    limits: { cpu: 2, memoryMiB: 4096, diskMiB: 32768 },
-    capabilities: {
-      os: 'linux',
-      arch: 'x86_64',
-      backend: 'firecracker',
-      kvm: true,
-      cpu: 4,
-      memoryMiB: 8192,
-      diskMiB: 65536,
-      diskTotalMiB: 65536,
-    },
-    lastSeen: Date.now(),
   }
 
   await page.clock.install()
@@ -1636,8 +1395,7 @@ test('a failed refresh is reported on the page and in the panel, then clears', a
   await page.route('**/api/nodes', route => failing
     ? route.fulfill({ status: 503, json: { error: 'The manager is restarting.' } })
     : route.fulfill({ json: [{ ...machine, lastSeen: Date.now() }] }))
-  await page.goto(workspacePath('/nodes'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/nodes')
   const panel = await openNode(page, 'Refreshed host')
   // Old disks are pointed out on the overview.
   await panel.getByRole('button', { name: 'Open storage', exact: true }).click()
@@ -1665,40 +1423,15 @@ test('machines keep their place, and a card that moves does not pull the page to
   await useRelayForHttpMocks(page)
   const names = ['Attic', 'Basement', 'Cellar', 'Den', 'Garage', 'Hall', 'Kitchen', 'Loft']
   const machines = names.map(name => ({
-    id: randomUUID(),
-    name,
-    revision: 'fixture',
-    local: false,
-    accepting: true,
-    revoked: false,
-    status: 'online',
-    executionReady: true,
-    tags: [],
-    systemTags: [],
+    ...listedNode(name),
     slots: 4,
-    occupiedSlots: 0,
     occupiedBy: [],
     availableSlots: 4,
     agents: [],
-    exclusiveAgents: [],
-    staleDisks: { count: 0, diskMiB: 0 },
-    storage: { reserveMiB: 10240, reservePercent: 5 },
-    limits: { cpu: 2, memoryMiB: 4096, diskMiB: 32768 },
-    capabilities: {
-      os: 'linux',
-      arch: 'x86_64',
-      backend: 'firecracker',
-      kvm: true,
-      cpu: 4,
-      memoryMiB: 8192,
-      diskMiB: 65536,
-      diskTotalMiB: 65536,
-    },
   }))
   const shown = () => page.getByTestId('machine-card').getByRole('heading').evaluateAll(headings => headings.map(heading => heading.querySelector('button span')!.textContent))
   await page.route('**/api/nodes', route => route.fulfill({ json: machines.map(machine => ({ ...machine, lastSeen: Date.now() })) }))
-  await page.goto(workspacePath('/nodes'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/nodes')
   await expect.poll(shown).toEqual(names)
 
   await nodeButton(page, 'Attic').focus()
@@ -1729,41 +1462,17 @@ test('a machine names the conversations on its slots and opens them', async ({ p
   const chat = await workspace.api('/api/chats', 'POST', {})
   await workspace.api(`/api/chats/${chat.id}`, 'PUT', { chatId: chat.id, title: 'Rebuild the search index of the documentation and check every language it covers', revision: chat.revision })
   const machine = {
-    id: randomUUID(),
-    name: 'Busy host',
-    revision: 'fixture',
-    local: false,
-    accepting: true,
-    revoked: false,
-    status: 'online',
-    executionReady: true,
-    tags: [],
-    systemTags: [],
+    ...listedNode('Busy host'),
     slots: 4,
     occupiedSlots: 2,
     // One of them is no longer in this person's list.
     occupiedBy: [chat.id, randomUUID()] as string[] | null,
     availableSlots: 2,
     usage: { cpu: 1, memoryMiB: 1024, diskMiB: 4096 },
-    agents: [{ id: 'builder', name: 'Builder', allNodes: true }],
-    exclusiveAgents: [],
     staleDisks: { count: 2, diskMiB: 2048 },
-    storage: { reserveMiB: 10240, reservePercent: 5 },
-    limits: { cpu: 2, memoryMiB: 4096, diskMiB: 32768 },
-    capabilities: {
-      os: 'linux',
-      arch: 'x86_64',
-      backend: 'firecracker',
-      kvm: true,
-      cpu: 4,
-      memoryMiB: 8192,
-      diskMiB: 65536,
-      diskTotalMiB: 65536,
-    },
   }
   await page.route('**/api/nodes', route => route.fulfill({ json: [{ ...machine, lastSeen: Date.now() }] }))
-  await page.goto(workspacePath('/nodes'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/nodes')
 
   const card = nodeRow(page, 'Busy host')
   const conversation = card.getByRole('link', { name: /Rebuild the search index/ })

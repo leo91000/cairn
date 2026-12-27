@@ -1,6 +1,6 @@
 use crate::platform::libc;
 use crate::{
-    auth::{InstallationIdentity, InstallationRole},
+    auth::InstallationIdentity,
     config::now,
     error::{Error, Result, required},
     service::Service,
@@ -55,22 +55,6 @@ pub(crate) fn filename(name: &str) -> String {
     } else {
         name.into()
     }
-}
-
-fn media(bytes: &[u8]) -> &'static str {
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return "image/png";
-    }
-    if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
-        return "image/jpeg";
-    }
-    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        return "image/gif";
-    }
-    if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
-        return "image/webp";
-    }
-    "application/octet-stream"
 }
 
 /// An image's size as it displays, after the camera's orientation, read from its
@@ -206,7 +190,8 @@ impl Service {
     }
 
     async fn upload_attachment(&self, chat: &str, id: &str, request: Request) -> Result<Response> {
-        let identity = request.extensions().get::<InstallationIdentity>().cloned();
+        let member_account =
+            crate::capabilities::member_account(request.extensions().get::<InstallationIdentity>());
         let query: HashMap<String, String> =
             serde_urlencoded::from_str(request.uri().query().unwrap_or(""))
                 .map_err(|_| Error::bad("Invalid file name."))?;
@@ -224,15 +209,8 @@ impl Service {
         let chat_id = chat.to_owned();
         let attachment = self
             .store_attachment_authorized(chat, id, name, &bytes, move |db| {
-                if let Some(identity) = identity.as_ref()
-                    && identity.role == InstallationRole::Member
-                    && identity.mcp_scopes.is_none()
-                {
-                    crate::agent_access::authorize_member_chat_in(
-                        db,
-                        &identity.account_id,
-                        &chat_id,
-                    )?;
+                if let Some(account) = &member_account {
+                    crate::agent_access::authorize_member_chat_in(db, account, &chat_id)?;
                 }
                 Ok(())
             })
@@ -288,16 +266,15 @@ impl Service {
         if bytes.len() > MAX_FILE {
             return Err(Error::too_large("Files must be 10 MB or smaller."));
         }
-        let media_type = media(bytes);
-        let image = media_type.starts_with("image/");
-        let dimensions = image.then(|| dimensions(bytes)).flatten();
+        let image = crate::artifacts::file::image_media_type(bytes);
+        let dimensions = image.and_then(|_| dimensions(bytes));
         let attachment = ChatAttachment {
             id: id.to_owned(),
             chat_id: chat.to_owned(),
             name: filename(name),
             size: bytes.len() as u64,
-            media_type: media_type.to_owned(),
-            kind: if image { "image" } else { "file" }.into(),
+            media_type: image.unwrap_or("application/octet-stream").to_owned(),
+            kind: if image.is_some() { "image" } else { "file" }.into(),
             digest: hex::encode(Sha256::digest(bytes)),
             created_at: now(),
             width: dimensions.map(|(w, _)| w),

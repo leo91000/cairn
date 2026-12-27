@@ -2,7 +2,7 @@ use crate::common;
 
 use common::TestRequest;
 
-use common::{RelayedInstallation, login};
+use common::RelayedInstallation;
 use reqwest::StatusCode;
 use serde_json::json;
 use sqlx_core::query::query;
@@ -11,9 +11,7 @@ use std::time::Duration;
 #[tokio::test]
 async fn logout_ends_idle_streams_of_that_session_and_preserves_another_device() {
     let relay = RelayedInstallation::new(axum::Router::new()).await;
-    query("UPDATE account_rate_limits SET resets_at = now() - interval '1 second' WHERE key LIKE 'email:%'")
-        .execute(&relay.app.pool).await.unwrap();
-    let (other_cookie, other_session) = login(&relay.app, "relay-owner@example.test").await;
+    let (other_cookie, other_session) = relay.fresh_owner_session().await;
     let mut revoked = relay.get("/chats/stream").response().await;
     revoked.chunk().await.unwrap().unwrap();
     let mut other = relay
@@ -85,9 +83,7 @@ async fn expiration_ends_idle_streams_without_stopping_the_installation() {
     })
     .await
     .expect("the expired session must also lose finite API access");
-    query("UPDATE account_rate_limits SET resets_at = now() - interval '1 second' WHERE key LIKE 'email:%'")
-        .execute(&relay.app.pool).await.unwrap();
-    let (new_cookie, _) = login(&relay.app, "relay-owner@example.test").await;
+    let (new_cookie, _) = relay.fresh_owner_session().await;
     relay
         .app
         .client

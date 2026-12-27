@@ -34,6 +34,7 @@ function pageSetup(preview: Record<string, unknown> = {}) {
   }
   const profileRequests: any[] = []
   const grantRequests: any[] = []
+  const previewAgent = vi.fn(async () => ({ runs: { queued: 0, running: 0 }, delegations: [], ...preview }))
   const state = {
     projects: [],
     skills: [],
@@ -95,7 +96,7 @@ function pageSetup(preview: Record<string, unknown> = {}) {
       }
 
       if (path.endsWith('/previewAgent'))
-        return { previewAgent: async () => ({ runs: { queued: 0, running: 0 }, delegations: [], ...preview }) }
+        return { previewAgent }
 
       if (path.endsWith('/replaceAgentPluginGrants')) {
         return {
@@ -116,8 +117,43 @@ function pageSetup(preview: Record<string, unknown> = {}) {
   page.saved.value = agentAccess.draftOf(original as any)
   page.draft.value = agentAccess.draftOf(original as any)
   page.loaded.value = true
-  return { page, profileRequests, grantRequests }
+  return {
+    page,
+    profileRequests,
+    grantRequests,
+    previewAgent,
+  }
 }
+
+it('keeps the previous suspension badge if the post-save advisory preview fails', async () => {
+  const { page, previewAgent } = pageSetup({ delegations: [{ id: 'bot', suspended: true }] })
+  page.catalog.value.connections = [{ id: 'bot', agentId: 'agent' }]
+  await page.loadSuspension()
+  expect(page.suspended.value).toEqual(['bot'])
+
+  previewAgent.mockRejectedValueOnce(new Error('Preview unavailable'))
+  page.draft.value.name = 'Edited'
+  await page.commit([])
+  await vue.nextTick()
+  expect(previewAgent).toHaveBeenCalledTimes(2)
+  expect(page.suspended.value).toEqual(['bot'])
+})
+
+it('ignores a late suspension preview from before the latest save', async () => {
+  const { page, previewAgent } = pageSetup({ delegations: [{ id: 'bot', suspended: true }] })
+  page.catalog.value.connections = [{ id: 'bot', agentId: 'agent' }]
+  const earlier = Promise.withResolvers<Awaited<ReturnType<typeof previewAgent>>>()
+  previewAgent.mockReturnValueOnce(earlier.promise)
+  const pending = page.loadSuspension()
+  page.draft.value.name = 'Edited'
+  await page.commit([])
+  await vue.nextTick()
+  expect(page.suspended.value).toEqual(['bot'])
+
+  earlier.resolve({ runs: { queued: 0, running: 0 }, delegations: [] })
+  await pending
+  expect(page.suspended.value).toEqual(['bot'])
+})
 
 it.each([false, true])('grant-only save sends profile review only for an explicit reapproval (%s)', async (checked) => {
   const { page, profileRequests, grantRequests } = pageSetup()

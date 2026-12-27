@@ -17,7 +17,7 @@ import {
 import { rulesFixture } from './rules-fixture'
 
 // Opt-in journey against the real installation and Beacon. Use a disposable emulator:
-// ANDROID_SERIAL=emulator-5580 CAIRN_RULES_ANDROID=1 pnpm test:e2e --project=rules-android
+// ANDROID_SERIAL=emulator-5580 CAIRN_RULES_ANDROID=1 CAIRN_RULES_ANDROID_RESET=1 pnpm test:e2e --project=rules-android --workers=1
 // Build/install the debug APK with CAIRN_BEACON_ORIGIN=http://localhost:4422 first.
 // CAIRN_RULES_ANDROID_RESET=1 clears only this emulator's Cairn app before sign-in.
 const serial = process.env.ANDROID_SERIAL
@@ -212,8 +212,7 @@ test('native rules persist edits, integer waits and every creator control agains
   })
   workspace.service.emitHook(fixture.instanceId, 'message', { author: 'alice', channel: 'support', content: 'A real local rule execution' }, 'native-first')
   await expect.poll(async () => (await workspace.api(`/api/hook-rules/${rule.id}/triggerings`)).triggerings[0]?.status).toBe('completed')
-  await page.goto(workspacePath(`/rules?rule=${rule.id}`))
-  await signIn(page)
+  await signIn(page, `/rules?rule=${rule.id}`)
   const emailSentAt = Date.now()
   await page.goto(workspacePath('/rules'))
   await expect(page.getByRole('region', { name: 'Rule list', exact: true }).getByText('Support messages', { exact: true })).toBeVisible()
@@ -329,8 +328,7 @@ test('a native member codes a person condition and a channel through the executi
   expect((await adb('shell', 'getprop', 'ro.kernel.qemu')).trim()).toBe('1')
   expect(await adb('shell', 'wm', 'size')).toContain('720x1280')
   const fixture = await rulesFixture(workspace)
-  await page.goto(workspacePath('/rules'))
-  await signIn(page)
+  await signIn(page, '/rules')
   const owner = await (await page.request.get(`${workspace.url}/api/account/session`)).json()
   const email = `native-rule-member-${crypto.randomUUID()}@example.test`
   const invitation = await page.request.post(`${workspace.url}/api/installations/${workspace.installationId}/sharing/invitations`, {

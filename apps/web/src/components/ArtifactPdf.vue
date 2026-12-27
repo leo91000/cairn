@@ -97,7 +97,7 @@ onBeforeUnmount(() => {
       >
         <Icon :name="ChevronLeft" :size="16" />
       </button>
-      <span role="status">{{ pages ? `Page ${page} of ${pages}` : 'Loading PDF…' }}</span>
+      <span v-if="pages || busy" role="status">{{ pages ? `Page ${page} of ${pages}` : 'Loading PDF…' }}</span>
       <button
         :class="iconButton"
         aria-label="Next PDF page"
@@ -108,7 +108,7 @@ onBeforeUnmount(() => {
       </button>
       <button
         class="rounded px-2 py-1 hover:bg-hover"
-        :disabled="busy"
+        :disabled="busy || !pages"
         aria-label="Change PDF zoom"
         @click="scale = scale === 1 ? 1.5 : scale === 1.5 ? 2 : 1"
       >

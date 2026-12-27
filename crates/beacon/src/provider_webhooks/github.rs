@@ -71,7 +71,7 @@ pub(super) fn verify(
         return Err(refused());
     }
     let mut events = Vec::new();
-    if let Some(mut payload) = project(name, &body) {
+    if let Some((mut payload, hook)) = project(name, &body) {
         if let Some(payload) = hint(name, &payload) {
             events.push(Event::GithubHint {
                 name: name.into(),
@@ -79,11 +79,6 @@ pub(super) fn verify(
                 payload,
             });
         }
-        let hook = match name {
-            "status" | "check_run" | "check_suite" => false,
-            "pull_request" => pull_request_hook(&body),
-            _ => true,
-        };
         if hook {
             payload["receivedAt"] = json!(cairn_protocol::direct::unix_time());
             events.push(Event::Github {
@@ -120,9 +115,13 @@ fn hint(name: &str, payload: &Value) -> Option<Value> {
 }
 
 // Keep only fields consumed by rule payloads or matching an existing CI condition.
-fn project(name: &str, body: &Value) -> Option<Value> {
+fn project(name: &str, body: &Value) -> Option<(Value, bool)> {
     let action = body["action"].as_str().unwrap_or("");
-    let pull_request_hook = name == "pull_request" && pull_request_hook(body);
+    let hook = match name {
+        "status" | "check_run" | "check_suite" => false,
+        "pull_request" => pull_request_hook(body),
+        _ => true,
+    };
     let fields = match (name, action) {
         ("push", "") => &["ref", "before", "after", "size"][..],
         ("create" | "delete", "") => &["ref", "ref_type"],
@@ -164,7 +163,7 @@ fn project(name: &str, body: &Value) -> Option<Value> {
             ],
         )],
         // An update of either branch carries no description.
-        ("pull_request", "synchronize" | "edited") if pull_request_hook => &[(
+        ("pull_request", "synchronize" | "edited") if hook => &[(
             "pull_request",
             &["number", "title", "html_url", "draft", "updated_at"],
         )],
@@ -234,12 +233,7 @@ fn project(name: &str, body: &Value) -> Option<Value> {
         ("check_run", _) => &[("check_run", &["head_sha"])],
         _ => &[],
     };
-    let hint_only = match (name, action) {
-        ("status" | "check_run" | "check_suite", _) => true,
-        ("pull_request", _) => !pull_request_hook,
-        _ => false,
-    };
-    if !hint_only {
+    if hook {
         payload.insert("sender".into(), json!(object(&body["sender"], &["login"])));
     }
     for (field, keys) in documents {
@@ -287,7 +281,7 @@ fn project(name: &str, body: &Value) -> Option<Value> {
         }
         payload.insert((*field).into(), Value::Object(item));
     }
-    if pull_request_hook && action == "edited" {
+    if hook && name == "pull_request" && action == "edited" {
         let base = &body["changes"]["base"];
         payload.insert(
             "changes".into(),
@@ -322,7 +316,7 @@ fn project(name: &str, body: &Value) -> Option<Value> {
             ),
         );
     }
-    Some(Value::Object(payload))
+    Some((Value::Object(payload), hook))
 }
 
 fn object(value: &Value, fields: &[&str]) -> Map<String, Value> {
@@ -338,11 +332,7 @@ fn object(value: &Value, fields: &[&str]) -> Map<String, Value> {
                         "html_url" => 2000,
                         _ => 1000,
                     };
-                    let mut end = s.len().min(max);
-                    while !s.is_char_boundary(end) {
-                        end -= 1;
-                    }
-                    json!(&s[..end])
+                    json!(&s[..s.floor_char_boundary(max)])
                 }
                 Value::Bool(_) | Value::Number(_) => val.clone(),
                 _ => return None,
@@ -448,7 +438,7 @@ mod tests {
 
     #[test]
     fn comment_and_review_projections_omit_unrelated_repository_content() {
-        let review = project(
+        let (review, hook) = project(
             "pull_request_review",
             &json!({
                 "action": "submitted",
@@ -462,6 +452,7 @@ mod tests {
             }),
         )
         .unwrap();
+        assert!(hook);
         assert_eq!(
             review,
             json!({
@@ -471,7 +462,7 @@ mod tests {
                 "review": {"state": "approved", "body": "review text", "submitted_at": "timestamp"},
             })
         );
-        let comment = project(
+        let (comment, hook) = project(
             "issue_comment",
             &json!({
                 "action": "created",
@@ -484,6 +475,7 @@ mod tests {
             }),
         )
         .unwrap();
+        assert!(hook);
         assert_eq!(
             comment,
             json!({

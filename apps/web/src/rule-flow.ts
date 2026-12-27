@@ -192,9 +192,21 @@ function namedCalls(code: string) {
   const direct = Array.from(source.matchAll(/\bcairn\s*(?:\?\.|\.)\s*(\w+)/g), match => match[1]!)
   if (direct.length === Array.from(source.matchAll(/\bcairn\b/g)).length)
     return new Set(direct)
+
+  // An indexed access can choose any helper at runtime, even through an alias.
+  const aliases = new Set(['cairn'])
+  for (const [, name, target] of source.matchAll(/(?<![\p{ID_Continue}$])([\p{ID_Continue}$]+)\s*=\s*([\p{ID_Continue}$]+)/gu)) {
+    if (aliases.has(target!))
+      aliases.add(name!)
+  }
+
+  for (const [, name] of source.matchAll(/(?<![\p{ID_Continue}$])([\p{ID_Continue}$]+)\s*(?:\?\.\s*)?\[/gu)) {
+    if (aliases.has(name!))
+      return new Set(calls)
+  }
+
   // The helpers also travel under another name: any word that names one counts.
-  const words = calls.filter(call => new RegExp(`\\b${call}\\b`).test(source))
-  return new Set(/\bcairn\s*(?:\?\.\s*)?\[/.test(source) ? calls : words)
+  return new Set(calls.filter(call => new RegExp(`\\b${call}\\b`).test(source)))
 }
 
 /** What JavaScript may do, read from the calls it names. Its own conditions stay in the code. */

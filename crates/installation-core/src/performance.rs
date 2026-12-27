@@ -258,3 +258,53 @@ impl Drop for Operation {
         }
     }
 }
+
+#[cfg(test)]
+mod test_support {
+    use serde_json::Value;
+    use std::{
+        io::Write,
+        sync::{Arc, Mutex},
+    };
+
+    pub(super) const RUN: &str = "11111111-1111-4111-8111-111111111111";
+    pub(super) const ATTEMPT: &str = "22222222-2222-4222-8222-222222222222";
+
+    #[derive(Clone, Default)]
+    pub(super) struct Logs(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Logs {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Logs {
+        pub(super) fn capture(&self) -> tracing::subscriber::DefaultGuard {
+            let writer = self.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .json()
+                .without_time()
+                .with_writer(move || writer.clone())
+                .finish();
+            tracing::subscriber::set_default(subscriber)
+        }
+
+        pub(super) fn contains(&self, text: &str) -> bool {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).contains(text)
+        }
+
+        pub(super) fn events(&self) -> Vec<Value> {
+            let bytes = self.0.lock().unwrap();
+            String::from_utf8_lossy(&bytes)
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap()["fields"].clone())
+                .collect()
+        }
+    }
+}

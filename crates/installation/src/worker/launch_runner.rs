@@ -803,14 +803,6 @@ impl Execution<'_> {
         Ok(())
     }
 
-    pub(super) async fn prompt(&self, resume: Option<&str>) -> Result<String> {
-        if resume.is_none() {
-            let run = crate::plugins::agents::with_instructions(self.s, self.run).await;
-            return Ok(run_output::prompt(&run, false));
-        }
-        Ok(RESUME_PROMPT.to_owned())
-    }
-
     /// Every execution uses the coding agent’s chat protocol.
     pub(super) async fn prepare_chat_inputs(&self) -> Result<()> {
         let s = self.s;
@@ -825,16 +817,14 @@ impl Execution<'_> {
             let attachments = s
                 .store
                 .read(move |db| {
-                    let Some(chat) = crate::chats::chat_for_run(db, &run_id)? else {
+                    let Some(chat) = db.conversation(&run_id)? else {
                         return Ok(Vec::new());
                     };
-                    db.attachments(text(&chat, "id"))?
-                        .into_iter()
-                        .map(|a| serde_json::to_value(a).map_err(Into::into))
-                        .collect::<crate::error::Result<Vec<_>>>()
+                    db.attachments(&chat.id)
                 })
                 .await?;
-            s.prepare_chat_files(&self.id, &attachments.into()).await?;
+            s.prepare_chat_files(&self.id, &serde_json::to_value(attachments)?)
+                .await?;
         }
         s.prepare_chat_files(&self.id, &self.run["chatExecution"]["attachments"])
             .await?;
@@ -855,16 +845,11 @@ impl Execution<'_> {
             let (prepared, wait_input) = s
                 .store
                 .read(move |db| {
-                    let tx = rusqlite::Transaction::new_unchecked(
-                        db.0,
-                        rusqlite::TransactionBehavior::Deferred,
-                    )?;
-                    let authorization = crate::chats::continuation::append_wait_input(
-                        &crate::store::Db(&tx),
-                        &mut run,
-                    )?;
-                    tx.commit()?;
-                    Ok((run, authorization))
+                    db.read_consistent(|db| {
+                        let authorization =
+                            crate::chats::continuation::append_wait_input(db, &mut run)?;
+                        Ok((run, authorization))
+                    })
                 })
                 .await?;
             run = prepared;
@@ -1507,15 +1492,14 @@ impl Execution<'_> {
         let message = text(&self.run["chatExecution"], "messageId").to_owned();
 
         let retry_attempt = self.run["retry"]["attempt"].as_u64();
-        let construction = Arc::new(std::sync::OnceLock::new());
-        let built = construction.clone();
-        let claim = self
+        let construction = self
             .checkpoint
             .decide(move |c, db| {
-                if !retained {
-                    let current = crate::error::required(db.run(&run_id)?, "Run not found")?;
-                    crate::environment_expiration::require_admission_revision(&current, &revision)?;
-                    let _ = built.set(super::super::idle::identity(&current));
+                let construction = if retained {
+                    None
+                } else {
+                    let current = run_at_revision(db, &run_id, &revision)?;
+                    let built = idle::identity(&current);
                     authorization.authorize_in(db)?;
                     if !current["cancelRequestedAt"].is_null() {
                         return Err(Error::conflict("Execution stopped before launch."));
@@ -1526,7 +1510,7 @@ impl Execution<'_> {
                         }
                         if crate::chats::conversation(db, &run_id)?.paused {
                             c.defer_native_admission();
-                            return Ok(Some(Error::coded(
+                            return Ok(Err(Error::coded(
                                 409,
                                 super::super::held::PAUSE_DURING_ADMISSION,
                                 "Execution stopped before launch.",
@@ -1551,7 +1535,7 @@ impl Execution<'_> {
                         && !native_admission_ready(db, &run_id, c, &native.runner)?
                     {
                         // Commit the deferral, without claiming a launch or spending a retry.
-                        return Ok(Some(Error::coded(
+                        return Ok(Err(Error::coded(
                             409,
                             super::super::held::PAUSE_DURING_ADMISSION,
                             "Node maintenance interrupted native admission.",
@@ -1562,7 +1546,7 @@ impl Execution<'_> {
                             .clone()
                             .ok_or_else(|| Error::conflict("Missing Antigravity retry turn."))?;
                         if !claim_paid_retry(db, c, &run_id, paid_turn, retry_attempt)? {
-                            return Ok(Some(Error::conflict(
+                            return Ok(Err(Error::conflict(
                                 crate::run_retry::CHAT_RECOVERY_EXPIRED,
                             )));
                         }
@@ -1582,7 +1566,8 @@ impl Execution<'_> {
                             c.native_initial_turn = Some(turn);
                         }
                     }
-                }
+                    Some(built)
+                };
 
                 if manual_antigravity_resume
                     && !c.bind_manual_antigravity_resume(&message, &execution_id)
@@ -1634,14 +1619,11 @@ impl Execution<'_> {
                         }),
                     )?;
                 }
-                Ok(None)
+                Ok(Ok(construction))
             })
-            .await?;
-        if let Some(error) = claim {
-            return Err(error);
-        }
-        if let Some(built) = construction.get() {
-            self.construction = Some(built.clone());
+            .await??;
+        if let Some(built) = construction {
+            self.construction = Some(built);
         }
         if self.run["chatExecution"].is_object() {
             self.run["chatExecution"]["recovery"] = true.into();
@@ -1845,7 +1827,7 @@ impl Execution<'_> {
         let observed = self.observation.as_ref().is_some_and(Observation::active);
         let err = AbortOnDropHandle::new(tokio::spawn(async move {
             if observed {
-                output::read_agent_diagnostics(stderr, tx, telemetry).await;
+                output::read_diagnostics(stderr, tx, Some(telemetry)).await;
             } else {
                 output::read_output(stderr, true, tx, Vec::new()).await;
             }
@@ -2374,10 +2356,9 @@ impl Execution<'_> {
             .await?;
         s.accounts.release(s, &previous).await?;
         let patch = crate::runs::RunChanges {
-            account_wait_reason: Some(Some(
-                (format!("Usage exhausted. Waiting for an available {label} account to resume."))
-                    .to_owned(),
-            )),
+            account_wait_reason: Some(Some(format!(
+                "Usage exhausted. Waiting for an available {label} account to resume."
+            ))),
             account_id: Some(None),
             account_name: Some(None),
             // It gave up its slot: the time it ran is no wait.
@@ -2400,17 +2381,14 @@ impl Execution<'_> {
             .await?;
         self.sensitive
             .extend(s.accounts.redactions(s, account).await?);
-        let name = serde_json::to_value(s.accounts.account(s, &account.account_id).await?.name)?;
+        let name = s.accounts.account(s, &account.account_id).await?.name;
+        let message = format!("Resuming saved session with {label} account: {name}");
         let patch = crate::runs::RunChanges {
             account_wait_reason: Some(None),
-            account_id: Some(Some((account.account_id).to_owned())),
-            account_name: Some(name.as_str().map(str::to_owned)),
+            account_id: Some(Some(account.account_id.clone())),
+            account_name: Some(Some(name)),
             ..Default::default()
         };
-        let message = format!(
-            "Resuming saved session with {label} account: {}",
-            name.as_str().unwrap_or("")
-        );
         let id = self.id.clone();
         s.store
             .transaction(move |db| {
@@ -2457,16 +2435,8 @@ impl Execution<'_> {
                 ));
             }
             if !needs_slot || s.worker.reserve_resume(s, &self.id).await? {
-                let speed = text(&self.run["snapshot"]["agent"], "speed");
-                match s
-                    .accounts
-                    .acquire_for(s, &self.id, self.provider, model, speed)
-                    .await
-                {
-                    Ok(account) => {
-                        *self.account = account;
-                        return Ok(());
-                    }
+                match self.lease_account(model).await {
+                    Ok(()) => return Ok(()),
                     Err(error) if error.is_conflict() => {
                         // Only retained resumes hold this reservation. While an
                         // account is unavailable let another branch run.
@@ -2620,7 +2590,6 @@ impl Execution<'_> {
             resume_available: Some(resume_available),
             summary: Some((summary).to_owned()),
             error: Some(error.clone()),
-            boundary: Some(serde_json::json!({})),
             ..Default::default()
         };
         if status == RunStatus::Succeeded {
@@ -2770,16 +2739,15 @@ impl Execution<'_> {
             return saved.native_start_failure(saved.last_error()).to_owned();
         }
         // A conversation shows what continues it: its returned message or its held queue (ADR-0091).
-        let next = "";
         match exit.code {
             Some(crate::runner::CONTROLLER_FAILED) => {
                 format!(
-                    "{} failed while running this attempt.{next}",
+                    "{} failed while running this attempt.",
                     controller_name(self.run)
                 )
             }
-            Some(code) => format!("Process exited with status {code}.{next}"),
-            None => format!("Process stopped before finishing.{next}"),
+            Some(code) => format!("Process exited with status {code}."),
+            None => "Process stopped before finishing.".into(),
         }
     }
 }

@@ -11,10 +11,9 @@ import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.unit.height
 import androidx.lifecycle.ViewModelStore
 import androidx.test.core.app.ApplicationProvider
-import androidx.work.Configuration
-import androidx.work.testing.SynchronousExecutor
 import androidx.work.testing.WorkManagerTestInitHelper
 import build.cairn.app.data.*
+import build.cairn.app.initializeSynchronousWorkManager
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -37,10 +36,7 @@ class SignInScreensTest {
 
     @Before
     fun initializeWork() {
-        WorkManagerTestInitHelper.initializeTestWorkManager(
-            ApplicationProvider.getApplicationContext<Application>(),
-            Configuration.Builder().setExecutor(SynchronousExecutor()).build(),
-        )
+        initializeSynchronousWorkManager(ApplicationProvider.getApplicationContext<Application>())
     }
 
     @After
@@ -50,6 +46,7 @@ class SignInScreensTest {
 
     private class Beacon : Dispatcher() {
         val requests = CopyOnWriteArrayList<Pair<String, String>>()
+        val gitHubLinks = CopyOnWriteArrayList<String>()
         @Volatile var signedIn = false
         @Volatile var passkeys = false
         @Volatile var proven = true
@@ -94,10 +91,16 @@ class SignInScreensTest {
                         signedIn = true
                         json(session).addHeader("Set-Cookie", "cairn_session=a; Path=/; HttpOnly")
                     } else refused(401, "Code refusé")
-                "/account/oauth/github/start" ->
-                    json(
-                        """{"challenge":"c","secret":"s","url":"${request.requestUrl!!.resolve("/api/account/oauth/github/native/browser?token=launch")}"}"""
-                    )
+                "/account/oauth/github/start" -> {
+                    val link =
+                        request.requestUrl!!
+                            .resolve(
+                                "/api/account/oauth/github/native/browser?token=launch-${sent(path).size}"
+                            )!!
+                            .toString()
+                    gitHubLinks += link
+                    json("""{"challenge":"c","secret":"s","url":"$link"}""")
+                }
                 "/account/oauth/github/native/finish" ->
                     if (finished) {
                         answer.await(10, TimeUnit.SECONDS)
@@ -267,10 +270,10 @@ class SignInScreensTest {
         shown(hasText("Terminez sur GitHub"))
         until { credentials.opened.size == 1 }
         compose.onNodeWithText("Rouvrir GitHub").performClick()
-        until {
-            credentials.opened.size == 2
-        }
+        until { credentials.opened.size == 2 }
         assertEquals(2, beacon.sent("/account/oauth/github/start").size)
+        assertNotEquals(beacon.gitHubLinks.first(), beacon.gitHubLinks.last())
+        assertEquals(beacon.gitHubLinks, credentials.opened)
         shown(hasText("Terminez sur GitHub"))
         compose.onNodeWithText("Choisir une autre méthode").performClick()
         shown(hasContentDescription("Adresse e-mail"))

@@ -158,6 +158,19 @@ export function textBlock(text: string, size: number, weight: number, max: numbe
   return { lines, width, height: lines.length * lineHeight(size) }
 }
 
+export function titleItem(block: TextBlock, width: number): TextItem {
+  return {
+    kind: 'text',
+    x: width / 2,
+    y: MARGIN + block.height / 2,
+    lines: block.lines,
+    size: TITLE_FONT,
+    weight: 600,
+    anchor: 'middle',
+    fill: { tone: 'ink' },
+  }
+}
+
 // Path helpers. Quarter ellipse arcs use the usual cubic approximation.
 
 export function roundedRect(x: number, y: number, w: number, h: number, radius: number): PathCommand[] {
@@ -372,9 +385,6 @@ export function shapePaths(shape: NodeShape, cx: number, cy: number, w: number, 
       outlines.push(ellipse(cx, cy, w / 2, h / 2))
       break
     case 'doublecircle':
-      outlines.push(ellipse(cx, cy, w / 2, h / 2))
-      details.push(ellipse(cx, cy, w / 2 - 5, h / 2 - 5))
-      break
     case 'end':
       outlines.push(ellipse(cx, cy, w / 2, h / 2))
       details.push(ellipse(cx, cy, w / 2 - 5, h / 2 - 5))

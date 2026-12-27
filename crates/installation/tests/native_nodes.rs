@@ -1,7 +1,5 @@
 use common::attempt_fixture::*;
 use common::node_fixture::*;
-#[allow(unused_imports)]
-use common::{PluginServiceFixture as _, PluginStoreFixture as _};
 
 use crate::common::run_fixture::{RunFixture, add_conversation_run_fixture};
 use common::AgentFixture;
@@ -95,16 +93,10 @@ async fn administrator_admission(backend: &str) {
     );
     let pending = pending["node"].clone();
     let run = f.run();
-    let denied = {
-        let run = run.clone();
-        let pending = pending.clone();
-        f.service
-            .store
-            .read(move |db| policy::allows(db, &run, &pending))
-            .await
-            .unwrap()
-    };
-    assert!(!denied, "Pending transitions cannot admit work");
+    assert!(
+        !f.allows(&run, &pending).await,
+        "Pending transitions cannot admit work"
+    );
     let (status, _) = f
         .owner_call(
             "POST",
@@ -119,38 +111,16 @@ async fn administrator_admission(backend: &str) {
     applied["nativeModeObserved"] = json!({
         "mode": "administrator", "generation": applied["nativeModeRequest"]["generation"], "status": "applied",
     });
-    let approved = {
-        let run = run.clone();
-        let applied = applied.clone();
-        f.service
-            .store
-            .read(move |db| policy::allows(db, &run, &applied))
-            .await
-            .unwrap()
-    };
-    assert!(approved);
+    assert!(f.allows(&run, &applied).await);
     for status in ["pending", "failed"] {
-        let run = run.clone();
         let mut failed = applied.clone();
         failed["nativeModeObserved"]["status"] = status.into();
-        assert!(
-            !f.service
-                .store
-                .read(move |db| policy::allows(db, &run, &failed))
-                .await
-                .unwrap()
-        );
+        assert!(!f.allows(&run, &failed).await, "{status}");
     }
     let mut stale = applied.clone();
     stale["nativeModeObserved"]["generation"] = id().into();
-    let checked_run = run.clone();
-    assert!(
-        !f.service
-            .store
-            .read(move |db| policy::allows(db, &checked_run, &stale))
-            .await
-            .unwrap()
-    );
+    assert!(!f.allows(&run, &stale).await);
+
     // A future wildcard agent did not appear in the owner's confirmation.
     let future = f
         .service
@@ -162,13 +132,7 @@ async fn administrator_admission(backend: &str) {
         .unwrap();
     let mut future_run = run;
     future_run["snapshot"]["agent"] = future;
-    assert!(
-        !f.service
-            .store
-            .read(move |db| policy::allows(db, &future_run, &applied))
-            .await
-            .unwrap()
-    );
+    assert!(!f.allows(&future_run, &applied).await);
 }
 
 /// These members may use every agent: native authority is checked on its own, after
@@ -214,9 +178,6 @@ async fn public_mcp_call(
     operation: &str,
     args: Value,
 ) -> Value {
-    f.service
-        .code_mode
-        .use_worker(std::path::PathBuf::from(env!("CARGO_BIN_EXE_cairn")));
     let mut identity = auth::InstallationIdentity::trusted(auth::InstallationRole::Owner, account);
     identity.mcp_scopes = Some(scopes.iter().map(|scope| (*scope).to_owned()).collect());
     let mut request = common::request("POST", "/api/mcp")
@@ -344,24 +305,9 @@ impl Fixture {
     }
 
     async fn owner_call(&self, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
-        let body = if method == "PUT" {
-            common::node_fixture::configuration(&self.service, path, body)
-                .await
-                .unwrap()
-        } else {
-            body
-        };
-        let body = if matches!(method, "POST" | "PUT")
-            && (path == "/api/agents" || path.starts_with("/api/agents/"))
-            && body.get("settings").is_none()
-        {
-            let existing = (method == "PUT").then(|| path.trim_start_matches("/api/agents/"));
-            common::agent_fixture::agent_command(&self.service, body, existing)
-                .await
-                .unwrap()
-        } else {
-            body
-        };
+        let body = owner_request_body(&self.service, method, path, body)
+            .await
+            .unwrap();
         self.call_as(&self.other, method, path, body, true).await
     }
 
@@ -395,6 +341,39 @@ impl Fixture {
         let response = common::send(&self.router, request).await;
         let status = response.status();
         (status, read_json(response).await)
+    }
+
+    async fn allows(&self, run: &Value, node: &Value) -> bool {
+        let run = run.clone();
+        let node = node.clone();
+        self.service
+            .store
+            .read(move |db| policy::allows(db, &run, &node))
+            .await
+            .unwrap()
+    }
+
+    async fn node_token(&self, node_id: &Value) -> String {
+        let token = auth::token();
+        self.service
+            .store
+            .set(
+                &format!("node-token:{}", auth::digest(&token)),
+                node_id.clone(),
+                None,
+            )
+            .await
+            .unwrap();
+        token
+    }
+
+    async fn node_post(&self, token: &str, path: &str, body: &Value) -> axum::response::Response {
+        let request = common::request("POST", path)
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        common::send(&self.router, request).await
     }
 
     async fn conversation(&self) -> (Value, Value) {
@@ -464,27 +443,7 @@ impl Fixture {
 }
 
 async fn delegate(f: &Fixture, provenance: bool) -> (Value, Value) {
-    let parent_agent = f
-        .service
-        .agent_fixture(
-            json!({ "name": "Trusted VM coordinator", "access": { "installation": true } }),
-            None,
-        )
-        .await
-        .unwrap();
-    let mut parent = f.run();
-    parent["snapshot"]["agent"] = parent_agent;
-    parent["status"] = "running".into();
-    if !provenance {
-        parent["nativeProvenanceUnknown"] = true.into();
-    }
-    add_conversation_run_fixture(&f.service.store, &mut parent).await;
-    let configuration = f
-        .service
-        .mcps
-        .run_configuration(&f.service, &parent)
-        .await
-        .unwrap();
+    let (parent, configuration) = coordinator(f, "Trusted VM coordinator", provenance).await;
     let response = delegated_call(
         f,
         &configuration,
@@ -613,11 +572,15 @@ async fn saved_native_conversation(f: &Fixture) -> Value {
 }
 
 async fn resume_coordinator(f: &Fixture, traced: bool) -> (Value, Value) {
+    coordinator(f, "Resume coordinator", traced).await
+}
+
+async fn coordinator(f: &Fixture, name: &str, traced: bool) -> (Value, Value) {
     let agent = f
         .service
         .agent_fixture(
             json!({
-                "name": "Resume coordinator", "access": { "installation": true },
+                "name": name, "access": { "installation": true },
             }),
             None,
         )

@@ -5,7 +5,6 @@ package build.cairn.app.ui
 import android.content.ClipData
 import android.content.Intent
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.pdf.PdfRenderer
 import android.os.ParcelFileDescriptor
 import android.widget.MediaController
@@ -681,6 +680,8 @@ internal fun FilePreview(
     }
 }
 
+private data class FilePreviewError(val message: String, val action: String? = null)
+
 @Composable
 private fun FilePreviewPage(
     vm: CairnViewModel,
@@ -703,7 +704,7 @@ private fun FilePreviewPage(
     var sharing by remember { mutableStateOf(false) }
     if (sharing && artifact != null) ArtifactSharingDialog(vm, artifact) { sharing = false }
     var file by remember(path, localPath) { mutableStateOf<File?>(null) }
-    var error by remember { mutableStateOf<String?>(null) }
+    var error by remember(path, localPath) { mutableStateOf<FilePreviewError?>(null) }
     var retry by remember { mutableIntStateOf(0) }
     val context = LocalContext.current
     val save =
@@ -720,19 +721,19 @@ private fun FilePreviewPage(
                 !mime.startsWith("video/") &&
                 !mime.startsWith("audio/"))
     LaunchedEffect(path, localPath, retry, load) {
-        if (!load) return@LaunchedEffect
+        if (!load || file != null) return@LaunchedEffect
         error = null
-        if (file != null) return@LaunchedEffect
         try {
             file = localPath?.let { File(it) } ?: vm.files.fetch(vm.api, path, name)
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (e: Exception) {
-            error = e.message
+            error = FilePreviewError(e.message ?: "Impossible de charger le fichier.")
         }
     }
     fun launch(action: String) {
         val current = file ?: return
+        error = null
         try {
             val uri =
                 FileProvider.getUriForFile(context, "${context.packageName}.files", current, name)
@@ -751,7 +752,11 @@ private fun FilePreviewPage(
             }
             context.startActivity(Intent.createChooser(intent, name))
         } catch (e: Exception) {
-            error = "Aucune application ne peut ouvrir ce fichier : ${e.message}"
+            error =
+                FilePreviewError(
+                    "Aucune application ne peut ouvrir ce fichier : ${e.message}",
+                    action,
+                )
         }
     }
     // Read once at this scope so the toolbar and body receive the same loading state,
@@ -846,9 +851,19 @@ private fun FilePreviewPage(
             },
         ) { padding ->
             Column(Modifier.fillMaxSize().padding(padding)) {
-                error?.let { message ->
-                    Text(message, Modifier.padding(16.dp), color = MaterialTheme.colorScheme.error)
-                    TextButton(onClick = { retry++ }) { Text("Réessayer") }
+                error?.let { failure ->
+                    Text(
+                        failure.message,
+                        Modifier.padding(16.dp),
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                    TextButton(
+                        onClick = {
+                            if (failure.action == null) retry++ else launch(failure.action)
+                        }
+                    ) {
+                        Text("Réessayer")
+                    }
                 }
                 currentFile?.let { current ->
                     FileContent(
@@ -934,16 +949,23 @@ internal fun FileContent(
     val extension = name.substringAfterLast('.', "").lowercase()
     when {
         mime == "image/svg+xml" || (mime == "image/gif" && active) -> {
-            var document by remember(current) { mutableStateOf<EmbeddedImage?>(null) }
-            LaunchedEffect(current) {
-                document =
-                    withContext(Dispatchers.IO) {
-                        val limit = if (mime == "image/gif") 20L else 4L
-                        if (current.length() <= limit * 1024 * 1024)
-                            embeddedImage(current.readBytes(), mime)
-                        else EmbeddedImage("", null)
-                    }
+            var document by remember(current, mime) { mutableStateOf<EmbeddedImage?>(null) }
+            var unavailable by remember(current, mime) { mutableStateOf(false) }
+            LaunchedEffect(current, mime) {
+                try {
+                    document =
+                        withContext(Dispatchers.IO) {
+                            val limit = if (mime == "image/gif") 20L else 4L
+                            if (current.length() <= limit * 1024 * 1024)
+                                embeddedImage(current.readBytes(), mime)
+                            else EmbeddedImage("", null)
+                        }
+                } catch (_: IOException) {
+                    unavailable = true
+                }
             }
+            if (unavailable)
+                Text("Aperçu indisponible. Rouvrez le fichier.", Modifier.padding(20.dp))
             document?.let { preview ->
                 if (preview.html.isEmpty() && mime == "image/gif")
                     Column(Modifier.fillMaxSize()) {
@@ -1128,10 +1150,11 @@ private fun NativeImage(
 
 @Composable
 private fun NativePdf(file: File, active: Boolean, zoomChanged: (Boolean) -> Unit) {
-    var page by rememberSaveable { mutableIntStateOf(0) }
-    var total by remember { mutableIntStateOf(0) }
-    var bitmap by remember { mutableStateOf<Bitmap?>(null) }
-    var error by remember { mutableStateOf<String?>(null) }
+    val pageState = rememberSaveable(file) { mutableIntStateOf(0) }
+    val page = pageState.intValue
+    var total by remember(file) { mutableIntStateOf(0) }
+    var bitmap by remember(file, page) { mutableStateOf<Bitmap?>(null) }
+    var error by remember(file, page) { mutableStateOf<String?>(null) }
     LaunchedEffect(file, page) {
         try {
             val result =
@@ -1171,9 +1194,13 @@ private fun NativePdf(file: File, active: Boolean, zoomChanged: (Boolean) -> Uni
     }
     Column {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-            TextButton(onClick = { page-- }, enabled = page > 0) { Text("Précédente") }
+            TextButton(onClick = { pageState.intValue = page - 1 }, enabled = page > 0) {
+                Text("Précédente")
+            }
             Text("${page + 1} / $total", Modifier.padding(12.dp))
-            TextButton(onClick = { page++ }, enabled = page + 1 < total) { Text("Suivante") }
+            TextButton(onClick = { pageState.intValue = page + 1 }, enabled = page + 1 < total) {
+                Text("Suivante")
+            }
         }
         bitmap?.let {
             key(it) {
@@ -1257,22 +1284,7 @@ private fun ArtifactThumbnail(vm: CairnViewModel, artifact: Deliverable) {
                     "preview.png",
                     10L * 1024 * 1024,
                 )
-            bitmap =
-                withContext(Dispatchers.IO) {
-                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                    BitmapFactory.decodeFile(file.path, bounds)
-                    BitmapFactory.decodeFile(
-                        file.path,
-                        BitmapFactory.Options().apply {
-                            inSampleSize =
-                                Integer.highestOneBit(
-                                    (maxOf(bounds.outWidth, bounds.outHeight) / 512).coerceAtLeast(
-                                        1
-                                    )
-                                )
-                        },
-                    )
-                }
+            bitmap = withContext(Dispatchers.IO) { decodeSampledBitmap(file, 512) }
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (_: Exception) {

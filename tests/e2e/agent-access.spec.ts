@@ -1,4 +1,6 @@
 import type { Page } from '@playwright/test'
+import type { Agent } from '../../packages/contracts/generated/typescript/Agent'
+import type { AgentBrowserProfile } from '../../packages/contracts/generated/typescript/AgentBrowserProfile'
 import type { ListProjectsOutput } from '../../packages/contracts/generated/typescript/ListProjectsOutput'
 import type { Workspace } from './fixtures'
 import { randomUUID } from 'node:crypto'
@@ -24,7 +26,7 @@ import {
   openAllAgents,
 } from './navigation'
 import { withSettledRoutes } from './route-lifecycle'
-import { scheduleDefinition } from './schedule-fixture'
+import { runSchedule, scheduleDefinition } from './schedule-fixture'
 
 const MAIN_AGENT_ID = '00000000-0000-4000-8000-000000000001'
 
@@ -490,6 +492,47 @@ isolatedWorkspaceTest('an access card says why a machine takes no work', async (
   await expect(card.getByText(/backend|Not accepting|Offline/)).toHaveCount(0)
 })
 
+isolatedWorkspaceTest('changing backend ignores machine filters when the controls disappear', async ({ page }) => {
+  await useRelayForHttpMocks(page)
+  const nodes = Array.from({ length: 8 }, (_, index) => ({
+    id: randomUUID(),
+    name: `Machine ${index}`,
+    tags: [],
+    capabilities: { backend: index === 0 ? 'native' : 'firecracker', cpu: 1, memoryMiB: 4096 },
+  }))
+  await page.route('**/api/nodes', route => route.fulfill({ json: nodes }))
+  await page.goto(workspacePath('/agents/new?section=nodes'))
+  await authenticateWorkspace(page)
+  const selected = page.getByRole('button', { name: 'Selected', exact: true })
+  const native = page.getByRole('listitem', { name: 'Machine 0' })
+  await expect(native).toBeVisible()
+  await selected.click()
+  await expect(native).toHaveCount(0)
+  await page.getByRole('combobox', { name: 'Agent execution backend' }).click()
+  await page.getByRole('option', { name: 'Native process · trusted people only', exact: true }).click()
+  await expect(selected).toHaveCount(0)
+  await expect(native).toBeVisible()
+})
+
+isolatedWorkspaceTest('removing the last unavailable skill restores the permitted skills', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  const project = workspace.service.store.projects()[0]!
+  const agent = workspace.service.agent({ name: 'Skill selector' })
+  const skills = Array.from({ length: 8 }, (_, index) => ({ name: `allowed-${index}`, scope: 'global', valid: true }))
+  skills.push({ name: 'excluded', scope: project.id, valid: true })
+  const access = { ...agent.access, projects: [], skills: [`${project.id}/excluded`] }
+  await page.route('**/api/agents', route => route.fulfill({ json: { agents: [{ ...agent, access }] } }))
+  await page.route('**/api/skills', route => route.fulfill({ json: skills }))
+  await page.goto(workspacePath(`/agents/${agent.id}?section=skills`))
+  await authenticateWorkspace(page)
+  await page.getByRole('button', { name: 'Unavailable', exact: true }).click()
+  const permitted = page.getByRole('checkbox', { name: /^allowed-/ })
+  await expect(permitted).toHaveCount(0)
+  await page.getByRole('checkbox', { name: 'excluded' }).click()
+  await expect(permitted).toHaveCount(8)
+  await expect(page.getByRole('button', { name: 'Select all', exact: true })).toBeVisible()
+})
+
 isolatedWorkspaceTest('a failed task stands out on its agent page', async ({ page, workspace }) => {
   const agent = workspace.service.agent({ name: 'Failing agent' })
   const chat = await workspace.api('/api/chats', 'POST', { agentId: agent.id })
@@ -567,10 +610,14 @@ isolatedWorkspaceTest('words typed while an agent is being saved stay in its dra
   const instructions = page.getByLabel('Instructions', { exact: true })
   await instructions.click()
   await page.keyboard.type('First line.')
-  await page.keyboard.press('Control+s')
-  await saving.promise
-  await page.keyboard.type(' Second line.')
-  release.resolve()
+  try {
+    await page.keyboard.press('Control+s')
+    await saving.promise
+    await page.keyboard.type(' Second line.')
+  }
+  finally {
+    release.resolve()
+  }
 
   const bar = page.getByRole('region', { name: 'Unsaved changes' })
   await expect(page.getByText('Agent saved', { exact: true })).toBeVisible()
@@ -620,16 +667,20 @@ isolatedWorkspaceTest('a late answer or a resize leaves a reader where they scro
     await configuration.promise
     await route.fulfill({ json: { configured: false } })
   })
-  await page.goto(workspacePath(`/agents/${agent.id}`))
-  await authenticateWorkspace(page)
-  await page.getByRole('navigation', { name: 'Agent sections' }).getByRole('link', { name: 'Settings' }).click()
-  await expect(page.getByLabel('Instructions', { exact: true })).toBeVisible()
   const pane = page.locator('.page')
-  await pane.hover()
-  await page.mouse.wheel(0, 700)
-  await expect.poll(() => pane.evaluate(element => element.scrollTop)).toBeGreaterThan(300)
+  try {
+    await page.goto(workspacePath(`/agents/${agent.id}`))
+    await authenticateWorkspace(page)
+    await page.getByRole('navigation', { name: 'Agent sections' }).getByRole('link', { name: 'Settings' }).click()
+    await expect(page.getByLabel('Instructions', { exact: true })).toBeVisible()
+    await pane.hover()
+    await page.mouse.wheel(0, 700)
+    await expect.poll(() => pane.evaluate(element => element.scrollTop)).toBeGreaterThan(300)
+  }
+  finally {
+    configuration.resolve()
+  }
 
-  configuration.resolve()
   await expect(page.getByText('Connect and enable a Codex account in Connections')).toBeVisible()
   await page.setViewportSize({ width: 740, height: 440 })
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
@@ -675,7 +726,7 @@ isolatedWorkspaceTest('Agent tabs and access cards keep keyboard focus when resi
   }
 })
 
-test('automatic placement saves ordered node priorities on the agent', async ({ page, workspace, browserName }) => {
+test('automatic placement saves ordered node priorities on the agent', async ({ page, workspace, browserName }, testInfo) => {
   test.setTimeout(60000)
   await signIn(page)
   const first = await enroll(page, workspace, 'Priority machine one')
@@ -728,13 +779,13 @@ test('automatic placement saves ordered node priorities on the agent', async ({ 
   await expect(priorities.getByRole('listitem').last()).toContainText('3. Priority machine three')
   await page.getByRole('button', { name: 'Move Priority machine two up', exact: true }).focus()
   await page.keyboard.press('Enter')
-  await page.screenshot({ path: 'test-results/node-priorities-desktop.png', fullPage: true })
+  await page.screenshot({ path: testInfo.outputPath('node-priorities-desktop.png'), fullPage: true })
   await page.setViewportSize({ width: 390, height: 844 })
   await page.emulateMedia({ colorScheme: 'dark' })
   await drag('three', 'one')
   await expect(priorities.getByRole('listitem').nth(1)).toContainText('2. Priority machine three')
   await expect(priorities).toBeInViewport()
-  await page.screenshot({ path: 'test-results/node-priorities-phone-dark.png', fullPage: true })
+  await page.screenshot({ path: testInfo.outputPath('node-priorities-phone-dark.png'), fullPage: true })
   if (browserName === 'chromium') {
     // Browser touch input exercises pointer capture and touch-action, rather than synthetic DOM events.
     const session = await page.context().newCDPSession(page)
@@ -783,9 +834,8 @@ async function signIn(page: Page) {
   await expect(page.locator('.shell')).toBeVisible({ timeout: 30000 })
 }
 
-// Enrolls a machine through the node protocol.
-async function enroll(page: Page, workspace: Workspace, name: string) {
-  const invitation = await workspace.api('/api/nodes/enrollments', 'POST', { name })
+async function enroll(page: Page, workspace: Workspace, name: string, backend: 'firecracker' | 'native' = 'firecracker') {
+  const invitation = await workspace.api('/api/nodes/enrollments', 'POST', backend === 'native' ? { name, backend } : { name })
   const response = await page.request.post(`${workspace.installationUrl}/internal/nodes/enroll`, {
     data: {
       code: invitation.code,
@@ -794,8 +844,8 @@ async function enroll(page: Page, workspace: Workspace, name: string) {
       capabilities: {
         os: 'linux',
         arch: 'x86_64',
-        backend: 'firecracker',
-        kvm: true,
+        backend,
+        kvm: backend === 'firecracker',
         cpu: 8,
         memoryMiB: 16384,
         diskMiB: 65536,
@@ -813,7 +863,8 @@ async function enroll(page: Page, workspace: Workspace, name: string) {
   return node.nodeId as string
 }
 
-test('an agent is created on its page and its access is inherited by a scheduled conversation on mobile in both themes', async ({ page }, testInfo) => {
+test('an agent is created on its page and its access is inherited by a scheduled conversation on mobile in both themes', async ({ page, workspace }, testInfo) => {
+  test.setTimeout(60000)
   await signIn(page)
   await page.goto(workspacePath('/agents'))
   await page.setViewportSize({ width: 390, height: 844 })
@@ -854,108 +905,115 @@ test('an agent is created on its page and its access is inherited by a scheduled
   await page.screenshot({ path: testInfo.outputPath('agent-first-schedule.png'), animations: 'disabled' })
   await page.getByRole('button', { name: 'Create schedule', exact: true }).click()
   await expect(page.getByRole('heading', { name: 'Review the repository' })).toBeVisible()
+
+  const rule = (await workspace.api('/api/hook-rules')).rules.find((entry: { name: string }) => entry.name === 'Review the repository')
+  const chat = await runSchedule(workspace, rule)
+  const project = workspace.service.store.projects().find(item => item.name === 'Design system')!
+  await expect.poll(() => workspace.service.store.run(chat.id)?.snapshot, { timeout: 20000 }).toMatchObject({
+    agent: {
+      id,
+      access: { projects: [project.id], skills: ['global/review'], sandbox: 'read-only' },
+    },
+    skills: [{ name: 'review' }],
+  })
 })
 
+async function mockCreationRetry(page: Page, kind: 'projects' | 'agents', failure: 'refresh' | 'lost response') {
+  const creations: string[] = []
+  const state = { creations, rejectRefresh: false, createdId: '' }
+  await page.route(`**/api/${kind}`, async (route) => {
+    const request = route.request()
+    if (request.method() === 'POST') {
+      creations.push(request.postData()!)
+      const response = await route.fetch()
+      state.createdId = (await response.json()).id
+      if (creations.length === 1 && failure === 'lost response') {
+        await route.abort('failed')
+        return
+      }
+
+      state.rejectRefresh = creations.length === 1 && failure === 'refresh'
+      await route.fulfill({ response })
+    }
+    else if (request.method() === 'GET' && state.rejectRefresh) {
+      await route.fulfill({ status: 400, json: { error: 'Resource list temporarily rejected' } })
+    }
+    else {
+      await route.continue()
+    }
+  })
+  return state
+}
+
 // Agents are created on their own page; see the agent retry journeys below.
-for (const kind of ['projects'] as const) {
-  for (const failure of ['refresh', 'lost response'] as const) {
-    test(`${kind} retry updates the same resource after ${failure}`, async ({ page, workspace }, testInfo) => {
-      await useRelayForHttpMocks(page)
-      await page.goto(workspacePath(`/${kind}`))
-      await authenticateWorkspace(page)
-      const label = 'project'
-      await page.getByRole('button', { name: 'Add a project', exact: true }).click()
-      const dialog = page.getByRole('dialog')
-      const name = `Retry ${kind} ${failure}`
-      await dialog.getByLabel('Name', { exact: true }).fill(name)
-      await dialog.getByLabel('Project directory', { exact: true }).fill(workspace.projectPath)
+for (const failure of ['refresh', 'lost response'] as const) {
+  test(`projects retry updates the same resource after ${failure}`, async ({ page, workspace }, testInfo) => {
+    await useRelayForHttpMocks(page)
+    await page.goto(workspacePath('/projects'))
+    await authenticateWorkspace(page)
+    await page.getByRole('button', { name: 'Add a project', exact: true }).click()
+    const dialog = page.getByRole('dialog')
+    const name = `Retry projects ${failure}`
+    await dialog.getByLabel('Name', { exact: true }).fill(name)
+    await dialog.getByLabel('Project directory', { exact: true }).fill(workspace.projectPath)
 
-      const creations: string[] = []
-      let rejectRefresh = false
-      let createdId = ''
-      let updates = 0
-      let rejectUpdate = false
-      await page.route(`**/api/${kind}/*`, async (route) => {
-        if (route.request().method() !== 'PUT') {
-          await route.continue()
-          return
-        }
-
-        updates++
-        if (rejectUpdate)
-          await route.fulfill({ status: 400, json: { error: 'Update temporarily rejected' } })
-        else
-          await route.continue()
-      })
-      await page.route(`**/api/${kind}`, async (route) => {
-        const request = route.request()
-        if (request.method() === 'POST') {
-          creations.push(request.postData()!)
-          const response = await route.fetch()
-          createdId = (await response.json()).id
-          if (creations.length === 1 && failure === 'lost response') {
-            await route.abort('failed')
-            return
-          }
-
-          rejectRefresh = creations.length === 1 && failure === 'refresh'
-          await route.fulfill({ response })
-        }
-        else if (request.method() === 'GET' && rejectRefresh) {
-          await route.fulfill({ status: 400, json: { error: 'Resource list temporarily rejected' } })
-        }
-        else {
-          await route.continue()
-        }
-      })
-
-      await page.setViewportSize({ width: 390, height: 844 })
-      await dialog.getByRole('button', { name: `Save ${label}`, exact: true }).click()
-      await expect(dialog.getByRole('alert')).toContainText(failure === 'refresh' ? 'saved, but the workspace could not be reloaded' : `Could not confirm whether the ${label} was saved`)
-      await expectUncovered(dialog.getByRole('alert'))
-      rejectRefresh = false
-      const initialProjects: ListProjectsOutput = await workspace.api(`/api/${kind}`)
-      const first = initialProjects.projects.filter(item => item.id === createdId)
-      expect(first).toHaveLength(1)
-      const createdAt = first[0].createdAt
-      await page.screenshot({ path: testInfo.outputPath(`${kind}-${failure.replaceAll(' ', '-')}-mobile.png`), animations: 'disabled' })
-      await dialog.getByLabel('Name', { exact: true }).fill(`${name} edited`)
-      if (failure === 'refresh') {
-        rejectUpdate = true
-        await dialog.getByRole('button', { name: `Save ${label}`, exact: true }).click()
-        await expect(dialog.getByRole('alert')).toContainText(`Project saved, but the latest changes could not be saved. Update temporarily rejected`)
-        await expectUncovered(dialog.getByRole('alert'))
-        await page.screenshot({ path: testInfo.outputPath(`${kind}-update-mobile.png`), animations: 'disabled' })
-        rejectUpdate = false
+    let updates = 0
+    let rejectUpdate = false
+    await page.route('**/api/projects/*', async (route) => {
+      if (route.request().method() !== 'PUT') {
+        await route.continue()
+        return
       }
 
-      await dialog.getByRole('button', { name: `Save ${label}`, exact: true }).click()
-      await expect(dialog).toHaveCount(0)
-
-      const updatedProjects: ListProjectsOutput = await workspace.api(`/api/${kind}`)
-      const saved = updatedProjects.projects.filter(item => item.name.startsWith(name))
-      expect(saved).toHaveLength(1)
-      expect(saved[0]).toMatchObject({ id: createdId, name: `${name} edited`, createdAt })
-      expect(updates).toBe(failure === 'refresh' ? 2 : 1)
-      expect(creations).toHaveLength(failure === 'refresh' ? 1 : 2)
-      if (failure === 'lost response')
-        expect(creations[1]).toBe(creations[0])
-
-      if (failure === 'refresh') {
-        rejectUpdate = true
-        if (label === 'project') {
-          await page.getByRole('button', { name: `More for ${name} edited`, exact: true }).click()
-          await page.getByRole('menuitem', { name: `Edit ${name} edited`, exact: true }).click()
-        }
-        else {
-          await page.getByRole('button', { name: `${name} edited`, exact: true }).click()
-        }
-
-        await dialog.getByRole('button', { name: `Save ${label}`, exact: true }).click()
-        await expect(dialog.getByRole('alert')).toHaveText(`Could not save the ${label}. Update temporarily rejected`)
-      }
+      updates++
+      if (rejectUpdate)
+        await route.fulfill({ status: 400, json: { error: 'Update temporarily rejected' } })
+      else
+        await route.continue()
     })
-  }
+    const retry = await mockCreationRetry(page, 'projects', failure)
+
+    await page.setViewportSize({ width: 390, height: 844 })
+    await dialog.getByRole('button', { name: 'Save project', exact: true }).click()
+    await expect(dialog.getByRole('alert')).toContainText(failure === 'refresh' ? 'saved, but the workspace could not be reloaded' : 'Could not confirm whether the project was saved')
+    await expectUncovered(dialog.getByRole('alert'))
+    retry.rejectRefresh = false
+    const initialProjects: ListProjectsOutput = await workspace.api('/api/projects')
+    const first = initialProjects.projects.filter(item => item.id === retry.createdId)
+    expect(first).toHaveLength(1)
+    const createdAt = first[0].createdAt
+    await page.screenshot({ path: testInfo.outputPath(`projects-${failure.replaceAll(' ', '-')}-mobile.png`), animations: 'disabled' })
+    await dialog.getByLabel('Name', { exact: true }).fill(`${name} edited`)
+    if (failure === 'refresh') {
+      rejectUpdate = true
+      await dialog.getByRole('button', { name: 'Save project', exact: true }).click()
+      await expect(dialog.getByRole('alert')).toContainText('Project saved, but the latest changes could not be saved. Update temporarily rejected')
+      await expectUncovered(dialog.getByRole('alert'))
+      await page.screenshot({ path: testInfo.outputPath('projects-update-mobile.png'), animations: 'disabled' })
+      rejectUpdate = false
+    }
+
+    await dialog.getByRole('button', { name: 'Save project', exact: true }).click()
+    await expect(dialog).toHaveCount(0)
+
+    const updatedProjects: ListProjectsOutput = await workspace.api('/api/projects')
+    const saved = updatedProjects.projects.filter(item => item.name.startsWith(name))
+    expect(saved).toHaveLength(1)
+    expect(saved[0]).toMatchObject({ id: retry.createdId, name: `${name} edited`, createdAt })
+    expect(updates).toBe(failure === 'refresh' ? 2 : 1)
+    expect(retry.creations).toHaveLength(failure === 'refresh' ? 1 : 2)
+    if (failure === 'lost response')
+      expect(retry.creations[1]).toBe(retry.creations[0])
+
+    if (failure === 'refresh') {
+      rejectUpdate = true
+      await page.getByRole('button', { name: `More for ${name} edited`, exact: true }).click()
+      await page.getByRole('menuitem', { name: `Edit ${name} edited`, exact: true }).click()
+
+      await dialog.getByRole('button', { name: 'Save project', exact: true }).click()
+      await expect(dialog.getByRole('alert')).toHaveText('Could not save the project. Update temporarily rejected')
+    }
+  })
 }
 
 for (const failure of ['refresh', 'lost response'] as const) {
@@ -966,37 +1024,14 @@ for (const failure of ['refresh', 'lost response'] as const) {
     const name = `Retry agent ${failure}`
     await page.getByLabel('Name', { exact: true }).fill(name)
 
-    const creations: string[] = []
-    let createdId = ''
-    let rejectRefresh = false
-    await page.route('**/api/agents', async (route) => {
-      const request = route.request()
-      if (request.method() === 'POST') {
-        creations.push(request.postData()!)
-        const response = await route.fetch()
-        createdId = (await response.json()).id
-        if (creations.length === 1 && failure === 'lost response') {
-          await route.abort('failed')
-          return
-        }
-
-        rejectRefresh = creations.length === 1 && failure === 'refresh'
-        await route.fulfill({ response })
-      }
-      else if (request.method() === 'GET' && rejectRefresh) {
-        await route.fulfill({ status: 400, json: { error: 'Resource list temporarily rejected' } })
-      }
-      else {
-        await route.continue()
-      }
-    })
+    const retry = await mockCreationRetry(page, 'agents', failure)
 
     await page.setViewportSize({ width: 390, height: 844 })
     const bar = page.getByRole('region', { name: 'Unsaved changes' })
     await bar.getByRole('button', { name: 'Create agent', exact: true }).click()
     await expect(bar.getByRole('alert')).toContainText(failure === 'refresh' ? 'Agent saved, but the workspace could not be reloaded' : 'Could not confirm whether the agent was saved')
     await expectUncovered(bar.getByRole('alert'))
-    rejectRefresh = false
+    retry.rejectRefresh = false
     await page.getByLabel('Name', { exact: true }).fill(`${name} edited`)
     // After a lost response the creation is replayed, then updated with the newer edits.
     let updates = 0
@@ -1017,16 +1052,16 @@ for (const failure of ['refresh', 'lost response'] as const) {
     await expect(bar.getByRole('alert')).toContainText('Agent saved, but the latest changes could not be saved. Update temporarily unavailable')
     await bar.getByRole('button', { name: 'Create agent', exact: true }).click()
 
-    await expect(page).toHaveURL(new RegExp(`/agents/${createdId}$`))
+    await expect(page).toHaveURL(new RegExp(`/agents/${retry.createdId}$`))
     // Either way the newer edits reach the created agent by an update.
     expect(updates).toBe(2)
 
     const saved = (await workspace.api('/api/agents')).filter((item: { name: string }) => item.name.startsWith(name))
     expect(saved).toHaveLength(1)
-    expect(saved[0]).toMatchObject({ id: createdId, name: `${name} edited` })
-    expect(creations).toHaveLength(failure === 'refresh' ? 1 : 2)
+    expect(saved[0]).toMatchObject({ id: retry.createdId, name: `${name} edited` })
+    expect(retry.creations).toHaveLength(failure === 'refresh' ? 1 : 2)
     if (failure === 'lost response')
-      expect(creations[1]).toBe(creations[0])
+      expect(retry.creations[1]).toBe(retry.creations[0])
   })
 }
 
@@ -1085,24 +1120,29 @@ test('the privilege review names every account that can use the agent', async ({
   await review.screenshot({ path: testInfo.outputPath('agent-rights-review-audience.png'), animations: 'disabled' })
 })
 
+async function loseFirstAgentCreationReply(page: Page) {
+  const creation = { id: '' }
+  await page.route('**/api/agents', async (route) => {
+    if (creation.id || route.request().method() !== 'POST')
+      return route.continue()
+    const response = await route.fetch()
+    creation.id = (await response.json()).id
+    await route.abort('failed')
+  })
+  return creation
+}
+
 isolatedWorkspaceTest('a lost creation reply cannot revoke a concurrent administration grant', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   await signIn(page)
   await page.goto(workspacePath('/agents/new'))
   await page.getByLabel('Name', { exact: true }).fill('Recovered manager')
-  let createdId = ''
-  await page.route('**/api/agents', async (route) => {
-    if (createdId || route.request().method() !== 'POST')
-      return route.continue()
-    const response = await route.fetch()
-    createdId = (await response.json()).id
-    await route.abort('failed')
-  })
+  const creation = await loseFirstAgentCreationReply(page)
   const bar = page.getByRole('region', { name: 'Unsaved changes' })
   const submit = bar.getByRole('button', { name: 'Create agent', exact: true })
   await submit.click()
   await expect(bar.getByRole('alert')).toContainText('Could not confirm')
-  const path = `/api/agents/${createdId}`
+  const path = `/api/agents/${creation.id}`
   const current = await workspace.api(path)
   await workspace.api(path, 'PUT', {
     ...current,
@@ -1123,14 +1163,7 @@ for (const keepAdministration of [true, false]) {
     await page.getByRole('switch', { name: 'Manage this installation', exact: true }).check()
     await page.getByRole('switch', { name: 'Grant native administrator access' }).check()
     await page.getByRole('switch', { name: 'Use a browser', exact: true }).check()
-    let createdId = ''
-    await page.route('**/api/agents', async (route) => {
-      if (createdId || route.request().method() !== 'POST')
-        return route.continue()
-      const response = await route.fetch()
-      createdId = (await response.json()).id
-      await route.abort('failed')
-    })
+    const creation = await loseFirstAgentCreationReply(page)
     const bar = page.getByRole('region', { name: 'Unsaved changes' })
     const review = page.getByRole('dialog', { name: 'Review before saving' })
     const submit = async () => {
@@ -1141,6 +1174,7 @@ for (const keepAdministration of [true, false]) {
     await submit()
     await expect(review.getByRole('alert')).toContainText('Could not confirm')
     await review.getByRole('button', { name: 'Back to editing' }).click()
+    const { id: createdId } = creation
     const path = `/api/agents/${createdId}`
     const current = await workspace.api(path)
     expect(current.access.browser).toBe(true)
@@ -1304,15 +1338,19 @@ isolatedWorkspaceTest('a right changed while its review is prepared is neither s
     await release.promise
     await route.continue()
   })
-  await signIn(page)
-  await page.goto(workspacePath(`/agents/${agent.id}?section=nodes`))
   const reserve = (name: string) => page.getByRole('switch', { name: `Can reserve ${name} exclusively`, exact: true })
-  await reserve('first-box').check()
-  const previewing = page.waitForRequest(`**/api/agents/${agent.id}/preview`)
-  await page.keyboard.press('Control+s')
-  await previewing
-  await reserve('second-box').check()
-  release.resolve()
+  try {
+    await signIn(page)
+    await page.goto(workspacePath(`/agents/${agent.id}?section=nodes`))
+    await reserve('first-box').check()
+    const previewing = page.waitForRequest(`**/api/agents/${agent.id}/preview`)
+    await page.keyboard.press('Control+s')
+    await previewing
+    await reserve('second-box').check()
+  }
+  finally {
+    release.resolve()
+  }
 
   const review = page.getByRole('dialog', { name: 'Review before saving' })
   await expect(review).toContainText('first-box')
@@ -1399,7 +1437,7 @@ isolatedWorkspaceTest('Patchright browser is a reviewed power and manages encryp
   const agent = await workspace.api('/api/agents', 'POST', { name: 'Portal watcher' })
   await useRelayForHttpMocks(page)
 
-  let profileState = {
+  let profileState: AgentBrowserProfile = {
     agentId: agent.id,
     enabled: false,
     hasProfile: true,
@@ -1414,13 +1452,11 @@ isolatedWorkspaceTest('Patchright browser is a reviewed power and manages encryp
     if (route.request().method() === 'DELETE') {
       deleteCalls++
       profileState = {
-        ...profileState,
+        agentId: agent.id,
+        enabled: profileState.enabled,
         hasProfile: false,
         inUse: false,
         sizeBytes: 0,
-        revision: null as unknown as string,
-        updatedAt: null as unknown as number,
-        lastUsedAt: null as unknown as number,
       }
       return route.fulfill({ json: { agentId: agent.id, deleted: true } })
     }
@@ -1693,14 +1729,10 @@ test('tool choices stay visible and editable when every MCP connection is grante
   })
 })
 
-test('a held plugin grant whose package cannot give agents access is shown, counted and removable', async ({ page, workspace }) => {
-  await useRelayForHttpMocks(page)
-  const agent = await workspace.api('/api/agents', 'POST', { name: 'Ticket triager' })
-  const queueId = '11111111-1111-4111-8111-111111111111'
+async function mockHeldPluginGrants(page: Page, workspace: Workspace, agent: Pick<Agent, 'id' | 'revision'>, instanceIds: string[]) {
   const listedAgents = await workspace.api('/api/agents')
-  // The agent holds a grant on an instance whose package now waits for review.
   await page.route(`**/api/agents/${agent.id}/plugin-grants`, async (route) => {
-    const input = route.request().method() === 'PUT' ? route.request().postDataJSON() : { grants: [{ instanceId: queueId, access: { type: 'full' } }], runCredentialInstances: [] }
+    const input = route.request().method() === 'PUT' ? route.request().postDataJSON() : { grants: instanceIds.map(instanceId => ({ instanceId, access: { type: 'full' } })), runCredentialInstances: [] }
     await route.fulfill({
       json: {
         agentId: agent.id,
@@ -1716,8 +1748,15 @@ test('a held plugin grant whose package cannot give agents access is shown, coun
       return
     }
 
-    await route.fulfill({ json: { agents: listedAgents.map((item: { id: string }) => item.id === agent.id ? { ...item, plugins: [queueId] } : item) } })
+    await route.fulfill({ json: { agents: listedAgents.map((item: { id: string }) => item.id === agent.id ? { ...item, plugins: instanceIds } : item) } })
   })
+}
+
+test('a held plugin grant whose package cannot give agents access is shown, counted and removable', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  const agent = await workspace.api('/api/agents', 'POST', { name: 'Ticket triager' })
+  const queueId = '11111111-1111-4111-8111-111111111111'
+  await mockHeldPluginGrants(page, workspace, agent, [queueId])
   await page.route('**/api/plugins', route => route.fulfill({
     json: {
       packages: [{
@@ -1777,27 +1816,8 @@ test('a held plugin grant whose package cannot give agents access is shown, coun
 test('when plugins cannot be loaded, plugin access is read-only and no grant looks deleted', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   const agent = await workspace.api('/api/agents', 'POST', { name: 'Catalog reader' })
-  const heldInstance = '22222222-2222-4222-8222-222222222222'
-  const listedAgents = await workspace.api('/api/agents')
-  await page.route(`**/api/agents/${agent.id}/plugin-grants`, async (route) => {
-    const input = route.request().method() === 'PUT' ? route.request().postDataJSON() : { grants: [{ instanceId: heldInstance, access: { type: 'full' } }], runCredentialInstances: [] }
-    await route.fulfill({
-      json: {
-        agentId: agent.id,
-        revision: agent.revision,
-        grants: input.grants,
-        runCredentialInstances: input.runCredentialInstances,
-      },
-    })
-  })
-  await page.route('**/api/agents', async (route) => {
-    if (route.request().method() !== 'GET') {
-      await route.continue()
-      return
-    }
-
-    await route.fulfill({ json: { agents: listedAgents.map((item: { id: string }) => item.id === agent.id ? { ...item, plugins: [heldInstance] } : item) } })
-  })
+  const heldInstances = ['22222222-2222-4222-8222-222222222222', '33333333-3333-4333-8333-333333333333']
+  await mockHeldPluginGrants(page, workspace, agent, heldInstances)
   let catalogFails = true
   await page.route('**/api/plugins', route => catalogFails
     ? route.fulfill({ status: 500, json: { error: 'Plugin host unavailable' } })
@@ -1811,14 +1831,17 @@ test('when plugins cannot be loaded, plugin access is read-only and no grant loo
   const failure = page.getByRole('alert').filter({ hasText: 'Plugins could not be loaded' })
   await expect(failure).toContainText('Plugin host unavailable')
   await expect(page.getByRole('button', { name: 'Remove deleted plugin instances' })).toHaveCount(0)
-  // The held grant stays listed, read-only.
-  await expect(failure.getByRole('list', { name: 'Held plugin access' })).toHaveText(`Granted instance ${heldInstance.slice(0, 8)}…`)
+  const held = failure.getByRole('list', { name: 'Held plugin access' })
+  await expect(held.getByRole('listitem')).toHaveText(heldInstances.map(id => `Granted instance ${id.slice(0, 8)}…`))
   await expect(failure.getByRole('button', { name: /Remove/ })).toHaveCount(0)
-  // Once loaded, the grant is checked again: here its instance is really gone.
+  // Once loaded, both missing instances can be removed in a single action.
   catalogFails = false
   await failure.getByRole('button', { name: 'Try again', exact: true }).click()
   await expect(failure).toHaveCount(0)
-  await expect(page.getByRole('button', { name: 'Remove deleted plugin instances' })).toBeVisible()
+  await expect(page.getByText('2 granted instances were deleted.')).toBeVisible()
+  const remove = page.getByRole('button', { name: 'Remove deleted plugin instances' })
+  await remove.click()
+  await expect(remove).toHaveCount(0)
 })
 
 test('when nodes cannot be loaded, the page stays usable and node access is read-only', async ({ page, workspace }) => {
@@ -1861,32 +1884,7 @@ test('when nodes cannot be loaded, the page stays usable and node access is read
 test('the execution backend chooses which nodes an agent can be granted', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   const vm = await enroll(page, workspace, 'vm-box')
-  const invitation = await workspace.api('/api/nodes/enrollments', 'POST', { name: 'native-box', backend: 'native' })
-  const enrolled = await page.request.post(`${workspace.installationUrl}/internal/nodes/enroll`, {
-    data: {
-      code: invitation.code,
-      name: 'native-box',
-      runtimeId: 'development',
-      capabilities: {
-        backend: 'native',
-        os: 'linux',
-        arch: 'x86_64',
-        cpu: 8,
-        memoryMiB: 16384,
-        diskMiB: 65536,
-        diskTotalMiB: 65536,
-        kvm: false,
-      },
-    },
-  })
-  expect(enrolled.ok()).toBe(true)
-  const nativeRegistration = await enrolled.json()
-  const native = nativeRegistration.nodeId as string
-  const heartbeat = await page.request.post(`${workspace.installationUrl}/internal/nodes/heartbeat`, {
-    headers: { authorization: `Bearer ${nativeRegistration.token}` },
-    data: { runtimeId: 'development' },
-  })
-  expect(heartbeat.ok()).toBe(true)
+  const native = await enroll(page, workspace, 'native-box', 'native')
   const agent = await workspace.api('/api/agents', 'POST', { name: 'GPU renderer', access: { nodes: [vm] } })
   await page.goto(workspacePath(`/agents/${agent.id}?section=nodes`))
   await authenticateWorkspace(page)
@@ -2126,7 +2124,7 @@ for (const outcome of ['success', 'assertion failure']) {
   })
 }
 
-const contextRouteTest = test.extend<object, {
+const contextRouteTest = test.extend<{
   routeServer: {
     url: string
     received: Promise<void>
@@ -2134,11 +2132,10 @@ const contextRouteTest = test.extend<object, {
     release: () => void
   }
 }>({
-  // This lifecycle regression needs only synthetic HTTP, without an installation.
+  // The context depends on baseURL, so the server checks completion after context teardown.
+  baseURL: async ({ routeServer }, use) => use(routeServer.url),
   // eslint-disable-next-line no-empty-pattern
-  baseURL: async ({}, use) => use(undefined),
-  // eslint-disable-next-line no-empty-pattern
-  routeServer: [async ({}, use) => {
+  routeServer: async ({}, use) => {
     const received = Promise.withResolvers<void>()
     const release = Promise.withResolvers<void>()
     let requests = 0
@@ -2156,19 +2153,21 @@ const contextRouteTest = test.extend<object, {
     server.listen(0, '127.0.0.1')
     await once(server, 'listening')
     try {
-      await use({
+      const routeServer = {
         url: `http://127.0.0.1:${(server.address() as { port: number }).port}`,
         received: received.promise,
         finished: 0,
         release: () => release.resolve(),
-      })
+      }
+      await use(routeServer)
+      expect(routeServer.finished).toBe(3)
     }
     finally {
       release.resolve()
       server.closeAllConnections()
       await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()))
     }
-  }, { scope: 'worker' }],
+  },
 })
 
 contextRouteTest('shared context owns pending routes on pages and the context', async ({ page, context, routeServer }) => {
@@ -2198,11 +2197,6 @@ contextRouteTest('shared context owns pending routes on pages and the context', 
     // teardown owns the active routes without leaving an intentional gate held.
     setTimeout(routeServer.release, 25)
   }
-})
-
-contextRouteTest('shared context finishes its routes before the next test', async ({ page, routeServer }) => {
-  expect(routeServer.finished).toBe(3)
-  await page.goto(routeServer.url)
 })
 
 isolatedWorkspaceTest('existing agents default to autonomous follow-ups and retain each choice', async ({ page, workspace }, info) => {

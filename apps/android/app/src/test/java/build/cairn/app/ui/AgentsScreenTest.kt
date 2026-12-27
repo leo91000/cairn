@@ -57,7 +57,7 @@ class AgentsScreenTest {
         try {
             compose.setContent {
                 val live = LiveSnapshot(state = LiveState(chats = chats))
-                CompositionLocalProvider(LocalFilSnapshot provides FilSnapshot(live)) {
+                CompositionLocalProvider(LocalFilSnapshot provides live) {
                     CairnTheme {
                         Box(Modifier.size(320.dp, 470.dp)) {
                             AgentsScreen(

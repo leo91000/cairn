@@ -428,15 +428,7 @@ pub(super) async fn read_output(
 
 /// Forwards agent stderr by whole lines, so styling and performance records are
 /// recognized intact. A long fragment without a line end is still forwarded.
-pub(super) async fn read_agent_diagnostics(
-    reader: impl AsyncRead + Unpin,
-    events: mpsc::Sender<Output>,
-    telemetry: telemetry::Publisher,
-) {
-    read_diagnostics(reader, events, Some(telemetry)).await;
-}
-
-async fn read_diagnostics(
+pub(super) async fn read_diagnostics(
     mut reader: impl AsyncRead + Unpin,
     events: mpsc::Sender<Output>,
     mut telemetry: Option<telemetry::Publisher>,
@@ -578,8 +570,7 @@ pub(super) async fn record(
     if event["type"] == "runtime.disk_notice" {
         let event = run_output::payload(&event, secrets);
         let message = text(&event, "text").to_owned();
-        // Capacity is runtime diagnostic state, separate from the controller's
-        // authoritative storage document refreshed by the publication monitor.
+        // Runtime capacity diagnostics are separate from authoritative storage state.
         let id = id.to_owned();
         s.store
             .transaction(move |db| {
@@ -1031,7 +1022,6 @@ async fn store_event(
     let completed = event["type"] == "turn.completed";
     if completed && !event["usage"].is_null() {
         changes.boundary = Some(json!({ "usage": event["usage"] }));
-        changed = true;
     }
     if completed || provider_failure || controller_failure {
         // The native consumer has ended even while controller/process finalization

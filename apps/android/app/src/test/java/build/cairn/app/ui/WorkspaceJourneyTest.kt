@@ -2,13 +2,12 @@ package build.cairn.app.ui
 
 import android.app.Application
 import androidx.compose.runtime.getValue
-import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.test.core.app.ApplicationProvider
 import build.cairn.app.data.*
-import java.io.File
+import build.cairn.app.initializeSynchronousWorkManager
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -35,12 +34,7 @@ class WorkspaceJourneyTest {
         runBlocking {
             Preferences(ApplicationProvider.getApplicationContext<Application>()).setTheme("system")
         }
-        androidx.work.testing.WorkManagerTestInitHelper.initializeTestWorkManager(
-            ApplicationProvider.getApplicationContext<Application>(),
-            androidx.work.Configuration.Builder()
-                .setExecutor(androidx.work.testing.SynchronousExecutor())
-                .build(),
-        )
+        initializeSynchronousWorkManager(ApplicationProvider.getApplicationContext<Application>())
     }
 
     @org.junit.After
@@ -51,7 +45,6 @@ class WorkspaceJourneyTest {
     @Test
     fun `owner signs in and changes native settings`() {
         MockWebServer().use { server ->
-            val mutations = CopyOnWriteArrayList<Pair<String, String>>()
             val obsoleteRequests = CopyOnWriteArrayList<String>()
             server.dispatcher =
                 object : Dispatcher() {
@@ -70,7 +63,6 @@ class WorkspaceJourneyTest {
                                     .setResponseCode(403)
                                     .setBody("""{"error":"Missing session or CSRF"}""")
                             }
-                            mutations += path to request.body.readUtf8()
                         }
                         val data =
                             when (path) {
@@ -173,43 +165,33 @@ class WorkspaceJourneyTest {
                     1 && runBlocking { preferences.theme.first() == "dark" }
             }
             compose.waitForIdle()
-            screenshot("settings-dark")
+            compose.screenshot("settings-dark")
             compose.onNodeWithText("Agents de code").performScrollTo().performClick()
             compose.waitUntil(10000) {
                 compose.onAllNodesWithText("Mode Plan du chat").fetchSemanticsNodes().isNotEmpty()
             }
             compose.onNodeWithText("Claude Code").assertIsDisplayed()
-            screenshot("settings-installation")
+            compose.screenshot("settings-installation")
             compose.onNodeWithContentDescription("Retour").performClick()
             compose.onNodeWithText("Stockage et nettoyage").performScrollTo().performClick()
             compose.onNodeWithText("Stockage par tâche").performScrollTo()
             compose.waitForIdle()
-            screenshot("settings-task-storage")
+            compose.screenshot("settings-task-storage")
             // Compose idleness does not wait for the task-storage HTTP response.
             compose.waitUntil(10000) {
                 compose.onAllNodesWithText("Enregistrer la limite").fetchSemanticsNodes().size == 1
             }
             compose.onNodeWithText("Enregistrer la limite").performScrollTo()
             compose.waitForIdle()
-            screenshot("settings-task-limit")
+            compose.screenshot("settings-task-limit")
             compose.onAllNodesWithText("Configurer un S3 externe").assertCountEquals(0)
             compose.onAllNodesWithText("Vérifier le stockage").assertCountEquals(0)
             assertTrue(obsoleteRequests.isEmpty())
             repeat(2) { compose.onNodeWithContentDescription("Retour").performClick() }
             compose.onNodeWithContentDescription("Fil").performClick()
             compose.waitForIdle()
-            screenshot("overview-dark")
+            compose.screenshot("overview-dark")
             runBlocking { preferences.setTheme("system") }
-        }
-    }
-
-    private fun screenshot(name: String) {
-        val dir = System.getProperty("cairn.screenshots.dir") ?: return
-        File(dir).mkdirs()
-        compose.onRoot().captureToImage().asAndroidBitmap().let { bitmap ->
-            File(dir, "$name.png").outputStream().use {
-                bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
-            }
         }
     }
 }

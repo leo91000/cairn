@@ -170,7 +170,7 @@ pub(super) async fn register_finish(
     }
 
     let label = input.label.trim();
-    if label.is_empty() || label.len() > 80 || label.chars().any(char::is_control) {
+    if label.is_empty() || label.chars().count() > 80 || label.chars().any(char::is_control) {
         return Err(ApiError::Http(
             StatusCode::BAD_REQUEST,
             "Enter a passkey name (1–80 characters)",

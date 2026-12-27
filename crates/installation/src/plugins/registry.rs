@@ -29,6 +29,8 @@ type Bundled = (
 
 const BUILTIN: &[Bundled] = include!(concat!(env!("OUT_DIR"), "/bundled_plugins.rs"));
 
+const MAX_MANIFEST_BYTES: usize = 65_536;
+
 /// Path segments of the management API; never usable as package IDs.
 const RESERVED: &[&str] = &["packages", "oauth"];
 
@@ -38,11 +40,6 @@ pub struct Package {
     pub source: Sources,
     pub builtin: bool,
     pub digest: String,
-}
-
-/// What the owner approves: the manifest and every Luau file, by path.
-fn digest(manifest: &Manifest, source: &Sources) -> Result<String> {
-    Ok(source.digest(manifest)?)
 }
 
 fn package(format: &str, manifest: &str, source: Sources, builtin: bool) -> Result<Package> {
@@ -82,7 +79,8 @@ fn package(format: &str, manifest: &str, source: Sources, builtin: bool) -> Resu
         return Err(Error::bad("This plugin ID belongs to a built-in plugin."));
     }
     Ok(Package {
-        digest: digest(&manifest, &source)?,
+        // What the owner approves: the manifest and every Luau file, by path.
+        digest: source.digest(&manifest)?,
         manifest,
         source,
         builtin,
@@ -189,7 +187,7 @@ fn read_version_at(root: &Path, id: &str, version: &str) -> Result<Package> {
             ));
         }
     };
-    let manifest = read_limited(&path, 65_536)?;
+    let manifest = read_limited(&path, MAX_MANIFEST_BYTES as u64)?;
     let mut source = Sources {
         main: read_limited(&directory.join("main.luau"), MAX_SOURCE_BYTES as u64)?,
         modules: BTreeMap::new(),
@@ -354,14 +352,12 @@ pub async fn catalog(s: &Service) -> Result<PluginCatalog> {
         }
         let record = states.remove(&id).unwrap_or_default();
         let mut versions = Vec::new();
-        let mut latest = None;
         for version in entries(&root(s).join(&id)) {
             match read_version(s, &id, &version) {
                 Ok(package) => {
                     let mut item = summary(&package);
                     item.approved = Some(record.approvals.get(&version) == Some(&package.digest));
                     versions.push(item);
-                    latest = Some(package);
                 }
                 Err(error) => versions.push(PackageVersion {
                     version,
@@ -377,14 +373,9 @@ pub async fn catalog(s: &Service) -> Result<PluginCatalog> {
         let current = versions.iter().find(|item| {
             Some(&item.version) == record.active.as_ref() && item.approved == Some(true)
         });
-        let (manifest, setup) = match (current, latest) {
-            (Some(item), _) => (item.manifest.clone(), item.setup.clone()),
-            (None, Some(package)) => (
-                Some(package.manifest.clone()),
-                Some(package.manifest.setup()),
-            ),
-            (None, None) => (None, None),
-        };
+        let display = current.or_else(|| versions.iter().rfind(|item| item.manifest.is_some()));
+        let manifest = display.and_then(|item| item.manifest.clone());
+        let setup = display.and_then(|item| item.setup.clone());
         let pending = versions
             .iter()
             .any(|item| item.approved == Some(false) && item.error.is_none());
@@ -415,6 +406,20 @@ pub async fn catalog(s: &Service) -> Result<PluginCatalog> {
             .collect(),
         connections: Vec::new(),
     })
+}
+
+/// Keep the installed JSON within the same limit used when reading it for approval.
+fn installed_manifest(manifest: &Manifest) -> Result<Vec<u8>> {
+    let pretty = serde_json::to_vec_pretty(manifest)?;
+    if pretty.len() <= MAX_MANIFEST_BYTES {
+        return Ok(pretty);
+    }
+
+    let compact = serde_json::to_vec(manifest)?;
+    if compact.len() > MAX_MANIFEST_BYTES {
+        return Err(Error::bad("Plugin manifest is too large."));
+    }
+    Ok(compact)
 }
 
 /// Writes an uploaded package version to disk: `{ manifest, source, modules? }` where
@@ -506,13 +511,11 @@ pub(crate) async fn install_authorized(
             "This version is already installed with different content. Increase the version.",
         ));
     }
+    let manifest = installed_manifest(&package.manifest)?;
     let parent = root(s).join(&package.manifest.id);
     std::fs::create_dir_all(&parent)?;
     let staging = tempfile::tempdir_in(&parent)?;
-    std::fs::write(
-        staging.path().join("manifest.json"),
-        serde_json::to_vec_pretty(&package.manifest)?,
-    )?;
+    std::fs::write(staging.path().join("manifest.json"), manifest)?;
     for (path, text) in package.source.files() {
         let target = staging.path().join(path);
         if let Some(parent) = target.parent() {
@@ -721,6 +724,36 @@ pub(crate) async fn uninstall_authorized(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn installed_manifest_round_trips_when_indentation_exceeds_the_read_limit() {
+        let tools = (0..4)
+            .map(|index| {
+                json!({
+                    "name": format!("fixture_{index}"),
+                    "description": "Fixture tool",
+                    "inputSchema": {
+                        "type": "object",
+                        "examples": vec![json!({}); 2000]
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+        let input = json!({
+            "id": "fixture",
+            "name": "Fixture",
+            "version": "1",
+            "apiVersion": 2,
+            "capabilities": [],
+            "agentAccess": {},
+            "tools": tools
+        });
+        let manifest = Manifest::parse("json", &input.to_string()).unwrap();
+        assert!(serde_json::to_vec_pretty(&manifest).unwrap().len() > MAX_MANIFEST_BYTES);
+
+        let stored = String::from_utf8(installed_manifest(&manifest).unwrap()).unwrap();
+        assert_eq!(Manifest::parse("json", &stored).unwrap(), manifest);
+    }
 
     #[test]
     fn concurrent_first_lookups_share_only_the_requested_package() {

@@ -80,7 +80,6 @@ export class NativeFixture {
     put: (kind: string, value: unknown) => this.call('put', kind, value),
     run: (id: string) => this.call('run', id),
     runs: (): any[] => this.call('runs'),
-    addRun: (value: unknown) => this.call('addRun', value),
     updateRun: (id: string, patch: unknown) => this.call('updateRun', id, patch),
     deferNativeCleanup: (id: string) => this.call('deferNativeCleanup', id),
     event: (id: string, type: string, text: string, payload?: unknown) => this.call('event', id, type, text, payload),
@@ -93,6 +92,5 @@ export class NativeFixture {
     insertArtifact: (value: unknown) => this.call('insertArtifact', value),
     set: (key: string, value: unknown, expires?: number) => this.call('set', key, value, expires),
     delete: (key: string) => this.call('delete', key),
-    clearEvents: (id: string) => this.call('clearEvents', id),
   }
 }

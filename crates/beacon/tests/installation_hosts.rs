@@ -9,30 +9,9 @@ use serde_json::{Value, json};
 use sqlx_core::{query::query, query_as::query_as};
 
 async fn claim(app: &Fixture, cookie: &str, session: &Value) -> (String, String) {
-    let code: Value = app
-        .authenticated(
-            cookie,
-            session,
-            Method::POST,
-            "/api/installations/claim-code",
-        )
-        .json(&json!({}))
-        .response_json()
+    let id = app
+        .claim_installation(cookie, session, "Hosted installation")
         .await;
-    let identity: Value = app
-        .post(
-            "/api/relay/claim",
-            json!({
-                "code": code["code"],
-                "name": "Hosted installation",
-                "protocol": cairn_protocol::PROTOCOL_VERSION,
-            }),
-        )
-        .await
-        .json()
-        .await
-        .unwrap();
-    let id = identity["installationId"].as_str().unwrap().to_owned();
     let (slug,): (String,) = query_as("SELECT slug FROM installations WHERE id=$1")
         .bind(&id)
         .fetch_one(&app.pool)
@@ -62,14 +41,7 @@ async fn registered_hosts_share_the_same_session_but_cannot_target_another_insta
     let response = hosted(Method::GET, "/api/account/session")
         .expect_status(StatusCode::OK)
         .await;
-    assert!(
-        response
-            .headers()
-            .get_all(header::SET_COOKIE)
-            .iter()
-            .next()
-            .is_none()
-    );
+    assert!(!response.headers().contains_key(header::SET_COOKIE));
     let current: Value = response.json().await.unwrap();
     assert_eq!(current["account"]["id"], session["account"]["id"]);
     hosted(Method::PATCH, &format!("/api/installations/{id}"))
@@ -129,16 +101,9 @@ async fn reading_the_session_keeps_the_proof_deadline_and_rejects_unknown_hosts(
     .unwrap();
     let response = app
         .authenticated(&cookie, &session, Method::GET, "/api/account/session")
-        .response()
+        .expect_status(StatusCode::OK)
         .await;
-    assert!(
-        response
-            .headers()
-            .get_all(header::SET_COOKIE)
-            .iter()
-            .next()
-            .is_none()
-    );
+    assert!(!response.headers().contains_key(header::SET_COOKIE));
     let (after,): (String,) = query_as(
         "SELECT concat(digest,':',csrf,':',expires_at,':',last_proof_at) FROM web_sessions",
     )
@@ -184,10 +149,6 @@ async fn reading_the_session_keeps_the_proof_deadline_and_rejects_unknown_hosts(
         .response()
         .await;
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-    query("DELETE FROM web_sessions")
-        .execute(&app.pool)
-        .await
-        .unwrap();
     app.close().await;
 }
 

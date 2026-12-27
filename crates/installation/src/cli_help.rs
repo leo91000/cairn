@@ -295,26 +295,24 @@ pub fn render(args: &[String]) -> Result<Option<String>> {
     )))
 }
 
+fn append_commands(output: &mut String, commands: &[Command]) {
+    for command in commands {
+        output.push_str(&format!(
+            "  {:20} {}\n",
+            command.name(),
+            command.description
+        ));
+    }
+}
+
 fn general() -> String {
     let mut output = format!(
         "Cairn {} — conversations, scheduled work and execution nodes\n\nUsage:\n  cairn [command]\n  cairn help [command]\n  cairn <command> --help\n\nCommands:\n",
         env!("CARGO_PKG_VERSION"),
     );
-    for command in COMMANDS {
-        output.push_str(&format!(
-            "  {:20} {}\n",
-            command.name(),
-            command.description
-        ));
-    }
+    append_commands(&mut output, COMMANDS);
     output.push_str("\nOptions:\n  -h, --help           Print help and exit successfully.\n  -V, --version        Print the version and exit.\n\nExamples:\n  cairn serve\n  cairn claim\n  cairn plugin --list\n  cairn help plugin\n\nRuntime commands (normally started by Cairn):\n");
-    for command in RUNTIME {
-        output.push_str(&format!(
-            "  {:20} {}\n",
-            command.name(),
-            command.description
-        ));
-    }
+    append_commands(&mut output, RUNTIME);
     output.push_str("\nRun 'cairn help <command>' for arguments and requirements.\nHelp prints documentation only; it does not start services or read secrets.\n");
     output
 }

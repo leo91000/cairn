@@ -219,13 +219,3 @@ internal fun GoogleCloudFields(
         modifier = Modifier.fillMaxWidth(),
     )
 }
-
-/** The terms notice, visible while the Google account choice is selected. */
-@Composable
-internal fun GoogleSignInNotice() {
-    Text(
-        GOOGLE_SIGN_IN_NOTICE,
-        style = MaterialTheme.typography.bodySmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-    )
-}

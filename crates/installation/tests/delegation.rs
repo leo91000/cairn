@@ -59,7 +59,6 @@ impl Fixture {
             runner_url,
             opencode_bin: common::fixture("opencode.mjs"),
             opencode_go_usage_url: "http://127.0.0.1:1/usage".into(),
-            antigravity_bin: "agy".into(),
             ..common::config(root.path())
         })
         .await
@@ -71,6 +70,22 @@ impl Fixture {
         .await
         .unwrap();
         Self { _root: root, s }
+    }
+
+    async fn set_main_codex(&self, model: &str, reasoning: &str) {
+        self.s
+            .agent_fixture(
+                json!({
+                    "name": "Main agent",
+                    "provider": "codex",
+                    "model": model,
+                    "reasoning": reasoning,
+                    "access": { "delegation": true },
+                }),
+                Some(MAIN_AGENT_ID),
+            )
+            .await
+            .unwrap();
     }
 
     /// Starts the chat's queued turns, then marks `chat`'s turn running with a live grant.
@@ -158,6 +173,36 @@ impl Fixture {
         input: Value,
     ) -> cairn_installation::error::Result<Value> {
         delegation::delegate(&self.s, &turn.token, &input).await
+    }
+
+    async fn assert_task_engine(
+        &self,
+        task: &Value,
+        provider: &str,
+        model: &str,
+        reasoning: &str,
+    ) -> Turn {
+        let turn = self.running(text(task, "chatId")).await;
+        let run = self.s.store.run(&turn.run).await.unwrap();
+        let agent = &run["snapshot"]["agent"];
+        assert_eq!(agent["provider"], provider);
+        assert_eq!(agent["model"], model);
+        assert_eq!(agent["reasoning"], reasoning);
+        turn
+    }
+
+    async fn wait_for_task(&self, turn: &Turn, chat: &str, reason: &str) -> Value {
+        wait_for::schedule(
+            &self.s,
+            &turn.token,
+            &json!({
+                "conditions": [{ "type": "task_finished", "chatId": chat }],
+                "reason": reason,
+                "timeoutSeconds": 60,
+            }),
+        )
+        .await
+        .unwrap()
     }
 
     /// The requester's turn ends, as when it saved a wait.
@@ -267,20 +312,17 @@ async fn delegation_resolves_inherited_and_secondary_engine_native_models() {
 async fn opencode_delegation_discovers_automatic_models_and_rejects_unconnected_routes() {
     let f = Fixture::new(true).await;
     let turn = f.conversation(MAIN_AGENT_ID).await;
-    serde_json::to_value(
-        f.s.accounts
-            .connect_api_key(
-                &f.s,
-                cairn_installation::provider::Provider::Opencode,
-                "Go",
-                "opencode-go",
-                "synthetic-delegation-go-key",
-                None,
-            )
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    f.s.accounts
+        .connect_api_key(
+            &f.s,
+            cairn_installation::provider::Provider::Opencode,
+            "Go",
+            "opencode-go",
+            "synthetic-delegation-go-key",
+            None,
+        )
+        .await
+        .unwrap();
     let before = f.s.store.conversations_boundary().await.unwrap().len();
     for model in [
         "opencode/ling-3.1-flash-free",
@@ -999,7 +1041,6 @@ async fn a_delegated_agent_without_the_power_cannot_start_tasks() {
 #[tokio::test]
 async fn delegation_never_reaches_access_the_requesting_agent_lacks() {
     let f = Fixture::new(true).await;
-    let project = id();
     let restricted =
         f.s.agent_fixture(
             json!({
@@ -1040,7 +1081,7 @@ async fn delegation_never_reaches_access_the_requesting_agent_lacks() {
         .await
         .unwrap();
     assert_eq!(delegated["agentId"], narrower["id"]);
-    assert_ne!(delegated["projectId"], json!(project));
+    assert_eq!(delegated.get("projectId"), Some(&Value::Null));
 
     // An engine the target agent cannot use fails the call rather than the turn.
     let invalid = f
@@ -1112,18 +1153,7 @@ async fn delegation_checks_node_plugin_and_exclusive_reservation_grants() {
 #[tokio::test]
 async fn omitted_engine_choices_are_recorded_before_the_task_starts() {
     let f = Fixture::new(true).await;
-    f.s.agent_fixture(
-        json!({
-            "name": "Main agent",
-            "provider": "codex",
-            "model": "gpt-5.5",
-            "reasoning": "high",
-            "access": { "delegation": true },
-        }),
-        Some(MAIN_AGENT_ID),
-    )
-    .await
-    .unwrap();
+    f.set_main_codex("gpt-5.5", "high").await;
     let turn = f.conversation(MAIN_AGENT_ID).await;
     let delegated = f
         .delegate(&turn, json!({ "task": "Review" }))
@@ -1147,18 +1177,7 @@ async fn omitted_engine_choices_are_recorded_before_the_task_starts() {
 #[tokio::test]
 async fn delegation_defaults_to_the_callers_engine_and_allows_overrides() {
     let f = Fixture::new(true).await;
-    f.s.agent_fixture(
-        json!({
-            "name": "Main agent",
-            "provider": "codex",
-            "model": "gpt-5.5",
-            "reasoning": "high",
-            "access": { "delegation": true },
-        }),
-        Some(MAIN_AGENT_ID),
-    )
-    .await
-    .unwrap();
+    f.set_main_codex("gpt-5.5", "high").await;
     let other_agent =
         f.s.agent_fixture(
             json!({
@@ -1202,14 +1221,8 @@ async fn delegation_defaults_to_the_callers_engine_and_allows_overrides() {
         .unwrap();
     assert_eq!(inherited["provider"], "claude");
     assert_eq!(inherited["model"], "claude-opus-4-6");
-    let inherited_turn = f.running(text(&inherited, "chatId")).await;
-    let inherited_run = f.s.store.run(&inherited_turn.run).await.unwrap();
-    assert_eq!(inherited_run["snapshot"]["agent"]["provider"], "claude");
-    assert_eq!(
-        inherited_run["snapshot"]["agent"]["model"],
-        "claude-opus-4-6"
-    );
-    assert_eq!(inherited_run["snapshot"]["agent"]["reasoning"], "max");
+    f.assert_task_engine(&inherited, "claude", "claude-opus-4-6", "max")
+        .await;
 
     // Passing the same agentId explicitly still inherits the caller's active engine.
     let same_agent = f
@@ -1219,14 +1232,8 @@ async fn delegation_defaults_to_the_callers_engine_and_allows_overrides() {
         )
         .await
         .unwrap();
-    let same_agent_turn = f.running(text(&same_agent, "chatId")).await;
-    let same_agent_run = f.s.store.run(&same_agent_turn.run).await.unwrap();
-    assert_eq!(same_agent_run["snapshot"]["agent"]["provider"], "claude");
-    assert_eq!(
-        same_agent_run["snapshot"]["agent"]["model"],
-        "claude-opus-4-6"
-    );
-    assert_eq!(same_agent_run["snapshot"]["agent"]["reasoning"], "max");
+    f.assert_task_engine(&same_agent, "claude", "claude-opus-4-6", "max")
+        .await;
 
     // Overriding only the model keeps the caller's provider and clears the previous reasoning.
     let other_model = f
@@ -1236,14 +1243,9 @@ async fn delegation_defaults_to_the_callers_engine_and_allows_overrides() {
         )
         .await
         .unwrap();
-    let other_model_turn = f.running(text(&other_model, "chatId")).await;
-    let other_model_run = f.s.store.run(&other_model_turn.run).await.unwrap();
-    assert_eq!(other_model_run["snapshot"]["agent"]["provider"], "claude");
-    assert_eq!(
-        other_model_run["snapshot"]["agent"]["model"],
-        "claude-sonnet-5"
-    );
-    assert_eq!(other_model_run["snapshot"]["agent"]["reasoning"], "");
+    let other_model_turn = f
+        .assert_task_engine(&other_model, "claude", "claude-sonnet-5", "")
+        .await;
 
     // Overriding only reasoning keeps the caller's provider and model.
     let lower_effort = f
@@ -1253,14 +1255,8 @@ async fn delegation_defaults_to_the_callers_engine_and_allows_overrides() {
         )
         .await
         .unwrap();
-    let lower_effort_turn = f.running(text(&lower_effort, "chatId")).await;
-    let lower_effort_run = f.s.store.run(&lower_effort_turn.run).await.unwrap();
-    assert_eq!(lower_effort_run["snapshot"]["agent"]["provider"], "claude");
-    assert_eq!(
-        lower_effort_run["snapshot"]["agent"]["model"],
-        "claude-opus-4-6"
-    );
-    assert_eq!(lower_effort_run["snapshot"]["agent"]["reasoning"], "medium");
+    f.assert_task_engine(&lower_effort, "claude", "claude-opus-4-6", "medium")
+        .await;
 
     // Naming the caller's own provider keeps its active model and reasoning.
     let same_provider = f
@@ -1270,14 +1266,8 @@ async fn delegation_defaults_to_the_callers_engine_and_allows_overrides() {
         )
         .await
         .unwrap();
-    let same_provider_turn = f.running(text(&same_provider, "chatId")).await;
-    let same_provider_run = f.s.store.run(&same_provider_turn.run).await.unwrap();
-    assert_eq!(same_provider_run["snapshot"]["agent"]["provider"], "claude");
-    assert_eq!(
-        same_provider_run["snapshot"]["agent"]["model"],
-        "claude-opus-4-6"
-    );
-    assert_eq!(same_provider_run["snapshot"]["agent"]["reasoning"], "max");
+    f.assert_task_engine(&same_provider, "claude", "claude-opus-4-6", "max")
+        .await;
 
     // Switching to another provider resolves the agent's defaults for that provider.
     let switched_provider = f
@@ -1287,11 +1277,8 @@ async fn delegation_defaults_to_the_callers_engine_and_allows_overrides() {
         )
         .await
         .unwrap();
-    let switched_turn = f.running(text(&switched_provider, "chatId")).await;
-    let switched_run = f.s.store.run(&switched_turn.run).await.unwrap();
-    assert_eq!(switched_run["snapshot"]["agent"]["provider"], "codex");
-    assert_eq!(switched_run["snapshot"]["agent"]["model"], "gpt-5.5");
-    assert_eq!(switched_run["snapshot"]["agent"]["reasoning"], "high");
+    f.assert_task_engine(&switched_provider, "codex", "gpt-5.5", "high")
+        .await;
 
     // Targeting another agent uses that agent's defaults unless overridden.
     let delegated_other = f
@@ -1301,17 +1288,8 @@ async fn delegation_defaults_to_the_callers_engine_and_allows_overrides() {
         )
         .await
         .unwrap();
-    let delegated_other_turn = f.running(text(&delegated_other, "chatId")).await;
-    let delegated_other_run = f.s.store.run(&delegated_other_turn.run).await.unwrap();
-    assert_eq!(
-        delegated_other_run["snapshot"]["agent"]["provider"],
-        "codex"
-    );
-    assert_eq!(
-        delegated_other_run["snapshot"]["agent"]["model"],
-        "gpt-5.4-mini"
-    );
-    assert_eq!(delegated_other_run["snapshot"]["agent"]["reasoning"], "low");
+    f.assert_task_engine(&delegated_other, "codex", "gpt-5.4-mini", "low")
+        .await;
 
     // Nested delegation inherits the child's active engine, not the root's.
     let grandchild = f
@@ -1321,31 +1299,14 @@ async fn delegation_defaults_to_the_callers_engine_and_allows_overrides() {
         )
         .await
         .unwrap();
-    let grandchild_turn = f.running(text(&grandchild, "chatId")).await;
-    let grandchild_run = f.s.store.run(&grandchild_turn.run).await.unwrap();
-    assert_eq!(grandchild_run["snapshot"]["agent"]["provider"], "claude");
-    assert_eq!(
-        grandchild_run["snapshot"]["agent"]["model"],
-        "claude-sonnet-5"
-    );
-    assert_eq!(grandchild_run["snapshot"]["agent"]["reasoning"], "");
+    f.assert_task_engine(&grandchild, "claude", "claude-sonnet-5", "")
+        .await;
 }
 
 #[tokio::test]
 async fn delegation_preserves_callers_codex_speed_and_survives_later_profile_edits() {
     let f = Fixture::new(true).await;
-    f.s.agent_fixture(
-        json!({
-            "name": "Main agent",
-            "provider": "codex",
-            "model": "gpt-5.4",
-            "reasoning": "medium",
-            "access": { "delegation": true },
-        }),
-        Some(MAIN_AGENT_ID),
-    )
-    .await
-    .unwrap();
+    f.set_main_codex("gpt-5.4", "medium").await;
 
     // Fast caller preserves priority speed and clears it when switching away from Codex.
     let fast_chat =
@@ -1369,18 +1330,7 @@ async fn delegation_preserves_callers_codex_speed_and_survives_later_profile_edi
     let fast_turn = f.running(&fast_chat_id).await;
 
     // Updating the profile afterwards must not change what the live caller delegates by default.
-    f.s.agent_fixture(
-        json!({
-            "name": "Main agent",
-            "provider": "codex",
-            "model": "gpt-5.5",
-            "reasoning": "low",
-            "access": { "delegation": true },
-        }),
-        Some(MAIN_AGENT_ID),
-    )
-    .await
-    .unwrap();
+    f.set_main_codex("gpt-5.5", "low").await;
 
     let fast_child = f
         .delegate(&fast_turn, json!({ "task": "Run fast check" }))
@@ -1451,18 +1401,8 @@ async fn delegation_preserves_callers_codex_speed_and_survives_later_profile_edi
 #[tokio::test]
 async fn delegation_inherits_caller_models_with_extended_route_characters() {
     let f = Fixture::new(true).await;
-    f.s.agent_fixture(
-        json!({
-            "name": "Main agent",
-            "provider": "codex",
-            "model": "openrouter/model@revision+vision",
-            "reasoning": "high",
-            "access": { "delegation": true },
-        }),
-        Some(MAIN_AGENT_ID),
-    )
-    .await
-    .unwrap();
+    f.set_main_codex("openrouter/model@revision+vision", "high")
+        .await;
     let turn = f.conversation(MAIN_AGENT_ID).await;
 
     let delegated = f
@@ -1474,14 +1414,13 @@ async fn delegation_inherits_caller_models_with_extended_route_characters() {
         .unwrap();
     assert_eq!(delegated["provider"], "codex");
     assert_eq!(delegated["model"], "openrouter/model@revision+vision");
-    let child_turn = f.running(text(&delegated, "chatId")).await;
-    let child_run = f.s.store.run(&child_turn.run).await.unwrap();
-    assert_eq!(child_run["snapshot"]["agent"]["provider"], "codex");
-    assert_eq!(
-        child_run["snapshot"]["agent"]["model"],
-        "openrouter/model@revision+vision"
-    );
-    assert_eq!(child_run["snapshot"]["agent"]["reasoning"], "high");
+    f.assert_task_engine(
+        &delegated,
+        "codex",
+        "openrouter/model@revision+vision",
+        "high",
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -1518,17 +1457,9 @@ async fn deleted_tasks_are_finished_in_status_and_waits() {
         .unwrap();
     assert_eq!(listed["tasks"][0]["preview"], "");
     assert!(listed["tasks"][0]["outcome"].is_null());
-    let wait = wait_for::schedule(
-        &f.s,
-        &turn.token,
-        &json!({
-            "conditions": [{ "type": "task_finished", "chatId": child }],
-            "reason": "Observe the deleted task",
-            "timeoutSeconds": 60,
-        }),
-    )
-    .await
-    .unwrap();
+    let wait = f
+        .wait_for_task(&turn, child, "Observe the deleted task")
+        .await;
     assert_eq!(wait["deferred"], false);
     assert_eq!(wait["observation"]["status"], "deleted");
 }
@@ -1660,16 +1591,9 @@ async fn retirement_completes_the_requesters_wait_without_discarding_the_childs_
         .await
         .unwrap();
     assert_eq!(status["tasks"][0]["finished"], true);
-    let wait = wait_for::schedule(
-        &f.s,
-        &requester.token,
-        &json!({
-            "conditions": [{ "type": "task_finished", "chatId": child }],
-            "reason": "Observe the stopped task", "timeoutSeconds": 60,
-        }),
-    )
-    .await
-    .unwrap();
+    let wait = f
+        .wait_for_task(&requester, child, "Observe the stopped task")
+        .await;
     assert_eq!(wait["deferred"], false);
     assert_eq!(wait["observation"]["status"], "cancelled");
     f.delegate(&requester, json!({"task": "Review another job"}))
@@ -1760,16 +1684,9 @@ async fn a_requester_waits_for_its_childs_recovery_to_settle() {
         .unwrap();
     let child = text(&delegated, "chatId");
     let turn = f.running(child).await;
-    let wait = wait_for::schedule(
-        &f.s,
-        &requester.token,
-        &json!({
-            "conditions": [{ "type": "task_finished", "chatId": child }],
-            "reason": "Wait for the review", "timeoutSeconds": 60,
-        }),
-    )
-    .await
-    .unwrap();
+    let wait = f
+        .wait_for_task(&requester, child, "Wait for the review")
+        .await;
     assert_eq!(wait["deferred"], true);
     f.finish(&requester).await;
     f.s.store
@@ -1821,16 +1738,9 @@ async fn verify_paused_requester_task_wait(change: PausedTaskChange) {
         .unwrap();
     let child = text(&delegated, "chatId");
     let child_turn = f.running(child).await;
-    let wait = wait_for::schedule(
-        &f.s,
-        &requester.token,
-        &json!({
-            "conditions": [{ "type": "task_finished", "chatId": child }],
-            "reason": "Wait for the review", "timeoutSeconds": 60,
-        }),
-    )
-    .await
-    .unwrap();
+    let wait = f
+        .wait_for_task(&requester, child, "Wait for the review")
+        .await;
     assert_eq!(wait["deferred"], true);
     f.finish(&requester).await;
     f.s.chat_pause(&requester.chat, true).await.unwrap();
@@ -2032,17 +1942,9 @@ async fn withdrawing_the_first_message_finishes_an_unstarted_task_and_releases_i
         .clone();
     assert_eq!(status["finished"], true);
     assert_eq!(status["status"], "idle");
-    let wait = wait_for::schedule(
-        &f.s,
-        &turn.token,
-        &json!({
-            "conditions": [{ "type": "task_finished", "chatId": child }],
-            "reason": "Observe the withdrawn task",
-            "timeoutSeconds": 60,
-        }),
-    )
-    .await
-    .unwrap();
+    let wait = f
+        .wait_for_task(&turn, child, "Observe the withdrawn task")
+        .await;
     assert_eq!(wait["deferred"], false);
     assert_eq!(wait["observation"]["status"], "idle");
     assert!(
@@ -2155,17 +2057,7 @@ async fn run_failures_include_their_error_in_status_and_wait_results() {
         .clone();
     assert_eq!(status["finished"], true);
     assert_eq!(status["error"], "Provider request failed");
-    let wait = wait_for::schedule(
-        &f.s,
-        &turn.token,
-        &json!({
-            "conditions": [{ "type": "task_finished", "chatId": child }],
-            "reason": "Observe the failure",
-            "timeoutSeconds": 60,
-        }),
-    )
-    .await
-    .unwrap();
+    let wait = f.wait_for_task(&turn, child, "Observe the failure").await;
     assert_eq!(wait["deferred"], false);
     assert_eq!(wait["observation"]["status"], "failed");
     assert_eq!(wait["observation"]["error"], "Provider request failed");
@@ -2203,17 +2095,7 @@ async fn a_finished_task_still_asking_the_user_reads_as_needing_input() {
         .unwrap();
 
     // Completion is implicit (ADR-0099), so a pending question is what tells the requester.
-    let wait = wait_for::schedule(
-        &f.s,
-        &turn.token,
-        &json!({
-            "conditions": [{ "type": "task_finished", "chatId": child }],
-            "reason": "Observe the question",
-            "timeoutSeconds": 60,
-        }),
-    )
-    .await
-    .unwrap();
+    let wait = f.wait_for_task(&turn, child, "Observe the question").await;
     assert_eq!(wait["deferred"], false);
     assert_eq!(wait["observation"]["status"], "succeeded");
     assert_eq!(wait["observation"]["outcomeStatus"], "needs_input");
@@ -2238,17 +2120,24 @@ async fn removing_delegation_revokes_a_live_requester() {
 }
 
 #[tokio::test]
-async fn older_profile_updates_keep_delegation() {
+async fn replacing_a_profile_without_delegation_defaults_to_disabled() {
     let f = Fixture::new(true).await;
-    // An older client sends access without the key it does not know.
-    let saved =
-        f.s.agent_fixture(
-            json!({ "name": "Main agent", "access": { "installation": false } }),
-            Some(MAIN_AGENT_ID),
-        )
+    let mut body = common::agent_fixture::agent_command(
+        &f.s,
+        json!({ "name": "Main agent", "access": { "installation": false } }),
+        Some(MAIN_AGENT_ID),
+    )
+    .await
+    .unwrap();
+
+    // Omit the field after the fixture has filled in the saved access policy.
+    let access = body["settings"]["access"].as_object_mut().unwrap();
+    assert_eq!(access.remove("delegation"), Some(Value::Bool(true)));
+
+    let saved = common::owner_api_route(&f.s, "PUT", &format!("/api/agents/{MAIN_AGENT_ID}"), body)
         .await
         .unwrap();
-    assert_eq!(saved["access"]["delegation"], true);
+    assert_eq!(saved["access"]["delegation"], false);
 }
 
 #[tokio::test]
@@ -2454,11 +2343,8 @@ async fn delegates_private_checkout_once_and_refuses_unopened_unauthorized_or_co
             axum::routing::post(SnapshotRunner::artifact),
         )
         .with_state(runner.clone());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let _runner = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    }));
+    let (url, server) = common::serve_locally(app).await;
+    let _runner = tokio_util::task::AbortOnDropHandle::new(server);
     let f = Fixture::with_runner(true, url).await;
     let project = id();
     let registered = f._root.path().join("registered");

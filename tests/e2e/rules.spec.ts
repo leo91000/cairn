@@ -47,8 +47,7 @@ test('the selected rule keeps an open confirmation focused across layouts', asyn
   await page.setViewportSize({ width: 641, height: 900 })
   const fixture = await rulesFixture(workspace)
   const rule = await workspace.api('/api/hook-rules', 'POST', { definition: fixture.definition, enabled: true })
-  await page.goto(workspacePath(`/rules?rule=${rule.id}`))
-  await signIn(page)
+  await signIn(page, `/rules?rule=${rule.id}`)
 
   const pane = page.locator('section[aria-label="Selected rule"]')
   const sheet = page.getByRole('dialog', { name: rule.definition.name, exact: true })
@@ -117,8 +116,7 @@ test('dismissing a compact rule sheet returns focus to the list', async ({ page,
   await page.setViewportSize({ width: 641, height: 900 })
   const fixture = await rulesFixture(workspace)
   const rule = await workspace.api('/api/hook-rules', 'POST', { definition: fixture.definition, enabled: true })
-  await page.goto(workspacePath(`/rules?rule=${rule.id}`))
-  await signIn(page)
+  await signIn(page, `/rules?rule=${rule.id}`)
 
   const inline = page.getByRole('region', { name: 'Selected rule', exact: true })
   const sheet = page.getByRole('dialog', { name: rule.definition.name, exact: true })
@@ -151,8 +149,7 @@ test('active and stopped rule labels meet AA contrast in both themes', async ({ 
   const fixture = await rulesFixture(workspace)
   const active = await workspace.api('/api/hook-rules', 'POST', { definition: fixture.definition, enabled: true })
   const disabled = await workspace.api('/api/hook-rules', 'POST', { definition: { ...fixture.definition, name: 'Disabled support rule' }, enabled: false })
-  await page.goto(workspacePath(`/rules?rule=${disabled.id}`))
-  await signIn(page)
+  await signIn(page, `/rules?rule=${disabled.id}`)
   const detail = page.getByRole('region', { name: 'Selected rule', exact: true }).locator('header')
   const list = page.getByRole('region', { name: 'Rule list', exact: true })
 
@@ -189,15 +186,13 @@ test('a clock overlap links the working conversation in history and warns after 
     await workspace.api(`/api/hook-rules/${rule.id}/run`, 'POST', { ruleId: rule.id })
   await expect.poll(async () => (await workspace.api(`/api/hook-rules/${rule.id}`)).repeatedOverlap?.conversationId).toBe(chat.id)
 
-  await page.goto(workspacePath(`/rules?rule=${rule.id}`))
-  await signIn(page)
+  await signIn(page, `/rules?rule=${rule.id}`)
   await expect(page.getByRole('region', { name: 'Rule list' }).getByText('Repeated overlaps')).toBeVisible()
   await expect(page.locator(`[data-rule-row="${rule.id}"]`)).toHaveAccessibleDescription(/Repeated overlaps/)
   await expect(page.getByText(/same conversation is still working/)).toBeVisible()
   // Three launches were skipped: they are named, and counted apart from the only run.
   await expect(page.getByRole('img', { name: '1 run, 3 skipped in the last 30 days', exact: true })).toBeVisible()
-  if (page.viewportSize()!.width > 640)
-    await expect(page.getByRole('region', { name: 'Rule list' }).getByRole('link', { name: /^This week/ })).toHaveText(/^\s*This week\s*1 run\s*$/)
+  await expect(page.getByRole('region', { name: 'Rule list' }).getByRole('link', { name: /^This week/ })).toHaveText(/^\s*This week\s*1 run\s*$/)
   await page.getByRole('button', { name: 'History', exact: true }).click()
   const history = page.getByRole('region', { name: 'History', exact: true })
   await expect(history.getByText(/No launch. A conversation/)).toHaveCount(3)
@@ -220,8 +215,7 @@ test('rules show the actual saved code, creator controls and real triggering his
     migratedConversation: { slug: 'plugin-link', title: 'Plugin-supplied link' },
   }, 'review-event')
   await expect.poll(async () => (await workspace.api(`/api/hook-rules/${rule.id}/triggerings`)).triggerings[0]?.status, { timeout: 20000 }).toBe('completed')
-  await page.goto(workspacePath(`/rules?rule=${rule.id}`))
-  await signIn(page)
+  await signIn(page, `/rules?rule=${rule.id}`)
   await expect(page.getByRole('heading', { name: 'Support messages', exact: true })).toBeVisible()
   await expect(page.getByText('Acknowledge the message', { exact: false }).first()).toBeVisible()
   await page.getByRole('button', { name: 'History', exact: true }).click()
@@ -257,8 +251,7 @@ test('agent scopes preserve server key relationships and clearing reloads the li
     requests.push(query.toString())
     await route.fulfill({ json: { rules: summaries.filter((entry: any) => entry.id === rule.id) } })
   })
-  await page.goto(workspacePath(`/rules?agent=${target.id}`))
-  await signIn(page)
+  await signIn(page, `/rules?agent=${target.id}`)
   await expect(page.getByRole('region', { name: 'Rule list' }).getByText(rule.definition.name, { exact: true })).toBeVisible()
   expect(requests).toContain(`agentId=${target.id}`)
   await expect(page.getByRole('region', { name: 'Rule list' }).getByText(other.definition.name, { exact: true })).toHaveCount(0)
@@ -271,14 +264,10 @@ test('polling responses begun before a confirmed pause cannot restore the old st
   const rule = await workspace.api('/api/hook-rules', 'POST', { definition: { ...fixture.definition, name: 'Ordered pause' }, enabled: true })
   await useRelayForHttpMocks(page)
   await page.clock.install()
-  await page.goto(workspacePath(`/rules?rule=${rule.id}`))
-  await signIn(page)
+  await signIn(page, `/rules?rule=${rule.id}`)
   const more = page.getByRole('button', { name: 'More for Ordered pause', exact: true })
   await expect(more).toBeVisible()
-  let release!: () => void
-  const held = new Promise<void>((resolve) => {
-    release = resolve
-  })
+  const { promise: held, resolve: release } = Promise.withResolvers<void>()
   let detailHeld = false
   let listHeld = false
   let completed = 0
@@ -319,8 +308,7 @@ test('polling responses begun before a confirmed pause cannot restore the old st
 test('creator controls persist pauses, versions and disabled duplicates', async ({ page, workspace }) => {
   const fixture = await rulesFixture(workspace)
   const rule = await workspace.api('/api/hook-rules', 'POST', { definition: { ...fixture.definition, name: 'Control checks' }, enabled: true })
-  await page.goto(workspacePath(`/rules?rule=${rule.id}`))
-  await signIn(page)
+  await signIn(page, `/rules?rule=${rule.id}`)
   const more = page.getByRole('button', { name: 'More for Control checks', exact: true })
   await more.click()
   await page.getByRole('menuitem', { name: 'Emergency pause', exact: true }).click()
@@ -360,8 +348,7 @@ test('an expanded active triggering updates when its wait finishes', async ({ pa
   const rule = await workspace.api('/api/hook-rules', 'POST', { definition, enabled: true })
   workspace.service.emitHook(fixture.instanceId, 'message', { author: 'alice', channel: 'support', content: 'Wait for this event' }, 'wait-and-remember')
   await expect.poll(async () => (await workspace.api(`/api/hook-rules/${rule.id}/triggerings`)).triggerings[0]?.status).toBe('waiting')
-  await page.goto(workspacePath(`/rules?rule=${rule.id}`))
-  await signIn(page)
+  await signIn(page, `/rules?rule=${rule.id}`)
   await page.getByRole('button', { name: 'History', exact: true }).click()
   await page.getByRole('button', { name: /^Waiting/ }).click()
   await expect(page.getByRole('button', { name: /^Completed.*2 actions/ })).toBeVisible({ timeout: 25000 })
@@ -371,8 +358,7 @@ test('an expanded active triggering updates when its wait finishes', async ({ pa
 test('a state-only revision change preserves the draft and a newer version requires a choice', async ({ page, workspace }) => {
   const fixture = await rulesFixture(workspace)
   const rule = await workspace.api('/api/hook-rules', 'POST', { definition: { ...fixture.definition, name: 'Concurrent editing' }, enabled: true })
-  await page.goto(workspacePath(`/rules/${rule.id}/edit`))
-  await signIn(page)
+  await signIn(page, `/rules/${rule.id}/edit`)
   const editor = page.getByRole('textbox', { name: 'Rule code' })
   await editor.fill((await editor.inputValue()).replace('Concurrent editing', 'My preserved draft'))
   await workspace.api(`/api/hook-rules/${rule.id}/emergency-pause`, 'POST', { ruleId: rule.id, paused: true })
@@ -395,8 +381,7 @@ test('a member sees shared rule metadata and locked history, with only permitted
   const rule = await workspace.api('/api/hook-rules', 'POST', { definition: { ...fixture.definition, name: 'Shared private history' }, enabled: true })
   workspace.service.emitHook(fixture.instanceId, 'message', { author: 'alice', channel: 'support', content: 'PRIVATE EVENT FOR THE CREATOR' }, 'member-private-event')
   await expect.poll(async () => (await workspace.api(`/api/hook-rules/${rule.id}/triggerings`)).triggerings[0]?.status).toBe('completed')
-  await page.goto(workspacePath('/rules'))
-  await signIn(page)
+  await signIn(page, '/rules')
   const owner = await (await page.request.get(`${workspace.url}/api/account/session`)).json()
   const email = `rule-member-${crypto.randomUUID()}@example.test`
   const invitation = await page.request.post(`${workspace.url}/api/installations/${workspace.installationId}/sharing/invitations`, { headers: { 'origin': workspace.url, 'x-csrf-token': owner.csrf }, data: { email } })
@@ -465,8 +450,7 @@ test('failed validation is explicit and can be retried without losing the draft'
       await route.continue()
     }
   })
-  await page.goto(workspacePath(`/rules/${rule.id}/edit`))
-  await signIn(page)
+  await signIn(page, `/rules/${rule.id}/edit`)
   await expect(page.getByText('Validation temporarily unavailable', { exact: true })).toBeVisible()
   await expect(page.getByRole('button', { name: /^Save version \d+$/ })).toBeDisabled()
   await expect(page.getByRole('textbox', { name: 'Rule code', exact: true })).toHaveValue(/Recover validation/)
@@ -490,8 +474,7 @@ test('the phone agenda separates upcoming, event and stopped rules, filters date
   await create('Paused review', clock, false)
   const active = await workspace.api('/api/hook-rules', 'POST', { definition: fixture.definition, enabled: true })
   await page.setViewportSize({ width: 390, height: 844 })
-  await page.goto(workspacePath('/rules'))
-  await signIn(page)
+  await signIn(page, '/rules')
 
   const agenda = page.getByRole('region', { name: 'Upcoming', exact: true })
   const events = page.getByRole('region', { name: 'On event' })
@@ -537,8 +520,7 @@ test('the week calendar shows real and planned runs, opens a rule and recovers f
     ? route.fulfill({ status: 503, json: { error: 'Runs are unavailable.' } })
     : route.fallback())
   await page.setViewportSize({ width: 1440, height: 900 })
-  await page.goto(workspacePath('/rules'))
-  await signIn(page)
+  await signIn(page, '/rules')
 
   const week = page.getByRole('region', { name: 'Week', exact: true })
   const entry = week.getByRole('link', { name: /Next week review/ })
@@ -595,8 +577,7 @@ test('an installation not updated yet shows its rules without their runs', async
   // It reads the path as a rule named "runs".
   await page.route(/\/api\/hook-rules\/runs\?/, route => route.fulfill({ status: 400, json: { error: 'UUID parsing failed' } }))
   await page.setViewportSize({ width: 1440, height: 900 })
-  await page.goto(workspacePath('/rules'))
-  await signIn(page)
+  await signIn(page, '/rules')
 
   const week = page.getByRole('region', { name: 'Week', exact: true })
   await expect(week.getByText('This installation needs an update to show its runs.', { exact: false })).toBeVisible()
@@ -611,8 +592,7 @@ test('slash finds a rule, then the arrows and Enter open it', async ({ page, wor
   for (const name of ['Morning triage', 'Weekly audit'])
     await workspace.api('/api/hook-rules', 'POST', { definition: scheduleDefinition(name, fixture.agent.id, 'Work.'), enabled: true })
   await page.setViewportSize({ width: 1440, height: 900 })
-  await page.goto(workspacePath('/rules'))
-  await signIn(page)
+  await signIn(page, '/rules')
 
   const list = page.getByRole('region', { name: 'Rule list', exact: true })
   await expect(list.getByRole('link', { name: 'Morning triage', exact: true })).toBeVisible()
@@ -647,12 +627,13 @@ test('narrow windows keep the hours of the week and every section of a rule in s
   const fixture = await rulesFixture(workspace)
   const rule = await workspace.api('/api/hook-rules', 'POST', { definition: scheduleDefinition('Morning triage', fixture.agent.id, 'Work.'), enabled: true })
   await page.setViewportSize({ width: 700, height: 800 })
-  await page.goto(workspacePath('/rules'))
-  await signIn(page)
+  await signIn(page, '/rules')
 
   const pane = page.locator('[data-rule-calendar]')
   const week = page.getByRole('region', { name: 'Week', exact: true })
-  await expect(week.getByRole('link', { name: /Morning triage/ }).first()).toBeVisible()
+  // This week may have no runs left. A second entry waits for the full week beyond the next-run preview.
+  await week.getByRole('button', { name: 'Next week', exact: true }).click()
+  await expect(week.getByRole('link', { name: /Morning triage/ }).nth(1)).toBeVisible()
   await pane.evaluate((element) => {
     element.scrollLeft = element.scrollWidth
   })
@@ -671,8 +652,7 @@ test('a link to a rule that is gone says so instead of loading for ever', async 
   await rulesFixture(workspace)
   await useRelayForHttpMocks(page)
   await page.setViewportSize({ width: 1440, height: 900 })
-  await page.goto(workspacePath(`/rules?rule=${crypto.randomUUID()}`))
-  await signIn(page)
+  await signIn(page, `/rules?rule=${crypto.randomUUID()}`)
   const alert = page.getByRole('main').getByRole('alert')
   await expect(alert).toContainText('Rule not found')
   await page.waitForResponse(response => new URL(response.url()).pathname.endsWith('/api/hook-rules') && response.ok(), { timeout: 20000 })
@@ -697,8 +677,7 @@ test('showing the rest of a long rule goes on from its next step', async ({ page
   }
   const rule = await workspace.api('/api/hook-rules', 'POST', { definition, enabled: false })
   await page.setViewportSize({ width: 1440, height: 900 })
-  await page.goto(workspacePath(`/rules?rule=${rule.id}`))
-  await signIn(page)
+  await signIn(page, `/rules?rule=${rule.id}`)
   await page.getByRole('button', { name: 'Show 5 more steps', exact: true }).press('Enter')
   await expect(page.getByRole('listitem').filter({ hasText: 'value40' })).toBeFocused()
 })
@@ -711,8 +690,7 @@ test('Discard returns to the version the draft was last put over, not to an olde
   await page.route(`**/api/hook-rules/${rule.id}`, route => refused && route.request().method() === 'PUT'
     ? route.fulfill({ status: 503, json: { error: 'Saving is unavailable.' } })
     : route.fallback())
-  await page.goto(workspacePath(`/rules/${rule.id}/edit`))
-  await signIn(page)
+  await signIn(page, `/rules/${rule.id}/edit`)
   const editor = page.getByRole('textbox', { name: 'Rule code' })
   await editor.fill((await editor.inputValue()).replace('First name', 'My draft'))
   await workspace.api(`/api/hook-rules/${rule.id}`, 'PUT', { ruleId: rule.id, revision: rule.revision, definition: { ...fixture.definition, name: 'Their version' } })

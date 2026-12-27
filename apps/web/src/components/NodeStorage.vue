@@ -31,16 +31,21 @@ function open() {
 }
 
 async function save() {
-  if (!policy.value)
+  const draft = policy.value
+  if (!draft || busy.value)
     return
   busy.value = true
   error.value = ''
   try {
-    await updateNodeStorage(api, { nodeId: props.node.id, revision: revision.value, storage: policy.value })
-    policy.value = null
+    await updateNodeStorage(api, { nodeId: props.node.id, revision: revision.value, storage: draft })
+    if (policy.value === draft)
+      policy.value = null
     emit('saved')
   }
-  catch (e) { error.value = (e as Error).message }
+  catch (e) {
+    if (policy.value === draft)
+      error.value = (e as Error).message
+  }
   finally { busy.value = false }
 }
 </script>

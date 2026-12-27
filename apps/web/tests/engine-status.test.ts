@@ -1,7 +1,19 @@
 import type { ConversationExecution } from '../../../packages/contracts/contracts'
 import type { TimelineNotice } from '../../../packages/contracts/generated/typescript/TimelineNotice'
 import type { TimelineEntry } from '../../../packages/contracts/live'
-import { describe, expect, it } from 'vitest'
+import {
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vitest'
+import {
+  computed,
+  effectScope,
+  nextTick,
+  ref,
+} from 'vue'
+import { activityEntries } from '../src/activity'
 import { chatQuota } from '../src/chat-quota'
 import {
   engineRetryDetail,
@@ -10,7 +22,7 @@ import {
   usageLimitDetail,
   usageLimitTitle,
 } from '../src/engine-status'
-import { noticeArtifact, noticeShown } from '../src/notices'
+import { noticeArtifact, noticeShown, useNoticeTimeline } from '../src/notices'
 
 const retry = {
   attempt: 2,
@@ -30,7 +42,7 @@ function limit(status: string, blocked = false, resetsAt: number | null = null) 
   }
 }
 
-function card(position: number, notice: Partial<TimelineNotice>): TimelineEntry {
+function card(position: number, notice: Partial<TimelineNotice>) {
   return {
     id: `notice:${position}`,
     chatId: 'chat',
@@ -50,12 +62,12 @@ function card(position: number, notice: Partial<TimelineNotice>): TimelineEntry 
         ...notice,
       },
     },
-  }
+  } satisfies TimelineEntry
 }
 
 function present(notice: Partial<TimelineNotice>) {
   const entry = card(1, notice)
-  return noticeArtifact(entry, entry.content.kind === 'notice' ? entry.content.notice : {} as TimelineNotice)
+  return noticeArtifact(entry, entry.content.notice)
 }
 
 describe('engine status', () => {
@@ -96,8 +108,6 @@ describe('engine status', () => {
 
   it('keeps the recorded engine output available in the run log', () => {
     const entry = card(1, { code: 'engineRetry', engineRetry: retry })
-    if (entry.content.kind !== 'notice')
-      throw new Error('Expected notice')
     const source = {
       id: 1,
       chatId: 'chat',
@@ -124,6 +134,37 @@ describe('engine status', () => {
     expect(noticeShown(applies, now)).toBe(true)
     expect(noticeShown(applies, now + 120_000)).toBe(false)
     expect(noticeShown({ ...applies, prominent: false }, now)).toBe(false)
+  })
+
+  it('expires successive warnings in a quiet conversation and keeps them in the run log', async () => {
+    vi.useFakeTimers()
+    const scope = effectScope()
+    try {
+      const cards = [1000, 2000].map((delay, index) => card(index + 1, {
+        code: 'usageLimit',
+        prominent: true,
+        usageLimit: limit('allowed_warning', false, Date.now() + delay),
+      }))
+      const chat = ref(true)
+      const rows = scope.run(() => {
+        const timeline = useNoticeTimeline(() => cards, () => chat.value)
+        return computed(() => activityEntries([], chat.value, undefined, undefined, timeline.value))
+      })!
+      expect(rows.value).toHaveLength(2)
+      await vi.advanceTimersByTimeAsync(1000)
+      expect(rows.value).toHaveLength(1)
+      await vi.advanceTimersByTimeAsync(1000)
+      expect(rows.value).toHaveLength(0)
+      expect(vi.getTimerCount()).toBe(0)
+
+      chat.value = false
+      await nextTick()
+      expect(rows.value).toMatchObject([{ kind: 'group', artifacts: [{ kind: 'notice' }, { kind: 'notice' }] }])
+    }
+    finally {
+      scope.stop()
+      vi.useRealTimers()
+    }
   })
 
   it('tells the conversation how Codex handles the selected speed', () => {

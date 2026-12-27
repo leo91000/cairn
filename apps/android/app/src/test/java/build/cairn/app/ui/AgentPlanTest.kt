@@ -264,7 +264,9 @@ class AgentPlanTest {
             val initial = update("Implementing A", "Initial approach.")
             val revised = update("Implementing B", "Revised approach.")
             val repeated = update("Implementing B", "Revised approach.")
-            val timeline = fixtureEntries(listOf(initial, revised, repeated), chat = true)
+            val withoutExplanation = update("Implementing B", "")
+            val timeline =
+                fixtureEntries(listOf(initial, revised, repeated, withoutExplanation), chat = true)
 
             assertEquals(listOf("plan"), kinds(timeline))
             val card = timeline.single().plan!!

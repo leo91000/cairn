@@ -461,8 +461,6 @@ fn publications(containers: &[Value]) -> Result<HashMap<String, Vec<Publication>
                 });
             }
         }
-        published.sort();
-        published.dedup();
         if !published.is_empty() {
             desired.insert(id.into(), published);
         }
@@ -512,16 +510,11 @@ impl State {
             .map_err(Error::internal)?
             .error_for_status()
             .map_err(Error::internal)?;
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(Error::internal)? {
-            if bytes.len() + chunk.len() > 1_000_000 {
-                return Err(Error::unavailable(
-                    "Managed Docker container inventory exceeds its limit.",
-                ));
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        let containers: Vec<Value> = serde_json::from_slice(&bytes)?;
+        let containers = super::super::lifecycle::decode_inventory(
+            &mut response,
+            "Managed Docker container inventory exceeds its limit.",
+        )
+        .await?;
         let desired = publications(&containers)?
             .into_values()
             .flatten()
@@ -710,6 +703,21 @@ mod tests {
         server.abort();
     }
 
+    fn serve_inventory(
+        path: &Path,
+        inventory: Arc<Mutex<Vec<Value>>>,
+    ) -> tokio::task::JoinHandle<std::io::Result<()>> {
+        let listener = tokio::net::UnixListener::bind(path).unwrap();
+        let router = axum::Router::new().route(
+            "/containers/json",
+            axum::routing::get(move || {
+                let inventory = inventory.clone();
+                async move { Json(inventory.lock().await.clone()) }
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, router).await })
+    }
+
     async fn recover_lost_mutation_reply(operation: &'static str) {
         crate::tls::install_provider();
         let root = tempfile::tempdir().unwrap();
@@ -720,18 +728,7 @@ mod tests {
             "State": "running",
             "Ports": [{ "IP": "127.0.0.1", "PublicPort": 12345, "Type": "tcp" }],
         })]));
-        let listener = tokio::net::UnixListener::bind(&docker_path).unwrap();
-        let router = axum::Router::new().route(
-            "/containers/json",
-            axum::routing::get({
-                let inventory = inventory.clone();
-                move || {
-                    let inventory = inventory.clone();
-                    async move { Json(inventory.lock().await.clone()) }
-                }
-            }),
-        );
-        let docker = tokio::spawn(async move { axum::serve(listener, router).await });
+        let docker = serve_inventory(&docker_path, inventory.clone());
         let listener = tokio::net::UnixListener::bind(&api_path).unwrap();
         let rules = Arc::new(Mutex::new(std::collections::BTreeMap::new()));
         let network = tokio::spawn({
@@ -826,18 +823,7 @@ mod tests {
             "State": "running",
             "Ports": [{ "IP": "127.0.0.2", "PublicPort": 12345, "PrivatePort": 80, "Type": "tcp" }],
         })]));
-        let listener = tokio::net::UnixListener::bind(&docker_path).unwrap();
-        let router = axum::Router::new().route(
-            "/containers/json",
-            axum::routing::get({
-                let inventory = inventory.clone();
-                move || {
-                    let inventory = inventory.clone();
-                    async move { Json(inventory.lock().await.clone()) }
-                }
-            }),
-        );
-        let docker = tokio::spawn(async move { axum::serve(listener, router).await });
+        let docker = serve_inventory(&docker_path, inventory.clone());
         let listener = tokio::net::UnixListener::bind(&api_path).unwrap();
         let history = Arc::new(Mutex::new(Vec::new()));
         let retired = Arc::new(tokio::sync::Notify::new());

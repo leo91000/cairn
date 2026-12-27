@@ -1,8 +1,6 @@
 <script setup lang="ts">
 import type { Skill, SkillFile } from '../../../../packages/contracts/contracts'
 import type { SkillFileContent } from '../../../../packages/contracts/generated/typescript/SkillFileContent'
-import type { IconName } from '../icons'
-import type { SkillFileKind } from '../skill-bundle'
 import {
   computed,
   nextTick,
@@ -10,7 +8,6 @@ import {
   ref,
   watch,
 } from 'vue'
-import { exportSkillArchive } from '../../../../packages/contracts/generated/exportSkillArchive'
 import { readSkillBundle } from '../../../../packages/contracts/generated/readSkillBundle'
 import { readSkillFile } from '../../../../packages/contracts/generated/readSkillFile'
 import {
@@ -24,13 +21,8 @@ import {
 import {
   ArrowLeft,
   ArrowUpRight,
-  BookOpen,
   Download,
   Eye,
-  FileBox,
-  FileImage,
-  FileTerminal,
-  FileText,
   Import,
   MoreHorizontal,
   Pencil,
@@ -45,18 +37,17 @@ import {
 } from '../navigation-focus'
 import {
   dirname,
-  downloadArchive,
   formatBytes,
   imageType,
   isMarkdown,
   joinPath,
   manifestParts,
   plural,
-  saveBytes,
   shortVersion,
   skillFileKind,
   skillManifest,
 } from '../skill-bundle'
+import { downloadSkillArchive, skillFileIcons } from '../skill-ui'
 import { agentsWithSkill, skillPlace } from '../skills'
 import { iconButton } from '../ui'
 import ActivityCode from './ActivityCode.vue'
@@ -131,14 +122,6 @@ const summary = computed(() => {
   return names.length > 3 ? `${names.slice(0, 2).join(', ')} and ${names.length - 2} more have it` : `${names.join(', ')} ${names.length === 1 ? 'has' : 'have'} it`
 })
 
-const kindIcons: Record<SkillFileKind, IconName> = {
-  manifest: BookOpen,
-  markdown: FileText,
-  script: FileTerminal,
-  image: FileImage,
-  text: FileText,
-  binary: FileBox,
-}
 const shownLimit = 24
 const all = computed(() => files.value ?? [])
 const listed = computed(() => everyFile.value ? all.value : all.value.filter((file, index) => index < shownLimit || file.path === selected.value))
@@ -469,14 +452,7 @@ async function download() {
   // The menu that asked for it is closed.
   notify(`Preparing ${props.skill.name}.zip…`)
   try {
-    const archive = await downloadArchive(async (offset, revision) => exportSkillArchive(api, {
-      scope: props.skill.scope,
-      name: props.skill.name,
-      offset,
-      revision,
-    }))
-    saveBytes(archive.bytes, archive.filename, 'application/zip')
-    notify(`Downloaded ${archive.filename}`)
+    await downloadSkillArchive(props.skill.scope, props.skill.name)
   }
   catch (e) {
     notify(e instanceof ApiError && e.status === 409 ? 'The skill changed during the download. Try again.' : `The download failed. ${(e as Error).message}`)
@@ -611,7 +587,7 @@ const tag = 'inline-flex min-h-7 max-w-full items-center gap-1.5 rounded-[9px] b
           :data-file="item.path"
           @click="choose(item.path)"
         >
-          <Icon :name="kindIcons[skillFileKind(item)]" :size="15" class="shrink-0" />
+          <Icon :name="skillFileIcons[skillFileKind(item)]" :size="15" class="shrink-0" />
           <span class="truncate">{{ item.path }}</span>
         </button>
         <button

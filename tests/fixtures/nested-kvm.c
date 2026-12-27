@@ -17,9 +17,16 @@ static void require(int ok, const char *operation) {
     }
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    int retained = argc == 2 && strcmp(argv[1], "--retained") == 0;
+    if (argc != 1 && !retained) {
+        fprintf(stderr, "Usage: %s [--retained]\n", argv[0]);
+        return 1;
+    }
+
     require(getuid() == 1000, "probe must run as the agent");
-    alarm(10);
+    if (!retained)
+        alarm(10);
     int kvm = open("/dev/kvm", O_RDWR | O_CLOEXEC);
     require(kvm >= 0, "open guest /dev/kvm");
     require(ioctl(kvm, KVM_GET_API_VERSION, 0) == 12, "KVM API version");
@@ -29,8 +36,13 @@ int main(void) {
     unsigned char *memory = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
                                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     require(memory != MAP_FAILED, "allocate guest memory");
-    // 16-bit real mode: mov ax, 42; hlt.
-    memcpy(memory, "\xb8\x2a\x00\xf4", 4);
+    if (retained) {
+        // mov ax,42; increment ax; emit it through port 0x23; repeat forever.
+        memcpy(memory, "\xb8\x2a\x00\x40\xe7\x23\xeb\xfb", 8);
+    } else {
+        // 16-bit real mode: mov ax, 42; hlt.
+        memcpy(memory, "\xb8\x2a\x00\xf4", 4);
+    }
     struct kvm_userspace_memory_region region = {
         .slot = 0, .guest_phys_addr = 0x1000, .memory_size = 4096,
         .userspace_addr = (unsigned long)memory,
@@ -49,11 +61,24 @@ int main(void) {
     require(ioctl(cpu, KVM_SET_SREGS, &special) == 0, "set segment registers");
     struct kvm_regs registers = {.rip = 0x1000, .rflags = 2};
     require(ioctl(cpu, KVM_SET_REGS, &registers) == 0, "set registers");
-    int result;
-    do {
-        result = ioctl(cpu, KVM_RUN, 0);
-    } while (result < 0 && errno == EINTR);
-    require(result == 0, "execute nested guest");
+    unsigned long long expected = 43;
+    for (;;) {
+        int result;
+        do {
+            result = ioctl(cpu, KVM_RUN, 0);
+        } while (result < 0 && errno == EINTR);
+        require(result == 0, "execute nested guest");
+        if (!retained)
+            break;
+
+        require(run->exit_reason == KVM_EXIT_IO, "nested guest must emit its counter");
+        require(ioctl(cpu, KVM_GET_REGS, &registers) == 0, "read retained counter");
+        require(registers.rax == expected++, "nested register state must advance once");
+        printf("nested-live pid=%d value=%llu\n", getpid(), registers.rax);
+        fflush(stdout);
+        usleep(100000);
+    }
+
     if (run->exit_reason != KVM_EXIT_HLT) {
         fprintf(stderr, "Unexpected nested guest exit: %u\n", run->exit_reason);
         return 1;

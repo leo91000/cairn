@@ -57,6 +57,14 @@ it('reveals existing focus when the scroll pane resizes and removes the viewport
   })
 
   const frame = vi.fn<(reveal: () => void) => number>(() => 1)
+
+  function runFrame() {
+    expect(frame).toHaveBeenCalledOnce()
+    const [reveal] = frame.mock.lastCall!
+    frame.mockClear()
+    reveal()
+  }
+
   vi.stubGlobal('requestAnimationFrame', frame)
   vi.stubGlobal('cancelAnimationFrame', vi.fn())
   vi.stubGlobal('document', { activeElement: field })
@@ -73,39 +81,38 @@ it('reveals existing focus when the scroll pane resizes and removes the viewport
 
     const resize = await observed.promise
     resize([], {} as ResizeObserver)
-    frame.mock.lastCall![0]()
+    runFrame()
     expect(scroller.scrollTop).toBe(0)
 
     paneBottom = 500
     footerTop = 423
     resize([], {} as ResizeObserver)
-    frame.mock.lastCall![0]()
+    runFrame()
     expect(scroller.scrollTop).toBe(64)
 
     scroller.scrollTop = 0
     const pointer = (type: string) => Object.assign(new Event(type), { pointerId: 7 })
     scroller.dispatchEvent(pointer('pointerdown'))
     scroller.dispatchEvent(new Event('focusin'))
-    frame.mock.lastCall![0]()
+    runFrame()
     expect(scroller.scrollTop).toBe(0)
 
     resize([], {} as ResizeObserver)
-    frame.mock.lastCall![0]()
+    runFrame()
     expect(scroller.scrollTop).toBe(0)
 
     viewport.dispatchEvent(pointer('pointerup'))
     scroller.dispatchEvent(new Event('focusin'))
-    frame.mock.lastCall![0]()
+    runFrame()
     expect(scroller.scrollTop).toBe(64)
 
     scroller.scrollTop = 0
     scroller.dispatchEvent(pointer('pointerdown'))
     viewport.dispatchEvent(pointer('pointercancel'))
     scroller.dispatchEvent(new Event('focusin'))
-    frame.mock.lastCall![0]()
+    runFrame()
     expect(scroller.scrollTop).toBe(64)
 
-    frame.mockClear()
     viewport.dispatchEvent(new Event('resize'))
     expect(frame).toHaveBeenCalledOnce()
   }

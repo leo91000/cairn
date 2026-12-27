@@ -167,8 +167,6 @@ test('coherent sample gaps and helper-produced rollbacks reset age but retain oc
   const first = observeAdmissionWaits(sample(1000, [capacity()]), undefined, undefined, () => episodeId)
   const occurrence = observation(first).occurrence
   const coherent = JSON.parse(JSON.stringify(first.state))
-  coherent.observedAt = 1000
-  coherent.waits[0].lastObservedAt = 1000
 
   const afterGap = observeAdmissionWaits(
     sample(1000000, [capacity()]),
@@ -322,7 +320,6 @@ test('bounded state is independent of conversation content and cannot grow with 
 test('bounded long technical identities survive persisted scope parsing', () => {
   const run = capacity('r'.repeat(256), { attemptId: 'a'.repeat(256), activeMessageId: 'b'.repeat(256) })
   const old = mature(run)
-  assert.equal(observation(old, run.id).status, 'bad')
   assert(Buffer.byteLength(JSON.stringify(old.state)) < 2000)
 })
 

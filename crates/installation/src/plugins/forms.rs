@@ -99,11 +99,7 @@ async fn run(
     );
     let management = draft.management.clone();
     let draft = Arc::new(draft);
-    let scope = Scope::Draft(Box::new(connection), draft.clone());
-    let scope = match management {
-        Some(authority) => Scope::Managed(Box::new(scope), authority),
-        None => scope,
-    };
+    let scope = Scope::Draft(Box::new(connection), draft.clone()).with_management(management);
     let result = scope::invoke(s, package, "form", payload, &scope).await?;
     s.store.read(move |db| draft.authorize(db)).await?;
     validate_form_result(&package.manifest, &result).map_err(Error::bad_gateway)?;
@@ -151,24 +147,22 @@ pub(crate) async fn form_managed(
         .map(|shared| shared.source.clone())
         .into_iter()
         .collect::<Vec<_>>();
-    let requested_instance = command.instance.map(|id| id.to_string());
-    let instance = match requested_instance.as_deref() {
-        Some(id) => {
-            let current = connections::get(s, plugin_id, id).await?;
-            if command
-                .revision
-                .as_ref()
-                .is_some_and(|revision| *revision != current.revision)
-            {
-                return Err(Error::conflict(
-                    "This instance changed. Reload it before checking the form.",
-                ));
-            }
-            prepared.push(current);
-            Some(id.to_owned())
+    let instance = command.instance.map(|id| id.to_string());
+    if let Some(id) = instance.as_deref() {
+        let current = connections::get(s, plugin_id, id).await?;
+        if command
+            .revision
+            .as_ref()
+            .is_some_and(|revision| *revision != current.revision)
+        {
+            return Err(Error::conflict(
+                "This instance changed. Reload it before checking the form.",
+            ));
         }
-        None => None,
-    };
+        prepared.push(current);
+    }
+
+    let settings = values(manifest, &settings_input);
     let signed_in = match command
         .credential_flow
         .as_deref()
@@ -180,7 +174,7 @@ pub(crate) async fn form_managed(
                 plugin_id,
                 flow,
                 instance.as_deref(),
-                &values(manifest, &settings_input),
+                &settings,
                 false,
             )
             .await?,
@@ -230,7 +224,6 @@ pub(crate) async fn form_managed(
     let changed = command.changed.as_deref().filter(|key| {
         *key == "credential" || manifest.settings.iter().any(|field| field["key"] == *key)
     });
-    let settings = values(manifest, &settings_input);
     let result = run(
         s,
         &package,

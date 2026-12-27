@@ -91,8 +91,6 @@ impl NativeHistory {
     }
 }
 
-/// Restart state persisted once in `run_checkpoints`, serialized from this type.
-///
 /// Unconverted chat/node boundaries still serialize these named fields. Nullable
 /// assignments retain null versus absent; no untyped decision fields round-trip.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -615,20 +613,17 @@ impl RunCheckpoint {
         {
             return false;
         }
-        let observation =
-            self.controller_observation
-                .get_or_insert_with(|| ControllerObservation {
-                    attempt: attempt.to_owned(),
-                    requests: 0,
-                    in_flight: false,
-                });
+
+        let fresh = || ControllerObservation {
+            attempt: attempt.to_owned(),
+            requests: 0,
+            in_flight: false,
+        };
+        let observation = self.controller_observation.get_or_insert_with(fresh);
         if observation.attempt != attempt {
-            *observation = ControllerObservation {
-                attempt: attempt.to_owned(),
-                requests: 0,
-                in_flight: false,
-            };
+            *observation = fresh();
         }
+
         if observation.requests >= 3 || observation.in_flight {
             return false;
         }
@@ -2259,7 +2254,6 @@ impl RunCheckpoint {
         Ok(())
     }
 
-    /// The prepared execution, when the workspace has been prepared.
     pub fn prepared(&self) -> Option<&Value> {
         self.prepared.as_ref()?.as_ref().filter(|p| p.is_object())
     }
@@ -2326,7 +2320,6 @@ impl RunCheckpoint {
                 && self.runner_id() == Some(attempt)
                 && self.completed()
                 && self.process().is_none()
-                && self.output_error().is_none()
                 && !self.provider_failed()
                 && self.finalization_failure_attempt.as_deref() != Some(attempt)
         })
@@ -2669,7 +2662,6 @@ impl Checkpoint {
     ) -> Result<T> {
         let mut state = self.state.lock().await;
         let expected = state.clone();
-        let fallback = expected.clone();
         let id = self.id.clone();
         let (deadline, observation) = self.budget_snapshot();
         let (saved, value) = self
@@ -2683,12 +2675,15 @@ impl Checkpoint {
                         "Execution checkpoint disappeared during settlement.",
                     ));
                 }
-                let mut saved = current.unwrap_or(fallback);
-                if !crate::recovery::same_execution(Some(&saved), Some(&expected)) {
+                if current.is_some()
+                    && !crate::recovery::same_execution(current.as_ref(), Some(&expected))
+                {
                     return Err(crate::error::Error::conflict(
                         "Execution attempt changed during settlement.",
                     ));
                 }
+
+                let mut saved = current.unwrap_or(expected);
                 spend_budget(&mut saved, deadline);
                 saved.administrative_pause_observation = Some(observation);
                 let value = decision(&mut saved, db)?;
@@ -2857,7 +2852,9 @@ impl Checkpoint {
         };
         let id = self.id.clone();
         let expected_progress = state.progress.clone();
-        let published_progress = publish_progress.then(|| progress.clone()).flatten();
+        let published_progress = (publish_progress && saved.is_none())
+            .then(|| progress.clone())
+            .flatten();
         let saved = self
             .store
             .transaction(move |db| {
@@ -3135,19 +3132,20 @@ mod tests {
         assert_eq!(restored.deadline(), Some(expiry));
     }
 
-    #[tokio::test]
-    async fn checkpoint_budget_includes_time_waiting_for_the_store() {
+    async fn checkpoint_store(run: Value) -> (tempfile::TempDir, Store) {
         let root = tempfile::tempdir().unwrap();
         let store = Store::open(root.path()).unwrap();
         store
-            .transaction(|db| {
-                db.add_run_fixture(
-                    &json!({ "id": "deadline-fixture", "taskId": "deadline", "status": "running" }),
-                )?;
-                Ok(())
-            })
+            .transaction(move |db| db.add_run_fixture(&run))
             .await
             .unwrap();
+        (root, store)
+    }
+
+    #[tokio::test]
+    async fn checkpoint_budget_includes_time_waiting_for_the_store() {
+        let (_root, store) =
+            checkpoint_store(json!({ "chatId": "deadline-fixture", "status": "running" })).await;
         let checkpoint = std::sync::Arc::new(Checkpoint::new(
             store.clone(),
             "deadline-fixture".into(),
@@ -3203,17 +3201,8 @@ mod tests {
 
     #[tokio::test]
     async fn pause_credit_is_monotonic_per_attempt_and_survives_checkpoint_recovery() {
-        let root = tempfile::tempdir().unwrap();
-        let store = Store::open(root.path()).unwrap();
-        store
-            .transaction(|db| {
-                db.add_run_fixture(
-                    &json!({ "id": "budget-fixture", "taskId": "budget", "status": "running" }),
-                )?;
-                Ok(())
-            })
-            .await
-            .unwrap();
+        let (_root, store) =
+            checkpoint_store(json!({ "chatId": "budget-fixture", "status": "running" })).await;
         let checkpoint = Checkpoint::new(
             store.clone(),
             "budget-fixture".into(),
@@ -3248,17 +3237,8 @@ mod tests {
 
     #[tokio::test]
     async fn paid_admission_is_bound_to_one_candidate_without_authorizing_an_uncertain_start() {
-        let root = tempfile::tempdir().unwrap();
-        let store = Store::open(root.path()).unwrap();
-        store
-            .transaction(|db| {
-                db.add_run_fixture(
-                    &json!({ "id": "paid-binding", "taskId": "task", "status": "running" }),
-                )?;
-                Ok(())
-            })
-            .await
-            .unwrap();
+        let (_root, store) =
+            checkpoint_store(json!({ "chatId": "paid-binding", "status": "running" })).await;
         let mut state = store.run_state("paid-binding").await.unwrap();
         let cause = crate::run_retry::Cause::classify(
             &json!({ "code": "server_overloaded", "message": "busy" }),
@@ -3304,17 +3284,8 @@ mod tests {
 
     #[tokio::test]
     async fn admitting_a_replacement_detaches_the_old_retained_environment() {
-        let root = tempfile::tempdir().unwrap();
-        let store = Store::open(root.path()).unwrap();
-        store
-            .transaction(|db| {
-                db.add_run_fixture(
-                    &json!({ "id": "replacement", "taskId": "task", "status": "running" }),
-                )?;
-                Ok(())
-            })
-            .await
-            .unwrap();
+        let (_root, store) =
+            checkpoint_store(json!({ "chatId": "replacement", "status": "running" })).await;
         let state = store.run_state("replacement").await.unwrap();
         let mut saved = RunCheckpoint::from_value(json!({
             "runnerId": "old",
@@ -3336,17 +3307,8 @@ mod tests {
 
     #[tokio::test]
     async fn decision_persists_the_pause_counter_that_extended_its_budget() {
-        let root = tempfile::tempdir().unwrap();
-        let store = Store::open(root.path()).unwrap();
-        store
-            .transaction(|db| {
-                db.add_run_fixture(
-                    &json!({ "id": "pause-decision", "taskId": "pause", "status": "running" }),
-                )?;
-                Ok(())
-            })
-            .await
-            .unwrap();
+        let (_root, store) =
+            checkpoint_store(json!({ "chatId": "pause-decision", "status": "running" })).await;
         let checkpoint = Checkpoint::new(
             store.clone(),
             "pause-decision".into(),
@@ -3374,12 +3336,13 @@ mod tests {
 
     #[tokio::test]
     async fn no_op_run_transition_keeps_checkpoint_evidence_events_and_node_ownership() {
-        let root = tempfile::tempdir().unwrap();
-        let store = Store::open(root.path()).unwrap();
-        store.transaction(|db| {
-            db.add_run_fixture(&json!({ "id": "ownership", "taskId": "task", "status": "queued", "recoveryPending": true, "nodeId": "node-a" }))?;
-            Ok(())
-        }).await.unwrap();
+        let (_root, store) = checkpoint_store(json!({
+            "chatId": "ownership",
+            "status": "queued",
+            "recoveryPending": true,
+            "nodeId": "node-a",
+        }))
+        .await;
         let saved = RunCheckpoint::from_value(json!({
             "prepared": { "backend": "native", "isolated": true },
             "runnerId": "attempt-a", "nodeId": "node-a", "remainingMs": null,
@@ -3467,15 +3430,7 @@ mod tests {
 
     #[tokio::test]
     async fn launcher_publication_rolls_back_checkpoint_state_and_event_together() {
-        let root = tempfile::tempdir().unwrap();
-        let store = Store::open(root.path()).unwrap();
-        store
-            .transaction(|db| {
-                db.add_run_fixture(&json!({ "id": "run", "taskId": "task", "status": "queued" }))?;
-                Ok(())
-            })
-            .await
-            .unwrap();
+        let (_root, store) = checkpoint_store(json!({ "chatId": "run", "status": "queued" })).await;
         let mut saved = RunCheckpoint::fresh(None);
         saved.capacity_retry_at = Some(123);
         saved.store(&store, "run").await.unwrap();

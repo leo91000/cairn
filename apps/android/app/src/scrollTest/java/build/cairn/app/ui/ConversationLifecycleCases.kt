@@ -160,49 +160,13 @@ abstract class ConversationLifecycleCases {
                                 path == "/api/installations/fixture/api/agents" ->
                                     wireJson.encodeToString(
                                         build.cairn.contracts.ListAgentsOutput(
-                                            listOf(
-                                                Agent(
-                                                    exclusiveNodes = emptyList(),
-                                                    plugins = emptyList(),
-                                                    revision = "",
-                                                    createdAt = 0,
-                                                    access =
-                                                        AccessPolicy(
-                                                            mcpTools =
-                                                                build.cairn.contracts.McpTools(
-                                                                    emptyMap()
-                                                                ),
-                                                            projects = null,
-                                                            skills = null,
-                                                            mcps = null,
-                                                        ),
-                                                    id = MAIN_AGENT_ID,
-                                                    name = "Agent principal",
-                                                )
-                                            )
+                                            listOf(mainAgentFixture("Agent principal"))
                                         )
                                     )
                                 path == "/api/installations/fixture/api/overview" ->
                                     installationOverviewFixture()
                                 path.endsWith("/models") -> """{"connected":true,"models":[]}"""
-                                else ->
-                                    if (
-                                        request.requestUrl
-                                            ?.encodedPath
-                                            ?.endsWith("/api/projects") == true
-                                    )
-                                        """{"projects":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/agents") ==
-                                            true
-                                    )
-                                        """{"agents":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
-                                            true
-                                    )
-                                        """{"mcps":[]}"""
-                                    else "[]"
+                                else -> emptyCollectionBody(request.requestUrl?.encodedPath)
                             }
                         return MockResponse().setBody(body)
                     }
@@ -211,7 +175,7 @@ abstract class ConversationLifecycleCases {
             val vm =
                 CairnViewModel(
                     ApplicationProvider.getApplicationContext<Application>(),
-                    LifecycleVault(),
+                    MemoryVault(),
                     beaconOrigin = "",
                 )
             compose.setContent {
@@ -361,15 +325,5 @@ abstract class ConversationLifecycleCases {
             if (fromFil) compose.onNodeWithTag("fil").assertIsDisplayed()
             vm.api.closeStreams()
         }
-    }
-}
-
-private class LifecycleVault : SessionVault {
-    private val values = mutableMapOf<String, String>()
-
-    override fun read(origin: String) = values[origin]
-
-    override fun write(origin: String, cookie: String?) {
-        if (cookie == null) values.remove(origin) else values[origin] = cookie
     }
 }

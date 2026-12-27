@@ -52,6 +52,16 @@ internal data class ChoiceItem(
     val missing: Boolean = false,
 )
 
+private const val MAX_ACCESS_SELECTION = 100
+
+@Composable
+private fun choiceQuery(label: String, count: Int): String {
+    if (count < 8) return ""
+    var query by rememberSaveable { mutableStateOf("") }
+    SearchField(label, query) { query = it }
+    return query.trim()
+}
+
 /**
  * The « Choisir » list: search from 8 items, « Sélectionnés » / « Indisponibles » filters, a count,
  * « Tout sélectionner (filtrés) » / « Effacer », and a « Retirer » action for missing targets.
@@ -64,10 +74,13 @@ internal fun ChooseList(
     change: (List<String>) -> Unit,
     extra: @Composable (ChoiceItem, Boolean) -> Unit = { _, _ -> },
 ) {
-    var query by rememberSaveable { mutableStateOf("") }
+    val query = choiceQuery(search, items.size)
     var onlySelected by rememberSaveable { mutableStateOf(false) }
-    var onlyUnavailable by rememberSaveable { mutableStateOf(false) }
-    if (items.size >= 8) SearchField(search, query) { query = it }
+    val onlyUnavailable =
+        if (items.any { it.unavailable != null || it.missing })
+            rememberSaveable { mutableStateOf(false) }
+        else null
+
     if (items.isNotEmpty())
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             FilterChip(
@@ -75,18 +88,24 @@ internal fun ChooseList(
                 { onlySelected = !onlySelected },
                 label = { Text("Sélectionnés") },
             )
-            if (items.any { it.unavailable != null || it.missing })
+            if (onlyUnavailable != null)
                 FilterChip(
-                    onlyUnavailable,
-                    { onlyUnavailable = !onlyUnavailable },
+                    onlyUnavailable.value,
+                    { onlyUnavailable.value = !onlyUnavailable.value },
                     label = { Text("Indisponibles") },
                 )
         }
     val filtered = items.filter {
-        (query.isBlank() || "${it.label} ${it.detail}".contains(query.trim(), true)) &&
+        (query.isEmpty() || "${it.label} ${it.detail}".contains(query, true)) &&
             (!onlySelected || it.id in selected) &&
-            (!onlyUnavailable || it.unavailable != null || it.missing)
+            (onlyUnavailable?.value != true || it.unavailable != null || it.missing)
     }
+    val allFiltered =
+        (selected + filtered.filter { !it.missing && it.unavailable == null }.map { it.id })
+            .distinct()
+    val atLimit = selected.size >= MAX_ACCESS_SELECTION
+    val bulkExceedsLimit = allFiltered.size > MAX_ACCESS_SELECTION
+
     // Wraps at narrow widths instead of squeezing the count.
     FlowRow(
         Modifier.fillMaxWidth(),
@@ -100,14 +119,8 @@ internal fun ChooseList(
         )
         Spacer(Modifier.weight(1f))
         TextButton(
-            onClick = {
-                change(
-                    (selected +
-                            filtered.filter { !it.missing && it.unavailable == null }.map { it.id })
-                        .distinct()
-                )
-            },
-            enabled = filtered.isNotEmpty(),
+            onClick = { change(allFiltered) },
+            enabled = filtered.isNotEmpty() && !bulkExceedsLimit,
         ) {
             Text("Tout sélectionner (filtrés)")
         }
@@ -118,10 +131,15 @@ internal fun ChooseList(
             Text("Effacer")
         }
     }
+    if (atLimit || bulkExceedsLimit)
+        Note(
+            "Sélection limitée à $MAX_ACCESS_SELECTION éléments. Affinez la recherche ou retirez des éléments."
+        )
     if (items.isEmpty()) Note("Rien à choisir pour l’instant.")
     else if (filtered.isEmpty()) Note("Aucun résultat.")
     filtered.forEach { item ->
         val checked = item.id in selected
+        val enabled = checked || !atLimit
         Column {
             Row(
                 Modifier.fillMaxWidth()
@@ -129,14 +147,18 @@ internal fun ChooseList(
                     .then(
                         if (item.missing) Modifier
                         else
-                            Modifier.toggleable(value = checked, role = Role.Checkbox) { on ->
+                            Modifier.toggleable(
+                                value = checked,
+                                enabled = enabled,
+                                role = Role.Checkbox,
+                            ) { on ->
                                 change(if (on) selected + item.id else selected - item.id)
                             }
                     )
                     .semantics(mergeDescendants = true) {},
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                if (!item.missing) Checkbox(checked, null)
+                if (!item.missing) Checkbox(checked, null, enabled = enabled)
                 Column(Modifier.weight(1f).padding(start = 4.dp)) {
                     Text(item.label, style = MaterialTheme.typography.bodyLarge)
                     if (item.detail.isNotBlank()) Note(item.detail)
@@ -308,8 +330,7 @@ internal fun McpSection(
         change {
             it.copy(
                 // Choosing starts with no connection selected, as on the web.
-                mcps = if (all) null else it.mcps ?: emptyList(),
-                mcpTools = it.mcpTools,
+                mcps = if (all) null else it.mcps ?: emptyList()
             )
         }
     }
@@ -470,11 +491,16 @@ internal fun NodesSection(
             )
             TextButton(onClick = retry) { Text("Réessayer") }
         }
-    var query by rememberSaveable { mutableStateOf("") }
     val native = access.backend == NATIVE_BACKEND
     val automatic = access.backend == "auto"
     // Only machines of the agent's backend can run it; the current runner is a VM runner.
     val choices = agent.nodeChoices(nodes)
+    val selectionTooLarge =
+        access.nodes == null && choices.explicitNodeIds(agent.id).size > MAX_AGENT_NODES
+    val runLimit = access.nodes?.size == MAX_AGENT_NODES
+    val exclusiveLimit = agent.exclusiveNodes.size == MAX_AGENT_NODES
+    val priorityLimit = agent.nodePriorities.size == MAX_AGENT_NODES
+
     SwitchRow(
         "Choix automatique · VM ou natif",
         "",
@@ -516,12 +542,13 @@ internal fun NodesSection(
         reorder = { order -> change { it.copy(nodePriorities = order) } },
         remove = { id -> change { it.copy(nodePriorities = it.nodePriorities - id) } },
     )
+    if (priorityLimit) Note("La liste des priorités est limitée à $MAX_AGENT_NODES machines.")
     choices
         .filter { it.id !in agent.nodePriorities }
         .forEach { node ->
             TextButton(
-                enabled = editable && access.runsOn(node.id),
-                onClick = { change { it.copy(nodePriorities = it.nodePriorities + node.id) } },
+                enabled = editable && access.runsOn(node.id) && !priorityLimit,
+                onClick = { change { it.withNodePriority(node.id) } },
             ) {
                 Text("Prioriser ${node.name}")
             }
@@ -533,7 +560,7 @@ internal fun NodesSection(
         else "Toutes les machines VM, y compris futures",
         "",
         access.nodes == null,
-        enabled = editable,
+        enabled = editable && !selectionTooLarge,
         help =
             if (native || automatic)
                 "Chaque machine doit aussi activer l’exécution native et autoriser toutes les personnes qui dirigent la conversation. Une machine en mode administrateur demande votre validation sur sa fiche : l’accès à toutes les machines ne donne jamais root sans le dire."
@@ -541,6 +568,16 @@ internal fun NodesSection(
     ) { all ->
         change { it.withAllNodes(all, nodes) }
     }
+    if (selectionTooLarge)
+        Note(
+            "La sélection individuelle est limitée à $MAX_AGENT_NODES machines. Les machines actuelles dépassent cette limite."
+        )
+    if (runLimit)
+        Note(
+            "Vous avez sélectionné $MAX_AGENT_NODES machines. Retirez-en une pour en ajouter une autre."
+        )
+    if (exclusiveLimit)
+        Note("Les réservations exclusives sont limitées à $MAX_AGENT_NODES machines.")
     if (native && loaded && choices.isEmpty())
         Note(
             "Aucune machine native. Inscrivez-en une avec l’exécution native depuis Espace › Machines."
@@ -592,13 +629,15 @@ internal fun NodesSection(
             style = MaterialTheme.typography.titleSmall,
         )
     }
-    if (loaded && choices.size >= 8)
-        SearchField("Rechercher une machine ou un tag", query) { query = it }
+    val query =
+        key(access.backend) {
+            choiceQuery("Rechercher une machine ou un tag", if (loaded) choices.size else 0)
+        }
     (if (loaded) choices else emptyList())
         .filter {
-            query.isBlank() ||
+            query.isEmpty() ||
                 "${it.name} ${it.tags.joinToString(" ")} ${it.capabilities.os}"
-                    .contains(query.trim(), true)
+                    .contains(query, true)
         }
         .forEach { node ->
             val runs = access.runsOn(node.id)
@@ -644,7 +683,7 @@ internal fun NodesSection(
                         "Accès administrateur à examiner par le propriétaire"
                     else if (access.nodes == null) "Inclus dans « Toutes les machines »" else "",
                     runs,
-                    enabled = editable && access.nodes != null,
+                    enabled = editable && access.nodes != null && (runs || !runLimit),
                     power = administrator,
                     description = "Exécuter ses conversations sur ${node.name}",
                 ) { on ->
@@ -656,7 +695,7 @@ internal fun NodesSection(
                     if (runs) "Suspend les autres conversations"
                     else "Nécessite le droit d’exécuter",
                     exclusive,
-                    enabled = editable && runs,
+                    enabled = editable && runs && (exclusive || !exclusiveLimit),
                     power = true,
                     description = "Réserver ${node.name} en exclusivité",
                 ) { on ->
@@ -880,15 +919,23 @@ internal fun IdentitySection(
     saved: Agent,
     agent: Agent,
     creating: Boolean,
+    enabled: Boolean,
     update: ((Agent) -> Agent) -> Unit,
 ) {
-    Field("Nom", agent.name, { value -> update { it.copy(name = value) } })
-    Field("Description", agent.description, { value -> update { it.copy(description = value) } }, 3)
+    Field("Nom", agent.name, { value -> update { it.copy(name = value) } }, enabled = enabled)
+    Field(
+        "Description",
+        agent.description,
+        { value -> update { it.copy(description = value) } },
+        3,
+        enabled = enabled,
+    )
     Field(
         "Instructions",
         agent.instructions,
         { value -> update { it.copy(instructions = value) } },
         6,
+        enabled = enabled,
     )
     if (!creating) AgentPortraitEditor(vm, state, saved) else Note("Portrait : après la création")
 }
@@ -957,6 +1004,7 @@ internal fun EngineSection(
 @Composable
 internal fun AdvancedSection(
     timeout: String,
+    enabled: Boolean,
     mode: String = "autonomous",
     setMode: (String) -> Unit = {},
     change: (String) -> Unit,
@@ -971,25 +1019,39 @@ internal fun AdvancedSection(
                 "Autonome",
                 "L’agent programme les vérifications utiles. Vous pouvez les annuler.",
                 mode == "autonomous",
+                enabled = enabled,
             ) {
                 setMode("autonomous")
             }
-            RadioRow("Demander", "Chaque proposition attend votre confirmation.", mode == "ask") {
+            RadioRow(
+                "Demander",
+                "Chaque proposition attend votre confirmation.",
+                mode == "ask",
+                enabled = enabled,
+            ) {
                 setMode("ask")
             }
-            RadioRow("Désactivé", "Vous seul pouvez programmer une relance.", mode == "disabled") {
+            RadioRow(
+                "Désactivé",
+                "Vous seul pouvez programmer une relance.",
+                mode == "disabled",
+                enabled = enabled,
+            ) {
                 setMode("disabled")
             }
         }
     }
     Text("Durée d’exécution", style = MaterialTheme.typography.titleMedium)
     val minutes = timeout.trim().toIntOrNull()
-    Toggle("Sans limite de temps", minutes == 0) { change(if (it) "0" else "120") }
+    SwitchRow("Sans limite de temps", "", minutes == 0, enabled = enabled) {
+        change(if (it) "0" else "120")
+    }
     if (minutes != 0)
         Field(
             "Limite en minutes (1–720)",
             timeout,
             change,
+            enabled = enabled,
             keyboardOptions = InputKeyboards.Number,
             help = "Une exécution qui dépasse cette limite est arrêtée.",
         )

@@ -5,15 +5,14 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.test.core.app.ApplicationProvider
 import build.cairn.app.data.*
+import build.cairn.app.initializeSynchronousWorkManager
 import build.cairn.contracts.ChatGoal
-import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.flow.first
 import kotlinx.serialization.json.*
@@ -37,12 +36,7 @@ class GoalJourneyTest {
 
     @org.junit.Before
     fun initializeWork() {
-        androidx.work.testing.WorkManagerTestInitHelper.initializeTestWorkManager(
-            ApplicationProvider.getApplicationContext<Application>(),
-            androidx.work.Configuration.Builder()
-                .setExecutor(androidx.work.testing.SynchronousExecutor())
-                .build(),
-        )
+        initializeSynchronousWorkManager(ApplicationProvider.getApplicationContext<Application>())
     }
 
     @org.junit.After
@@ -100,7 +94,7 @@ class GoalJourneyTest {
                     }
             }
             try {
-                waitText("Objectif bloqué")
+                compose.waitForJourneyText("Objectif bloqué")
                 compose
                     .onNode(
                         hasText("Publier la version") and hasAnyAncestor(hasTestTag("goal-bar"))
@@ -108,7 +102,7 @@ class GoalJourneyTest {
                     .performClick()
                 compose.onNodeWithText("Il manque une clé").assertExists()
                 compose.onNodeWithText("3 tours automatiques sur 50").assertExists()
-                screenshot("goal-bar")
+                compose.screenshot("goal-bar", settle = true)
 
                 compose.onNodeWithContentDescription("Reprendre l’objectif").performClick()
                 assertEquals("resume", waitCall("goal", 1)["action"]?.jsonPrimitive?.content)
@@ -152,37 +146,8 @@ class GoalJourneyTest {
         return calls.last { it.first == endpoint }.second
     }
 
-    private fun waitText(text: String) {
-        compose.waitUntil(10000) {
-            compose.onAllNodesWithText(text).fetchSemanticsNodes().isNotEmpty()
-        }
-    }
-
-    private fun screenshot(name: String) {
-        val dir = System.getProperty("cairn.screenshots.dir") ?: return
-        File(dir).mkdirs()
-        compose.onRoot().captureToImage().asAndroidBitmap().let { bitmap ->
-            File(dir, "$name.png").outputStream().use {
-                bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
-            }
-        }
-    }
-
     private fun json(value: String) =
         MockResponse().setHeader("Content-Type", "application/json").setBody(value)
-
-    private fun stream(state: LiveState, events: List<ChatEvent> = emptyList()): MockResponse {
-        val body =
-            "event: batch\nid: ${events.lastOrNull()?.id ?: 0}\ndata: ${wireJson.encodeToString(timelineBatch(events, state, false, false))}\n\n"
-        return MockResponse()
-            .setHeader("Content-Type", "text/event-stream")
-            .setBody(body + ": keepalive\n\n")
-            .throttleBody(
-                body.toByteArray().size.toLong(),
-                1,
-                java.util.concurrent.TimeUnit.SECONDS,
-            )
-    }
 
     private fun dispatcher(chat: Chat) =
         object : Dispatcher() {
@@ -219,9 +184,12 @@ class GoalJourneyTest {
                     "$api/mcps" -> json("""{"mcps":[]}""")
                     "$api/overview" -> json(installationOverviewFixture())
                     "$api/chats/$chatId" -> json(wireJson.encodeToString(chat))
-                    "$api/chats/stream" -> stream(LiveState(chats = listOf(chat)))
+                    "$api/chats/stream" -> journeyTimelineStream(LiveState(chats = listOf(chat)))
                     "$api/chats/$chatId/stream" ->
-                        stream(LiveState(chat = chat, execution = chat.execution), events)
+                        journeyTimelineStream(
+                            LiveState(chat = chat, execution = chat.execution),
+                            events,
+                        )
                     else -> json("""{"error":"Unknown fixture"}""").setResponseCode(404)
                 }
             }
@@ -237,20 +205,17 @@ class GoalJourneyTest {
             )
         )
 
-    private val agent =
-        Agent(
-            exclusiveNodes = emptyList(),
-            plugins = emptyList(),
-            revision = "",
-            createdAt = 0,
-            access =
-                AccessPolicy(
-                    mcpTools = build.cairn.contracts.McpTools(emptyMap()),
-                    projects = null,
-                    skills = null,
-                    mcps = null,
-                ),
-            id = MAIN_AGENT_ID,
-            name = "Cairn",
-        )
+    private val agent = mainAgentFixture("Cairn")
+}
+
+internal fun journeyTimelineStream(
+    state: LiveState,
+    events: List<ChatEvent> = emptyList(),
+): MockResponse {
+    val batch = wireJson.encodeToString(timelineBatch(events, state, false, false))
+    val body = "event: batch\nid: ${events.lastOrNull()?.id ?: 0}\ndata: $batch\n\n"
+    return MockResponse()
+        .setHeader("Content-Type", "text/event-stream")
+        .setBody(body + ": keepalive\n\n")
+        .throttleBody(body.toByteArray().size.toLong(), 1, java.util.concurrent.TimeUnit.SECONDS)
 }

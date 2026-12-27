@@ -86,18 +86,17 @@ while true; do sleep 1; done
 
 
 def trial(root, data, maintenance, args):
-    images = []
-    for index in range(1):
-        image = root / f"data-{maintenance}-{index}.ext4"
-        run("truncate", "-s", "64M", image)
-        run("/usr/sbin/mkfs.ext4", "-q", "-F", "-d", data, image)
-        images.append(image)
-    allocated_before = sum(image.stat().st_blocks * 512 for image in images)
-    drives = [{"drive_id": "root", "path_on_host": str(root / "root.ext4"), "is_root_device": True, "is_read_only": True}]
-    for index, image in enumerate(images):
-        drives.append({"drive_id": f"data{index}", "path_on_host": str(image), "is_root_device": False, "is_read_only": False, "io_engine": "Async", "discard": True})
-    # The reference also has a read-only placeholder so device numbers match.
-    drives.append({"drive_id": "control", "path_on_host": str(root / "control.squashfs"), "is_root_device": False, "is_read_only": True})
+    image = root / f"data-{maintenance}-0.ext4"
+    run("truncate", "-s", "64M", image)
+    run("/usr/sbin/mkfs.ext4", "-q", "-F", "-d", data, image)
+    allocated_before = image.stat().st_blocks * 512
+
+    drives = [
+        {"drive_id": "root", "path_on_host": str(root / "root.ext4"), "is_root_device": True, "is_read_only": True},
+        {"drive_id": "data0", "path_on_host": str(image), "is_root_device": False, "is_read_only": False, "io_engine": "Async", "discard": True},
+        # The reference also has a read-only placeholder so device numbers match.
+        {"drive_id": "control", "path_on_host": str(root / "control.squashfs"), "is_root_device": False, "is_read_only": True},
+    ]
     device = "/dev/vdc"
     boot = "console=ttyS0 loglevel=5 i8042.nokbd i8042.noaux reboot=k panic=1 pci=off root=/dev/vda ro "
     if maintenance:
@@ -140,10 +139,10 @@ def trial(root, data, maintenance, args):
             assert ready_ms is not None, text[-5000:]
             if maintenance:
                 assert completed == expected and "CAIRN_LIVE_DATA_VERIFIED" in text, text[-5000:]
-            allocated_after = sum(image.stat().st_blocks * 512 for image in images)
+            allocated_after = image.stat().st_blocks * 512
             reclaimed = allocated_before - allocated_after
             if maintenance:
-                assert reclaimed >= 7 * 1024 * 1024 * len(images), (allocated_before, allocated_after)
+                assert reclaimed >= 7 * 1024 * 1024, (allocated_before, allocated_after)
             return {"maintenance": maintenance, "readyMs": ready_ms, "allocatedBefore": allocated_before, "allocatedAfter": allocated_after, "reclaimedBytes": reclaimed, "liveDataVerified": bool(maintenance), "trimEvents": events}
         finally:
             if process.poll() is None:

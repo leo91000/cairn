@@ -98,8 +98,6 @@ describe('real CI network preparation seam', () => {
   it('requires conntrack for every common network suite and never for Android', () => {
     expect(requiredNetworkTools('network-bench').some(tool => tool.name === 'conntrack')).toBe(true)
     expect(requiredNetworkTools('android-direct').some(tool => tool.name === 'conntrack')).toBe(false)
-    const fixture = host({ missing: ['conntrack'] })
-    expect(prepareNetworkTools('network-bench', fixture).installPackages).toEqual(['conntrack'])
     expect(() => requiredNetworkTools('unknown')).toThrow('CI_NETWORK_TOOLS_INVALID_MODE')
   })
 

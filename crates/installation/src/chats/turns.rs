@@ -4,8 +4,7 @@ pub(super) fn acknowledge(db: &Db<'_>, chat_id: &str, message_id: &str) -> Resul
     let Some(mut chat) = db.conversation(chat_id)? else {
         return Ok(());
     };
-    let chat_id = chat.id.clone();
-    let Some(mut message) = find_message(db, &chat_id, message_id)? else {
+    let Some(mut message) = find_message(db, chat_id, message_id)? else {
         return Ok(());
     };
     let settled =
@@ -16,14 +15,14 @@ pub(super) fn acknowledge(db: &Db<'_>, chat_id: &str, message_id: &str) -> Resul
     message.status = MessageStatus::Delivered;
     db.save_message(&message)?;
     db.delete(&retained_followup_key(&message.id))?;
-    crate::rules::engine::conversations::delivered_input(db, &chat_id, &chat_id, message_id)?;
+    crate::rules::engine::conversations::delivered_input(db, chat_id, chat_id, message_id)?;
     let private = db.private_answer_message(message_id)?;
     if let Some(question_id) = message.question_id.as_deref()
-        && let Some(mut question) = find_question(db, &chat_id, question_id)?
+        && let Some(mut question) = db.question(chat_id, question_id)?
     {
         question.blocking = false;
         question.status = QuestionStatus::Answered;
-        save_question(db, &question)?;
+        db.save_question(&question)?;
     }
     let text = if private {
         PRIVATE_ANSWER_TEXT
@@ -41,7 +40,7 @@ pub(super) fn acknowledge(db: &Db<'_>, chat_id: &str, message_id: &str) -> Resul
     let execution = db.0.prepare_cached(
         "SELECT json_extract(boundary,'$.chatExecution.messageId'),provider FROM conversation_executions WHERE chat_id=?",
     )?
-    .query_row([&chat_id], |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<String>>(1)?)))
+    .query_row([chat_id], |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<String>>(1)?)))
     .optional()?;
     if let Some((turn, provider)) = execution {
         if let Some(turn) = turn {
@@ -54,7 +53,7 @@ pub(super) fn acknowledge(db: &Db<'_>, chat_id: &str, message_id: &str) -> Resul
             payload["receivedBy"] = provider.label().into();
         }
     }
-    db.event(&chat_id, &EventKind::ChatUser, text, Some(&payload))?;
+    db.event(chat_id, &EventKind::ChatUser, text, Some(&payload))?;
     touch(&mut chat);
     db.save_conversation(&chat)?;
     Ok(())
@@ -186,13 +185,13 @@ fn cancel_uncertain_message(db: &Db<'_>, chat_id: &str, message: &mut Message) -
     message.status = MessageStatus::Cancelled;
     db.save_message(message)?;
     if let Some(question_id) = message.question_id.as_deref()
-        && let Some(mut question) = find_question(db, chat_id, question_id)?
+        && let Some(mut question) = db.question(chat_id, question_id)?
         && question.status == QuestionStatus::Answering
         && question.message_id.as_deref() == Some(message.id.as_str())
     {
         question.status = QuestionStatus::Cancelled;
         question.blocking = false;
-        save_question(db, &question)?;
+        db.save_question(&question)?;
     }
     Ok(())
 }
@@ -388,18 +387,18 @@ pub(crate) fn turn_held(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<bool>
 /// turn, for example when admission or the controller refused it. Once any attempt launched
 /// one, the agent may have it, whatever later attempts reported. Checkpoints saved before
 /// turns were recorded only know whether the run ever launched.
-pub(super) fn never_received(db: &Db<'_>, run: &Value) -> Result<bool> {
-    let Some(checkpoint) = RunCheckpoint::load_in(db, text(run, "chatId"))? else {
-        return Ok(run["startedAt"].is_null());
+pub(super) fn never_received(checkpoint: Option<&RunCheckpoint>, run: &Value) -> bool {
+    let Some(checkpoint) = checkpoint else {
+        return run["startedAt"].is_null();
     };
     // A launch without a chat message records an empty turn.
     let turn = run["chatExecution"]["messageId"]
         .as_str()
         .unwrap_or_default();
-    Ok(match &checkpoint.launched_turn {
+    match &checkpoint.launched_turn {
         Some(launched) => launched != turn,
         None => !checkpoint.launched(),
-    })
+    }
 }
 
 pub(super) fn unsent(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<Unsent> {
@@ -410,8 +409,10 @@ pub(super) fn unsent(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<Unsent> 
     let turn = execution["messageId"].as_str();
     let ended_at = turn_end(db, run)?;
     let mut unsent = Unsent::default();
-    let replay_refused = RunCheckpoint::antigravity_replay_refused_in(db, run)?;
     let checkpoint = RunCheckpoint::load_in(db, text(run, "chatId"))?;
+    let replay_refused = checkpoint
+        .as_ref()
+        .is_some_and(|saved| saved.antigravity_replay_refused(turn));
     let native_uncertain = checkpoint
         .as_ref()
         .is_some_and(RunCheckpoint::native_replay_refused);
@@ -426,7 +427,7 @@ pub(super) fn unsent(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<Unsent> 
                 && native_uncertain
                 && (saved.native_recovery_turn.is_some() || saved.native_history.is_some()))
     });
-    let mut received = None;
+    let received = !never_received(checkpoint.as_ref(), run);
     for message in db.conversation_messages(chat_id)? {
         let pending = matches!(
             message.status,
@@ -451,14 +452,7 @@ pub(super) fn unsent(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<Unsent> 
         }
         // The turn's own message, and steering being sent to it, reached the agent only if a
         // process launched for this turn.
-        let uncertain = if own || message.status == MessageStatus::Sending {
-            if received.is_none() {
-                received = Some(!never_received(db, run)?);
-            }
-            received == Some(true)
-        } else {
-            false
-        };
+        let uncertain = received && (own || message.status == MessageStatus::Sending);
         if (native_uncertain || wait_uncertain) && uncertain {
             // This input may have reached the provider. Keep it in the transcript,
             // but neither return it as undelivered nor queue it ahead of new input.
@@ -728,7 +722,6 @@ pub(super) fn continue_run(
         if checkpoint.launched_turn.as_deref() != Some(execution.message_id.as_str()) {
             checkpoint.launched_turn = None;
         }
-        checkpoint.controller_recoveries = None;
         db.change_run(
             run_id,
             crate::runs::RunChanges {

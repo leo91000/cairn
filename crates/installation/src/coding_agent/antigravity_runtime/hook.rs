@@ -99,11 +99,10 @@ impl Policy {
 /// The native hook configuration that runs this executable as the hook.
 pub(crate) fn hooks_config(home: &Path) -> Result<Value> {
     let executable = std::env::current_exe()?;
-    let quote = |value: &str| format!("'{}'", value.replace('\'', "'\\''"));
     let command = format!(
         "{} antigravity-hook {}",
-        quote(&executable.to_string_lossy()),
-        quote(&home.join(POLICY).to_string_lossy()),
+        super::shell_quote(&executable.to_string_lossy()),
+        super::shell_quote(&home.join(POLICY).to_string_lossy()),
     );
     Ok(json!({
         "cairn": {

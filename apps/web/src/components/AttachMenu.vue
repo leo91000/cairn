@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import type { ClassValue } from 'vue'
-import { ref } from 'vue'
 import {
   Camera,
   Images,
@@ -10,12 +9,31 @@ import {
 import Icon from './Icon.vue'
 import MenuButton from './MenuButton.vue'
 
-// The composer's ＋ button: photos, the camera (on devices that have one) or any file.
 defineProps<{ disabled?: boolean, triggerClass?: ClassValue }>()
 const emit = defineEmits<{ files: [files: File[]] }>()
-const photos = ref<HTMLInputElement>()
-const camera = ref<HTMLInputElement>()
-const files = ref<HTMLInputElement>()
+const pickers = [
+  {
+    name: 'Photos',
+    label: 'Attach photos',
+    icon: Images,
+    accept: 'image/*',
+    multiple: true,
+  },
+  {
+    name: 'Camera',
+    label: 'Take a photo',
+    icon: Camera,
+    accept: 'image/*',
+    capture: 'environment' as const,
+  },
+  {
+    name: 'Files',
+    label: 'Attach files',
+    icon: Paperclip,
+    multiple: true,
+  },
+]
+const inputs: Record<string, HTMLInputElement | null> = {}
 
 function picked(event: Event) {
   const input = event.target as HTMLInputElement
@@ -28,31 +46,15 @@ function picked(event: Event) {
 
 <template>
   <input
-    ref="photos"
+    v-for="picker in pickers"
+    :key="picker.name"
+    :ref="element => inputs[picker.name] = (element as HTMLInputElement | null)"
     type="file"
-    accept="image/*"
-    multiple
+    :accept="picker.accept"
+    :capture="picker.capture"
+    :multiple="picker.multiple"
     class="hidden"
-    aria-label="Attach photos"
-    :disabled="disabled"
-    @change="picked"
-  >
-  <input
-    ref="camera"
-    type="file"
-    accept="image/*"
-    capture="environment"
-    class="hidden"
-    aria-label="Take a photo"
-    :disabled="disabled"
-    @change="picked"
-  >
-  <input
-    ref="files"
-    type="file"
-    multiple
-    class="hidden"
-    aria-label="Attach files"
+    :aria-label="picker.label"
     :disabled="disabled"
     @change="picked"
   >
@@ -71,31 +73,15 @@ function picked(event: Event) {
     </template>
     <template #default="{ select }">
       <button
+        v-for="picker in pickers"
+        :key="picker.name"
         type="button"
         role="menuitem"
         tabindex="-1"
         class="menu-item"
-        @click="select(() => photos?.click())"
+        @click="select(() => inputs[picker.name]?.click())"
       >
-        <Icon :name="Images" :size="16" />Photos
-      </button>
-      <button
-        type="button"
-        role="menuitem"
-        tabindex="-1"
-        class="menu-item"
-        @click="select(() => camera?.click())"
-      >
-        <Icon :name="Camera" :size="16" />Camera
-      </button>
-      <button
-        type="button"
-        role="menuitem"
-        tabindex="-1"
-        class="menu-item"
-        @click="select(() => files?.click())"
-      >
-        <Icon :name="Paperclip" :size="16" />Files
+        <Icon :name="picker.icon" :size="16" />{{ picker.name }}
       </button>
     </template>
   </MenuButton>

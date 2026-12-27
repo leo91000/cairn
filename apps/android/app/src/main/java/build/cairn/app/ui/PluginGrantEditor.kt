@@ -71,10 +71,7 @@ internal class PluginResourcePathCache(
             val currentTime = now()
             entries.entries.removeIf { currentTime - it.value.createdAt >= expirationMs }
             entries[key] = Entry(path, currentTime)
-            while (entries.size > maxEntries) {
-                val oldestKey = entries.keys.firstOrNull() ?: break
-                entries.remove(oldestKey)
-            }
+            if (entries.size > maxEntries) entries.remove(entries.keys.first())
         }
     }
 }
@@ -131,6 +128,19 @@ internal suspend fun resolvePluginResourcePath(
     }
 }
 
+private suspend fun resolvePluginResourcePathOrNull(
+    api: CairnApi,
+    plugin: String,
+    instance: String,
+    root: PluginResourceRef,
+): String? =
+    try {
+        resolvePluginResourcePath(api, plugin, instance, root)
+    } catch (error: Exception) {
+        if (error is CancellationException) throw error
+        null
+    }
+
 internal suspend fun listPluginGrantResources(api: CairnApi, input: ListPluginResourcesInput) =
     withPluginResourcePreparation {
         api.listPluginResources(input)
@@ -146,17 +156,12 @@ internal suspend fun resolvePluginResourcePage(
         .map { resource ->
             async {
                 val path =
-                    try {
-                        resolvePluginResourcePath(
-                            api,
-                            plugin,
-                            instance,
-                            PluginResourceRef(resource.id, resource.resourceType),
-                        )
-                    } catch (error: Exception) {
-                        if (error is CancellationException) throw error
-                        null
-                    }
+                    resolvePluginResourcePathOrNull(
+                        api,
+                        plugin,
+                        instance,
+                        PluginResourceRef(resource.id, resource.resourceType),
+                    )
                 resource to path
             }
         }
@@ -189,13 +194,8 @@ internal suspend fun resolveGrantReviewPaths(
         .map { (plugin, instance, root) ->
             async {
                 val path =
-                    try {
-                        withTimeoutOrNull(REVIEW_RESOURCE_PATH_TIMEOUT_MS) {
-                            resolvePluginResourcePath(api, plugin, instance, root)
-                        }
-                    } catch (error: Exception) {
-                        if (error is CancellationException) throw error
-                        null
+                    withTimeoutOrNull(REVIEW_RESOURCE_PATH_TIMEOUT_MS) {
+                        resolvePluginResourcePathOrNull(api, plugin, instance, root)
                     }
                 path?.let { pluginResourcePathKey(instance, root) to it }
             }
@@ -390,32 +390,26 @@ fun PluginGrantEditor(
                                                 } +
                                                 if (on) listOf(item.copy(resources = resources))
                                                 else emptyList()
-                                        var next = draft.without(connection.id)
-                                        if (items.isNotEmpty())
-                                            next =
-                                                next.copy(
-                                                    grants =
-                                                        next.grants +
-                                                            PluginInstanceGrant(
-                                                                PluginGrantAccess.B(items),
-                                                                connection.id,
-                                                            )
-                                                )
-                                        if (
-                                            (connection.id in draft.runCredentialInstances ||
-                                                on && item.kind == "runCredentials") &&
-                                                items.any { it.kind == "runCredentials" }
-                                        )
-                                            next =
-                                                next.copy(
-                                                    runCredentialInstances =
-                                                        next.runCredentialInstances + connection.id
-                                                )
+
+                                        val access =
+                                            if (items.isEmpty()) null
+                                            else PluginGrantAccess.B(items)
+                                        var next = draft.withAccess(connection.id, access)
+                                        val suppliers = next.runCredentialInstances
                                         if (on && item.kind == "runCredentials")
                                             next =
                                                 next.chooseSupplier(
                                                     connections.map { it.id },
                                                     connection.id,
+                                                )
+                                        else if (
+                                            connection.id in suppliers &&
+                                                items.any { it.kind == "runCredentials" }
+                                        )
+                                            next =
+                                                next.copy(
+                                                    runCredentialInstances =
+                                                        suppliers - connection.id + connection.id
                                                 )
                                         change(next)
                                     }
@@ -763,17 +757,13 @@ private fun ResourceGrantPicker(
             selected
                 .map { root ->
                     async {
-                        val path =
-                            try {
-                                resolvePluginResourcePath(api, plugin, instance, root)
-                            } catch (e: Exception) {
-                                if (e is CancellationException) throw e
-                                pluginResourceFallbackLabel(root, manifestTypes)
-                            }
-                        "${root.resourceType}:${root.id}" to path
+                        resolvePluginResourcePathOrNull(api, plugin, instance, root)?.let { path ->
+                            "${root.resourceType}:${root.id}" to path
+                        }
                     }
                 }
                 .awaitAll()
+                .filterNotNull()
                 .toMap()
         }
     }

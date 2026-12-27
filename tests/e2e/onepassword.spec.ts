@@ -1,8 +1,8 @@
 import {
-  signIn as authenticateWorkspace,
   expect,
   expectSingleScroll,
   openAgentSection,
+  signIn,
   test,
   useRelayForHttpMocks,
   workspacePath,
@@ -15,8 +15,7 @@ test('1Password service accounts are plugin instances with private tokens, grant
   test.setTimeout(90000)
   // The instance save is observed below, so requests must go through HTTP.
   await useRelayForHttpMocks(page)
-  await page.goto(workspacePath('/connections'))
-  await authenticateWorkspace(page)
+  await signIn(page, '/connections')
   // 1Password and GitHub live with the plugins only: Connections offers neither before it is set up.
   await expect(page.getByRole('heading', { name: 'Accounts', exact: true })).toBeVisible()
   // The page says there is no tool only once it read them all.
@@ -108,12 +107,16 @@ test('1Password service accounts are plugin instances with private tokens, grant
 
   await page.setViewportSize({ width: 1440, height: 844 })
 
-  await page.getByRole('region', { name: 'Unsaved changes' }).getByRole('button', { name: 'Save', exact: true }).click()
-  const review = page.getByRole('dialog', { name: 'Review before saving' })
-  await expect(review).toContainText('1Password · Production secrets')
-  await expect(review).toContainText('No access → Full access')
-  await review.getByRole('button', { name: 'Save', exact: true }).click()
-  await expect(review).toHaveCount(0)
+  async function saveGrant(transition: string) {
+    await page.getByRole('region', { name: 'Unsaved changes' }).getByRole('button', { name: 'Save', exact: true }).click()
+    const review = page.getByRole('dialog', { name: 'Review before saving' })
+    await expect(review).toContainText('1Password · Production secrets')
+    await expect(review).toContainText(transition)
+    await review.getByRole('button', { name: 'Save', exact: true }).click()
+    await expect(review).toHaveCount(0)
+  }
+
+  await saveGrant('No access → Full access')
   saved = await accounts()
   expect(saved[0].agentIds).toEqual([MAIN_AGENT_ID])
   expect((await workspace.api('/api/agents')).find((agent: { id: string }) => agent.id === MAIN_AGENT_ID).plugins).toEqual([saved[0].id])
@@ -154,12 +157,7 @@ test('1Password service accounts are plugin instances with private tokens, grant
   await expect(page.getByRole('status').filter({ hasText: '1 thing to check' })).toContainText('1Password “Production secrets” is disabled')
   await openAgentSection(page, 'Secrets & plugins')
   await accounts1Password.getByRole('switch', { name: 'Access to 1Password Production secrets' }).uncheck()
-  await page.getByRole('region', { name: 'Unsaved changes' }).getByRole('button', { name: 'Save', exact: true }).click()
-  const grantReviewDialog = page.getByRole('dialog', { name: 'Review before saving' })
-  await expect(grantReviewDialog).toContainText('1Password · Production secrets')
-  await expect(grantReviewDialog).toContainText('Full access → No access')
-  await grantReviewDialog.getByRole('button', { name: 'Save', exact: true }).click()
-  await expect(grantReviewDialog).toHaveCount(0)
+  await saveGrant('Full access → No access')
   expect((await accounts())[0].agentIds).toEqual([])
   await page.goto(workspacePath('/plugins/onepassword'))
   await expect(account.getByText('No agent can use it yet.')).toBeVisible()

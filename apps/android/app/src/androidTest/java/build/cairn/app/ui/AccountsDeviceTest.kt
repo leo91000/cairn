@@ -21,6 +21,34 @@ import org.junit.runner.RunWith
 class AccountsDeviceTest {
     @get:Rule val compose = createComposeRule()
 
+    private fun withAccountsScreen(server: MockWebServer, assertions: () -> Unit) {
+        server.start()
+        val vm =
+            CairnViewModel(
+                ApplicationProvider.getApplicationContext<Application>(),
+                MemoryVault(),
+                beaconOrigin = "",
+            )
+        FixtureUi(compose).use { fixture ->
+            fixture.setContent(vm) {
+                val state by vm.state.collectAsStateWithLifecycle()
+                LaunchedEffect(Unit) {
+                    vm.state.first { it.ready }
+                    vm.connect(server.url("/").toString())
+                }
+                CairnTheme {
+                    if (state.session.authenticated)
+                        CompositionLocalProvider(
+                            LocalMcpBrowserTarget provides { error("No browser") }
+                        ) {
+                            ConnectionsScreen(vm, state, start = ConnectionKind.Accounts)
+                        }
+                }
+            }
+            assertions()
+        }
+    }
+
     @Test
     fun claudeAccountSignsInWithAuthorizationCode() {
         MockWebServer().use { server ->
@@ -58,81 +86,46 @@ class AccountsDeviceTest {
                                 "GET /api/installations/fixture/api/codex/models",
                                 "GET /api/installations/fixture/api/claude/models" ->
                                     """{"connected":true,"models":[]}"""
-                                else ->
-                                    if (
-                                        request.requestUrl
-                                            ?.encodedPath
-                                            ?.endsWith("/api/projects") == true
-                                    )
-                                        """{"projects":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/agents") ==
-                                            true
-                                    )
-                                        """{"agents":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
-                                            true
-                                    )
-                                        """{"mcps":[]}"""
-                                    else "[]"
+                                else -> emptyCollectionBody(request.requestUrl?.encodedPath)
                             }
                         return MockResponse().setBody(result)
                     }
                 }
-            server.start()
-            val vm =
-                CairnViewModel(
-                    ApplicationProvider.getApplicationContext<Application>(),
-                    DeviceAccountsVault(),
-                    beaconOrigin = "",
-                )
-            compose.setContent {
-                val state by vm.state.collectAsStateWithLifecycle()
-                LaunchedEffect(Unit) {
-                    vm.state.first { it.ready }
-                    vm.connect(server.url("/").toString())
+            withAccountsScreen(server) {
+                compose.waitUntil(15000) {
+                    compose
+                        .onAllNodesWithText("Ajouter votre premier compte")
+                        .fetchSemanticsNodes()
+                        .isNotEmpty()
                 }
-                CairnTheme {
-                    if (state.session.authenticated)
-                        CompositionLocalProvider(
-                            LocalMcpBrowserTarget provides { error("No browser") }
-                        ) {
-                            ConnectionsScreen(vm, state, start = ConnectionKind.Accounts)
-                        }
+                // The button waits for the installation to finish loading.
+                compose.waitUntil(15000) {
+                    compose
+                        .onAllNodes(hasContentDescription("Ajouter un compte") and isEnabled())
+                        .fetchSemanticsNodes()
+                        .isNotEmpty()
                 }
-            }
-            compose.waitUntil(15000) {
+                compose.onNodeWithContentDescription("Ajouter un compte").performClick()
+                compose.onNodeWithText("Compte Claude", substring = true).performClick()
+                compose.onNodeWithText("Continuer vers la connexion").performClick()
+                compose.waitUntil(10000) {
+                    compose
+                        .onAllNodesWithText("Code d’autorisation Claude")
+                        .fetchSemanticsNodes()
+                        .isNotEmpty()
+                }
                 compose
-                    .onAllNodesWithText("Ajouter votre premier compte")
-                    .fetchSemanticsNodes()
-                    .isNotEmpty()
-            }
-            // The button waits for the installation to finish loading.
-            compose.waitUntil(15000) {
-                compose
-                    .onAllNodes(hasContentDescription("Ajouter un compte") and isEnabled())
-                    .fetchSemanticsNodes()
-                    .isNotEmpty()
-            }
-            compose.onNodeWithContentDescription("Ajouter un compte").performClick()
-            compose.onNodeWithText("Compte Claude", substring = true).performClick()
-            compose.onNodeWithText("Continuer vers la connexion").performClick()
-            compose.waitUntil(10000) {
-                compose
-                    .onAllNodesWithText("Code d’autorisation Claude")
-                    .fetchSemanticsNodes()
-                    .isNotEmpty()
-            }
-            compose.onNodeWithText("Code d’autorisation Claude").performTextInput("fixture-code")
-            compose.onNodeWithText("Terminer la connexion").performScrollTo().performClick()
-            compose.waitUntil(10000) { codes.isNotEmpty() }
-            assertEquals("""{"code":"fixture-code"}""", codes.single())
-            compose.waitUntil(10000) {
-                compose
-                    .onAllNodesWithText("claude@example.test", substring = true)
-                    .fetchSemanticsNodes()
-                    .isNotEmpty()
+                    .onNodeWithText("Code d’autorisation Claude")
+                    .performTextInput("fixture-code")
+                compose.onNodeWithText("Terminer la connexion").performScrollTo().performClick()
+                compose.waitUntil(10000) { codes.isNotEmpty() }
+                assertEquals("""{"code":"fixture-code"}""", codes.single())
+                compose.waitUntil(10000) {
+                    compose
+                        .onAllNodesWithText("claude@example.test", substring = true)
+                        .fetchSemanticsNodes()
+                        .isNotEmpty()
+                }
             }
         }
     }
@@ -174,29 +167,7 @@ class AccountsDeviceTest {
                         return MockResponse().setBody(result)
                     }
                 }
-            server.start()
-            val vm =
-                CairnViewModel(
-                    ApplicationProvider.getApplicationContext<Application>(),
-                    DeviceAccountsVault(),
-                    beaconOrigin = "",
-                )
-            FixtureUi(compose).use { fixture ->
-                fixture.setContent(vm) {
-                    val state by vm.state.collectAsStateWithLifecycle()
-                    LaunchedEffect(Unit) {
-                        vm.state.first { it.ready }
-                        vm.connect(server.url("/").toString())
-                    }
-                    CairnTheme {
-                        if (state.session.authenticated)
-                            CompositionLocalProvider(
-                                LocalMcpBrowserTarget provides { error("No browser") }
-                            ) {
-                                ConnectionsScreen(vm, state, start = ConnectionKind.Accounts)
-                            }
-                    }
-                }
+            withAccountsScreen(server) {
                 val name = "Personal Google"
                 compose.waitUntil(15000) {
                     compose
@@ -245,15 +216,5 @@ class AccountsDeviceTest {
     fun generatedProviderSerializationPreservesTheCompleteProfile() {
         val claude = newAgent().copy(provider = "claude", model = "sonnet", reasoning = "high")
         assertEquals(claude, wireJson.decodeFromString<Agent>(wireJson.encodeToString(claude)))
-    }
-}
-
-private class DeviceAccountsVault : SessionVault {
-    private val values = mutableMapOf<String, String>()
-
-    override fun read(origin: String) = values[origin]
-
-    override fun write(origin: String, cookie: String?) {
-        if (cookie == null) values.remove(origin) else values[origin] = cookie
     }
 }

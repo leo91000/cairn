@@ -56,8 +56,23 @@ async fn instance(
     Ok(connection)
 }
 
+fn matches_source(project: &Project, plugin: &str, source: &str, instance: &str, id: &str) -> bool {
+    project.source.as_ref().is_some_and(|saved| {
+        saved.plugin_id == plugin
+            && saved.source == source
+            && saved.instance == instance
+            && saved.id == id
+    })
+}
+
 /// One item as the owner sees it, or `None` when the package returned nonsense.
-fn item(raw: &Value, projects: &[Project], plugin: &str) -> Option<Value> {
+fn item(
+    raw: &Value,
+    projects: &[Project],
+    plugin: &str,
+    source: &str,
+    instance: &str,
+) -> Option<Value> {
     let id = plain(&raw["id"], 200).filter(|id| !id.is_empty())?;
     let name = plain(&raw["name"], 100).filter(|name| !name.is_empty())?;
     let origin = plain(&raw["origin"], 500).unwrap_or_default();
@@ -69,10 +84,7 @@ fn item(raw: &Value, projects: &[Project], plugin: &str) -> Option<Value> {
         .take(4)
         .collect::<Vec<_>>();
     let imported = projects.iter().any(|project| {
-        (project
-            .source
-            .as_ref()
-            .is_some_and(|source| source.plugin_id == plugin && source.id == id))
+        matches_source(project, plugin, source, instance, &id)
             || (!origin.is_empty() && same_remote(&project.origin, &origin))
     });
     let url = plain(&raw["url"], 500)
@@ -123,11 +135,7 @@ pub(crate) async fn list(
             "Use a page from 1 to 10000 and a search of at most 200 characters.",
         ));
     }
-    let scope = Scope::Instance(Box::new(connection));
-    let scope = match authority.management() {
-        Some(management) => Scope::Managed(Box::new(scope), management),
-        None => scope,
-    };
+    let scope = Scope::Instance(Box::new(connection)).with_management(authority.management());
     let payload = json!({
         "op": "list",
         "source": source,
@@ -144,7 +152,7 @@ pub(crate) async fn list(
         .ok_or_else(|| Error::bad_gateway("The plugin returned an invalid project list."))?;
     let items = raw
         .iter()
-        .filter_map(|raw| item(raw, &projects, plugin_id))
+        .filter_map(|raw| item(raw, &projects, plugin_id, source, &input.instance))
         .collect::<Vec<_>>();
     let next_page = result["nextPage"]
         .as_i64()
@@ -184,22 +192,17 @@ pub(crate) async fn import(
         .ok_or_else(|| Error::bad("Choose a project to import."))?;
     let projects = s.store.projects().await?;
     // Repeat submissions return the registered project, including after a timeout.
-    if let Some(project) = projects.iter().find(|project| {
-        project
-            .source
-            .as_ref()
-            .is_some_and(|source| source.plugin_id == plugin_id && source.id == item_id)
-    }) {
+    if let Some(project) = projects
+        .iter()
+        .find(|project| matches_source(project, plugin_id, source, instance_id, &item_id))
+    {
         authority.recheck(s).await?;
         if let Some(current) = s.store.project(&project.id.to_string()).await? {
             return Ok(serde_json::to_value(current)?);
         }
     }
-    let scope = Scope::Instance(Box::new(connection.clone()));
-    let scope = match authority.management() {
-        Some(management) => Scope::Managed(Box::new(scope), management),
-        None => scope,
-    };
+    let scope =
+        Scope::Instance(Box::new(connection.clone())).with_management(authority.management());
     let payload = json!({
         "op": "resolve",
         "source": source,
@@ -342,6 +345,7 @@ mod tests {
             revision: "fixture".into(),
             created_at: 0,
         };
+        let instance = uuid::Uuid::new_v4().to_string();
         let projects = vec![
             project("forge.example:team/old.git", None),
             project(
@@ -349,34 +353,36 @@ mod tests {
                 Some(ProjectSource {
                     plugin_id: "forge".into(),
                     source: "repositories".into(),
-                    instance: uuid::Uuid::new_v4().to_string(),
+                    instance: instance.clone(),
                     id: "team/new".into(),
                 }),
             ),
         ];
-        let old = item(
-            &json!({ "id": "team/old", "name": "old", "origin": "https://forge.example/team/old.git" }),
-            &projects,
-            "forge",
-        )
+        let listed = |raw: &Value| item(raw, &projects, "forge", "repositories", &instance);
+        let old = listed(&json!({
+            "id": "team/old",
+            "name": "old",
+            "origin": "https://forge.example/team/old.git"
+        }))
         .unwrap();
         assert_eq!(old["imported"], true);
-        let new = item(
-            &json!({ "id": "team/new", "name": "new" }),
-            &projects,
-            "forge",
-        )
-        .unwrap();
-        assert_eq!(new["imported"], true);
-        let other = item(&json!({ "id": "team/x", "name": "x" }), &projects, "forge").unwrap();
+
+        let new = json!({ "id": "team/new", "name": "new" });
+        assert_eq!(listed(&new).unwrap()["imported"], true);
+        for (source, account) in [("mirrors", instance.as_str()), ("repositories", "other")] {
+            let other = item(&new, &projects, "forge", source, account).unwrap();
+            assert_eq!(other["imported"], false);
+        }
+
+        let other = listed(&json!({ "id": "team/x", "name": "x" })).unwrap();
         assert_eq!(other["imported"], false);
-        assert!(item(&json!({ "id": "", "name": "x" }), &projects, "forge").is_none());
-        assert!(item(&json!({ "id": "a\nb", "name": "x" }), &projects, "forge").is_none());
-        let unsafe_link = item(
-            &json!({ "id": "a", "name": "a", "url": "javascript:alert(1)" }),
-            &projects,
-            "forge",
-        )
+        assert!(listed(&json!({ "id": "", "name": "x" })).is_none());
+        assert!(listed(&json!({ "id": "a\nb", "name": "x" })).is_none());
+        let unsafe_link = listed(&json!({
+            "id": "a",
+            "name": "a",
+            "url": "javascript:alert(1)"
+        }))
         .unwrap();
         assert!(unsafe_link["url"].is_null());
     }

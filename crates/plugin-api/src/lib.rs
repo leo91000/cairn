@@ -394,6 +394,13 @@ pub(crate) fn slug(value: &str, max: usize) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
 }
 
+fn identifier(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 40
+        && name.starts_with(|c: char| c.is_ascii_lowercase())
+        && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+}
+
 pub(crate) fn short(value: &str, max: usize) -> bool {
     value.chars().count() <= max && !value.chars().any(|c| c.is_control() && c != '\n')
 }
@@ -426,7 +433,6 @@ fn hostname(value: &str) -> bool {
 fn program_path(value: &str) -> bool {
     value.starts_with('/')
         && value.len() <= 200
-        && !value.ends_with('/')
         && value.split('/').skip(1).all(|part| {
             !part.is_empty()
                 && part != "."
@@ -853,7 +859,7 @@ path = "/usr/bin/probe"
         for (key, value) in [
             ("apiVersion", json!(1)),
             ("apiVersion", json!(3)),
-            ("capabilities", json!(["shell"])),
+            ("capabilities", json!(["http", "shell"])),
             ("capabilities", json!(["http", "http"])),
             ("hosts", json!(["https://api.example.com"])),
             ("hosts", json!(["localhost"])),

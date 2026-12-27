@@ -129,18 +129,20 @@ describe('what a rule does, in words', () => {
       handler: { tools: [{ instanceId: 'mail', tool: 'send_reply' }] },
       code: 'if (payload.draft) return\nawait cairn.storeValue("seen", now)\nawait cairn.startAgent({ prompt: "Go" })',
     }), names)
+    // A tool the rule is allowed to call is not a step while the code never calls one.
     expect(steps).toMatchObject([
       { kind: 'code', title: 'Its JavaScript decides', detail: 'It may also remember a value' },
       { kind: 'agent', label: 'Reviewer may', title: 'Start a conversation' },
     ])
-    // A tool the rule is allowed to call is not a step while the code never calls one.
-    expect(steps).toHaveLength(2)
   })
 
   it.each([
     ['taken apart', 'const { startAgent, callTool } = cairn\nawait startAgent({ prompt: "Go" })', ['code', 'agent', 'tool']],
     ['split across lines', 'await cairn\n  .callTool({ tool: "send_reply" })', ['code', 'tool']],
     ['chosen while it runs', 'await cairn[payload.action]()', ['code', 'agent', 'tool']],
+    ['through an alias', 'const actions = cairn\nawait actions[payload.action](payload.options)', ['code', 'agent', 'tool']],
+    ['through a second alias', 'const actions = cairn, $aliasβ = actions\nawait $aliasβ?.[payload.action]()', ['code', 'agent', 'tool']],
+    ['with unrelated indexing', 'const actions = cairn\nawait actions.storeValue("first", payload.items[0])', ['code']],
     ['only in a comment', '// await cairn.startAgent({})\n/* cairn.callTool() */\nawait cairn.storeValue("a", 1)', ['code']],
     ['beside an address', 'const url = "https://example.test"; await cairn.startAgent({ prompt: url })', ['code', 'agent']],
   ])('finds the helpers of a handler %s', (_name, code, kinds) => {

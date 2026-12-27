@@ -3,7 +3,6 @@
 use serde::Serialize;
 use std::{
     io,
-    mem::ManuallyDrop,
     process::ExitStatus,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -302,7 +301,7 @@ impl Correlation {
 
         // Do not use in_scope: an event panic followed by an exit panic in its
         // ordinary Entered destructor could abort before an outer catch runs.
-        let Some(mut entered) = best_effort(|| ManuallyDrop::new(span.enter())) else {
+        let Some(entered) = best_effort(|| span.enter()) else {
             return;
         };
         let _ = best_effort(|| {
@@ -313,14 +312,7 @@ impl Correlation {
                 termination = %termination,
             );
         });
-        let _ = best_effort(|| {
-            // SAFETY: entered was initialized above and is explicitly dropped
-            // exactly once. Neither success nor panic accesses it afterward;
-            // ManuallyDrop prevents a second Subscriber::exit on scope exit.
-            unsafe {
-                ManuallyDrop::drop(&mut entered);
-            }
-        });
+        let _ = best_effort(|| drop(entered));
     }
 }
 
@@ -392,18 +384,15 @@ impl Diagnostics {
         // Capture before touching active or taking the State mutex. Capture
         // failure keeps an unknown correlation while still returning an owned
         // request guard whose counter will settle normally.
-        let mut incoming = Some(Correlation::current());
+        let incoming = Correlation::current();
         let (request, retired) = self.update(|state| {
             if state.closing || state.emitted {
-                return (None, None);
+                return (None, incoming);
             }
             let Some(active) = state.active.checked_add(1) else {
-                return (None, None);
+                return (None, incoming);
             };
-            let Some(correlation) = incoming.take() else {
-                return (None, None);
-            };
-            let retired = std::mem::replace(&mut state.correlation, correlation);
+            let retired = std::mem::replace(&mut state.correlation, incoming);
             state.active = active;
             state.startup_rpc = Some(StartupRpc {
                 method,
@@ -418,7 +407,7 @@ impl Diagnostics {
                 started,
                 finished: false,
             };
-            (Some(request), Some(retired))
+            (Some(request), retired)
         });
         // This may drop the last Arc and call Subscriber::try_close. Unused
         // incoming correlation on a closing State also drops outside the lock.

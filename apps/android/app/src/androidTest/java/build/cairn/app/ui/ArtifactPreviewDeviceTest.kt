@@ -29,7 +29,7 @@ import androidx.test.filters.SdkSuppress
 import androidx.test.platform.app.InstrumentationRegistry
 import build.cairn.app.data.CairnApi
 import build.cairn.app.data.CairnViewModel
-import build.cairn.app.data.SessionVault
+import build.cairn.app.data.NoOpSessionVault
 import java.io.File
 import java.util.concurrent.TimeUnit
 import okhttp3.mockwebserver.Dispatcher
@@ -53,12 +53,7 @@ class ArtifactPreviewDeviceTest {
         val address = "https://$id.live.example/_live/enter#"
         val actions = java.util.concurrent.CopyOnWriteArrayList<String>()
         val opened = java.util.concurrent.atomic.AtomicReference<String>()
-        val vault =
-            object : SessionVault {
-                override fun read(origin: String): String? = null
-
-                override fun write(origin: String, cookie: String?) {}
-            }
+        val vault = NoOpSessionVault()
         MockWebServer().use { server ->
             server.dispatcher =
                 object : Dispatcher() {
@@ -140,14 +135,16 @@ class ArtifactPreviewDeviceTest {
         }
     }
 
+    private fun previewViewModel(application: Application) =
+        ViewModelProvider(
+            compose.activity,
+            viewModelFactory { initializer { CairnViewModel(application, beaconOrigin = "") } },
+        )[CairnViewModel::class.java]
+
     @Test
     fun previewApkOffersTheAndroidInstallerWithReadAccess() {
         val application = ApplicationProvider.getApplicationContext<Application>()
-        val vm =
-            ViewModelProvider(
-                compose.activity,
-                viewModelFactory { initializer { CairnViewModel(application, beaconOrigin = "") } },
-            )[CairnViewModel::class.java]
+        val vm = previewViewModel(application)
         val directory = File(application.cacheDir, "cairn-files").apply { mkdirs() }
         val apk = File.createTempFile("preview", ".apk", directory).apply { writeText("fixture") }
         val instrumentation = InstrumentationRegistry.getInstrumentation()
@@ -198,11 +195,7 @@ class ArtifactPreviewDeviceTest {
     @Test
     fun confirmSingleSelectionAndClear() {
         val application = ApplicationProvider.getApplicationContext<Application>()
-        val vm =
-            ViewModelProvider(
-                compose.activity,
-                viewModelFactory { initializer { CairnViewModel(application, beaconOrigin = "") } },
-            )[CairnViewModel::class.java]
+        val vm = previewViewModel(application)
         compose.checkArtifactDeletion(vm)
     }
 
@@ -214,11 +207,7 @@ class ArtifactPreviewDeviceTest {
         instrumentation.context.assets.open("animated.gif").use { input ->
             file.outputStream().use { input.copyTo(it) }
         }
-        val vm =
-            ViewModelProvider(
-                compose.activity,
-                viewModelFactory { initializer { CairnViewModel(application, beaconOrigin = "") } },
-            )[CairnViewModel::class.java]
+        val vm = previewViewModel(application)
         try {
             compose.setContent {
                 CairnTheme("light") {

@@ -109,11 +109,7 @@ async fn exercise(blocked: &'static str) {
             }
         }
     }));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let master = format!("http://{}", listener.local_addr().unwrap());
-    let manager = tokio::spawn(async move {
-        axum::serve(listener, manager).await.unwrap();
-    });
+    let (master, manager) = crate::common::serve_locally(manager).await;
     tokio::fs::write(identity.join("identity.json"), json!({"master":master,"nodeId":"00000000-0000-4000-8000-000000000456","token":"x".repeat(43)}).to_string()).await.unwrap();
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_cairn"))
         .arg("node-connect")

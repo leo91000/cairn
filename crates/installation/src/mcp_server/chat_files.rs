@@ -7,7 +7,6 @@ use crate::{
     error::{Error, Result, required},
     service::Service,
     store::Db,
-    validation::text,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use cairn_contracts::{ListChatAttachmentsInput, ReadChatAttachmentInput};
@@ -16,7 +15,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 const CHUNK_BYTES: u64 = 192 * 1024;
 
-fn active_chat(db: &Db<'_>, id: &str) -> Result<Value> {
+pub(super) fn active_chat(db: &Db<'_>, id: &str) -> Result<Value> {
     let chat = required(db.conversation_boundary(id)?, "Chat not found")?;
     require_active(&chat)?;
     Ok(chat)
@@ -43,17 +42,11 @@ pub(crate) async fn list(
         .store
         .read_snapshot(move |db| {
             check.authorize(db)?;
-            let mut values: Vec<_> = db
+            let values: Vec<_> = db
                 .attachments(&chat)?
                 .into_iter()
                 .map(serde_json::to_value)
                 .collect::<std::result::Result<_, _>>()?;
-            values.sort_by(|a, b| {
-                a["createdAt"]
-                    .as_i64()
-                    .cmp(&b["createdAt"].as_i64())
-                    .then_with(|| text(a, "id").cmp(text(b, "id")))
-            });
             page(&values, &serde_json::to_value(&input)?, "attachments")
         })
         .await?;

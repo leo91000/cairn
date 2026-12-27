@@ -1,5 +1,4 @@
 import build.cairn.contracts.*
-import java.io.File
 import kotlin.test.*
 import kotlinx.serialization.json.*
 
@@ -8,13 +7,7 @@ class QuestionsWaitsTest {
 
     @Test
     fun questionsWaitsAndDelegationRetainTheirWireMeaning() {
-        val root = File(System.getProperty("cairn.contractWire")).parentFile
-        val corpus =
-            json
-                .parseToJsonElement(
-                    File(root, "../../../tests/fixtures/questions-waits-contracts.json").readText()
-                )
-                .jsonObject
+        val corpus = json.contractFixture("questions-waits-contracts.json")
         corpus.getValue("asks").jsonArray.forEach {
             json.decodeFromJsonElement<AskQuestionsInput>(it)
         }

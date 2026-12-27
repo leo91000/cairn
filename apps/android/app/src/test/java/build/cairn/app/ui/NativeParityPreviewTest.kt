@@ -8,7 +8,6 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.LocalActivity
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
@@ -16,7 +15,7 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
 import build.cairn.app.data.*
-import java.io.File
+import build.cairn.app.initializeSynchronousWorkManager
 import kotlinx.coroutines.flow.first
 import kotlinx.serialization.json.*
 import okhttp3.mockwebserver.*
@@ -38,12 +37,7 @@ class NativeParityPreviewTest {
     fun prepare() {
         val app = ApplicationProvider.getApplicationContext<Application>()
 
-        androidx.work.testing.WorkManagerTestInitHelper.initializeTestWorkManager(
-            app,
-            androidx.work.Configuration.Builder()
-                .setExecutor(androidx.work.testing.SynchronousExecutor())
-                .build(),
-        )
+        initializeSynchronousWorkManager(app)
     }
 
     @org.junit.After
@@ -68,22 +62,7 @@ class NativeParityPreviewTest {
     private fun preview(wide: Boolean, compact: Boolean = false, largeText: Boolean = false) {
         MockWebServer().use { server ->
             val now = System.currentTimeMillis()
-            val agent =
-                Agent(
-                    exclusiveNodes = emptyList(),
-                    plugins = emptyList(),
-                    revision = "",
-                    createdAt = 0,
-                    access =
-                        AccessPolicy(
-                            mcpTools = build.cairn.contracts.McpTools(emptyMap()),
-                            projects = null,
-                            skills = null,
-                            mcps = null,
-                        ),
-                    id = MAIN_AGENT_ID,
-                    name = "Agent principal",
-                )
+            val agent = mainAgentFixture("Agent principal")
             val project = Project("46d045dd-9bce-51e3-8a99-65aa9384efc9", "Cairn")
             val outcome =
                 TaskOutcome(
@@ -118,48 +97,27 @@ class NativeParityPreviewTest {
                     execution = execution,
                     updatedAt = now,
                 )
+            fun report(id: String, title: String, name: String, size: Long) =
+                Deliverable(
+                    id = id,
+                    chatId = chatId,
+                    key = id,
+                    messageId = "reply",
+                    title = title,
+                    name = name,
+                    kind = "markdown",
+                    mediaType = "text/markdown",
+                    size = size,
+                    createdAt = now,
+                    group = "Rapports",
+                )
+
             val files =
                 if (compact)
                     listOf(
-                        Deliverable(
-                            id = "report",
-                            chatId = chatId,
-                            key = "report",
-                            messageId = "reply",
-                            title = "Compte rendu de la version",
-                            name = "rapport.md",
-                            kind = "markdown",
-                            mediaType = "text/markdown",
-                            size = 12288,
-                            createdAt = now,
-                            group = "Rapports",
-                        ),
-                        Deliverable(
-                            id = "notes",
-                            chatId = chatId,
-                            key = "notes",
-                            messageId = "reply",
-                            title = "Notes de validation",
-                            name = "validation.md",
-                            kind = "markdown",
-                            mediaType = "text/markdown",
-                            size = 8192,
-                            createdAt = now,
-                            group = "Rapports",
-                        ),
-                        Deliverable(
-                            id = "changes",
-                            chatId = chatId,
-                            key = "changes",
-                            messageId = "reply",
-                            title = "Détails des modifications",
-                            name = "modifications.md",
-                            kind = "markdown",
-                            mediaType = "text/markdown",
-                            size = 4096,
-                            createdAt = now,
-                            group = "Rapports",
-                        ),
+                        report("report", "Compte rendu de la version", "rapport.md", 12288),
+                        report("notes", "Notes de validation", "validation.md", 8192),
+                        report("changes", "Détails des modifications", "modifications.md", 4096),
                     )
                 else emptyList()
             val reply =
@@ -252,8 +210,6 @@ class NativeParityPreviewTest {
                                     wireJson.encodeToString(
                                         build.cairn.contracts.ListProjectsOutput(listOf(project))
                                     )
-                                "/api/installations/fixture/api/schedule/preview" ->
-                                    """{"occurrences":[${now + 86400000},${now + 8 * 86400000}]}"""
                                 "/api/installations/fixture/api/chats/stream" ->
                                     return stream(LiveState(chats = listOf(chat)))
                                 "/api/installations/fixture/api/chats/$chatId/stream" ->
@@ -293,13 +249,29 @@ class NativeParityPreviewTest {
             try {
                 compose.openRecentFilSection()
                 waitText(chat.title)
-                if (!wide) {
-                    compose.onNodeWithText(chat.title).performClick()
-                    waitText("Tâche bloquée")
-                    compose
-                        .onNodeWithTag("conversation-history")
-                        .performScrollToNode(hasText("Tâche bloquée"))
-                    awaitMarkdown(activity, "La nouvelle interface")
+                compose.onNodeWithText(chat.title).performClick()
+                waitText("Tâche bloquée")
+                val history = compose.onNodeWithTag("conversation-history")
+                history.performScrollToNode(hasText("Tâche bloquée"))
+                awaitMarkdown(activity, "La nouvelle interface")
+                if (wide) {
+                    val page =
+                        compose
+                            .onNodeWithTag("chat-page:$chatId")
+                            .assertIsSelected()
+                            .getUnclippedBoundsInRoot()
+                    history.assertIsDisplayed().assertWidthIsEqualTo(840.dp)
+                    val bounds = history.getUnclippedBoundsInRoot()
+                    org.junit.Assert.assertTrue(page.right - page.left > 840.dp)
+                    org.junit.Assert.assertEquals(
+                        "The reading column is centered within the conversation",
+                        (bounds.left - page.left).value,
+                        (page.right - bounds.right).value,
+                        1f,
+                    )
+                    compose.onNodeWithTag("conversation-composer").assertIsDisplayed()
+                    capture("chat-tablet-dark")
+                } else {
                     if (compact) {
                         val composer = compose.onNodeWithTag("conversation-composer")
                         composer
@@ -420,20 +392,9 @@ class NativeParityPreviewTest {
     }
 
     private fun capture(name: String) {
-        val dir = System.getProperty("cairn.screenshots.dir") ?: return
-        compose.waitForIdle()
-        File(dir).mkdirs()
-        val target =
-            if (compose.onAllNodes(isDialog()).fetchSemanticsNodes().isNotEmpty())
-                compose.onNode(isDialog())
-            else compose.onRoot()
-        target
-            .captureToImage()
-            .asAndroidBitmap()
-            .compress(
-                android.graphics.Bitmap.CompressFormat.PNG,
-                100,
-                File(dir, "$name.png").outputStream(),
-            )
+        compose.screenshot(name, settle = true) {
+            if (onAllNodes(isDialog()).fetchSemanticsNodes().isNotEmpty()) onNode(isDialog())
+            else onRoot()
+        }
     }
 }

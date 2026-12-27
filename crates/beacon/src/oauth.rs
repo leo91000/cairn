@@ -147,17 +147,12 @@ impl OAuthProviders {
 }
 
 pub(super) async fn options(State(service): State<Service>) -> Json<Value> {
-    let mut response = json!({
+    let response = json!({
         "passkeys": passkeys::available(&service),
         "google": service.oauth.google.is_some(),
         "github": service.oauth.github.is_some(),
     });
-    if let Some(posthog) = service.posthog.client_config()
-        && let Some(object) = response.as_object_mut()
-    {
-        object.insert("posthog".into(), posthog);
-    }
-    Json(response)
+    with_posthog(&service, response)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -199,9 +194,7 @@ pub(super) async fn start(
     let return_id = input.return_id.filter(|id| {
         !native && uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == *id)
     });
-    if native && name == "google" {
-        return google_start(&service, peer, &headers).await;
-    }
+
     // A logged-in flow is explicit linking and must be protected like any mutation.
     let account_id = if session_token(&headers).is_empty() {
         None
@@ -215,6 +208,10 @@ pub(super) async fn start(
         30,
     )
     .await?;
+
+    if native && name == "google" {
+        return google_start(&service, provider, &headers, account_id).await;
+    }
 
     let state = random_token();
     let browser = random_token();
@@ -413,20 +410,13 @@ async fn complete_callback(
         session_digest,
         state,
     } = challenge;
-    if link_account.is_some() {
+    if let Some(link_id) = link_account.as_deref() {
         if state.native {
             let mut connection = service.pool.acquire().await?;
-            confirmed_native_link(
-                &mut connection,
-                link_account.as_deref().ok_or_else(rejected)?,
-                &session_digest,
-            )
-            .await?;
+            confirmed_native_link(&mut connection, link_id, &session_digest).await?;
         } else {
             let account = methods::authenticated(service, headers, false).await?;
-            if link_account.as_deref() != Some(&account.0)
-                || session_digest != digest(session_token(headers))
-            {
+            if link_id != account.0 || session_digest != digest(session_token(headers)) {
                 return Err(rejected());
             }
             let mut connection = service.pool.acquire().await?;
@@ -512,7 +502,6 @@ async fn native_confirmation(
     challenge: &str,
     mut identity: VerifiedIdentity,
 ) -> Result<Response, ApiError> {
-    identity.email = normalized_email(&identity.email).map_err(|_| rejected())?;
     let displayed_email = crate::html::escape_html(&identity.email);
 
     // GitHub's public profile is unnecessary for its verified-email policy.
@@ -813,22 +802,10 @@ async fn lock_and_confirm_linking_session(
 
 async fn google_start(
     service: &Service,
-    peer: SocketAddr,
+    provider: &OAuthProvider,
     headers: &HeaderMap,
+    account: Option<String>,
 ) -> Result<Response, ApiError> {
-    let provider = service.oauth.provider("google")?;
-    let account = if session_token(headers).is_empty() {
-        None
-    } else {
-        Some(account::confirmed_session(service, headers).await?.0)
-    };
-    consume_limit(
-        &service.pool,
-        &format!("oauth:{}", super::network::rate_limit_address(peer.ip())),
-        30,
-    )
-    .await?;
-
     let challenge = random_token();
     let browser = random_token();
     let nonce = random_token();
@@ -995,9 +972,6 @@ pub(super) async fn native_browser(
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
     );
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     Ok(response)
 }
 

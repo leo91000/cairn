@@ -2,23 +2,13 @@
 use crate::*;
 use std::collections::{BTreeMap, HashSet};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(rename_all = "lowercase")]
-pub enum QuestionStatus {
-    Pending,
-    Answering,
-    Answered,
-    Cancelled,
-}
-
-impl QuestionStatus {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Pending => "pending",
-            Self::Answering => "answering",
-            Self::Answered => "answered",
-            Self::Cancelled => "cancelled",
-        }
+wire_enum! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+    pub enum QuestionStatus {
+        Pending => "pending",
+        Answering => "answering",
+        Answered => "answered",
+        Cancelled => "cancelled",
     }
 }
 

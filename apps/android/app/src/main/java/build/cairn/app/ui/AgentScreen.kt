@@ -22,7 +22,6 @@ import build.cairn.app.data.*
 import build.cairn.contracts.AgentBrowserProfile
 import build.cairn.contracts.AgentInput
 import build.cairn.contracts.CreateAgentInput
-import build.cairn.contracts.ListAgentsInput
 import build.cairn.contracts.PluginGrantAccess
 import build.cairn.contracts.ReplaceAgentInput
 import build.cairn.contracts.ReplaceAgentPluginGrantsInput
@@ -124,7 +123,6 @@ private fun AgentPage(
     back: () -> Unit,
     chat: (String) -> Unit,
     navigate: (String) -> Unit,
-    /** Leaves for the page of the agent just created. */
     created: (String) -> Unit,
     initialSection: String,
 ) {
@@ -290,8 +288,7 @@ private fun AgentPage(
             nodes,
             catalog,
             nodesLoaded = nodesLoaded,
-            // Skills arrive with the agents, in the same workspace load.
-            skillsLoaded = state.agents.isNotEmpty(),
+            skillsLoaded = state.skillsLoaded,
         )
     val errors = agentErrors(draft)
     val displayDraft =
@@ -301,10 +298,15 @@ private fun AgentPage(
     val issues = agentIssues(displayDraft.agent, resources)
     val current = AgentSection.entries.find { it.name == section }
 
-    fun update(change: (Agent) -> Agent) {
-        draft = draft.copy(agent = change(draft.agent))
+    // Keep the draft fixed while the submitted snapshot is being saved or reviewed.
+    fun editDraft(change: (AgentDraft) -> AgentDraft) {
+        if (saving || review != null) return
+        draft = change(draft)
         if (!conflict) saveError = null
     }
+
+    fun update(change: (Agent) -> Agent) = editDraft { it.copy(agent = change(it.agent)) }
+
     // Tool choices of connections no longer granted stay in the draft, so granting the connection
     // again restores them; only granted ones are saved.
     fun access(change: (AccessPolicy) -> AccessPolicy) = update {
@@ -603,8 +605,7 @@ private fun AgentPage(
     }
     fun save() {
         if (saving || conflict || errors.isNotEmpty()) return
-        val resolvedDraft = draft.resolved()
-        val edited = resolvedDraft
+        val edited = draft.resolved()
         saving = true
         saveError = null
         scope.launch {
@@ -703,7 +704,6 @@ private fun AgentPage(
 
                 // Do not rebase onto a profile revision until its matching grants are known too.
                 val rebasedDraft = draft.rebased(base, theirs, freshMcps)
-                val keepGrantEdits = grantChanges
                 val baseGrants = savedGrants
                 val localGrants = grants
                 val refreshedGrantsJson =
@@ -834,10 +834,7 @@ private fun AgentPage(
                             ProjectsSection(
                                 draft.agent.access,
                                 state.projects,
-                                chooseAll = { all ->
-                                    draft = draft.withAllProjects(all)
-                                    if (!conflict) saveError = null
-                                },
+                                chooseAll = { all -> editDraft { it.withAllProjects(all) } },
                             ) { change ->
                                 access(change)
                             }
@@ -923,7 +920,15 @@ private fun AgentPage(
                             ::access,
                         )
                     AgentSection.Identity ->
-                        IdentitySection(vm, state, baseline, draft.agent, creating, ::update)
+                        IdentitySection(
+                            vm,
+                            state,
+                            baseline,
+                            draft.agent,
+                            creating,
+                            enabled = !saving,
+                            update = ::update,
+                        )
                     AgentSection.Engine ->
                         EngineSection(
                             vm,
@@ -941,13 +946,13 @@ private fun AgentPage(
                     AgentSection.Advanced ->
                         AdvancedSection(
                             draft.timeout,
+                            !saving,
                             draft.agent.followupMode ?: "autonomous",
                             { mode ->
                                 update { it.copy(followupMode = mode) }
                             },
-                        ) {
-                            draft = draft.copy(timeout = it)
-                            if (!conflict) saveError = null
+                        ) { timeout ->
+                            editDraft { it.copy(timeout = timeout) }
                         }
                     AgentSection.People ->
                         PeopleSection(
@@ -1023,7 +1028,7 @@ private fun AgentPage(
             text = {
                 Text(
                     when {
-                        creating && baseline.id.isBlank() -> "Cet agent ne sera pas créé."
+                        unpublished && !creation.pendingCreation -> "Cet agent ne sera pas créé."
                         changes.isEmpty() -> "Les modifications non enregistrées seront perdues."
                         changes.size == 1 -> "La modification non enregistrée sera perdue."
                         else -> "Les ${changes.size} modifications non enregistrées seront perdues."

@@ -23,36 +23,12 @@ async function waitForRender(page: Page) {
 
 // One fresh application exercises persistence between screens and real child execution.
 test('sign in, author skills, schedule work, inspect results, and sign out', async ({
-  browserName,
   page,
   workspace,
 }) => {
   test.setTimeout(120000)
   const errors: string[] = []
-  let departingChat: string | undefined
-  const navigateFromChat = async (slug: string, navigate: () => Promise<unknown>) => {
-    departingChat = `/${new URL(workspace.url).host}/api/installations/${workspace.installationId}/api/chats/${slug}`
-    try {
-      await navigate()
-    }
-    finally {
-      departingChat = undefined
-    }
-  }
-
-  page.on('pageerror', (error) => {
-    // WebKit can report cancelled reads as access-control diagnostics when
-    // Playwright replaces the document. Match only this chat during that navigation.
-    if (browserName === 'webkit' && departingChat) {
-      const suffix = ' due to access control checks.'
-      if (error.name === 'Fetch API cannot load http' && error.message === departingChat + suffix)
-        return
-      if (error.name === 'EventSource cannot load http' && error.message.startsWith(`${departingChat}/stream?`) && error.message.endsWith(suffix))
-        return
-    }
-
-    errors.push(error.message)
-  })
+  page.on('pageerror', error => errors.push(error.message))
   page.on('console', (message) => {
     if (
       message.type() === 'error'
@@ -125,9 +101,9 @@ test('sign in, author skills, schedule work, inspect results, and sign out', asy
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).status).toBe('succeeded')
   await page.goto(workspacePath(`/chats/${chat.slug}`))
   await expect(page.getByText('Ready for the next step.', { exact: true })).toBeVisible()
-  await navigateFromChat(chat.slug, () => page.reload())
+  await page.reload()
   await expect(page.getByText('Ready for the next step.', { exact: true })).toBeVisible()
-  await navigateFromChat(chat.slug, () => page.goto(workspacePath(`/rules?rule=${rule.id}`)))
+  await page.goto(workspacePath(`/rules?rule=${rule.id}`))
   await page.getByRole('switch', { name: `Enable ${rule.name}`, exact: true }).click()
   await expect(page.getByText('Disabled', { exact: true }).first()).toBeVisible()
   await page.setViewportSize({ width: 1440, height: 1000 })
@@ -163,8 +139,7 @@ test('edits supporting files and cancels work without losing history', async ({
   page,
   workspace,
 }) => {
-  await page.goto(workspacePath('/'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/')
   await openSettings(page, 'Skills')
   await page.getByRole('link', { name: 'review', exact: true }).click()
   await page.getByRole('button', { name: 'Edit review', exact: true }).click()
@@ -227,8 +202,7 @@ test('approves a scoped OAuth connector and revokes its grant', async ({
     resource: `${workspace.url}/mcp`,
     state: 'qa-state',
   })
-  await page.goto(workspacePath(`/oauth/authorize?${params}`))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, `/oauth/authorize?${params}`)
   await expect(
     page.getByRole('heading', { name: /^Let “Browser QA connector” into / }),
   ).toBeVisible()
@@ -350,8 +324,7 @@ test('appearance follows the device, persists overrides, syncs tabs and paints b
 test('dark appearance settings, empty states and connection sign-in feedback', async ({ page }, testInfo) => {
   await useRelayForHttpMocks(page)
   await page.emulateMedia({ colorScheme: 'dark' })
-  await page.goto(workspacePath('/'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/')
   await expect(page.locator('.shell')).toBeVisible()
   await page.goto(workspacePath('/settings/account'))
   await page.locator('.theme-control:not(.theme-compact) label').filter({ hasText: 'Light' }).click()

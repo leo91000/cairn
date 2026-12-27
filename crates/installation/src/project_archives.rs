@@ -125,25 +125,32 @@ pub(crate) async fn available(root: &Path, archives: &[Archive]) -> Result<bool>
     Ok(true)
 }
 
-async fn fingerprint(file: std::fs::File) -> Result<(String, u64)> {
-    tokio::task::spawn_blocking(move || {
-        use std::io::Read;
-        let mut file = file;
-        let mut hash = blake3::Hasher::new();
-        let mut buffer = vec![0; 1024 * 1024];
-        let mut bytes = 0;
-        loop {
-            let read = file.read(&mut buffer)?;
-            if read == 0 {
-                break;
-            }
-            hash.update(&buffer[..read]);
-            bytes += read as u64;
+fn read_fingerprint(
+    mut file: &std::fs::File,
+    before_read: impl Fn() -> Result<()>,
+) -> Result<(blake3::Hash, u64)> {
+    use std::io::Read;
+
+    let mut hash = blake3::Hasher::new();
+    let mut buffer = vec![0; 1024 * 1024];
+    let mut bytes = 0;
+    loop {
+        before_read()?;
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
         }
-        Ok((hash.finalize().to_hex().to_string(), bytes))
-    })
-    .await
-    .map_err(Error::internal)?
+        hash.update(&buffer[..read]);
+        bytes += read as u64;
+    }
+    Ok((hash.finalize(), bytes))
+}
+
+async fn fingerprint(file: std::fs::File) -> Result<(String, u64)> {
+    let (hash, bytes) = tokio::task::spawn_blocking(move || read_fingerprint(&file, || Ok(())))
+        .await
+        .map_err(Error::internal)??;
+    Ok((hash.to_hex().to_string(), bytes))
 }
 
 async fn extract(file: std::fs::File, target: &Path, budget: u64) -> Result<u64> {
@@ -219,24 +226,14 @@ pub(crate) async fn extract_cached_checked(
     let (file, target, descriptor, stop) =
         (file, target.to_owned(), descriptor.clone(), stop.clone());
     tokio::task::spawn_blocking(move || -> Result<()> {
-        use std::io::Read;
-        let mut file = file;
-        let mut hash = blake3::Hasher::new();
-        let mut buffer = vec![0; 1024 * 1024];
-        let mut bytes = 0;
-        loop {
+        let (hash, bytes) = read_fingerprint(&file, || {
             if stop.is_cancelled() {
                 return Err(Error::unavailable("Native base preparation stopped."));
             }
             pace.advance();
-            let count = file.read(&mut buffer)?;
-            if count == 0 {
-                break;
-            }
-            hash.update(&buffer[..count]);
-            bytes += count as u64;
-        }
-        if bytes != descriptor.bytes || hash.finalize().to_hex().as_str() != descriptor.hash {
+            Ok(())
+        })?;
+        if bytes != descriptor.bytes || hash.to_hex().as_str() != descriptor.hash {
             return Err(Error::bad("Project archive checksum mismatch."));
         }
         archive::extract_checked(

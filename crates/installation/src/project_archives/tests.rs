@@ -123,7 +123,7 @@ async fn initial_configuration_and_legacy_transfers_reclaim_cache_only_when_need
         .unwrap();
     let keep = vec!["needed".to_owned()];
     let destination = root.path().join("received");
-    crate::nodes::files::receive_with_reclaim(
+    crate::nodes::files::receive_admitted(
         &mut frames.as_slice(),
         &destination,
         0,
@@ -132,6 +132,8 @@ async fn initial_configuration_and_legacy_transfers_reclaim_cache_only_when_need
             let (data, keep) = (root.path().to_owned(), keep.clone());
             async move { reclaim_for_foreground(&data, needed, &keep).await }
         },
+        crate::nodes::files::Durability::PerFile,
+        &mut |_| Ok(()),
     )
     .await
     .unwrap();

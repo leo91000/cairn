@@ -1,4 +1,4 @@
-import type { BrowserContext, Page } from '@playwright/test'
+import type { BrowserContext, Page, Route } from '@playwright/test'
 import type { Workspace } from './fixtures'
 import { createHash, randomUUID } from 'node:crypto'
 import { writeFile } from 'node:fs/promises'
@@ -22,6 +22,22 @@ function historyNoise(id: string) {
   return Array.from({ length: 128 }, (_, index) => createHash('sha256').update(`${id}:${index}`).digest('hex')).join('')
 }
 
+function readEvents(count: number, prefix: string) {
+  return Array.from({ length: count }, (_, i) => ({
+    type: 'item.completed',
+    text: 'Checked a file',
+    payload: {
+      item: {
+        id: `${prefix}-${i}`,
+        type: 'command_execution',
+        command: 'cat README.md',
+        exit_code: 0,
+        aggregated_output: historyNoise(`${prefix}-${i}`),
+      },
+    },
+  }))
+}
+
 async function timelineChat(workspace: Workspace, title: string) {
   const chat = await workspace.api('/api/chats', 'POST', {})
   workspace.service.store.put('chats', { id: chat.id, title })
@@ -40,8 +56,7 @@ test('large timeline answers load completely through bounded content chunks', as
     if (response.url().includes('/timeline-content'))
       chunks.push(response.status())
   })
-  await page.goto(workspacePath(`${workspace.url}/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, `${workspace.url}/chats/${chat.id}`)
   await expect(page.locator('.activity-message').filter({ hasText: 'end of large answer' })).toBeVisible()
   expect(chunks.filter(status => status === 200).length).toBeGreaterThan(1)
 })
@@ -75,8 +90,7 @@ test('chat groups visible calls despite diagnostics, updates and global event ID
       hasOlder: false,
     })}\n\n`,
   }))
-  await page.goto(workspacePath(`${workspace.url}/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, `${workspace.url}/chats/${chat.id}`)
   const groups = page.getByTestId('agent-actions')
   await expect(groups).toHaveCount(1)
   await expect(groups).toContainText('Ran 65 commands')
@@ -120,8 +134,7 @@ test('markdown tables wrap prose and keep wide columns reachable within the conv
     `| ${columns.map((_, i) => `Value ${i + 1}`).join(' | ')} |`,
   ].join('\n')
   workspace.service.store.event(chat.id, 'item.completed', text, { item: { id: 'table-layout', type: 'agent_message', text } })
-  await page.goto(workspacePath(`${workspace.url}/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, `${workspace.url}/chats/${chat.id}`)
   const message = page.locator('.activity-message').filter({ hasText: 'The paragraph after the table stays readable.' })
   await expect(message.getByRole('table')).toHaveCount(2)
 
@@ -187,22 +200,9 @@ for (const viewport of ['phone', 'desktop'] as const) {
     })
 
     // Reads fold into a single summary; a window of short rows still prefetches older pages.
-    const reads = Array.from({ length: 600 }, (_, i) => ({
-      type: 'item.completed',
-      text: 'Checked a file',
-      payload: {
-        item: {
-          id: `fold-${i}`,
-          type: 'command_execution',
-          command: 'cat README.md',
-          exit_code: 0,
-          aggregated_output: historyNoise(`fold-${i}`),
-        },
-      },
-    }))
     workspace.service.store.seedEvents(chat.id, [
       ...messages,
-      ...reads,
+      ...readEvents(600, 'fold'),
       { type: 'item.completed', text: 'Latest short answer', payload: { item: { id: 'latest-short', type: 'agent_message', text: 'Latest short answer' } } },
     ])
     const requests: string[] = []
@@ -210,8 +210,7 @@ for (const viewport of ['phone', 'desktop'] as const) {
       if (request.url().includes('/history?'))
         requests.push(request.url())
     })
-    await page.goto(workspacePath(`${workspace.url}/chats/${chat.id}`))
-    await authenticateWorkspace(page)
+    await authenticateWorkspace(page, `${workspace.url}/chats/${chat.id}`)
     await expect(page.locator('.activity-message').filter({ hasText: 'Latest short answer' })).toBeVisible()
     await expect(page.locator('.activity-message').filter({ hasText: 'Buffered message 99:' })).toBeAttached()
     expect(requests.length).toBeGreaterThanOrEqual(1)
@@ -245,19 +244,15 @@ test('an older page preserves expanded newer tools and their open detail sheet',
     },
   })))
 
-  let release!: () => void
-  const gate = new Promise<void>((resolve) => {
-    release = resolve
-  })
+  const gate = Promise.withResolvers<void>()
   let requested = false
   await page.route('**/history?**', async (route) => {
     requested = true
-    await gate
+    await gate.promise
     await route.continue()
   })
   try {
-    await page.goto(workspacePath(`${workspace.url}/chats/${chat.id}`))
-    await authenticateWorkspace(page)
+    await authenticateWorkspace(page, `${workspace.url}/chats/${chat.id}`)
     const groups = page.getByTestId('agent-actions')
     await expect(groups).toHaveCount(1)
     const group = groups.first()
@@ -270,14 +265,14 @@ test('an older page preserves expanded newer tools and their open detail sheet',
     await expect(sheet).toBeVisible()
     // A pending automatic page can finish while the reader inspects a tool.
     await expect.poll(() => requested).toBe(true)
-    release()
+    gate.resolve()
     await expect(group).toContainText('Ran 420 commands')
     await expect(sheet).toBeVisible()
     await expect(sheet).toContainText(label)
     await expect(page.getByTestId('agent-step')).toHaveCount(stepCount)
   }
   finally {
-    release()
+    gate.resolve()
     await page.unrouteAll({ behavior: 'wait' })
   }
 })
@@ -308,22 +303,18 @@ test('one refresh reveals a failure interleaved by reordered history', async ({ 
     ...Array.from({ length: 300 }, (_, i) => call(i, false)),
   ])
 
-  let release!: () => void
-  const gate = new Promise<void>((resolve) => {
-    release = resolve
-  })
+  const gate = Promise.withResolvers<void>()
   await page.route('**/history?**', async (route) => {
-    await gate
+    await gate.promise
     await route.continue()
   })
   try {
-    await page.goto(workspacePath(`${workspace.url}/chats/${chat.id}`))
-    await authenticateWorkspace(page)
+    await authenticateWorkspace(page, `${workspace.url}/chats/${chat.id}`)
     const group = page.getByTestId('agent-actions')
     await group.locator(':scope > button').click()
     const steps = group.getByTestId('agent-step')
     await expect(steps.first()).toContainText('task-270')
-    release()
+    gate.resolve()
     const refresh = group.getByText('Show updates (1)')
     await expect(refresh).toBeVisible()
     await expect(steps.first()).toContainText('task-270')
@@ -333,7 +324,7 @@ test('one refresh reveals a failure interleaved by reordered history', async ({ 
     await expect(steps.first()).toContainText('Exit 1')
   }
   finally {
-    release()
+    gate.resolve()
     await page.unrouteAll({ behavior: 'wait' })
   }
 })
@@ -342,20 +333,7 @@ test('automatic history pauses on errors and resumes only after retry', async ({
   await useRelayForHttpMocks(page)
   const { chat } = await timelineChat(workspace, 'Retrying history')
   // More than the opening window and one older page, so a third request follows the retry.
-  const events = Array.from({ length: 1400 }, (_, i) => ({
-    type: 'item.completed',
-    text: 'Checked a file',
-    payload: {
-      item: {
-        id: `retry-${i}`,
-        type: 'command_execution',
-        command: 'cat README.md',
-        exit_code: 0,
-        aggregated_output: historyNoise(`retry-${i}`),
-      },
-    },
-  }))
-  workspace.service.store.seedEvents(chat.id, events)
+  workspace.service.store.seedEvents(chat.id, readEvents(1400, 'retry'))
 
   let requests = 0
   let fail = true
@@ -366,8 +344,7 @@ test('automatic history pauses on errors and resumes only after retry', async ({
     else
       await route.continue()
   })
-  await page.goto(workspacePath(`${workspace.url}/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, `${workspace.url}/chats/${chat.id}`)
   const retry = page.getByRole('button', { name: 'Retry', exact: true })
   await expect(retry).toBeVisible()
   expect(requests).toBe(1)
@@ -394,8 +371,7 @@ test('automatic history pauses on errors and resumes only after retry', async ({
 })
 
 test('signing out closes live subscriptions before the session is revoked', async ({ page, workspace }) => {
-  await page.goto(workspacePath(workspace.url))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, workspace.url)
   await sidebar(page).getByRole('link', { name: 'New conversation', exact: true }).click()
   await expect(page.getByRole('heading', { name: 'What are we building?' })).toBeVisible()
   const unauthorized: string[] = []
@@ -531,8 +507,6 @@ test('two independent clients follow deltas, recover offline, refresh mid-answer
       await expect(message(other)).toContainText(checkpoint)
     }
 
-    await expect(message(page)).toContainText('100')
-    await expect(message(other)).toContainText('100')
     await expect(message(page)).toHaveCount(1)
     await expect(message(other)).toHaveCount(1)
     // Compare streamed content: the header clock is not part of the provider output.
@@ -566,6 +540,18 @@ test('two independent clients follow deltas, recover offline, refresh mid-answer
   }
 })
 
+async function continueHeldStream(route: Route, gate: Promise<void>) {
+  await gate
+  try {
+    await route.continue()
+  }
+  catch (error) {
+    // pageshow may replace an EventSource while its request is deliberately held.
+    if (!(error instanceof Error) || !error.message.includes('Route is already handled'))
+      throw error
+  }
+}
+
 test('cached history survives reload, allows a rollback cache to reopen, and clears on logout', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   const chat = await workspace.api('/api/chats', 'POST', {})
@@ -596,43 +582,17 @@ test('cached history survives reload, allows a rollback cache to reopen, and cle
     request.onerror = () => reject(request.error)
   }))
   expect(await openPreviousCache()).toBe(true)
-  await page.goto(workspacePath(`${workspace.url}/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, `${workspace.url}/chats/${chat.id}`)
   await expect(page.locator('.activity-message').filter({ hasText: 'Cache persistence proof' }).first()).toBeVisible()
-  const count = (current = false) => page.evaluate(({ chatId, current }) => new Promise<number>((resolve, reject) => {
-    const request = indexedDB.open('cairn-history-v5')
-    request.onsuccess = () => {
-      const db = request.result
-      const tx = db.transaction('entries', 'readonly')
-      const read = tx.objectStore('entries').getAll()
-      read.onsuccess = () => resolve(current
-        ? read.result.filter(entry => entry.key.endsWith(`/chats/${chatId}/stream`) && JSON.parse(entry.text).cursor > 0).length
-        : read.result.length)
-      tx.oncomplete = () => db.close()
-    }
-
-    request.onerror = () => reject(request.error)
-  }), { chatId: chat.id, current })
-  await expect.poll(() => count(true)).toBe(1)
+  await expect.poll(async () => (await historyCache(page, chat.id)).currentCount).toBe(1)
   // The new client discards old snapshots. The previous client can still create
   // a working cache at its original database version after a server rollback.
   expect(await openPreviousCache()).toBe(true)
   const requests: string[] = []
-  let release!: () => void
-  const gate = new Promise<void>((resolve) => {
-    release = resolve
-  })
+  const gate = Promise.withResolvers<void>()
   await page.route(`**/api/chats/${chat.id}/stream?**`, async (route) => {
     requests.push(route.request().url())
-    await gate
-    try {
-      await route.continue()
-    }
-    catch (error) {
-      // pageshow may replace an EventSource while its request is deliberately held.
-      if (!(error instanceof Error) || !error.message.includes('Route is already handled'))
-        throw error
-    }
+    await continueHeldStream(route, gate.promise)
   })
   try {
     await page.reload()
@@ -642,7 +602,7 @@ test('cached history survives reload, allows a rollback cache to reopen, and cle
     expect(Number(new URL(requests[0]).searchParams.get('after'))).toBeGreaterThan(0)
   }
   finally {
-    release()
+    gate.resolve()
     await page.unrouteAll({ behavior: 'wait' })
   }
 
@@ -652,7 +612,7 @@ test('cached history survives reload, allows a rollback cache to reopen, and cle
   // The installation can show the sign-in form before the browser reaches the account page.
   await page.waitForURL(new URL('/', workspace.url).href)
   await expect(page.getByLabel('Email address')).toBeVisible()
-  await expect.poll(() => count()).toBe(0)
+  await expect.poll(async () => (await historyCache(page, chat.id)).totalCount).toBe(0)
   expect(await openPreviousCache()).toBe(true)
 })
 
@@ -665,67 +625,20 @@ test('a cached conversation restores the reading offset while its stream is stil
     workspace.service.store.event(chat.id, 'item.completed', text, { item: { id: `cache-${i}`, type: 'agent_message', text } })
   }
 
-  await page.goto(workspacePath(`${workspace.url}/chats/${chatKey}`))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, `${workspace.url}/chats/${chatKey}`)
   await expect(page.locator('.activity-message').filter({ hasText: 'Saved reading position 39.' })).toBeVisible()
   const scroller = page.getByRole('region', { name: 'Activity output' })
   // Reading older output pauses following.
   await scroller.evaluate(element => element.scrollTop = 300)
   await expect(page.getByRole('button', { name: 'Latest messages', exact: true })).toBeVisible()
   await expect.poll(() => scroller.evaluate(element => element.scrollTop)).toBe(300)
-  await expect.poll(() => page.evaluate(() => new Promise<number>((resolve) => {
-    const request = indexedDB.open('cairn-history-v5')
-    request.onsuccess = () => {
-      const db = request.result
-      const tx = db.transaction('entries', 'readonly')
-      const read = tx.objectStore('entries').getAll()
-      read.onsuccess = () => resolve(read.result.map(entry => JSON.parse(entry.text).position?.top).find(top => top === 300) ?? -1)
-      tx.oncomplete = () => db.close()
-    }
-  }))).toBe(300)
+  await expect.poll(async () => (await savedHistory(page, chat.id))?.top).toBe(300)
   // A previous visit may have cached "running" just before the conversation completed.
   await page.goto(workspacePath(`${workspace.url}/agents`))
-  await page.evaluate(() => new Promise<void>((resolve, reject) => {
-    const request = indexedDB.open('cairn-history-v5')
-    request.onsuccess = () => {
-      const db = request.result
-      const tx = db.transaction('entries', 'readwrite')
-      const store = tx.objectStore('entries')
-      const read = store.getAll()
-      read.onsuccess = () => {
-        for (const entry of read.result) {
-          const value = JSON.parse(entry.text)
-          // The saved conversation list is not a conversation.
-          if (value.state?.execution)
-            value.state.execution.status = 'running'
-          store.put({ ...entry, text: JSON.stringify(value) })
-        }
-      }
-
-      tx.oncomplete = () => {
-        db.close()
-        resolve()
-      }
-
-      tx.onerror = () => reject(tx.error)
-    }
-  }))
-  let release!: () => void
-  const gate = new Promise<void>((resolve) => {
-    release = resolve
-  })
+  await historyCache(page, chat.id, 'markRunning')
+  const gate = Promise.withResolvers<void>()
   const streamRoute = new RegExp(`/api/chats/(?:${chat.id}|${chat.slug})/stream\\?`)
-  await page.route(streamRoute, async (route) => {
-    await gate
-    try {
-      await route.continue()
-    }
-    catch (error) {
-      // pageshow may replace an EventSource while its request is deliberately held.
-      if (!(error instanceof Error) || !error.message.includes('Route is already handled'))
-        throw error
-    }
-  })
+  await page.route(streamRoute, route => continueHeldStream(route, gate.promise))
   try {
     await page.goto(workspacePath(`${workspace.url}/chats/${chatKey}`))
     // Restores the cached reading offset before the stream connects.
@@ -734,7 +647,7 @@ test('a cached conversation restores the reading offset while its stream is stil
     await expect(page.getByRole('button', { name: 'Latest messages', exact: true })).toBeVisible()
   }
   finally {
-    release()
+    gate.resolve()
     await page.unrouteAll({ behavior: 'wait' })
   }
 
@@ -761,21 +674,74 @@ test('a cached conversation restores the reading offset while its stream is stil
   await expectFollowing(page)
 })
 
-function savedHistory(page: Page, id: string) {
-  return page.evaluate(chatId => new Promise<{ cursor: number, top?: number, follow?: boolean } | null>((resolve) => {
-    const open = indexedDB.open('cairn-history-v5')
-    open.onsuccess = () => {
-      const db = open.result
-      const tx = db.transaction('entries')
-      const request = tx.objectStore('entries').getAll()
-      request.onsuccess = () => {
-        const value = request.result.map(entry => JSON.parse(entry.text)).find(entry => entry.state?.execution?.chatId === chatId)
-        resolve(value ? { cursor: value.cursor, top: value.position?.top, follow: value.position?.follow } : null)
+interface SavedHistory {
+  cursor: number
+  top?: number
+  follow?: boolean
+  entryCount: number
+  hasOlder?: boolean
+}
+
+function historyCache(page: Page, chatId: string, operation: 'read' | 'markRunning' = 'read') {
+  return page.evaluate(async ({ chatId, operation }) => {
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const open = indexedDB.open('cairn-history-v5')
+      open.onsuccess = () => resolve(open.result)
+      open.onerror = () => reject(open.error)
+    })
+
+    try {
+      const tx = db.transaction('entries', operation === 'read' ? 'readonly' : 'readwrite')
+      const store = tx.objectStore('entries')
+      const read = store.getAll()
+      const done = Promise.withResolvers<void>()
+      tx.onerror = tx.onabort = () => done.reject(tx.error ?? new Error('History transaction failed'))
+      tx.oncomplete = () => done.resolve()
+      read.onerror = () => done.reject(read.error)
+
+      let currentCount = 0
+      let saved: SavedHistory | undefined
+      read.onsuccess = () => {
+        try {
+          for (const entry of read.result) {
+            const value = JSON.parse(entry.text)
+            if (entry.key.endsWith(`/chats/${chatId}/stream`) && value.cursor > 0)
+              currentCount++
+            if (value.state?.execution?.chatId === chatId) {
+              saved = {
+                cursor: value.cursor,
+                top: value.position?.top,
+                follow: value.position?.follow,
+                entryCount: value.entries.length,
+                hasOlder: value.hasOlder,
+              }
+            }
+
+            if (operation === 'markRunning') {
+              // The saved conversation list is not a conversation.
+              if (value.state?.execution)
+                value.state.execution.status = 'running'
+              store.put({ ...entry, text: JSON.stringify(value) })
+            }
+          }
+        }
+        catch (error) {
+          done.reject(error)
+          tx.abort()
+        }
       }
 
-      tx.oncomplete = () => db.close()
+      await done.promise
+      return { totalCount: read.result.length, currentCount, saved }
     }
-  }), id)
+    finally {
+      db.close()
+    }
+  }, { chatId, operation })
+}
+
+async function savedHistory(page: Page, id: string) {
+  return (await historyCache(page, id)).saved
 }
 
 // Capture even the shortest cascade before the browser can finish it.
@@ -846,8 +812,7 @@ test('following the latest output resumes a long backlog on the recent window, w
       streams.push(request.url())
   })
   write(0, 40)
-  await page.goto(workspacePath(`${workspace.url}/chats/${chatKey}`))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, `${workspace.url}/chats/${chatKey}`)
   await expect(line(39)).toBeVisible()
   await expect.poll(async () => (await saved())?.cursor ?? 0).toBeGreaterThan(0)
 
@@ -925,7 +890,6 @@ test('recent history loads older pages without moving the reader and survives a 
   workspace.service.store.seedEvents(chat.id, events)
 
   const savedEvents = workspace.service.store.events(chat.id)
-  expect(savedEvents).toHaveLength(550)
   expect(savedEvents.map(({
     chatId,
     type,
@@ -940,35 +904,36 @@ test('recent history loads older pages without moving the reader and survives a 
     events.map(event => ({ chatId: chat.id, ...event })),
   )
   expect(savedEvents[0].id).toBeGreaterThan(previousEventId)
-  expect(new Set(savedEvents.map(event => event.id)).size).toBe(550)
   expect(savedEvents.every((event, index) => index === 0 || event.id > savedEvents[index - 1].id)).toBe(true)
 
-  await page.goto(workspacePath(`${workspace.url}/chats/${chatKey}`))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, `${workspace.url}/chats/${chatKey}`)
   await expect(page.locator('.activity-message').filter({ hasText: 'Paged line 549' })).toBeVisible()
   await expect(page.locator('.activity-message').filter({ hasText: 'Paged line 249' })).toHaveCount(0)
-  let release!: () => void
-  const gate = new Promise<void>((resolve) => {
-    release = resolve
-  })
+  const gate = Promise.withResolvers<void>()
   let requested = false
   await page.route('**/history?**', async (route) => {
     requested = true
-    await gate
+    await gate.promise
     await route.continue()
   })
   const scroller = page.getByRole('region', { name: 'Activity output' })
-  // Prefetch before reaching the start, as on Android.
-  await scroller.evaluate(el => el.scrollTop = 2 * el.clientHeight)
-  await expect.poll(() => requested).toBe(true)
-  // Continue scrolling while the older page is in flight.
-  await scroller.evaluate(el => el.scrollTop -= 120)
-  const anchor = page.locator('.activity-message').filter({ hasText: 'Paged line 250' })
-  const top = (await anchor.boundingBox())!.y
-  release()
-  await expect(page.locator('.activity-message').filter({ hasText: 'Paged line 150' })).toBeAttached()
-  await expect.poll(async () => Math.abs((await anchor.boundingBox())!.y - top)).toBeLessThan(2)
-  await page.unrouteAll({ behavior: 'wait' })
+  try {
+    // Prefetch before reaching the start, as on Android.
+    await scroller.evaluate(el => el.scrollTop = 2 * el.clientHeight)
+    await expect.poll(() => requested).toBe(true)
+    // Continue scrolling while the older page is in flight.
+    await scroller.evaluate(el => el.scrollTop -= 120)
+    const anchor = page.locator('.activity-message').filter({ hasText: 'Paged line 250' })
+    const top = (await anchor.boundingBox())!.y
+    gate.resolve()
+    await expect(page.locator('.activity-message').filter({ hasText: 'Paged line 150' })).toBeAttached()
+    await expect.poll(async () => Math.abs((await anchor.boundingBox())!.y - top)).toBeLessThan(2)
+  }
+  finally {
+    gate.resolve()
+    await page.unrouteAll({ behavior: 'wait' })
+  }
+
   await useRelayForHttpMocks(page)
   // Read beyond the former 200-event cache window, then persist all loaded pages.
   await scroller.evaluate(el => el.scrollTop = 0)
@@ -977,35 +942,19 @@ test('recent history loads older pages without moving the reader and survives a 
   await expect(page.locator('.activity-message').filter({ hasText: 'Paged line 000' })).toBeAttached()
   // Wait for the complete history and pagination boundary to reach disk before
   // asserting that reopening needs no history requests at all.
+  const savedPage = async () => {
+    const saved = await savedHistory(page, chat.id)
+    return { complete: !!saved && saved.entryCount >= 550 && saved.hasOlder === false, follow: saved?.follow }
+  }
+
   await expect.poll(async () => {
     await scroller.evaluate(el => el.scrollTop = 0)
-    return page.evaluate(chatId => new Promise<boolean>((resolve) => {
-      const open = indexedDB.open('cairn-history-v5')
-      open.onsuccess = () => {
-        const db = open.result
-        const tx = db.transaction('entries')
-        const request = tx.objectStore('entries').getAll()
-        request.onsuccess = () => resolve(request.result.some((entry) => {
-          const saved = JSON.parse(entry.text)
-          return saved.state?.execution?.chatId === chatId && saved.entries.length >= 550 && saved.hasOlder === false
-        }))
-        tx.oncomplete = () => db.close()
-      }
-    }), chat.id)
-  }).toBe(true)
-  // Move back to the latest content and let its bounded disk snapshot commit.
+    return savedPage()
+  }).toEqual({ complete: true, follow: false })
+  // Move back to the latest content and wait for the new reading position to commit.
   await page.getByRole('button', { name: 'Latest messages', exact: true }).click()
   await expect(page.locator('.activity-message').filter({ hasText: 'Paged line 549' })).toBeVisible()
-  await expect.poll(() => page.evaluate(() => new Promise<number>((resolve) => {
-    const open = indexedDB.open('cairn-history-v5')
-    open.onsuccess = () => {
-      const db = open.result
-      const tx = db.transaction('entries')
-      const request = tx.objectStore('entries').getAll()
-      request.onsuccess = () => resolve(Math.max(0, ...request.result.map(e => JSON.parse(e.text).entries?.length ?? 0)))
-      tx.oncomplete = () => db.close()
-    }
-  }))).toBeGreaterThanOrEqual(550)
+  await expect.poll(savedPage).toEqual({ complete: true, follow: true })
   let repeatedHistoryReads = 0
   page.on('request', (request) => {
     if (request.url().includes(`/chats/${chat.id}/history?`) || request.url().includes(`/chats/${chat.slug}/history?`))
@@ -1036,8 +985,7 @@ test('disk admission stays in the conversation title until startup is confirmed'
   const reason = 'Waiting for capacity. No authorized node has a free execution slot and enough shared headroom. Titan needs 2.15 GB more disk space (staging reserve). The existing environment is preserved.'
   workspace.service.store.updateRun(chat.id, { accountWaitReason: reason })
   try {
-    await page.goto(workspacePath(`${workspace.url}/chats/${chat.id}`))
-    await authenticateWorkspace(page)
+    await authenticateWorkspace(page, `${workspace.url}/chats/${chat.id}`)
     const title = page.locator('.chat-header h1')
     await expect(title.getByText('Waiting for disk space')).toBeVisible()
     await expect(page.getByText(reason)).toHaveCount(0)

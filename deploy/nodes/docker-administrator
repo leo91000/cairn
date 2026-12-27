@@ -21,11 +21,15 @@ for plugin in buildx compose; do
   fi
 done
 case "$docker_command" in
-  --version|--help|help|context)
+  -v|--version|--help|help|context)
     exec /opt/cairn-docker/bin/docker --config "$client_config" "$@"
     ;;
+  build)
+    if test "$docker_subcommand" = --help; then
+      exec /opt/cairn-docker/bin/docker --config "$client_config" "$@"
+    fi
+    ;;
   compose|buildx)
-    plugin=$docker_command
     case "$docker_subcommand" in
       version|--help|help)
         exec /opt/cairn-docker/bin/docker --config "$client_config" "$@"

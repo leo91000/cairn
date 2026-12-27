@@ -30,6 +30,13 @@ pub enum Scope {
 }
 
 impl Scope {
+    pub(super) fn with_management(self, management: Option<super::management::Authority>) -> Self {
+        match management {
+            Some(authority) => Self::Managed(Box::new(self), authority),
+            None => self,
+        }
+    }
+
     /// What the script receives about the instances it may use. Never secret values.
     pub fn instances(&self) -> Vec<Value> {
         match self {
@@ -156,7 +163,7 @@ pub(crate) async fn authorize(s: &Service, scope: &Scope) -> Result<()> {
 
 /// Take the local grant/revision snapshot after all remote authorization.
 pub(crate) fn authorize_in(db: &crate::store::Db<'_>, scope: &Scope) -> Result<()> {
-    match scope {
+    let (instances, agent): (&[Connection], Option<&str>) = match scope {
         Scope::Contributions(inner, authorities) => {
             for (_, authority) in authorities {
                 authority.authorize(db)?;
@@ -171,15 +178,11 @@ pub(crate) fn authorize_in(db: &crate::store::Db<'_>, scope: &Scope) -> Result<(
             draft.authorize(db)?;
             return Ok(());
         }
-        _ => {}
-    }
-    let (instances, agent): (&[Connection], Option<&str>) = match scope {
         Scope::Instance(connection) => (std::slice::from_ref(connection.as_ref()), None),
         Scope::Agent {
             agent_id,
             instances,
         } => (instances, Some(agent_id)),
-        Scope::Managed(..) | Scope::Contributions(..) | Scope::Draft(..) => unreachable!(),
     };
     for expected in instances {
         let current = db
@@ -294,14 +297,8 @@ pub async fn invoke(
             },
         )
         .await;
-    if let Scope::Draft(_, draft) = scope {
-        let draft = draft.clone();
-        s.store.read(move |db| draft.authorize(db)).await?;
-    } else {
-        for instance in scope.instances() {
-            current(s, scope, &json!({ "instance": instance["id"] })).await?;
-        }
-    }
+    authorize(s, scope).await?;
+
     match (result, refused.into_inner().unwrap()) {
         (Ok(value), _) => Ok(value),
         (Err(InvocationError::Rejected(message)), _) => Err(Error::bad_gateway(message)),

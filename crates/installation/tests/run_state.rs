@@ -1,7 +1,7 @@
 //! Lifecycle writes keep admission constraints and partial failures atomic.
 use cairn_contracts::{ExecutionState, RunStatus};
 use cairn_installation::{nodes::run_placement::PlacementChanges, runs::RunChanges, store::Store};
-use serde_json::json;
+use serde_json::{Value, json};
 
 fn state(chat_id: &str) -> ExecutionState {
     serde_json::from_value(json!({
@@ -12,19 +12,23 @@ fn state(chat_id: &str) -> ExecutionState {
     .unwrap()
 }
 
+async fn admit_chat(store: &Store, boundary: Value) {
+    store
+        .transaction(move |db| {
+            db.save_conversation_boundary(&json!({ "id": "chat" }))?;
+            db.admit_run(&state("chat"), None, &boundary)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn unchanged_lifecycle_assignments_do_not_wake_subscribers() {
     let root = tempfile::tempdir().unwrap();
     let store = Store::open(root.path()).unwrap();
     let expected = state("chat");
-    store
-        .transaction(|db| {
-            db.save_conversation_boundary(&json!({ "id": "chat" }))?;
-            db.admit_run(&state("chat"), None, &json!({}))?;
-            Ok(())
-        })
-        .await
-        .unwrap();
+    admit_chat(&store, json!({})).await;
     let changes = store.subscribe();
     let revision = store.revision();
     for change in [
@@ -61,18 +65,11 @@ async fn unchanged_lifecycle_assignments_do_not_wake_subscribers() {
 async fn unchanged_boundary_patches_preserve_null_presence_without_notifications() {
     let root = tempfile::tempdir().unwrap();
     let store = Store::open(root.path()).unwrap();
-    store
-        .transaction(|db| {
-            db.save_conversation_boundary(&json!({ "id": "chat" }))?;
-            db.admit_run(
-                &state("chat"),
-                None,
-                &json!({ "storage": { "mode": "vm-image", "localBytes": 0 } }),
-            )?;
-            Ok(())
-        })
-        .await
-        .unwrap();
+    admit_chat(
+        &store,
+        json!({ "storage": { "mode": "vm-image", "localBytes": 0 } }),
+    )
+    .await;
     let mut changes = store.subscribe();
     let revision = store.revision();
     for patch in [
@@ -116,14 +113,7 @@ async fn unchanged_boundary_patches_preserve_null_presence_without_notifications
 async fn domain_changes_still_commit_when_lifecycle_fields_are_unchanged() {
     let root = tempfile::tempdir().unwrap();
     let store = Store::open(root.path()).unwrap();
-    store
-        .transaction(|db| {
-            db.save_conversation_boundary(&json!({ "id": "chat" }))?;
-            db.admit_run(&state("chat"), None, &json!({}))?;
-            Ok(())
-        })
-        .await
-        .unwrap();
+    admit_chat(&store, json!({})).await;
     let mut changes = store.subscribe();
     let lifecycle = store
         .change_run(

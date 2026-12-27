@@ -1035,14 +1035,20 @@ impl Session {
                         if was_terminal {
                             update["status"] = call["status"].clone();
                             if !updates_tool_activity(&update) || !tool.retained_details {
-                                // Keep the last complete projection when there is
-                                // not enough retained state to merge a sparse update.
-                                if update["kind"].is_null() && call["kind"] == "delete" {
-                                    update["kind"] = "delete".into();
-                                }
+                                // Diff-only updates still need the completed tool's
+                                // name, target path and create-only flags.
+                                let metadata: &Value = if tool.retained_details {
+                                    call
+                                } else {
+                                    if update["kind"].is_null() && call["kind"] == "delete" {
+                                        update["kind"] = "delete".into();
+                                    }
+                                    &update
+                                };
                                 return Ok(file_changes(
                                     tool.index,
-                                    &update,
+                                    metadata,
+                                    &update["content"],
                                     &mut tool.file_changes,
                                 )
                                 .into_iter()
@@ -1081,7 +1087,7 @@ impl Session {
                                 starts && (tool_name == "swarm" || !self.settles_subagents);
                         }
                         let changes = if !was_terminal || update["content"].is_array() {
-                            file_changes(tool.index, call, &mut tool.file_changes)
+                            file_changes(tool.index, call, &call["content"], &mut tool.file_changes)
                         } else {
                             None
                         };
@@ -1460,10 +1466,7 @@ fn classify_inline_media(name: &str, bytes: &[u8]) -> Option<(&'static str, &'st
         }
         return None;
     }
-    if bytes.get(4..8) == Some(b"ftyp") {
-        return classify_iso_bmff(name, bytes);
-    }
-    None
+    classify_iso_bmff(name, bytes)
 }
 
 /// Keep the local path for every upload. Only verified staged bytes may
@@ -1777,12 +1780,17 @@ fn tool_step(index: i64, call: &Value, native: bool) -> Value {
     })
 }
 
-fn file_changes(index: i64, call: &Value, previous: &mut Option<[u8; 32]>) -> Option<Value> {
+fn file_changes(
+    index: i64,
+    call: &Value,
+    content: &Value,
+    previous: &mut Option<[u8; 32]>,
+) -> Option<Value> {
     if call["status"] != "completed" {
         return None;
     }
     let parameters = native_parameters(call);
-    let changes = call["content"]
+    let changes = content
         .as_array()?
         .iter()
         .filter_map(|content| {

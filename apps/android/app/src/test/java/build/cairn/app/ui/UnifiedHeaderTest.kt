@@ -8,9 +8,9 @@ import androidx.core.graphics.Insets
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.test.core.app.ApplicationProvider
-import androidx.work.Configuration
 import androidx.work.testing.*
 import build.cairn.app.data.NotificationPreferences
+import build.cairn.app.initializeSynchronousWorkManager
 import java.io.File
 import kotlin.math.roundToInt
 import kotlinx.coroutines.runBlocking
@@ -34,10 +34,7 @@ class UnifiedHeaderTest(private val cutoutHeightDp: Int) : UnifiedHeaderCases() 
     @Before
     fun setup() {
         val application = ApplicationProvider.getApplicationContext<Application>()
-        WorkManagerTestInitHelper.initializeTestWorkManager(
-            application,
-            Configuration.Builder().setExecutor(SynchronousExecutor()).build(),
-        )
+        initializeSynchronousWorkManager(application)
         // Preferences outlive a Robolectric test: clear a push notice left by another one so
         // nothing but the header sits under the status bar.
         runBlocking { NotificationPreferences(application).setEnabled(false) }
@@ -80,7 +77,7 @@ class UnifiedHeaderTest(private val cutoutHeightDp: Int) : UnifiedHeaderCases() 
             .captureToImage()
             .asAndroidBitmap()
             .let { bitmap ->
-                File(dir, "header-$name.png").outputStream().use {
+                File(dir, "header-$name-${cutoutHeightDp}dp.png").outputStream().use {
                     bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
                 }
             }

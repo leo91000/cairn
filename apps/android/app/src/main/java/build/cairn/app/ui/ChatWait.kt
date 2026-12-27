@@ -29,7 +29,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import build.cairn.app.data.*
 import build.cairn.contracts.ChatWaitResume
-import kotlinx.coroutines.delay
 import kotlinx.serialization.json.*
 
 private fun jobName(result: JsonObject?) = result?.get("jobResult").asObject()?.get("name").text()
@@ -184,7 +183,6 @@ private val failures = setOf("failure", "failed", "error", "startup_failure", "t
 // Codex names the workspace server; Claude and OpenCode prefix the tool with it.
 private val workspaceWaitTool = Regex("^(?:mcp__)?cairn_workspace(?:__|_|\\.)(?:sleep|wait_for)$")
 
-/** A tool call's arguments, which some providers record as JSON text. */
 internal fun isWaitTool(item: JsonObject?): Boolean {
     val tool = item.string("tool")
     return workspaceWaitTool.matches(tool) ||
@@ -374,19 +372,12 @@ internal fun waitTarget(wakeup: ChatWakeup, now: Long = System.currentTimeMillis
             )
         // A plugin condition reads as its plugin words it.
         condition != null -> {
-            val display = wakeup.displayJson
+            val display = wakeup.display
             WaitTarget(
                 WaitKind.CONDITION,
-                display?.get("title").text().ifBlank { "Attente d’une condition" },
-                display?.get("short").text().ifBlank { "Condition" },
-                display
-                    ?.get("details")
-                    .asArray()
-                    .orEmpty()
-                    .map { it.text() }
-                    .filter {
-                        it.isNotBlank()
-                    },
+                display?.title.orEmpty().ifBlank { "Attente d’une condition" },
+                display?.short.orEmpty().ifBlank { "Condition" },
+                display?.details.orEmpty().filter { it.isNotBlank() },
             )
         }
         else -> {
@@ -453,8 +444,6 @@ internal fun waitDeadline(wakeup: ChatWakeup, now: Long = System.currentTimeMill
         wakeup.condition != null -> "Résultat attendu avant ${wakeTime(wakeup.wakeAt, now)}"
         else -> "Reprise prévue à ${wakeTime(wakeup.wakeAt, now)}"
     }
-
-/** Marker for an immediate wake-up. */
 
 /** A plugin's words for a result, when it gave a title. */
 private fun resultDisplay(observation: JsonObject): WaitOutcome? {
@@ -585,7 +574,7 @@ private fun groupOutcome(observation: JsonObject, members: JsonArray): WaitOutco
         listOf(
                 if (failed > 0) "$failed en échec" else "",
                 if (warned > 0) "$warned à vérifier" else "",
-                if (failed + warned > 0) "$succeeded réussis" else "",
+                if (failed + warned > 0) plural(succeeded, "réussi") else "",
             )
             .filter { it.isNotEmpty() }
             .joinToString(" · "),
@@ -714,14 +703,9 @@ internal fun WaitCard(wait: ActivityWait) {
     val paused = state.paused
     val pending = state.pending
     val pausable = state.pausable
-    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(pending) {
-        now = System.currentTimeMillis()
-        while (pending) {
-            delay(1000)
-            now = System.currentTimeMillis()
-        }
-    }
+    val now =
+        if (pending) rememberNow(wakeup?.id)
+        else remember(wakeup?.id) { System.currentTimeMillis() }
     val reason = wakeup?.reason ?: wait.reason
     // Cairn updates the pending wakeup, and its plugin's words, as it polls; the event keeps the
     // original.
@@ -989,31 +973,24 @@ internal fun WaitCard(wait: ActivityWait) {
                                     )
                             }
                     }
-                    if (pending && wakeup != null && resume == null) {
+                    val countdown = pending && resume == null
+                    if (wakeup != null && (countdown || (paused && !finished))) {
                         Spacer(Modifier.width(10.dp))
                         Column(horizontalAlignment = Alignment.End) {
-                            Text(
-                                waitCountdown(wakeup, now),
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.primary,
-                            )
-                            // A timer names its time in the title already.
-                            if (wakeup.condition != null)
+                            if (countdown)
                                 Text(
-                                    "échéance ${wakeTime(wakeup.wakeAt, now)}",
-                                    style = MaterialTheme.typography.labelSmall,
+                                    waitCountdown(wakeup, now),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                            else
+                                Text(
+                                    "En pause",
+                                    style = MaterialTheme.typography.titleSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
-                        }
-                    } else if (paused && !finished && wakeup != null) {
-                        Spacer(Modifier.width(10.dp))
-                        Column(horizontalAlignment = Alignment.End) {
-                            Text(
-                                "En pause",
-                                style = MaterialTheme.typography.titleSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
+                            // A timer names its time in the title already.
                             if (wakeup.condition != null)
                                 Text(
                                     "échéance ${wakeTime(wakeup.wakeAt, now)}",

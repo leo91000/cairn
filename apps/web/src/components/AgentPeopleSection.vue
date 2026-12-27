@@ -29,15 +29,12 @@ const props = defineProps<{
   loading: boolean
   loaded: boolean
   error: string
-  // The installation predates account access: every member can use every agent.
   saving: string[]
   failure: { accountId: string, message: string } | null
 }>()
 const emit = defineEmits<{ retry: [], change: [accountId: string, allow: boolean] }>()
 const controls = inject(installationKey, null)
 const ownerEmail = computed(() => controls?.current.value?.email || 'Installation owner')
-const members = computed(() => props.rows.filter(row => row.known))
-const leftovers = computed(() => props.rows.filter(row => !row.known))
 const name = computed(() => props.agentName || 'this agent')
 const useHelp = computed(() => [
   `People you allow here can start conversations with ${name.value}, continue and steer them, answer its questions and schedule its tasks. Everyone in the installation still sees every conversation and can pause or stop work.`,
@@ -115,7 +112,7 @@ const reason = computed(() => props.error === 'Members could not be loaded.' ? '
           </li>
         </template>
 
-        <li v-for="row in [...members, ...leftovers]" :key="row.accountId" class="grid min-h-16 min-w-0 grid-cols-[minmax(0,1fr)] gap-1 px-4.5 py-3 phone:px-4">
+        <li v-for="row in rows" :key="row.accountId" class="grid min-h-16 min-w-0 grid-cols-[minmax(0,1fr)] gap-1 px-4.5 py-3 phone:px-4">
           <div class="flex min-w-0 items-center gap-3.5">
             <PersonAvatar :name="row.known ? row.email : '?'" :identity="row.accountId" :size="34" />
             <span class="min-w-0 flex-1">
@@ -153,7 +150,7 @@ const reason = computed(() => props.error === 'Members could not be loaded.' ? '
           </AccessChip>
         </li>
 
-        <li v-if="loaded && !members.length && !leftovers.length && !invited.length" class="flex items-start gap-3.5 px-4.5 py-4 text-sm text-muted phone:px-4">
+        <li v-if="loaded && !rows.length && !invited.length" class="flex items-start gap-3.5 px-4.5 py-4 text-sm text-muted phone:px-4">
           <Icon :name="Users" :size="18" class="mt-0.5 shrink-0" />
           <span>No members yet. Invite people from <span class="font-medium text-ink">People</span> in the installation's settings, then choose here who can use {{ name }}.</span>
         </li>

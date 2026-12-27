@@ -68,11 +68,6 @@ export class SecretRedactor {
     this.patterns = [...all].sort((left, right) => right.length - left.length)
   }
 
-  forget() {
-    this.secrets.clear()
-    this.patterns = []
-  }
-
   redactString(text) {
     if (typeof text !== 'string' || !text || this.patterns.length === 0)
       return text

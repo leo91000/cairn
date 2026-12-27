@@ -1,13 +1,9 @@
 package build.cairn.app.ui
 
-import androidx.compose.foundation.layout.*
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
 import build.cairn.app.data.*
 import build.cairn.app.diagnostics.PerfOperation
 import build.cairn.app.diagnostics.Performance
 import build.cairn.contracts.TimelineContent
-import kotlinx.coroutines.flow.first
 import kotlinx.serialization.json.*
 
 internal fun ChatEvent.item(): JsonObject? = activityData()?.get("item") as? JsonObject
@@ -553,23 +549,8 @@ internal fun timelineEntries(
                 if (steps.isEmpty() || planItem.string("status") == "failed") continue
                 val current = planIndex?.let { result[it].plan }
                 val explanation = planItem.string("explanation")
-                if (current != null && samePlan(current.steps, steps)) {
-                    val updatedExplanation = explanation.ifBlank { current.explanation }
-                    if (steps != current.steps || updatedExplanation != current.explanation) {
-                        val index = checkNotNull(planIndex)
-                        result[index] =
-                            result[index].copy(
-                                plan =
-                                    current.copy(
-                                        steps = steps,
-                                        explanation = updatedExplanation,
-                                        updatedAt = event.createdAt,
-                                    )
-                            )
-                    }
-                    continue
-                }
-                if (current == null || !continuesPlan(current.steps, steps)) {
+                val repeated = current != null && samePlan(current.steps, steps)
+                if (current == null || (!repeated && !continuesPlan(current.steps, steps))) {
                     flushActivity()
                     planIndex = result.size
                     result.add(
@@ -582,17 +563,22 @@ internal fun timelineEntries(
                     )
                     continue
                 }
+
+                val updatedExplanation = explanation.ifBlank { current.explanation }
+                if (repeated && steps == current.steps && updatedExplanation == current.explanation)
+                    continue
+
                 val index = checkNotNull(planIndex)
-                val change = planChange(current.steps, steps)
                 result[index] =
                     result[index].copy(
                         plan =
                             current.copy(
                                 steps = steps,
-                                explanation = explanation.ifBlank { current.explanation },
+                                explanation = updatedExplanation,
                                 updatedAt = event.createdAt,
                             )
                     )
+                val change = if (repeated) null else planChange(current.steps, steps)
                 if (change != null) {
                     flushActivity()
                     result.add(

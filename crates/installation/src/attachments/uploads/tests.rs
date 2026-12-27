@@ -1,17 +1,14 @@
 use super::*;
-use crate::config::{Config, id};
+use crate::config::id;
 use serde_json::json;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::task::JoinHandle;
 
 async fn fixture() -> (tempfile::TempDir, Arc<Service>, String, String) {
     let root = tempfile::tempdir().unwrap();
-    let config: Config = serde_json::from_value(json!({
-        "dataDir":root.path().join("data"),"home":root.path().join("home"),
-        "workspaceRoots":[root.path()],"publicUrl":"http://localhost:4310","host":"127.0.0.1",
-        "port":0,"codexBin":"codex","concurrency":1,"logger":false,"workerEnabled":false,"runnerUrl":""
-    })).unwrap();
-    let s = Service::new(config).await.unwrap();
+    let s = Service::new(crate::common::config(root.path()))
+        .await
+        .unwrap();
     let a = s.chat_create(json!({})).await.unwrap()["id"]
         .as_str()
         .unwrap()
@@ -244,12 +241,12 @@ async fn abandoned_reservation_expires_and_stale_writer_cannot_overwrite_retry()
         height: None,
     };
     recovered
-        .upload(
+        .upload_live(
             s.store.clone(),
             s.config.data_dir.join("chat-attachments"),
             metadata,
             b"next".to_vec(),
-            |_| Ok(()),
+            crate::authorization::Authorization::default(),
         )
         .await
         .unwrap();
@@ -501,35 +498,9 @@ async fn cancelling_a_plugin_preparation_prevents_its_upload_publication() {
 
 #[tokio::test]
 async fn attachment_publication_rechecks_delegation_after_preparation() {
-    use crate::agent_fixture::AgentFixture;
-    use crate::plugin_grant_fixture::{Fixture as GrantFixture, contribution, support};
-    use crate::validation::text;
+    use crate::plugin_grant_fixture::Fixture;
 
-    let f = GrantFixture::new().await;
-    f.marker("live-parent").await;
-    f.set(json!([contribution("tool", "grant_probe_post", support())]))
-        .await;
-    let child =
-        f.s.agent_fixture(
-            json!({
-                "name": "Child",
-                "access": { "installation": true },
-            }),
-            None,
-        )
-        .await
-        .unwrap();
-    let child_id = text(&child, "id");
-    f.set_for(
-        child_id,
-        json!([contribution(
-            "tool",
-            "grant_probe_post",
-            json!([{ "resourceType": "thread", "id": "support-thread" }])
-        )]),
-    )
-    .await;
-    let (chat, bearer) = f.delegated(crate::config::MAIN_AGENT_ID, child_id).await;
+    let (f, chat, bearer) = Fixture::delegated_manager_with_chat().await;
     let authorize = crate::installation_mcp::management_authorization(&f.s, Some(&bearer))
         .await
         .unwrap();

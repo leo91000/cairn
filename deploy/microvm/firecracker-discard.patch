@@ -1,15 +1,6 @@
 diff --git a/src/vmm/src/devices/virtio/block/virtio/io/async_io.rs b/src/vmm/src/devices/virtio/block/virtio/io/async_io.rs
 --- a/src/vmm/src/devices/virtio/block/virtio/io/async_io.rs
 +++ b/src/vmm/src/devices/virtio/block/virtio/io/async_io.rs
-@@ -10,7 +10,7 @@
- use vmm_sys_util::eventfd::EventFd;
- 
- use crate::devices::virtio::block::virtio::io::RequestError;
--use crate::devices::virtio::block::virtio::{IO_URING_NUM_ENTRIES, PendingRequest};
-+use crate::devices::virtio::block::virtio::{PendingRequest, IO_URING_NUM_ENTRIES};
- use crate::io_uring::operation::{Cqe, OpCode, Operation};
- use crate::io_uring::restriction::Restriction;
- use crate::io_uring::{IoUring, IoUringError};
 @@ -19,6 +19,8 @@
  
  #[derive(Debug, thiserror::Error, displaydoc::Display)]

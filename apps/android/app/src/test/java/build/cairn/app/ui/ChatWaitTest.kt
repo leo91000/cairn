@@ -133,7 +133,7 @@ class ChatWaitTest {
             put("mode", "all")
             put("conditions", JsonArray(listOf(condition)))
         }
-        val final = groupResult("timed_out", "all", JsonNull)
+        val final = groupResult("timed_out", "all", condition to JsonNull)
         val observed = JsonObject(late + ("state" to JsonPrimitive("completed")))
         val recorded =
             wakeup(group)
@@ -147,21 +147,22 @@ class ChatWaitTest {
         )
     }
 
+    private fun message(text: String) =
+        event(
+            "item.completed",
+            buildJsonObject {
+                putJsonObject("item") {
+                    put("id", "message-$id")
+                    put("type", "agent_message")
+                    put("text", text)
+                }
+            },
+        )
+
     @Test
     fun `a late engine turn start keeps waits after final replies and before the next turn`() {
         for (type in listOf("chat.wait", "chat.sleep", "run.wait")) {
             val scheduled = wakeup()
-            fun message(text: String) =
-                event(
-                    "item.completed",
-                    buildJsonObject {
-                        putJsonObject("item") {
-                            put("id", "message-$id")
-                            put("type", "agent_message")
-                            put("text", text)
-                        }
-                    },
-                )
             val turn =
                 listOf(
                     event(type, scheduled.json()),
@@ -201,6 +202,13 @@ class ChatWaitTest {
         put("prNumber", 193)
         put("headSha", "0b2ddce3a1b2c3d4e5f60718293a4b5c6d7e8f90")
     }
+
+    private val successfulChecksObservation = buildJsonObject {
+        put("state", "completed")
+        put("type", "github_pr_checks")
+        put("conclusion", "success")
+    }
+
     // How the plugin words it while it waits.
     private val display = buildJsonObject {
         put("title", "Waiting for required checks on PR #193")
@@ -278,12 +286,7 @@ class ChatWaitTest {
         assertEquals("Arrêté", calls[2].state)
     }
 
-    private fun toolCall(
-        tool: String,
-        server: String,
-        error: Boolean = false,
-        arguments: JsonElement? = null,
-    ) =
+    private fun toolCall(tool: String, server: String, error: Boolean = false) =
         event(
             "item.completed",
             buildJsonObject {
@@ -294,7 +297,6 @@ class ChatWaitTest {
                     put("server", server)
                     put("status", "completed")
                     if (error) putJsonObject("error") { put("message", "Pending user input") }
-                    if (arguments != null) put("arguments", arguments)
                 }
             },
         )
@@ -460,7 +462,6 @@ class ChatWaitTest {
                     ),
                 )
             )
-        assertEquals(1, entries.count { it.wait != null })
         assertEquals(observation, entries.single().wait?.observation)
         assertTrue(entries.single().wait?.resumedAt != null)
         val state =
@@ -545,11 +546,7 @@ class ChatWaitTest {
     @Test
     fun `folds the wait tool and its events into one card that ends with the resumption`() {
         val scheduled = wakeup(checks)
-        val observation = buildJsonObject {
-            put("state", "completed")
-            put("type", "github_pr_checks")
-            put("conclusion", "success")
-        }
+        val observation = successfulChecksObservation
         val entries =
             fixtureEntries(
                 listOf(
@@ -573,17 +570,6 @@ class ChatWaitTest {
     @Test
     fun `places a scheduled wait at the end of its turn, after what the agent did once it called`() {
         val scheduled = wakeup(checks)
-        fun message(text: String) =
-            event(
-                "item.completed",
-                buildJsonObject {
-                    putJsonObject("item") {
-                        put("id", "message-$id")
-                        put("type", "agent_message")
-                        put("text", text)
-                    }
-                },
-            )
         fun shape(entries: List<TimelineEntry>) = entries.map {
             when {
                 it.wait != null -> "wait"
@@ -689,11 +675,7 @@ class ChatWaitTest {
 
     @Test
     fun `paginated ready and resumption events share one card`() {
-        val observation = buildJsonObject {
-            put("state", "completed")
-            put("type", "github_pr_checks")
-            put("conclusion", "success")
-        }
+        val observation = successfulChecksObservation
         val scheduled = wakeup(checks).withWaitProgress(observation = observation)
         val ready = event("chat.wait_ready", observation).copy(text = "Wait condition resolved")
         val entries =
@@ -768,11 +750,7 @@ class ChatWaitTest {
 
     @Test
     fun `older resolved waits do not complete a later pending replacement`() {
-        val observation = buildJsonObject {
-            put("state", "completed")
-            put("type", "github_pr_checks")
-            put("conclusion", "success")
-        }
+        val observation = successfulChecksObservation
         val ready = event("chat.wait_ready", observation).copy(text = "Wait condition resolved")
         val later = wakeup(checks).copy(id = "later", createdAt = ready.createdAt + 1)
         val entries =
@@ -795,18 +773,17 @@ class ChatWaitTest {
 
     @Test
     fun `keeps a failed wait call among the tools and recognises every provider's name`() {
-        val entries =
-            fixtureEntries(
-                listOf(
-                    toolCall("mcp__cairn_workspace__sleep", "Claude Code"),
-                    toolCall("cairn_workspace_sleep", "OpenCode"),
-                    toolCall("sleep", "cairn_workspace", error = true),
-                ),
-                chat = true,
+        val calls =
+            listOf(
+                toolCall("mcp__cairn_workspace__sleep", "Claude Code"),
+                toolCall("cairn_workspace_sleep", "OpenCode"),
+                toolCall("sleep", "cairn_workspace", error = true),
             )
-        assertEquals(1, entries.size)
-        assertNull(entries.single().wait)
-        assertEquals(1, entries.single().events.size)
+        val entry = fixtureEntries(calls, chat = true).single()
+        assertNull(entry.wait)
+        val survivor = entry.events.single()
+        assertEquals(calls.last().id, survivor.id)
+        assertTrue(presentActivity(survivor).failed)
     }
 
     @Test
@@ -980,7 +957,7 @@ class ChatWaitTest {
                 ),
                 chat = true,
             )
-        assertNull(retried.first().wait?.ended)
+        assertNull(checkNotNull(retried.first().wait).ended)
         val failed =
             fixtureEntries(
                 listOf(
@@ -1170,20 +1147,23 @@ class ChatWaitTest {
     private fun groupWakeup(mode: String, vararg members: JsonObject) =
         wakeup(group(mode)).withWaitProgress(display = null, members = JsonArray(members.toList()))
 
-    private fun groupResult(state: String, mode: String, vararg results: JsonElement) =
-        buildJsonObject {
-            put("state", state)
-            put("type", "group")
-            put("mode", mode)
-            putJsonArray("members") {
-                results.forEach { result ->
-                    addJsonObject {
-                        put("condition", checks)
-                        put("result", result)
-                    }
+    private fun groupResult(
+        state: String,
+        mode: String,
+        vararg results: Pair<JsonObject, JsonElement>,
+    ) = buildJsonObject {
+        put("state", state)
+        put("type", "group")
+        put("mode", mode)
+        putJsonArray("members") {
+            results.forEach { (condition, result) ->
+                addJsonObject {
+                    put("condition", condition)
+                    put("result", result)
                 }
             }
         }
+    }
 
     @Test
     fun `a group is named by its size and how many results arrived`() {
@@ -1245,35 +1225,48 @@ class ChatWaitTest {
         // Without its plugin's words, a condition reads as its type.
         assertEquals("Github pr checks", waitMembers(groupWakeup("all"))[1].title)
         // The final result names the conditions even without a wakeup.
-        val result = groupResult("completed", "all", failedTask, passedChecks)
+        val result =
+            groupResult("completed", "all", taskCondition to failedTask, checks to passedChecks)
+        val finalMembers = waitMembers(null, result)
+        assertEquals(members.first(), finalMembers.first())
+        assertEquals(WaitKind.CONDITION, finalMembers[1].kind)
+        assertEquals("Github pr checks", finalMembers[1].title)
         assertEquals(
             listOf("La tâche a échoué", "Required checks passed"),
-            waitMembers(null, result).map { it.outcome?.title },
+            finalMembers.map { it.outcome?.title },
         )
         assertEquals("2 résultats", observedTarget(result))
     }
 
     @Test
     fun `a group sums up by its most serious result and never assumes missing ones`() {
+        val failure = taskCondition to failedTask
+        val success = checks to passedChecks
         assertEquals(
-            WaitOutcome(WaitTone.ERROR, "Les 2 résultats sont arrivés", "1 en échec · 1 réussis"),
-            waitOutcome(groupResult("completed", "all", failedTask, passedChecks)),
+            WaitOutcome(WaitTone.ERROR, "Les 2 résultats sont arrivés", "1 en échec · 1 réussi"),
+            waitOutcome(groupResult("completed", "all", failure, success)),
+        )
+        assertEquals(
+            WaitOutcome(WaitTone.ERROR, "Les 3 résultats sont arrivés", "1 en échec · 2 réussis"),
+            waitOutcome(groupResult("completed", "all", failure, success, success)),
         )
         assertEquals(
             WaitOutcome(WaitTone.OK, "Les 2 résultats sont arrivés", ""),
-            waitOutcome(groupResult("completed", "all", passedChecks, passedChecks)),
+            waitOutcome(groupResult("completed", "all", success, success)),
         )
         assertEquals(
             WaitOutcome(WaitTone.OK, "Premier résultat · Required checks passed", ""),
-            waitOutcome(groupResult("completed", "any", JsonNull, passedChecks)),
+            waitOutcome(groupResult("completed", "any", taskCondition to JsonNull, success)),
         )
         assertEquals(
             WaitOutcome(WaitTone.WARNING, "Échéance atteinte", "1 sur 2 résultats"),
-            waitOutcome(groupResult("timed_out", "all", passedChecks, JsonNull)),
+            waitOutcome(groupResult("timed_out", "all", success, taskCondition to JsonNull)),
         )
         assertEquals(
             WaitOutcome(WaitTone.WARNING, "Échéance atteinte", "Aucun résultat"),
-            waitOutcome(groupResult("timed_out", "any", JsonNull, JsonNull)),
+            waitOutcome(
+                groupResult("timed_out", "any", taskCondition to JsonNull, checks to JsonNull)
+            ),
         )
     }
 
@@ -1320,7 +1313,8 @@ class ChatWaitTest {
         )
         assertEquals(
             WaitTone.ERROR,
-            waitOutcome(groupResult("completed", "all", failed, passedChecks)).tone,
+            waitOutcome(groupResult("completed", "all", first to failed, checks to passedChecks))
+                .tone,
         )
     }
 }

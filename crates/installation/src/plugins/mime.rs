@@ -77,6 +77,14 @@ fn message_ids(value: &Value) -> Result<Vec<String>> {
         .collect()
 }
 
+pub(super) fn attachments(args: &Value) -> Result<&[Value]> {
+    match &args["attachments"] {
+        Value::Null => Ok(&[]),
+        Value::Array(items) => Ok(items),
+        _ => Err(Error::bad("Attachments must be an array.")),
+    }
+}
+
 pub fn compose(files: &Files, connection: &Connection, args: &Value) -> Result<Value> {
     compose_with(files, connection, args, |id| files.bytes(connection, id))
 }
@@ -158,7 +166,7 @@ fn compose_with(
         }
     };
     builder = builder.message_id(message_id.clone());
-    let attachments = args["attachments"].as_array().cloned().unwrap_or_default();
+    let attachments = attachments(args)?;
     if attachments.len() > 100 {
         return Err(Error::bad("Attach at most 100 files."));
     }
@@ -170,7 +178,7 @@ fn compose_with(
     }
     let mut attachment_intents = Vec::new();
     for attachment in attachments {
-        let bytes = read(text(&attachment, "id"))?;
+        let bytes = read(text(attachment, "id"))?;
         let mut part = attachment.clone();
         part.as_object_mut()
             .ok_or_else(|| Error::bad("Attachments must be objects."))?
@@ -183,7 +191,7 @@ fn compose_with(
                 "Message contents exceed 28 MB before MIME encoding.",
             ));
         }
-        let media_type = header(text(&attachment, "mediaType"), 150)?.to_owned();
+        let media_type = header(text(attachment, "mediaType"), 150)?.to_owned();
         if media_type.is_empty() || !media_type.contains('/') {
             return Err(Error::bad("Provide an attachment mediaType."));
         }
@@ -194,7 +202,7 @@ fn compose_with(
             }
             builder = builder.inline(media_type, cid.to_owned(), bytes);
         } else {
-            let name = header(text(&attachment, "name"), 200)?;
+            let name = header(text(attachment, "name"), 200)?;
             if name.is_empty() {
                 return Err(Error::bad("Provide an attachment name."));
             }
@@ -210,4 +218,29 @@ fn compose_with(
     intent["attachments"] = json!(attachment_intents);
     file["contentDigest"] = json!(crate::auth::hex_digest(&serde_json::to_string(&intent)?));
     Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn composition_rejects_a_single_attachment_object_instead_of_omitting_it() {
+        let files = Files::default();
+        let connection = Connection::draft("mail", "fixture", json!({}), vec![]);
+        let mut args = json!({
+            "from": "a@example.test",
+            "to": ["b@example.test"],
+            "text": "See attached",
+            "attachments": { "id": "file", "name": "note.txt", "mediaType": "text/plain" },
+        });
+        let error = compose(&files, &connection, &args).unwrap_err();
+        assert_eq!(error.status, 400);
+        assert_eq!(error.message, "Attachments must be an array.");
+
+        args["attachments"] = json!([]);
+        compose(&files, &connection, &args).unwrap();
+        args.as_object_mut().unwrap().remove("attachments");
+        compose(&files, &connection, &args).unwrap();
+    }
 }

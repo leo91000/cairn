@@ -204,7 +204,7 @@ impl Worker {
     where
         F: FnOnce(&Db<'_>) -> Result<()> + Send + 'static,
     {
-        self.resume_selected_authorized(s, id, ResumeSelectionContext::default(), authorize)
+        self.resume_live(s, id, crate::authorization::Authorization::once(authorize))
             .await
     }
 
@@ -216,25 +216,6 @@ impl Worker {
     ) -> Result<Value> {
         self.resume_selected_live(s, id, ResumeSelectionContext::default(), authorize)
             .await
-    }
-
-    pub(crate) async fn resume_selected_authorized<F>(
-        &self,
-        s: &Service,
-        id: &str,
-        resume: ResumeSelectionContext,
-        authorize: F,
-    ) -> Result<Value>
-    where
-        F: FnOnce(&Db<'_>) -> Result<()> + Send + 'static,
-    {
-        self.resume_selected_live(
-            s,
-            id,
-            resume,
-            crate::authorization::Authorization::once(authorize),
-        )
-        .await
     }
 
     /// Resume a stopped run after checking authority, the exact turn, and selected agent.
@@ -351,11 +332,12 @@ fn stop_turn_in(db: &Db<'_>, chat_id: &str, executing: bool) -> Result<()> {
     let Some(run) = db.run_state(chat_id)? else {
         return Ok(());
     };
+    if can_cancel(db, &run, executing)? {
+        return request_cancel(db, chat_id, executing);
+    }
+
     cancel_automatic_continuation(db, chat_id)?;
     crate::chats::continuation::cancel_for_run(db, chat_id)?;
-    if can_cancel(db, &run, executing)? {
-        request_cancel(db, chat_id, executing)?;
-    }
     Ok(())
 }
 
@@ -803,13 +785,7 @@ pub(crate) fn requeue(
     } else {
         None
     };
-    if db
-        .active_run_states()?
-        .iter()
-        .any(|a| a.chat_id == state.chat_id)
-    {
-        return Err(Error::conflict("This task already has an active run."));
-    }
+
     // A manual resume may arrive before chat_tick observes the terminal turn.
     // Its scheduled continuation must not survive into the resumed execution.
     crate::chats::continuation::cancel_for_run(db, id)?;
@@ -1251,27 +1227,23 @@ mod tests {
         let store = crate::store::Store::open(root.path()).unwrap();
         store
             .transaction(|db| {
-                for turn in ["initial", "wakeup"] {
-                    let run = format!("run-{turn}");
-                    let chat = format!("chat-{turn}");
-                    db.add_run_fixture(
-                        &json!({
-                            "id": run, "taskId": chat, "status": "failed",
-                            "sessionId": "saved-session", "resumeAvailable": true,
-                            "chatExecution": { "messageId": turn, "text": "Review work", "attachments": [] },
-                            "snapshot": { "agent": { "provider": "antigravity" } },
-                        }),
-                    )?;
-                    db.save_conversation_boundary(&json!({ "id": chat, "runId": run }))?;
-                    let saved = RunCheckpoint {
-                        antigravity_paid_turn: Some(turn.into()),
-                        ..Default::default()
-                    };
-                    saved.store_in(db, &run)?;
-                    let error = requeue(db, &run, None, None, None, None).unwrap_err();
-                    assert_eq!(error.message, crate::antigravity::FRESH_INPUT_MESSAGE);
-                    assert_eq!(db.run(&run)?.unwrap()["status"], "failed");
-                }
+                db.add_run_fixture(&json!({
+                    "chatId": "run",
+                    "status": "failed",
+                    "sessionId": "saved-session",
+                    "resumeAvailable": true,
+                    "chatExecution": { "messageId": "initial", "text": "Review work", "attachments": [] },
+                    "snapshot": { "agent": { "provider": "antigravity" } },
+                }))?;
+                let saved = RunCheckpoint {
+                    antigravity_paid_turn: Some("initial".into()),
+                    ..Default::default()
+                };
+                saved.store_in(db, "run")?;
+
+                let error = requeue(db, "run", None, None, None, None).unwrap_err();
+                assert_eq!(error.message, crate::antigravity::FRESH_INPUT_MESSAGE);
+                assert_eq!(db.run("run")?.unwrap()["status"], "failed");
                 Ok(())
             })
             .await
@@ -1286,13 +1258,12 @@ mod tests {
             .transaction(|db| {
                 db.add_run_fixture(
                     &json!({
-                        "id": "run", "taskId": "chat", "status": "failed",
+                        "chatId": "run", "status": "failed",
                         "sessionId": "saved-session", "resumeAvailable": true,
                         "chatExecution": { "messageId": "turn", "text": "Review work", "attachments": [] },
                         "snapshot": { "agent": { "provider": "antigravity" } },
                     }),
                 )?;
-                db.save_conversation_boundary(&json!({ "id": "chat", "runId": "run" }))?;
                 db.save_checkpoint_boundary(
                     "run",
                     &json!({ "launched": true, "prepared": { "cwd": "/workspace" } }),
@@ -1318,14 +1289,13 @@ mod tests {
             store
                 .transaction(move |db| {
                     db.add_run_fixture(&json!({
-                        "id": "run", "taskId": "chat", "status": "failed",
+                        "chatId": "run", "status": "failed",
                         "sessionId": "saved-session", "resumeAvailable": true,
                         "turnStartedAt": 10,
                         "outcome": { "status": outcome, "reason": "CI failed", "evidence": [], "messageId": "turn" },
                         "chatExecution": { "messageId": "turn", "text": "Review work", "attachments": [] },
                         "snapshot": { "agent": { "provider": "codex" } },
                     }))?;
-                    db.save_conversation_boundary(&json!({ "id": "chat", "runId": "run" }))?;
                     db.save_checkpoint_boundary(
                         "run",
                         &json!({ "launched": true, "prepared": { "cwd": "/workspace" } }),
@@ -1696,6 +1666,37 @@ mod tests {
         (root, store)
     }
 
+    async fn chat_resume_snapshot(store: &crate::store::Store) -> Value {
+        store
+            .read_snapshot(|db| {
+                Ok(json!({
+                    "run": db.run("chat")?.unwrap(),
+                    "checkpoint": db.checkpoint_boundary("chat")?.unwrap(),
+                    "switch": db.engine_switch("chat")?.unwrap(),
+                }))
+            })
+            .await
+            .unwrap()
+    }
+
+    async fn requeue_with_selection(
+        store: &crate::store::Store,
+        selection: ResumeExecutionSelection,
+    ) -> Result<Value> {
+        store
+            .transaction(move |db| {
+                requeue(
+                    db,
+                    "chat",
+                    Some("chat-turn"),
+                    Some(&selection),
+                    Some(crate::provider::Provider::Codex),
+                    None,
+                )
+            })
+            .await
+    }
+
     #[tokio::test]
     async fn preserve_model_rechecks_current_snapshot_before_requeue_mutations() {
         let (_root, store) = chat_resume_store().await;
@@ -1721,53 +1722,15 @@ mod tests {
             .await
             .unwrap();
 
-        let before_run = store.read(|db| db.run("chat")).await.unwrap().unwrap();
-        let before_checkpoint = store
-            .read(|db| db.checkpoint_boundary("chat"))
-            .await
-            .unwrap()
-            .unwrap();
-        let before_switch = store
-            .read(|db| db.engine_switch("chat"))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(before_run["snapshot"]["agent"]["model"], "gpt-6-luna");
-        assert!(before_switch.pending);
+        let before = chat_resume_snapshot(&store).await;
+        assert_eq!(before["run"]["snapshot"]["agent"]["model"], "gpt-6-luna");
+        assert_eq!(before["switch"]["pending"], true);
 
-        let rejected = store
-            .transaction(move |db| {
-                requeue(
-                    db,
-                    "chat",
-                    Some("chat-turn"),
-                    Some(&selection),
-                    Some(crate::provider::Provider::Codex),
-                    None,
-                )
-            })
-            .await
-            .unwrap_err();
+        let rejected = requeue_with_selection(&store, selection).await.unwrap_err();
         assert_eq!(rejected.status, 400);
         assert!(rejected.message.contains("Preserving the saved model"));
 
-        let after_run = store.read(|db| db.run("chat")).await.unwrap().unwrap();
-        let after_checkpoint = store
-            .read(|db| db.checkpoint_boundary("chat"))
-            .await
-            .unwrap()
-            .unwrap();
-        let after_switch = store
-            .read(|db| db.engine_switch("chat"))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(after_run, before_run);
-        assert_eq!(after_checkpoint, before_checkpoint);
-        assert_eq!(
-            serde_json::to_value(after_switch).unwrap(),
-            serde_json::to_value(before_switch).unwrap()
-        );
+        assert_eq!(chat_resume_snapshot(&store).await, before);
     }
 
     #[tokio::test]
@@ -1785,17 +1748,7 @@ mod tests {
             .unwrap()
             .unwrap();
         crate::resume_selection::validate_preserved_model(&blank_before, &preserve).unwrap();
-        let blank_after = blank_store
-            .transaction(move |db| {
-                requeue(
-                    db,
-                    "chat",
-                    Some("chat-turn"),
-                    Some(&preserve),
-                    Some(crate::provider::Provider::Codex),
-                    None,
-                )
-            })
+        let blank_after = requeue_with_selection(&blank_store, preserve)
             .await
             .unwrap();
         assert_eq!(blank_after["status"], "queued");
@@ -1816,17 +1769,7 @@ mod tests {
             reasoning: "xhigh".into(),
             speed: "standard".into(),
         };
-        let explicit_after = explicit_store
-            .transaction(move |db| {
-                requeue(
-                    db,
-                    "chat",
-                    Some("chat-turn"),
-                    Some(&explicit),
-                    Some(crate::provider::Provider::Codex),
-                    None,
-                )
-            })
+        let explicit_after = requeue_with_selection(&explicit_store, explicit)
             .await
             .unwrap();
         assert_eq!(explicit_after["status"], "queued");
@@ -1941,6 +1884,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stopping_an_active_or_finished_turn_cancels_its_switch_and_wait() {
+        for active in [false, true] {
+            let (_root, store) = chat_resume_store().await;
+            store
+                .transaction(move |db| {
+                    if active {
+                        db.change_run("chat", crate::runs::RunChanges::status(RunStatus::Running))?;
+                    }
+                    let wakeup = crate::run_fixture::complete_wakeup_fixture(&json!({
+                        "messageId": "chat-turn",
+                    }));
+                    db.save_wakeup("chat", Some(&wakeup))?;
+
+                    stop_turn_in(db, "chat", active)?;
+
+                    let switch = db.engine_switch("chat")?.unwrap();
+                    assert!(!switch.pending);
+                    assert!(switch.current_expires_at.is_some());
+                    assert!(db.wakeup("chat")?.is_none());
+                    let run = db.run_state("chat")?.unwrap();
+                    assert_eq!(run.cancel_requested_at.is_some(), active);
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn cancelling_a_conversation_run_pauses_it_at_once() {
         let root = tempfile::tempdir().unwrap();
         let store = crate::store::Store::open(root.path()).unwrap();
@@ -2013,9 +1985,12 @@ mod tests {
         store
             .transaction(|db| {
                 db.add_run_fixture(&json!({
-                    "id": "mission", "taskId": "task", "status": "waiting", "createdAt": 0,
-                    "wakeup": { "id": "wake" },
+                    "chatId": "mission", "status": "waiting", "createdAt": 0,
                 }))?;
+                let wakeup = crate::run_fixture::complete_wakeup_fixture(&json!({ "id": "wake" }));
+                db.save_wakeup("mission", Some(&wakeup))?;
+                assert_eq!(db.run("mission")?.unwrap()["wakeup"]["id"], "wake");
+
                 request_cancel(db, "mission", true)?;
                 let run = db.run("mission")?.unwrap();
                 assert_eq!(run["status"], "cancelled");

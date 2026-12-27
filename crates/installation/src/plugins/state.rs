@@ -2,7 +2,7 @@
 //! only extensible data here; admission and lifecycle fields are named columns.
 use crate::{
     error::Result,
-    store::{Db, Store},
+    store::{Db, Store, columns},
 };
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -122,19 +122,13 @@ pub struct PackageState {
     pub approvals: std::collections::BTreeMap<String, String>,
 }
 
-fn decode<T: serde::de::DeserializeOwned>(value: &str) -> rusqlite::Result<T> {
-    serde_json::from_str(value).map_err(|error| {
-        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
-    })
-}
-
 fn request_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Request> {
     Ok(Request {
         id: r.get(0)?,
         instance_id: r.get(1)?,
         user_id: r.get(2)?,
         name: r.get(3)?,
-        status: decode(&format!("\"{}\"", r.get::<_, String>(4)?))?,
+        status: columns::tag(r, 4)?,
         mentions: r.get(5)?,
         created_at: r.get(6)?,
         updated_at: r.get(7)?,
@@ -150,7 +144,7 @@ fn activity_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Activity> {
         user_id: r.get(4)?,
         name: r.get(5)?,
         preview: r.get(6)?,
-        status: decode(&format!("\"{}\"", r.get::<_, String>(7)?))?,
+        status: columns::tag(r, 7)?,
         created_at: r.get(8)?,
         updated_at: r.get(9)?,
     })
@@ -162,7 +156,7 @@ fn timer_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Timer> {
         instance_id: r.get(1)?,
         revision: r.get(2)?,
         name: r.get(3)?,
-        payload: decode(&r.get::<_, String>(4)?)?,
+        payload: columns::json(r, 4)?,
         at: r.get(5)?,
     })
 }

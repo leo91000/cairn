@@ -613,15 +613,6 @@ pub(crate) fn resume_state(
     }))
 }
 
-pub(crate) fn has_pending_input(db: &Db<'_>, chat: &Conversation) -> Result<bool> {
-    Ok(db.conversation_messages(&chat.id)?.iter().any(|message| {
-        matches!(
-            message.status,
-            MessageStatus::Queued | MessageStatus::Sending
-        )
-    }))
-}
-
 /// Input the current turn must handle before waiting: steering, answers and
 /// messages being delivered. Queued follow-ups wait for the task, wakeup included.
 pub(crate) fn has_unhandled_input(db: &Db<'_>, chat: &Conversation, run: &Value) -> Result<bool> {

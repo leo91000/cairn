@@ -6,6 +6,8 @@ use cairn_contracts::EventKind;
 use cairn_installation::auth::{InstallationIdentity, InstallationRole};
 
 const IDLE_MS: i64 = 11 * 60_000;
+const BACKEND_ELAPSED_MS: i64 = 1_860_000;
+const BACKEND_LOG: &str = "backend: 3152 tests passed";
 
 impl Fixture {
     async fn pending_job(&self) -> String {
@@ -25,15 +27,29 @@ impl Fixture {
         job
     }
 
-    async fn finish_job_with_receipt(&self, job: &str, observed: i64) {
+    async fn finish_job_with_receipt(
+        &self,
+        job: &str,
+        observed: Option<i64>,
+        elapsed_ms: i64,
+        log_tail: &'static str,
+    ) {
         let finished = job.to_owned();
         self.s
             .store
             .transaction(move |db| {
-                let outcome = json!({ "state": "finished", "receiptObservedAt": observed, "receipt": {
-                    "exitCode": 0, "elapsedMs": 1_860_000, "stopped": false, "timedOut": false,
-                    "logTail": "backend: 3152 tests passed", "logTruncated": false,
-                }});
+                let outcome = json!({
+                    "state": "finished",
+                    "receiptObservedAt": observed.unwrap_or_else(now),
+                    "receipt": {
+                        "exitCode": 0,
+                        "elapsedMs": elapsed_ms,
+                        "stopped": false,
+                        "timedOut": false,
+                        "logTail": log_tail,
+                        "logTruncated": false,
+                    },
+                });
                 db.0.execute(
                     "UPDATE background_jobs SET outcome=? WHERE job_id=?",
                     [outcome.to_string(), finished],
@@ -50,7 +66,8 @@ impl Fixture {
         self.schedule(json!({ "type": "job_finished", "jobId": job }))
             .await;
         // Observed before the deadline that `due` later moves into the past.
-        self.finish_job_with_receipt(&job, now() - 5_000).await;
+        self.finish_job_with_receipt(&job, Some(now() - 5_000), BACKEND_ELAPSED_MS, BACKEND_LOG)
+            .await;
         // The session the turn saved before it went silent.
         self.s
             .store
@@ -65,6 +82,76 @@ impl Fixture {
             .await
             .unwrap();
         job
+    }
+
+    async fn aged_job_wait(&self) {
+        self.finished_job().await;
+        self.age_wait().await;
+    }
+
+    async fn queue_followup(&self, text: &str) -> String {
+        let message = id();
+        self.s
+            .chat_send(
+                &self.chat,
+                json!({ "id": message, "text": text, "mode": "queue" }),
+            )
+            .await
+            .unwrap();
+        message
+    }
+
+    async fn completed_group_wait(&self) -> (Value, Value) {
+        let target = self.target().await;
+        self.github_state("completed", Some("success"));
+        let wait = wait_for::schedule(
+            &self.s,
+            &self.token,
+            &json!({
+                "conditions": [
+                    self.github_condition(),
+                    { "type": "task_finished", "chatId": target["chatId"] },
+                ],
+                "mode": "all",
+                "timeoutSeconds": 420,
+                "reason": "Wait for results",
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            wait["wakeup"]["members"][0]["observation"]["pluginResult"]["conclusion"],
+            "success"
+        );
+        self.age_wait().await;
+        self.set_status(&target, "succeeded").await;
+        (target, wait)
+    }
+
+    async fn disable_github(&self) {
+        connections::set_enabled(
+            &self.s,
+            "github",
+            &self.instance,
+            &cairn_contracts::PluginEnabledInput { enabled: false },
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn settle_cancelled_run(&self) {
+        self.s.worker.active.lock().await.remove(&self.run);
+        self.s
+            .store
+            .change_run(
+                &self.run,
+                cairn_installation::runs::RunChanges::finished(
+                    cairn_contracts::RunStatus::Cancelled,
+                    now(),
+                ),
+            )
+            .await
+            .unwrap();
     }
 
     /// The wait was registered `IDLE_MS` ago, and the turn showed nothing since.
@@ -142,6 +229,22 @@ impl Fixture {
             .unwrap();
     }
 
+    async fn event_payload(&self, kind: EventKind) -> Value {
+        let run = self.run.clone();
+        self.s
+            .store
+            .read(move |db| {
+                let event = db
+                    .event_page(&run, 0, 100)?
+                    .into_iter()
+                    .find(|event| event.kind == kind)
+                    .unwrap();
+                Ok(serde_json::from_str::<Value>(event.payload.unwrap().get())?)
+            })
+            .await
+            .unwrap()
+    }
+
     /// The status events announcing that the turn blocks a wait.
     async fn blocked_announcements(&self) -> Vec<Value> {
         let run = self.run.clone();
@@ -166,6 +269,30 @@ impl Fixture {
             json!({ "wakeupId": wakeup }),
         )
         .await
+    }
+
+    async fn owner_chat(&self, app: &axum::Router, path: &str) -> Value {
+        let request = common::request("GET", path)
+            .extension(InstallationIdentity::trusted(
+                InstallationRole::Owner,
+                "fixture-owner",
+            ))
+            .body(Body::empty())
+            .unwrap();
+        let response = common::send(app, request).await;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        let response = common::read_json(response).await;
+        if path == "/api/chats" {
+            response
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|chat| chat["id"] == self.chat)
+                .unwrap()
+                .clone()
+        } else {
+            response
+        }
     }
 
     /// An owner's request through the HTTP routes the apps use.
@@ -329,10 +456,8 @@ async fn a_request_after_natural_completion_only_succeeds_when_the_wait_is_ready
 
 #[tokio::test]
 async fn recent_progress_restarts_the_delay() {
-    // Substantive progress after the wait restarts the delay.
     let f = Fixture::new().await;
-    f.finished_job().await;
-    f.age_wait().await;
+    f.aged_job_wait().await;
     f.record(
         EventKind::ItemCompleted,
         json!({ "item": { "id": "message", "type": "agent_message", "text": "Done" } }),
@@ -347,8 +472,7 @@ async fn recent_progress_restarts_the_delay() {
 #[tokio::test]
 async fn a_codex_reconnect_counts_as_progress_for_a_live_or_seeded_wait() {
     let f = Fixture::new().await;
-    f.finished_job().await;
-    f.age_wait().await;
+    f.aged_job_wait().await;
     let error = EventKind::from_adapter("error");
     f.record(error.clone(), json!({ "willRetry": false })).await;
     assert_eq!(f.tick().await["waitResume"]["state"], "blocked");
@@ -370,8 +494,7 @@ async fn a_codex_reconnect_counts_as_progress_for_a_live_or_seeded_wait() {
 #[tokio::test]
 async fn replayed_item_snapshots_do_not_reset_the_worker_progress_clock() {
     let f = Fixture::new().await;
-    f.finished_job().await;
-    f.age_wait().await;
+    f.aged_job_wait().await;
     let item = json!({
         "item": { "id": "build", "type": "command_execution", "status": "completed", "exit_code": 0 },
     });
@@ -388,8 +511,7 @@ async fn replayed_item_snapshots_do_not_reset_the_worker_progress_clock() {
 #[tokio::test]
 async fn replayed_items_do_not_reset_an_incomplete_progress_clock() {
     let f = Fixture::new().await;
-    f.finished_job().await;
-    f.age_wait().await;
+    f.aged_job_wait().await;
     f.progress("provider", false).await;
     let mut snapshot = json!({
         "item": { "id": "build", "type": "command_execution", "status": "completed", "exit_code": 0 },
@@ -406,8 +528,7 @@ async fn replayed_items_do_not_reset_an_incomplete_progress_clock() {
 #[tokio::test]
 async fn shortened_reasoning_snapshots_count_only_when_the_stream_grows() {
     let f = Fixture::new().await;
-    f.finished_job().await;
-    f.age_wait().await;
+    f.aged_job_wait().await;
     f.progress("provider", false).await;
     let reasoning = |size, duration| {
         cairn_installation::run_output::compact_activity(
@@ -449,8 +570,7 @@ async fn shortened_reasoning_snapshots_count_only_when_the_stream_grows() {
 #[tokio::test]
 async fn repeated_snapshots_do_not_move_the_clock_past_history_limits() {
     let f = Fixture::new().await;
-    f.finished_job().await;
-    f.age_wait().await;
+    f.aged_job_wait().await;
     f.progress("provider", false).await;
     let unchanged = json!({
         "item": { "id": "build", "type": "command_execution", "status": "completed", "exit_code": 0 },
@@ -467,8 +587,7 @@ async fn repeated_snapshots_do_not_move_the_clock_past_history_limits() {
 async fn an_open_tool_keeps_the_turn_active() {
     // An open tool call is real activity, however long it lasts.
     let f = Fixture::new().await;
-    f.finished_job().await;
-    f.age_wait().await;
+    f.aged_job_wait().await;
     f.progress("tool", true).await;
     f.record(
         EventKind::ItemStarted,
@@ -482,8 +601,7 @@ async fn an_open_tool_keeps_the_turn_active() {
 #[tokio::test]
 async fn a_running_file_change_keeps_the_wait_from_stopping_its_turn() {
     let f = Fixture::new().await;
-    f.finished_job().await;
-    f.age_wait().await;
+    f.aged_job_wait().await;
     let change = |status| {
         json!({
             "item": {
@@ -513,8 +631,7 @@ async fn a_running_file_change_keeps_the_wait_from_stopping_its_turn() {
 #[tokio::test]
 async fn a_fresh_attempt_gets_its_own_silence_window() {
     let f = Fixture::new().await;
-    f.finished_job().await;
-    f.age_wait().await;
+    f.aged_job_wait().await;
     f.progress("provider", true).await;
     assert_eq!(f.tick().await["waitResume"]["state"], "blocked");
 
@@ -535,8 +652,7 @@ async fn a_fresh_attempt_gets_its_own_silence_window() {
 #[tokio::test]
 async fn a_retired_attempt_cannot_keep_a_replacement_busy() {
     let f = Fixture::new().await;
-    f.finished_job().await;
-    f.age_wait().await;
+    f.aged_job_wait().await;
     f.progress("finalizing", true).await;
     assert_eq!(f.tick().await["waitResume"]["state"], "waiting_for_turn");
     f.s.store
@@ -553,8 +669,7 @@ async fn a_retired_attempt_cannot_keep_a_replacement_busy() {
 #[tokio::test]
 async fn replayed_reasoning_prefixes_do_not_extend_the_silence_window() {
     let f = Fixture::new().await;
-    f.finished_job().await;
-    f.age_wait().await;
+    f.aged_job_wait().await;
     let reasoning =
         |text| json!({ "item": { "id": "thinking", "type": "reasoning", "text": text } });
     f.record(EventKind::ItemUpdated, reasoning("a")).await;
@@ -582,8 +697,7 @@ async fn replayed_reasoning_prefixes_do_not_extend_the_silence_window() {
 #[tokio::test]
 async fn a_full_reasoning_revision_disables_resume_even_at_the_same_length() {
     let f = Fixture::new().await;
-    f.finished_job().await;
-    f.age_wait().await;
+    f.aged_job_wait().await;
     let reasoning =
         |text| json!({ "item": { "id": "thinking", "type": "reasoning", "text": text } });
     f.record(EventKind::ItemUpdated, reasoning("first plan"))
@@ -615,8 +729,7 @@ async fn a_full_reasoning_revision_disables_resume_even_at_the_same_length() {
 #[tokio::test]
 async fn a_stopped_child_releases_its_nested_tools() {
     let f = Fixture::new().await;
-    f.finished_job().await;
-    f.age_wait().await;
+    f.aged_job_wait().await;
     let subagent =
         |status| json!({ "item": { "id": "helper", "type": "subagent", "status": status } });
     f.record(EventKind::ItemStarted, subagent("in_progress"))
@@ -662,8 +775,7 @@ async fn a_stopped_child_releases_its_nested_tools() {
 #[tokio::test]
 async fn the_http_wait_resume_checks_the_body_and_path() {
     let f = Fixture::new().await;
-    f.finished_job().await;
-    f.age_wait().await;
+    f.aged_job_wait().await;
     let wakeup = f.tick().await["wakeup"]["id"].clone();
     let path = format!("/api/chats/{}/wait/resume", f.chat);
     let (status, _) = f
@@ -680,36 +792,8 @@ async fn the_http_wait_resume_checks_the_body_and_path() {
 #[tokio::test]
 async fn an_accepted_resume_keeps_the_observation_when_the_target_restarts_and_rechecks_access() {
     let f = Fixture::new().await;
-    let target = f.target().await;
+    let (target, _) = f.completed_group_wait().await;
     let target = text(&target, "chatId");
-    f.github_state("completed", Some("success"), 0);
-    let wait = wait_for::schedule(
-        &f.s,
-        &f.token,
-        &json!({
-            "conditions": [f.github_condition(), { "type": "task_finished", "chatId": target }],
-            "mode": "all",
-            "timeoutSeconds": 420,
-            "reason": "Wait for results",
-        }),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        wait["wakeup"]["members"][0]["observation"]["pluginResult"]["conclusion"],
-        "success"
-    );
-    f.age_wait().await;
-    f.s.store
-        .change_run(
-            target,
-            cairn_installation::runs::RunChanges::finished(
-                cairn_contracts::RunStatus::Succeeded,
-                now(),
-            ),
-        )
-        .await
-        .unwrap();
     let wakeup = f.tick().await["wakeup"]["id"].clone();
     f.s.worker
         .active
@@ -718,14 +802,7 @@ async fn an_accepted_resume_keeps_the_observation_when_the_target_restarts_and_r
         .insert(f.run.clone(), tokio_util::sync::CancellationToken::new());
     assert_eq!(f.resume_wait(&wakeup).await.0, StatusCode::OK);
 
-    connections::set_enabled(
-        &f.s,
-        "github",
-        &f.instance,
-        &cairn_contracts::PluginEnabledInput { enabled: false },
-    )
-    .await
-    .unwrap();
+    f.disable_github().await;
     f.s.store
         .change_run(
             target,
@@ -737,17 +814,7 @@ async fn an_accepted_resume_keeps_the_observation_when_the_target_restarts_and_r
         )
         .await
         .unwrap();
-    f.s.worker.active.lock().await.remove(&f.run);
-    f.s.store
-        .change_run(
-            &f.run,
-            cairn_installation::runs::RunChanges::finished(
-                cairn_contracts::RunStatus::Cancelled,
-                now(),
-            ),
-        )
-        .await
-        .unwrap();
+    f.settle_cancelled_run().await;
 
     let resumed = f.tick().await;
     assert_eq!(
@@ -764,13 +831,7 @@ async fn an_accepted_resume_keeps_the_observation_when_the_target_restarts_and_r
 #[tokio::test]
 async fn unpausing_after_retirement_starts_unclaimed_queued_work_without_replaying() {
     let f = Fixture::new().await;
-    let next = id();
-    f.s.chat_send(
-        &f.chat,
-        json!({ "id": next, "text": "Check the logs", "mode": "queue" }),
-    )
-    .await
-    .unwrap();
+    let next = f.queue_followup("Check the logs").await;
     f.finished_job().await;
     f.s.chat_pause(&f.chat, true).await.unwrap();
     let stopped = f.s.store.run(&f.run).await.unwrap();
@@ -889,20 +950,7 @@ async fn verify_receipt_after_retirement(late: bool, accepted: bool) {
     let token = common::relay_fixture::grant(&f.s, &["read"]).await;
     let app = common::relay_fixture::router(f.s.clone()).await.unwrap();
     let read = async |args| {
-        let request = common::request("POST", "/mcp")
-            .header("authorization", format!("Bearer {token}"))
-            .header("content-type", "application/json")
-            .body(Body::from(
-                json!({
-                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                    "params": common::mcp_arguments("read_chat_content", &args),
-                })
-                .to_string(),
-            ))
-            .unwrap();
-        let response = common::send(&app, request).await;
-        assert_eq!(response.status(), StatusCode::OK);
-        let response = common::read_json(response).await;
+        let response = common::mcp_tool(&app, "/mcp", &token, "read_chat_content", args).await;
         assert_ne!(response["result"]["isError"], true, "{response}");
         let chunk = &response["result"]["structuredContent"]["result"];
         serde_json::from_str::<Value>(text(chunk, "data")).unwrap()
@@ -965,16 +1013,7 @@ async fn a_takeover_keeps_the_group_timeout_when_its_timer_and_dependency_finish
     let mut chat = f.s.conversation_boundary(&f.chat).await.unwrap();
     chat["wakeup"]["wakeAt"] = (chat["wakeup"]["createdAt"].as_i64().unwrap() + 60_000).into();
     f.s.store.save_conversation_boundary(chat).await.unwrap();
-    f.s.store
-        .change_run(
-            text(&target, "chatId"),
-            cairn_installation::runs::RunChanges::finished(
-                cairn_contracts::RunStatus::Succeeded,
-                now(),
-            ),
-        )
-        .await
-        .unwrap();
+    f.set_status(&target, "succeeded").await;
     assert_eq!(f.tick().await["waitResume"]["state"], "blocked");
     assert_eq!(f.resume_wait(&wakeup).await.0, StatusCode::OK);
     assert_eq!(
@@ -1095,16 +1134,7 @@ async fn an_observed_group_dependency_survives_the_deadline_while_the_turn_stays
     .unwrap();
     let wakeup = scheduled["wakeup"]["id"].clone();
     f.age_wait().await;
-    f.s.store
-        .change_run(
-            text(&first, "chatId"),
-            cairn_installation::runs::RunChanges::finished(
-                cairn_contracts::RunStatus::Succeeded,
-                now(),
-            ),
-        )
-        .await
-        .unwrap();
+    f.set_status(&first, "succeeded").await;
     assert_eq!(f.tick().await["waitResume"]["state"], "blocked");
     assert_eq!(f.blocked_announcements().await.len(), 1);
     let ready = f.ready_events().await;
@@ -1178,7 +1208,8 @@ async fn taking_over_a_ready_group_before_the_scheduler_records_its_result_once(
         .unwrap();
     let wakeup = &scheduled["wakeup"]["id"];
     f.age_wait().await;
-    f.finish_job_with_receipt(&job, now()).await;
+    f.finish_job_with_receipt(&job, Some(now()), BACKEND_ELAPSED_MS, BACKEND_LOG)
+        .await;
 
     assert!(f.ready_events().await.is_empty());
     assert_eq!(f.resume_wait(wakeup).await.0, StatusCode::OK);
@@ -1213,7 +1244,8 @@ async fn a_timer_winner_keeps_its_observation_when_the_running_job_finishes_late
     assert_eq!(ready[0]["members"][0]["result"]["type"], "time");
     assert!(ready[0]["members"][1]["result"].is_null());
 
-    f.finish_job_with_receipt(&job, now()).await;
+    f.finish_job_with_receipt(&job, Some(now()), BACKEND_ELAPSED_MS, BACKEND_LOG)
+        .await;
     assert_eq!(f.resume_wait(wakeup).await.0, StatusCode::OK);
     f.tick().await;
     let observed: Value = serde_json::from_str(&f.resumed_observation().await).unwrap();
@@ -1388,18 +1420,7 @@ async fn retirement_preserves_the_group_deadline_before_any_takeover_request() {
 
 async fn verify_retired_group_receipt(accepted: bool) {
     let f = Fixture::new().await;
-    let job = id();
-    let (run, pending_job) = (f.run.clone(), job.clone());
-    f.s.store
-        .transaction(move |db| {
-            db.0.execute(
-                "INSERT INTO background_jobs VALUES('request',?,'attempt',?,'fixture',NULL)",
-                [run, pending_job],
-            )?;
-            Ok(())
-        })
-        .await
-        .unwrap();
+    let job = f.pending_job().await;
     let target = f.target().await;
     f.s.store
         .change_run(
@@ -1435,23 +1456,8 @@ async fn verify_retired_group_receipt(accepted: bool) {
         assert_eq!(f.resume_wait(&wakeup).await.0, StatusCode::CONFLICT);
     }
 
-    f.s.store
-        .transaction(move |db| {
-            let outcome = json!({
-                "state": "finished", "receiptObservedAt": now(),
-                "receipt": {
-                    "exitCode": 0, "elapsedMs": 5_000, "stopped": false, "timedOut": false,
-                    "logTail": "measurement output", "logTruncated": false,
-                },
-            });
-            db.0.execute(
-                "UPDATE background_jobs SET outcome=? WHERE job_id=?",
-                [outcome.to_string(), job],
-            )?;
-            Ok(())
-        })
-        .await
-        .unwrap();
+    f.finish_job_with_receipt(&job, None, 5_000, "measurement output")
+        .await;
     let blocked = f.tick().await;
     assert_eq!(blocked["waitResume"]["state"], "blocked");
     if accepted {
@@ -1491,32 +1497,8 @@ async fn verify_retired_group_receipt(accepted: bool) {
 #[tokio::test]
 async fn retirement_displays_the_frozen_group_result_with_current_access() {
     let f = Fixture::new().await;
-    let target = f.target().await;
+    let (target, _) = f.completed_group_wait().await;
     let target = text(&target, "chatId");
-    f.github_state("completed", Some("success"), 0);
-    wait_for::schedule(
-        &f.s,
-        &f.token,
-        &json!({
-            "conditions": [f.github_condition(), { "type": "task_finished", "chatId": target }],
-            "mode": "all",
-            "timeoutSeconds": 420,
-            "reason": "Wait for results",
-        }),
-    )
-    .await
-    .unwrap();
-    f.age_wait().await;
-    f.s.store
-        .change_run(
-            target,
-            cairn_installation::runs::RunChanges::finished(
-                cairn_contracts::RunStatus::Succeeded,
-                now(),
-            ),
-        )
-        .await
-        .unwrap();
     let wakeup = f.tick().await["wakeup"]["id"].clone();
     assert_eq!(f.resume_wait(&wakeup).await.0, StatusCode::OK);
 
@@ -1543,14 +1525,7 @@ async fn retirement_displays_the_frozen_group_result_with_current_access() {
         )
         .await
         .unwrap();
-    connections::set_enabled(
-        &f.s,
-        "github",
-        &f.instance,
-        &cairn_contracts::PluginEnabledInput { enabled: false },
-    )
-    .await
-    .unwrap();
+    f.disable_github().await;
 
     let detail = f.tick().await;
     assert_eq!(detail["waitResume"]["state"], "environment_lost");
@@ -1581,20 +1556,14 @@ async fn retirement_displays_the_frozen_group_result_with_current_access() {
         ("/mcp", public_token.as_str()),
         ("/mcp-installation", agent_token),
     ] {
-        let request = common::request("POST", endpoint)
-            .header("authorization", format!("Bearer {token}"))
-            .header("content-type", "application/json")
-            .body(Body::from(
-                json!({
-                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                    "params": common::mcp_arguments("get_chat", &json!({ "chatId": f.chat })),
-                })
-                .to_string(),
-            ))
-            .unwrap();
-        let response = common::send(&app, request).await;
-        assert_eq!(response.status(), StatusCode::OK);
-        let response = common::read_json(response).await;
+        let response = common::mcp_tool(
+            &app,
+            endpoint,
+            token,
+            "get_chat",
+            json!({ "chatId": f.chat }),
+        )
+        .await;
         assert_ne!(response["result"]["isError"], true, "{response}");
         let output = &response["result"]["structuredContent"]["result"];
         let wakeup = &output["chat"]["wakeup"];
@@ -1656,13 +1625,7 @@ async fn revoke_node_before_accepted_resume_starts(stage: RevokedWaitStage) {
         .put_node_fixture(json!({ "id": node, "local": false }))
         .await
         .unwrap();
-    let followup = id();
-    f.s.chat_send(
-        &f.chat,
-        json!({ "id": followup, "text": "Check the logs afterwards", "mode": "queue" }),
-    )
-    .await
-    .unwrap();
+    let followup = f.queue_followup("Check the logs afterwards").await;
     let job = f.finished_job().await;
     f.age_wait().await;
     let wait = f.tick().await;
@@ -1786,21 +1749,7 @@ async fn retirement_keeps_an_accepted_timer_in_run_detail_and_list() {
 
     let app = cairn_installation::http::router(f.s.clone()).await.unwrap();
     for path in [format!("/api/chats/{}", f.chat), "/api/chats".into()] {
-        let request = common::request("GET", &path)
-            .extension(InstallationIdentity::trusted(
-                InstallationRole::Owner,
-                "fixture-owner",
-            ))
-            .body(Body::empty())
-            .unwrap();
-        let response = common::send(&app, request).await;
-        assert_eq!(response.status(), StatusCode::OK, "{path}");
-        let response = common::read_json(response).await;
-        let entry = if let Some(chats) = response.as_array() {
-            chats.iter().find(|chat| chat["id"] == f.chat).unwrap()
-        } else {
-            &response
-        };
+        let entry = f.owner_chat(&app, &path).await;
         assert_eq!(entry["wakeup"]["observation"], *observed, "{path}");
     }
 }
@@ -1808,19 +1757,8 @@ async fn retirement_keeps_an_accepted_timer_in_run_detail_and_list() {
 #[tokio::test]
 async fn retirement_rechecks_recorded_results_even_without_an_accepted_resume() {
     let f = Fixture::new().await;
-    let job = id();
-    let (run, pending_job) = (f.run.clone(), job.clone());
-    f.s.store
-        .transaction(move |db| {
-            db.0.execute(
-                "INSERT INTO background_jobs VALUES('request',?,'attempt',?,'fixture',NULL)",
-                [run, pending_job],
-            )?;
-            Ok(())
-        })
-        .await
-        .unwrap();
-    f.github_state("completed", Some("success"), 0);
+    let job = f.pending_job().await;
+    f.github_state("completed", Some("success"));
     let wait = wait_for::schedule(
         &f.s,
         &f.token,
@@ -1840,20 +1778,7 @@ async fn retirement_rechecks_recorded_results_even_without_an_accepted_resume() 
     let token = common::relay_fixture::grant(&f.s, &["read"]).await;
     let mcp = common::relay_fixture::router(f.s.clone()).await.unwrap();
     let call = async |command: &str, args: Value| {
-        let request = common::request("POST", "/mcp")
-            .header("authorization", format!("Bearer {token}"))
-            .header("content-type", "application/json")
-            .body(Body::from(
-                json!({
-                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                    "params": common::mcp_arguments(command, &args),
-                })
-                .to_string(),
-            ))
-            .unwrap();
-        let response = common::send(&mcp, request).await;
-        assert_eq!(response.status(), StatusCode::OK);
-        let response = common::read_json(response).await;
+        let response = common::mcp_tool(&mcp, "/mcp", &token, command, args).await;
         assert_ne!(response["result"]["isError"], true, "{response}");
         response["result"]["structuredContent"]["result"].clone()
     };
@@ -1882,50 +1807,12 @@ async fn retirement_rechecks_recorded_results_even_without_an_accepted_resume() 
         "success"
     );
 
-    let stored_job = job.clone();
-    f.s.store
-        .transaction(move |db| {
-            let outcome = json!({
-                "state": "finished", "receiptObservedAt": now(),
-                "receipt": {
-                    "exitCode": 0, "elapsedMs": 5_000, "stopped": false, "timedOut": false,
-                    "logTail": "measurement output", "logTruncated": false,
-                },
-            });
-            db.0.execute(
-                "UPDATE background_jobs SET outcome=? WHERE job_id=?",
-                [outcome.to_string(), stored_job],
-            )?;
-            Ok(())
-        })
-        .await
-        .unwrap();
-    connections::set_enabled(
-        &f.s,
-        "github",
-        &f.instance,
-        &cairn_contracts::PluginEnabledInput { enabled: false },
-    )
-    .await
-    .unwrap();
+    f.finish_job_with_receipt(&job, None, 5_000, "measurement output")
+        .await;
+    f.disable_github().await;
     let pending = f.s.chat_detail(&f.chat).await.unwrap();
     let app = cairn_installation::http::router(f.s.clone()).await.unwrap();
-    let chat_list_request = common::request("GET", "/api/chats")
-        .extension(InstallationIdentity::trusted(
-            InstallationRole::Owner,
-            "fixture-owner",
-        ))
-        .body(Body::empty())
-        .unwrap();
-    let chat_list_response = common::send(&app, chat_list_request).await;
-    assert_eq!(chat_list_response.status(), StatusCode::OK);
-    let chat_list = common::read_json(chat_list_response).await;
-    let listed_chat = chat_list
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|chat| chat["id"] == f.chat)
-        .unwrap();
+    let listed_chat = f.owner_chat(&app, "/api/chats").await;
     for wakeup in [&pending["wakeup"], &listed_chat["wakeup"]] {
         assert_eq!(
             wakeup["members"][0]["observation"]["state"], "unavailable",
@@ -1989,21 +1876,7 @@ async fn retirement_rechecks_recorded_results_even_without_an_accepted_resume() 
         assert_eq!(event["payload"]["members"].as_array().unwrap().len(), 2);
     }
     for path in [format!("/api/chats/{}", f.chat), "/api/chats".into()] {
-        let request = common::request("GET", &path)
-            .extension(InstallationIdentity::trusted(
-                InstallationRole::Owner,
-                "fixture-owner",
-            ))
-            .body(Body::empty())
-            .unwrap();
-        let response = common::send(&app, request).await;
-        assert_eq!(response.status(), StatusCode::OK, "{path}");
-        let response = common::read_json(response).await;
-        let visible = if let Some(chats) = response.as_array() {
-            chats.iter().find(|chat| chat["id"] == f.chat).unwrap()
-        } else {
-            &response
-        };
+        let visible = f.owner_chat(&app, &path).await;
         assert_eq!(visible["wakeup"]["members"], *members, "{path}");
     }
 }
@@ -2027,14 +1900,7 @@ async fn live_display_can_be_observed_again_without_changing_historys_source() {
     assert!(display.is_object());
     f.finish().await;
     github::instance(&f.s, "Backup", "fixture-backup-token", &[MAIN_AGENT_ID]).await;
-    connections::set_enabled(
-        &f.s,
-        "github",
-        &f.instance,
-        &cairn_contracts::PluginEnabledInput { enabled: false },
-    )
-    .await
-    .unwrap();
+    f.disable_github().await;
     assert!(f.s.chat_detail(&f.chat).await.unwrap()["wakeup"]["members"][0]["display"].is_null());
     let mut chat = f.s.conversation_boundary(&f.chat).await.unwrap();
     chat["wakeup"]["members"][0]["nextCheckAt"] = 0.into();
@@ -2079,36 +1945,15 @@ async fn live_display_can_be_observed_again_without_changing_historys_source() {
 #[tokio::test]
 async fn history_rechecks_immediate_plugin_results_without_a_pending_wait() {
     let f = Fixture::new().await;
-    f.github_state("completed", Some("success"), 0);
+    f.github_state("completed", Some("success"));
     let result = f.schedule(f.github_condition()).await;
     assert_eq!(result["deferred"], false);
-    let read = async || {
-        let run = f.run.clone();
-        f.s.store
-            .read(move |db| {
-                let event = db
-                    .event_page(&run, 0, 100)?
-                    .into_iter()
-                    .find(|event| event.kind == EventKind::ChatWaitReady)
-                    .unwrap();
-                Ok(serde_json::from_str::<Value>(event.payload.unwrap().get())?)
-            })
-            .await
-            .unwrap()
-    };
-    let ready = read().await;
+    let ready = f.event_payload(EventKind::ChatWaitReady).await;
     assert_eq!(ready["pluginResult"]["conclusion"], "success");
     assert!(ready["waitCondition"].is_null());
 
-    connections::set_enabled(
-        &f.s,
-        "github",
-        &f.instance,
-        &cairn_contracts::PluginEnabledInput { enabled: false },
-    )
-    .await
-    .unwrap();
-    let ready = read().await;
+    f.disable_github().await;
+    let ready = f.event_payload(EventKind::ChatWaitReady).await;
     assert_eq!(ready["state"], "unavailable", "{ready}");
     assert!(ready["pluginResult"].is_null());
     assert_eq!(ready["immediate"], true);
@@ -2118,32 +1963,8 @@ async fn history_rechecks_immediate_plugin_results_without_a_pending_wait() {
 #[tokio::test]
 async fn history_rechecks_wait_results_after_the_resume_was_launched() {
     let f = Fixture::new().await;
-    let target = f.target().await;
+    let (target, wait) = f.completed_group_wait().await;
     let target = text(&target, "chatId");
-    f.github_state("completed", Some("success"), 0);
-    let wait = wait_for::schedule(
-        &f.s,
-        &f.token,
-        &json!({
-            "conditions": [f.github_condition(), { "type": "task_finished", "chatId": target }],
-            "mode": "all",
-            "timeoutSeconds": 420,
-            "reason": "Wait for results",
-        }),
-    )
-    .await
-    .unwrap();
-    f.age_wait().await;
-    f.s.store
-        .change_run(
-            target,
-            cairn_installation::runs::RunChanges::finished(
-                cairn_contracts::RunStatus::Succeeded,
-                now(),
-            ),
-        )
-        .await
-        .unwrap();
     let wakeup = &wait["wakeup"]["id"];
     assert_eq!(f.resume_wait(wakeup).await.0, StatusCode::OK);
     let detail = f.tick().await;
@@ -2158,36 +1979,15 @@ async fn history_rechecks_wait_results_after_the_resume_was_launched() {
             "{prompt}"
         );
     }
-    let read = async || {
-        let run = f.run.clone();
-        f.s.store
-            .read(move |db| {
-                let event = db
-                    .event_page(&run, 0, 100)?
-                    .into_iter()
-                    .find(|event| event.kind == EventKind::ChatWakeup)
-                    .unwrap();
-                Ok(serde_json::from_str::<Value>(event.payload.unwrap().get())?)
-            })
-            .await
-            .unwrap()
-    };
-    let published = read().await;
+    let published = f.event_payload(EventKind::ChatWakeup).await;
     assert_eq!(
         published["observation"]["members"][0]["result"]["pluginResult"]["conclusion"],
         "success"
     );
     // Another granted instance cannot stand in for the producer of these bytes.
     github::instance(&f.s, "Backup", "fixture-backup-token", &[MAIN_AGENT_ID]).await;
-    connections::set_enabled(
-        &f.s,
-        "github",
-        &f.instance,
-        &cairn_contracts::PluginEnabledInput { enabled: false },
-    )
-    .await
-    .unwrap();
-    let published = read().await;
+    f.disable_github().await;
+    let published = f.event_payload(EventKind::ChatWakeup).await;
     let result = &published["observation"]["members"][0]["result"];
     assert_eq!(result["state"], "unavailable", "{published}");
     assert!(result["pluginResult"].is_null());
@@ -2200,23 +2000,12 @@ async fn history_rechecks_wait_results_after_the_resume_was_launched() {
 #[tokio::test]
 async fn history_uses_the_project_origin_observed_before_a_later_run_snapshot() {
     let f = Fixture::new().await;
-    f.github_state("completed", Some("success"), 0);
+    f.github_state("completed", Some("success"));
     assert_eq!(f.schedule(f.github_condition()).await["deferred"], false);
-    let read = async || {
-        let run = f.run.clone();
-        f.s.store
-            .read(move |db| {
-                let event = db
-                    .event_page(&run, 0, 100)?
-                    .into_iter()
-                    .find(|event| event.kind == EventKind::ChatWaitReady)
-                    .unwrap();
-                Ok(serde_json::from_str::<Value>(event.payload.unwrap().get())?)
-            })
-            .await
-            .unwrap()
-    };
-    assert_eq!(read().await["pluginResult"]["repository"], "fixture/repo");
+    assert_eq!(
+        f.event_payload(EventKind::ChatWaitReady).await["pluginResult"]["repository"],
+        "fixture/repo"
+    );
 
     let mut project = f.s.get_project(&f.project).await.unwrap();
     project.origin = "https://github.com/other/repository.git".into();
@@ -2244,7 +2033,7 @@ async fn history_uses_the_project_origin_observed_before_a_later_run_snapshot() 
         .find(|project| project["id"] == f.project)
         .unwrap();
     assert_eq!(project["origin"], "https://github.com/other/repository.git");
-    let ready = read().await;
+    let ready = f.event_payload(EventKind::ChatWaitReady).await;
     assert_eq!(ready["state"], "unavailable", "{ready}");
     assert!(ready["pluginResult"].is_null());
 }
@@ -2252,59 +2041,20 @@ async fn history_uses_the_project_origin_observed_before_a_later_run_snapshot() 
 #[tokio::test]
 async fn resume_does_not_publish_revoked_member_results_in_the_response_or_event() {
     let f = Fixture::new().await;
-    let target = f.target().await;
-    let target = text(&target, "chatId");
-    f.github_state("completed", Some("success"), 0);
-    let wait = wait_for::schedule(
-        &f.s,
-        &f.token,
-        &json!({
-            "conditions": [f.github_condition(), { "type": "task_finished", "chatId": target }],
-            "mode": "all",
-            "timeoutSeconds": 420,
-            "reason": "Wait for results",
-        }),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        wait["wakeup"]["members"][0]["observation"]["pluginResult"]["conclusion"],
-        "success"
-    );
-    f.age_wait().await;
-    f.s.store
-        .change_run(
-            target,
-            cairn_installation::runs::RunChanges::finished(
-                cairn_contracts::RunStatus::Succeeded,
-                now(),
-            ),
-        )
-        .await
-        .unwrap();
-    connections::set_enabled(
-        &f.s,
-        "github",
-        &f.instance,
-        &cairn_contracts::PluginEnabledInput { enabled: false },
-    )
-    .await
-    .unwrap();
+    f.completed_group_wait().await;
+    f.disable_github().await;
 
     let wakeup = f.tick().await["wakeup"]["id"].clone();
     let token = common::relay_fixture::grant(&f.s, &["run"]).await;
     let app = common::relay_fixture::router(f.s.clone()).await.unwrap();
-    let request = common::request("POST", "/mcp")
-        .header("authorization", format!("Bearer {token}"))
-        .header("content-type", "application/json")
-        .body(Body::from(json!({
-            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-            "params": common::mcp_arguments("resume_chat_wait", &json!({ "chatId": f.chat, "wakeupId": wakeup })),
-        }).to_string()))
-        .unwrap();
-    let response = common::send(&app, request).await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let response = common::read_json(response).await;
+    let response = common::mcp_tool(
+        &app,
+        "/mcp",
+        &token,
+        "resume_chat_wait",
+        json!({ "chatId": f.chat, "wakeupId": wakeup }),
+    )
+    .await;
     assert_ne!(response["result"]["isError"], true, "{response}");
     let accepted = &response["result"]["structuredContent"]["result"];
     assert_eq!(accepted["waitResume"]["state"], "stopping");
@@ -2338,8 +2088,7 @@ async fn resume_does_not_publish_revoked_member_results_in_the_response_or_event
 #[tokio::test]
 async fn confirmed_context_compaction_keeps_the_turn_active() {
     let f = Fixture::new().await;
-    f.finished_job().await;
-    f.age_wait().await;
+    f.aged_job_wait().await;
     f.progress("provider", false).await;
     let compaction = |status| json!({ "item": { "id": "compaction", "type": "context_compaction", "status": status } });
     f.s.store
@@ -2365,10 +2114,8 @@ async fn confirmed_context_compaction_keeps_the_turn_active() {
 
 #[tokio::test]
 async fn recorded_items_show_an_open_tool_without_complete_coverage() {
-    // Without complete coverage, the recorded items still show the open tool.
     let f = Fixture::new().await;
-    f.finished_job().await;
-    f.age_wait().await;
+    f.aged_job_wait().await;
     f.progress("provider", false).await;
     let tool = |status: &str| json!({ "item": { "id": "build", "type": "command_execution", "status": status } });
     f.record(EventKind::ItemStarted, tool("in_progress")).await;
@@ -2383,8 +2130,7 @@ async fn recorded_items_show_an_open_tool_without_complete_coverage() {
 async fn announced_background_tasks_get_a_longer_bounded_delay() {
     // The engine says it waits for its own background tasks: a longer, still bounded delay.
     let f = Fixture::new().await;
-    f.finished_job().await;
-    f.age_wait().await;
+    f.aged_job_wait().await;
     f.record(
         EventKind::TurnWaiting,
         json!({ "tasks": [{ "id": "task", "description": "Test suite" }] }),
@@ -2478,8 +2224,7 @@ async fn a_background_subagent_stays_open_until_its_final_status() {
     // A background subagent's progress after the engine's announcement keeps that patience,
     // and its completion frame without a final status does not close it.
     let f = Fixture::new().await;
-    f.finished_job().await;
-    f.age_wait().await;
+    f.aged_job_wait().await;
     f.progress("provider", false).await;
     let subagent =
         |status: &str| json!({ "item": { "id": "helper", "type": "subagent", "status": status } });
@@ -2512,8 +2257,7 @@ async fn a_background_subagent_stays_open_until_its_final_status() {
 #[tokio::test]
 async fn a_resumed_subagent_stays_open_until_its_new_run_ends() {
     let f = Fixture::new().await;
-    f.finished_job().await;
-    f.age_wait().await;
+    f.aged_job_wait().await;
     f.progress("provider", false).await;
     let subagent = |status: &str, run: &str, resumed: bool| {
         json!({
@@ -2561,8 +2305,7 @@ async fn a_resumed_subagent_stays_open_until_its_new_run_ends() {
 #[tokio::test]
 async fn codex_spawn_and_restart_frames_keep_an_active_child_open() {
     let f = Fixture::new().await;
-    f.finished_job().await;
-    f.age_wait().await;
+    f.aged_job_wait().await;
     f.progress("provider", false).await;
     let child = |status| json!({ "item": { "id": "child", "parent_id": "parent", "type": "subagent", "status": status } });
     // The spawn call completed while its nested child was still running.
@@ -2593,10 +2336,8 @@ async fn codex_spawn_and_restart_frames_keep_an_active_child_open() {
 
 #[tokio::test]
 async fn a_replaced_provisional_subagent_row_is_closed() {
-    // A provisional subagent row ends when the engine replaces it with the final row.
     let f = Fixture::new().await;
-    f.finished_job().await;
-    f.age_wait().await;
+    f.aged_job_wait().await;
     f.progress("provider", false).await;
     f.record(
         EventKind::ItemStarted,
@@ -2634,8 +2375,7 @@ async fn a_running_managed_job_is_never_stopped_by_a_takeover() {
     // A wait that timed out while another managed job still runs: stopping the turn would
     // stop that job too, so no takeover is offered.
     let f = Fixture::new().await;
-    f.finished_job().await;
-    f.age_wait().await;
+    f.aged_job_wait().await;
     let (run, running) = (f.run.clone(), id());
     f.s.store
         .transaction(move |db| {
@@ -2655,20 +2395,8 @@ async fn a_running_managed_job_is_never_stopped_by_a_takeover() {
 
 #[tokio::test]
 async fn an_unfinished_job_is_not_a_ready_wait() {
-    // A job still running is not a ready wait, whatever the turn does.
     let f = Fixture::new().await;
-    let (run, job) = (f.run.clone(), id());
-    let running = job.clone();
-    f.s.store
-        .transaction(move |db| {
-            db.0.execute(
-                "INSERT INTO background_jobs VALUES('request',?,'attempt',?,'fixture',NULL)",
-                [run, running],
-            )?;
-            Ok(())
-        })
-        .await
-        .unwrap();
+    let job = f.pending_job().await;
     let wait = f
         .schedule(json!({ "type": "job_finished", "jobId": job }))
         .await;
@@ -2683,8 +2411,7 @@ async fn an_unfinished_job_is_not_a_ready_wait() {
 async fn pause_stop_and_new_input_keep_their_meaning_for_a_blocked_wait() {
     // A paused conversation holds the wait; its takeover is refused until resumed.
     let f = Fixture::new().await;
-    f.finished_job().await;
-    f.age_wait().await;
+    f.aged_job_wait().await;
     f.s.chat_pause(&f.chat, true).await.unwrap();
     let paused = f.tick().await;
     assert!(paused["waitResume"].is_null());
@@ -2696,16 +2423,10 @@ async fn pause_stop_and_new_input_keep_their_meaning_for_a_blocked_wait() {
     // Stop during a takeover still cancels the wait and pauses the conversation.
     let wakeup = f.tick().await["wakeup"]["id"].clone();
     assert_eq!(f.resume_wait(&wakeup).await.0, StatusCode::OK);
-    let app = cairn_installation::http::router(f.s.clone()).await.unwrap();
-    let stop = common::request("POST", &format!("/api/chats/{}/stop", f.chat))
-        .extension(InstallationIdentity::trusted(
-            InstallationRole::Owner,
-            "fixture-owner",
-        ))
-        .header("content-type", "application/json")
-        .body(Body::from("{}"))
-        .unwrap();
-    assert_eq!(common::send(&app, stop).await.status(), StatusCode::OK);
+    let (status, _) = f
+        .post(&format!("/api/chats/{}/stop", f.chat), json!({}))
+        .await;
+    assert_eq!(status, StatusCode::OK);
     let stopped = f.tick().await;
     assert!(stopped["wakeup"].is_null());
     assert_eq!(stopped["paused"], true);
@@ -2713,8 +2434,7 @@ async fn pause_stop_and_new_input_keep_their_meaning_for_a_blocked_wait() {
 
     // A new message replaces the wait, as before: the takeover cannot revive it.
     let f = Fixture::new().await;
-    f.finished_job().await;
-    f.age_wait().await;
+    f.aged_job_wait().await;
     let wakeup = f.tick().await["wakeup"]["id"].clone();
     assert_eq!(f.resume_wait(&wakeup).await.0, StatusCode::OK);
     let message = id();
@@ -2777,17 +2497,7 @@ async fn an_executing_turn_is_stopped_through_its_worker_before_the_wait_resumes
     assert_eq!(held["paused"], false);
 
     // The worker settles the stop and releases the run.
-    f.s.worker.active.lock().await.remove(&f.run);
-    f.s.store
-        .change_run(
-            &f.run,
-            cairn_installation::runs::RunChanges::finished(
-                cairn_contracts::RunStatus::Cancelled,
-                now(),
-            ),
-        )
-        .await
-        .unwrap();
+    f.settle_cancelled_run().await;
     let resumed = f.tick().await;
     assert_eq!(resumed["execution"]["status"], "queued", "{resumed}");
     assert_eq!(resumed["execution"]["chatExecution"]["messageId"], wakeup);
@@ -2798,15 +2508,8 @@ async fn an_executing_turn_is_stopped_through_its_worker_before_the_wait_resumes
 #[tokio::test]
 async fn input_the_stopped_turn_claimed_keeps_an_ordinary_stop() {
     let f = Fixture::new().await;
-    let follow_up = id();
-    f.s.chat_send(
-        &f.chat,
-        json!({ "id": follow_up, "text": "Afterwards, tidy up", "mode": "queue" }),
-    )
-    .await
-    .unwrap();
-    f.finished_job().await;
-    f.age_wait().await;
+    let follow_up = f.queue_followup("Afterwards, tidy up").await;
+    f.aged_job_wait().await;
     let wakeup = f.tick().await["wakeup"]["id"].clone();
     let claim = |status: &'static str| {
         let (chat, message) = (f.chat.clone(), follow_up.clone());
@@ -2848,8 +2551,7 @@ async fn input_the_stopped_turn_claimed_keeps_an_ordinary_stop() {
 #[tokio::test]
 async fn a_new_silence_after_progress_is_announced_again() {
     let f = Fixture::new().await;
-    f.finished_job().await;
-    f.age_wait().await;
+    f.aged_job_wait().await;
     f.tick().await;
     assert_eq!(f.blocked_announcements().await.len(), 1);
     f.record(
@@ -2872,15 +2574,8 @@ async fn a_new_silence_after_progress_is_announced_again() {
 #[tokio::test]
 async fn steering_a_queued_follow_up_replaces_the_wait_like_a_new_message() {
     let f = Fixture::new().await;
-    let follow_up = id();
-    f.s.chat_send(
-        &f.chat,
-        json!({ "id": follow_up, "text": "Afterwards, tidy up", "mode": "queue" }),
-    )
-    .await
-    .unwrap();
-    f.finished_job().await;
-    f.age_wait().await;
+    let follow_up = f.queue_followup("Afterwards, tidy up").await;
+    f.aged_job_wait().await;
     assert_eq!(f.tick().await["waitResume"]["state"], "blocked");
     // "Now" on the queued follow-up: new input to the running turn, which replaces the wait
     // instead of leaving it held by input the silent turn may never acknowledge.
@@ -2899,15 +2594,8 @@ async fn steering_a_queued_follow_up_replaces_the_wait_like_a_new_message() {
 #[tokio::test]
 async fn steering_an_edit_during_the_stop_keeps_the_unclaimed_queue() {
     let f = Fixture::new().await;
-    let follow_up = id();
-    f.s.chat_send(
-        &f.chat,
-        json!({ "id": follow_up, "text": "Also check the logs", "mode": "queue" }),
-    )
-    .await
-    .unwrap();
-    f.finished_job().await;
-    f.age_wait().await;
+    let follow_up = f.queue_followup("Also check the logs").await;
+    f.aged_job_wait().await;
     let wakeup = f.tick().await["wakeup"]["id"].clone();
     f.s.worker
         .active
@@ -2926,17 +2614,7 @@ async fn steering_an_edit_during_the_stop_keeps_the_unclaimed_queue() {
     let held = f.s.chat_detail(&f.chat).await.unwrap();
     assert!(held["wakeup"].is_null());
 
-    f.s.worker.active.lock().await.remove(&f.run);
-    f.s.store
-        .change_run(
-            &f.run,
-            cairn_installation::runs::RunChanges::finished(
-                cairn_contracts::RunStatus::Cancelled,
-                now(),
-            ),
-        )
-        .await
-        .unwrap();
+    f.settle_cancelled_run().await;
     f.tick().await;
     let next = f.tick().await;
     assert_eq!(next["paused"], false, "{next}");
@@ -3097,8 +2775,7 @@ async fn a_run_stopped_to_resume_its_wait_is_not_finished_for_its_observers() {
 #[tokio::test]
 async fn resuming_before_worker_restoration_keeps_the_old_attempt_pending() {
     let f = Fixture::new().await;
-    f.finished_job().await;
-    f.age_wait().await;
+    f.aged_job_wait().await;
     f.s.store
         .save_checkpoint_boundary(
             &f.run,
@@ -3185,13 +2862,7 @@ async fn a_restart_while_the_turn_stops_still_resumes_the_wait() {
 #[tokio::test]
 async fn restart_after_a_wait_dispatch_preserves_the_receipt_without_resubmitting() {
     let f = Fixture::new().await;
-    let followup = id();
-    f.s.chat_send(
-        &f.chat,
-        json!({ "id": followup, "text": "Next requested turn", "mode": "queue" }),
-    )
-    .await
-    .unwrap();
+    let followup = f.queue_followup("Next requested turn").await;
     let job = f.finished_job().await;
     f.age_wait().await;
     let wakeup = f.tick().await["wakeup"]["id"].clone();
@@ -3250,13 +2921,7 @@ async fn restart_after_a_wait_dispatch_preserves_the_receipt_without_resubmittin
 #[tokio::test]
 async fn ordinary_resume_cannot_resubmit_a_stopped_wait_continuation() {
     let f = Fixture::new().await;
-    let followup = id();
-    f.s.chat_send(
-        &f.chat,
-        json!({ "id": followup, "text": "Next requested turn", "mode": "queue" }),
-    )
-    .await
-    .unwrap();
+    let followup = f.queue_followup("Next requested turn").await;
     let job = f.finished_job().await;
     f.age_wait().await;
     let wakeup = f.tick().await["wakeup"]["id"].clone();
@@ -3327,8 +2992,7 @@ async fn ordinary_resume_cannot_resubmit_a_stopped_wait_continuation() {
 #[tokio::test]
 async fn reduced_workspace_access_prevents_stopping_the_waits_turn() {
     let f = Fixture::new().await;
-    f.finished_job().await;
-    f.age_wait().await;
+    f.aged_job_wait().await;
     let blocked = f.tick().await;
     assert_eq!(blocked["waitResume"]["state"], "blocked");
     let wakeup = blocked["wakeup"]["id"].clone();
@@ -3357,8 +3021,7 @@ async fn reduced_workspace_access_prevents_stopping_the_waits_turn() {
 async fn a_turn_cairn_suspended_never_blocks_its_wait() {
     use cairn_installation::nodes::run_placement::PlacementChanges;
     let f = Fixture::new().await;
-    f.finished_job().await;
-    f.age_wait().await;
+    f.aged_job_wait().await;
     assert_eq!(f.tick().await["waitResume"]["state"], "blocked");
     let wakeup = f.tick().await["wakeup"]["id"].clone();
     let place = async |changes| {
@@ -3409,15 +3072,8 @@ async fn a_turn_cairn_suspended_never_blocks_its_wait() {
 #[tokio::test]
 async fn a_message_sent_while_the_turn_stops_starts_the_next_turn_without_replay() {
     let f = Fixture::new().await;
-    let follow_up = id();
-    f.s.chat_send(
-        &f.chat,
-        json!({ "id": follow_up, "text": "Also check the logs", "mode": "queue" }),
-    )
-    .await
-    .unwrap();
-    f.finished_job().await;
-    f.age_wait().await;
+    let follow_up = f.queue_followup("Also check the logs").await;
+    f.aged_job_wait().await;
     let wakeup = f.tick().await["wakeup"]["id"].clone();
     f.s.worker
         .active
@@ -3447,17 +3103,7 @@ async fn a_message_sent_while_the_turn_stops_starts_the_next_turn_without_replay
     assert_eq!(sent["status"], "queued", "{held}");
     assert!(held["wakeup"].is_null());
 
-    f.s.worker.active.lock().await.remove(&f.run);
-    f.s.store
-        .change_run(
-            &f.run,
-            cairn_installation::runs::RunChanges::finished(
-                cairn_contracts::RunStatus::Cancelled,
-                now(),
-            ),
-        )
-        .await
-        .unwrap();
+    f.settle_cancelled_run().await;
     f.tick().await;
     let next = f.tick().await;
     assert_eq!(next["paused"], false, "{next}");

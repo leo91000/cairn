@@ -17,33 +17,7 @@ async fn claim_codes_require_a_session_and_csrf_and_expire_without_claiming() {
             .status(),
         StatusCode::UNAUTHORIZED
     );
-    let challenge: Value = app
-        .post(
-            "/api/account/email-code",
-            json!({ "email": "claims@example.test" }),
-        )
-        .await
-        .json()
-        .await
-        .unwrap();
-    let code = app.mail.0.lock().unwrap().last().unwrap().1.clone();
-    let response = app
-        .post(
-            "/api/account/verify",
-            json!({
-                "challenge": challenge["challenge"],
-                "code": code,
-            }),
-        )
-        .await;
-    let cookie = response.headers()["set-cookie"]
-        .to_str()
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_owned();
-    let session: Value = response.json().await.unwrap();
+    let (cookie, session) = common::login(&app, "claims@example.test").await;
     app.client
         .post(&endpoint)
         .header("cookie", &cookie)

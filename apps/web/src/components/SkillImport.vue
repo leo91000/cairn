@@ -16,8 +16,6 @@ import {
   Check,
   FileArchive,
   Folder,
-  FolderGit2,
-  Globe,
   LoaderCircle,
   Puzzle,
   Upload,
@@ -27,6 +25,7 @@ import { pluginRequest } from '../plugin-operations'
 import { pluginSources } from '../plugin-sources'
 import { instanceNoun } from '../plugins'
 import { defaultSkillLimits, formatBytes } from '../skill-bundle'
+import { skillScopes } from '../skill-ui'
 import Icon from './Icon.vue'
 import Modal from './Modal.vue'
 import PluginFields from './PluginFields.vue'
@@ -57,22 +56,6 @@ defineExpose({ running: computed(() => !!busy.value) })
 const dragging = ref(false)
 const picker = ref<HTMLInputElement>()
 const limit = defaultSkillLimits.uploadBytes
-const scopes = computed(() => [
-  {
-    value: 'global',
-    label: 'Global',
-    description: 'Available to every project',
-    group: 'Workspace',
-    icon: Globe,
-  },
-  ...state.projects.map(project => ({
-    value: project.id,
-    label: project.name,
-    description: project.path,
-    group: 'Projects',
-    icon: FolderGit2,
-  })),
-])
 const sources = computed(() => pluginSources(catalog.value, 'skillSources'))
 const plugin = computed(() => sources.value.find(item => item.key === source.value))
 const choices = computed(() => [
@@ -145,7 +128,6 @@ async function submit() {
     if (!chosen) {
       // Uploads are consumed only by a successful import, so a candidate pick reuses this one.
       if (!upload.value || upload.value.file !== submittedArchive) {
-        busy.value = 'Uploading archive…'
         const staged = await api<{ id: string }>('/skills/uploads', { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: submittedArchive })
         upload.value = { id: staged.id, file: submittedArchive! }
       }
@@ -284,7 +266,7 @@ async function submit() {
           <VirtualSelect
             v-model="scope"
             label="Add to"
-            :options="scopes"
+            :options="skillScopes"
             :disabled="!!busy"
           />
 

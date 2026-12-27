@@ -4,6 +4,7 @@ import {
   openAgentSection,
   saveAgent,
   test,
+  useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
 
@@ -13,9 +14,7 @@ test('contribution grants use resource ancestry, review, conflicts and explicit 
   await workspace.restart()
   // The payload assertions below observe HTTP requests. Keep this journey on
   // relay transport so a working direct channel cannot bypass that observer.
-  await page.addInitScript(() => {
-    Object.defineProperty(window, 'RTCPeerConnection', { configurable: true, value: undefined })
-  })
+  await useRelayForHttpMocks(page)
   const creationBodies: Array<{ settings?: { plugins?: string[] } }> = []
   page.on('request', (request) => {
     const requestUrl = new URL(request.url())
@@ -245,12 +244,11 @@ test('contribution grants use resource ancestry, review, conflicts and explicit 
   await page.screenshot({ path: testInfo.outputPath('agent-plugin-grants-resource-picker.png') })
   const original = await workspace.api(`/api/agents/${agent.id}/plugin-grants`)
   expect(original.grants).toEqual([{ instanceId: first, access: { type: 'full' } }])
-  const profileSaveBodies: Array<{ settings?: { plugins?: string[] } }> = []
+  let profileSaves = 0
   page.on('request', (request) => {
     const requestUrl = new URL(request.url())
-    if (request.method() === 'PUT' && requestUrl.pathname.endsWith(`/api/agents/${agent.id}`)) {
-      profileSaveBodies.push(request.postDataJSON() as { settings?: { plugins?: string[] } })
-    }
+    if (request.method() === 'PUT' && requestUrl.pathname.endsWith(`/api/agents/${agent.id}`))
+      profileSaves++
   })
   await openAgentSection(page, 'Instructions')
   await page.getByLabel('Description', { exact: true }).fill('Only selected resources are allowed.')
@@ -333,7 +331,7 @@ test('contribution grants use resource ancestry, review, conflicts and explicit 
   await expect(page.getByRole('region', { name: 'Unsaved changes' })).toBeVisible()
   await savedToolPicker.getByRole('button', { name: 'Add Team › #support', exact: true }).click()
   await expect(page.getByRole('region', { name: 'Unsaved changes' })).toHaveCount(0)
-  const profileSavesBeforeSupplierRemoval = profileSaveBodies.length
+  const profileSavesBeforeSupplierRemoval = profileSaves
   await automation.getByRole('button', { name: 'No access', exact: true }).click()
   await page.getByRole('region', { name: 'Unsaved changes' }).getByRole('button', { name: 'Save', exact: true }).click()
   const supplierReview = page.getByRole('dialog', { name: 'Review before saving' })
@@ -348,7 +346,7 @@ test('contribution grants use resource ancestry, review, conflicts and explicit 
     expect.arrayContaining([first, remote]),
   )
   expect(afterRemovingSupplier.grants.map((grant: any) => grant.instanceId)).not.toContain(second)
-  expect(profileSaveBodies).toHaveLength(profileSavesBeforeSupplierRemoval)
+  expect(profileSaves).toBe(profileSavesBeforeSupplierRemoval)
   const profileAfterSupplierRemoval = await workspace.api(`/api/agents/${agent.id}`)
   expect(profileAfterSupplierRemoval.plugins).not.toContain(first)
   // Verify the saved supplier revocation survives a restart before the conflict/recovery phase.
@@ -360,11 +358,12 @@ test('contribution grants use resource ancestry, review, conflicts and explicit 
   const agentCard = page.locator('li[data-agent-card]').filter({ has: agentLink })
   await expect(agentCard.getByText('Selected plugin access', { exact: false })).toBeVisible()
 
-  const initialGrantRead = page.waitForResponse(response =>
+  const waitForGrantRead = () => page.waitForResponse(response =>
     response.url().endsWith(`/api/agents/${agent.id}/plugin-grants`)
     && response.request().method() === 'GET'
     && response.ok(),
   )
+  const initialGrantRead = waitForGrantRead()
   await page.goto(workspacePath(`/agents/${agent.id}?section=identity`))
   await authenticateWorkspace(page)
   await initialGrantRead
@@ -442,19 +441,21 @@ test('contribution grants use resource ancestry, review, conflicts and explicit 
     .toContainText(`Granted instance ${first.slice(0, 8)}…`)
   await page.unroute('**/api/plugins')
 
-  await page.route('**/api/plugins', async (route) => {
+  const mockCatalog = (mutate: (catalog: any) => void) => page.route('**/api/plugins', async (route) => {
     const response = await route.fetch()
     // Let the application recover if a read races relay reconnection.
-    if (!response.ok()) {
-      await route.fulfill({ response })
-      return
-    }
+    if (!response.ok())
+      return route.fulfill({ response })
 
     const catalog = await response.json()
+    mutate(catalog)
+    await route.fulfill({ response, json: catalog })
+  })
+
+  await mockCatalog((catalog) => {
     const grantUi = catalog.packages.find((item: any) => item.id === 'grant-ui')
     grantUi.manifest.tools = grantUi.manifest.tools.filter((item: any) => item.name !== 'grant_ui_read')
     grantUi.manifest.commands[0].arguments = []
-    await route.fulfill({ response, json: catalog })
   })
   await page.goto(workspacePath(`/agents/${agent.id}?section=plugins`))
   await authenticateWorkspace(page)
@@ -492,19 +493,11 @@ test('contribution grants use resource ancestry, review, conflicts and explicit 
   await workspace.restart()
   for (const condition of ['disabled', 'unavailable']) {
     await page.setViewportSize({ width: 390, height: 844 })
-    await page.route('**/api/plugins', async (route) => {
-      const response = await route.fetch()
-      if (!response.ok()) {
-        await route.fulfill({ response })
-        return
-      }
-
-      const catalog = await response.json()
+    await mockCatalog((catalog) => {
       if (condition === 'disabled')
         catalog.connections.find((item: any) => item.id === first).enabled = false
       else
         catalog.packages.find((item: any) => item.id === 'grant-ui').status = 'review'
-      await route.fulfill({ response, json: catalog })
     })
     await page.goto(workspacePath(`/agents/${agent.id}`))
     await expect(page.getByRole('status').filter({ hasText: /\d+ things? to check/ })).toBeVisible()
@@ -538,7 +531,9 @@ test('contribution grants use resource ancestry, review, conflicts and explicit 
   await revocationReview.getByRole('button', { name: 'Save', exact: true }).click()
   await expect.poll(async () => (await workspace.api(`/api/agents/${agent.id}/plugin-grants`)).grants.some((grant: any) => grant.instanceId === first)).toBe(false)
   await page.goto(workspacePath('/agents'))
-  await expect(agentCard).not.toContainText('Selected plugin access')
+  const fullAccess = agentCard.getByText(/ · Grant UI$/)
+  await expect(fullAccess).toBeVisible()
+  const withoutPlugin = (await fullAccess.textContent())!.replace(/ · Grant UI$/, '')
   const latestAgent = await workspace.api(`/api/agents/${agent.id}`)
   await workspace.api(`/api/agents/${agent.id}/plugin-grants`, 'PUT', {
     agentId: agent.id,
@@ -548,13 +543,18 @@ test('contribution grants use resource ancestry, review, conflicts and explicit 
   })
   await page.getByRole('button', { name: `More for ${summaryRefreshTrigger.name}` }).click()
   await page.getByRole('menuitem', { name: `Delete ${summaryRefreshTrigger.name}` }).click()
+  const refreshedGrants = waitForGrantRead()
   await page.getByRole('dialog', { name: 'Remove this item?' }).getByRole('button', { name: 'Remove' }).click()
-  await expect(agentCard).not.toContainText('Selected plugin access')
+  const refreshed = await refreshedGrants
+  expect((await refreshed.json()).grants).toEqual([])
+  await expect(page.getByRole('button', { name: `More for ${summaryRefreshTrigger.name}` })).toHaveCount(0)
+  await expect(agentCard.getByText(withoutPlugin, { exact: true })).toBeVisible()
 })
 
 test('agent overview shows plugin access as unavailable when the grant read fails', async ({ page, workspace }) => {
   const agent = await workspace.api('/api/agents', 'POST', { name: 'Grant summary reader' })
   await workspace.restart()
+  await useRelayForHttpMocks(page)
   await page.route(`**/api/agents/${agent.id}/plugin-grants`, route => route.fulfill({
     status: 503,
     contentType: 'application/json',

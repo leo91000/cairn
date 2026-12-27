@@ -4,9 +4,11 @@ import type { Fil, FilItem } from '../src/signal'
 import { describe, expect, it } from 'vitest'
 import {
   agentStatuses,
+  cardQuestion,
   comingUp,
   filBadge,
   needsAnswer,
+  questionVersion,
   quickQuestion,
   recentPairs,
 } from '../src/fil-home'
@@ -173,6 +175,19 @@ describe('quick question', () => {
       options: [{ id: 'blue' }, { id: 'green' }],
     })
     expect(quickQuestion([question({ status: 'answered' })])).toBeNull()
+  })
+
+  it('hides old choices as soon as the list changes, even if the new read fails or lags behind', () => {
+    const first = item('question', 'main', { pendingQuestions: 1 })
+    const saved = { version: questionVersion(first), questions: [question()] }
+    expect(cardQuestion(first, saved)?.options).toHaveLength(2)
+    expect(cardQuestion({ ...first, readAt: 2 }, saved)).toBeNull()
+
+    const next = { ...first, pendingQuestions: 2 }
+    expect(cardQuestion(next, saved)).toBeNull()
+    expect(cardQuestion(next, { ...saved, version: questionVersion(next) })).toBeNull()
+    const refreshed = { version: questionVersion(next), questions: [question(), question({ id: 'second' })] }
+    expect(cardQuestion(next, refreshed)?.options).toEqual([])
   })
 
   it('opens the conversation for anything a single tap could answer wrongly', () => {

@@ -170,9 +170,7 @@ impl Reads {
 
             // An expired snooze surfaces the conversation again until acknowledged
             // after its deadline.
-            let expired_snooze_at = matching_snooze
-                .filter(|snooze| snooze.until <= at)
-                .map(|snooze| snooze.until);
+            let expired_snooze_at = matching_snooze.map(|snooze| snooze.until);
             let effective_at = activity_at.max(expired_snooze_at);
             if let Some(snoozed_at) = expired_snooze_at
                 && chat["readAt"].as_i64().is_none_or(|r| snoozed_at > r)
@@ -239,17 +237,25 @@ pub(crate) fn preview(summary: &str) -> String {
     let mut lines = Vec::new();
     let mut code = false;
     for line in summary.lines() {
-        let line = line.trim();
+        let mut line = line.trim();
         if line.starts_with("```") {
             code = !code;
             continue;
         }
-        let item = line.starts_with(['-', '*', '+']) && !line.starts_with("**");
         let heading = line.starts_with('#');
-        let line = line
-            .trim_start_matches(['#', '>', '-', '*', '+', ' '])
-            .trim();
-        if code || line.is_empty() || line.starts_with('|') {
+        let mut item = false;
+        loop {
+            line = line.trim_start_matches(['#', '>', ' ']).trim_start();
+            let Some(body) = line
+                .strip_prefix(['-', '*', '+'])
+                .filter(|body| body.starts_with(char::is_whitespace))
+            else {
+                break;
+            };
+            item = true;
+            line = body.trim_start();
+        }
+        if code || line.trim_matches(['-', '*', '+', ' ']).is_empty() || line.starts_with('|') {
             continue;
         }
         let words = line
@@ -438,6 +444,16 @@ mod tests {
             preview(summary),
             "Done. I fixed the parser: added tests, updated docs."
         );
+    }
+
+    #[test]
+    fn previews_only_strip_bullets_followed_by_whitespace() {
+        assert_eq!(preview("-5%\n+3%\n--dry-run"), "-5% +3% --dry-run");
+        assert_eq!(
+            preview("- -5%\n+\t+3%\n* --dry-run"),
+            "-5%, +3%, --dry-run."
+        );
+        assert_eq!(preview("## -5%\n> --dry-run"), "-5%. --dry-run");
     }
 
     #[test]

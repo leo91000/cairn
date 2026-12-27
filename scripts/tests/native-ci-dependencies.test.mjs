@@ -107,8 +107,6 @@ childProcess.spawn = function (command, args, ...options) {
   }
 
   const child = spawn.call(this, command, args, ...options)
-  if (command === 'apt-get')
-    record({ phase: 'apt-spawn', pid: process.pid })
   if (startsOwner && ${recordOwnerLimits})
     record({ phase: 'owner-limit', pid: process.pid, limit: args.find(value => /^[0-9.]+s$/.test(value)) })
   return child
@@ -267,6 +265,17 @@ exec ${realSetsid} "$@"
     child.on('exit', () => child.stdout.destroy())
   }
 
+  function killFixtureProcesses() {
+    for (const line of readFileSync(history, 'utf8').trim().split('\n').filter(Boolean)) {
+      try {
+        process.kill(JSON.parse(line).pid, 'SIGKILL')
+      }
+      catch {
+        // The record may be incomplete or the fixture process may have exited.
+      }
+    }
+  }
+
   let harnessKilled = false
   const timer = setTimeout(() => {
     harnessKilled = true
@@ -277,14 +286,7 @@ exec ${realSetsid} "$@"
       // A faulty descendant may hold output after the direct child exited.
     }
 
-    for (const line of readFileSync(history, 'utf8').trim().split('\n').filter(Boolean)) {
-      try {
-        process.kill(JSON.parse(line).pid, 'SIGKILL')
-      }
-      catch {
-        // This fixture process already exited.
-      }
-    }
+    killFixtureProcesses()
   }, 2000)
 
   try {
@@ -317,16 +319,7 @@ exec ${realSetsid} "$@"
     clearInterval(signalTimer)
     if (closedControl)
       await new Promise(resolve => closedControl.close(resolve))
-    // Clean only this fixture's processes, including an interrupted test failure.
-    for (const line of readFileSync(history, 'utf8').trim().split('\n').filter(Boolean)) {
-      try {
-        process.kill(JSON.parse(line).pid, 'SIGKILL')
-      }
-      catch {
-        // The supervised fixture process already exited.
-      }
-    }
-
+    killFixtureProcesses()
     rmSync(directory, { recursive: true, force: true })
   }
 }
@@ -385,7 +378,7 @@ describe('native CI dependency setup', () => {
     expect(result.harnessKilled).toBe(false)
     const apt = result.calls.filter(call => ['update', 'install'].includes(call.phase))
     expect(apt.map(call => call.phase)).toEqual(['update', 'install'])
-    expect(apt[1].args.slice(-5)).toEqual(['libclang-dev', 'age', 'e2fsprogs', 'fakeroot', 'xfsprogs'])
+    expect(apt[1].args.slice(apt[1].args.indexOf('install') + 1)).toEqual(['-y', '--no-install-recommends', 'libclang-dev', 'age', 'e2fsprogs', 'fakeroot', 'xfsprogs'])
     expect(result.output).toContain('phase=update event=apt-start')
     expect(result.output).toContain('phase=install event=end code=0')
   })
@@ -523,41 +516,35 @@ describe('native CI dependency setup', () => {
     expect(result.calls.filter(call => call.phase === 'install')).toHaveLength(phase === 'install' ? 1 : 0)
   })
 
-  it.each(['hard-stall', 'orphan-stall'])('kills owned descendants for %s, including after the leader exits', async (fault) => {
-    const result = await executeSetup(fault)
+  it.each([
+    ['hard-stall', 0],
+    ['orphan-stall', 0],
+    ['hard-stall', 200],
+    ['orphan-stall', 200],
+  ])('kills owned descendants for %s (APT startup delay %i ms)', async (fault, aptStartupDelayMs) => {
+    const result = await executeSetup(fault, { aptStartupDelayMs })
     expect(result.harnessKilled).toBe(false)
     expect(result.status).toBe(124)
     expect(result.output).toContain('phase=update event=apt-start')
     expect(result.calls.filter(call => call.phase === 'descendant')).toHaveLength(1)
     expect(result.calls.filter(call => call.phase === 'install')).toHaveLength(0)
-    expect(result.survivingFixturePids).toEqual([])
-  })
-
-  it.each(['hard-stall', 'orphan-stall'])('reaches the descendant cleanup scenario after delayed APT startup (%s)', async (fault) => {
-    const result = await executeSetup(fault, { aptStartupDelayMs: 200 })
-    expect(result.harnessKilled).toBe(false)
-    expect(result.status).toBe(124)
-    expect(result.calls.filter(call => call.phase === 'descendant')).toHaveLength(1)
-    expect(result.calls.filter(call => call.phase === 'install')).toHaveLength(0)
     expect(result.liveAtPublicExit).toEqual([])
     expect(result.survivingFixturePids).toEqual([])
   })
 
-  it.each(['native', 'android-network'])('cleans APT before public exit when its privileged controller stalls (%s)', async (profile) => {
-    const result = await executeSetup('stalled-supervision', { profile })
+  it.each([
+    ['native', 'stalled-supervision'],
+    ['android-network', 'stalled-supervision'],
+    ['native', 'controller-crash'],
+    ['android-network', 'controller-crash'],
+    ['native', 'owner-crash'],
+    ['android-network', 'owner-crash'],
+  ])('cleans APT before public exit for %s after %s', async (profile, fault) => {
+    const result = await executeSetup(fault, { profile })
     expect(result.status).toBe(137)
     expect(result.harnessKilled).toBe(false)
-    expect(result.calls.filter(call => call.phase === 'descendant')).toHaveLength(1)
-    expect(result.liveAtPublicExit).toEqual([])
-    expect(result.survivingFixturePids).toEqual([])
-    expect(result.calls.filter(call => call.phase === 'install')).toHaveLength(0)
-  })
-
-  it.each(['native', 'android-network'])('awaits group cleanup after its privileged controller dies (%s)', async (profile) => {
-    const result = await executeSetup('controller-crash', { profile })
-    expect(result.status).toBe(137)
-    expect(result.harnessKilled).toBe(false)
-    expect(result.calls.filter(call => call.phase === 'controller')).toHaveLength(1)
+    if (fault === 'controller-crash')
+      expect(result.calls.filter(call => call.phase === 'controller')).toHaveLength(1)
     expect(result.calls.filter(call => call.phase === 'descendant')).toHaveLength(1)
     expect(result.liveAtPublicExit).toEqual([])
     expect(result.survivingFixturePids).toEqual([])
@@ -570,16 +557,6 @@ describe('native CI dependency setup', () => {
     expect(result.harnessKilled).toBe(false)
     expect(result.output).toContain('event=cleanup-unknown')
     expect(result.liveAtPublicExit).toEqual([])
-    expect(result.calls.filter(call => call.phase === 'install')).toHaveLength(0)
-  })
-
-  it.each(['native', 'android-network'])('cleans APT before public exit if its privileged shell is lost (%s)', async (profile) => {
-    const result = await executeSetup('owner-crash', { profile })
-    expect(result.status).toBe(137)
-    expect(result.harnessKilled).toBe(false)
-    expect(result.calls.filter(call => call.phase === 'descendant')).toHaveLength(1)
-    expect(result.liveAtPublicExit).toEqual([])
-    expect(result.survivingFixturePids).toEqual([])
     expect(result.calls.filter(call => call.phase === 'install')).toHaveLength(0)
   })
 
@@ -650,13 +627,13 @@ describe('native CI dependency setup', () => {
   })
 
   it.each([['SIGINT', 130], ['SIGTERM', 143]])('refuses APT after delayed privilege entry resumes following %s', async (interruptSignal, code) => {
-    const result = await executeSetup('delayed-entry', { interruptSignal, interruptPhase: 'entry' })
+    const result = await executeSetup('delayed-entry', { interruptSignal, interruptPhase: 'entry', recordOwnerLimits: true })
     expect(result.harnessKilled).toBe(false)
     expect(result.signalSent).toBe(true)
     expect(result.status).toBe(code)
     expect(result.calls.filter(call => call.phase === 'entry-resumed')).toHaveLength(1)
     expect(result.output).toContain('phase=update event=entry-ready')
-    expect(result.calls.filter(call => call.phase === 'apt-spawn')).toHaveLength(0)
+    expect(result.calls.filter(call => call.phase === 'owner-limit')).toHaveLength(0)
     expect(result.calls.filter(call => call.phase === 'update' || call.phase === 'install')).toHaveLength(0)
     expect(result.liveAtPublicExit).toEqual([])
   })
@@ -677,30 +654,21 @@ describe('native CI dependency setup', () => {
     expect(result.survivingFixturePids).toEqual([])
   })
 
-  it.each(['fail-update', 'update', 'orphan-stall', 'fail-descendant'])('preserves %s classification with closed marker output', async (fault) => {
-    const result = await executeSetup(fault, { closeOutput: true })
-    expect(result.harnessKilled).toBe(false)
-    expect(result.status).toBe(['fail-update', 'fail-descendant'].includes(fault) ? 42 : 124)
-    expect(result.calls.filter(call => call.phase === 'install')).toHaveLength(0)
-    expect(result.survivingFixturePids).toEqual([])
-  })
-
-  it.each(['fail-update', 'hard-stall', 'orphan-stall', 'fail-descendant'])('preserves %s and process cleanup when a marker writer throws', async (fault) => {
-    const result = await executeSetup(fault, { throwingMarker: true })
-    expect(result.harnessKilled).toBe(false)
-    expect(result.status).toBe(['fail-update', 'fail-descendant'].includes(fault) ? 42 : 124)
-    expect(result.calls.filter(call => call.phase === 'install')).toHaveLength(0)
-    expect(result.survivingFixturePids).toEqual([])
-  })
-
-  it.each(['fail-update', 'update', 'fail-descendant'])('preserves %s under diagnostic output backpressure', async (fault) => {
-    const result = await executeSetup(fault, { blockedOutput: true })
-    expect(result.calls.find(call => call.phase === 'blocked-output')?.full).toBe(true)
-    expect(result.harnessKilled).toBe(false)
-    expect(result.status).toBe(fault === 'update' ? 124 : 42)
-    expect(result.calls.filter(call => call.phase === 'install')).toHaveLength(0)
-    expect(result.survivingFixturePids).toEqual([])
-  })
+  for (const [markerFailure, faults] of Object.entries({
+    closeOutput: ['fail-update', 'update', 'orphan-stall', 'fail-descendant'],
+    throwingMarker: ['fail-update', 'hard-stall', 'orphan-stall', 'fail-descendant'],
+    blockedOutput: ['fail-update', 'update', 'fail-descendant'],
+  })) {
+    it.each(faults)(`preserves %s status and cleanup with ${markerFailure}`, async (fault) => {
+      const result = await executeSetup(fault, { [markerFailure]: true })
+      if (markerFailure === 'blockedOutput')
+        expect(result.calls.find(call => call.phase === 'blocked-output')?.full).toBe(true)
+      expect(result.harnessKilled).toBe(false)
+      expect(result.status).toBe(['fail-update', 'fail-descendant'].includes(fault) ? 42 : 124)
+      expect(result.calls.filter(call => call.phase === 'install')).toHaveLength(0)
+      expect(result.survivingFixturePids).toEqual([])
+    })
+  }
 
   it('preserves ordinary failure after startup outlasts the shortened timeout fixture budget', async () => {
     const result = await executeSetup('fail-descendant', { blockedOutput: true, aptStartupDelayMs: 200 })

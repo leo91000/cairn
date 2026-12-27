@@ -506,7 +506,7 @@ async fn active_projects_keep_the_floor_on_a_full_disk() {
 
     // A push has just replaced an archive in use. It goes before a current one,
     // which a preload would otherwise fetch again.
-    for name in ["x", "y", "y2"] {
+    {
         let cache = Cache::new();
         let directory = cache.data().join("project-archives");
         cache.add("x", GIB, hours(30));
@@ -523,7 +523,7 @@ async fn active_projects_keep_the_floor_on_a_full_disk() {
             inventory.trim(Usable::of_node(37 * GIB)).await.unwrap(),
             GIB * 9 / 10
         );
-        assert_eq!(cache.path(name).exists(), name != "y");
+        assert_eq!(cache.names(), ["x", "y2"]);
     }
 
     // Beyond the floor even active projects give way, least recent first.

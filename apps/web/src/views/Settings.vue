@@ -213,6 +213,7 @@ async function load() {
     accessReady.value = true
     grants.value = tokens
     audit.value = changes.entries
+    error.value = ''
   }
   catch (e) {
     if (id === loadId)

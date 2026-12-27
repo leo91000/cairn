@@ -275,18 +275,6 @@ struct Rendered {
     secrets: Vec<String>,
 }
 
-async fn values(
-    s: &Service,
-    connection: &Connection,
-    authority: Option<&super::management::Authority>,
-) -> Result<(Option<String>, Value)> {
-    let credential = super::oauth::access_token_managed(s, connection, authority)
-        .await?
-        .filter(|token| !token.is_empty());
-    let secrets = secret_values(s, &connection.id).await?;
-    Ok((credential, Value::Object(secrets)))
-}
-
 /// Renders one instance. A template naming a missing value leaves its item out.
 async fn render_instance(
     s: &Service,
@@ -302,8 +290,10 @@ async fn render_instance(
             secrets: Vec::new(),
         });
     };
-    let (credential, secrets) = values(s, connection, authority).await?;
-    let secrets = secrets.as_object().cloned().unwrap_or_default();
+    let credential = super::oauth::access_token_managed(s, connection, authority)
+        .await?
+        .filter(|token| !token.is_empty());
+    let secrets = secret_values(s, &connection.id).await?;
     let fill = |template: &str| {
         render(
             template,

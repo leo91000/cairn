@@ -53,7 +53,6 @@ import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.JsonPrimitive
 
 /*
  * Coding-agent accounts: their summary in Connexions, a page per account and one
@@ -275,32 +274,32 @@ internal fun AccountPage(
                     .filter { it.id in account.activeChatIds }
         withContext(Dispatchers.Main) { activeChats = active }
     }
-    suspend fun CairnViewModel.saveSettings(vararg fields: Pair<String, JsonPrimitive>) {
-        val changes = fields.toMap()
-        val nextEnabled = changes["enabled"]?.content?.toBooleanStrict()
+    suspend fun CairnViewModel.saveSettings(
+        name: String = account.name,
+        enabled: Boolean? = null,
+        maxConcurrentRuns: Long = account.maxConcurrentRuns,
+    ) {
         api.replaceCodingAgentAccount(
             ReplaceAccountInput(
                 accountId = account.id,
                 revision = account.revision,
                 settings =
                     AccountSettings(
-                        name = changes["name"]?.content ?: account.name,
-                        enabled = nextEnabled ?: account.enabled,
-                        maxConcurrentRuns =
-                            changes["maxConcurrentRuns"]?.content?.toLong()
-                                ?: account.maxConcurrentRuns,
+                        name = name,
+                        enabled = enabled ?: account.enabled,
+                        maxConcurrentRuns = maxConcurrentRuns,
                     ),
             )
         )
-        if (nextEnabled != null) {
+        if (enabled != null) {
             Analytics.track(
                 "coding_agent_account_toggled",
-                mapOf("provider" to account.provider, "paused" to !nextEnabled),
+                mapOf("provider" to account.provider, "paused" to !enabled),
             )
         }
         changed()
     }
-    fun update(field: Pair<String, JsonPrimitive>) = vm.perform { saveSettings(field) }
+
     val free = !state.busy && account.activeChatIds.isEmpty()
     SignalPage(
         account.name,
@@ -355,7 +354,7 @@ internal fun AccountPage(
         Column(Modifier.padding(top = 12.dp)) {
             Toggle("Utiliser pour les nouvelles exécutions", account.enabled) { enabled ->
                 if (!state.busy && account.state != "pending")
-                    update("enabled" to JsonPrimitive(enabled))
+                    vm.perform { saveSettings(enabled = enabled) }
             }
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             Row(
@@ -381,7 +380,7 @@ internal fun AccountPage(
                     )
                 }
                 Stepper(account.maxConcurrentRuns, !state.busy) {
-                    update("maxConcurrentRuns" to JsonPrimitive(it))
+                    vm.perform { saveSettings(maxConcurrentRuns = it) }
                 }
             }
         }
@@ -418,7 +417,7 @@ internal fun AccountPage(
     if (renaming)
         RenameAccount(account.name, state, close = { renaming = false }) { name ->
             vm.perform {
-                saveSettings("name" to JsonPrimitive(name))
+                saveSettings(name = name)
                 renaming = false
             }
         }
@@ -674,6 +673,27 @@ private fun Stepper(value: Long, enabled: Boolean, change: (Long) -> Unit) {
     }
 }
 
+@Composable
+private fun AccountKeyField(
+    value: String,
+    label: String,
+    enabled: Boolean,
+    help: String,
+    change: (String) -> Unit,
+) {
+    OutlinedTextField(
+        value = value,
+        onValueChange = { change(it.take(8192)) },
+        label = { Text(label) },
+        trailingIcon = { HelpTip(label, help) },
+        singleLine = true,
+        visualTransformation = PasswordVisualTransformation(),
+        keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
+        enabled = enabled,
+        modifier = Modifier.fillMaxWidth(),
+    )
+}
+
 /**
  * Adds an account or signs one in again, with the same steps for every coding agent: the beacon
  * page opens in the browser and this sheet follows until the account is verified.
@@ -832,7 +852,7 @@ internal fun AccountSignInSheet(
                             credentials = ""
                         }
                         when (modelProvider) {
-                            GOOGLE_ACCOUNT -> GoogleSignInNotice()
+                            GOOGLE_ACCOUNT -> Note(GOOGLE_SIGN_IN_NOTICE)
                             GOOGLE_CLOUD ->
                                 GoogleCloudFields(
                                     credentials,
@@ -844,22 +864,15 @@ internal fun AccountSignInSheet(
                                     changeLocation = { location = it },
                                 )
                             else ->
-                                OutlinedTextField(
-                                    value = apiKey,
-                                    onValueChange = { apiKey = it.take(8192) },
-                                    label = { Text("Clé API Gemini") },
-                                    trailingIcon = {
-                                        HelpTip(
-                                            "Clé API Gemini",
-                                            "Une clé créée dans Google AI Studio. Elle est chiffrée sur votre installation. Antigravity n’indique pas l’usage restant.",
-                                        )
-                                    },
-                                    singleLine = true,
-                                    visualTransformation = PasswordVisualTransformation(),
-                                    keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
+                                AccountKeyField(
+                                    apiKey,
+                                    "Clé API Gemini",
                                     enabled = !state.busy,
-                                    modifier = Modifier.fillMaxWidth(),
-                                )
+                                    help =
+                                        "Une clé créée dans Google AI Studio. Elle est chiffrée sur votre installation. Antigravity n’indique pas l’usage restant.",
+                                ) {
+                                    apiKey = it
+                                }
                         }
                         if (usesKey)
                             Note(
@@ -908,26 +921,19 @@ internal fun AccountSignInSheet(
                                 }
                             }
                         }
-                        OutlinedTextField(
-                            value = apiKey,
-                            onValueChange = { apiKey = it.take(8192) },
-                            label = { Text("Clé API") },
-                            trailingIcon = {
-                                HelpTip(
-                                    "Clé API",
-                                    (if (modelProvider == "opencode-go")
-                                        "La clé est chiffrée sur votre installation. L’usage OpenCode Go est vérifié automatiquement."
-                                    else
-                                        "La clé est chiffrée sur votre installation. L’usage de ces clés n’est pas consulté ici.") +
-                                        "\n\nL’accès aux modèles est vérifié à l’envoi. L’offre, le solde et les réglages Privacy du fournisseur s’appliquent.",
-                                )
-                            },
-                            singleLine = true,
-                            visualTransformation = PasswordVisualTransformation(),
-                            keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
+                        AccountKeyField(
+                            apiKey,
+                            "Clé API",
                             enabled = !state.busy && !loadingProviders,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
+                            help =
+                                (if (modelProvider == "opencode-go")
+                                    "La clé est chiffrée sur votre installation. L’usage OpenCode Go est vérifié automatiquement."
+                                else
+                                    "La clé est chiffrée sur votre installation. L’usage de ces clés n’est pas consulté ici.") +
+                                    "\n\nL’accès aux modèles est vérifié à l’envoi. L’offre, le solde et les réglages Privacy du fournisseur s’appliquent.",
+                        ) {
+                            apiKey = it
+                        }
                         Note(
                             "Chiffrée sur votre installation. L’offre et le solde du fournisseur s’appliquent."
                         )

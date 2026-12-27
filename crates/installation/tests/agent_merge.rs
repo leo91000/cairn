@@ -383,7 +383,7 @@ async fn merge_http_is_owner_only_and_both_mcp_interfaces_have_the_same_effect()
             .await
             .unwrap();
         let args = input(&source);
-        let response = if transport == "http" {
+        if transport == "http" {
             let app = cairn_installation::http::router(s.clone()).await.unwrap();
             for role in [InstallationRole::Member, InstallationRole::Owner] {
                 let request = common::request(
@@ -404,7 +404,6 @@ async fn merge_http_is_owner_only_and_both_mcp_interfaces_have_the_same_effect()
                     assert_eq!(common::read_json(response).await["deleted"], true);
                 }
             }
-            json!({ "deleted": true })
         } else {
             let (endpoint, token) = if transport == "public" {
                 let read = common::relay_fixture::grant(&s, &["read"]).await;
@@ -454,9 +453,11 @@ async fn merge_http_is_owner_only_and_both_mcp_interfaces_have_the_same_effect()
             let (status, response) = mcp(&s, endpoint, &token, args).await;
             assert_eq!(status, StatusCode::OK, "{response}");
             assert_ne!(response["result"]["isError"], true, "{response}");
-            response["result"]["structuredContent"]["result"].clone()
-        };
-        assert_eq!(response["deleted"], true, "{transport}: {response}");
+            assert_eq!(
+                response["result"]["structuredContent"]["result"]["deleted"], true,
+                "{transport}: {response}"
+            );
+        }
         assert_eq!(
             s.conversation_boundary(existing["id"].as_str().unwrap())
                 .await

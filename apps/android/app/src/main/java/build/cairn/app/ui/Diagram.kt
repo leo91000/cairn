@@ -6,7 +6,7 @@
 
 package build.cairn.app.ui
 
-import build.cairn.contracts.DiagramSpec
+import build.cairn.contracts.DiagramSpec.Limits as DiagramLimits
 
 internal enum class Direction {
     TB,
@@ -107,7 +107,6 @@ internal class Participant(val id: String, var label: String, var actor: Boolean
 
 internal enum class MessageHead(val id: String) {
     ARROW("arrow"),
-    OPEN("open"),
     CROSS("cross"),
     ASYNC("async"),
     NONE("none"),
@@ -175,17 +174,6 @@ internal class PieDiagram(
 ) : Diagram
 
 internal class DiagramError(message: String) : Exception(message)
-
-internal object DiagramLimits {
-    const val SOURCE = DiagramSpec.Limits.SOURCE
-    const val NODES = DiagramSpec.Limits.NODES
-    const val CLUSTERS = DiagramSpec.Limits.CLUSTERS
-    const val CLUSTER_DEPTH = DiagramSpec.Limits.CLUSTER_DEPTH
-    const val EDGES = DiagramSpec.Limits.EDGES
-    const val PARTICIPANTS = DiagramSpec.Limits.PARTICIPANTS
-    const val ITEMS = DiagramSpec.Limits.ITEMS
-    const val SLICES = DiagramSpec.Limits.SLICES
-}
 
 internal enum class DiagramKind {
     FLOWCHART,

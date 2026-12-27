@@ -1,13 +1,10 @@
 use super::*;
 use cairn_installation::plugins::run_credentials::RunCredentials;
+use common::mode;
 use std::{os::unix::fs::PermissionsExt, path::Path};
 
 const SKILL: &str =
     "---\nname: review\ndescription: Review the current changes\n---\nRun scripts/check.sh.\n";
-
-fn mode(path: &Path) -> u32 {
-    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
-}
 
 fn repository_git(root: &Path, args: &[&str]) -> String {
     let output = std::process::Command::new("git")

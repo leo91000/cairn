@@ -6,6 +6,7 @@ import { createServer } from 'node:http'
 import process from 'node:process'
 import { expect, test } from '@playwright/test'
 import { relayProtocolVersion } from './relay-protocol'
+import { addVirtualAuthenticator } from './virtual-authenticator'
 
 test('Google and GitHub reuse an account, manage sign-in methods and preserve claim navigation', async ({ page, request, playwright }) => {
   test.setTimeout(90000)
@@ -155,18 +156,7 @@ test('Google and GitHub reuse an account, manage sign-in methods and preserve cl
     await page.getByRole('button', { name: 'Verify confirmation code', exact: true }).click()
     await expect(page.getByRole('heading', { name: 'Sign-in methods', exact: true })).toBeVisible()
     await expect(page.getByRole('button', { name: `Remove Google ${email}` })).toBeDisabled()
-    const cdp = await page.context().newCDPSession(page)
-    await cdp.send('WebAuthn.enable')
-    await cdp.send('WebAuthn.addVirtualAuthenticator', {
-      options: {
-        protocol: 'ctap2',
-        transport: 'internal',
-        hasResidentKey: true,
-        hasUserVerification: true,
-        isUserVerified: true,
-        automaticPresenceSimulation: true,
-      },
-    })
+    await addVirtualAuthenticator(page)
     await page.getByLabel('Passkey name').fill('Account key')
     await page.getByRole('button', { name: 'Add passkey', exact: true }).click()
     await expect(page.getByText('Account key', { exact: true })).toBeVisible()

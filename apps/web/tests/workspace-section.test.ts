@@ -9,6 +9,7 @@ describe('workspace section', () => {
     expect(workspaceSection('/agents')).toBe('agents')
     expect(workspaceSection('/agents/main')).toBe('agents')
     expect(workspaceSection('/rules')).toBe('rules')
+    expect(workspaceSection('/rules/')).toBe('rules')
     expect(workspaceSection('/settings')).toBe('settings')
     expect(workspaceSection('/settings/installation')).toBe('settings')
     for (const path of ['/projects', '/skills', '/connections', '/mcps', '/nodes'])
@@ -16,7 +17,7 @@ describe('workspace section', () => {
   })
 
   it('leaves the whole width to the rule editor, not to the rules', () => {
-    expect(['/rules', '/rules/new', '/rules/8d/edit', '/agents/main'].filter(fullWidthPage)).toEqual(['/rules/new', '/rules/8d/edit'])
+    expect(['/rules', '/rules/', '/rules/new', '/rules/8d/edit', '/agents/main'].filter(fullWidthPage)).toEqual(['/rules/new', '/rules/8d/edit'])
   })
 
   it('does not take a page that only starts like another', () => {

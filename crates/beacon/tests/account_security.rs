@@ -3,7 +3,7 @@ use crate::common;
 use common::TestRequest;
 
 use common::{RelayedInstallation, login};
-use reqwest::StatusCode;
+use reqwest::{Method, StatusCode};
 use serde_json::Value;
 use sqlx_core::query::query;
 use std::time::Duration;
@@ -36,18 +36,10 @@ async fn an_account_lists_and_revokes_only_its_own_sessions_and_live_streams() {
         .iter()
         .find(|session| session["current"] == false)
         .unwrap();
-    let route = format!(
-        "{}/api/account/sessions/{}",
-        relay.app.url,
-        target["id"].as_str().unwrap()
-    );
+    let route = format!("/api/account/sessions/{}", target["id"].as_str().unwrap());
     relay
         .app
-        .client
-        .delete(&route)
-        .header("origin", &relay.app.url)
-        .header("cookie", stranger_cookie)
-        .header("x-csrf-token", stranger_session["csrf"].as_str().unwrap())
+        .session_request(&stranger_cookie, &stranger_session, Method::DELETE, &route)
         .expect_status(StatusCode::NOT_FOUND)
         .await;
     let mut stream = relay
@@ -59,12 +51,7 @@ async fn an_account_lists_and_revokes_only_its_own_sessions_and_live_streams() {
         .await;
     stream.chunk().await.unwrap().unwrap();
     relay
-        .app
-        .client
-        .delete(&route)
-        .header("origin", &relay.app.url)
-        .header("cookie", &relay.cookie)
-        .header("x-csrf-token", relay.session["csrf"].as_str().unwrap())
+        .owner_session_request(Method::DELETE, &route)
         .expect_status(StatusCode::NO_CONTENT)
         .await;
     tokio::time::timeout(Duration::from_secs(1), async {
@@ -95,7 +82,8 @@ async fn revoking_other_devices_preserves_the_caller_and_can_revoke_the_current_
         .execute(&relay.app.pool).await.unwrap();
     let (other_cookie, _) = login(&relay.app, "relay-owner@example.test").await;
     let (stranger_cookie, _) = login(&relay.app, "stranger@example.test").await;
-    let route = format!("{}/api/account/sessions/revoke-others", relay.app.url);
+    let path = "/api/account/sessions/revoke-others";
+    let route = format!("{}{path}", relay.app.url);
     for (origin, csrf) in [
         (&relay.app.url[..], "wrong"),
         (
@@ -114,12 +102,7 @@ async fn revoking_other_devices_preserves_the_caller_and_can_revoke_the_current_
             .await;
     }
     relay
-        .app
-        .client
-        .post(&route)
-        .header("origin", &relay.app.url)
-        .header("cookie", &relay.cookie)
-        .header("x-csrf-token", relay.session["csrf"].as_str().unwrap())
+        .owner_session_request(Method::POST, path)
         .expect_status(StatusCode::NO_CONTENT)
         .await;
     relay.get("/chats").expect_status(StatusCode::OK).await;
@@ -140,12 +123,7 @@ async fn revoking_other_devices_preserves_the_caller_and_can_revoke_the_current_
     assert_eq!(remaining["sessions"].as_array().unwrap().len(), 1);
     let current = remaining["sessions"][0]["id"].as_str().unwrap();
     let revoked = relay
-        .app
-        .client
-        .delete(format!("{}/api/account/sessions/{current}", relay.app.url))
-        .header("origin", &relay.app.url)
-        .header("cookie", &relay.cookie)
-        .header("x-csrf-token", relay.session["csrf"].as_str().unwrap())
+        .owner_session_request(Method::DELETE, &format!("/api/account/sessions/{current}"))
         .expect_status(StatusCode::NO_CONTENT)
         .await;
     assert!(

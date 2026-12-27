@@ -2,6 +2,7 @@ package build.cairn.app.data
 
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
+import build.cairn.app.initializeSynchronousWorkManager
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -11,6 +12,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.mockwebserver.Dispatcher
@@ -29,19 +31,14 @@ import org.robolectric.annotation.Config
 class NativeDeviceTest {
     @Before
     fun initializeWork() {
-        androidx.work.testing.WorkManagerTestInitHelper.initializeTestWorkManager(
-            ApplicationProvider.getApplicationContext(),
-            androidx.work.Configuration.Builder()
-                .setExecutor(androidx.work.testing.SynchronousExecutor())
-                .build(),
-        )
+        initializeSynchronousWorkManager(ApplicationProvider.getApplicationContext())
     }
 
     @Test
     fun `device registers once for all installations rotates its token and unregisters`() =
         runBlocking {
             val context = ApplicationProvider.getApplicationContext<Context>()
-            val registrations = mutableListOf<Map<String, String>>()
+            val registrations = mutableListOf<Map<String, String?>>()
             val removed = mutableListOf<String>()
             val account = UUID.randomUUID().toString()
             var token = "first-token"
@@ -82,7 +79,7 @@ class NativeDeviceTest {
                                         wireJson
                                             .parseToJsonElement(request.body.readUtf8())
                                             .jsonObject
-                                            .mapValues { it.value.jsonPrimitive.content }
+                                            .mapValues { it.value.jsonPrimitive.contentOrNull }
                                     registrations += registration
                                     if (registration["token"] == "stale-token") {
                                         delayedFailureStarted.countDown()
@@ -117,7 +114,9 @@ class NativeDeviceTest {
                 token = "second-token"
                 registrar.register()
                 assertEquals(2, registrations.size)
-                assertEquals(registrations[0]["deviceId"], registrations[1]["deviceId"])
+                val deviceId = registrations[0]["deviceId"]
+                assertFalse(deviceId.isNullOrBlank())
+                assertEquals(deviceId, registrations[1]["deviceId"])
                 assertEquals("second-token", registrations[1]["token"])
 
                 registrar.disable()

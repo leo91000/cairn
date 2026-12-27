@@ -160,15 +160,7 @@ internal fun RuleSourceView(source: String, syntax: RuleSyntax? = rememberRuleSy
 }
 
 internal fun starterCode(catalog: HookRuleCatalog, agent: String, instance: String): String {
-    val selected = catalog.agents.firstOrNull { it.agentId == agent }?.agentId
-    val requested =
-        catalog.hooks.firstOrNull {
-            instance.isNotBlank() &&
-                wireJson.encodeToJsonElement(it.trigger).text("instanceId") == instance &&
-                (selected == null || selected in it.agentIds)
-        }
-    val agents = requested?.agentIds ?: catalog.agents.map { it.agentId }
-    val id = if (agent.isBlank()) agents.singleOrNull().orEmpty() else selected.orEmpty()
+    val (id, requested) = catalog.initialRuleSelection(agent, instance)
     val trigger =
         requested?.let {
             val hook = wireJson.encodeToJsonElement(it.trigger).text("hook")
@@ -452,27 +444,27 @@ fun RuleEditorScreen(
                 ) {
                     "La réponse de sauvegarde est incomplète. Votre brouillon est conservé ; réessayez."
                 }
-                if (
+
+                val created = targetRuleId.isBlank()
+                val changed =
                     draft != submittedDraft ||
                         !sameRuleDefinition(
                             result.obj("definition").orEmpty(),
                             submittedDefinition,
                         )
-                ) {
-                    recoveredRuleId = result.text("id")
-                    revision = result.text("revision")
-                    loadedVersion = result.text("version").toIntOrNull() ?: 0
+                recoveredRuleId = result.text("id")
+                revision = result.text("revision")
+                loadedVersion = result.text("version").toIntOrNull() ?: 0
+
+                if (changed) {
                     canEdit = result.allowed("edit")
                     conflict = if (canEdit) result else null
                     error =
                         "La sauvegarde a réussi. Vos dernières modifications sont conservées ; enregistrez-les dans la version suivante."
                     return@launch
                 }
+
                 original = draft
-                val created = targetRuleId.isBlank()
-                recoveredRuleId = result.text("id")
-                revision = result.text("revision")
-                loadedVersion = result.text("version").toIntOrNull() ?: 0
                 vm.notify(if (created) "Règle créée" else "Nouvelle version enregistrée")
                 vm.ruleDrafts.discard(cacheScope, draftSession, retained)
                 saved(result.text("id"))

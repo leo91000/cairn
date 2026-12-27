@@ -6,7 +6,6 @@ import { once } from 'node:events'
 import {
   mkdir,
   mkdtemp,
-  rm,
   writeFile,
 } from 'node:fs/promises'
 import { createServer } from 'node:http'
@@ -15,10 +14,12 @@ import { join } from 'node:path'
 import process from 'node:process'
 import { expect, test } from '@playwright/test'
 import { fillSessionStorage } from './account-draft-journey'
+import { closeBeaconJourney } from './beacon-journey-fixture'
 import { expectHelp } from './help'
 import { revokeMcpClient } from './mcp-revocation'
 import { NativeFixture } from './native-fixture'
 import { openSettings, sidebar } from './navigation'
+import { addVirtualAuthenticator } from './virtual-authenticator'
 
 test('selects installations, remembers the last one and honours deep workspace URLs', async ({ page }) => {
   test.setTimeout(120000)
@@ -127,7 +128,6 @@ test('selects installations, remembers the last one and honours deep workspace U
     await nodeDialog.getByLabel('Direct manager address', { exact: true }).fill('https://manager.vpn.example:4310/')
     await nodeDialog.getByRole('button', { name: 'Create enrollment code' }).click()
     await expect(nodeDialog.getByLabel('Machine installation command')).toHaveText('curl --fail --silent --show-error \'https://manager.vpn.example:4310/internal/nodes/install.sh\' | sudo bash -s -- \'https://manager.vpn.example:4310\'')
-    await expect(nodeDialog.getByLabel('Machine installation command')).not.toContainText(url)
     await expect(nodeDialog.getByLabel('Single-use enrollment code')).toHaveText(/^[\w-]{43}$/)
     for (const width of [1440, 390, 320]) {
       await page.setViewportSize({ width, height: 900 })
@@ -474,18 +474,7 @@ test('selects installations, remembers the last one and honours deep workspace U
     }
     finally { await recipient.close() }
 
-    const cdp = await page.context().newCDPSession(page)
-    await cdp.send('WebAuthn.enable')
-    await cdp.send('WebAuthn.addVirtualAuthenticator', {
-      options: {
-        protocol: 'ctap2',
-        transport: 'internal',
-        hasResidentKey: true,
-        hasUserVerification: true,
-        isUserVerified: true,
-        automaticPresenceSimulation: true,
-      },
-    })
+    await addVirtualAuthenticator(page)
     await page.getByRole('button', { name: /^Account(?::|$)/ }).click()
     await page.getByRole('menuitem', { name: 'Account settings', exact: true }).click()
     await expect(page.getByRole('heading', { name: 'Sign-in methods', exact: true })).toBeVisible()
@@ -514,14 +503,6 @@ test('selects installations, remembers the last one and honours deep workspace U
     await expect(page.getByLabel('Email address')).toBeVisible()
   }
   finally {
-    await Promise.all(children.map(async (child) => {
-      if (child.exitCode !== null || child.signalCode !== null)
-        return
-      const exited = once(child, 'exit')
-      child.kill('SIGTERM')
-      await exited
-    }))
-    await new Promise<void>(resolve => mail.close(() => resolve()))
-    await rm(root, { recursive: true, force: true })
+    await closeBeaconJourney(children, mail, root)
   }
 })

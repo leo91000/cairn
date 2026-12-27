@@ -1,4 +1,4 @@
-import type { Route } from '@playwright/test'
+import type { Page, Route } from '@playwright/test'
 import {
   expect,
   signIn,
@@ -88,8 +88,7 @@ test('Gmail connects two explicit mailboxes with OAuth and saves no browser toke
     })
     await route.fulfill({ json: {} })
   })
-  await page.goto(workspacePath('/plugins/gmail'))
-  await signIn(page)
+  await signIn(page, '/plugins/gmail')
   const logo = page.getByRole('heading', { name: 'Gmail', exact: true }).locator('../..').locator('svg')
   await expect(logo).toBeVisible()
   await expect(logo.locator('path')).toHaveAttribute('d', gmail.brand.path)
@@ -103,7 +102,7 @@ test('Gmail connects two explicit mailboxes with OAuth and saves no browser toke
   await first.getByRole('button', { name: 'Start setup' }).click()
 
   // First mailbox: the Google Cloud app is created, then the permissions, then the sign-in.
-  let editor = page.getByRole('dialog', { name: 'New account' })
+  const editor = page.getByRole('dialog', { name: 'New account' })
   await expect(editor.getByRole('heading', { name: 'Google Cloud app' })).toBeVisible()
   await expect(editor.getByRole('link', { name: /Open API Library/ })).toHaveAttribute('href', 'https://console.cloud.google.com/apis/library/gmail.googleapis.com')
   await expect(editor.getByRole('textbox', { name: 'Callback URL' })).toHaveValue(callbackUrl)
@@ -152,7 +151,6 @@ test('Gmail connects two explicit mailboxes with OAuth and saves no browser toke
 
   // The second mailbox can reuse the Google Cloud app and choose its own permissions.
   await page.getByRole('button', { name: 'Add account', exact: true }).click()
-  editor = page.getByRole('dialog', { name: 'New account' })
   await expect(editor.getByRole('radio', { name: /Use the same one as alice@example\.test/ })).toBeChecked()
   await expect(editor.getByLabel('Google OAuth client ID', { exact: true })).toHaveCount(0)
   await capture('second-account-reuse', editor)
@@ -216,8 +214,19 @@ test('Gmail connects two explicit mailboxes with OAuth and saves no browser toke
 
 test('OAuth callback removes the code from browser history before posting it', async ({ page }) => {
   await useRelayForHttpMocks(page)
-  await page.goto(workspacePath('/plugins'))
-  await signIn(page)
+  await signIn(page, '/plugins')
+
+  // Check synchronously at dispatch, before a later history update could hide the query.
+  await page.addInitScript(() => {
+    const originalFetch = window.fetch.bind(window)
+    window.fetch = (input, init) => {
+      const url = new URL(input instanceof Request ? input.url : input, location.href)
+      if (url.pathname.endsWith('/api/plugins/oauth/callback'))
+        document.documentElement.dataset.callbackQueryCleared = String(!location.search)
+      return originalFetch(input, init)
+    }
+  })
+
   const callbacks: Record<string, unknown>[] = []
   await page.route('**/api/plugins/oauth/callback', async (route) => {
     callbacks.push(route.request().postDataJSON())
@@ -227,12 +236,12 @@ test('OAuth callback removes the code from browser history before posting it', a
   await expect(page.getByRole('status').filter({ hasText: 'Signed in. Return to the account editor' })).toBeVisible()
   await expect(page.getByRole('main')).toHaveCount(1)
   expect(new URL(page.url()).search).toBe('')
+  await expect(page.locator('html')).toHaveAttribute('data-callback-query-cleared', 'true')
   expect(callbacks).toEqual([{ state: 'synthetic-state', code: 'synthetic-code' }])
 })
 
 test('central OAuth callback completes without restoring the remembered installation', async ({ page }) => {
-  await page.goto(workspacePath('/plugins'))
-  await signIn(page)
+  await signIn(page, '/plugins')
   const callbacks: Record<string, unknown>[] = []
   await page.route('**/api/plugins/oauth/callback', async (route) => {
     expect(route.request().headers()['x-csrf-token']).toBeTruthy()
@@ -248,8 +257,7 @@ test('central OAuth callback completes without restoring the remembered installa
   await expect(page.getByRole('banner', { name: 'Current installation' })).toHaveCount(0)
 })
 
-test('central OAuth callback keeps a declined response through email sign-in without a browser session', async ({ page }) => {
-  const callbacks: Record<string, unknown>[] = []
+async function mockRememberedAccount(page: Page, authenticated: () => boolean) {
   const session = {
     authenticated: true,
     csrf: 'synthetic-csrf',
@@ -265,13 +273,21 @@ test('central OAuth callback keeps a declined response through email sign-in wit
   }
   await page.route('**/api/installations', route => route.fulfill({ json: session.installations }))
   await page.route('**/api/account/session', route => route.fulfill({
-    json: {
-      authenticated: false,
-      csrf: null,
-      account: null,
-      installations: [],
-    },
+    json: authenticated()
+      ? session
+      : {
+          authenticated: false,
+          csrf: null,
+          account: null,
+          installations: [],
+        },
   }))
+  return session
+}
+
+test('central OAuth callback keeps a declined response through email sign-in without a browser session', async ({ page }) => {
+  const callbacks: Record<string, unknown>[] = []
+  const session = await mockRememberedAccount(page, () => false)
   await page.route('**/api/account/email-code', route => route.fulfill({ json: { challenge: 'synthetic-challenge' } }))
   await page.route('**/api/account/verify', route => route.fulfill({ json: session }))
   await page.route('**/api/plugins/oauth/callback', async (route) => {
@@ -294,30 +310,7 @@ test('central OAuth callback keeps a declined response through email sign-in wit
 
 test('central OAuth callback resumes after Cairn provider sign-in instead of a remembered workspace', async ({ page }) => {
   let authenticated = false
-  const session = {
-    authenticated: true,
-    csrf: 'synthetic-csrf',
-    account: { id: 'owner', email: 'owner@example.test' },
-    installations: [{
-      id: 'other',
-      slug: 'remembered',
-      name: 'Other installation',
-      role: 'owner',
-      online: true,
-      updateRequired: false,
-    }],
-  }
-  await page.route('**/api/installations', route => route.fulfill({ json: session.installations }))
-  await page.route('**/api/account/session', route => route.fulfill({
-    json: authenticated
-      ? session
-      : {
-          authenticated: false,
-          csrf: null,
-          account: null,
-          installations: [],
-        },
-  }))
+  await mockRememberedAccount(page, () => authenticated)
   await page.route('**/api/account/options', route => route.fulfill({ json: { google: true, github: false, passkeys: false } }))
   await page.route('**/api/account/oauth/google/start', async (route) => {
     authenticated = true

@@ -1337,6 +1337,20 @@ mod tests {
             .unwrap();
     }
 
+    fn save_main_agent(db: &Db<'_>) -> Result<cairn_contracts::Agent> {
+        let settings = serde_json::from_value(json!({
+            "name": "Main",
+            "access": cairn_contracts::AccessPolicy::default(),
+            "exclusiveNodes": [],
+            "plugins": [],
+        }))?;
+        let id = uuid::Uuid::parse_str(crate::config::MAIN_AGENT_ID).unwrap();
+        db.save_agent(&crate::agents::new_agent(
+            settings,
+            Some(cairn_contracts::AgentId(id)),
+        ))
+    }
+
     #[tokio::test]
     async fn deleting_an_agent_never_erases_its_instruction_writer_history() {
         let root = tempfile::tempdir().unwrap();
@@ -1344,17 +1358,7 @@ mod tests {
         store
             .transaction(|db| {
                 let id = crate::config::MAIN_AGENT_ID;
-                let settings = serde_json::from_value(json!({
-                    "name": "Main",
-                    "access": cairn_contracts::AccessPolicy::default(),
-                    "exclusiveNodes": [],
-                    "plugins": [],
-                }))?;
-                let agent = crate::agents::new_agent(
-                    settings,
-                    Some(cairn_contracts::AgentId(uuid::Uuid::parse_str(id).unwrap())),
-                );
-                db.save_agent(&agent)?;
+                let agent = save_main_agent(db)?;
                 record_instructions(db, id, "", "Agent instructions", &EntryWriter::Agent)?;
                 db.0.execute("DELETE FROM agents WHERE id=?", [id])?;
                 db.save_agent(&agent)?;
@@ -1396,29 +1400,11 @@ mod tests {
         chat
     }
 
-    fn reached(db: &Db<'_>, id: &str) -> Option<String> {
+    fn reached(db: &Db<'_>, id: &str) -> (Option<String>, Option<String>, Option<String>) {
         db.0.query_row(
-            "SELECT reached_by FROM conversation_writers WHERE chat_id=?",
+            "SELECT reached_by, reached_account_id, reached_rule_id FROM conversation_writers WHERE chat_id=?",
             [id],
-            |row| row.get(0),
-        )
-        .unwrap()
-    }
-
-    fn reached_account(db: &Db<'_>, id: &str) -> Option<String> {
-        db.0.query_row(
-            "SELECT reached_account_id FROM conversation_writers WHERE chat_id=?",
-            [id],
-            |row| row.get(0),
-        )
-        .unwrap()
-    }
-
-    fn reached_rule(db: &Db<'_>, id: &str) -> Option<String> {
-        db.0.query_row(
-            "SELECT reached_rule_id FROM conversation_writers WHERE chat_id=?",
-            [id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .unwrap()
     }
@@ -1441,7 +1427,7 @@ mod tests {
                 let person = EntryWriter::Person("person".into());
                 conversation(db, "mine", &person);
                 record_entry(db, "mine", &person)?;
-                assert_eq!(reached(db, "mine"), None);
+                assert_eq!(reached(db, "mine").0, None);
 
                 // A rule, an agent or another person reaches it for good.
                 for (id, writer) in [
@@ -1453,16 +1439,17 @@ mod tests {
                     conversation(db, id, &person);
                     record_entry(db, id, &writer)?;
                     record_entry(db, id, &person)?;
-                    assert_eq!(reached(db, id).as_deref(), Some(writer.columns().0));
+                    let (by, account_id, rule_id) = reached(db, id);
+                    assert_eq!(by.as_deref(), Some(writer.columns().0));
                     assert_eq!(
-                        reached_account(db, id),
+                        account_id,
                         match &writer {
                             EntryWriter::Person(account) => Some(account.clone()),
                             _ => None,
                         }
                     );
                     assert_eq!(
-                        reached_rule(db, id),
+                        rule_id,
                         match &writer {
                             EntryWriter::Rule(rule) => Some(rule.clone()),
                             _ => None,
@@ -1472,14 +1459,12 @@ mod tests {
 
                 // Created by anyone but a person, it starts reached.
                 conversation(db, "started-by-agent", &EntryWriter::Agent);
-                assert_eq!(reached(db, "started-by-agent").as_deref(), Some("agent"));
+                assert_eq!(reached(db, "started-by-agent").0.as_deref(), Some("agent"));
 
                 conversation(db, "started-by-rule", &EntryWriter::Rule("rule-id".into()));
-                assert_eq!(reached(db, "started-by-rule").as_deref(), Some("rule"));
-                assert_eq!(
-                    reached_rule(db, "started-by-rule").as_deref(),
-                    Some("rule-id")
-                );
+                let (by, _, rule_id) = reached(db, "started-by-rule");
+                assert_eq!(by.as_deref(), Some("rule"));
+                assert_eq!(rule_id.as_deref(), Some("rule-id"));
 
                 // A conversation Cairn never recorded stays unrecorded.
                 db.save_conversation_boundary(&json!({
@@ -1522,8 +1507,8 @@ mod tests {
                     &before,
                     &EntryWriter::Person("owner".into()),
                 )?;
-                assert_eq!(reached(db, "owner-chat"), None);
-                assert_eq!(reached(db, "member-chat").as_deref(), Some("person"));
+                assert_eq!(reached(db, "owner-chat").0, None);
+                assert_eq!(reached(db, "member-chat").0.as_deref(), Some("person"));
                 assert_eq!(
                     plugin_baseline(db, "owner-chat"),
                     plugin_instructions(db, crate::config::MAIN_AGENT_ID)?
@@ -1540,7 +1525,7 @@ mod tests {
                     &before_restore,
                     &EntryWriter::Person("owner".into()),
                 )?;
-                assert_eq!(reached(db, "member-chat").as_deref(), Some("person"));
+                assert_eq!(reached(db, "member-chat").0.as_deref(), Some("person"));
                 Ok(())
             })
             .await
@@ -1554,16 +1539,7 @@ mod tests {
         store
             .transaction(|db| {
                 let agent = crate::config::MAIN_AGENT_ID;
-                let settings = serde_json::from_value(json!({
-                    "name": "Main",
-                    "access": cairn_contracts::AccessPolicy::default(),
-                    "exclusiveNodes": [],
-                    "plugins": [],
-                }))?;
-                db.save_agent(&crate::agents::new_agent(
-                    settings,
-                    Some(cairn_contracts::AgentId(uuid::Uuid::parse_str(agent).unwrap())),
-                ))?;
+                save_main_agent(db)?;
                 let person = EntryWriter::Person("person".into());
                 record_instructions(db, agent, "", "First", &person)?;
                 record_instructions(db, agent, "First", "First", &EntryWriter::Agent)?;
@@ -1624,42 +1600,28 @@ mod tests {
             .transaction(move |db| {
                 let since = now();
                 let person = EntryWriter::Person("person".into());
+                let check_skill = |name: &str, path: &str, project: Option<&str>| {
+                    skills_written_by(db, &run(name, path, project), "person", since, &eligibility)
+                };
+
                 // Unrecorded skills never qualify, regardless of their scope.
                 assert!(
-                    skills_written_by(
-                        db,
-                        &run("global", "/home/cairn/.agents/skills/global/SKILL.md", None),
-                        "person",
-                        since,
-                        &eligibility
-                    )
-                    .is_err()
+                    check_skill("global", "/home/cairn/.agents/skills/global/SKILL.md", None)
+                        .is_err()
                 );
                 assert!(
-                    skills_written_by(
-                        db,
-                        &run(
-                            "repository",
-                            "/workspace/project-id/.agents/skills/repository/SKILL.md",
-                            Some("project-id")
-                        ),
-                        "person",
-                        since,
-                        &eligibility
+                    check_skill(
+                        "repository",
+                        "/workspace/project-id/.agents/skills/repository/SKILL.md",
+                        Some("project-id")
                     )
                     .is_err()
                 );
 
                 record_skill(db, "global", "global", "global-revision", &person)?;
                 assert!(
-                    skills_written_by(
-                        db,
-                        &run("global", "/home/cairn/.agents/skills/global/SKILL.md", None),
-                        "person",
-                        since,
-                        &eligibility
-                    )
-                    .is_ok()
+                    check_skill("global", "/home/cairn/.agents/skills/global/SKILL.md", None)
+                        .is_ok()
                 );
 
                 record_skill(
@@ -1670,32 +1632,20 @@ mod tests {
                     &person,
                 )?;
                 assert!(
-                    skills_written_by(
-                        db,
-                        &run(
-                            "project-person",
-                            "/workspace/project-id/.agents/skills/project-person/SKILL.md",
-                            Some("project-id")
-                        ),
-                        "person",
-                        since,
-                        &eligibility
+                    check_skill(
+                        "project-person",
+                        "/workspace/project-id/.agents/skills/project-person/SKILL.md",
+                        Some("project-id")
                     )
                     .is_ok()
                 );
 
                 // A skill outside the run's project set cannot borrow that project's writer record.
                 assert!(
-                    skills_written_by(
-                        db,
-                        &run(
-                            "project-person",
-                            "/workspace/project-id/.agents/skills/project-person/SKILL.md",
-                            None
-                        ),
-                        "person",
-                        since,
-                        &eligibility
+                    check_skill(
+                        "project-person",
+                        "/workspace/project-id/.agents/skills/project-person/SKILL.md",
+                        None
                     )
                     .is_err()
                 );
@@ -1703,16 +1653,10 @@ mod tests {
                 // Same-name, same-revision skills in separate scopes do not share history.
                 record_skill(db, "global", "same-name", "same-name-revision", &person)?;
                 assert!(
-                    skills_written_by(
-                        db,
-                        &run(
-                            "same-name",
-                            "/workspace/project-id/.agents/skills/same-name/SKILL.md",
-                            Some("project-id")
-                        ),
-                        "person",
-                        since,
-                        &eligibility
+                    check_skill(
+                        "same-name",
+                        "/workspace/project-id/.agents/skills/same-name/SKILL.md",
+                        Some("project-id")
                     )
                     .is_err()
                 );
@@ -1775,16 +1719,10 @@ mod tests {
                     &person,
                 )?;
                 assert!(
-                    skills_written_by(
-                        db,
-                        &run(
-                            "intent-other",
-                            "/home/cairn/.agents/skills/intent-other/SKILL.md",
-                            None
-                        ),
-                        "person",
-                        since,
-                        &eligibility
+                    check_skill(
+                        "intent-other",
+                        "/home/cairn/.agents/skills/intent-other/SKILL.md",
+                        None
                     )
                     .is_err()
                 );
@@ -1813,16 +1751,10 @@ mod tests {
                     &EntryWriter::Agent,
                 )?;
                 assert!(
-                    skills_written_by(
-                        db,
-                        &run(
-                            "project-person",
-                            "/workspace/project-id/.agents/skills/project-person/SKILL.md",
-                            Some("project-id")
-                        ),
-                        "person",
-                        since,
-                        &eligibility
+                    check_skill(
+                        "project-person",
+                        "/workspace/project-id/.agents/skills/project-person/SKILL.md",
+                        Some("project-id")
                     )
                     .unwrap_err()
                     .message
@@ -1838,14 +1770,8 @@ mod tests {
                     &EntryWriter::Person("other".into()),
                 )?;
                 assert!(
-                    skills_written_by(
-                        db,
-                        &run("global", "/home/cairn/.agents/skills/global/SKILL.md", None),
-                        "person",
-                        since,
-                        &eligibility
-                    )
-                    .is_err()
+                    check_skill("global", "/home/cairn/.agents/skills/global/SKILL.md", None)
+                        .is_err()
                 );
                 Ok(())
             })

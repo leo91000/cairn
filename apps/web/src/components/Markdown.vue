@@ -24,6 +24,7 @@ import { prepareReplyTables } from '../reply-tables'
 import { streamCaret } from '../stream-caret'
 import { streamingText } from '../stream-text'
 import { iconBase } from '../ui'
+import { copyText } from '../use-copy-text'
 
 const props = defineProps<{
   content: string
@@ -47,11 +48,26 @@ let diagrams: DiagramCache | undefined
 // Sources whose figure shows its code; re-renders while streaming keep the reader's choice.
 const sourceViews = new Set<string>()
 let request: AbortController | undefined
-let copied: ReturnType<typeof setTimeout> | undefined
+const copyTimers = new Map<HTMLButtonElement, ReturnType<typeof setTimeout>>()
 onBeforeUnmount(() => {
   request?.abort()
-  clearTimeout(copied)
+  for (const timer of copyTimers.values())
+    clearTimeout(timer)
 })
+
+async function copyDiagram(button: HTMLButtonElement, source: string) {
+  if (!await copyText(source) || !button.isConnected)
+    return
+  const icon = button.querySelector('i')
+  icon?.classList.replace(Copy, Check)
+  button.title = 'Copied'
+  clearTimeout(copyTimers.get(button))
+  copyTimers.set(button, setTimeout(() => {
+    icon?.classList.replace(Check, Copy)
+    button.title = 'Copy source'
+    copyTimers.delete(button)
+  }, 1500))
+}
 
 function diagramAction(event: MouseEvent) {
   const button = event.target instanceof Element ? event.target.closest<HTMLButtonElement>('button[data-diagram-action]') : null
@@ -69,16 +85,7 @@ function diagramAction(event: MouseEvent) {
       sourceViews.delete(source)
   }
   else if (kind === 'copy') {
-    void navigator.clipboard?.writeText(source).then(() => {
-      const icon = button.querySelector('i')
-      icon?.classList.replace(Copy, Check)
-      button.title = 'Copied'
-      clearTimeout(copied)
-      copied = setTimeout(() => {
-        icon?.classList.replace(Check, Copy)
-        button.title = 'Copy source'
-      }, 1500)
-    })
+    void copyDiagram(button, source)
   }
   else if (kind === 'expand') {
     error.value = ''
@@ -348,13 +355,8 @@ const html = computed(() => clientPerformance.measure('MARKDOWN', () => {
       copy.addEventListener('click', async () => {
         // The button may outlive several streamed revisions of its sibling.
         const current = copy.nextElementSibling?.textContent ?? ''
-        try {
-          await navigator.clipboard.writeText(current.replace(/\n$/, ''))
+        if (await copyText(current.replace(/\n$/, '')))
           notify('Code copied')
-        }
-        catch {
-          notify('Clipboard unavailable. Select the text to copy it.')
-        }
       })
       pre.prepend(copy)
     }

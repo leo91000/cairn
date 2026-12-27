@@ -67,48 +67,27 @@ pub async fn router(service: Arc<Service>) -> Result<Router> {
     // Node and execution traffic is never compressed: it carries binary transfers whose
     // readers require the declared Content-Length, and a proxy in front of the public
     // origin may add Accept-Encoding to these machine requests.
-    let internal = Router::new()
-        .route(
-            "/internal/nodes/native-release",
-            any(crate::native::releases::download),
-        )
-        .route(
-            "/internal/nodes/native-binary",
-            any(crate::native::releases::download),
-        )
-        .route(
-            "/internal/nodes/native-tools",
-            any(crate::native::releases::download),
-        )
-        .route(
-            "/internal/nodes/native-browser",
-            any(crate::native::releases::download),
-        )
-        .route(
-            "/internal/nodes/native-host.py",
-            any(crate::nodes::maintenance::downloads),
-        )
-        .route(
-            "/internal/nodes/native-install.sh",
-            any(crate::nodes::maintenance::downloads),
-        )
-        .route(
-            "/internal/nodes/native-install.ps1",
-            any(crate::nodes::maintenance::downloads),
-        )
+    let mut internal = Router::new();
+    for path in [
+        "/internal/nodes/native-release",
+        "/internal/nodes/native-binary",
+        "/internal/nodes/native-tools",
+        "/internal/nodes/native-browser",
+    ] {
+        internal = internal.route(path, any(crate::native::releases::download));
+    }
+    for path in [
+        "/internal/nodes/native-host.py",
+        "/internal/nodes/native-install.sh",
+        "/internal/nodes/native-install.ps1",
+        "/internal/nodes/release",
+        "/internal/nodes/install.sh",
+        "/internal/nodes/host.py",
+    ] {
+        internal = internal.route(path, any(crate::nodes::maintenance::downloads));
+    }
+    let internal = internal
         .route("/internal/deployment-lease", any(lease))
-        .route(
-            "/internal/nodes/release",
-            any(crate::nodes::maintenance::downloads),
-        )
-        .route(
-            "/internal/nodes/install.sh",
-            any(crate::nodes::maintenance::downloads),
-        )
-        .route(
-            "/internal/nodes/host.py",
-            any(crate::nodes::maintenance::downloads),
-        )
         .route("/internal/nodes/{*path}", any(crate::nodes::internal))
         .route(
             "/internal/node-workspace/{*path}",
@@ -217,40 +196,13 @@ async fn security(State(app): State<App>, mut request: Request, next: Next) -> R
                 .insert(name, HeaderValue::from_static(value));
         }
     }
-    let cache = cache_policy(&path, &response);
     response
         .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     if head {
         *response.body_mut() = Body::empty();
     }
     response
-}
-
-fn is_dynamic(path: &str) -> bool {
-    path.starts_with("/api/")
-        || path == "/mcp-workspace"
-        || path == "/plugin-command"
-        || path == "/browser-profile"
-        || path == "/mcp-installation"
-        || path.starts_with("/mcp-gateway/")
-        || path.starts_with("/internal/")
-        || path == "/health"
-}
-
-/// Dynamic responses are never cached; the app shell revalidates; assets are cached.
-fn cache_policy(path: &str, response: &Response) -> &'static str {
-    if is_dynamic(path) || !response.status().is_success() {
-        return "no-store";
-    }
-    let html = response
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .is_some_and(|v| v.to_str().unwrap_or("").starts_with("text/html"));
-    if html || ["/theme.js", "/sw.js", "/manifest.webmanifest"].contains(&path) {
-        return "no-cache";
-    }
-    "public, max-age=3600"
 }
 
 fn is_node_traffic(path: &str) -> bool {
@@ -308,35 +260,30 @@ fn rate_limit(app: &App, subject: &RateLimitSubject, method: &str, path: &str) -
         }
     }
     let (bucket, max) = general_limit(subject, method, path);
-    let buckets = std::iter::once((bucket, max, 60_000));
-    for (key, max, window) in buckets {
-        let entry = limits
-            .entry((subject.clone(), key.to_owned()))
-            .or_insert(RateLimitWindow {
-                expires: now() + window,
-                requests: 0,
-                reported: false,
-            });
-        if entry.expires <= now() {
-            *entry = RateLimitWindow {
-                expires: now() + window,
-                requests: 0,
-                reported: false,
-            };
+    let new_window = || RateLimitWindow {
+        expires: now() + 60_000,
+        requests: 0,
+        reported: false,
+    };
+    let entry = limits
+        .entry((subject.clone(), bucket.to_owned()))
+        .or_insert_with(new_window);
+    if entry.expires <= now() {
+        *entry = new_window();
+    }
+
+    entry.requests = entry.requests.saturating_add(1);
+    if entry.requests > max {
+        if !entry.reported {
+            entry.reported = true;
+            tracing::warn!(
+                bucket,
+                limit = max,
+                authenticated = matches!(subject, RateLimitSubject::Account(_)),
+                "Installation HTTP rate limit exceeded"
+            );
         }
-        entry.requests = entry.requests.saturating_add(1);
-        if entry.requests > max {
-            if !entry.reported {
-                entry.reported = true;
-                tracing::warn!(
-                    bucket,
-                    limit = max,
-                    authenticated = matches!(subject, RateLimitSubject::Account(_)),
-                    "Installation HTTP rate limit exceeded"
-                );
-            }
-            return Err(too_many_requests());
-        }
+        return Err(too_many_requests());
     }
     Ok(())
 }
@@ -382,9 +329,7 @@ fn authenticate_installation(request: &Request) -> Result<()> {
     let path = request.uri().path();
     let machine = path == "/health"
         || path == "/internal/deployment-lease"
-        || path.starts_with("/internal/nodes/")
-        || path.starts_with("/internal/node-workspace/")
-        || path.starts_with("/internal/execution/")
+        || is_node_traffic(path)
         || path == "/mcp-workspace"
         || path == "/plugin-command"
         || path == "/browser-profile"

@@ -340,7 +340,6 @@ impl Service {
                     return Err(Error::conflict("This agent was changed elsewhere. Reload it before saving."));
                 }
                 agent.created_at = current.created_at;
-                agent.avatar = current.avatar.clone();
             }
             let previous_mode = current.as_ref().and_then(|profile| profile.settings.followup_mode.as_deref());
             let mode = agent.settings.followup_mode.as_deref().or(previous_mode);
@@ -548,7 +547,7 @@ impl Service {
                 let hook_rules = crate::rules::agent_audience_names(db, &id)?;
                 Ok(cairn_contracts::AgentPreview {
                     runs: cairn_contracts::AgentPreviewRuns { queued, running },
-                    delegations: serde_json::from_value(serde_json::to_value(delegations)?)?,
+                    delegations: serde_json::from_value(delegations)?,
                     hook_rules,
                 })
             })

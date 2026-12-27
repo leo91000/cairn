@@ -33,7 +33,6 @@ import UiButton from './UiButton.vue'
 import UiHelp from './UiHelp.vue'
 import VirtualSelect from './VirtualSelect.vue'
 
-// Adds a project, or changes `project`.
 const props = defineProps<{
   project?: Project
   /** The plugins known so far, whose projects can be imported; read again here. */

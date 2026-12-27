@@ -9,13 +9,9 @@ import android.net.Uri
 import android.provider.MediaStore
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.LocalActivityResultRegistryOwner
-import androidx.activity.result.ActivityResultRegistry
-import androidx.activity.result.ActivityResultRegistryOwner
-import androidx.activity.result.contract.ActivityResultContract
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
-import androidx.core.app.ActivityOptionsCompat
 import androidx.test.core.app.ApplicationProvider
 import org.junit.Assert.*
 import org.junit.Rule
@@ -72,28 +68,15 @@ class AttachSheetTest {
                 Manifest.permission.READ_MEDIA_IMAGES,
                 Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED,
             )
-        val registry =
-            object : ActivityResultRegistry() {
-                var request: Int? = null
-                var launches = 0
-
-                override fun <I, O> onLaunch(
-                    requestCode: Int,
-                    contract: ActivityResultContract<I, O>,
-                    input: I,
-                    options: ActivityOptionsCompat?,
-                ) {
-                    request = requestCode
-                    launches++
-                }
-            }
-        val owner =
-            object : ActivityResultRegistryOwner {
-                override val activityResultRegistry = registry
-            }
+        var request: Int? = null
+        var launches = 0
+        val registry = AttachmentResultRegistry {
+            request = it
+            launches++
+        }
         val attached = mutableListOf<Uri>()
         compose.setContent {
-            CompositionLocalProvider(LocalActivityResultRegistryOwner provides owner) {
+            CompositionLocalProvider(LocalActivityResultRegistryOwner provides registry) {
                 CairnTheme { AttachSheet(8, attach = { uris, _ -> attached += uris }, close = {}) }
             }
         }
@@ -102,7 +85,7 @@ class AttachSheetTest {
             shadowOf(app).grantPermissions(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
             compose.runOnIdle {
                 registry.dispatchResult(
-                    checkNotNull(registry.request),
+                    checkNotNull(request),
                     mapOf(
                         Manifest.permission.READ_MEDIA_IMAGES to false,
                         Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED to true,
@@ -124,7 +107,7 @@ class AttachSheetTest {
         compose.waitUntil(10000) {
             compose.onAllNodesWithText("Joindre 1 photo").fetchSemanticsNodes().isEmpty()
         }
-        assertEquals(2, registry.launches)
+        assertEquals(2, launches)
         compose.onNodeWithContentDescription("Photo récente").performClick()
         compose.onNodeWithText("Joindre 1 photo").performClick()
         assertEquals(

@@ -22,7 +22,7 @@ class SubagentsTest {
                 createdAt = id * 1000,
                 type = type,
                 text = "",
-                payload = (payload)?.let { kotlinx.serialization.json.JsonObject(it) },
+                payload = payload,
                 chatId = chatId,
             )
             .also { recorded += it }
@@ -123,6 +123,29 @@ class SubagentsTest {
     }
 
     @Test
+    fun `a resumed report with the same preview opens the new event`() {
+        fun report() =
+            subagent("item.updated", "reviewer") {
+                put("status", "completed")
+                put("result", "a".repeat(320) + "…")
+                put("detail_omitted", true)
+            }
+
+        val first = report()
+        val resumed =
+            subagent("item.updated", "reviewer") {
+                put("resumed", true)
+                put("result", JsonNull)
+            }
+        val latest = report()
+
+        val working = teams(listOf(first, resumed)).single().single()
+        assertEquals(first.id, working.resultEvent)
+        val finished = teams(listOf(first, resumed, latest)).single().single()
+        assertEquals(latest.id, finished.resultEvent)
+    }
+
+    @Test
     fun `proposal approval keeps the completed source separate from its presentation key`() {
         fun proposed(kind: String, text: String, parent: String? = null) =
             item(kind) {
@@ -209,7 +232,6 @@ class SubagentsTest {
         val timeline =
             timelineEntries(listOf(first, second, otherRun, child, otherChild, replay), chat = true)
         val proposals = timeline.filter { it.proposal }
-        assertEquals(3, proposals.size)
         assertEquals(
             listOf(first.id, second.id, otherRun.id),
             proposals.map { it.events.single().id },
@@ -244,7 +266,6 @@ class SubagentsTest {
                     chat = true,
                 )
                 .filter { it.proposal }
-        assertEquals(3, proposals.size)
         assertEquals(
             listOf(started.id, nextLegacy.id, followingLegacy.id),
             proposals.map { it.events.single().id },
@@ -338,7 +359,6 @@ class SubagentsTest {
             // Pagination may omit the spawning event, but cannot promote a child: it stays the
             // step of a subagent, out of the agent's own timeline.
             val orphan = timelineEntries(listOf(child), chat = true)
-            assertFalse(orphan.any { it.proposal })
             assertTrue(orphan.isEmpty())
             assertEquals("Partial child approach", presentActivity(child).output)
             val paginated =
@@ -493,7 +513,6 @@ class SubagentsTest {
                 ),
                 chat = true,
             )
-        assertEquals(1, timeline.size)
         val agent = timeline.single().agents.single()
         assertEquals("Prompt for spawn", agent.prompt)
         assertEquals("Done", agent.result)
@@ -857,6 +876,18 @@ class SubagentsTest {
         )
         assertEquals(SubagentState.STOPPED to "Conversation supprimée", follow(null))
         assertEquals("", team.first().elapsed(active = true, now = 10_000))
+    }
+
+    @Test
+    fun `a cached delegation waits for the conversation list before showing deletion`() {
+        val timeline = fixtureEntries(listOf(delegated("a")), chat = true)
+        val pending = timeline.followingDelegations(null).single().agents.single()
+        assertEquals(SubagentState.LOADING, pending.state(active = false))
+        assertEquals("Vérification de l’état de la conversation…", pending.summary(false))
+
+        val missing = timeline.followingDelegations(emptyList()).single().agents.single()
+        assertEquals(SubagentState.STOPPED, missing.state(active = false))
+        assertEquals("Conversation supprimée", missing.summary(false))
     }
 
     @Test

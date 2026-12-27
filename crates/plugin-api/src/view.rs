@@ -55,11 +55,21 @@ fn button(value: &Value) -> bool {
         && text(value, "label", 60, true)
         && action_name(value)
         && small_json(value, "payload", 4096)
-        && matches!(
-            value.get("style").and_then(Value::as_str),
-            None | Some("primary" | "default" | "danger")
-        )
+        && match value.get("style") {
+            None | Some(Value::Null) => true,
+            Some(Value::String(style)) => {
+                matches!(style.as_str(), "primary" | "default" | "danger")
+            }
+            Some(_) => false,
+        }
         && text(value, "confirm", 300, false)
+}
+
+fn buttons(value: &Value, limit: usize, budget: &mut Budget) -> bool {
+    value.as_array().is_some_and(|items| {
+        budget.nodes += items.len();
+        budget.nodes <= MAX_NODES && items.len() <= limit && items.iter().all(button)
+    })
 }
 
 fn https(value: &Value) -> bool {
@@ -80,7 +90,7 @@ fn children(value: &Value, depth: usize, budget: &mut Budget) -> Result<(), &'st
 
 fn node(value: &Value, depth: usize, budget: &mut Budget) -> Result<(), &'static str> {
     budget.nodes += 1;
-    if depth > MAX_DEPTH || budget.nodes > MAX_NODES {
+    if depth > MAX_DEPTH {
         return Err("The view is too large.");
     }
     let valid = match value["type"].as_str().unwrap_or("") {
@@ -90,9 +100,7 @@ fn node(value: &Value, depth: usize, budget: &mut Budget) -> Result<(), &'static
                 true
             }
         }
-        "actions" => value["children"]
-            .as_array()
-            .is_some_and(|items| items.len() <= 6 && items.iter().all(button)),
+        "actions" => buttons(&value["children"], 6, budget),
         "text" => text(value, "text", 4000, true) && tone(value, false),
         "alert" => {
             text(value, "text", 1000, true) && text(value, "title", 120, false) && tone(value, true)
@@ -112,11 +120,9 @@ fn node(value: &Value, depth: usize, budget: &mut Budget) -> Result<(), &'static
                             text(item, "title", 200, true)
                                 && text(item, "subtitle", 500, false)
                                 && item.get("badge").is_none_or(badge)
-                                && item.get("actions").is_none_or(|actions| {
-                                    actions.as_array().is_some_and(|actions| {
-                                        actions.len() <= 4 && actions.iter().all(button)
-                                    })
-                                })
+                                && item
+                                    .get("actions")
+                                    .is_none_or(|actions| buttons(actions, 4, budget))
                         })
                 })
         }
@@ -144,7 +150,9 @@ fn node(value: &Value, depth: usize, budget: &mut Budget) -> Result<(), &'static
         }
         _ => false,
     };
-    if valid {
+    if budget.nodes > MAX_NODES {
+        Err("The view is too large.")
+    } else if valid {
         Ok(())
     } else {
         Err("The view contains an invalid component.")
@@ -222,6 +230,41 @@ mod tests {
             deep = json!({ "type": "section", "children": [deep] });
         }
         assert!(validate_view(&json!([deep])).is_err());
+    }
+
+    #[test]
+    fn nested_buttons_count_toward_the_view_limit() {
+        let button = json!({ "type": "button", "label": "Open", "action": "open" });
+        let row = json!({ "type": "actions", "children": vec![button.clone(); 6] });
+        let item = json!({ "title": "Items", "actions": vec![button.clone(); 4] });
+
+        // 42 rows of seven components, one list with four buttons, and one button.
+        let mut view = vec![row; 42];
+        view.push(json!({ "type": "list", "items": [item] }));
+        view.push(button.clone());
+        validate_view(&json!(view)).unwrap();
+
+        view.push(button);
+        assert_eq!(validate_view(&json!(view)), Err("The view is too large."));
+    }
+
+    #[test]
+    fn button_style_is_an_optional_string_enum() {
+        let mut button = json!({ "type": "button", "label": "Open", "action": "open" });
+        validate_view(&json!([button])).unwrap();
+        for style in [
+            Value::Null,
+            json!("primary"),
+            json!("default"),
+            json!("danger"),
+        ] {
+            button["style"] = style;
+            validate_view(&json!([button])).unwrap();
+        }
+        for style in [json!(42), json!({}), json!("other")] {
+            button["style"] = style;
+            assert!(validate_view(&json!([button])).is_err());
+        }
     }
 
     #[test]

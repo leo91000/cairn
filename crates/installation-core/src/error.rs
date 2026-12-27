@@ -173,10 +173,8 @@ impl IntoResponse for Error {
         if let Some(bytes) = self.disk_shortfall_bytes {
             body["diskShortfallBytes"] = bytes.into();
         }
-        if let Some(code) = self.code
-            && let Some(body) = body.as_object_mut()
-        {
-            body.insert("code".into(), code.into());
+        if let Some(code) = self.code {
+            body["code"] = code.into();
         }
         (
             StatusCode::from_u16(self.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),

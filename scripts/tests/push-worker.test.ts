@@ -44,8 +44,9 @@ it('shows private notifications, focuses the matching chat and dismisses answere
   await Promise.all(pending)
   expect(close).toHaveBeenCalledTimes(2)
   handlers.notificationclick({ notification: { close, data: { url: 'https://evil.test/' } }, waitUntil })
+  await Promise.all(pending)
   expect(navigate).toHaveBeenCalledTimes(1)
-  handlers.push({ data: { json: () => ({ chatId: '../settings', questionId }) }, waitUntil })
+  handlers.push({ data: { json: () => ({ installationId, chatId: '../settings', questionId }) }, waitUntil })
   expect(showNotification).toHaveBeenCalledTimes(1)
 })
 

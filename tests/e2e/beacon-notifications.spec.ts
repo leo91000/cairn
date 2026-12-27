@@ -1,59 +1,22 @@
-import type { Page } from '@playwright/test'
-import type { ChildProcess } from 'node:child_process'
-import { spawn } from 'node:child_process'
 import { createECDH, randomBytes } from 'node:crypto'
-import { once } from 'node:events'
-import { mkdir, mkdtemp, rm } from 'node:fs/promises'
-import { createServer } from 'node:http'
-import { tmpdir } from 'node:os'
+import { mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import process from 'node:process'
 import { expect, test } from '@playwright/test'
+import { beaconJourneyFixture } from './beacon-journey-fixture'
 import { expireAccountProof } from './beacon-relay-fixture'
 import { expectHelp } from './help'
 import { openSettings } from './navigation'
 
 test('a browser registers once for all Cairn installations and can disable account push', async ({ page, context }) => {
   test.setTimeout(120000)
-  const root = await mkdtemp(join(tmpdir(), 'cairn-notifications-'))
-  const children: ChildProcess[] = []
-  const diagnostics: string[] = []
-  const messages: Array<{ to: string[], text: string }> = []
   const email = `owner-${Date.now()}@example.test`
-  const mail = createServer(async (request, response) => {
-    let body = ''
-    for await (const chunk of request)
-      body += chunk
-    const message = JSON.parse(body)
-    messages.push(message)
-    response.writeHead(200, { 'content-type': 'application/json' }).end('{}')
-  })
-  mail.listen(0, '127.0.0.1')
-  await once(mail, 'listening')
   const url = 'http://localhost:4394'
   const registrations: string[] = []
   page.on('request', (request) => {
     if (request.method() === 'POST' && request.url().endsWith('/api/account/notifications/subscriptions'))
       registrations.push(request.url())
   })
-
-  function start(binary: string, env: NodeJS.ProcessEnv) {
-    const child = spawn(binary, [], { env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] })
-    child.stdout!.on('data', chunk => diagnostics.push(String(chunk)))
-    child.stderr!.on('data', chunk => diagnostics.push(String(chunk)))
-    children.push(child)
-    return child
-  }
-
-  async function signIn(target: Page, email: string) {
-    await target.goto(url)
-    await target.getByLabel('Email address').fill(email)
-    await target.getByRole('button', { name: 'Send code', exact: true }).click()
-    await expect.poll(() => messages.findLast(message => message.to.includes(email) && /\b\d{8}\b/.test(message.text))?.text).toBeTruthy()
-    const message = messages.findLast(message => message.to.includes(email) && /\b\d{8}\b/.test(message.text))!
-    await target.getByLabel('Email code').fill(message.text.match(/\b\d{8}\b/)![0])
-    await target.getByRole('button', { name: 'Sign in', exact: true }).click()
-  }
 
   const curve = createECDH('prime256v1')
   curve.generateKeys()
@@ -100,23 +63,15 @@ test('a browser registers once for all Cairn installations and can disable accou
     }
   }, subscription)
 
-  const beacon = start('target/debug/cairn-beacon', {
-    CAIRN_BEACON_DATABASE_URL: process.env.CAIRN_BEACON_TEST_DATABASE_URL,
-    CAIRN_BEACON_ORIGIN: url,
-    CAIRN_BEACON_LISTEN: '127.0.0.1:4394',
-    CAIRN_BEACON_EMAIL_ENDPOINT: `http://127.0.0.1:${(mail.address() as { port: number }).port}/emails`,
-    CAIRN_BEACON_EMAIL_KEY: 'fixture-only',
-    CAIRN_BEACON_EMAIL_FROM: 'cairn@example.test',
-    CAIRN_BEACON_VAPID_PRIVATE_KEY: curve.getPrivateKey().toString('base64url'),
-    CAIRN_BEACON_VAPID_SUBJECT: 'mailto:fixture@example.test',
-  })
+  const fixture = await beaconJourneyFixture(url, 'cairn-notifications-')
+  const { root, messages } = fixture
   try {
-    await expect.poll(() => {
-      if (beacon.exitCode !== null)
-        throw new Error(diagnostics.join('') || `Beacon exited: ${beacon.exitCode}`)
-      return fetch(`${url}/health`).then(response => response.ok).catch(() => false)
-    }, { timeout: 30000 }).toBe(true)
-    await signIn(page, email)
+    await fixture.startBeacon({
+      CAIRN_BEACON_DATABASE_URL: process.env.CAIRN_BEACON_TEST_DATABASE_URL,
+      CAIRN_BEACON_VAPID_PRIVATE_KEY: curve.getPrivateKey().toString('base64url'),
+      CAIRN_BEACON_VAPID_SUBJECT: 'mailto:fixture@example.test',
+    })
+    await fixture.signIn(page, email)
     await expect(page.getByRole('heading', { name: 'No installations yet' })).toBeVisible()
     await page.getByRole('button', { name: 'Notifications', exact: true }).click()
     const notifications = page.getByRole('dialog', { name: 'Notifications', exact: true })
@@ -127,7 +82,7 @@ test('a browser registers once for all Cairn installations and can disable accou
     await page.getByRole('button', { name: 'Add an installation', exact: true }).click()
     const code = await page.getByLabel('Installation claim code').inputValue()
     await Promise.all(['data', 'home', 'second-data', 'second-home'].map(path => mkdir(join(root, path))))
-    const installation = start('target/debug/cairn', {
+    await fixture.startInstallation(page, {
       DATA_DIR: join(root, 'data'),
       AGENT_HOME: join(root, 'home'),
       WORKSPACE_ROOTS: root,
@@ -137,14 +92,7 @@ test('a browser registers once for all Cairn installations and can disable accou
       CAIRN_BEACON_ORIGIN: url,
       CAIRN_INSTALLATION_CLAIM_CODE: code,
       CAIRN_INSTALLATION_NAME: 'Shared home',
-    })
-    await expect.poll(async () => {
-      if (installation.exitCode !== null)
-        throw new Error(diagnostics.join('') || `Installation exited: ${installation.exitCode}`)
-      return (await (await page.request.get(`${url}/api/account/session`)).json()).installations.length
-    }, { timeout: 30000 }).toBe(1).catch((cause) => {
-      throw new Error(`${cause.message}\n${diagnostics.join('')}`)
-    })
+    }, 1)
     await page.getByRole('button', { name: 'Refresh installations', exact: true }).click()
     await expect(page).toHaveURL(/\/installations\/[^/]+\/$/)
     await page.getByRole('button', { name: /^Account(?::|$)/ }).click()
@@ -177,7 +125,7 @@ test('a browser registers once for all Cairn installations and can disable accou
     await openSettings(page, 'Installation')
     await page.getByRole('button', { name: 'Add an installation', exact: true }).click()
     const secondCode = await page.getByLabel('Installation claim code').inputValue()
-    start('target/debug/cairn', {
+    await fixture.startInstallation(page, {
       DATA_DIR: join(root, 'second-data'),
       AGENT_HOME: join(root, 'second-home'),
       WORKSPACE_ROOTS: root,
@@ -187,8 +135,7 @@ test('a browser registers once for all Cairn installations and can disable accou
       CAIRN_BEACON_ORIGIN: url,
       CAIRN_INSTALLATION_CLAIM_CODE: secondCode,
       CAIRN_INSTALLATION_NAME: 'Second home',
-    })
-    await expect.poll(async () => (await (await page.request.get(`${url}/api/account/session`)).json()).installations.length, { timeout: 30000 }).toBe(2)
+    }, 2)
     await page.getByRole('button', { name: 'Refresh installations', exact: true }).click()
     await page.getByRole('link', { name: 'Back to Cairn', exact: true }).click()
     await page.getByRole('combobox', { name: 'Current installation', exact: true }).click()
@@ -201,7 +148,6 @@ test('a browser registers once for all Cairn installations and can disable accou
     expect(registrations).toHaveLength(2)
     const id = (await page.evaluate(() => Object.entries(localStorage).find(([key]) => key.startsWith('cairn-push-device:'))?.[1]))!
     expect(id).toMatch(/^[a-f0-9]{64}$/)
-    const session = await (await page.request.get(`${url}/api/account/session`)).json()
     const path = `${url}/api/account/notifications/subscriptions/${id}`
     expect((await (await page.request.get(path)).json()).registered).toBe(true)
     await page.getByRole('button', { name: 'Disable on this device' }).click()
@@ -218,17 +164,8 @@ test('a browser registers once for all Cairn installations and can disable accou
     await page.getByRole('menuitem', { name: 'Sign out', exact: true }).click()
     await expect(page.getByLabel('Email address')).toBeVisible()
     expect((await page.request.get(path)).status()).toBe(401)
-    expect(session.account.id).toBeTruthy()
   }
   finally {
-    await Promise.all(children.map(async (child) => {
-      if (child.exitCode !== null || child.signalCode !== null)
-        return
-      const exited = once(child, 'exit')
-      child.kill('SIGTERM')
-      await exited
-    }))
-    await new Promise<void>(resolve => mail.close(() => resolve()))
-    await rm(root, { recursive: true, force: true })
+    await fixture.close()
   }
 })

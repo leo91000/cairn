@@ -238,15 +238,7 @@ impl Controller {
                     error.message,
                 ));
             }
-            tokio::select! {
-                () = stop.cancelled() => return Err(Error::coded(
-                    409, NATIVE_RECOVERY_ADMISSION_REFUSED,
-                    "Execution stopped before the native continuation started.",
-                )),
-                () = tokio::time::sleep(Duration::from_millis(
-                    cutoff.saturating_sub(crate::nodes::boot_ms()).min(250)
-                )) => {}
-            }
+            wait_for_continuation_retry(*cutoff, stop).await?;
         }
     }
 
@@ -964,9 +956,6 @@ impl Controller {
         // A node already over its limit lacks that overrun as well.
         let excess = |usage: disk::Usage| {
             let used = usage.used_with_uncovered_preparations();
-            if incoming == 0 && used <= limit {
-                return 0;
-            }
             let required = used
                 .saturating_add(incoming)
                 .saturating_add(disk::METADATA_RESERVE);
@@ -1053,7 +1042,7 @@ impl Controller {
         }
         Ok(PreparationSpace {
             incoming,
-            spare: spare_key.clone(),
+            spare: spare_key,
             spare_outcome,
             usage_sample: (usage, observed),
         })
@@ -1315,34 +1304,15 @@ impl Controller {
         Ok(())
     }
 
-    pub(super) async fn stop_attempt_turn(
-        &self,
-        id: &str,
-        turn: Option<&str>,
-        shutdown: Option<PendingWrite>,
-    ) -> Result<()> {
-        use crate::background_jobs::controller::{
-            STOPPED_TURN_RECEIPT_FILE, UNSTARTED_TURN_FILE, record_unregistered_turn,
-        };
-
-        uuid(id)?;
-        // A request already in the control channel can still be waiting for
-        // exec, including in a frozen cgroup. Revoke its startup permission first.
+    async fn revoke_startup_or_cancel(&self, id: &str) {
         if self.revoke_native_startup(id).await.is_err()
             && let Some(attempt) = self.active.lock().await.get(id)
         {
             attempt.stop.cancel();
         }
-        let control = self.environments.lock().await.get(id).cloned();
-        let mut sealed_unstarted = if let Some(control) = &control {
-            // A retained request can still be refreshing files or proving quota.
-            // Close admission immediately, independently of storage writes.
-            control.seal_native_admission(turn).await
-        } else {
-            false
-        };
-        // Publish cancellation before waiting for an admission that may itself
-        // be waiting for storage. Its waiter observes this durable marker.
+    }
+
+    async fn persist_stop_marker(&self, id: &str) -> Result<()> {
         let written = tokio::time::timeout(
             Duration::from_secs(1),
             atomic_write(&self.file(id, "stopped"), b"1"),
@@ -1356,12 +1326,36 @@ impl Controller {
                 "Could not persist the native stop marker.",
             ));
         }
+        Ok(())
+    }
+
+    pub(super) async fn stop_attempt_turn(
+        &self,
+        id: &str,
+        turn: Option<&str>,
+        shutdown: Option<PendingWrite>,
+    ) -> Result<()> {
+        use crate::background_jobs::controller::{
+            STOPPED_TURN_RECEIPT_FILE, UNSTARTED_TURN_FILE, record_unregistered_turn,
+        };
+
+        uuid(id)?;
+        // A request already in the control channel can still be waiting for
+        // exec, including in a frozen cgroup. Revoke its startup permission first.
+        self.revoke_startup_or_cancel(id).await;
+        let control = self.environments.lock().await.get(id).cloned();
+        let mut sealed_unstarted = if let Some(control) = &control {
+            // A retained request can still be refreshing files or proving quota.
+            // Close admission immediately, independently of storage writes.
+            control.seal_native_admission(turn).await
+        } else {
+            false
+        };
+        // Publish cancellation before waiting for an admission that may itself
+        // be waiting for storage. Its waiter observes this durable marker.
+        self.persist_stop_marker(id).await?;
         // Cover publication while the environment directory was still registering.
-        if self.revoke_native_startup(id).await.is_err()
-            && let Some(attempt) = self.active.lock().await.get(id)
-        {
-            attempt.stop.cancel();
-        }
+        self.revoke_startup_or_cancel(id).await;
         // A dropped request may interrupt the drain, but must still stop the
         // owned unit through its existing attempt cancellation token.
         let (_stop_on_drop, unregistered) = {
@@ -1425,19 +1419,7 @@ impl Controller {
     }
 
     pub(super) async fn stop_admitted(&self, id: &str) -> Result<()> {
-        let written = tokio::time::timeout(
-            Duration::from_secs(1),
-            atomic_write(&self.file(id, "stopped"), b"1"),
-        )
-        .await;
-        if !matches!(written, Ok(Ok(()))) {
-            if let Some(attempt) = self.active.lock().await.get(id) {
-                attempt.stop.cancel();
-            }
-            return Err(Error::unavailable(
-                "Could not persist the native stop marker.",
-            ));
-        }
+        self.persist_stop_marker(id).await?;
         let requested = self.active.lock().await.get(id).and_then(|attempt| {
             if attempt.stop.is_cancelled() {
                 return None;

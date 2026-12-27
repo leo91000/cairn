@@ -12,7 +12,6 @@ import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.unit.dp
 import build.cairn.app.data.*
-import kotlinx.serialization.json.*
 import org.junit.Rule
 import org.junit.Test
 
@@ -21,62 +20,6 @@ abstract class EngineStatusCases {
     @get:Rule val compose = createComposeRule()
 
     protected open fun capture(name: String) {}
-
-    private var serial = 0L
-
-    private fun event(type: String, body: JsonObjectBuilder.() -> Unit = {}): ChatEvent {
-        val id = ++serial
-        return ChatEvent(
-            id = id,
-            createdAt = id * 1000,
-            type = type,
-            text = "",
-            payload =
-                kotlinx.serialization.json.JsonObject(
-                    buildJsonObject {
-                        put("type", type)
-                        body()
-                    }
-                ),
-            chatId = "chat",
-        )
-    }
-
-    private fun retry(attempt: Int) =
-        event("engine.retry") {
-            put("attempt", attempt)
-            put("maxRetries", 10)
-            put("delayMs", 4000)
-            put("status", 529)
-            put("reason", "overloaded")
-        }
-
-    private fun step() =
-        event("item.started") {
-            put(
-                "item",
-                buildJsonObject {
-                    put("id", "tool-$serial")
-                    put("type", "command_execution")
-                    put("command", "ls")
-                    put("status", "in_progress")
-                },
-            )
-        }
-
-    private val limit =
-        event("provider.limit") {
-            put("status", "allowed_warning")
-            put("window", "five_hour")
-            put("blocked", false)
-            put("resetsAt", System.currentTimeMillis() + 3_600_000)
-        }
-
-    private val warning =
-        event("engine.notice") {
-            put("level", "warning")
-            put("message", "Context is almost full.")
-        }
 
     @Composable
     private fun Screen(content: @Composable () -> Unit) {

@@ -25,7 +25,7 @@ const START_TIMEOUT: Duration = Duration::from_secs(60);
 
 struct Service {
     stop: CancellationToken,
-    task: JoinHandle<Result<()>>,
+    task: JoinHandle<()>,
 }
 
 impl Drop for Service {
@@ -147,7 +147,7 @@ async fn supervise(
     stop: CancellationToken,
     timeout: Duration,
     notify: oneshot::Sender<Result<()>>,
-) -> Result<()> {
+) {
     let mut stdout = BufReader::new(child.stdout.take().unwrap());
     let started = tokio::select! {
         () = stop.cancelled() => Err(Error::unavailable("Guest Codex warmup was cancelled.")),
@@ -158,22 +158,21 @@ async fn supervise(
     ready.store(started.is_ok(), Ordering::Release);
     let initialized = started.is_ok();
     let owner_present = notify.send(started).is_ok();
-    let result = if initialized && owner_present {
+    if initialized && owner_present {
         tokio::select! {
-            () = stop.cancelled() => Ok(()),
+            () = stop.cancelled() => {},
             result = child.wait() => {
-                result.map_err(Error::from).and_then(|_| Err(Error::unavailable("Guest Codex service exited.")))
+                // Keep reporting wait errors through the backend I/O logger.
+                let _ = result.map_err(Error::from);
             },
-            _ = stdout.read_u8() => Err(Error::unavailable("Guest Codex readiness stream closed.")),
+            _ = stdout.read_u8() => {},
         }
-    } else {
-        Err(Error::unavailable("Guest Codex warmup failed."))
-    };
+    }
+
     ready.store(false, Ordering::Release);
     // SIGTERM lets the Rust adapter close and reap its native process. Killing
     // only the adapter on request cancellation would leave native work running.
     terminate(&mut child).await;
-    result
 }
 
 async fn read_ready(stdout: &mut (impl AsyncRead + Unpin)) -> Result<()> {

@@ -4,7 +4,7 @@ use std::{collections::HashMap, time::Duration};
 const CAPACITY: usize = 64;
 const TOP: usize = 8;
 
-fn micros(value: Duration) -> u64 {
+pub(super) fn micros(value: Duration) -> u64 {
     value.as_micros().min(u128::from(u64::MAX)) as u64
 }
 
@@ -20,7 +20,7 @@ pub(super) struct Totals {
 }
 
 impl Totals {
-    fn record(&mut self, job: &Completed) {
+    pub(super) fn record(&mut self, job: &Completed) {
         self.completed = self.completed.saturating_add(1);
         self.errors = self.errors.saturating_add(u64::from(job.failed));
         self.abandoned_replies = self

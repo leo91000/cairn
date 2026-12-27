@@ -8,11 +8,10 @@ import {
   ref,
   watch,
 } from 'vue'
-import { notify, state } from '../api'
+import { state } from '../api'
 import {
   attachmentUrl,
   canShareFiles,
-  downloadAttachment,
   useAttachmentMedia,
   useAttachmentShare,
 } from '../attachment-media'
@@ -57,7 +56,7 @@ const text = useAttachmentMedia(() => preview.value === 'excerpt' ? current.valu
 const dimensions = ref<{ width: number, height: number }>()
 const broken = ref(false)
 const share = canShareFiles()
-const sharing = useAttachmentShare(() => current.value)
+const sharing = useAttachmentShare(() => current.value, 'Unable to load this file.')
 const originalImage = ref<string>()
 watch(sharing.file, (file, _, cleanup) => {
   originalImage.value = undefined
@@ -101,7 +100,7 @@ watch(index, async () => {
 
 watch(() => [current.value, sharing.file.value], () => {
   if ((share || image.value) && uploaded.value && !local.value)
-    void prepareShare()
+    void sharing.prepare()
 }, { immediate: true })
 watch(() => props.attachments.length, (length) => {
   if (!length)
@@ -149,29 +148,6 @@ function touchEnd(event: TouchEvent) {
   const dx = end.clientX - start.x
   if (Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(end.clientY - start.y) * 1.5)
     go(dx < 0 ? 1 : -1)
-}
-
-async function shareCurrent() {
-  try {
-    await sharing.share()
-  }
-  catch (error) { notify((error as Error).message || 'Unable to share this file.') }
-}
-
-async function prepareShare() {
-  try {
-    await sharing.prepare()
-  }
-  catch (error) { notify((error as Error).message || 'Unable to load this file.') }
-}
-
-async function downloadCurrent() {
-  if (!current.value)
-    return
-  try {
-    await downloadAttachment(current.value, sharing.file.value)
-  }
-  catch (error) { notify((error as Error).message || 'Unable to download this file.') }
 }
 
 onMounted(async () => {
@@ -230,7 +206,7 @@ onBeforeUnmount(() => {
             :download="current.name"
             :aria-label="`Download ${current.name}`"
             title="Download"
-            @click.prevent="downloadCurrent"
+            @click.prevent="sharing.download"
           ><Icon :name="Download" :size="18" /></a>
           <button
             v-if="uploaded && share"
@@ -239,7 +215,7 @@ onBeforeUnmount(() => {
             :aria-label="`Share ${current.name}`"
             :title="sharing.loading.value ? 'Preparing file…' : sharing.file.value ? 'Share' : 'Prepare to share'"
             :disabled="sharing.loading.value"
-            @click="sharing.file.value ? shareCurrent() : prepareShare()"
+            @click="sharing.file.value ? sharing.share() : sharing.prepare()"
           >
             <Icon :name="Share2" :size="18" />
           </button>
@@ -303,7 +279,7 @@ onBeforeUnmount(() => {
                 class="inline-flex min-h-10 items-center gap-2 rounded-full bg-white px-4 text-sm font-semibold text-[#0d0d12]"
                 :href="attachmentUrl(current)"
                 :download="current.name"
-                @click.prevent="downloadCurrent"
+                @click.prevent="sharing.download"
               ><Icon :name="Download" :size="16" />Download</a>
             </template>
             <p v-else class="m-0! text-xs text-[#9d9bab]">

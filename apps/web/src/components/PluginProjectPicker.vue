@@ -28,7 +28,6 @@ import PluginMark from './PluginMark.vue'
 import UiButton from './UiButton.vue'
 import UiHelp from './UiHelp.vue'
 
-// The projects a plugin's project source offers through one of its instances.
 const props = defineProps<{
   source: PluginSourceChoice
   instance: string
@@ -111,7 +110,7 @@ function move(step: number) {
   const options = filtered.value
   if (!options.length)
     return
-  let index = active.value
+  let index = active.value === -1 && step < 0 ? 0 : active.value
   for (let tries = 0; tries < options.length; tries++) {
     index = (index + step + options.length) % options.length
     if (!options[index]!.imported)

@@ -24,6 +24,7 @@ import { chatList } from '../chat-list'
 import { Server, Settings2 } from '../icons'
 import { machineWork } from '../machine-work'
 import { keepFocusOn } from '../navigation-focus'
+import { nodeHealthTones } from '../node-health'
 import AgentAvatar from './AgentAvatar.vue'
 import Icon from './Icon.vue'
 import Modal from './Modal.vue'
@@ -112,18 +113,11 @@ const native = computed(() => props.node.capabilities.backend === 'native')
 const slots = computed(() => slotCapacity(props.node))
 const free = computed(() => freeSlots(props.node))
 const runtime = computed(() => `${props.node.local ? 'Built-in runner · ' : ''}${native.value ? 'Native process · shares the host GPU' : 'Firecracker VM'}`)
-const banner = computed(() => ({
-  ready: 'bg-success/10 text-success',
-  full: 'bg-warning-surface text-warning',
-  busy: 'bg-warning-surface text-warning',
-  updating: 'bg-warning-surface text-warning',
-  setup: 'bg-warning-surface text-warning',
-  reserved: 'bg-power-surface text-power',
-  paused: 'bg-hover text-muted',
-  revoked: 'bg-hover text-muted',
-  attention: 'bg-coral-soft text-danger',
-  offline: 'bg-coral-soft text-danger',
-})[health.value.state])
+const banner = computed(() => health.value.state === 'ready' ? 'bg-success/10 text-success' : nodeHealthTones[health.value.state])
+const metrics = [
+  { key: 'memoryMiB', label: 'Memory', meter: 'RAM' },
+  { key: 'diskMiB', label: 'Disk', meter: 'disk' },
+] as const
 const exclusive = computed(() => (props.node.exclusiveAgents ?? []).map(id => state.agents.find(agent => agent.id === id)?.name ?? (listKnown('agents') ? 'Removed agent' : 'Agent not known yet')))
 // The larger of the two free-space reserves applies.
 const reserve = computed(() => {
@@ -291,36 +285,19 @@ const reserve = computed(() => {
                   </span>
                 </dd>
               </div>
-              <div class="grid grid-cols-[4.5rem_minmax(0,1fr)] items-center gap-3">
+              <div v-for="metric in metrics" :key="metric.key" class="grid grid-cols-[4.5rem_minmax(0,1fr)] items-center gap-3">
                 <dt class="text-muted">
-                  Memory
+                  {{ metric.label }}
                 </dt>
                 <dd class="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-3">
-                  <NodeMeter v-if="node.usage" :used="usedPercent(node.usage.memoryMiB, node.limits.memoryMiB)" :label="`${node.name} RAM in use`" />
+                  <NodeMeter v-if="node.usage" :used="usedPercent(node.usage[metric.key], node.limits[metric.key])" :label="`${node.name} ${metric.meter} in use`" />
                   <span v-else />
                   <span class="text-right tabular-nums">
                     <template v-if="node.usage">
-                      <b class="font-semibold">{{ formatMiB(node.usage.memoryMiB) }}</b> <span class="text-xs text-muted">of {{ formatMiB(node.limits.memoryMiB) }}</span>
+                      <b class="font-semibold">{{ formatMiB(node.usage[metric.key]) }}</b> <span class="text-xs text-muted">of {{ formatMiB(node.limits[metric.key]) }}</span>
                     </template>
                     <template v-else>
-                      <b class="font-semibold">{{ formatMiB(node.limits.memoryMiB) }}</b> <span class="text-xs text-muted">· usage unavailable</span>
-                    </template>
-                  </span>
-                </dd>
-              </div>
-              <div class="grid grid-cols-[4.5rem_minmax(0,1fr)] items-center gap-3">
-                <dt class="text-muted">
-                  Disk
-                </dt>
-                <dd class="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-3">
-                  <NodeMeter v-if="node.usage" :used="usedPercent(node.usage.diskMiB, node.limits.diskMiB)" :label="`${node.name} disk in use`" />
-                  <span v-else />
-                  <span class="text-right tabular-nums">
-                    <template v-if="node.usage">
-                      <b class="font-semibold">{{ formatMiB(node.usage.diskMiB) }}</b> <span class="text-xs text-muted">of {{ formatMiB(node.limits.diskMiB) }}</span>
-                    </template>
-                    <template v-else>
-                      <b class="font-semibold">{{ formatMiB(node.limits.diskMiB) }}</b> <span class="text-xs text-muted">· usage unavailable</span>
+                      <b class="font-semibold">{{ formatMiB(node.limits[metric.key]) }}</b> <span class="text-xs text-muted">· usage unavailable</span>
                     </template>
                   </span>
                 </dd>

@@ -118,6 +118,21 @@ impl Plan {
         }
     }
 
+    fn record_target_attempt(&mut self, peer: usize, chunks: &[Data]) -> bool {
+        if !chunks
+            .iter()
+            .any(|data| Some((peer, data.tsn)) == self.target)
+        {
+            return false;
+        }
+
+        self.attempts += 1;
+        if self.times_ms.len() < 16 {
+            self.times_ms.push(self.started.elapsed().as_millis());
+        }
+        true
+    }
+
     fn decide(&mut self, peer: usize, chunks: &[Data]) -> Disposition {
         let mut disposition = Disposition {
             generation: self.generation,
@@ -134,15 +149,7 @@ impl Plan {
                 if self.target.is_none() {
                     self.target = chunks.first().map(|data| (peer, data.tsn));
                 }
-                if chunks
-                    .iter()
-                    .any(|data| Some((peer, data.tsn)) == self.target)
-                {
-                    self.attempts += 1;
-                    if self.times_ms.len() < 16 {
-                        self.times_ms.push(self.started.elapsed().as_millis());
-                    }
-                }
+                self.record_target_attempt(peer, chunks);
                 self.dropped_datagrams += 1;
                 self.dropped_data_chunks += chunks.len();
             } else {
@@ -160,15 +167,8 @@ impl Plan {
         {
             self.target = Some((peer, data.tsn));
         }
-        if !chunks
-            .iter()
-            .any(|data| Some((peer, data.tsn)) == self.target)
-        {
+        if !self.record_target_attempt(peer, chunks) {
             return disposition;
-        }
-        self.attempts += 1;
-        if self.times_ms.len() < 16 {
-            self.times_ms.push(self.started.elapsed().as_millis());
         }
         disposition.drop = self.attempts <= 2;
         if disposition.drop {
@@ -263,6 +263,14 @@ struct PeerState {
 }
 
 impl PeerState {
+    fn new(index: usize, plan: Arc<Mutex<Plan>>) -> Arc<Self> {
+        Arc::new(Self {
+            index,
+            plan,
+            sealed: Mutex::default(),
+        })
+    }
+
     fn register(&self, plaintext: &[u8], ciphertext: &[u8], tag: &[u8]) {
         let Ok(chunks) = sctp_metadata(plaintext) else {
             self.plan.lock().unwrap().errors += 1;
@@ -638,11 +646,7 @@ pub fn dependencies(
     plan: Arc<Mutex<Plan>>,
 ) -> cairn_installation::direct::peer::PeerDependencies {
     plan.lock().unwrap().peers_created = index + 1;
-    let state = Arc::new(PeerState {
-        index,
-        plan,
-        sealed: Mutex::default(),
-    });
+    let state = PeerState::new(index, plan);
     cairn_installation::direct::peer::PeerDependencies {
         runtime: Arc::new(FaultRuntime {
             inner: TokioRuntime,
@@ -714,11 +718,7 @@ mod tests {
     fn correlated_real_aead_records_drop_two_data_attempts_then_forward() {
         let plan = Arc::new(Mutex::new(Plan::default()));
         plan.lock().unwrap().arm(Mode::Recoverable, true, true);
-        let state = Arc::new(PeerState {
-            index: 0,
-            plan: plan.clone(),
-            sealed: Mutex::default(),
-        });
+        let state = PeerState::new(0, plan.clone());
         for sequence in 0..3 {
             let record = seal(&state, &packet(53), sequence);
             let disposition = state.drop_datagram(&record).unwrap();
@@ -738,11 +738,7 @@ mod tests {
     fn dcep_and_sctp_control_are_not_data_loss_evidence() {
         let plan = Arc::new(Mutex::new(Plan::default()));
         plan.lock().unwrap().arm(Mode::Starve, false, true);
-        let state = Arc::new(PeerState {
-            index: 0,
-            plan: plan.clone(),
-            sealed: Mutex::default(),
-        });
+        let state = PeerState::new(0, plan.clone());
         let dcep = seal(&state, &packet(50), 0);
         assert!(!state.drop_datagram(&dcep).unwrap().drop);
         assert_eq!(plan.lock().unwrap().dropped_data_chunks, 0);
@@ -750,11 +746,7 @@ mod tests {
 
     #[test]
     fn unobserved_application_record_is_refused() {
-        let state = Arc::new(PeerState {
-            index: 0,
-            plan: Arc::default(),
-            sealed: Mutex::default(),
-        });
+        let state = PeerState::new(0, Arc::default());
         let record = seal(&state, &packet(53), 0);
         state.sealed.lock().unwrap().clear();
         assert!(state.drop_datagram(&record).is_err());
@@ -769,11 +761,7 @@ mod tests {
         init.extend([1, 0, 0, 20]);
         init.extend([0; 16]);
         for index in 0..3 {
-            let state = Arc::new(PeerState {
-                index,
-                plan: plan.clone(),
-                sealed: Mutex::default(),
-            });
+            let state = PeerState::new(index, plan.clone());
             let handshake = [22, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
             assert!(!state.drop_datagram(&handshake).unwrap().drop);
             let record = seal(&state, &init, index as u8);
@@ -821,11 +809,7 @@ mod tests {
     fn forwarded_proof_waits_for_complete_runtime_send_after_pending() {
         let plan = Arc::new(Mutex::new(Plan::default()));
         plan.lock().unwrap().arm(Mode::Recoverable, true, true);
-        let state = Arc::new(PeerState {
-            index: 0,
-            plan: plan.clone(),
-            sealed: Mutex::default(),
-        });
+        let state = PeerState::new(0, plan.clone());
         let socket = FaultSocket {
             inner: Arc::new(PendingSocket(std::sync::atomic::AtomicUsize::new(0))),
             state: state.clone(),

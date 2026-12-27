@@ -6,7 +6,7 @@ use crate::{
     service::Service,
 };
 use cairn_contracts::*;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 crate::capabilities::operations! {
     NodeOperation, NodeOperationId, NODE_OPERATIONS, node_operation;
@@ -15,7 +15,7 @@ crate::capabilities::operations! {
     ConfigureConversationPlacement = "configure_conversation_placement", "manage", ConfigurePlacementInput => ConversationPlacement,
         "Replace pinned/preferred node selection within the conversation agent's current grants. This does not grant node access or exclusivity.";
     MoveToNode = "move_to_node", "run", MoveToNodeInput => NodeMoveStarted,
-        "Change the conversation to an authorized node, including one of the other execution backend. The working environment expires: its working files are lost; the conversation history, attachments and artifacts are kept. Requires discardWorkingFiles: true; a request without it is refused with that warning. The running turn stops and open questions close. A scheduled wait of an already completed turn can resume on the destination. When a turn stops with a pending wait, Cairn keeps the wait, recorded results and queued messages until the next message. The new environment waits for capacity while the node stays authorized. Background work also waits when the only free slots there are kept for messages from people. Returns an operation id; poll get_node_move_operation in separate tool calls. Validation failure leaves the current environment unchanged; once expired, files cannot be recovered.";
+        "Move the conversation to an authorized node, including one on another execution backend. If the working environment has already expired, you can change the destination without discardWorkingFiles. Otherwise the move requires discardWorkingFiles: true and expires the environment, deleting its working files. The conversation history, attachments and artifacts are kept. The running turn stops and open questions close. A scheduled wait of an already completed turn can resume on the destination. When a turn stops with a pending wait, Cairn keeps the wait, recorded results and queued messages until the next message. The new environment waits for capacity while the node stays authorized. Background work also waits when the only free slots there are kept for messages from people. Returns an operation id; poll get_node_move_operation in separate tool calls. Validation failure leaves the current environment unchanged; once expired, files cannot be recovered.";
     GetNodeMoveOperation = "get_node_move_operation", "run", NodeMoveOperationInput => NodeMoveOperation,
         "Read this caller's node change or its final result. Poll in separate tool calls.";
     CancelNodeMoveOperation = "cancel_node_move_operation", "run", NodeMoveOperationInput => NodeMoveOperation,
@@ -176,17 +176,11 @@ impl NodeOperation {
             }
             NodeOperationId::CreateNodeEnrollment => {
                 let input: CreateNodeEnrollmentInput = decode(input)?;
-                nodes::invite_live(s, serde_json::to_value(input)?, authorize).await
+                nodes::invite_live(s, input, authorize).await
             }
             NodeOperationId::UpdateNode => {
                 let input: UpdateNodeInput = decode(input)?;
-                nodes::configure_node_live(
-                    s,
-                    &input.node_id.to_string(),
-                    serde_json::to_value(input.node)?,
-                    authorize,
-                )
-                .await
+                nodes::configure_node_live(s, input, authorize).await
             }
             NodeOperationId::DeleteStaleDisks => {
                 let input: DeleteStaleDisksInput = decode(input)?;
@@ -202,13 +196,7 @@ impl NodeOperation {
             }
             NodeOperationId::UpdateNodeStorage => {
                 let input: UpdateNodeStorageInput = decode(input)?;
-                nodes::configure_storage_live(
-                    s,
-                    &input.node_id.to_string(),
-                    &serde_json::to_value(&input)?,
-                    authorize,
-                )
-                .await
+                nodes::configure_storage_live(s, input, authorize).await
             }
             NodeOperationId::ChangeNativeNodeMode => {
                 let input: ChangeNativeNodeModeInput = decode(input)?;
@@ -220,12 +208,10 @@ impl NodeOperation {
                 )
                 .await?;
                 let output = if value["previewId"].is_string() {
-                    {
-                        let preview: NativeModePreview = decode(value)?;
-                        NativeModeChangeOutput::Preview {
-                            preview_id: preview.preview_id,
-                            preview: preview.preview,
-                        }
+                    let preview: NativeModePreview = decode(value)?;
+                    NativeModeChangeOutput::Preview {
+                        preview_id: preview.preview_id,
+                        preview: preview.preview,
                     }
                 } else if value["status"] == "awaiting-owner" {
                     NativeModeChangeOutput::AwaitingOwner {
@@ -241,16 +227,7 @@ impl NodeOperation {
             }
             NodeOperationId::RevokeNode => {
                 let input: RevokeNodeInput = decode(input)?;
-                nodes::revoke_live(
-                    s,
-                    &input.node_id.to_string(),
-                    json!({
-                        "releasePlacements": input.release_placements,
-                        "discardWorkingFiles": input.discard_working_files,
-                    }),
-                    authorize,
-                )
-                .await
+                nodes::revoke_live(s, input, authorize).await
             }
         }
     }

@@ -722,35 +722,28 @@ impl Db<'_> {
     }
 
     pub fn active(&self) -> Result<Vec<Value>> {
-        self.read_consistent(|db| {
-            let ids: Vec<String> = db
-                .0
-                .prepare_cached(
-                    "SELECT chat_id FROM conversation_executions WHERE status IN ('queued','running','waiting') ORDER BY created_at",
-                )?
-                .query_map([], |row| row.get(0))?
-                .collect::<rusqlite::Result<_>>()?;
-            let mut rows = Vec::with_capacity(ids.len());
-            for chat_id in ids {
-                if let Some(run) = db.run(&chat_id)? {
-                    rows.push(run);
-                }
-            }
-            Ok(rows)
-        })
+        self.runs_by_query(
+            "SELECT chat_id FROM conversation_executions
+             WHERE status IN ('queued','running','waiting') ORDER BY created_at",
+        )
     }
 
     pub fn all_executions(&self) -> Result<Vec<Value>> {
+        self.runs_by_query(
+            "SELECT e.chat_id FROM conversation_executions e
+             JOIN conversations c ON c.id=e.chat_id
+             WHERE c.lifecycle='active'
+             ORDER BY e.created_at DESC, e.chat_id DESC",
+        )
+    }
+
+    fn runs_by_query(&self, sql: &str) -> Result<Vec<Value>> {
         self.read_consistent(|db| {
             let ids: Vec<String> =
-                db.0.prepare_cached(
-                    "SELECT e.chat_id FROM conversation_executions e
-                     JOIN conversations c ON c.id=e.chat_id
-                     WHERE c.lifecycle='active'
-                     ORDER BY e.created_at DESC, e.chat_id DESC",
-                )?
-                .query_map([], |row| row.get(0))?
-                .collect::<rusqlite::Result<_>>()?;
+                db.0.prepare_cached(sql)?
+                    .query_map([], |row| row.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
+
             let mut rows = Vec::with_capacity(ids.len());
             for chat_id in ids {
                 if let Some(run) = db.run(&chat_id)? {
@@ -957,18 +950,20 @@ impl Db<'_> {
             FROM events WHERE chat_id=? AND id>? ORDER BY id LIMIT ?";
         let mut stmt = self.0.prepare_cached(sql)?;
         let rows = stmt.query_map(params![run, after, limit * READ_FACTOR], event_row)?;
-        let reader = Reader {
-            summarize: true,
-            user_turns: None,
-        };
-        let mut events = within_budget(rows, limit, EventBudget::Raw(max_bytes), false, reader)?.0;
+        let (mut events, _) = within_budget(
+            rows,
+            limit,
+            EventBudget::Raw(max_bytes),
+            false,
+            Reader::SUMMARIZED,
+        )?;
         crate::waits::revalidate_wait_events(self, run, &mut events)?;
         Ok(events)
     }
 
     /// Activity a reader opens: the steps of subagents, or the agent's own events
-    /// strictly between two IDs, summarized and in order. Returns the last event
-    /// read, which may be a skipped one, and whether more remain.
+    /// strictly between two IDs, summarized and in order. Returns the last delivered
+    /// ID (or `after` for an empty page) and whether more remain.
     pub fn activity_events(
         &self,
         run: &str,
@@ -987,35 +982,18 @@ impl Db<'_> {
         for parent in &parents {
             values.push(parent);
         }
-        let mut last = after;
-        let mut rows = stmt
-            .query_map(values.as_slice(), event_row)?
-            .inspect(|row| {
-                if let Ok(row) = row {
-                    last = row.0;
-                }
-            });
-        let reader = Reader {
-            summarize: true,
-            user_turns: None,
-        };
-        let (events, trimmed) = within_budget(
+
+        let mut rows = stmt.query_map(values.as_slice(), event_row)?;
+        let (mut events, _) = within_budget(
             &mut rows,
             ACTIVITY_EVENTS,
             EventBudget::Raw(HISTORY_PAGE_BYTES),
             false,
-            reader,
+            Reader::SUMMARIZED,
         )?;
-        let next = rows.next().transpose()?;
+        let more = rows.next().transpose()?.is_some();
         drop(rows);
-        let more = trimmed || next.is_some();
-        // The cursor continues after the last delivered event.
-        let last = if more {
-            events.last().map_or(after, |event| event.id)
-        } else {
-            last.max(after)
-        };
-        let mut events = events;
+        let last = events.last().map_or(after, |event| event.id);
         crate::waits::revalidate_wait_events(self, run, &mut events)?;
         Ok((events, last, more))
     }
@@ -1068,17 +1046,13 @@ impl Db<'_> {
 
     /// A conversation reader's older page, with calls summarized.
     pub fn ui_events_before(&self, run: &str, before: i64) -> Result<SummarizedWindow> {
-        let reader = Reader {
-            summarize: true,
-            user_turns: None,
-        };
         self.history_events(
             run,
             0,
             before,
             HISTORY_PAGE_EVENTS,
             EventBudget::Gzip(HISTORY_PAGE_BYTES),
-            reader,
+            Reader::SUMMARIZED,
         )
     }
 
@@ -1089,17 +1063,13 @@ impl Db<'_> {
         after: i64,
         before: i64,
     ) -> Result<SummarizedWindow> {
-        let reader = Reader {
-            summarize: true,
-            user_turns: None,
-        };
         self.history_events(
             run,
             after,
             before,
             100,
             EventBudget::Raw(HISTORY_PAGE_BYTES),
-            reader,
+            Reader::SUMMARIZED,
         )
     }
 
@@ -1275,6 +1245,11 @@ impl Reader {
         summarize: false,
         user_turns: None,
     };
+
+    const SUMMARIZED: Self = Self {
+        summarize: true,
+        user_turns: None,
+    };
 }
 
 /// Skipped subagent steps do not count toward a summarized page's limit; at most
@@ -1406,7 +1381,7 @@ fn within_budget(
             break;
         }
         if compressed && bytes >= next_bytes {
-            let size = compressed_event_bytes(&encoded, backwards)?;
+            let size = compressed_event_bytes(&encoded)?;
             compressed_bytes = Some(size);
             if size >= max_bytes {
                 break;
@@ -1424,7 +1399,7 @@ fn within_budget(
     if compressed && events.len() > 1 {
         let mut size = match compressed_bytes {
             Some(size) => size,
-            None => compressed_event_bytes(&encoded, backwards)?,
+            None => compressed_event_bytes(&encoded)?,
         };
         // Try two proportional cuts with headroom. Heterogeneous rows need not
         // have proportional sizes, so fall back to one whole event if neither
@@ -1439,7 +1414,7 @@ fn within_budget(
             events.truncate(count);
             encoded.truncate(count);
             trimmed = true;
-            size = compressed_event_bytes(&encoded, backwards)?;
+            size = compressed_event_bytes(&encoded)?;
         }
         if size > max_bytes && events.len() > 1 {
             events.truncate(1);
@@ -1449,36 +1424,18 @@ fn within_budget(
     Ok((events, trimmed))
 }
 
-#[derive(Default)]
-struct CountBytes(usize);
-
-impl std::io::Write for CountBytes {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0 += bytes.len();
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-fn compressed_event_bytes(events: &[Vec<u8>], backwards: bool) -> Result<usize> {
+fn compressed_event_bytes(events: &[Vec<u8>]) -> Result<usize> {
+    use crate::validation::CountBytes;
     use std::io::Write;
 
     // Bulk writes avoid invoking the compressor for every JSON token. The
     // serialized candidates are reused by probes and cuts, without re-encoding.
     let mut json = Vec::with_capacity(2 + events.iter().map(|e| e.len() + 1).sum::<usize>());
     json.push(b'[');
-    for index in 0..events.len() {
+    for (index, event) in events.iter().rev().enumerate() {
         if index != 0 {
             json.push(b',');
         }
-        let event = if backwards {
-            &events[events.len() - index - 1]
-        } else {
-            &events[index]
-        };
         json.extend_from_slice(event);
     }
     json.push(b']');
@@ -1486,7 +1443,7 @@ fn compressed_event_bytes(events: &[Vec<u8>], backwards: bool) -> Result<usize> 
     let mut gzip =
         flate2::write::GzEncoder::new(CountBytes::default(), flate2::Compression::fast());
     gzip.write_all(&json)?;
-    Ok(gzip.finish()?.0)
+    Ok(gzip.finish()?.bytes_written())
 }
 
 /// Shallow merge: every top-level key of `patch` replaces the key in `value`

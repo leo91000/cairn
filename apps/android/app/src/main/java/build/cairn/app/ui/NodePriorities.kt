@@ -33,6 +33,11 @@ internal fun NodePriorityList(
     var dragged by remember(ids, enabled) { mutableStateOf<String?>(null) }
     var target by remember(ids, enabled) { mutableStateOf<String?>(null) }
     val latestReorder by rememberUpdatedState(reorder)
+    fun move(from: Int, to: Int) {
+        val order = ids.toMutableList()
+        order.add(to, order.removeAt(from))
+        latestReorder(order)
+    }
     ids.forEachIndexed { index, id ->
         key(id) {
             val label = name(id)
@@ -70,11 +75,7 @@ internal fun NodePriorityList(
                                         val to = ids.indexOf(target)
                                         dragged = null
                                         target = null
-                                        if (from >= 0 && to >= 0 && from != to) {
-                                            val order = ids.toMutableList()
-                                            order.add(to, order.removeAt(from))
-                                            latestReorder(order)
-                                        }
+                                        if (from >= 0 && to >= 0 && from != to) move(from, to)
                                     },
                                 ) { event, _ ->
                                     event.consume()
@@ -95,27 +96,16 @@ internal fun NodePriorityList(
                     Text("${index + 1}. $label", Modifier.weight(1f))
                 }
                 Row {
-                    TextButton(
-                        enabled = enabled && index > 0,
-                        onClick = {
-                            val order = ids.toMutableList()
-                            order.add(index - 1, order.removeAt(index))
-                            reorder(order)
-                        },
-                        modifier = Modifier.semantics { contentDescription = "Monter $label" },
-                    ) {
-                        Text("Monter")
-                    }
-                    TextButton(
-                        enabled = enabled && index < ids.lastIndex,
-                        onClick = {
-                            val order = ids.toMutableList()
-                            order.add(index + 1, order.removeAt(index))
-                            reorder(order)
-                        },
-                        modifier = Modifier.semantics { contentDescription = "Descendre $label" },
-                    ) {
-                        Text("Descendre")
+                    for ((direction, offset) in listOf("Monter" to -1, "Descendre" to 1)) {
+                        val to = index + offset
+                        TextButton(
+                            enabled = enabled && to in ids.indices,
+                            onClick = { move(index, to) },
+                            modifier =
+                                Modifier.semantics { contentDescription = "$direction $label" },
+                        ) {
+                            Text(direction)
+                        }
                     }
                     TextButton(enabled = enabled, onClick = { remove(id) }) {
                         Text("Retirer la priorité")

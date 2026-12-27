@@ -21,8 +21,12 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import build.cairn.app.data.*
+import build.cairn.contracts.AgentInput
 import build.cairn.contracts.ListPluginPackagesInput
+import build.cairn.contracts.PluginGrantAccess
+import build.cairn.contracts.getAgentPluginGrants
 import build.cairn.contracts.listPluginPackages
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.*
 
 /** Resolve an authenticated installation page for external links. */
@@ -32,6 +36,59 @@ internal fun webPage(api: CairnApi, path: String): String =
         .encodedPath(api.installationId?.let { "/installations/${segment(it)}$path" } ?: path)
         .build()
         .toString()
+
+@Composable
+internal fun pluginAgentDisplay(
+    vm: CairnViewModel,
+    state: Workspace,
+    needed: Boolean,
+): PluginAgentDisplay {
+    if (!needed || !state.isOwner) return PluginAgentDisplay()
+    if (!state.agentsLoaded) return PluginAgentDisplay(status = "Accès des agents inconnu")
+
+    val api = vm.api
+    val revisions = state.agents.map { it.id to it.revision }
+    var display by
+        remember(api, revisions) {
+            mutableStateOf(PluginAgentDisplay(status = "Vérification des accès…"))
+        }
+    LaunchedEffect(api, revisions) {
+        val selected = mutableMapOf<String, MutableSet<String>>()
+        var unavailable = false
+        for ((agentId, _) in revisions) {
+            try {
+                val access = api.getAgentPluginGrants(AgentInput(agentId))
+                for (grant in access.grants) {
+                    if (grant.access is PluginGrantAccess.B)
+                        selected.getOrPut(grant.instanceId) { mutableSetOf() }.add(access.agentId)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                unavailable = true
+            }
+        }
+        display =
+            PluginAgentDisplay(
+                selected,
+                if (unavailable) "Certains accès sont indisponibles" else null,
+            )
+    }
+    return display
+}
+
+internal fun PluginConnection.authorizedAgentsSummary(
+    agents: List<Agent>,
+    display: PluginAgentDisplay,
+): String {
+    val names =
+        display.agentIds(this).map { id -> agents.find { it.id == id }?.name ?: "Agent supprimé" }
+    if (display.status != null)
+        return if (names.isEmpty()) display.status
+        else "Agents autorisés : ${names.joinToString(", ")} · ${display.status}"
+    return if (names.isEmpty()) "Aucun agent ne peut l’utiliser pour l’instant."
+    else "Agents autorisés : ${names.joinToString(", ")}"
+}
 
 /** One plugin: its instances, what it gives agents, and its review. */
 @Composable
@@ -62,6 +119,8 @@ fun PluginScreen(
     val entry = catalog?.packages?.find { it.id == id }
     val manifest = entry?.manifest
     val instances = catalog?.connections.orEmpty().filter { it.pluginId == id }
+    val display =
+        pluginAgentDisplay(vm, state, manifest?.agentAccess != null && instances.isNotEmpty())
     SignalPage(
         entry?.name ?: "Service",
         back,
@@ -111,6 +170,20 @@ fun PluginScreen(
                     TextButton(onClick = { reviewing = true }) { Text("Examiner") }
                 }
             }
+
+        fun start() {
+            vm.clearMessage()
+            editing =
+                PluginConnection(
+                    name = if (manifest.instances == null) manifest.name else "",
+                    accessMode = "requests",
+                    settings = JsonObject(emptyMap()),
+                    status = PluginStatus(),
+                    usage = PluginUsage(),
+                    enabled = true,
+                )
+        }
+
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -132,32 +205,11 @@ fun PluginScreen(
                     else "Ajouter une instance",
                     icon = CairnIcons.Plus,
                     height = 40.dp,
-                ) {
-                    vm.clearMessage()
-                    editing =
-                        PluginConnection(
-                            name = if (manifest.instances == null) manifest.name else "",
-                            accessMode = "requests",
-                            settings = kotlinx.serialization.json.JsonObject(emptyMap()),
-                            status = PluginStatus(),
-                            usage = PluginUsage(),
-                            enabled = true,
-                        )
-                }
+                    onClick = ::start,
+                )
         }
         if (instances.isEmpty() && entry.active != null)
-            FirstSetup(manifest, entry.resolvedSetup()) {
-                vm.clearMessage()
-                editing =
-                    PluginConnection(
-                        name = if (manifest.instances == null) manifest.name else "",
-                        accessMode = "requests",
-                        settings = kotlinx.serialization.json.JsonObject(emptyMap()),
-                        status = PluginStatus(),
-                        usage = PluginUsage(),
-                        enabled = true,
-                    )
-            }
+            FirstSetup(manifest, entry.resolvedSetup(), ::start)
         instances.forEach { connection ->
             InstanceCard(
                 vm,
@@ -165,6 +217,7 @@ fun PluginScreen(
                 manifest,
                 connection,
                 catalog?.grantsOf(connection.agentId).orEmpty(),
+                display,
                 openChat = openChat,
                 openAgents = openAgents,
                 openRules = { openRules(connection.id) },
@@ -203,6 +256,7 @@ fun PluginScreen(
                 it,
                 initial,
                 catalog?.connections.orEmpty(),
+                display = display,
                 close = { editing = null },
                 openAgents = {
                     editing = null
@@ -239,6 +293,7 @@ private fun InstanceCard(
     connection: PluginConnection,
     /** Other plugins the delegated agent is authorized on, for what it can do. */
     grants: List<String>,
+    display: PluginAgentDisplay,
     openChat: (String) -> Unit,
     openAgents: () -> Unit,
     openRules: () -> Unit,
@@ -343,13 +398,8 @@ private fun InstanceCard(
                 }
             TextButton(onClick = openRules) { Text("Règles utilisant cette instance ›") }
             if (manifest.agentAccess != null) {
-                val names =
-                    connection.agentIds.map { id ->
-                        state.agents.find { it.id == id }?.name ?: "Agent supprimé"
-                    }
                 Text(
-                    if (names.isEmpty()) "Aucun agent ne peut l’utiliser pour l’instant."
-                    else "Agents autorisés : ${names.joinToString(", ")}",
+                    connection.authorizedAgentsSummary(state.agents, display),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -419,8 +469,7 @@ private fun InstanceCard(
                         }
                     }
                 }
-            }
-            if (manifest.delegates) {
+
                 Eyebrow("Ce qu’on peut lui faire faire")
                 connection.abilities(agent, project?.name, grants).forEach { Ability(it) }
                 Eyebrow("Activité récente")
@@ -434,8 +483,7 @@ private fun InstanceCard(
                     ActivityRow(connection, item) { openChat(item.chatId) }
                 }
             }
-            if (manifest.instanceView)
-                PluginPanel(vm, state, connection.pluginId, connection.id, connection.name)
+            if (manifest.instanceView) PluginPanel(vm, state, connection.pluginId, connection.id)
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             Toggle(
                 if (manifest.delegates) "Accepter les nouveaux messages" else "Active",

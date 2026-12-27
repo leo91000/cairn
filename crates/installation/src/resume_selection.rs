@@ -41,7 +41,7 @@ pub(crate) fn validate_saved_opencode_auto_catalog(
     if has_saved_opencode_auto(run)
         && catalog.is_some_and(|catalog| opencode_auto_is_hidden(catalog, model))
     {
-        return Err(hidden_auto_error());
+        return Err(catalog_selection_error());
     }
     Ok(())
 }
@@ -52,7 +52,7 @@ fn opencode_auto_is_hidden(catalog: &Value, model: &str) -> bool {
             .is_some_and(|(entry, _)| entry["hidden"] == true)
 }
 
-fn hidden_auto_error() -> Error {
+fn catalog_selection_error() -> Error {
     Error::bad("Choose a model from this coding agent's current model catalog.")
 }
 
@@ -192,11 +192,9 @@ fn model_row<'a>(
     if text(claude_default, "resolvedModel") != model {
         return None;
     }
-    let direct_alias = rows.iter().find(|row| {
-        row["model"] != "default"
-            && row["hidden"] != true
-            && is_claude_direct_default_alias(row, model)
-    });
+    let direct_alias = rows
+        .iter()
+        .find(|row| row["hidden"] != true && is_claude_direct_default_alias(row, model));
     Some((direct_alias.unwrap_or(claude_default), None))
 }
 
@@ -218,15 +216,12 @@ fn validate_catalog(
         selection.model.clone()
     };
     if selected_name.is_empty() {
-        return Err(Error::bad(
-            "Choose a model from this coding agent's current model catalog.",
-        ));
+        return Err(catalog_selection_error());
     }
     let Some((model, route)) = model_row(catalog, provider, &selected_name) else {
         if provider == Provider::Codex
             && !selection.model.is_empty()
             && selection.model == text(saved_agent, "model")
-            && !text(saved_agent, "model").is_empty()
             && selection.reasoning == text(saved_agent, "reasoning")
             && (selection.speed == crate::models::STANDARD_SPEED
                 || selection.speed == text(saved_agent, "speed"))
@@ -236,15 +231,13 @@ fn validate_catalog(
             // already-saved tier or Standard; never infer capabilities for a new choice.
             return Ok(());
         }
-        return Err(Error::bad(
-            "Choose a model from this coding agent's current model catalog.",
-        ));
+        return Err(catalog_selection_error());
     };
     // `hidden` is picker presentation metadata, not a general authorization rule:
     // explicit provider/model routes remain pinned even when deprecated. OpenCode's
     // `auto/` parent is different: with no visible routes it cannot be routed at all.
     if provider == Provider::Opencode && opencode_auto_is_hidden(catalog, &selected_name) {
-        return Err(hidden_auto_error());
+        return Err(catalog_selection_error());
     }
     if selection.model.is_empty() && !selection.preserve_model {
         selection.model.clone_from(&selected_name);
@@ -280,6 +273,15 @@ fn validate_catalog(
 mod tests {
     use super::*;
 
+    fn test_selection(model: impl Into<String>, reasoning: &str) -> ResumeExecutionSelection {
+        ResumeExecutionSelection {
+            model: model.into(),
+            preserve_model: false,
+            reasoning: reasoning.into(),
+            speed: String::new(),
+        }
+    }
+
     #[test]
     fn omitted_resume_rejects_only_a_catalog_hidden_saved_opencode_auto_model() {
         let run = serde_json::json!({
@@ -310,12 +312,7 @@ mod tests {
 
     #[test]
     fn opencode_catalog_route_ids_keep_provider_validation_and_bounds() {
-        let mut selection = ResumeExecutionSelection {
-            model: "openrouter/model@revision+vision".into(),
-            preserve_model: false,
-            reasoning: "xhigh".into(),
-            speed: String::new(),
-        };
+        let mut selection = test_selection("openrouter/model@revision+vision", "xhigh");
         validate_shape(&selection).unwrap();
 
         let agent = serde_json::json!({
@@ -336,10 +333,6 @@ mod tests {
         });
         validate_catalog(Provider::Opencode, &Value::Null, &mut selection, &catalog).unwrap();
 
-        let mut oversized = selection.clone();
-        oversized.model = "m".repeat(121);
-        assert!(validate_shape(&oversized).is_err());
-
         let mut unlisted = selection.clone();
         unlisted.model = "openrouter/unlisted@revision+vision".into();
         assert!(validate_shape(&unlisted).is_ok());
@@ -354,12 +347,7 @@ mod tests {
 
     #[test]
     fn model_shape_limit_counts_unicode_scalar_values() {
-        let mut selection = ResumeExecutionSelection {
-            model: "m".repeat(120),
-            preserve_model: false,
-            reasoning: String::new(),
-            speed: String::new(),
-        };
+        let mut selection = test_selection("m".repeat(120), "");
         validate_shape(&selection).unwrap();
 
         selection.model = "m".repeat(121);
@@ -406,22 +394,12 @@ mod tests {
         });
 
         // Pinned unaliased [1m] default validates against `default`, not hybrid `opusplan[1m]`.
-        let mut selection = ResumeExecutionSelection {
-            model: "claude-opus-5-5[1m]".into(),
-            preserve_model: false,
-            reasoning: "high".into(),
-            speed: String::new(),
-        };
+        let mut selection = test_selection("claude-opus-5-5[1m]", "high");
         validate_catalog(Provider::Claude, &Value::Null, &mut selection, &catalog).unwrap();
         assert_eq!(selection.model, "claude-opus-5-5[1m]");
 
         // An effort only listed on `opusplan[1m]` or `opus` is rejected for `default`.
-        let mut unsupported_effort = ResumeExecutionSelection {
-            model: "claude-opus-5-5[1m]".into(),
-            preserve_model: false,
-            reasoning: "max".into(),
-            speed: String::new(),
-        };
+        let mut unsupported_effort = test_selection("claude-opus-5-5[1m]", "max");
         assert!(
             validate_catalog(
                 Provider::Claude,
@@ -433,12 +411,7 @@ mod tests {
         );
 
         // Unrelated concrete model IDs are still rejected.
-        let mut unknown = ResumeExecutionSelection {
-            model: "claude-opus-4-0[1m]".into(),
-            preserve_model: false,
-            reasoning: "high".into(),
-            speed: String::new(),
-        };
+        let mut unknown = test_selection("claude-opus-4-0[1m]", "high");
         assert!(validate_catalog(Provider::Claude, &Value::Null, &mut unknown, &catalog).is_err());
 
         // When a visible direct family alias exists for the resolvedModel, its efforts apply.
@@ -460,12 +433,7 @@ mod tests {
                 },
             ],
         });
-        let mut aliased = ResumeExecutionSelection {
-            model: "claude-opus-5-5[1m]".into(),
-            preserve_model: false,
-            reasoning: "max".into(),
-            speed: String::new(),
-        };
+        let mut aliased = test_selection("claude-opus-5-5[1m]", "max");
         validate_catalog(
             Provider::Claude,
             &Value::Null,
@@ -477,12 +445,7 @@ mod tests {
 
     #[test]
     fn empty_model_selection_resolves_the_catalog_default() {
-        let mut selection = ResumeExecutionSelection {
-            model: String::new(),
-            preserve_model: false,
-            reasoning: "high".into(),
-            speed: String::new(),
-        };
+        let mut selection = test_selection("", "high");
         let catalog = serde_json::json!({
             "models": [{
                 "model": "gpt-6-sol",
@@ -512,10 +475,8 @@ mod tests {
             }],
         });
         let mut standard = ResumeExecutionSelection {
-            model: "my-alias".into(),
-            preserve_model: false,
-            reasoning: "high".into(),
             speed: crate::models::STANDARD_SPEED.into(),
+            ..test_selection("my-alias", "high")
         };
 
         validate_catalog(Provider::Codex, &saved_agent, &mut standard, &catalog).unwrap();
@@ -553,10 +514,9 @@ mod tests {
     #[test]
     fn preserve_model_keeps_blank_codex_model_and_checks_selection_capabilities() {
         let mut selection = ResumeExecutionSelection {
-            model: String::new(),
             preserve_model: true,
-            reasoning: "high".into(),
             speed: "standard".into(),
+            ..test_selection("", "high")
         };
         let catalog = serde_json::json!({
             "models": [{
@@ -577,10 +537,8 @@ mod tests {
     fn preserve_model_rejects_nonempty_selected_or_saved_models() {
         let blank_run = serde_json::json!({ "snapshot": { "agent": { "model": "" } } });
         let mut selection = ResumeExecutionSelection {
-            model: String::new(),
             preserve_model: true,
-            reasoning: String::new(),
-            speed: String::new(),
+            ..test_selection("", "")
         };
         validate_preserved_model(&blank_run, &selection).unwrap();
 
@@ -596,12 +554,7 @@ mod tests {
 
     #[test]
     fn empty_model_selection_requires_a_catalog_default() {
-        let mut selection = ResumeExecutionSelection {
-            model: String::new(),
-            preserve_model: false,
-            reasoning: String::new(),
-            speed: String::new(),
-        };
+        let mut selection = test_selection("", "");
         let catalog = serde_json::json!({
             "models": [{
                 "model": "opencode/sonnet",
@@ -631,33 +584,18 @@ mod tests {
                 }],
             }],
         });
-        let mut inherited = ResumeExecutionSelection {
-            model: String::new(),
-            preserve_model: false,
-            reasoning: String::new(),
-            speed: String::new(),
-        };
+        let mut inherited = test_selection("", "");
         assert!(
             validate_catalog(Provider::Opencode, &Value::Null, &mut inherited, &catalog).is_err()
         );
         assert!(inherited.model.is_empty());
 
-        let mut automatic = ResumeExecutionSelection {
-            model: "auto/retired-model".into(),
-            preserve_model: false,
-            reasoning: String::new(),
-            speed: String::new(),
-        };
+        let mut automatic = test_selection("auto/retired-model", "");
         assert!(
             validate_catalog(Provider::Opencode, &Value::Null, &mut automatic, &catalog).is_err()
         );
 
-        let mut pinned = ResumeExecutionSelection {
-            model: "opencode/retired-model".into(),
-            preserve_model: false,
-            reasoning: String::new(),
-            speed: String::new(),
-        };
+        let mut pinned = test_selection("opencode/retired-model", "");
         validate_catalog(Provider::Opencode, &Value::Null, &mut pinned, &catalog).unwrap();
         assert_eq!(pinned.model, "opencode/retired-model");
 
@@ -669,12 +607,7 @@ mod tests {
                 "supportedReasoningEfforts": [],
             }],
         });
-        let mut codex = ResumeExecutionSelection {
-            model: "gpt-6-sol".into(),
-            preserve_model: false,
-            reasoning: String::new(),
-            speed: String::new(),
-        };
+        let mut codex = test_selection("gpt-6-sol", "");
         validate_catalog(Provider::Codex, &Value::Null, &mut codex, &codex_catalog).unwrap();
     }
 }

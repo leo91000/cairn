@@ -8,16 +8,21 @@ import { fillSessionStorage } from './account-draft-journey'
 import { enableChatPlan } from './chat-plan-setup'
 import { sendMessageAndWaitForSuccess } from './chat-turn-setup'
 import {
-  signIn as authenticateWorkspace,
   expect,
   expectChatReady,
   expectSingleScroll,
   initializeRepository,
+  signIn,
   isolatedWorkspaceTest as test,
   useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
-import { chooseTarget, expectTarget, showWholeFil } from './navigation'
+import {
+  chooseTarget,
+  expectTarget,
+  filList,
+  showWholeFil,
+} from './navigation'
 import { projectResumeDiagnostic, RESUME_DIAGNOSTIC_MARKER } from './resume-diagnostic'
 
 type ResumeDiagnosticWindow = Window & {
@@ -54,16 +59,7 @@ async function reportResumeDiagnostic(page: Page, requestCount: number) {
     })
   }
   catch {
-    report = projectResumeDiagnostic(requestCount, undefined)
-    try {
-      await test.info().attach('resume-diagnostic.json', {
-        body: JSON.stringify(report),
-        contentType: 'application/json',
-      })
-    }
-    catch {
-      // Keep the fixed console record as the last available diagnostic.
-    }
+    // Keep the collected stages in the console record even if the attachment fails.
   }
 
   try {
@@ -93,15 +89,17 @@ async function expectSingleResumeRequest(page: Page, requestCount: () => number)
 async function createFailedCodexQuotaChat(
   workspace: Workspace,
   agentSettings: { model: string, reasoning: string, speed: string },
+  error?: { message: string, codexErrorInfo: string },
 ) {
   const chat = await workspace.api('/api/chats', 'POST', {})
   const turnId = randomUUID()
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: turnId, text: 'Keep this Codex turn and session' })
   await expect.poll(() => workspace.service.chats.detail(chat.id).execution?.status).toBe('succeeded')
   const before = workspace.service.chats.detail(chat.id).execution!
+  const message = error?.message ?? 'Usage limit has been reached'
   workspace.service.store.updateRun(chat.id, {
     status: 'failed',
-    error: 'Usage limit has been reached',
+    error: message,
     resumeAvailable: true,
     snapshot: {
       ...before.snapshot,
@@ -113,7 +111,7 @@ async function createFailedCodexQuotaChat(
     },
   })
   workspace.service.store.put('chats', { ...workspace.service.store.get('chats', chat.id)!, paused: true })
-  workspace.service.store.event(chat.id, 'turn.failed', 'Usage limit has been reached', { type: 'turn.failed' })
+  workspace.service.store.event(chat.id, 'turn.failed', message, { type: 'turn.failed', ...(error && { error }) })
   workspace.service.store.event(chat.id, 'status', 'failed')
 
   return { chat, before, turnId }
@@ -124,8 +122,7 @@ test('expired environments retain the conversation and explain fresh resumption 
   await sendMessageAndWaitForSuccess(workspace, chat.id, 'Review the layout.')
   const expiredChat = { ...workspace.service.store.get('chats', chat.id)!, environmentExpired: true, environmentExpiredAt: Date.now() }
   workspace.service.store.put('chats', expiredChat)
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${chat.id}`)
   const divider = page.locator('.activity-conversation').getByTestId('environment-expiration')
   const composer = page.getByRole('textbox', { name: 'Message', exact: true })
   await expect(divider).toContainText('Environment expired')
@@ -174,8 +171,7 @@ test('a fork that expired before its first run retains the divider on resumption
     environmentExpiredAt: Date.now(),
   })
 
-  await page.goto(workspacePath(`/chats/${fork.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${fork.id}`)
   const divider = page.getByTestId('environment-expiration')
   await expect(divider).toContainText('Next message starts fresh with history.')
 
@@ -185,22 +181,31 @@ test('a fork that expired before its first run retains the divider on resumption
     .toHaveText(['Original request', 'Environment expired', 'Resume the fork'])
 })
 
-test('a lost message acknowledgement retries the same submission without duplicating it', async ({ page, workspace }) => {
+async function loseFirstMessageAcknowledgement(page: Page, checkSuccess: 'all' | 'first' | 'none') {
   await useRelayForHttpMocks(page)
   const attempts: { id: string, chatId: string }[] = []
-  await page.route(/\/chats\/([^/]+)\/messages$/, async (route) => {
-    if (route.request().method() !== 'POST')
+  const messagePath = /\/chats\/[^/]+\/messages$/
+  await page.route(messagePath, async (route) => {
+    const request = route.request()
+    if (request.method() !== 'POST')
       return route.continue()
-    const chatId = new URL(route.request().url()).pathname.split('/').at(-2)!
-    attempts.push({ id: route.request().postDataJSON().id, chatId })
+
+    const first = attempts.length === 0
+    const chatId = new URL(request.url()).pathname.split('/').at(-2)!
+    attempts.push({ id: request.postDataJSON().id, chatId })
+
     const response = await route.fetch()
-    expect(response.ok()).toBe(true)
-    if (attempts.length === 1)
-      return route.abort('failed')
-    return route.fulfill({ response })
+    if (checkSuccess === 'all' || (first && checkSuccess === 'first'))
+      expect(response.ok()).toBe(true)
+
+    return first ? route.abort('failed') : route.fulfill({ response })
   })
-  await page.goto(workspacePath('/chats'))
-  await authenticateWorkspace(page)
+  return { attempts, messagePath }
+}
+
+test('a lost message acknowledgement retries the same submission without duplicating it', async ({ page, workspace }) => {
+  const { attempts } = await loseFirstMessageAcknowledgement(page, 'all')
+  await signIn(page, '/chats')
   const composer = page.getByRole('textbox', { name: 'Message', exact: true })
   await composer.fill('Keep this message exactly once')
   await page.getByRole('button', { name: 'Send', exact: true }).click()
@@ -219,14 +224,8 @@ for (const stage of ['creation', 'upload', 'message', 'message error'] as const)
   test(`fresh conversation ignores a late ${stage} response`, async ({ page, workspace }) => {
     await useRelayForHttpMocks(page)
     const pattern = stage === 'creation' ? /\/chats$/ : stage === 'upload' ? /\/chats\/[^/]+\/attachments\// : /\/chats\/[^/]+\/messages$/
-    let release = () => {}
-    const gate = new Promise<void>((resolve) => {
-      release = resolve
-    })
-    let enter = () => {}
-    const entered = new Promise<void>((resolve) => {
-      enter = resolve
-    })
+    const { promise: gate, resolve: release } = Promise.withResolvers<void>()
+    const { promise: entered, resolve: enter } = Promise.withResolvers<void>()
     let held = false
     let oldChatId = ''
     const submitted: string[] = []
@@ -249,8 +248,7 @@ for (const stage of ['creation', 'upload', 'message', 'message error'] as const)
     })
     const completed = page.waitForResponse(response => pattern.test(response.url()) && ['POST', 'PUT'].includes(response.request().method()))
     try {
-      await page.goto(workspacePath('/chats'))
-      await authenticateWorkspace(page)
+      await signIn(page, '/chats')
       const composer = page.getByRole('textbox', { name: 'Message', exact: true })
       await composer.fill('The first request is still in flight')
       if (stage === 'upload')
@@ -298,22 +296,10 @@ test('a completed turn keeps server timings without a conversation subscriber', 
 
 test('a previous send cannot release a newer conversation submission', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
-  let releaseOld = () => {}
-  const oldGate = new Promise<void>((resolve) => {
-    releaseOld = resolve
-  })
-  let releaseNew = () => {}
-  const newGate = new Promise<void>((resolve) => {
-    releaseNew = resolve
-  })
-  let oldEntered = () => {}
-  const oldReady = new Promise<void>((resolve) => {
-    oldEntered = resolve
-  })
-  let newEntered = () => {}
-  const newReady = new Promise<void>((resolve) => {
-    newEntered = resolve
-  })
+  const { promise: oldGate, resolve: releaseOld } = Promise.withResolvers<void>()
+  const { promise: newGate, resolve: releaseNew } = Promise.withResolvers<void>()
+  const { promise: oldReady, resolve: oldEntered } = Promise.withResolvers<void>()
+  const { promise: newReady, resolve: newEntered } = Promise.withResolvers<void>()
   const targets: string[] = []
   await page.route(/\/chats\/[^/]+\/messages$/, async (route) => {
     if (route.request().method() !== 'POST')
@@ -334,8 +320,7 @@ test('a previous send cannot release a newer conversation submission', async ({ 
     return route.fulfill({ response })
   })
   try {
-    await page.goto(workspacePath('/chats'))
-    await authenticateWorkspace(page)
+    await signIn(page, '/chats')
     const composer = page.getByRole('textbox', { name: 'Message', exact: true })
     await composer.fill('The previous request is still pending')
     await page.getByRole('button', { name: 'Send', exact: true }).click()
@@ -365,26 +350,8 @@ test('a previous send cannot release a newer conversation submission', async ({ 
 
 for (const entry of ['command', 'workspace link', 'search draft'] as const) {
   test(`new conversation through ${entry} clears an uncertain submission with identical content`, async ({ page, workspace }) => {
-    await useRelayForHttpMocks(page)
-    const attempts: { id: string, chatId: string }[] = []
-    const messagePath = /\/chats\/[^/]+\/messages$/
-    await page.route(messagePath, async (route) => {
-      if (route.request().method() !== 'POST')
-        return route.continue()
-      attempts.push({
-        id: route.request().postDataJSON().id,
-        chatId: new URL(route.request().url()).pathname.split('/').at(-2)!,
-      })
-      const response = await route.fetch()
-      if (attempts.length === 1) {
-        expect(response.ok()).toBe(true)
-        return route.abort('failed')
-      }
-
-      return route.fulfill({ response })
-    })
-    await page.goto(workspacePath('/chats'))
-    await authenticateWorkspace(page)
+    const { attempts, messagePath } = await loseFirstMessageAcknowledgement(page, 'first')
+    await signIn(page, '/chats')
     const composer = page.getByRole('textbox', { name: 'Message', exact: true })
     await composer.fill('Same content, separate conversation')
     const lostAcknowledgement = page.waitForEvent('requestfailed', request => request.method() === 'POST' && messagePath.test(request.url()))
@@ -447,8 +414,7 @@ test('home is ready for new work while a message still leaves another conversati
     await route.continue()
   })
   try {
-    await page.goto(workspacePath(`/chats/${chat.id}`))
-    await authenticateWorkspace(page)
+    await signIn(page, `/chats/${chat.id}`)
     const composer = page.getByRole('textbox', { name: 'Message', exact: true })
     await composer.fill('Slow to leave')
     await page.getByRole('button', { name: 'Send', exact: true }).click()
@@ -468,18 +434,8 @@ test('home is ready for new work while a message still leaves another conversati
 for (const change of ['a new conversation', 'another agent'] as const) {
   test(`${change} from the home page leaves an uncertain first message behind`, async ({ page, workspace }) => {
     const ops = workspace.service.agent({ name: 'Apart' })
-    await useRelayForHttpMocks(page)
-    const chats: string[] = []
-    const messagePath = /\/chats\/[^/]+\/messages$/
-    await page.route(messagePath, async (route) => {
-      if (route.request().method() !== 'POST')
-        return route.continue()
-      chats.push(new URL(route.request().url()).pathname.split('/').at(-2)!)
-      const response = await route.fetch()
-      return chats.length === 1 ? route.abort('failed') : route.fulfill({ response })
-    })
-    await page.goto(workspacePath('/'))
-    await authenticateWorkspace(page)
+    const { attempts } = await loseFirstMessageAcknowledgement(page, 'none')
+    await signIn(page, '/')
     const composer = page.getByRole('textbox', { name: 'Message', exact: true })
     await composer.fill('Uncertain first message')
     await page.getByLabel('Attach files', { exact: true }).setInputFiles({ name: 'notes.txt', mimeType: 'text/plain', buffer: Buffer.from('notes') })
@@ -506,6 +462,7 @@ for (const change of ['a new conversation', 'another agent'] as const) {
 
     await page.getByRole('button', { name: 'Send', exact: true }).click()
     await expect(page).toHaveURL(/\/chats\/[a-z]+-[a-z]+-[a-f0-9]{8}$/)
+    const chats = attempts.map(attempt => attempt.chatId)
     expect(chats).toHaveLength(2)
     expect(chats[1]).not.toBe(chats[0])
     if (change === 'another agent') {
@@ -519,8 +476,7 @@ for (const change of ['a new conversation', 'another agent'] as const) {
 test('workspace search keeps pointer cancellation and keyboard selection after a live update', async ({ page, workspace }) => {
   const decoy = await workspace.api('/api/chats', 'POST', {})
   await workspace.api(`/api/chats/${decoy.id}`, 'PUT', { title: 'Pointer cancellation decoy', revision: decoy.revision })
-  await page.goto(workspacePath('/chats'))
-  await authenticateWorkspace(page)
+  await signIn(page, '/chats')
   const composer = page.getByRole('textbox', { name: 'Message', exact: true })
   await composer.fill('Keep this draft until I choose')
   await showWholeFil(page)
@@ -553,8 +509,7 @@ test('new conversation on the same route clears the abandoned attempt’s error'
   await page.route(/\/chats\/[^/]+\/messages$/, route => route.request().method() === 'POST'
     ? route.fulfill({ status: 503, json: { error: 'Simulated send failure' } })
     : route.continue())
-  await page.goto(workspacePath('/chats'))
-  await authenticateWorkspace(page)
+  await signIn(page, '/chats')
   const composer = page.getByRole('textbox', { name: 'Message', exact: true })
   await composer.fill('Refused first message')
   await page.getByRole('button', { name: 'Send', exact: true }).click()
@@ -577,8 +532,7 @@ test('a message sent again into the turn its first try started is not repeated',
     const response = await route.fetch()
     await (sent.length === 1 ? route.fulfill({ status: 502, json: { error: 'Lost' } }) : route.fulfill({ response }))
   })
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${chat.id}`)
   const composer = page.getByRole('textbox', { name: 'Message', exact: true })
   const text = 'Review the navigation. fixture:chat-hang'
   await composer.fill(text)
@@ -596,6 +550,87 @@ test('a message sent again into the turn its first try started is not repeated',
   await expect(page.locator('.activity-message').filter({ hasText: text })).toHaveCount(1)
 })
 
+for (const outcome of ['success', 'failure'] as const) {
+  test(`a late goal update ${outcome} leaves the next conversation alone`, async ({ page, workspace }) => {
+    await useRelayForHttpMocks(page)
+    const first = await workspace.api('/api/chats', 'POST', {})
+    const second = await workspace.api('/api/chats', 'POST', {})
+    await sendMessageAndWaitForSuccess(workspace, second.id, 'Another conversation')
+    await workspace.api(`/api/chats/${first.id}/pause`, 'POST', { paused: true })
+    await workspace.api(`/api/chats/${first.id}/messages`, 'POST', { id: randomUUID(), text: 'Review the work', goal: true })
+
+    const path = `**/chats/${first.id}/goal`
+    const entered = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    await page.route(path, async (route) => {
+      entered.resolve()
+      await release.promise
+      if (outcome === 'failure')
+        return route.fulfill({ status: 503, json: { error: 'Late goal error' } })
+      return route.fulfill({ json: first })
+    })
+
+    try {
+      await page.goto(workspacePath(`/chats/${first.slug}`))
+      await signIn(page)
+      await expect(page.getByTestId('goal-bar')).toBeVisible()
+      await showWholeFil(page)
+      const composer = page.getByRole('textbox', { name: 'Message', exact: true })
+      const send = page.locator('.chat-composer button[type=submit]')
+      await composer.fill('/goal pause')
+      const completed = page.waitForResponse(path)
+      await send.click()
+      await entered.promise
+      await filList(page).locator(`[data-fil-key="chat:${second.id}"]`).click()
+      await expect(page).toHaveURL(workspacePath(`/chats/${second.slug}`))
+      await expect(composer).toHaveValue('')
+      await composer.fill('/goal pause')
+      await expect(send).toBeEnabled()
+      release.resolve()
+      await (await completed).finished()
+      await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))))
+      await expect(composer).toHaveValue('/goal pause')
+      await expect(page.getByText('Late goal error', { exact: true })).toHaveCount(0)
+    }
+    finally {
+      release.resolve()
+    }
+  })
+}
+
+test('switching queued edits preserves unsaved text and attachments', async ({ page, workspace }) => {
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  await workspace.api(`/api/chats/${chat.id}/pause`, 'POST', { paused: true })
+  for (const text of ['First message', 'Second message'])
+    await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text })
+  await page.goto(workspacePath(`/chats/${chat.slug}`))
+  await signIn(page)
+
+  const edit = async (text: string) => {
+    await page.getByRole('button', { name: `Queued message options: ${text}` }).click()
+    await page.getByRole('dialog', { name: 'Queued message' }).getByRole('button', { name: 'Edit', exact: true }).click()
+  }
+
+  await page.getByRole('button', { name: '+ 1 other message', exact: true }).click()
+  await edit('First message')
+  const composer = page.getByRole('textbox', { name: 'Message', exact: true })
+  await composer.fill('Unsaved words')
+  await edit('Second message')
+  await expect(composer).toHaveValue('Unsaved words')
+  await composer.fill('First message')
+  await page.getByLabel('Attach files', { exact: true }).setInputFiles({ name: 'notes.txt', mimeType: 'text/plain', buffer: Buffer.from('keep') })
+  await edit('Second message')
+  await expect(page.getByRole('button', { name: 'Remove notes.txt' })).toBeVisible()
+  await expect(composer).toHaveValue('First message')
+
+  const dismiss = page.getByRole('button', { name: 'Dismiss error' })
+  await dismiss.click()
+  const current = await workspace.api(`/api/chats/${chat.id}`)
+  await workspace.api(`/api/chats/${chat.id}`, 'PUT', { revision: current.revision, title: 'Renamed elsewhere' })
+  await expect(page.locator('.chat-header').getByRole('heading', { name: 'Renamed elsewhere' })).toBeVisible()
+  await expect(dismiss).toHaveCount(0)
+})
+
 test('identical queued-message edits keep retry identity scoped to the edited message', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   const chat = await workspace.api('/api/chats', 'POST', {})
@@ -611,8 +646,7 @@ test('identical queued-message edits keep retry identity scoped to the edited me
     attempts.push({ id: route.request().postDataJSON().id, target: new URL(route.request().url()).pathname.split('/').at(-1)! })
     return route.fulfill({ status: 503, json: { error: 'Simulated edit failure' } })
   })
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${chat.id}`)
   const save = page.getByRole('button', { name: 'Save', exact: true })
   await page.getByRole('button', { name: /^Queued message options/ }).first().click()
   await page.getByRole('dialog', { name: 'Queued message' }).getByRole('button', { name: 'Edit', exact: true }).click()
@@ -648,8 +682,7 @@ test('a transient agent error shows a retry countdown and resumes without user i
   workspace.service.store.event(chat.id, 'turn.waiting', '', {
     tasks: [{ id: 'old-build', description: 'Earlier background build' }],
   })
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${chat.id}`)
   const notice = page.getByTestId('recovery-notice')
   await expect(notice).toBeVisible()
   // The failed attempt shows one card, marked as a temporary error Cairn retries itself.
@@ -687,8 +720,7 @@ test('cancelling automatic recovery pauses the conversation and preserves its wo
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.retry?.attempt).toBe(1)
   const waiting = (await workspace.api(`/api/chats/${chat.id}`)).execution
   workspace.service.store.updateRun(chat.id, { retry: { ...waiting.retry, nextAttemptAt: Date.now() + 60_000 } })
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${chat.id}`)
   const notice = page.getByTestId('recovery-notice')
   await expect(notice.getByText('Retry 1 of 5')).toBeVisible()
   await notice.getByText('What happened').click()
@@ -718,8 +750,7 @@ test('stopping a chat during native cleanup keeps the later message queued', asy
   const closing = workspace.service.chats.detail(chat.id).execution
   expect(closing?.executionBackend).toBe('firecracker')
   expect(closing?.nativeCleanupPending).toBe(true)
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${chat.id}`)
   await expect(page.getByRole('button', { name: 'Stop response' })).toBeVisible()
   const following = randomUUID()
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: following, text: 'Keep this for the next turn' })
@@ -740,8 +771,7 @@ test('native Codex reconnect notices remain visible until work continues', async
     text: 'fixture:codex-reconnect fixture:chat-hang',
   })
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status).toBe('running')
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${chat.id}`)
   for (const width of [1280, 390]) {
     await page.setViewportSize({ width, height: 844 })
     await expect(page.getByText('Connection interrupted', { exact: true })).toBeVisible()
@@ -767,14 +797,12 @@ test('queued Claude conversation explains the missing account and continues afte
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Keep this request while connecting', provider: 'claude' })
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.accountRequired).toBe('claude')
   expect((await workspace.api(`/api/chats/${chat.id}`)).execution.accountWaitReason).toBe('Connect a Claude Code account in Connections before running this agent.')
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${chat.id}`)
   await page.setViewportSize({ width: 390, height: 844 })
   const conversation = page.getByRole('region', { name: 'Chat workspace', exact: true })
   await expect(conversation.getByText('Claude Code account needed', { exact: true })).toBeVisible({ timeout: 30000 })
   await expect(page.getByText('Waiting for a Claude Code account', { exact: true })).toBeVisible()
-  await expect(page.getByText('Your agent is working…', { exact: true })).toHaveCount(0)
-  await expect(page.getByText('Starting agent…', { exact: true })).toHaveCount(0)
+  await expect(conversation.locator('.agent-working')).toHaveCount(0)
   await page.getByRole('link', { name: 'Open Connections', exact: true }).click()
   await expect(page).toHaveURL(workspacePath('/connections'))
   await page.getByRole('button', { name: 'Add Claude Code account', exact: true }).click()
@@ -790,72 +818,59 @@ test('queued Claude conversation explains the missing account and continues afte
   await expect(page.locator('.activity-message').getByText('Keep this request while connecting', { exact: true })).toHaveCount(1)
 })
 
-test('same-provider quota resume submits the saved turn with the picker-applied speed', async ({ page, workspace }) => {
-  await useRelayForHttpMocks(page)
-  const chat = await workspace.api('/api/chats', 'POST', {})
-  const turnId = randomUUID()
-  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: turnId, text: 'Keep this Codex turn and session' })
-  await expect.poll(() => workspace.service.chats.detail(chat.id).execution?.status).toBe('succeeded')
-  const before = workspace.service.chats.detail(chat.id).execution!
-  const savedAgent = before.snapshot.agent
-  const message = 'Your workspace is out of credits. Ask your workspace owner to refill in order to continue.'
-  workspace.service.store.updateRun(chat.id, {
-    status: 'failed',
-    error: message,
-    resumeAvailable: true,
-    snapshot: {
-      ...before.snapshot,
-      agent: {
-        ...savedAgent,
-        provider: 'codex',
-        model: 'fixture-fast',
-        reasoning: 'low',
-        speed: 'priority',
-      },
-    },
-  })
-  workspace.service.store.put('chats', { ...workspace.service.store.get('chats', chat.id)!, paused: true })
-  workspace.service.store.event(chat.id, 'turn.failed', message, { type: 'turn.failed', error: { message, codexErrorInfo: 'usageLimitExceeded' } })
-  workspace.service.store.event(chat.id, 'status', 'failed')
+async function mockCodexModels(page: Page, fastEfforts: string[], deepEfforts?: string[]) {
+  const efforts = (values: string[]) => values.map(reasoningEffort => ({ reasoningEffort, description: '' }))
+  const models = [{
+    model: 'fixture-fast',
+    displayName: 'Quick coder',
+    description: 'Fast everyday coding',
+    hidden: false,
+    isDefault: true,
+    defaultReasoningEffort: 'low',
+    supportedReasoningEfforts: efforts(fastEfforts),
+    routes: [],
+    serviceTiers: [{ id: 'priority', name: 'Priority' }],
+    defaultServiceTier: null,
+    resolvedModel: null,
+  }]
+  if (deepEfforts) {
+    models.push({
+      model: 'fixture-deep',
+      displayName: 'Deep thinker',
+      description: 'Complex investigations',
+      hidden: false,
+      isDefault: false,
+      defaultReasoningEffort: 'high',
+      supportedReasoningEfforts: efforts(deepEfforts),
+      routes: [],
+      serviceTiers: [],
+      defaultServiceTier: null,
+      resolvedModel: null,
+    })
+  }
 
   await page.route('**/codex/models', route => route.fulfill({
     json: {
-      models: [
-        {
-          model: 'fixture-fast',
-          displayName: 'Quick coder',
-          description: 'Fast everyday coding',
-          hidden: false,
-          isDefault: true,
-          defaultReasoningEffort: 'low',
-          supportedReasoningEfforts: [{ reasoningEffort: 'low', description: '' }],
-          routes: [],
-          serviceTiers: [{ id: 'priority', name: 'Priority' }],
-          defaultServiceTier: null,
-          resolvedModel: null,
-        },
-        {
-          model: 'fixture-deep',
-          displayName: 'Deep thinker',
-          description: 'Complex investigations',
-          hidden: false,
-          isDefault: false,
-          defaultReasoningEffort: 'high',
-          supportedReasoningEfforts: [
-            { reasoningEffort: 'high', description: '' },
-            { reasoningEffort: 'ultra', description: '' },
-          ],
-          routes: [],
-          serviceTiers: [],
-          defaultServiceTier: null,
-          resolvedModel: null,
-        },
-      ],
+      models,
       checkedAt: Date.now(),
       stale: false,
       error: '',
     },
   }))
+}
+
+test('same-provider quota resume submits the saved turn with the picker-applied speed', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  const { chat, turnId, before } = await createFailedCodexQuotaChat(workspace, {
+    model: 'fixture-fast',
+    reasoning: 'low',
+    speed: 'priority',
+  }, {
+    message: 'Your workspace is out of credits. Ask your workspace owner to refill in order to continue.',
+    codexErrorInfo: 'usageLimitExceeded',
+  })
+
+  await mockCodexModels(page, ['low'], ['high', 'ultra'])
   const resumeRequests: Record<string, unknown>[] = []
   await installResumeDiagnosticProbe(page)
   await page.route(`**/chats/${chat.id}/resume`, async (route) => {
@@ -864,8 +879,7 @@ test('same-provider quota resume submits the saved turn with the picker-applied 
     await route.fulfill({ json: { ...before, status: 'queued', resumeAvailable: false } })
   })
 
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${chat.id}`)
   const card = page.getByRole('status', { name: 'Coding agent quota reached' })
   await expect(card).toBeVisible()
   await expect(card).toContainText('Resume with another Codex account if one is available.')
@@ -903,6 +917,7 @@ test('same-provider quota resume retries a prelaunch turn without selection', as
   await useRelayForHttpMocks(page)
 
   const requests: Record<string, unknown>[] = []
+  await installResumeDiagnosticProbe(page)
   await page.route(`**/chats/${failed.chat.id}/resume`, async (route) => {
     requests.push(route.request().postDataJSON())
     await route.fulfill({ json: { ...failed.before, status: 'queued', resumeAvailable: false } })
@@ -911,8 +926,7 @@ test('same-provider quota resume retries a prelaunch turn without selection', as
     await route.fulfill({ json: { paused: false } })
   })
 
-  await page.goto(workspacePath(`/chats/${failed.chat.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${failed.chat.id}`)
   const card = page.getByRole('status', { name: 'Coding agent quota reached' })
   await expect(card).toBeVisible()
   await card.getByRole('button', { name: 'Resume conversation', exact: true }).click()
@@ -942,31 +956,8 @@ test('same-provider quota resume preserves an inherited blank model', async ({ p
     speed: '',
   })
   await useRelayForHttpMocks(page)
-  await page.route('**/codex/models', route => route.fulfill({
-    json: {
-      models: [
-        {
-          model: 'fixture-fast',
-          displayName: 'Quick coder',
-          description: 'Fast everyday coding',
-          hidden: false,
-          isDefault: true,
-          defaultReasoningEffort: 'low',
-          supportedReasoningEfforts: [
-            { reasoningEffort: 'low', description: '' },
-            { reasoningEffort: 'high', description: '' },
-          ],
-          routes: [],
-          serviceTiers: [{ id: 'priority', name: 'Priority' }],
-          defaultServiceTier: null,
-          resolvedModel: null,
-        },
-      ],
-      checkedAt: Date.now(),
-      stale: false,
-      error: '',
-    },
-  }))
+  await installResumeDiagnosticProbe(page)
+  await mockCodexModels(page, ['low', 'high'])
 
   const requests = new Map<string, Record<string, unknown>[]>()
   for (const saved of [unchanged, speedOnly, reasoningOnly]) {
@@ -978,16 +969,14 @@ test('same-provider quota resume preserves an inherited blank model', async ({ p
     })
   }
 
-  await page.goto(workspacePath(`/chats/${unchanged.chat.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${unchanged.chat.id}`)
   const unchangedCard = page.getByRole('status', { name: 'Coding agent quota reached' })
   await expect(unchangedCard).toBeVisible()
   await unchangedCard.getByRole('button', { name: 'Resume conversation', exact: true }).click()
   await expectSingleResumeRequest(page, () => requests.get(unchanged.chat.id)!.length)
   expect(requests.get(unchanged.chat.id)![0]).not.toHaveProperty('selection')
 
-  await page.goto(workspacePath(`/chats/${speedOnly.chat.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${speedOnly.chat.id}`)
   const speedCard = page.getByRole('status', { name: 'Coding agent quota reached' })
   await expect(speedCard).toBeVisible()
   await page.getByRole('button', { name: /^Agent, model, reasoning and speed/ }).click()
@@ -1013,8 +1002,7 @@ test('same-provider quota resume preserves an inherited blank model', async ({ p
     },
   })
 
-  await page.goto(workspacePath(`/chats/${reasoningOnly.chat.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${reasoningOnly.chat.id}`)
   const reasoningCard = page.getByRole('status', { name: 'Coding agent quota reached' })
   await expect(reasoningCard).toBeVisible()
   await page.getByRole('button', { name: /^Agent, model, reasoning and speed/ }).click()
@@ -1045,47 +1033,7 @@ async function openQuotaResume(page: Page, workspace: Workspace, reasoning: stri
     reasoning,
     speed,
   })
-  await page.route('**/codex/models', route => route.fulfill({
-    json: {
-      models: [
-        {
-          model: 'fixture-fast',
-          displayName: 'Quick coder',
-          description: 'Fast everyday coding',
-          hidden: false,
-          isDefault: true,
-          defaultReasoningEffort: 'low',
-          supportedReasoningEfforts: [
-            { reasoningEffort: 'low', description: '' },
-            { reasoningEffort: 'high', description: '' },
-          ],
-          routes: [],
-          serviceTiers: [{ id: 'priority', name: 'Priority' }],
-          defaultServiceTier: null,
-          resolvedModel: null,
-        },
-        {
-          model: 'fixture-deep',
-          displayName: 'Deep thinker',
-          description: 'Complex investigations',
-          hidden: false,
-          isDefault: false,
-          defaultReasoningEffort: 'high',
-          supportedReasoningEfforts: [
-            { reasoningEffort: 'low', description: '' },
-            { reasoningEffort: 'high', description: '' },
-          ],
-          routes: [],
-          serviceTiers: [],
-          defaultServiceTier: null,
-          resolvedModel: null,
-        },
-      ],
-      checkedAt: Date.now(),
-      stale: false,
-      error: '',
-    },
-  }))
+  await mockCodexModels(page, ['low', 'high'], ['low', 'high'])
   const requests: Record<string, unknown>[] = []
   await installResumeDiagnosticProbe(page)
   await page.route(`**/chats/${chat.id}/resume`, async (route) => {
@@ -1093,8 +1041,7 @@ async function openQuotaResume(page: Page, workspace: Workspace, reasoning: stri
     await route.fulfill({ json: { ...before, status: 'queued', resumeAvailable: false } })
   })
 
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${chat.id}`)
   const card = page.getByRole('status', { name: 'Coding agent quota reached' })
   await expect(card).toBeVisible()
   const picker = page.getByRole('button', { name: /^Agent, model, reasoning and speed/ })
@@ -1199,8 +1146,7 @@ test('starts project chats, steers, edits the queue and preserves a compact mobi
   // This long journey nears 30 seconds in WebKit on a slow runner.
   test.setTimeout(60000)
   initializeRepository(workspace.projectPath)
-  await page.goto(workspacePath('/projects'))
-  await authenticateWorkspace(page)
+  await signIn(page, '/projects')
   await page.getByRole('link', { name: 'New task in Design system', exact: true }).click()
   await expectTarget(page, 'Agent', 'Main agent')
   await expectTarget(page, 'Project', 'Design system')
@@ -1266,8 +1212,7 @@ test('starts project chats, steers, edits the queue and preserves a compact mobi
 test('undoing an edit while Send is in flight leaves the composer empty after reload', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   const chat = await workspace.api('/api/chats', 'POST', { agentId: MAIN_AGENT_ID })
-  await page.goto(workspacePath(`/chats/${chat.slug}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${chat.slug}`)
   const composer = page.getByRole('textbox', { name: 'Message', exact: true })
   const text = 'Do not restore these sent words'
   await composer.fill(text)
@@ -1304,8 +1249,7 @@ test('undoing an edit while Send is in flight leaves the composer empty after re
 test('sending with full session storage preserves the empty Plan composer on reload', async ({ page, workspace }) => {
   await enableChatPlan(workspace.api)
   const chat = await workspace.api('/api/chats', 'POST', { agentId: MAIN_AGENT_ID })
-  await page.goto(workspacePath(`/chats/${chat.slug}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${chat.slug}`)
   const composer = page.getByRole('textbox', { name: 'Message', exact: true })
   const plan = page.getByRole('button', { name: 'Plan first', exact: true })
   await expect(plan).toBeEnabled()

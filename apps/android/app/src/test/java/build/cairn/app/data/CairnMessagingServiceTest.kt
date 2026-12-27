@@ -77,7 +77,9 @@ class CairnMessagingServiceTest {
     fun `a message delivered twice is one notification`() {
         repeat(2) { receive("chatId" to "chat", "questionId" to "one") }
         receive("chatId" to "chat", "questionId" to "two")
-        assertEquals(setOf("one", "two"), queued().map { it["questionId"] }.toSet())
+        val questions = queued().map { it["questionId"] }
+        assertEquals(2, questions.size)
+        assertEquals(setOf("one", "two"), questions.toSet())
         assertEquals(emptyList<Any>(), queued())
     }
 }

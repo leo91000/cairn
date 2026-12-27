@@ -1,4 +1,6 @@
+import type { Page, TestInfo } from '@playwright/test'
 import type { CodingAgentAccounts } from '../../packages/contracts/generated/typescript/CodingAgentAccounts'
+import { Buffer } from 'node:buffer'
 import { randomUUID } from 'node:crypto'
 import {
   createAgent,
@@ -40,27 +42,38 @@ test.afterEach(async ({ workspace }) => {
     await workspace.api(`/api/accounts/${id}`, 'DELETE')
 })
 
-test('Antigravity connects a Gemini API key, selects a model and runs a conversation', async ({ page, workspace }, testInfo) => {
-  test.setTimeout(120000)
-  initializeRepository(workspace.projectPath)
-  const errors: string[] = []
-  page.on('pageerror', error => errors.push(error.message))
+async function openAntigravityAccount(page: Page) {
   await page.goto(workspacePath('/connections'))
   await signIn(page)
   await page.getByRole('button', { name: 'Add account', exact: true }).click()
   const dialog = page.getByRole('dialog', { name: 'Add an account' })
   await dialog.getByRole('radio', { name: /Antigravity/ }).click()
-  await dialog.getByLabel('Name', { exact: true }).fill('Gemini key')
+  return { dialog, name: dialog.getByLabel('Name', { exact: true }) }
+}
+
+async function captureAntigravity(page: Page, testInfo: TestInfo, view: 'connect' | 'models' | 'conversation' | 'terms') {
+  for (const [width, colorScheme] of [[1440, 'light'], [390, 'dark']] as const) {
+    await page.setViewportSize({ width, height: 900 })
+    await page.emulateMedia({ colorScheme })
+    if (view === 'conversation')
+      await expectSingleScroll(page)
+    await page.screenshot({ path: testInfo.outputPath(`antigravity-${view}-${width}.png`), animations: 'disabled' })
+  }
+}
+
+test('Antigravity connects a Gemini API key, selects a model and runs a conversation', async ({ page, workspace }, testInfo) => {
+  test.setTimeout(120000)
+  initializeRepository(workspace.projectPath)
+  const errors: string[] = []
+  page.on('pageerror', error => errors.push(error.message))
+  const { dialog, name } = await openAntigravityAccount(page)
+  await name.fill('Gemini key')
   const connection = dialog.getByRole('radiogroup', { name: 'Connection' })
   await connection.getByRole('radio', { name: /^Gemini API key/ }).click()
   await expect(connection.getByRole('radio', { name: /^Gemini API key/ })).toHaveAttribute('aria-checked', 'true')
   await expect(dialog.getByRole('button', { name: 'Save API key' })).toBeDisabled()
   await dialog.getByLabel('API key', { exact: true }).fill('synthetic-browser-gemini-key')
-  for (const [width, colorScheme] of [[1440, 'light'], [390, 'dark']] as const) {
-    await page.setViewportSize({ width, height: 900 })
-    await page.emulateMedia({ colorScheme })
-    await page.screenshot({ path: testInfo.outputPath(`antigravity-connect-${width}.png`), animations: 'disabled' })
-  }
+  await captureAntigravity(page, testInfo, 'connect')
 
   await dialog.getByRole('button', { name: 'Save API key' }).click()
   await expect(dialog).toHaveCount(0)
@@ -101,11 +114,7 @@ test('Antigravity connects a Gemini API key, selects a model and runs a conversa
   await expect(reasoning.getByRole('radio')).toHaveText(['Low', 'High', 'Extra high'])
   await expect(reasoning.getByRole('radio', { name: 'High', exact: true })).toHaveAttribute('aria-checked', 'true')
   await reasoning.getByRole('radio', { name: 'Extra high', exact: true }).click()
-  for (const [width, colorScheme] of [[1440, 'light'], [390, 'dark']] as const) {
-    await page.setViewportSize({ width, height: 900 })
-    await page.emulateMedia({ colorScheme })
-    await page.screenshot({ path: testInfo.outputPath(`antigravity-models-${width}.png`), animations: 'disabled' })
-  }
+  await captureAntigravity(page, testInfo, 'models')
 
   await menu.getByRole('button', { name: 'Close', exact: true }).click()
   await createAgent(page)
@@ -123,15 +132,11 @@ test('Antigravity connects a Gemini API key, selects a model and runs a conversa
     return execution?.status
   }, { timeout: 30000 }).toBe('succeeded')
   await expect(page.getByText(/I prepared a compact status panel\. You asked: "Prepare a compact workspace status panel\."/).last()).toBeVisible()
-  for (const [width, colorScheme] of [[1440, 'light'], [390, 'dark']] as const) {
-    await page.setViewportSize({ width, height: 900 })
-    await page.emulateMedia({ colorScheme })
-    await expectSingleScroll(page)
-    await page.screenshot({ path: testInfo.outputPath(`antigravity-conversation-${width}.png`), animations: 'disabled' })
-  }
+  await captureAntigravity(page, testInfo, 'conversation')
 
   // The next message resumes the same native conversation.
   const previous = await workspace.api(`/api/chats/${slug}`)
+  expect(previous.execution.sessionId).toMatch(/\S/)
   await waitForAccount()
   await page.getByRole('textbox', { name: 'Message', exact: true }).fill('Now add the project status.')
   await page.getByRole('button', { name: 'Send', exact: true }).click()
@@ -185,22 +190,14 @@ test('Antigravity notes Google’s terms and signs in with a Google account dire
   test.setTimeout(90000)
   const errors: string[] = []
   page.on('pageerror', error => errors.push(error.message))
-  await page.goto(workspacePath('/connections'))
-  await signIn(page)
-  await page.getByRole('button', { name: 'Add account', exact: true }).click()
-  const dialog = page.getByRole('dialog', { name: 'Add an account' })
-  await dialog.getByRole('radio', { name: /Antigravity/ }).click()
-  await dialog.getByLabel('Name', { exact: true }).fill('Personal Google')
+  const { dialog, name } = await openAntigravityAccount(page)
+  await name.fill('Personal Google')
   await dialog.getByRole('radiogroup', { name: 'Connection' }).getByRole('radio', { name: /^Google account/ }).click()
   await expect(dialog.getByText(termsNotice, { exact: true })).toBeVisible()
   await expect(dialog.getByRole('checkbox')).toHaveCount(0)
   const start = dialog.getByRole('button', { name: /Continue to sign-in/ })
   await expect(start).toBeEnabled()
-  for (const [width, colorScheme] of [[1440, 'light'], [390, 'dark']] as const) {
-    await page.setViewportSize({ width, height: 900 })
-    await page.emulateMedia({ colorScheme })
-    await page.screenshot({ path: testInfo.outputPath(`antigravity-terms-${width}.png`), animations: 'disabled' })
-  }
+  await captureAntigravity(page, testInfo, 'terms')
 
   // Nothing starts before the owner continues.
   expect((await workspace.api('/api/accounts')).signIn ?? null).toBeNull()
@@ -268,12 +265,8 @@ test('Antigravity notes Google’s terms and signs in with a Google account dire
 
 test('Antigravity composes Google Cloud credentials with their project and region', async ({ page, workspace }) => {
   test.setTimeout(90000)
-  await page.goto(workspacePath('/connections'))
-  await signIn(page)
-  await page.getByRole('button', { name: 'Add account', exact: true }).click()
-  const dialog = page.getByRole('dialog', { name: 'Add an account' })
-  await dialog.getByRole('radio', { name: /Antigravity/ }).click()
-  await dialog.getByLabel('Name', { exact: true }).fill('Vertex project')
+  const { dialog, name } = await openAntigravityAccount(page)
+  await name.fill('Vertex project')
   await dialog.getByRole('radiogroup', { name: 'Connection' }).getByRole('radio', { name: /^Google Cloud credentials/ }).click()
   const save = dialog.getByRole('button', { name: 'Save credentials' })
   await expect(save).toBeDisabled()
@@ -283,7 +276,28 @@ test('Antigravity composes Google Cloud credentials with their project and regio
     private_key: '-----BEGIN PRIVATE KEY-----\nsynthetic-browser-private-key\n-----END PRIVATE KEY-----\n',
     client_email: 'agent@synthetic-browser-project.iam.gserviceaccount.com',
   }
-  await dialog.getByRole('textbox', { name: 'Credentials JSON' }).fill(JSON.stringify(serviceAccount))
+  const credentials = dialog.getByRole('textbox', { name: 'Credentials JSON' })
+  await credentials.fill(JSON.stringify(serviceAccount))
+  await expect(save).toBeEnabled()
+
+  const picker = dialog.getByLabel('Or choose the file')
+  await picker.evaluate((input: HTMLInputElement) => {
+    const transfer = new DataTransfer()
+    transfer.items.add(new File([], 'unreadable.json'))
+    input.files = transfer.files
+    input.files[0]!.text = () => new Promise<string>((_, reject) => {
+      input.addEventListener('read-failed', () => reject(new Error('Read failed')), { once: true })
+    })
+    input.dispatchEvent(new Event('change', { bubbles: true }))
+  })
+  await expect(credentials).toHaveValue('')
+  await expect(save).toBeDisabled()
+  await picker.dispatchEvent('read-failed')
+  await expect(dialog.getByRole('alert')).toContainText('Could not read the file')
+  await expect(save).toBeDisabled()
+
+  await picker.setInputFiles({ name: 'project.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(serviceAccount)) })
+  await expect(dialog.getByRole('alert')).toHaveCount(0)
   // The project defaults to the one the file names.
   await expect(dialog.getByLabel('Project', { exact: true })).toHaveAttribute('placeholder', 'synthetic-browser-project')
   await dialog.getByLabel('Region', { exact: true }).fill('us-central1')

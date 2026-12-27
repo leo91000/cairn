@@ -63,7 +63,7 @@ export function contentParts(source: string): ContentPart[] {
       }
 
       const fenced = source.slice(index + marker.length, end)
-      const match = marker.length >= 3 && fenced.match(/^(?:json)?[ \t]*\n([\s\S]*)$/i)
+      const match = marker.length >= 3 && fenced.match(/^(?:json)?[ \t]*\r?\n([\s\S]*)$/i)
       if (match) {
         try {
           const value = JSON.parse(match[1])

@@ -892,9 +892,6 @@ struct Turn<'a> {
     sides: Sides,
     /// This launch uses a Google account's access token, renewed by relaunching.
     google: bool,
-    renew: bool,
-    /// Messages a failed launch never recorded, sent again after renewal.
-    resend: Vec<String>,
     group: Group,
 }
 
@@ -925,7 +922,9 @@ enum Transport {
 enum Outcome {
     Complete,
     /// The access token expired: relaunch the same conversation with a new one.
-    Renew,
+    Renew {
+        resend_initial: bool,
+    },
 }
 
 async fn prepare_before_stop<T>(
@@ -1110,7 +1109,6 @@ impl Turn<'_> {
             if id.is_empty()
                 || !crate::chat_inbox::joins_turn(&message, self.plan)
                 || self.submitted.contains(id)
-                || self.receipt.delivered.contains(id)
                 || self.receipt.previously_delivered.contains(id)
             {
                 continue;
@@ -1413,7 +1411,7 @@ impl Turn<'_> {
         failure::report(&self.events, error).await
     }
 
-    /// One native turn finished. Answers whether every submitted message is answered.
+    /// One native turn finished. Keep reading while another message is pending.
     async fn on_result(
         &mut self,
         result: &Value,
@@ -1421,7 +1419,8 @@ impl Turn<'_> {
         diagnostic_complete: bool,
         acknowledged: bool,
         disk_reported: bool,
-    ) -> Result<bool> {
+        errors: &mut mpsc::Receiver<ProviderDiagnostic>,
+    ) -> Result<Option<Outcome>> {
         let correlated = self.unanswered.len() == 1;
         let Some(id) = self.unanswered.pop_front() else {
             return Err(Error::bad_gateway(
@@ -1459,13 +1458,14 @@ impl Turn<'_> {
                 )
                 .await;
         }
+        let mut resend_initial = false;
         if let Some(position) = self.unconfirmed.iter().position(|pending| *pending == id) {
             self.unconfirmed.remove(position);
             if !renew && acknowledged {
                 self.deliver(&id).await?;
             } else if renew && !acp {
                 // Stream-json acknowledges the native user step before answering.
-                self.resend.push(id.clone());
+                resend_initial = id == text(&self.plan["execution"], "messageId");
             }
         }
         if disk_failure {
@@ -1481,10 +1481,7 @@ impl Turn<'_> {
                     "Antigravity stopped to wait for an approval Cairn cannot give. Working files were preserved.",
                 ));
             }
-            _ if renew => {
-                self.renew = true;
-                return Ok(false);
-            }
+            _ if renew => return Ok(Some(Outcome::Renew { resend_initial })),
             _ => {
                 let refusal = if result["status"] == "ERROR"
                     && diagnostic_complete
@@ -1506,12 +1503,20 @@ impl Turn<'_> {
             }
         }
         if !self.unanswered.is_empty() {
-            return Ok(false);
+            return Ok(None);
         }
         self.receipt.answer = text(result, "response").trim_end().to_owned();
         self.receipt.answer_item_id.clone_from(&self.last_answer);
         self.receipt.save(&self.receipt_path).await?;
-        Ok(true)
+
+        if acp || !self.cancel.is_cancelled() {
+            self.poll_inbox(errors).await?;
+        }
+        if !self.unanswered.is_empty() {
+            return Ok(None);
+        }
+        self.complete().await?;
+        Ok(Some(Outcome::Complete))
     }
 
     /// Keeps a launched subagent working until its native turn ends. Swarm workers
@@ -2097,8 +2102,6 @@ async fn execute(
             last_answer: None,
             sides: Sides::new(config, &state, &plan, events.clone()),
             google: credentials["kind"] == super::GOOGLE,
-            renew: false,
-            resend: Vec::new(),
             group,
         };
         // Messages acknowledged before an interruption are already in the native history.
@@ -2163,7 +2166,6 @@ async fn execute(
         receipt = std::mem::take(&mut turn.receipt);
         replayable = turn.replayable;
         conversation = std::mem::take(&mut turn.conversation);
-        let resend = std::mem::take(&mut turn.resend);
         let Turn {
             transport,
             mut group,
@@ -2195,10 +2197,10 @@ async fn execute(
         }
         match outcome? {
             Outcome::Complete => return Ok(()),
-            Outcome::Renew if renewal < RENEWALS && !conversation.is_empty() => {
+            Outcome::Renew { resend_initial } if renewal < RENEWALS && !conversation.is_empty() => {
                 // The first message reaches the model with its own text when the
                 // failed launch never recorded it; later ones come back from the inbox.
-                if !resend.iter().any(|id| id == initial) {
+                if !resend_initial {
                     message = if use_acp {
                         format!(
                             "Your access was renewed after an expired token. {RESUME_SAVED_ACP}"
@@ -2209,7 +2211,7 @@ async fn execute(
                     attachments = json!([]);
                 }
             }
-            Outcome::Renew => {
+            Outcome::Renew { .. } => {
                 return Err(Error::bad_gateway(
                     "Antigravity could not continue with a renewed Google account token. Working files were preserved.",
                 ));
@@ -2601,25 +2603,18 @@ async fn drive_acp(
                         } => {
                             let since = crate::run_output::disk_error_window(Instant::now());
                             let (error, complete) = acp_diagnostic(&mut result, diagnostic, errors).await;
-                            let finished = turn
+                            if let Some(outcome) = turn
                                 .on_result(
                                     &result,
                                     error.as_ref(),
                                     complete,
                                     acknowledged || complete,
                                     reported_disk_error(disk_failure, since),
+                                    errors,
                                 )
-                                .await?;
-
-                            if turn.renew {
-                                return Ok(Outcome::Renew);
-                            }
-                            if finished {
-                                turn.poll_inbox(errors).await?;
-                                if turn.unanswered.is_empty() {
-                                    turn.complete().await?;
-                                    return Ok(Outcome::Complete);
-                                }
+                                .await?
+                            {
+                                return Ok(outcome);
                             }
                         }
                     }
@@ -2743,26 +2738,18 @@ async fn drive(
                         let complete = stdout_complete
                             && !diagnostic.damaged
                             && !diagnostic.timed_out;
-                        if turn
+                        if let Some(outcome) = turn
                             .on_result(
                                 &event["result"],
                                 diagnostic.error.as_ref(),
                                 complete,
                                 true,
                                 reported_disk_error(disk_failure, since),
+                                errors,
                             )
                             .await?
                         {
-                            if !cancel.is_cancelled() {
-                                turn.poll_inbox(errors).await?;
-                            }
-                            if turn.unanswered.is_empty() {
-                                turn.complete().await?;
-                                return Ok(Outcome::Complete);
-                            }
-                        }
-                        if turn.renew {
-                            return Ok(Outcome::Renew);
+                            return Ok(outcome);
                         }
                     }
                     _ => stdout_complete = false,

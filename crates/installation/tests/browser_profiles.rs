@@ -111,13 +111,77 @@ async fn start_active_run(
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        use std::fmt::Write;
-        let _ = write!(&mut out, "{byte:02x}");
-    }
-    out
+    hex::encode(Sha256::digest(bytes))
+}
+
+async fn browser_agent(s: &Arc<Service>, name: &str, enabled: bool) -> Value {
+    s.agent_fixture(
+        json!({ "name": name, "access": { "browser": enabled } }),
+        None,
+    )
+    .await
+    .unwrap()
+}
+
+async fn profile_request(
+    app: &axum::Router,
+    account: Option<&str>,
+    method: &str,
+    agent_id: &str,
+) -> (StatusCode, Value) {
+    http_call(
+        app,
+        account,
+        method,
+        &format!("/api/agents/{agent_id}/browser-profile"),
+        Value::Null,
+    )
+    .await
+}
+
+async fn finish_run(s: &Service, chat: &str, timestamp: i64) {
+    s.mcps.revoke_run(s, chat).await.unwrap();
+    s.store
+        .change_run(
+            chat,
+            cairn_installation::runs::RunChanges::finished(
+                cairn_contracts::RunStatus::Succeeded,
+                timestamp,
+            ),
+        )
+        .await
+        .unwrap();
+}
+
+fn inline_commit(lease_id: &str, bytes: &[u8], release: bool) -> Value {
+    json!({
+        "action": "push_commit",
+        "leaseId": lease_id,
+        "release": release,
+        "totalBytes": bytes.len(),
+        "sha256": sha256_hex(bytes),
+        "data": STANDARD.encode(bytes),
+    })
+}
+
+async fn disable_browser(app: &axum::Router, s: &Service, agent_id: &str) {
+    let current = s.store.agent(agent_id).await.unwrap().unwrap();
+    let mut updated = serde_json::to_value(&current.settings).unwrap();
+    updated["access"]["browser"] = json!(false);
+    let (put_status, put_body) = http_call(
+        app,
+        None,
+        "PUT",
+        &format!("/api/agents/{agent_id}"),
+        json!({
+            "agentId": agent_id,
+            "revision": current.revision,
+            "settings": updated,
+            "review": {},
+        }),
+    )
+    .await;
+    assert_eq!(put_status, StatusCode::OK, "{put_body}");
 }
 
 #[tokio::test]
@@ -135,13 +199,7 @@ async fn access_browser_parity_and_non_expansion_across_http_public_mcp_and_inst
     assert_eq!(worker["access"]["browser"], false);
 
     // Owner enables browser on a second agent so we can also test reduction via cairn_installation.
-    let enabled_agent = s
-        .agent_fixture(
-            json!({ "name": "Browser Agent", "access": { "browser": true } }),
-            None,
-        )
-        .await
-        .unwrap();
+    let enabled_agent = browser_agent(&s, "Browser Agent", true).await;
     let enabled_id = enabled_agent["id"].as_str().unwrap().to_owned();
     assert_eq!(enabled_agent["access"]["browser"], true);
 
@@ -160,14 +218,7 @@ async fn access_browser_parity_and_non_expansion_across_http_public_mcp_and_inst
     let public_manage = relay_fixture::grant(&s, &["read", "manage"]).await;
 
     // Status matches across HTTP owner, Public MCP (read), and cairn_installation.
-    let (status, http_profile) = http_call(
-        &app,
-        None,
-        "GET",
-        &format!("/api/agents/{worker_id}/browser-profile"),
-        Value::Null,
-    )
-    .await;
+    let (status, http_profile) = profile_request(&app, None, "GET", &worker_id).await;
     assert_eq!(status, StatusCode::OK, "{http_profile}");
     assert_eq!(http_profile["agentId"], worker_id);
     assert_eq!(http_profile["enabled"], false);
@@ -196,23 +247,9 @@ async fn access_browser_parity_and_non_expansion_across_http_public_mcp_and_inst
 
     // Member account cannot read or delete browser profile via HTTP.
     relay_fixture::add_member(&s, MEMBER, "membership-browser").await;
-    let (member_status, _) = http_call(
-        &app,
-        Some(MEMBER),
-        "GET",
-        &format!("/api/agents/{worker_id}/browser-profile"),
-        Value::Null,
-    )
-    .await;
+    let (member_status, _) = profile_request(&app, Some(MEMBER), "GET", &worker_id).await;
     assert_eq!(member_status, StatusCode::FORBIDDEN);
-    let (member_del_status, _) = http_call(
-        &app,
-        Some(MEMBER),
-        "DELETE",
-        &format!("/api/agents/{worker_id}/browser-profile"),
-        Value::Null,
-    )
-    .await;
+    let (member_del_status, _) = profile_request(&app, Some(MEMBER), "DELETE", &worker_id).await;
     assert_eq!(member_del_status, StatusCode::FORBIDDEN);
 
     // Public MCP read-only grant cannot delete a browser profile.
@@ -226,7 +263,8 @@ async fn access_browser_parity_and_non_expansion_across_http_public_mcp_and_inst
     .await;
     assert_eq!(read_delete["result"]["isError"], true, "{read_delete}");
 
-    // cairn_installation cannot enable access.browser (non-expansion), neither on save nor replace.
+    // This manager cannot grant browser access it does not have.
+    let before = s.store.agents().await.unwrap();
     let expand_create = mcp_call(
         &app,
         "/mcp-installation",
@@ -236,12 +274,21 @@ async fn access_browser_parity_and_non_expansion_across_http_public_mcp_and_inst
             "settings": {
                 "name": "Unauthorized Browser",
                 "provider": "codex",
-                "access": { "browser": true },
-            }
+                "access": {
+                    "browser": true,
+                    "nodes": [],
+                    "projects": [],
+                    "skills": [],
+                    "mcps": [],
+                    "mcpTools": {},
+                },
+                "exclusiveNodes": [],
+                "plugins": [],
+            },
+            "review": {},
         }),
     )
     .await;
-    assert_eq!(expand_create["result"]["isError"], true, "{expand_create}");
 
     let mut worker_settings = worker.clone();
     worker_settings["access"]["browser"] = json!(true);
@@ -257,16 +304,27 @@ async fn access_browser_parity_and_non_expansion_across_http_public_mcp_and_inst
                 "name": worker["name"],
                 "provider": worker["provider"],
                 "access": worker_settings["access"],
-            }
+                "exclusiveNodes": [],
+                "plugins": [],
+            },
+            "review": {},
         }),
     )
     .await;
-    assert_eq!(
-        expand_replace["result"]["isError"], true,
-        "{expand_replace}"
-    );
+    for denial in [expand_create, expand_replace] {
+        assert_eq!(denial["result"]["isError"], true, "{denial}");
+        assert!(
+            denial["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("within the calling agent's permissions"),
+            "{denial}"
+        );
+    }
 
-    // cairn_installation CAN reduce access.browser from true to false.
+    assert_eq!(s.store.agents().await.unwrap(), before);
+
+    // The manager can still remove browser access.
     let mut reduced_access = enabled_agent["access"].clone();
     reduced_access["browser"] = json!(false);
     let reduce_reply = mcp_call(
@@ -319,22 +377,10 @@ async fn run_configuration_and_prompt_inject_cairn_browser_for_all_providers_and
     let root = tempfile::tempdir().unwrap();
     let s = service(root.path()).await;
 
-    let enabled = s
-        .agent_fixture(
-            json!({ "name": "Browser Ready", "access": { "browser": true } }),
-            None,
-        )
-        .await
-        .unwrap();
+    let enabled = browser_agent(&s, "Browser Ready", true).await;
     let enabled_id = enabled["id"].as_str().unwrap();
 
-    let disabled = s
-        .agent_fixture(
-            json!({ "name": "No Browser", "access": { "browser": false } }),
-            None,
-        )
-        .await
-        .unwrap();
+    let disabled = browser_agent(&s, "No Browser", false).await;
     let disabled_id = disabled["id"].as_str().unwrap();
 
     for provider in ["codex", "claude", "opencode", "antigravity"] {
@@ -400,17 +446,7 @@ async fn run_configuration_and_prompt_inject_cairn_browser_for_all_providers_and
             "{provider}: {prompt}"
         );
         assert!(prompt.contains("iframe"), "{provider}: {prompt}");
-        s.mcps.revoke_run(&s, &chat_id).await.unwrap();
-        s.store
-            .change_run(
-                &chat_id,
-                cairn_installation::runs::RunChanges::finished(
-                    cairn_contracts::RunStatus::Succeeded,
-                    1,
-                ),
-            )
-            .await
-            .unwrap();
+        finish_run(&s, &chat_id, 1).await;
     }
 
     // Disabled agent gets neither MCP entry nor browser instructions.
@@ -442,13 +478,7 @@ async fn encrypted_profile_chunked_roundtrip_leases_live_revocation_and_cleanup(
     let s = service(root.path()).await;
     let app = relay_fixture::router(s.clone()).await.unwrap();
 
-    let agent = s
-        .agent_fixture(
-            json!({ "name": "Portal Runner", "access": { "browser": true } }),
-            None,
-        )
-        .await
-        .unwrap();
+    let agent = browser_agent(&s, "Portal Runner", true).await;
     let agent_id = agent["id"].as_str().unwrap().to_owned();
 
     // Start Run 1 and pull initial empty profile (acquires lease).
@@ -459,14 +489,7 @@ async fn encrypted_profile_chunked_roundtrip_leases_live_revocation_and_cleanup(
     let lease1 = pull1["leaseId"].as_str().unwrap().to_owned();
 
     // Status reports inUse = true; Run 2 gets 409; DELETE gets 409.
-    let (_, in_use_status) = http_call(
-        &app,
-        None,
-        "GET",
-        &format!("/api/agents/{agent_id}/browser-profile"),
-        Value::Null,
-    )
-    .await;
+    let (_, in_use_status) = profile_request(&app, None, "GET", &agent_id).await;
     assert_eq!(in_use_status["inUse"], true);
 
     let (chat2, _, token2) = start_active_run(&s, &agent_id, "codex", false).await;
@@ -474,14 +497,7 @@ async fn encrypted_profile_chunked_roundtrip_leases_live_revocation_and_cleanup(
         profile_channel(&app, &token2, json!({ "action": "pull_start" })).await;
     assert_eq!(conflict_status, StatusCode::CONFLICT);
 
-    let (del_conflict, _) = http_call(
-        &app,
-        None,
-        "DELETE",
-        &format!("/api/agents/{agent_id}/browser-profile"),
-        Value::Null,
-    )
-    .await;
+    let (del_conflict, _) = profile_request(&app, None, "DELETE", &agent_id).await;
     assert_eq!(del_conflict, StatusCode::CONFLICT);
 
     // Push a >300 KiB payload across 2 chunks with a secret marker inside.
@@ -635,14 +651,7 @@ async fn encrypted_profile_chunked_roundtrip_leases_live_revocation_and_cleanup(
 
     // Revoking Run 2 releases the lease so deletion succeeds and wipes the file.
     s.mcps.revoke_run(&s, &chat2).await.unwrap();
-    let (del_status, del_out) = http_call(
-        &app,
-        None,
-        "DELETE",
-        &format!("/api/agents/{agent_id}/browser-profile"),
-        Value::Null,
-    )
-    .await;
+    let (del_status, del_out) = profile_request(&app, None, "DELETE", &agent_id).await;
     assert_eq!(del_status, StatusCode::OK, "{del_out}");
     assert_eq!(del_out, json!({ "agentId": agent_id, "deleted": true }));
     assert!(
@@ -671,13 +680,7 @@ async fn delegation_coverage_checks_browser_and_delete_agent_cleans_up_profile_f
         )
         .await
         .unwrap();
-    let child_browser = s
-        .agent_fixture(
-            json!({ "name": "Child Browser", "access": { "browser": true } }),
-            None,
-        )
-        .await
-        .unwrap();
+    let child_browser = browser_agent(&s, "Child Browser", true).await;
 
     // Coverage check: parent without browser cannot cover child with browser.
     assert!(
@@ -690,44 +693,17 @@ async fn delegation_coverage_checks_browser_and_delete_agent_cleans_up_profile_f
     );
 
     // Create a profile for a disposable agent, then delete the agent -> encrypted file must be deleted.
-    let disposable = s
-        .agent_fixture(
-            json!({ "name": "Disposable Browser", "access": { "browser": true } }),
-            None,
-        )
-        .await
-        .unwrap();
+    let disposable = browser_agent(&s, "Disposable Browser", true).await;
     let disp_id = disposable["id"].as_str().unwrap().to_owned();
     let (chat_id, _, token) = start_active_run(&s, &disp_id, "codex", false).await;
     let (p_status, p_out) = profile_channel(&app, &token, json!({ "action": "pull_start" })).await;
     assert_eq!(p_status, StatusCode::OK, "{p_out}");
     let lease_id = p_out["leaseId"].as_str().unwrap().to_owned();
     let small = b"small-browser-archive-bytes";
-    let (commit_status, commit_out) = profile_channel(
-        &app,
-        &token,
-        json!({
-            "action": "push_commit",
-            "leaseId": lease_id,
-            "release": true,
-            "totalBytes": small.len(),
-            "sha256": sha256_hex(small),
-            "data": STANDARD.encode(small),
-        }),
-    )
-    .await;
+    let (commit_status, commit_out) =
+        profile_channel(&app, &token, inline_commit(&lease_id, small, true)).await;
     assert_eq!(commit_status, StatusCode::OK, "{commit_out}");
-    s.mcps.revoke_run(&s, &chat_id).await.unwrap();
-    s.store
-        .change_run(
-            &chat_id,
-            cairn_installation::runs::RunChanges::finished(
-                cairn_contracts::RunStatus::Succeeded,
-                1,
-            ),
-        )
-        .await
-        .unwrap();
+    finish_run(&s, &chat_id, 1).await;
 
     let disp_rev = commit_out["revision"].as_str().unwrap();
     let enc_path = s
@@ -737,17 +713,7 @@ async fn delegation_coverage_checks_browser_and_delete_agent_cleans_up_profile_f
         .join(format!("{disp_id}.{disp_rev}.enc"));
     assert!(enc_path.exists());
 
-    // Finish run and delete chat so agent is unused, then delete agent.
-    s.store
-        .change_run(
-            &chat_id,
-            cairn_installation::runs::RunChanges::finished(
-                cairn_contracts::RunStatus::Succeeded,
-                1,
-            ),
-        )
-        .await
-        .unwrap();
+    // Delete the finished chat so the agent is unused.
     let (chat_del, chat_del_body) = http_call(
         &app,
         None,
@@ -811,26 +777,15 @@ async fn delegation_coverage_checks_browser_and_delete_agent_cleans_up_profile_f
         profiles_dir.join(format!("{child_id}.{}.enc.deleting", uuid::Uuid::new_v4()));
     std::fs::write(&committed_deletion, b"deleted-revision").unwrap();
     let _restarted = service(root.path()).await;
-    for _ in 0..100 {
-        if !orphan.exists() {
-            break;
+    for path in [&orphan, &committed_deletion] {
+        for _ in 0..100 {
+            if !path.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(!path.exists(), "startup did not sweep {}", path.display());
     }
-    assert!(
-        !orphan.exists(),
-        "orphaned profile files are swept at start"
-    );
-    for _ in 0..100 {
-        if !committed_deletion.exists() {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    assert!(
-        !committed_deletion.exists(),
-        "staged files of a committed deletion are swept"
-    );
     assert!(kept.exists(), "a live agent's profile is kept");
 }
 
@@ -839,13 +794,7 @@ async fn a_retried_pull_with_the_same_acquisition_key_takes_back_its_own_lease()
     let root = tempfile::tempdir().unwrap();
     let s = service(root.path()).await;
     let app = relay_fixture::router(s.clone()).await.unwrap();
-    let agent = s
-        .agent_fixture(
-            json!({ "name": "Retry Runner", "access": { "browser": true } }),
-            None,
-        )
-        .await
-        .unwrap();
+    let agent = browser_agent(&s, "Retry Runner", true).await;
     let agent_id = agent["id"].as_str().unwrap().to_owned();
     let (_, _, token) = start_active_run(&s, &agent_id, "codex", false).await;
     let key = "6f1c2a4e-acquisition-key-0001";
@@ -907,21 +856,9 @@ async fn unauthorized_delete_returns_403_while_leased_and_merge_or_installation_
     let s = service(root.path()).await;
     let app = relay_fixture::router(s.clone()).await.unwrap();
 
-    let source = s
-        .agent_fixture(
-            json!({ "name": "Source Browser", "access": { "browser": true } }),
-            None,
-        )
-        .await
-        .unwrap();
+    let source = browser_agent(&s, "Source Browser", true).await;
     let source_id = source["id"].as_str().unwrap().to_owned();
-    let target = s
-        .agent_fixture(
-            json!({ "name": "Target Browser", "access": { "browser": true } }),
-            None,
-        )
-        .await
-        .unwrap();
+    let target = browser_agent(&s, "Target Browser", true).await;
     let target_id = target["id"].as_str().unwrap().to_owned();
 
     let manager = s
@@ -942,42 +879,14 @@ async fn unauthorized_delete_returns_403_while_leased_and_merge_or_installation_
 
     // Member attempting DELETE while profile is leased must get 403 Forbidden (not 409).
     relay_fixture::add_member(&s, MEMBER, "membership-browser-2").await;
-    let (member_status, _) = http_call(
-        &app,
-        Some(MEMBER),
-        "DELETE",
-        &format!("/api/agents/{source_id}/browser-profile"),
-        Value::Null,
-    )
-    .await;
+    let (member_status, _) = profile_request(&app, Some(MEMBER), "DELETE", &source_id).await;
     assert_eq!(member_status, StatusCode::FORBIDDEN);
 
     let archive = b"encrypted-session-payload";
-    let (commit_status, commit_out) = profile_channel(
-        &app,
-        &token,
-        json!({
-            "action": "push_commit",
-            "leaseId": lease_id,
-            "release": true,
-            "totalBytes": archive.len(),
-            "sha256": sha256_hex(archive),
-            "data": STANDARD.encode(archive),
-        }),
-    )
-    .await;
+    let (commit_status, commit_out) =
+        profile_channel(&app, &token, inline_commit(&lease_id, archive, true)).await;
     assert_eq!(commit_status, StatusCode::OK, "{commit_out}");
-    s.mcps.revoke_run(&s, &chat_id).await.unwrap();
-    s.store
-        .change_run(
-            &chat_id,
-            cairn_installation::runs::RunChanges::finished(
-                cairn_contracts::RunStatus::Succeeded,
-                1,
-            ),
-        )
-        .await
-        .unwrap();
+    finish_run(&s, &chat_id, 1).await;
 
     let source_rev = commit_out["revision"].as_str().unwrap();
     let source_enc = s
@@ -1007,19 +916,7 @@ async fn unauthorized_delete_returns_403_while_leased_and_merge_or_installation_
     let (chat2, _, token2) = start_active_run(&s, &source_id, "codex", false).await;
     let (_, p2) = profile_channel(&app, &token2, json!({ "action": "pull_start" })).await;
     let lease2 = p2["leaseId"].as_str().unwrap().to_owned();
-    let (c2, c2_out) = profile_channel(
-        &app,
-        &token2,
-        json!({
-            "action": "push_commit",
-            "leaseId": lease2,
-            "release": true,
-            "totalBytes": archive.len(),
-            "sha256": sha256_hex(archive),
-            "data": STANDARD.encode(archive),
-        }),
-    )
-    .await;
+    let (c2, c2_out) = profile_channel(&app, &token2, inline_commit(&lease2, archive, true)).await;
     assert_eq!(c2, StatusCode::OK);
     let source_rev2 = c2_out["revision"].as_str().unwrap();
     let source_enc2 = s
@@ -1027,17 +924,7 @@ async fn unauthorized_delete_returns_403_while_leased_and_merge_or_installation_
         .data_dir
         .join("browser-profiles")
         .join(format!("{source_id}.{source_rev2}.enc"));
-    s.mcps.revoke_run(&s, &chat2).await.unwrap();
-    s.store
-        .change_run(
-            &chat2,
-            cairn_installation::runs::RunChanges::finished(
-                cairn_contracts::RunStatus::Succeeded,
-                2,
-            ),
-        )
-        .await
-        .unwrap();
+    finish_run(&s, &chat2, 2).await;
     assert!(source_enc2.exists());
 
     let (merge_status, merge_body) = http_call(
@@ -1066,16 +953,7 @@ async fn hook_rule_launched_conversation_inherits_cairn_browser_and_instructions
     s.code_mode.use_worker(env!("CARGO_BIN_EXE_cairn").into());
     let app = relay_fixture::router(s.clone()).await.unwrap();
 
-    let watcher = s
-        .agent_fixture(
-            json!({
-                "name": "Daily Portal Watcher",
-                "access": { "browser": true },
-            }),
-            None,
-        )
-        .await
-        .unwrap();
+    let watcher = browser_agent(&s, "Daily Portal Watcher", true).await;
     let watcher_id = watcher["id"].as_str().unwrap().to_owned();
 
     let (create_status, created) = http_call(
@@ -1189,16 +1067,7 @@ async fn delegated_run_browser_profile_revocation_cross_run_bearer_and_vm_no_san
         .await
         .unwrap();
     let parent_id = parent["id"].as_str().unwrap().to_owned();
-    let child = s
-        .agent_fixture(
-            json!({
-                "name": "Browser Worker",
-                "access": { "browser": true },
-            }),
-            None,
-        )
-        .await
-        .unwrap();
+    let child = browser_agent(&s, "Browser Worker", true).await;
     let child_id = child["id"].as_str().unwrap().to_owned();
 
     // 1. Firecracker VM runs propagate CAIRN_BROWSER_NO_SANDBOX=1 to cairn_browser MCP env.
@@ -1342,19 +1211,8 @@ async fn delegated_run_browser_profile_revocation_cross_run_bearer_and_vm_no_san
     assert_eq!(hb_denied, StatusCode::FORBIDDEN);
 
     let payload = b"delegated-profile-bytes";
-    let (denied_status, denied_body) = profile_channel(
-        &app,
-        &child_token,
-        json!({
-            "action": "push_commit",
-            "leaseId": lease_id,
-            "release": true,
-            "totalBytes": payload.len(),
-            "sha256": sha256_hex(payload),
-            "data": STANDARD.encode(payload),
-        }),
-    )
-    .await;
+    let (denied_status, denied_body) =
+        profile_channel(&app, &child_token, inline_commit(&lease_id, payload, true)).await;
     assert_eq!(
         denied_status,
         StatusCode::FORBIDDEN,
@@ -1366,6 +1224,7 @@ async fn delegated_run_browser_profile_revocation_cross_run_bearer_and_vm_no_san
     native_run["snapshot"]["agent"]["access"]["backend"] = json!("native");
     native_run["snapshot"]["agent"]["access"]["browser"] = json!(true);
     let native_cfg = s.mcps.run_configuration(&s, &native_run).await.unwrap();
+    assert!(native_cfg["codexConfig"]["cairn_browser"]["env"].is_object());
     assert!(
         native_cfg["codexConfig"]["cairn_browser"]["env"]
             .get("CAIRN_BROWSER_NO_SANDBOX")
@@ -1373,35 +1232,25 @@ async fn delegated_run_browser_profile_revocation_cross_run_bearer_and_vm_no_san
         "native runs must not unconditionally force CAIRN_BROWSER_NO_SANDBOX=1: {native_cfg}"
     );
 
-    // 5. Direct SQLite MCP grant revocation (e.g. conversation deletion / expiration / recovery)
-    // immediately prunes the stale lease for status, delete, and subsequent conversations.
-    let child_chat_for_revoke = child_chat.clone();
+    // Direct database revocation must be the first event that can invalidate this lease.
+    let (direct_chat, _, direct_token) = start_active_run(&s, &child_id, "codex", false).await;
+    let (status, pulled) =
+        profile_channel(&app, &direct_token, json!({ "action": "pull_start" })).await;
+    assert_eq!(status, StatusCode::OK, "{pulled}");
+    assert!(s.browser_profiles.is_in_use(&child_id));
     s.store
-        .transaction(move |db| db.revoke_mcp_run(&child_chat_for_revoke))
+        .transaction(move |db| db.revoke_mcp_run(&direct_chat))
         .await
         .unwrap();
-    let (status_code, status_body) = http_call(
-        &app,
-        None,
-        "GET",
-        &format!("/api/agents/{parent_id}/browser-profile"),
-        Value::Null,
-    )
-    .await;
+    assert!(s.browser_profiles.is_in_use(&child_id));
+    let (status_code, status_body) = profile_request(&app, None, "GET", &child_id).await;
     assert_eq!(status_code, StatusCode::OK, "{status_body}");
     assert_eq!(
         status_body["inUse"], false,
         "stale lease from directly revoked run must be pruned immediately: {status_body}"
     );
 
-    let (del_status, del_body) = http_call(
-        &app,
-        None,
-        "DELETE",
-        &format!("/api/agents/{parent_id}/browser-profile"),
-        Value::Null,
-    )
-    .await;
+    let (del_status, del_body) = profile_request(&app, None, "DELETE", &child_id).await;
     assert_eq!(
         del_status,
         StatusCode::OK,
@@ -1443,13 +1292,7 @@ async fn interrupted_commit_keeps_profile_consistent_and_failed_delete_preserves
     let s = service(root.path()).await;
     let app = relay_fixture::router(s.clone()).await.unwrap();
 
-    let agent = s
-        .agent_fixture(
-            json!({ "name": "Resilient Browser", "access": { "browser": true } }),
-            None,
-        )
-        .await
-        .unwrap();
+    let agent = browser_agent(&s, "Resilient Browser", true).await;
     let agent_id = agent["id"].as_str().unwrap().to_owned();
 
     // Seed initial profile revision 1.
@@ -1457,31 +1300,9 @@ async fn interrupted_commit_keeps_profile_consistent_and_failed_delete_preserves
     let (_, p1) = profile_channel(&app, &token1, json!({ "action": "pull_start" })).await;
     let lease1 = p1["leaseId"].as_str().unwrap().to_owned();
     let v1 = b"initial-profile-v1";
-    let (c1_status, _) = profile_channel(
-        &app,
-        &token1,
-        json!({
-            "action": "push_commit",
-            "leaseId": lease1,
-            "release": true,
-            "totalBytes": v1.len(),
-            "sha256": sha256_hex(v1),
-            "data": STANDARD.encode(v1),
-        }),
-    )
-    .await;
+    let (c1_status, _) = profile_channel(&app, &token1, inline_commit(&lease1, v1, true)).await;
     assert_eq!(c1_status, StatusCode::OK);
-    s.mcps.revoke_run(&s, &chat1).await.unwrap();
-    s.store
-        .change_run(
-            &chat1,
-            cairn_installation::runs::RunChanges::finished(
-                cairn_contracts::RunStatus::Succeeded,
-                1,
-            ),
-        )
-        .await
-        .unwrap();
+    finish_run(&s, &chat1, 1).await;
 
     // Start a second run, initiate push_commit, and abort the caller future mid-flight.
     let (chat2, _, token2) = start_active_run(&s, &agent_id, "codex", false).await;
@@ -1490,39 +1311,51 @@ async fn interrupted_commit_keeps_profile_consistent_and_failed_delete_preserves
     let v2 = b"updated-profile-v2";
     let app_clone = app.clone();
     let token2_clone = token2.clone();
-    let commit_task = tokio::spawn(async move {
-        profile_channel(
-            &app_clone,
-            &token2_clone,
-            json!({
-                "action": "push_commit",
-                "leaseId": lease2,
-                "release": true,
-                "totalBytes": v2.len(),
-                "sha256": sha256_hex(v2),
-                "data": STANDARD.encode(v2),
-            }),
-        )
-        .await
+    // Hold the writer so the new ciphertext can be staged, but its transaction cannot finish.
+    let (entered, waiting) = tokio::sync::oneshot::channel();
+    let (resume, gate) = std::sync::mpsc::channel();
+    let service = s.clone();
+    let writer = tokio::spawn(async move {
+        service
+            .store
+            .write(move |_| {
+                entered.send(()).unwrap();
+                gate.recv_timeout(std::time::Duration::from_secs(10))
+                    .unwrap();
+                Ok(())
+            })
+            .await
+            .unwrap();
     });
-    tokio::task::yield_now().await;
+    waiting.await.unwrap();
+    let commit_task = tokio::spawn(async move {
+        profile_channel(&app_clone, &token2_clone, inline_commit(&lease2, v2, true)).await
+    });
+    let profiles = s.config.data_dir.join("browser-profiles");
+    let timeout = std::time::Duration::from_secs(5);
+    let interval = std::time::Duration::from_millis(10);
+    common::eventually(timeout, interval, async || {
+        let count = std::fs::read_dir(&profiles)
+            .unwrap()
+            .filter(|entry| {
+                let path = entry.as_ref().unwrap().path();
+                path.extension().is_some_and(|ext| ext == "enc")
+            })
+            .count();
+        (count == 2).then_some(())
+    })
+    .await;
     commit_task.abort();
-    let _ = commit_task.await;
-    // Allow any detached commit task to finish cleanly.
-    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-    s.mcps.revoke_run(&s, &chat2).await.unwrap();
-    s.store
-        .change_run(
-            &chat2,
-            cairn_installation::runs::RunChanges::finished(
-                cairn_contracts::RunStatus::Succeeded,
-                1,
-            ),
-        )
-        .await
-        .unwrap();
+    assert!(commit_task.await.unwrap_err().is_cancelled());
+    resume.send(()).unwrap();
+    writer.await.unwrap();
+    common::eventually(timeout, interval, async || {
+        (!s.browser_profiles.is_in_use(&agent_id)).then_some(())
+    })
+    .await;
+    finish_run(&s, &chat2, 1).await;
 
-    // Subsequent pull MUST succeed and decrypt either v1 or v2 cleanly (never missing ciphertext!).
+    // The detached commit must publish the staged revision after caller cancellation.
     let (chat3, _, token3) = start_active_run(&s, &agent_id, "codex", false).await;
     let (p3_status, p3_out) =
         profile_channel(&app, &token3, json!({ "action": "pull_start" })).await;
@@ -1532,10 +1365,7 @@ async fn interrupted_commit_keeps_profile_consistent_and_failed_delete_preserves
         "profile must remain readable after aborted commit: {p3_out}"
     );
     let pulled_bytes = STANDARD.decode(p3_out["data"].as_str().unwrap()).unwrap();
-    assert!(
-        pulled_bytes == v1 || pulled_bytes == v2,
-        "pulled profile must be intact v1 or v2"
-    );
+    assert_eq!(pulled_bytes, v2);
     let lease3 = p3_out["leaseId"].as_str().unwrap().to_owned();
     let (rel_status, _) = profile_channel(
         &app,
@@ -1544,31 +1374,14 @@ async fn interrupted_commit_keeps_profile_consistent_and_failed_delete_preserves
     )
     .await;
     assert_eq!(rel_status, StatusCode::OK);
-    s.mcps.revoke_run(&s, &chat3).await.unwrap();
-    s.store
-        .change_run(
-            &chat3,
-            cairn_installation::runs::RunChanges::finished(
-                cairn_contracts::RunStatus::Succeeded,
-                1,
-            ),
-        )
-        .await
-        .unwrap();
+    finish_run(&s, &chat3, 1).await;
 
     // Make browser-profiles directory read-only (0500) -> DELETE must report error AND keep profile intact.
     // (Skip chmod assertion only if running as uid 0 where root bypasses 0500.)
     if unsafe { libc::geteuid() } != 0 {
         let profiles_dir = s.config.data_dir.join("browser-profiles");
         std::fs::set_permissions(&profiles_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
-        let (fail_status, fail_body) = http_call(
-            &app,
-            None,
-            "DELETE",
-            &format!("/api/agents/{agent_id}/browser-profile"),
-            Value::Null,
-        )
-        .await;
+        let (fail_status, fail_body) = profile_request(&app, None, "DELETE", &agent_id).await;
         std::fs::set_permissions(&profiles_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(
             fail_status,
@@ -1577,26 +1390,12 @@ async fn interrupted_commit_keeps_profile_consistent_and_failed_delete_preserves
         );
 
         // Metadata and ciphertext must still be intact before retry.
-        let (st_status, st_body) = http_call(
-            &app,
-            None,
-            "GET",
-            &format!("/api/agents/{agent_id}/browser-profile"),
-            Value::Null,
-        )
-        .await;
+        let (st_status, st_body) = profile_request(&app, None, "GET", &agent_id).await;
         assert_eq!(st_status, StatusCode::OK);
         assert_eq!(st_body["hasProfile"], true);
 
         // Retry after restoring 0700 succeeds and removes the encrypted file.
-        let (ok_status, ok_body) = http_call(
-            &app,
-            None,
-            "DELETE",
-            &format!("/api/agents/{agent_id}/browser-profile"),
-            Value::Null,
-        )
-        .await;
+        let (ok_status, ok_body) = profile_request(&app, None, "DELETE", &agent_id).await;
         assert_eq!(ok_status, StatusCode::OK, "{ok_body}");
         assert_eq!(ok_body["deleted"], true);
     }
@@ -1608,21 +1407,9 @@ async fn preview_hook_rules_includes_directs_by_key_and_preserves_distinct_same_
     let s = service(root.path()).await;
     let app = relay_fixture::router(s.clone()).await.unwrap();
 
-    let agent_a = s
-        .agent_fixture(
-            json!({ "name": "Agent A", "access": { "browser": false } }),
-            None,
-        )
-        .await
-        .unwrap();
+    let agent_a = browser_agent(&s, "Agent A", false).await;
     let agent_a_id = agent_a["id"].as_str().unwrap().to_owned();
-    let agent_b = s
-        .agent_fixture(
-            json!({ "name": "Agent B", "access": { "browser": false } }),
-            None,
-        )
-        .await
-        .unwrap();
+    let agent_b = browser_agent(&s, "Agent B", false).await;
     let agent_b_id = agent_b["id"].as_str().unwrap().to_owned();
 
     // Bind a conversation key owned by fixture-owner to a chat running Agent A.
@@ -1728,17 +1515,11 @@ async fn same_conversation_lease_exclusivity_deleting_recovery_and_browser_only_
     let s = service(root.path()).await;
     let app = relay_fixture::router(s.clone()).await.unwrap();
 
-    let agent = s
-        .agent_fixture(
-            json!({ "name": "Lease & Recovery Agent", "access": { "browser": true } }),
-            None,
-        )
-        .await
-        .unwrap();
+    let agent = browser_agent(&s, "Lease & Recovery Agent", true).await;
     let agent_id = agent["id"].as_str().unwrap().to_owned();
 
     // 1. Seed a profile and keep its lease active.
-    let (chat1, _, token1) = start_active_run(&s, &agent_id, "codex", false).await;
+    let (_chat1, _, token1) = start_active_run(&s, &agent_id, "codex", false).await;
     let (p1_status, p1_out) =
         profile_channel(&app, &token1, json!({ "action": "pull_start" })).await;
     assert_eq!(p1_status, StatusCode::OK, "{p1_out}");
@@ -1755,19 +1536,8 @@ async fn same_conversation_lease_exclusivity_deleting_recovery_and_browser_only_
 
     // Commit revision 1 and release lease1.
     let v1 = b"recoverable-profile-bytes";
-    let (c1_status, c1_out) = profile_channel(
-        &app,
-        &token1,
-        json!({
-            "action": "push_commit",
-            "leaseId": lease1,
-            "release": true,
-            "totalBytes": v1.len(),
-            "sha256": sha256_hex(v1),
-            "data": STANDARD.encode(v1),
-        }),
-    )
-    .await;
+    let (c1_status, c1_out) =
+        profile_channel(&app, &token1, inline_commit(&lease1, v1, true)).await;
     assert_eq!(c1_status, StatusCode::OK, "{c1_out}");
     let rev1 = c1_out["revision"].as_str().unwrap().to_owned();
 
@@ -1801,73 +1571,60 @@ async fn same_conversation_lease_exclusivity_deleting_recovery_and_browser_only_
         enc_path.exists(),
         "recovered ciphertext must be restored at .enc"
     );
-    let lease2 = p2_out["leaseId"].as_str().unwrap().to_owned();
+    assert!(p2_out["leaseId"].is_string());
+    disable_browser(&app, &s, &agent_id).await;
 
-    // 4. Disable ONLY access.browser while chat1 is STILL RUNNING (run is NOT revoked/stopped!).
-    // Status must prune the stale lease immediately (inUse: false), revoked run can still
-    // surrender via `release`, and DELETE succeeds 200 OK without waiting for chat1 to finish!
-    let current = s.store.agent(&agent_id).await.unwrap().unwrap();
-    let mut updated = serde_json::to_value(&current.settings).unwrap();
-    updated["access"]["browser"] = json!(false);
-    let (put_status, put_body) = http_call(
-        &app,
-        None,
-        "PUT",
-        &format!("/api/agents/{agent_id}"),
-        json!({
-            "agentId": agent_id,
-            "revision": current.revision,
-            "settings": updated,
-            "review": {},
-        }),
-    )
-    .await;
-    assert_eq!(put_status, StatusCode::OK, "{put_body}");
-
-    // Revoked run's heartbeat is rejected 403, while explicit surrender (`release`) is permitted.
-    let (hb_status, _) = profile_channel(
-        &app,
-        &token1,
-        json!({ "action": "heartbeat", "leaseId": lease2 }),
-    )
-    .await;
-    assert_eq!(hb_status, StatusCode::FORBIDDEN);
-    let (rel_status, rel_body) = profile_channel(
-        &app,
-        &token1,
-        json!({ "action": "release", "leaseId": lease2 }),
-    )
-    .await;
-    assert_eq!(rel_status, StatusCode::OK, "{rel_body}");
-
-    // Even if the client never called release, status + DELETE prune the revoked lease immediately
-    // while chat1 is still Running.
-    let (st_status, st_body) = http_call(
-        &app,
-        None,
-        "GET",
-        &format!("/api/agents/{agent_id}/browser-profile"),
-        Value::Null,
-    )
-    .await;
-    assert_eq!(st_status, StatusCode::OK, "{st_body}");
-    assert_eq!(st_body["inUse"], false, "{st_body}");
-
-    let (del_status, del_body) = http_call(
-        &app,
-        None,
-        "DELETE",
-        &format!("/api/agents/{agent_id}/browser-profile"),
-        Value::Null,
-    )
-    .await;
+    // DELETE must prune this untouched lease while the run is still active.
+    assert!(s.browser_profiles.is_in_use(&agent_id));
+    let (del_status, del_body) = profile_request(&app, None, "DELETE", &agent_id).await;
     assert_eq!(
         del_status,
         StatusCode::OK,
         "DELETE must succeed after access.browser is revoked even while chat1 is still running: {del_body}"
     );
     assert_eq!(del_body["deleted"], true);
-    let _ = chat1;
+    assert!(!s.browser_profiles.is_in_use(&agent_id));
+}
+
+#[tokio::test]
+async fn revoked_browser_leases_are_released_by_each_access_path() {
+    let root = tempfile::tempdir().unwrap();
+    let s = service(root.path()).await;
+    let app = relay_fixture::router(s.clone()).await.unwrap();
+
+    for action in ["heartbeat", "release", "status"] {
+        let agent = browser_agent(&s, action, true).await;
+        let id = agent["id"].as_str().unwrap();
+        let (_, _, token) = start_active_run(&s, id, "codex", false).await;
+        let (status, pulled) =
+            profile_channel(&app, &token, json!({ "action": "pull_start" })).await;
+        assert_eq!(status, StatusCode::OK, "{pulled}");
+        disable_browser(&app, &s, id).await;
+        assert!(s.browser_profiles.is_in_use(id));
+
+        if action == "status" {
+            let (status, body) = profile_request(&app, None, "GET", id).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["inUse"], false);
+        } else {
+            let (status, body) = profile_channel(
+                &app,
+                &token,
+                json!({
+                    "action": action,
+                    "leaseId": pulled["leaseId"],
+                }),
+            )
+            .await;
+            let expected = if action == "heartbeat" {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::OK
+            };
+            assert_eq!(status, expected, "{body}");
+        }
+        assert!(!s.browser_profiles.is_in_use(id), "{action}");
+    }
 }
 
 #[tokio::test]
@@ -1875,27 +1632,12 @@ async fn deleting_an_agent_with_an_open_browser_is_refused_before_touching_its_p
     let root = tempfile::tempdir().unwrap();
     let s = service(root.path()).await;
     let app = relay_fixture::router(s.clone()).await.unwrap();
-    let agent = s
-        .agent_fixture(
-            json!({ "name": "Busy Browser", "access": { "browser": true } }),
-            None,
-        )
-        .await
-        .unwrap();
+    let agent = browser_agent(&s, "Busy Browser", true).await;
     let agent_id = agent["id"].as_str().unwrap().to_owned();
     let (_, _, token) = start_active_run(&s, &agent_id, "codex", false).await;
     let (_, pulled) = profile_channel(&app, &token, json!({ "action": "pull_start" })).await;
     let lease_id = pulled["leaseId"].as_str().unwrap().to_owned();
-    let commit = |bytes: &[u8]| {
-        json!({
-            "action": "push_commit",
-            "leaseId": lease_id,
-            "release": false,
-            "totalBytes": bytes.len(),
-            "sha256": sha256_hex(bytes),
-            "data": STANDARD.encode(bytes),
-        })
-    };
+    let commit = |bytes: &[u8]| inline_commit(&lease_id, bytes, false);
     let (status, first) = profile_channel(&app, &token, commit(b"open-browser-profile")).await;
     assert_eq!(status, StatusCode::OK, "{first}");
 

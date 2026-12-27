@@ -9,10 +9,7 @@ use serde_json::Value;
 const KEY: &str = "node-backup-settings";
 
 pub(crate) fn view(db: &Db<'_>) -> Result<NodeRuntimeSettings> {
-    match db.kv(KEY)? {
-        Some(saved) => Ok(serde_json::from_value(saved)?),
-        None => Ok(NodeRuntimeSettings::default()),
-    }
+    Ok(db.kv_as(KEY)?.unwrap_or_default())
 }
 
 pub(crate) fn save(db: &Db<'_>, settings: NodeRuntimeSettings) -> Result<NodeRuntimeSettings> {

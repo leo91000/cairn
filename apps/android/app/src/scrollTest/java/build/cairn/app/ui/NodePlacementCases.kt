@@ -15,7 +15,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.test.*
-import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
@@ -30,6 +29,7 @@ import build.cairn.contracts.ExecutionResources
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.first
 import kotlinx.serialization.json.*
 import okhttp3.mockwebserver.*
@@ -44,6 +44,30 @@ abstract class NodePlacementCases {
     protected open fun elapse(millis: Long) = Thread.sleep(millis)
 
     @get:Rule val compose = createComposeRule()
+
+    private fun nativeNode(name: String) =
+        ExecutionNode(
+            id = "beac7d45-75ca-544c-a4f6-a61c1e5787f2",
+            name = name,
+            status = "online",
+            slots = 1,
+            capabilities =
+                NodeCapabilities(
+                    backend = NATIVE_BACKEND,
+                    os = "",
+                    arch = "",
+                    cpu = 1,
+                    memoryMiB = 128,
+                    diskMiB = 128,
+                    kvm = false,
+                    diskTotalMiB = 128,
+                ),
+            createdAt = 0,
+            revision = "fixture",
+            limits = NodeResources(cpu = 1, memoryMiB = 256, diskMiB = 128),
+            storage = NodeStoragePolicy(),
+            staleDisks = StaleDisks(count = 0, diskMiB = 0),
+        )
 
     @Test
     fun retiringASwitchedNodeExplainsAgentsPlacementsAndTheOldRuntime() {
@@ -84,29 +108,7 @@ abstract class NodePlacementCases {
                 storage = NodeStoragePolicy(),
                 staleDisks = StaleDisks(count = 0, diskMiB = 0),
             )
-        val next =
-            ExecutionNode(
-                id = "beac7d45-75ca-544c-a4f6-a61c1e5787f2",
-                name = "Workstation GPU",
-                status = "online",
-                slots = 1,
-                capabilities =
-                    NodeCapabilities(
-                        backend = NATIVE_BACKEND,
-                        os = "",
-                        arch = "",
-                        cpu = 1,
-                        memoryMiB = 128,
-                        diskMiB = 128,
-                        kvm = false,
-                        diskTotalMiB = 128,
-                    ),
-                createdAt = 0,
-                revision = "fixture",
-                limits = NodeResources(cpu = 1, memoryMiB = 256, diskMiB = 128),
-                storage = NodeStoragePolicy(),
-                staleDisks = StaleDisks(count = 0, diskMiB = 0),
-            )
+        val next = nativeNode("Workstation GPU")
         compose.setContent {
             CairnTheme {
                 RetireNode(previous, next, Workspace(), { kept = true }) { revoked = true }
@@ -249,6 +251,30 @@ abstract class NodePlacementCases {
         compose.onNodeWithText(label).performClick()
     }
 
+    private fun waitForEnabledConfirmation() {
+        compose.waitUntil(10000) {
+            compose
+                .onAllNodes(hasText("Confirmer") and isEnabled())
+                .fetchSemanticsNodes()
+                .isNotEmpty()
+        }
+    }
+
+    private fun setConnectedContent(
+        vm: CairnViewModel,
+        origin: String,
+        content: @Composable (Workspace) -> Unit,
+    ) {
+        compose.setContent {
+            val state by vm.state.collectAsStateWithLifecycle()
+            LaunchedEffect(Unit) {
+                vm.state.first { it.ready }
+                vm.connect(origin)
+            }
+            content(state)
+        }
+    }
+
     private fun withFleet(nodes: String, assertions: () -> Unit) {
         MockWebServer().use { server ->
             server.dispatcher =
@@ -271,12 +297,7 @@ abstract class NodePlacementCases {
                 }
             server.start()
             val vm = connectedViewModel()
-            compose.setContent {
-                val state by vm.state.collectAsStateWithLifecycle()
-                LaunchedEffect(Unit) {
-                    vm.state.first { it.ready }
-                    vm.connect(server.url("/").toString())
-                }
+            setConnectedContent(vm, server.url("/").toString()) { state ->
                 CairnTheme {
                     Surface(
                         Modifier.systemBarsPadding(),
@@ -331,51 +352,20 @@ abstract class NodePlacementCases {
                                         else ""
                                     """[$prefix{"id":"aa3fdfe2-c3db-5061-bfdc-7aeeeceb3503","name":"Machine jetable","status":"online","accepting":true,"slots":2,"capabilities":{"backend":"native"},"nativeModeObserved":{"mode":"protected","status":"$status"}$requested}]"""
                                 }
-                                else ->
-                                    if (
-                                        request.requestUrl
-                                            ?.encodedPath
-                                            ?.endsWith("/api/projects") == true
-                                    )
-                                        """{"projects":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/agents") ==
-                                            true
-                                    )
-                                        """{"agents":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
-                                            true
-                                    )
-                                        """{"mcps":[]}"""
-                                    else "[]"
+                                else -> emptyCollectionBody(request.requestUrl?.encodedPath)
                             }
                         return MockResponse().setBody(nodeWireFixture(request.path, body))
                     }
                 }
             server.start()
-            val vault =
-                object : SessionVault {
-                    private val values = mutableMapOf<String, String>()
-
-                    override fun read(origin: String) = values[origin]
-
-                    override fun write(origin: String, cookie: String?) {
-                        if (cookie == null) values.remove(origin) else values[origin] = cookie
-                    }
-                }
+            val vault = MemoryVault()
             val vm =
                 CairnViewModel(
                     ApplicationProvider.getApplicationContext<Application>(),
                     vault,
                     beaconOrigin = "",
                 )
-            compose.setContent {
-                val state by vm.state.collectAsStateWithLifecycle()
-                LaunchedEffect(Unit) {
-                    vm.state.first { it.ready }
-                    vm.connect(server.url("/").toString())
-                }
+            setConnectedContent(vm, server.url("/").toString()) { state ->
                 CairnTheme { if (state.session.authenticated) NodesScreen(vm, state) }
             }
             compose.waitUntil(20000) {
@@ -388,12 +378,19 @@ abstract class NodePlacementCases {
                     .fetchSemanticsNodes()
                     .isNotEmpty()
             }
-            // The page renders before connect() finishes refreshing the workspace, and
-            // vm.perform ignores actions until then. This control's own busy state does not
-            // reflect it.
+            // The preview shares vm.perform with other machine actions.
+            compose.waitUntil(10000) { !vm.state.value.busy }
+            val otherAction = CompletableDeferred<Unit>()
+            compose.runOnIdle { vm.perform { otherAction.await() } }
+            try {
+                compose.onNodeWithText("Passer en Natif administrateur").assertIsNotEnabled()
+            } finally {
+                otherAction.complete(Unit)
+            }
             compose.waitUntil(10000) { !vm.state.value.busy }
             compose
                 .onNodeWithText("Passer en Natif administrateur")
+                .assertIsEnabled()
                 .performScrollTo()
                 .performClick()
             compose.waitUntil(10000) {
@@ -440,29 +437,7 @@ abstract class NodePlacementCases {
     @Test
     fun nativeNodeEditorRequiresExplicitPeopleAndSupportsSixExecutionSlots() {
         var saved: NodeConfiguration? = null
-        val node =
-            ExecutionNode(
-                id = "beac7d45-75ca-544c-a4f6-a61c1e5787f2",
-                name = "Desktop",
-                status = "online",
-                slots = 1,
-                capabilities =
-                    NodeCapabilities(
-                        backend = "native",
-                        os = "",
-                        arch = "",
-                        cpu = 1,
-                        memoryMiB = 128,
-                        diskMiB = 128,
-                        kvm = false,
-                        diskTotalMiB = 128,
-                    ),
-                createdAt = 0,
-                revision = "fixture",
-                limits = NodeResources(cpu = 1, memoryMiB = 256, diskMiB = 128),
-                storage = NodeStoragePolicy(),
-                staleDisks = StaleDisks(count = 0, diskMiB = 0),
-            )
+        val node = nativeNode("Desktop")
         compose.setContent {
             CairnTheme {
                 NodeEditor(
@@ -535,6 +510,7 @@ abstract class NodePlacementCases {
                 assertEquals(true, saved?.nativeEnabled)
                 assertEquals(listOf("trusted"), saved?.nativeAccounts)
                 assertEquals(6, saved?.slots)
+                assertEquals(node.limits, saved?.limits)
             }
             compose
                 .onNodeWithContentDescription(helpLabel("Slots et budgets partagés"))
@@ -583,7 +559,7 @@ abstract class NodePlacementCases {
     @Test
     fun dismissingTheConfigurationOfANewNativeNodeCancelsTheLastStep() = nativeEnrollment(false)
 
-    private fun requestEnrollmentCode(code: String, enrolled: AtomicBoolean) {
+    private fun requestEnrollmentCode(code: String, enrolled: AtomicBoolean? = null) {
         // The page renders before connect() finishes refreshing the workspace.
         compose.waitUntil(10000) {
             compose
@@ -599,7 +575,7 @@ abstract class NodePlacementCases {
 
         // The machine can only connect after the owner has read the code. An inventory
         // poll between the POST and the first rendered frame must not skip this step.
-        enrolled.set(true)
+        enrolled?.set(true)
     }
 
     private fun nativeEnrollment(save: Boolean) {
@@ -664,28 +640,14 @@ abstract class NodePlacementCases {
                     }
                 }
             server.start()
-            val vault =
-                object : SessionVault {
-                    private val values = mutableMapOf<String, String>()
-
-                    override fun read(origin: String) = values[origin]
-
-                    override fun write(origin: String, cookie: String?) {
-                        if (cookie == null) values.remove(origin) else values[origin] = cookie
-                    }
-                }
+            val vault = MemoryVault()
             val vm =
                 CairnViewModel(
                     ApplicationProvider.getApplicationContext<Application>(),
                     vault,
                     beaconOrigin = "",
                 )
-            compose.setContent {
-                val state by vm.state.collectAsStateWithLifecycle()
-                LaunchedEffect(Unit) {
-                    vm.state.first { it.ready }
-                    vm.connect(server.url("/").toString())
-                }
+            setConnectedContent(vm, server.url("/").toString()) { state ->
                 CairnTheme { if (state.session.authenticated) NodesScreen(vm, state) }
             }
             compose.waitUntil(20000) {
@@ -788,12 +750,7 @@ abstract class NodePlacementCases {
             machineAction("Révoquer")
             compose.onNodeWithText("grep ^/var/lib/cairn-native/", substring = true).assertExists()
             compose.onNodeWithText("Copier la commande").performScrollTo().assertIsDisplayed()
-            compose.waitUntil(10000) {
-                compose
-                    .onAllNodes(hasText("Confirmer") and isEnabled())
-                    .fetchSemanticsNodes()
-                    .isNotEmpty()
-            }
+            waitForEnabledConfirmation()
             compose.onNodeWithText("Confirmer").assertIsEnabled()
             compose
                 .onNodeWithContentDescription(helpLabel("Désinstallation"))
@@ -859,59 +816,18 @@ abstract class NodePlacementCases {
                                 path == "/api/installations/fixture/api/agents" ->
                                     wireJson.encodeToString(
                                         build.cairn.contracts.ListAgentsOutput(
-                                            listOf(
-                                                Agent(
-                                                    exclusiveNodes = emptyList(),
-                                                    plugins = emptyList(),
-                                                    revision = "",
-                                                    createdAt = 0,
-                                                    access =
-                                                        AccessPolicy(
-                                                            mcpTools =
-                                                                build.cairn.contracts.McpTools(
-                                                                    emptyMap()
-                                                                ),
-                                                            projects = null,
-                                                            skills = null,
-                                                            mcps = null,
-                                                        ),
-                                                    id = MAIN_AGENT_ID,
-                                                    name = "Agent principal",
-                                                )
-                                            )
+                                            listOf(mainAgentFixture("Agent principal"))
                                         )
                                     )
                                 path.endsWith("/models") -> """{"connected":true,"models":[]}"""
-                                else ->
-                                    if (
-                                        request.requestUrl
-                                            ?.encodedPath
-                                            ?.endsWith("/api/projects") == true
-                                    )
-                                        """{"projects":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/agents") ==
-                                            true
-                                    )
-                                        """{"agents":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
-                                            true
-                                    )
-                                        """{"mcps":[]}"""
-                                    else "[]"
+                                else -> emptyCollectionBody(request.requestUrl?.encodedPath)
                             }
                         return MockResponse().setBody(nodeWireFixture(request.path, body))
                     }
                 }
             server.start()
             val vm = connectedViewModel()
-            compose.setContent {
-                val state by vm.state.collectAsStateWithLifecycle()
-                LaunchedEffect(Unit) {
-                    vm.state.first { it.ready }
-                    vm.connect(server.url("/").toString())
-                }
+            setConnectedContent(vm, server.url("/").toString()) { state ->
                 CairnTheme {
                     if (state.session.authenticated) {
                         ChatScreen(
@@ -959,43 +875,21 @@ abstract class NodePlacementCases {
                                 path == "/api/account/session" -> beaconAccountFixture("fixture")
                                 path == "/api/installations/fixture/api/overview" ->
                                     installationOverviewFixture()
-                                else ->
-                                    if (
-                                        request.requestUrl
-                                            ?.encodedPath
-                                            ?.endsWith("/api/projects") == true
-                                    )
-                                        """{"projects":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/agents") ==
-                                            true
-                                    )
-                                        """{"agents":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
-                                            true
-                                    )
-                                        """{"mcps":[]}"""
-                                    else "[]"
+                                else -> emptyCollectionBody(request.requestUrl?.encodedPath)
                             }
                         return MockResponse().setBody(nodeWireFixture(request.path, body))
                     }
                 }
             server.start()
             val vm = connectedViewModel()
-            compose.setContent {
-                val state by vm.state.collectAsStateWithLifecycle()
-                LaunchedEffect(Unit) {
-                    vm.state.first { it.ready }
-                    vm.connect(server.url("/").toString())
-                }
+            setConnectedContent(vm, server.url("/").toString()) { state ->
                 val conversations =
                     LiveSnapshot(
                         wireJson.decodeFromString(
                             """{"chats":[{"id":"running-chat","title":"Refaire l’index","agentName":"Builder","status":"running"},{"id":"elsewhere","title":"Autre machine","status":"running"}]}"""
                         )
                     )
-                CompositionLocalProvider(LocalFilSnapshot provides FilSnapshot(conversations)) {
+                CompositionLocalProvider(LocalFilSnapshot provides conversations) {
                     CairnTheme {
                         if (state.session.authenticated) NodesScreen(vm, state, opened::add)
                     }
@@ -1045,36 +939,20 @@ abstract class NodePlacementCases {
 
     @Test
     fun suspendedRunKeepsStorageFailuresVisibleAndExplainsAutomaticResume() {
+        val chatId = "00000000-0000-4000-8000-000000000095"
         MockWebServer().use { server ->
             server.dispatcher =
                 object : Dispatcher() {
                     override fun dispatch(request: RecordedRequest): MockResponse {
                         val body =
                             when (request.path!!.substringBefore('?')) {
-                                "/api/installations/fixture/api/nodes/placement/neighbor" ->
+                                "/api/installations/fixture/api/nodes/placement/$chatId" ->
                                     """{"nodes":[{"id":"b40903f9-0487-53d0-a309-c589f0cae405","name":"Serveur réservé","status":"online"}]}"""
                                 "/api/installations" -> beaconInstallationsFixture()
                                 "/api/account/session" -> beaconAccountFixture("fixture")
                                 "/api/installations/fixture/api/overview" ->
                                     installationOverviewFixture()
-                                else ->
-                                    if (
-                                        request.requestUrl
-                                            ?.encodedPath
-                                            ?.endsWith("/api/projects") == true
-                                    )
-                                        """{"projects":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/agents") ==
-                                            true
-                                    )
-                                        """{"agents":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
-                                            true
-                                    )
-                                        """{"mcps":[]}"""
-                                    else "[]"
+                                else -> emptyCollectionBody(request.requestUrl?.encodedPath)
                             }
                         return MockResponse().setBody(nodeWireFixture(request.path, body))
                     }
@@ -1084,7 +962,7 @@ abstract class NodePlacementCases {
             val execution =
                 mutableStateOf(
                     ConversationExecution(
-                        chatId = "00000000-0000-4000-8000-000000000095",
+                        chatId = chatId,
                         status = "running",
                         nodeId = LOCAL_NODE_ID,
                         suspendedByExclusive =
@@ -1098,12 +976,7 @@ abstract class NodePlacementCases {
                             ),
                     )
                 )
-            compose.setContent {
-                val state by vm.state.collectAsStateWithLifecycle()
-                LaunchedEffect(Unit) {
-                    vm.state.first { it.ready }
-                    vm.connect(server.url("/").toString())
-                }
+            setConnectedContent(vm, server.url("/").toString()) { state ->
                 CairnTheme {
                     if (state.session.authenticated) Page { NodePlacement(vm, execution.value) }
                 }
@@ -1115,6 +988,10 @@ abstract class NodePlacementCases {
                     .isNotEmpty()
             }
             compose.onNodeWithText("Machine : Runner du master").performClick()
+            // A move destination only appears once the placement response has been decoded.
+            compose.waitUntil(10000) {
+                compose.onAllNodesWithText("Déplacer…").fetchSemanticsNodes().isNotEmpty()
+            }
             compose.onNodeWithText("Compilation Android").assertExists()
             compose.onNodeWithText("Réservation jusqu’au", substring = true).assertExists()
             compose
@@ -1142,24 +1019,7 @@ abstract class NodePlacementCases {
                                 "/api/account/session" -> beaconAccountFixture("fixture")
                                 "/api/installations/fixture/api/overview" ->
                                     installationOverviewFixture()
-                                else ->
-                                    if (
-                                        request.requestUrl
-                                            ?.encodedPath
-                                            ?.endsWith("/api/projects") == true
-                                    )
-                                        """{"projects":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/agents") ==
-                                            true
-                                    )
-                                        """{"agents":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
-                                            true
-                                    )
-                                        """{"mcps":[]}"""
-                                    else "[]"
+                                else -> emptyCollectionBody(request.requestUrl?.encodedPath)
                             }
                         return MockResponse().setBody(nodeWireFixture(request.path, body))
                     }
@@ -1177,12 +1037,7 @@ abstract class NodePlacementCases {
                         storage = RunStorage(mode = "native"),
                     )
                 )
-            compose.setContent {
-                val state by vm.state.collectAsStateWithLifecycle()
-                LaunchedEffect(Unit) {
-                    vm.state.first { it.ready }
-                    vm.connect(server.url("/").toString())
-                }
+            setConnectedContent(vm, server.url("/").toString()) { state ->
                 CairnTheme {
                     if (state.session.authenticated) Page { NodePlacement(vm, execution.value) }
                 }
@@ -1239,20 +1094,14 @@ abstract class NodePlacementCases {
     private fun connectedViewModel(): CairnViewModel =
         CairnViewModel(
             ApplicationProvider.getApplicationContext<Application>(),
-            object : SessionVault {
-                private val values = mutableMapOf<String, String>()
-
-                override fun read(origin: String) = values[origin]
-
-                override fun write(origin: String, cookie: String?) {
-                    if (cookie == null) values.remove(origin) else values[origin] = cookie
-                }
-            },
+            MemoryVault(),
             beaconOrigin = "",
         )
 
     @Test
     fun ownerCanPreferOrPinAnAuthorizedNode() {
+        val original = "b40903f9-0487-53d0-a309-c589f0cae405"
+        val current = mutableStateOf(original)
         val expired = mutableStateOf(false)
         MockWebServer().use { server ->
             val saved = CopyOnWriteArrayList<JsonObject>()
@@ -1286,51 +1135,20 @@ abstract class NodePlacementCases {
                                 path == "/api/account/session" -> beaconAccountFixture("fixture")
                                 path == "/api/installations/fixture/api/overview" ->
                                     installationOverviewFixture()
-                                else ->
-                                    if (
-                                        request.requestUrl
-                                            ?.encodedPath
-                                            ?.endsWith("/api/projects") == true
-                                    )
-                                        """{"projects":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/agents") ==
-                                            true
-                                    )
-                                        """{"agents":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
-                                            true
-                                    )
-                                        """{"mcps":[]}"""
-                                    else "[]"
+                                else -> emptyCollectionBody(request.requestUrl?.encodedPath)
                             }
                         return MockResponse().setBody(nodeWireFixture(request.path, body))
                     }
                 }
             server.start()
-            val vault =
-                object : SessionVault {
-                    private val values = mutableMapOf<String, String>()
-
-                    override fun read(origin: String) = values[origin]
-
-                    override fun write(origin: String, cookie: String?) {
-                        if (cookie == null) values.remove(origin) else values[origin] = cookie
-                    }
-                }
+            val vault = MemoryVault()
             val vm =
                 CairnViewModel(
                     ApplicationProvider.getApplicationContext<Application>(),
                     vault,
                     beaconOrigin = "",
                 )
-            compose.setContent {
-                val state by vm.state.collectAsStateWithLifecycle()
-                LaunchedEffect(Unit) {
-                    vm.state.first { it.ready }
-                    vm.connect(server.url("/").toString())
-                }
+            setConnectedContent(vm, server.url("/").toString()) { state ->
                 CairnTheme {
                     if (state.session.authenticated)
                         Page {
@@ -1340,7 +1158,7 @@ abstract class NodePlacementCases {
                                     chatId = "00000000-0000-4000-8000-000000000095",
                                     status = "succeeded",
                                     environmentExpired = expired.value,
-                                    nodeId = "b40903f9-0487-53d0-a309-c589f0cae405",
+                                    nodeId = current.value,
                                     resources =
                                         ExecutionResources(
                                             cpu = 2,
@@ -1369,10 +1187,15 @@ abstract class NodePlacementCases {
             capture("execution-sheet")
             compose.onNodeWithText("Enregistrer").performScrollTo().assertIsNotEnabled()
             compose.onNodeWithText("Préférer").performClick()
-            // The sheet renders before connect() finishes refreshing the workspace, and
-            // vm.perform ignores actions until then.
             compose.waitUntil(10000) { !vm.state.value.busy }
-            compose.onNodeWithText("Enregistrer").performScrollTo().performClick()
+            val otherAction = CompletableDeferred<Unit>()
+            compose.runOnIdle { vm.perform { otherAction.await() } }
+            try {
+                compose.onNodeWithText("Enregistrer").performScrollTo().assertIsNotEnabled()
+            } finally {
+                compose.runOnIdle { otherAction.complete(Unit) }
+            }
+            compose.onNodeWithText("Enregistrer").assertIsEnabled().performClick()
             // Receipt by the server precedes the response and its UI confirmation.
             compose.waitUntil(10000) {
                 saved.size == 1 &&
@@ -1416,6 +1239,15 @@ abstract class NodePlacementCases {
             compose.onNodeWithText("Annuler").performClick()
             assertTrue(moved.isEmpty())
             compose.onNodeWithText("Déplacer maintenant").performClick()
+            compose.onNodeWithText("Changer de machine ?").assertExists()
+
+            // The selected destination becomes the current node while confirmation is open.
+            compose.runOnIdle { current.value = "824f3da3-b37b-5713-9c61-06e3f54a7ff8" }
+            compose.onNodeWithText("Changer de machine ?").assertDoesNotExist()
+            compose.onNodeWithText("Déplacer maintenant").assertIsNotEnabled()
+            compose.runOnIdle { current.value = original }
+            compose.onNodeWithText("Changer de machine ?").assertDoesNotExist()
+            compose.onNodeWithText("Déplacer maintenant").assertIsEnabled().performClick()
             compose.onNodeWithText("Confirmer").performClick()
             compose.waitUntil(10000) { moved.isNotEmpty() }
             assertEquals(true, moved[0]["discardWorkingFiles"]?.jsonPrimitive?.boolean)
@@ -1446,8 +1278,18 @@ abstract class NodePlacementCases {
         backendMigrationCompletion(false, expired = true)
     }
 
-    private fun backendMigrationCompletion(automatic: Boolean, expired: Boolean = false) {
+    @Test
+    fun migrationOptionsCanReloadAndBusyConfirmationStaysDismissible() {
+        backendMigrationCompletion(automatic = false, interruptions = true)
+    }
+
+    private fun backendMigrationCompletion(
+        automatic: Boolean,
+        expired: Boolean = false,
+        interruptions: Boolean = false,
+    ) {
         MockWebServer().use { server ->
+            val failFirstLoad = AtomicBoolean(interruptions)
             val submitted = CopyOnWriteArrayList<JsonObject>()
             val completed = AtomicBoolean(false)
             val refreshed = AtomicInteger(0)
@@ -1464,60 +1306,42 @@ abstract class NodePlacementCases {
                                             .jsonObject
                                     "{}"
                                 }
+                                path.endsWith("/backend-migration") &&
+                                    failFirstLoad.getAndSet(false) ->
+                                    return MockResponse()
+                                        .setResponseCode(400)
+                                        .setBody("""{"error":"Options unavailable"}""")
                                 path.endsWith("/backend-migration") ->
                                     """{"required":${!automatic && !completed.get()},"optional":$automatic,"environmentExpired":$expired,"fromBackend":"${if (completed.get()) "native" else "firecracker"}","toBackend":"${if (automatic && completed.get()) "firecracker" else "native"}","pending":${submitted.isNotEmpty() && !completed.get()},"nodes":[{"id":"475328ca-1491-5a74-abfb-fb52c2e04160","name":"Desktop GPU"}]}"""
                                 path == "/api/installations" -> beaconInstallationsFixture()
                                 path == "/api/account/session" -> beaconAccountFixture("fixture")
                                 path.endsWith("/overview") -> installationOverviewFixture()
-                                else ->
-                                    if (
-                                        request.requestUrl
-                                            ?.encodedPath
-                                            ?.endsWith("/api/projects") == true
-                                    )
-                                        """{"projects":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/agents") ==
-                                            true
-                                    )
-                                        """{"agents":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
-                                            true
-                                    )
-                                        """{"mcps":[]}"""
-                                    else "[]"
+                                else -> emptyCollectionBody(request.requestUrl?.encodedPath)
                             }
                         return MockResponse().setBody(nodeWireFixture(request.path, body))
                     }
                 }
             server.start()
-            val vault =
-                object : SessionVault {
-                    private val values = mutableMapOf<String, String>()
-
-                    override fun read(origin: String) = values[origin]
-
-                    override fun write(origin: String, cookie: String?) {
-                        if (cookie == null) values.remove(origin) else values[origin] = cookie
-                    }
-                }
+            val vault = MemoryVault()
             val vm =
                 CairnViewModel(
                     ApplicationProvider.getApplicationContext<Application>(),
                     vault,
                     beaconOrigin = "",
                 )
-            compose.setContent {
-                val state by vm.state.collectAsStateWithLifecycle()
-                LaunchedEffect(Unit) {
-                    vm.state.first { it.ready }
-                    vm.connect(server.url("/").toString())
-                }
+            setConnectedContent(vm, server.url("/").toString()) { state ->
                 CairnTheme {
                     if (state.session.authenticated)
                         Page { BackendMigration(vm, "run") { refreshed.incrementAndGet() } }
                 }
+            }
+            if (interruptions) {
+                val reload = "Recharger les options de migration"
+                compose.waitUntil(20000) {
+                    compose.onAllNodesWithText(reload).fetchSemanticsNodes().isNotEmpty()
+                }
+                compose.onNodeWithText("Options unavailable").assertExists()
+                compose.onNodeWithText(reload).performScrollTo().performClick()
             }
             compose.waitUntil(20000) {
                 compose
@@ -1562,10 +1386,24 @@ abstract class NodePlacementCases {
                     .assertExists()
             }
             assertTrue(submitted.isEmpty())
-            capture(if (expired) "expired-backend-confirm" else "backend-migration-confirm")
+            if (!interruptions)
+                capture(if (expired) "expired-backend-confirm" else "backend-migration-confirm")
             // The migration renders before connect() finishes refreshing the workspace, and
             // vm.perform ignores actions until then.
             compose.waitUntil(10000) { !vm.state.value.busy }
+            if (interruptions) {
+                val release = CompletableDeferred<Unit>()
+                compose.runOnIdle { vm.perform { release.await() } }
+                try {
+                    compose.onNode(hasText("Confirmer") and inConfirmation).performClick()
+                    compose.onNode(hasText("Annuler") and inConfirmation).assertIsEnabled()
+                    compose.onNode(hasText("Confirmer") and inConfirmation).assertIsEnabled()
+                    assertTrue(submitted.isEmpty())
+                } finally {
+                    release.complete(Unit)
+                }
+                compose.waitUntil(10000) { !vm.state.value.busy }
+            }
             compose.onNode(hasText("Confirmer") and inConfirmation).performClick()
             compose.waitUntil(10000) { submitted.isNotEmpty() }
             assertEquals("native", submitted[0]["backend"]?.jsonPrimitive?.content)
@@ -1640,20 +1478,11 @@ abstract class NodePlacementCases {
             val vm =
                 CairnViewModel(
                     ApplicationProvider.getApplicationContext<Application>(),
-                    object : SessionVault {
-                        override fun read(origin: String): String? = null
-
-                        override fun write(origin: String, cookie: String?) {}
-                    },
+                    NoOpSessionVault(),
                     beaconOrigin = "",
                 )
             val origin = server.url("/").toString()
-            compose.setContent {
-                val state by vm.state.collectAsStateWithLifecycle()
-                LaunchedEffect(Unit) {
-                    vm.state.first { it.ready }
-                    vm.connect(origin)
-                }
+            setConnectedContent(vm, origin) { state ->
                 CairnTheme { if (state.session.authenticated) NodesScreen(vm, state) }
             }
             compose.waitUntil(20000) {
@@ -1662,7 +1491,7 @@ abstract class NodePlacementCases {
             compose.onNodeWithText("Serveur test").performClick()
             compose.onNodeWithContentDescription("Actions de la machine").performClick()
             compose.onNodeWithText("Passer en natif").performClick()
-            requestEnrollmentCode("code-1", AtomicBoolean())
+            requestEnrollmentCode("code-1")
             compose.onNodeWithText("Passer en natif").assertExists()
 
             repeat(2) { compose.onNodeWithContentDescription("Retour").performClick() }
@@ -1673,7 +1502,7 @@ abstract class NodePlacementCases {
 
             // Its own pending code stays readable, under the name it was created for.
             compose.onNodeWithText("Nom de la machine").performTextInput("Desk")
-            requestEnrollmentCode("code-2", AtomicBoolean())
+            requestEnrollmentCode("code-2")
             compose.onNodeWithContentDescription("Retour").performClick()
             compose.onNodeWithContentDescription("Ajouter une machine").performClick()
             compose.onNodeWithText("code-2").assertExists()
@@ -1748,24 +1577,7 @@ abstract class NodePlacementCases {
                                 path == "/api/account/session" -> beaconAccountFixture("fixture")
                                 path == "/api/installations/fixture/api/overview" ->
                                     installationOverviewFixture()
-                                else ->
-                                    if (
-                                        request.requestUrl
-                                            ?.encodedPath
-                                            ?.endsWith("/api/projects") == true
-                                    )
-                                        """{"projects":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/agents") ==
-                                            true
-                                    )
-                                        """{"agents":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
-                                            true
-                                    )
-                                        """{"mcps":[]}"""
-                                    else "[]"
+                                else -> emptyCollectionBody(request.requestUrl?.encodedPath)
                             }
                         return MockResponse().setBody(nodeWireFixture(request.path, body)).apply {
                             // Keep the save busy while the subsequent node refresh is in flight.
@@ -1783,28 +1595,14 @@ abstract class NodePlacementCases {
                     }
                 }
             server.start()
-            val vault =
-                object : SessionVault {
-                    private val values = mutableMapOf<String, String>()
-
-                    override fun read(origin: String) = values[origin]
-
-                    override fun write(origin: String, cookie: String?) {
-                        if (cookie == null) values.remove(origin) else values[origin] = cookie
-                    }
-                }
+            val vault = MemoryVault()
             val vm =
                 CairnViewModel(
                     ApplicationProvider.getApplicationContext<Application>(),
                     vault,
                     beaconOrigin = "",
                 )
-            compose.setContent {
-                val state by vm.state.collectAsStateWithLifecycle()
-                LaunchedEffect(Unit) {
-                    vm.state.first { it.ready }
-                    vm.connect(server.url("/").toString())
-                }
+            setConnectedContent(vm, server.url("/").toString()) { state ->
                 CairnTheme { if (state.session.authenticated) NodesScreen(vm, state) }
             }
             compose.waitUntil(20000) {
@@ -1870,12 +1668,7 @@ abstract class NodePlacementCases {
             compose.onNodeWithText("Gérer").assertExists()
             compose.onNodeWithText("Anciens disques : 2 Gio (1 conversation)").assertExists()
             compose.onNodeWithText("Libérer").performScrollTo().performClick()
-            compose.waitUntil(10000) {
-                compose
-                    .onAllNodes(hasText("Confirmer") and isEnabled())
-                    .fetchSemanticsNodes()
-                    .isNotEmpty()
-            }
+            waitForEnabledConfirmation()
             compose.onNodeWithText("Confirmer").performClick()
             compose.waitUntil(10000) {
                 compose
@@ -1940,44 +1733,18 @@ abstract class NodePlacementCases {
             compose.onNodeWithText("Slots d’exécution").performTextReplacement("12")
             compose.onNodeWithText("Autoriser Agent test").assertDoesNotExist()
             compose.onNodeWithText("Enregistrer").performSaveAfterTyping()
-            compose.waitUntil(10000) {
-                writes.any {
-                    it.first ==
-                        "/api/installations/fixture/api/nodes/b40903f9-0487-53d0-a309-c589f0cae405"
-                }
-            }
-            assertEquals(
-                3,
-                writes
-                    .first {
-                        it.first ==
-                            "/api/installations/fixture/api/nodes/b40903f9-0487-53d0-a309-c589f0cae405"
-                    }
-                    .second["limits"]!!
-                    .jsonObject["cpu"]!!
-                    .jsonPrimitive
-                    .int,
-            )
+            val configurationPath =
+                "/api/installations/fixture/api/nodes/b40903f9-0487-53d0-a309-c589f0cae405"
+            compose.waitUntil(10000) { writes.any { it.first == configurationPath } }
+            val configuration = writes.first { it.first == configurationPath }.second
+            assertEquals(3, configuration["limits"]!!.jsonObject["cpu"]!!.jsonPrimitive.int)
             // Exclusive grants stay with the agents: the node never sends them.
-            assertFalse(
-                "exclusiveAgents" in
-                    writes
-                        .first {
-                            it.first ==
-                                "/api/installations/fixture/api/nodes/b40903f9-0487-53d0-a309-c589f0cae405"
-                        }
-                        .second
-            )
+            assertFalse("exclusiveAgents" in configuration)
             compose.waitUntil(10000) {
                 compose.onAllNodesWithText("Budget CPU partagé").fetchSemanticsNodes().isEmpty()
             }
             machineAction("Révoquer")
-            compose.waitUntil(10000) {
-                compose
-                    .onAllNodes(hasText("Confirmer") and isEnabled())
-                    .fetchSemanticsNodes()
-                    .isNotEmpty()
-            }
+            waitForEnabledConfirmation()
             compose
                 .onNodeWithText(
                     "Les fichiers de travail de cette conversation seront perdus.",

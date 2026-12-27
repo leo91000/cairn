@@ -1,4 +1,9 @@
-import type { Page, TestInfo } from '@playwright/test'
+import type {
+  Locator,
+  Page,
+  Route,
+  TestInfo,
+} from '@playwright/test'
 import type { Workspace } from './fixtures'
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
@@ -32,8 +37,17 @@ connection.rollback()
 `
   const holder = spawn('python3', ['-u', '-c', script, join(workspace.service.config.dataDir, 'manager.db')], { stdio: ['pipe', 'pipe', 'pipe'] })
   const closed = once(holder, 'close')
+  let stderr = ''
+  holder.stderr.setEncoding('utf8').on('data', (chunk) => {
+    stderr += chunk
+  })
   try {
-    const [ready] = await once(holder.stdout, 'data')
+    const [ready] = await Promise.race([
+      once(holder.stdout, 'data'),
+      closed.then(([code, signal]) => {
+        throw new Error(`SQLite writer exited before ready (${signal ?? code}): ${stderr.trim()}`)
+      }),
+    ])
     expect(ready.toString()).toContain('ready')
     expect(workspace.service.store.run(existing.chatId)).toMatchObject({ chatId: existing.chatId })
   }
@@ -56,8 +70,7 @@ async function seed(workspace: Workspace) {
 }
 
 async function signIn(page: Page, unfold = true) {
-  await page.goto(workspacePath('/'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/')
   await expect(page.getByRole('heading', { name: 'Fil', exact: true }).first()).toBeVisible({ timeout: 30000 })
   if (unfold)
     await showWholeFil(page)
@@ -66,6 +79,46 @@ async function signIn(page: Page, unfold = true) {
 async function capture(page: Page, testInfo: TestInfo, name: string) {
   await page.evaluate(() => document.fonts.ready)
   await page.screenshot({ path: testInfo.outputPath(`${name}.png`) })
+}
+
+const filStream = '**/api/chats/stream?**'
+
+function streamCursor(route: Route) {
+  return new URL(route.request().url()).searchParams.get('after')
+    ?? route.request().headers()['last-event-id']
+}
+
+function fulfillFilReset(route: Route, id: number, chats: unknown[]) {
+  return route.fulfill({
+    contentType: 'text/event-stream',
+    body: `id: ${id}\nevent: batch\ndata: ${JSON.stringify({
+      events: [],
+      state: {
+        execution: null,
+        chat: null,
+        chats,
+        artifacts: [],
+      },
+      reset: true,
+      more: false,
+    })}\n\n`,
+  })
+}
+
+function mockFilStream(page: Page, chats: unknown[]) {
+  return page.route(filStream, route => fulfillFilReset(route, 0, chats))
+}
+
+async function holdFilUpdate(page: Page, initial: unknown[], updated: unknown[]) {
+  const deliverUpdate = Promise.withResolvers<void>()
+  await page.route(filStream, async (route) => {
+    const after = streamCursor(route)
+    const sendUpdate = after === '1' || after === '2'
+    if (sendUpdate)
+      await deliverUpdate.promise
+    await fulfillFilReset(route, sendUpdate ? 2 : 1, sendUpdate ? updated : initial)
+  })
+  return deliverUpdate
 }
 
 test('workspace keyboard navigation bypasses a long Fil', async ({ page, workspace }) => {
@@ -79,20 +132,7 @@ test('workspace keyboard navigation bypasses a long Fil', async ({ page, workspa
     title: `Running conversation ${index + 1}`,
     status: 'running',
   }))
-  await page.route('**/api/chats/stream?**', route => route.fulfill({
-    contentType: 'text/event-stream',
-    body: `id: 0\nevent: batch\ndata: ${JSON.stringify({
-      events: [],
-      state: {
-        execution: null,
-        chat: null,
-        chats,
-        artifacts: [],
-      },
-      reset: true,
-      more: false,
-    })}\n\n`,
-  }))
+  await mockFilStream(page, chats)
   await signIn(page)
   await expect(filList(page).getByRole('region', { name: 'At work', exact: true }).locator('[data-fil-key]')).toHaveCount(31)
 
@@ -420,20 +460,7 @@ test.describe('hover previews', () => {
       updatedAt: now - index * 1000,
       preview: withPreview(index) ? Array.from({ length: 12 }, (_, line) => `Result ${index}, line ${line + 1}`).join('\n') : null,
     }))
-    await page.route('**/api/chats/stream?**', route => route.fulfill({
-      contentType: 'text/event-stream',
-      body: `id: 0\nevent: batch\ndata: ${JSON.stringify({
-        events: [],
-        state: {
-          execution: null,
-          chat: null,
-          chats,
-          artifacts: [],
-        },
-        reset: true,
-        more: false,
-      })}\n\n`,
-    }))
+    await mockFilStream(page, chats)
     await signIn(page)
     await page.evaluate(() => document.fonts.ready)
   }
@@ -548,20 +575,7 @@ test.describe('hover previews', () => {
       updatedAt: now - index * 1000,
       preview: index === 8 ? Array.from({ length: 6 }, (_, line) => `Line ${line + 1} of the result`).join('\n') : null,
     }))
-    await page.route('**/api/chats/stream?**', route => route.fulfill({
-      contentType: 'text/event-stream',
-      body: `id: 0\nevent: batch\ndata: ${JSON.stringify({
-        events: [],
-        state: {
-          execution: null,
-          chat: null,
-          chats,
-          artifacts: [],
-        },
-        reset: true,
-        more: false,
-      })}\n\n`,
-    }))
+    await mockFilStream(page, chats)
     await signIn(page)
     const trigger = filList(page).getByRole('button', { name: `Open “${title}”`, exact: true })
     await expect(trigger).toBeVisible()
@@ -605,20 +619,7 @@ test.describe('hover previews', () => {
       updatedAt: now - 1000,
       preview: null,
     }]
-    await page.route('**/api/chats/stream?**', route => route.fulfill({
-      contentType: 'text/event-stream',
-      body: `id: 0\nevent: batch\ndata: ${JSON.stringify({
-        events: [],
-        state: {
-          execution: null,
-          chat: null,
-          chats,
-          artifacts: [],
-        },
-        reset: true,
-        more: false,
-      })}\n\n`,
-    }))
+    await mockFilStream(page, chats)
     await signIn(page)
     const row = page.locator(`[data-fil-key="chat:${chat.id}"]`)
     const trigger = row.getByRole('button', { name: 'Open “Unread result preview”', exact: true })
@@ -686,20 +687,7 @@ test.describe('hover previews', () => {
       unread: false,
       updatedAt: now,
     }]
-    await page.route('**/api/chats/stream?**', route => route.fulfill({
-      contentType: 'text/event-stream',
-      body: `id: 0\nevent: batch\ndata: ${JSON.stringify({
-        events: [],
-        state: {
-          execution: null,
-          chat: null,
-          chats,
-          artifacts: [],
-        },
-        reset: true,
-        more: false,
-      })}\n\n`,
-    }))
+    await mockFilStream(page, chats)
     await signIn(page)
     const unread = filList(page).getByRole('button', { name: 'Open “Long unread result”', exact: true })
     const running = filList(page).getByRole('button', { name: 'Open “Running after unread”', exact: true })
@@ -757,30 +745,17 @@ test('delegated conversations keep their requester in attention cards and live r
     requester: { chatId: parent.id, title: 'Review the send queue' },
     ...task,
   }))
-  await page.route('**/api/chats/stream?**', route => route.fulfill({
-    contentType: 'text/event-stream',
-    body: `id: 0\nevent: batch\ndata: ${JSON.stringify({
-      events: [],
-      state: {
-        execution: null,
-        chat: null,
-        chats: [{
-          ...chats.find(chat => chat.title === 'Working child')!,
-          id: parent.id,
-          title: 'Review the send queue',
-          requester: undefined,
-        }, ...chats, {
-          ...chats.find(chat => chat.title === 'Working child')!,
-          id: grandchild,
-          title: 'Nested verification',
-          requester: { chatId: chats.find(chat => chat.title === 'Working child')!.id, title: 'Working child' },
-        }],
-        artifacts: [],
-      },
-      reset: true,
-      more: false,
-    })}\n\n`,
-  }))
+  await mockFilStream(page, [{
+    ...chats.find(chat => chat.title === 'Working child')!,
+    id: parent.id,
+    title: 'Review the send queue',
+    requester: undefined,
+  }, ...chats, {
+    ...chats.find(chat => chat.title === 'Working child')!,
+    id: grandchild,
+    title: 'Nested verification',
+    requester: { chatId: chats.find(chat => chat.title === 'Working child')!.id, title: 'Working child' },
+  }])
   await signIn(page)
   const fil = filList(page)
   const level = fil.locator(`[data-fil-key="chat:${grandchild}"]`).getByTestId('fil-requester')
@@ -884,20 +859,7 @@ test('At work reveals and focuses the Running section in a short landscape windo
     status: 'running',
     updatedAt: now,
   }
-  await page.route('**/api/chats/stream?**', route => route.fulfill({
-    contentType: 'text/event-stream',
-    body: `id: 0\nevent: batch\ndata: ${JSON.stringify({
-      events: [],
-      state: {
-        execution: null,
-        chat: null,
-        chats: [...failed, running],
-        artifacts: [],
-      },
-      reset: true,
-      more: false,
-    })}\n\n`,
-  }))
+  await mockFilStream(page, [...failed, running])
   await page.addInitScript(() => localStorage.setItem('cairn.fil.collapsed.running', '1'))
   await signIn(page, false)
 
@@ -932,28 +894,7 @@ isolatedWorkspaceTest('a live Needs you update keeps the focused collapsed Recen
     title: `Live failure ${index + 1}`,
     status: 'failed',
   }))
-  const deliverUpdate = Promise.withResolvers<void>()
-  await page.route('**/api/chats/stream?**', async (route) => {
-    const after = new URL(route.request().url()).searchParams.get('after')
-      ?? route.request().headers()['last-event-id']
-    const sendUpdate = after === '1' || after === '2'
-    if (sendUpdate)
-      await deliverUpdate.promise
-    await route.fulfill({
-      contentType: 'text/event-stream',
-      body: `id: ${sendUpdate ? 2 : 1}\nevent: batch\ndata: ${JSON.stringify({
-        events: [],
-        state: {
-          execution: null,
-          chat: null,
-          chats: sendUpdate ? [...failed, recent] : [recent],
-          artifacts: [],
-        },
-        reset: true,
-        more: false,
-      })}\n\n`,
-    })
-  })
+  const deliverUpdate = await holdFilUpdate(page, [recent], [...failed, recent])
 
   try {
     await signIn(page, false)
@@ -978,15 +919,7 @@ isolatedWorkspaceTest('a live Needs you update keeps the focused collapsed Recen
   }
 })
 
-isolatedWorkspaceTest('a scrolled-away Fil row menu returns keyboard focus inside the visible scrollport', async ({ page, workspace }) => {
-  await page.setViewportSize({ width: 720, height: 320 })
-  for (let index = 0; index < 18; index++) {
-    const chat = await workspace.api('/api/chats', 'POST', {})
-    workspace.service.store.put('chats', { id: chat.id, title: `Conversation ${index + 1}` })
-  }
-
-  await signIn(page)
-
+async function dismissFilMenuWithWheel(page: Page) {
   const trigger = filList(page).getByRole('button', { name: /^More actions for/ }).first()
   await trigger.scrollIntoViewIfNeeded()
   await trigger.press('Enter')
@@ -1003,6 +936,19 @@ isolatedWorkspaceTest('a scrolled-away Fil row menu returns keyboard focus insid
   await page.mouse.wheel(0, 500)
   await expect(menu).toBeHidden()
   await expect.poll(() => scrollport.evaluate(element => element.scrollTop)).toBeGreaterThan(400)
+  return scrollport
+}
+
+isolatedWorkspaceTest('a scrolled-away Fil row menu returns keyboard focus inside the visible scrollport', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 720, height: 320 })
+  for (let index = 0; index < 18; index++) {
+    const chat = await workspace.api('/api/chats', 'POST', {})
+    workspace.service.store.put('chats', { id: chat.id, title: `Conversation ${index + 1}` })
+  }
+
+  await signIn(page)
+
+  const scrollport = await dismissFilMenuWithWheel(page)
   await expect(sidebar(page).getByRole('button', { name: 'Filter the Fil', exact: true })).not.toBeInViewport()
   await expect.poll(() => scrollport.evaluate((element) => {
     const active = element.ownerDocument.activeElement
@@ -1039,6 +985,19 @@ async function delayFilMenuAnchorExit(page: Page, menuLabel: string) {
       }
     }
   }, menuLabel)
+}
+
+async function expectFocusedOpenButtonInView(scrollport: Locator) {
+  await expect.poll(() => scrollport.evaluate((element) => {
+    const active = element.ownerDocument.activeElement
+    if (!active?.matches('button[data-fil-control="open"]') || !element.contains(active))
+      return false
+
+    const viewport = element.getBoundingClientRect()
+    const focus = active.getBoundingClientRect()
+    return focus.top >= viewport.top && focus.bottom <= viewport.bottom
+      && focus.left >= viewport.left && focus.right <= viewport.right
+  })).toBe(true)
 }
 
 isolatedWorkspaceTest('a live Fil update preserves the wheel scroll while a row menu dismisses', async ({ page, workspace }) => {
@@ -1084,16 +1043,7 @@ isolatedWorkspaceTest('a live Fil update preserves the wheel scroll while a row 
   await expect(menu).toBeHidden()
   await expect(originalRowAfterUpdate).not.toBeInViewport()
   await expect(filter).not.toBeInViewport()
-  await expect.poll(() => scrollport.evaluate((element) => {
-    const active = element.ownerDocument.activeElement
-    if (!active?.matches('button[data-fil-control="open"]') || !element.contains(active))
-      return false
-
-    const viewport = element.getBoundingClientRect()
-    const focus = active.getBoundingClientRect()
-    return focus.top >= viewport.top && focus.bottom <= viewport.bottom
-      && focus.left >= viewport.left && focus.right <= viewport.right
-  })).toBe(true)
+  await expectFocusedOpenButtonInView(scrollport)
 })
 
 isolatedWorkspaceTest('regrouping a scrolled-away Fil menu row preserves the wheel position', async ({ page, workspace }) => {
@@ -1113,28 +1063,7 @@ isolatedWorkspaceTest('regrouping a scrolled-away Fil menu row preserves the whe
     finishedAt: now - index * 1000,
   }))
   const regrouped = { ...recent[0], status: 'failed' }
-  const deliverUpdate = Promise.withResolvers<void>()
-  await page.route('**/api/chats/stream?**', async (route) => {
-    const after = new URL(route.request().url()).searchParams.get('after')
-      ?? route.request().headers()['last-event-id']
-    const updated = after === '1' || after === '2'
-    if (updated)
-      await deliverUpdate.promise
-    await route.fulfill({
-      contentType: 'text/event-stream',
-      body: `id: ${updated ? 2 : 1}\nevent: batch\ndata: ${JSON.stringify({
-        events: [],
-        state: {
-          execution: null,
-          chat: null,
-          chats: updated ? [regrouped, ...recent.slice(1)] : recent,
-          artifacts: [],
-        },
-        reset: true,
-        more: false,
-      })}\n\n`,
-    })
-  })
+  const deliverUpdate = await holdFilUpdate(page, recent, [regrouped, ...recent.slice(1)])
 
   try {
     await delayFilMenuAnchorExit(page, menuLabel)
@@ -1158,16 +1087,7 @@ isolatedWorkspaceTest('regrouping a scrolled-away Fil menu row preserves the whe
     await expect(menu).toBeHidden()
     await expect(original).not.toBeInViewport()
     await expect.poll(() => scrollport.evaluate(element => element.scrollTop)).toBeGreaterThan(400)
-    await expect.poll(() => scrollport.evaluate((element) => {
-      const active = element.ownerDocument.activeElement
-      if (!active?.matches('button[data-fil-control="open"]') || !element.contains(active))
-        return false
-
-      const viewport = element.getBoundingClientRect()
-      const focus = active.getBoundingClientRect()
-      return focus.top >= viewport.top && focus.bottom <= viewport.bottom
-        && focus.left >= viewport.left && focus.right <= viewport.right
-    })).toBe(true)
+    await expectFocusedOpenButtonInView(scrollport)
   }
   finally {
     deliverUpdate.resolve()
@@ -1200,29 +1120,15 @@ isolatedWorkspaceTest('a live Fil insertion keeps an open menu anchored to a pre
   const olderAttention = failedRows('Older attention', 8, now)
   const deliverUpdate = Promise.withResolvers<void>()
   const deliverMore = Promise.withResolvers<void>()
-  await page.route('**/api/chats/stream?**', async (route) => {
-    const after = new URL(route.request().url()).searchParams.get('after')
-      ?? route.request().headers()['last-event-id']
+  await page.route(filStream, async (route) => {
+    const after = streamCursor(route)
     const id = after === '2' || after === '3' ? 3 : after === '1' ? 2 : 1
     if (id === 3)
       await deliverMore.promise
     else if (id === 2)
       await deliverUpdate.promise
     const chats = [...(id >= 2 ? newerAttention : []), ...initialAttention, ...(id === 3 ? olderAttention : []), recent]
-    await route.fulfill({
-      contentType: 'text/event-stream',
-      body: `id: ${id}\nevent: batch\ndata: ${JSON.stringify({
-        events: [],
-        state: {
-          execution: null,
-          chat: null,
-          chats,
-          artifacts: [],
-        },
-        reset: true,
-        more: false,
-      })}\n\n`,
-    })
+    await fulfillFilReset(route, id, chats)
   })
 
   try {
@@ -1275,47 +1181,11 @@ isolatedWorkspaceTest('a later live update still reveals a settled scrolled-away
     updatedAt: now + (index + 1) * 1000,
     finishedAt: now + (index + 1) * 1000,
   }))
-  const deliverUpdate = Promise.withResolvers<void>()
-  await page.route('**/api/chats/stream?**', async (route) => {
-    const after = new URL(route.request().url()).searchParams.get('after')
-      ?? route.request().headers()['last-event-id']
-    const sendUpdate = after === '1' || after === '2'
-    if (sendUpdate)
-      await deliverUpdate.promise
-    await route.fulfill({
-      contentType: 'text/event-stream',
-      body: `id: ${sendUpdate ? 2 : 1}\nevent: batch\ndata: ${JSON.stringify({
-        events: [],
-        state: {
-          execution: null,
-          chat: null,
-          chats: sendUpdate ? [...liveAttention, ...recentChats] : recentChats,
-          artifacts: [],
-        },
-        reset: true,
-        more: false,
-      })}\n\n`,
-    })
-  })
+  const deliverUpdate = await holdFilUpdate(page, recentChats, [...liveAttention, ...recentChats])
 
   try {
     await signIn(page)
-    const trigger = filList(page).getByRole('button', { name: /^More actions for/ }).first()
-    await trigger.scrollIntoViewIfNeeded()
-    await trigger.press('Enter')
-    const menu = page.getByRole('menu', { name: /^More actions for/ })
-    await expect(menu.getByRole('menuitem').first()).toBeFocused()
-
-    const scrollport = page.locator('[data-fil-scroller]')
-    const bounds = (await scrollport.boundingBox())!
-    const menuBounds = (await menu.boundingBox())!
-    const wheelY = menuBounds.y + menuBounds.height + 16 < bounds.y + bounds.height
-      ? bounds.y + bounds.height - 14
-      : bounds.y + 14
-    await page.mouse.move(bounds.x + 14, wheelY)
-    await page.mouse.wheel(0, 500)
-    await expect(menu).toBeHidden()
-    await expect.poll(() => scrollport.evaluate(element => element.scrollTop)).toBeGreaterThan(400)
+    const scrollport = await dismissFilMenuWithWheel(page)
     await expect.poll(() => scrollport.evaluate((element) => {
       const active = element.ownerDocument.activeElement
       const viewport = element.getBoundingClientRect()
@@ -1363,28 +1233,7 @@ isolatedWorkspaceTest('a live Needs you update moves the open Unread actions men
     title: 'Live failure above the menu',
     status: 'failed',
   }
-  const deliverUpdate = Promise.withResolvers<void>()
-  await page.route('**/api/chats/stream?**', async (route) => {
-    const after = new URL(route.request().url()).searchParams.get('after')
-      ?? route.request().headers()['last-event-id']
-    const sendUpdate = after === '1' || after === '2'
-    if (sendUpdate)
-      await deliverUpdate.promise
-    await route.fulfill({
-      contentType: 'text/event-stream',
-      body: `id: ${sendUpdate ? 2 : 1}\nevent: batch\ndata: ${JSON.stringify({
-        events: [],
-        state: {
-          execution: null,
-          chat: null,
-          chats: sendUpdate ? [failed, unread] : [unread],
-          artifacts: [],
-        },
-        reset: true,
-        more: false,
-      })}\n\n`,
-    })
-  })
+  const deliverUpdate = await holdFilUpdate(page, [unread], [failed, unread])
 
   try {
     await signIn(page, false)
@@ -1663,25 +1512,12 @@ isolatedWorkspaceTest('pointer return from Settings keeps the short sidebar scro
 isolatedWorkspaceTest('the Fil open button describes the provider account needed', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   const chat = await workspace.api('/api/chats', 'POST', {})
-  await page.route('**/api/chats/stream?**', route => route.fulfill({
-    contentType: 'text/event-stream',
-    body: `id: 0\nevent: batch\ndata: ${JSON.stringify({
-      events: [],
-      state: {
-        execution: null,
-        chat: null,
-        chats: [{
-          ...chat,
-          title: 'Working conversation',
-          status: 'queued',
-          accountRequired: 'codex',
-        }],
-        artifacts: [],
-      },
-      reset: true,
-      more: false,
-    })}\n\n`,
-  }))
+  await mockFilStream(page, [{
+    ...chat,
+    title: 'Working conversation',
+    status: 'queued',
+    accountRequired: 'codex',
+  }])
   await signIn(page)
   const needsYou = filList(page).getByRole('region', { name: 'Needs you', exact: true })
   const open = needsYou.getByRole('button', { name: 'Open “Working conversation”', exact: true })
@@ -1701,20 +1537,7 @@ test('automatic quota waits appear with scheduled resumptions without a deadline
     agentName: 'Ops',
     pendingQuestions: 0,
   }
-  await page.route('**/api/chats/stream?**', route => route.fulfill({
-    contentType: 'text/event-stream',
-    body: `id: 0\nevent: batch\ndata: ${JSON.stringify({
-      events: [],
-      state: {
-        execution: null,
-        chat: null,
-        chats: [quota],
-        artifacts: [],
-      },
-      reset: true,
-      more: false,
-    })}\n\n`,
-  }))
+  await mockFilStream(page, [quota])
   await signIn(page)
   const waiting = filList(page)
   const row = waiting.locator(`[data-fil-key="chat:${chat.id}"]`)
@@ -1765,6 +1588,25 @@ test('exclusive suspension stays live and suppresses working indicators until re
     await workspace.api(`/api/chats/${chat.id}/stop`, 'POST')
     await workspace.api(`/api/chats/${chat.id}`, 'DELETE', { confirm: true })
   }
+})
+
+test('an interrupted G shortcut leaves the next hint its full duration', async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: 'reduce' })
+  await page.clock.install()
+  await signIn(page, false)
+  await page.getByRole('button', { name: 'Filter the Fil', exact: true }).focus()
+  await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000))
+  const hint = page.getByRole('status').filter({ hasText: 'G then F' })
+
+  await page.keyboard.press('g')
+  await page.clock.runFor(300)
+  await page.keyboard.press('x')
+  await page.clock.runFor(600)
+  await page.keyboard.press('g')
+  await page.clock.runFor(600)
+  await expect(hint).toBeVisible()
+  await page.clock.runFor(700)
+  await expect(hint).toHaveCount(0)
 })
 
 test('the Fil, sidebar and shortcuts lead through the workspace', async ({ page, workspace }, testInfo) => {

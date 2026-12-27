@@ -28,11 +28,14 @@ const nothing = {
 
 beforeEach(() => {
   questions.value = false
-  side = effectScope(true).run(() => useConversationSide({
+  const scope = effectScope(true)
+  side = scope.run(() => useConversationSide({
     questionsOpen: () => questions.value,
     closeQuestions: () => questions.value = false,
     closeFiles: () => side.fileBeside.value = false,
   }))!
+
+  return () => scope.stop()
 })
 
 describe('the space beside a conversation', () => {

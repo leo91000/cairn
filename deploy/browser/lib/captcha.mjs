@@ -59,7 +59,6 @@ const CAPTCHA_TEXT_PATTERNS = [
   /please\s+complete\s+the\s+captcha/i,
   /veuillez\s+compl[ée]ter\s+le\s+captcha/i,
   /attention\s+required!\s*\|\s*cloudflare/i,
-  /press\s*&\s*hold\s+to\s+confirm\s+you\s+are\s+(?:a\s+)?human/i,
 ]
 
 export function isCaptchaSelector(selector) {
@@ -98,24 +97,13 @@ export function detectCaptchaFromMetadata({
     }
   }
 
-  for (const pattern of CAPTCHA_TITLE_PATTERNS) {
-    if (pattern.test(title)) {
-      return {
-        required: true,
-        kind: 'human_verification',
-        reason: 'Human verification challenge detected on this page.',
-      }
-    }
-  }
-
   const combinedText = `${title}\n${text}`
-  for (const pattern of CAPTCHA_TEXT_PATTERNS) {
-    if (pattern.test(combinedText)) {
-      return {
-        required: true,
-        kind: 'human_verification',
-        reason: 'Human verification challenge detected on this page.',
-      }
+  if (CAPTCHA_TITLE_PATTERNS.some(pattern => pattern.test(title))
+    || CAPTCHA_TEXT_PATTERNS.some(pattern => pattern.test(combinedText))) {
+    return {
+      required: true,
+      kind: 'human_verification',
+      reason: 'Human verification challenge detected on this page.',
     }
   }
 

@@ -1,6 +1,5 @@
 package build.cairn.app.ui
 
-import android.content.Intent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
@@ -156,17 +155,7 @@ internal fun ConversationSharing(vm: CairnViewModel, chatId: String, close: () -
                         )
                     }
                     Button(
-                        onClick = {
-                            context.startActivity(
-                                Intent.createChooser(
-                                    Intent(Intent.ACTION_SEND).apply {
-                                        type = "text/plain"
-                                        putExtra(Intent.EXTRA_TEXT, link)
-                                    },
-                                    "Partager le lien",
-                                )
-                            )
-                        },
+                        onClick = { shareLink(context, link) },
                         enabled = !busy,
                         modifier = Modifier.fillMaxWidth(),
                     ) {

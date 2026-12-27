@@ -11,8 +11,7 @@ import { scheduleDefinition } from './schedule-fixture'
 test('a schedule opens an ordinary conversation that can accept a follow-up', async ({ page, workspace }) => {
   test.setTimeout(90000)
   await page.setViewportSize({ width: 390, height: 844 })
-  await page.goto(workspacePath('/rules'))
-  await signIn(page)
+  await signIn(page, '/rules')
   await page.getByRole('button', { name: 'Schedule an agent' }).click()
   const dialog = page.getByRole('dialog', { name: 'Schedule an agent' })
   const name = `${'Daily dependency report'.padEnd(99, 'a')}📚`
@@ -72,8 +71,7 @@ test('a Clock zone missing from the browser stays readable and editable in UTC',
     trigger: { type: 'clock', at, timezone },
   }
   const rule = await workspace.api('/api/hook-rules', 'POST', { definition, enabled: false })
-  await page.goto(workspacePath(`/rules?rule=${rule.id}`))
-  await signIn(page)
+  await signIn(page, `/rules?rule=${rule.id}`)
   await expect(page.getByRole('heading', { name: definition.name, exact: true })).toBeVisible()
   await expect(page.getByText(/UTC \(CET\)/).first()).toBeVisible()
 
@@ -110,8 +108,7 @@ test('editing a one-time schedule preserves the saved instant during a repeated 
     trigger: { type: 'clock', at, timezone },
   }
   const rule = await workspace.api('/api/hook-rules', 'POST', { definition, enabled: false })
-  await page.goto(workspacePath(`/rules/${rule.id}/edit`))
-  await signIn(page)
+  await signIn(page, `/rules/${rule.id}/edit`)
   const code = page.getByRole('textbox', { name: 'Rule code' })
   await expect(code).toHaveValue(new RegExp(String(at)))
   await code.fill((await code.inputValue()).replace('Second 02:30', 'Second 02:30 edited'))
@@ -122,8 +119,7 @@ test('editing a one-time schedule preserves the saved instant during a repeated 
 
 test('retrying an uncertain creation keeps one schedule', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
-  await page.goto(workspacePath('/rules'))
-  await signIn(page)
+  await signIn(page, '/rules')
   await page.getByRole('button', { name: 'Schedule an agent' }).click()
   const dialog = page.getByRole('dialog', { name: 'Schedule an agent' })
   await dialog.getByLabel('Name', { exact: true }).fill('Retry daily report')
@@ -154,8 +150,7 @@ for (const savedCron of ['30 13 * * MON', '0 9 * * *']) {
     const agent = workspace.service.agent({ name: 'Scheduler' })
     const definition = scheduleDefinition('Weekly triage', agent.id, 'Review the current workspace.')
     const rule = await workspace.api('/api/hook-rules', 'POST', { definition, enabled: false })
-    await page.goto(workspacePath(`/rules/${rule.id}/edit`))
-    await signIn(page)
+    await signIn(page, `/rules/${rule.id}/edit`)
     const code = page.getByRole('textbox', { name: 'Rule code' })
     await expect(code).toHaveValue(/0 9 \* \* \*/)
 
@@ -181,34 +176,31 @@ test('accepting a completed save discards Clock changes made while it was in fli
   const agent = workspace.service.agent({ name: 'Scheduler' })
   const definition = scheduleDefinition('Clock in flight', agent.id, 'Review work.')
   const rule = await workspace.api('/api/hook-rules', 'POST', { definition, enabled: false })
-  await page.goto(workspacePath(`/rules/${rule.id}/edit`))
-  await signIn(page)
+  await signIn(page, `/rules/${rule.id}/edit`)
   const code = page.getByRole('textbox', { name: 'Rule code' })
   await expect(code).toHaveValue(/0 9 \* \* \*/)
 
   let held = false
-  let confirmSaved!: () => void
-  let releaseResponse!: () => void
-  const saved = new Promise<void>(resolve => confirmSaved = resolve)
-  const release = new Promise<void>(resolve => releaseResponse = resolve)
+  const saved = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
   await page.route(`**/api/hook-rules/${rule.id}`, async (route) => {
     if (held || route.request().method() !== 'PUT')
       return route.continue()
 
     held = true
     const response = await route.fetch()
-    confirmSaved()
-    await release
+    saved.resolve()
+    await release.promise
     await route.fulfill({ response })
   })
 
   try {
     await page.getByRole('button', { name: 'Save version' }).click()
-    await saved
+    await saved.promise
     await code.fill((await code.inputValue()).replace('0 9 * * *', '15 10 * * *'))
   }
   finally {
-    releaseResponse()
+    release.resolve()
   }
 
   await page.getByRole('button', { name: 'Use the saved version' }).click()

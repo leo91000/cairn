@@ -18,7 +18,6 @@ import Icon from './Icon.vue'
 // ring replaces the breath so a long wait never looks like an agent thinking for hours.
 const props = defineProps<{
   step: WorkingStep
-  /** The reply is being written: only the row's action stays visible. */
   quiet?: boolean
 }>()
 const now = ref(Date.now())
@@ -64,7 +63,6 @@ const hiddenTasks = computed(() => Math.max(0, (props.step.waiting?.length ?? 0)
       <span class="min-w-0 flex-1 pt-0.5" aria-hidden="true">
         <span class="flex min-w-0 items-baseline gap-1.5">
           <span class="min-w-0 truncate font-heading text-[14.5px] font-semibold">{{ step.title }}</span>
-          <span v-if="step.since && $slots.action" class="shrink-0 text-xs font-medium tabular-nums text-muted">· {{ liveElapsed(step.since, now) }}</span>
         </span>
         <span class="mt-1.5 flex min-w-0 flex-wrap gap-1.5">
           <span
@@ -80,9 +78,8 @@ const hiddenTasks = computed(() => Math.max(0, (props.step.waiting?.length ?? 0)
         </span>
         <span class="mt-1.5 block text-[11.5px] text-muted">The agent resumes when it finishes.</span>
       </span>
-      <span v-if="step.since && !$slots.action" class="shrink-0 pt-0.5 text-xs font-medium tabular-nums text-muted" aria-hidden="true">{{ liveElapsed(step.since, now) }}</span>
+      <span v-if="step.since" class="shrink-0 pt-0.5 text-xs font-medium tabular-nums text-muted" aria-hidden="true">{{ liveElapsed(step.since, now) }}</span>
     </div>
-    <slot name="action" />
   </div>
   <div v-else class="flex min-w-0 items-center gap-3">
     <div
@@ -103,7 +100,6 @@ const hiddenTasks = computed(() => Math.max(0, (props.step.waiting?.length ?? 0)
       <span class="flex min-h-10.5 min-w-0 flex-1 flex-col justify-center" aria-hidden="true">
         <span class="flex min-w-0 items-baseline gap-1.5 leading-6">
           <span :key="step.title" class="working-title souffle-sweep min-w-0 truncate font-heading text-[14.5px] font-semibold">{{ step.title }}…</span>
-          <span v-if="step.since && $slots.action" class="shrink-0 text-xs font-medium tabular-nums text-muted">· {{ liveElapsed(step.since, now) }}</span>
         </span>
         <span class="souffle-detail grid" :class="{ open: detail }">
           <span class="min-h-0 overflow-hidden">
@@ -111,8 +107,7 @@ const hiddenTasks = computed(() => Math.max(0, (props.step.waiting?.length ?? 0)
           </span>
         </span>
       </span>
-      <span v-if="step.since && !$slots.action" class="shrink-0 text-xs font-medium tabular-nums text-muted" aria-hidden="true">{{ liveElapsed(step.since, now) }}</span>
+      <span v-if="step.since" class="shrink-0 text-xs font-medium tabular-nums text-muted" aria-hidden="true">{{ liveElapsed(step.since, now) }}</span>
     </div>
-    <slot name="action" />
   </div>
 </template>

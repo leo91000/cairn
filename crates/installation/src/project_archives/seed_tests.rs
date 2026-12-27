@@ -39,16 +39,12 @@ impl Fixture {
 
     async fn cold() -> Self {
         let root = tempfile::tempdir().unwrap();
-        let home = root.path().join("home/.codex");
-        std::fs::create_dir_all(&home).unwrap();
-        std::fs::write(home.join("cairn-managed-auth"), "1").unwrap();
-        let config: Config = serde_json::from_value(json!({
-            "dataDir": root.path().join("data"), "home": root.path().join("home"),
-            "workspaceRoots": [root.path()], "publicUrl": "http://localhost:4310",
-            "host": "127.0.0.1", "port": 0, "codexBin": "unused", "concurrency": 1,
-            "logger": false, "workerEnabled": false, "runnerUrl": "",
-        }))
-        .unwrap();
+        let config = Config {
+            codex_bin: "unused".into(),
+            ..crate::common::config(root.path())
+        };
+        crate::common::managed_codex_home(&config.home);
+
         let origin = root.path().join("origin");
         std::fs::create_dir_all(origin.join(".codex")).unwrap();
         git(&origin, &["init", "-q", "-b", "main"]);
@@ -115,10 +111,14 @@ impl Fixture {
     }
 
     fn zip(&self) -> PathBuf {
+        self.cache_file("zip")
+    }
+
+    fn cache_file(&self, extension: &str) -> PathBuf {
         std::fs::read_dir(self.cache())
             .unwrap()
             .map(|entry| entry.unwrap().path())
-            .find(|path| path.extension().is_some_and(|extension| extension == "zip"))
+            .find(|path| path.extension().is_some_and(|ext| ext == extension))
             .unwrap()
     }
 
@@ -277,14 +277,7 @@ async fn damaged_or_unsafe_archives_are_expanded_from_the_remote_instead_of_pinn
     fixture.prepare("native").await.assert_pinned(&fixture);
 
     // Provider state recorded in an archive keeps the tree and its mount.
-    let index = std::fs::read_dir(fixture.cache())
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .find(|path| {
-            path.extension()
-                .is_some_and(|extension| extension == "json")
-        })
-        .unwrap();
+    let index = fixture.cache_file("json");
     let mut recorded: Value = serde_json::from_slice(&std::fs::read(&index).unwrap()).unwrap();
     assert_eq!(recorded["contents"]["privateState"], json!([]));
     recorded["contents"]["privateState"] = json!([".codex"]);

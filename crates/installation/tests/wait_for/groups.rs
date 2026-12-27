@@ -19,6 +19,13 @@ impl Fixture {
         self.s.chat_detail(&self.chat).await.unwrap()["wakeup"].clone()
     }
 
+    async fn poll_first_member(&self) {
+        let mut chat = self.s.conversation_boundary(&self.chat).await.unwrap();
+        chat["wakeup"]["members"][0]["nextCheckAt"] = 0.into();
+        self.s.store.save_conversation_boundary(chat).await.unwrap();
+        conditions::poll_once(&self.s).await.unwrap();
+    }
+
     async fn record_groups(&self) {
         wait_for::tick_groups(&self.s, &HashSet::new())
             .await
@@ -180,11 +187,8 @@ async fn a_plugin_winner_freezes_the_group_before_a_late_job_receipt() {
     assert_eq!(wait["deferred"], true);
     f.finish().await;
 
-    f.github_state("completed", Some("success"), 0);
-    let mut chat = f.s.conversation_boundary(&f.chat).await.unwrap();
-    chat["wakeup"]["members"][0]["nextCheckAt"] = 0.into();
-    f.s.store.save_conversation_boundary(chat).await.unwrap();
-    conditions::poll_once(&f.s).await.unwrap();
+    f.github_state("completed", Some("success"));
+    f.poll_first_member().await;
 
     let frozen = f.wakeup().await["observation"].clone();
     assert_eq!(
@@ -223,11 +227,8 @@ async fn plugin_results_in_a_group_are_recorded_one_by_one() {
     f.finish().await;
     let probes = f.calls().len();
 
-    f.github_state("completed", Some("success"), 0);
-    let mut chat = f.s.conversation_boundary(&f.chat).await.unwrap();
-    chat["wakeup"]["members"][0]["nextCheckAt"] = 0.into();
-    f.s.store.save_conversation_boundary(chat).await.unwrap();
-    conditions::poll_once(&f.s).await.unwrap();
+    f.github_state("completed", Some("success"));
+    f.poll_first_member().await;
     assert_eq!(f.calls().len(), probes + 1);
     let wakeup = f.wakeup().await;
     assert_eq!(
@@ -238,10 +239,7 @@ async fn plugin_results_in_a_group_are_recorded_one_by_one() {
     assert!(f.ready_events().await.is_empty());
 
     // A recorded result is never observed again.
-    let mut chat = f.s.conversation_boundary(&f.chat).await.unwrap();
-    chat["wakeup"]["members"][0]["nextCheckAt"] = 0.into();
-    f.s.store.save_conversation_boundary(chat).await.unwrap();
-    conditions::poll_once(&f.s).await.unwrap();
+    f.poll_first_member().await;
     assert_eq!(f.calls().len(), probes + 1);
     assert_eq!(f.tick().await["execution"]["status"], "succeeded");
 
@@ -465,7 +463,7 @@ async fn recorded_member_and_final_group_results_recheck_authorization_before_re
         for revoke_grant in [false, true] {
             let f = Fixture::new().await;
             let target = f.target().await;
-            f.github_state("completed", Some("success"), 0);
+            f.github_state("completed", Some("success"));
             f.group("all", vec![f.github_condition(), run_condition(&target)])
                 .await
                 .unwrap();
@@ -536,7 +534,7 @@ async fn measure_group_metadata() {
         }
         let conditions = targets.iter().map(run_condition).collect::<Vec<_>>();
         let mut writes = Vec::new();
-        let cpu_start = process_cpu_ms();
+        let cpu_start = common::process_cpu_ms();
         for index in 0..100 {
             let started = std::time::Instant::now();
             wait_for::schedule(
@@ -553,7 +551,7 @@ async fn measure_group_metadata() {
             .unwrap();
             writes.push(started.elapsed().as_secs_f64() * 1000.0);
         }
-        let write_cpu = process_cpu_ms() - cpu_start;
+        let write_cpu = common::process_cpu_ms() - cpu_start;
         let pending = f.s.conversation_boundary(&f.chat).await.unwrap();
         let mut warm = Vec::new();
         for _ in 0..500 {
@@ -573,13 +571,13 @@ async fn measure_group_metadata() {
         }
         f.finish().await;
         let mut idle = Vec::new();
-        let cpu_start = process_cpu_ms();
+        let cpu_start = common::process_cpu_ms();
         for _ in 0..100 {
             let started = std::time::Instant::now();
             f.record_groups().await;
             idle.push(started.elapsed().as_secs_f64() * 1000.0);
         }
-        let idle_cpu = process_cpu_ms() - cpu_start;
+        let idle_cpu = common::process_cpu_ms() - cpu_start;
         let mut progress = Vec::new();
         let mut progress_cpu = 0.0;
         let mut first_bytes = 0;
@@ -613,11 +611,11 @@ async fn measure_group_metadata() {
             f.finish().await;
             for (position, target) in targets.iter().enumerate() {
                 f.set_status(target, "succeeded").await;
-                let cpu_start = process_cpu_ms();
+                let cpu_start = common::process_cpu_ms();
                 let started = std::time::Instant::now();
                 f.record_groups().await;
                 progress.push(started.elapsed().as_secs_f64() * 1000.0);
-                progress_cpu += process_cpu_ms() - cpu_start;
+                progress_cpu += common::process_cpu_ms() - cpu_start;
                 if index == 0 && position == 0 {
                     first_bytes = serde_json::to_vec(&f.wakeup().await).unwrap().len();
                 }
@@ -722,7 +720,8 @@ async fn long_dependency_chains_are_allowed_but_cycles_at_the_end_are_rejected()
     for pair in targets.windows(2) {
         f.save_dependency(&pair[0], run_condition(&pair[1])).await;
     }
-    let sources = vec![run_condition(&targets[0]), run_condition(&targets[39])];
+    let unrelated = f.target().await;
+    let sources = vec![run_condition(&targets[0]), run_condition(&unrelated)];
     assert_eq!(
         f.group("all", sources.clone()).await.unwrap()["deferred"],
         true

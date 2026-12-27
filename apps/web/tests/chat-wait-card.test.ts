@@ -2,8 +2,6 @@ import type { Component } from 'vue'
 import type { ChatWakeup } from '../../../packages/contracts/chats'
 import type { ActivityWait } from '../src/activity'
 import type { LiveWait } from '../src/chat-wait'
-import vue from '@vitejs/plugin-vue'
-import { createServer } from 'vite'
 import {
   afterAll,
   beforeAll,
@@ -14,15 +12,9 @@ import { createSSRApp, h } from 'vue'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { renderToString } from 'vue/server-renderer'
 import { githubWaitLinks, waitMembers } from '../src/chat-wait'
+import { createSsrServer } from './ssr-fixture'
 
-const server = await createServer({
-  configFile: false,
-  plugins: [vue()],
-  // This SSR fixture does not need client dependency discovery or prebundling.
-  optimizeDeps: { noDiscovery: true },
-  server: { middlewareMode: true, watch: null },
-  appType: 'custom',
-})
+const server = await createSsrServer()
 let card: Component
 beforeAll(async () => {
   card = (await server.ssrLoadModule('/apps/web/src/components/ChatWaitCard.vue')).default
@@ -87,6 +79,15 @@ it('names a plugin condition with its latest words, and falls back without them'
   const bare = { ...wakeup, display: undefined }
   expect(await render({ wakeup: bare }, { wakeup: bare, paused: false })).toContain('Waiting for a condition')
   expect(await render({ wakeup: null, observation: { state: 'completed', type: 'custom', pluginId: 'ci' } }, { wakeup: null, paused: false })).toContain('A condition')
+})
+
+it('reserves the live checking indicator for plugin waits', async () => {
+  const plugin = { ...wakeup, wakeAt: Date.now() + 60_000 }
+  const task: ChatWakeup = { ...plugin, display: undefined, condition: { type: 'task_finished', chatId: 'delegated' } }
+  const waiting = await render({ wakeup: task }, { wakeup: task, paused: false })
+  expect(waiting).toContain('Waiting for a delegated task to finish')
+  expect(waiting).not.toContain('Checking…')
+  expect(await render({ wakeup: plugin }, { wakeup: plugin, paused: false })).toContain('Checking…')
 })
 
 it('lists the conditions of a group with their results as they arrive', async () => {

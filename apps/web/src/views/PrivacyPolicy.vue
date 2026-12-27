@@ -106,7 +106,10 @@ const providers = [
 
 const cookies = [
   { name: 'cairn_session', use: 'Keeps you signed in.', kept: '7 days' },
-  { name: 'cairn_oauth, cairn_passkey, cairn_native_confirmation', use: 'Tie a sign-in in progress to your browser.', kept: '5 minutes' },
+  { name: 'cairn_oauth, cairn_oauth_<state>, cairn_passkey, cairn_native_confirmation', use: 'Tie a sign-in in progress to your browser.', kept: '5 minutes' },
+  { name: 'cairn_theme', use: 'Shares your appearance choice across installation subdomains.', kept: '1 year' },
+  { name: 'cairn_installation_<account>', use: 'Remembers the last installation you opened for this account across installation subdomains.', kept: '1 year' },
+  { name: 'cairn_draft_generation_<account>', use: 'Stores a timestamp so Cairn can ignore drafts from before you signed out. The cookie contains no draft text.', kept: '1 year' },
   { name: 'cairn_performance_upload', use: 'Remembers whether this browser sends performance diagnostics, shared across Cairn installation subdomains. The same boolean preference is kept in local storage; reports are not.', kept: '1 year for the cookie; local storage until cleared' },
   { name: 'cairn_analytics', use: 'Remembers whether this browser shares PostHog product analytics, shared across Cairn installation subdomains and read by Beacon to honor opt-out on server events. The same boolean preference is kept in local storage.', kept: '1 year for the cookie; local storage until cleared' },
 ]
@@ -126,7 +129,7 @@ const cookies = [
           Privacy Policy
         </h1>
         <p class="mt-2 text-sm text-muted">
-          Last updated <time datetime="2026-12-19">December 19, 2026</time>
+          Last updated <time datetime="2026-12-26">December 26, 2026</time>
         </p>
 
         <section aria-labelledby="privacy-who" class="mt-8 grid gap-3">
@@ -230,7 +233,11 @@ const cookies = [
           <h2 id="privacy-cookies" class="text-[20px]! font-bold!">
             Cookies and browser storage
           </h2>
-          <p>Beacon sets only first-party cookies needed to sign you in. They are not readable by scripts.</p>
+          <p>
+            Cairn uses first-party cookies. Scripts cannot read Beacon’s session and sign-in cookies.
+            Cairn’s scripts can read the cookies for preferences and draft cleanup.
+            When installations use separate subdomains, they share these settings with Beacon.
+          </p>
           <ul class="grid list-disc gap-2 pl-5">
             <li v-for="cookie in cookies" :key="cookie.name">
               <code>{{ cookie.name }}</code>: {{ cookie.use }} Lasts {{ cookie.kept }}.

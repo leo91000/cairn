@@ -1,13 +1,11 @@
 package build.cairn.app.ui
 
 import android.content.res.Configuration
-import android.graphics.Bitmap
 import androidx.core.view.WindowCompat
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
 import androidx.test.runner.lifecycle.Stage
-import java.io.File
 import org.junit.Test
 import org.junit.runner.RunWith
 
@@ -39,13 +37,6 @@ class AgentPageDeviceTest : AgentPageCases() {
         compose.waitForIdle()
         // Let dialog, ripple and status bar icon animations settle before reading the screen.
         Thread.sleep(800)
-        val directory =
-            File(instrumentation.targetContext.filesDir, "agent-screenshots").apply { mkdirs() }
-        requireNotNull(instrumentation.uiAutomation.takeScreenshot()).let { bitmap ->
-            File(directory, "$name.png").outputStream().use {
-                bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)
-            }
-            bitmap.recycle()
-        }
+        saveDeviceScreenshot("agent-screenshots/$name.png")
     }
 }

@@ -46,6 +46,10 @@ export class MarkdownPreviews {
 /** Where an image of the text really is: an address, null while it is read, '' when it cannot be, nothing for the ones it does not know. */
 export type ImageResolver = (source: string) => string | null | undefined
 
+// cloneNode omits event handlers and page properties. Recreate only previews generated from
+// resolved artifacts, never a lookalike supplied as raw Markdown HTML.
+const renderCopies = new WeakMap<Element, (copy: Element, previews: MarkdownPreviews) => void>()
+
 // Keep the custom scheme out of HTML. Only Marked image tokens can create a
 // placeholder, and the per-render attribute is removed before mounting.
 export function markdownMedia(renderer: Renderer, previews: MarkdownPreviews, renderPage?: (item: Deliverable, label: string) => HTMLElement) {
@@ -83,23 +87,26 @@ export function markdownMedia(renderer: Renderer, previews: MarkdownPreviews, re
       const { destination, alt } = references[Number(placeholder.getAttribute(marker))]!
       const id = /^artifact:([\w-]+)$/.exec(destination)?.[1]
       const item = id ? resolve?.(id, 'reference') : undefined
-      if (renderPage && item?.kind === 'code' && /\.html?$/i.test(item.name))
-        placeholder.replaceWith(renderPage(item, alt || item.title))
-      else
+      if (renderPage && item?.kind === 'code' && /\.html?$/i.test(item.name)) {
+        const label = alt || item.title
+        const page = renderPage(item, label)
+        placeholder.replaceWith(page)
+        if (page.closest('table'))
+          renderCopies.set(page, copy => copy.replaceWith(renderPage(item, label)))
+      }
+      else {
         showArtifact(placeholder, alt, item, previews)
+      }
     }
   }
 }
 
-// cloneNode omits event handlers. Recreate only frames we generated from
-// resolved artifacts, never a lookalike supplied as raw Markdown HTML.
-const renderCopies = new WeakMap<Element, (copy: Element, previews: MarkdownPreviews) => void>()
-
 export function cloneReplyTable(table: HTMLTableElement, previews: MarkdownPreviews) {
   previews.beginRender()
   const copy = table.cloneNode(true) as HTMLTableElement
-  const frames = copy.querySelectorAll('.artifact-frame')
-  table.querySelectorAll('.artifact-frame').forEach((frame, index) => {
+  const selector = '.artifact-frame, cairn-html-preview'
+  const frames = copy.querySelectorAll(selector)
+  table.querySelectorAll(selector).forEach((frame, index) => {
     renderCopies.get(frame)?.(frames[index]!, previews)
   })
   return copy

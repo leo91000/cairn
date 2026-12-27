@@ -1,18 +1,48 @@
-import type { Page } from '@playwright/test'
+import type { Locator, Page } from '@playwright/test'
 import type { Workspace } from './fixtures'
 import { randomUUID } from 'node:crypto'
 import { sendMessageAndWaitForSuccess } from './chat-turn-setup'
 import {
-  signIn as authenticateWorkspace,
   expect,
   expectChatReady,
   expectPanelStatus,
   isolatedWorkspaceTest,
+  signIn,
   test,
   useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
 import { expectClearScrollEdge, filList } from './navigation'
+
+function scheduledWakeup(messageId: string, reason: string) {
+  const createdAt = Date.now()
+  return {
+    id: randomUUID(),
+    messageId,
+    seconds: 420,
+    reason,
+    createdAt,
+    wakeAt: createdAt + 420000,
+  }
+}
+
+async function sendAndWaitForHttpSuccess(workspace: Workspace, chatId: string, text: string) {
+  await workspace.api(`/api/chats/${chatId}/messages`, 'POST', { id: randomUUID(), text })
+  await expect.poll(async () => (await workspace.api(`/api/chats/${chatId}`)).execution?.status, { timeout: 15000 }).toBe('succeeded')
+}
+
+async function captureLayouts(target: Locator, prefix: string) {
+  const page = target.page()
+  for (const colorScheme of ['light', 'dark'] as const) {
+    await page.emulateMedia({ colorScheme })
+    for (const width of [1280, 390]) {
+      await page.setViewportSize({ width, height: 844 })
+      await target.scrollIntoViewIfNeeded()
+      await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1)
+      await page.screenshot({ path: test.info().outputPath(`${prefix}-${colorScheme}-${width}.png`), animations: 'disabled' })
+    }
+  }
+}
 
 isolatedWorkspaceTest('a durable scheduled wait stays out of Unread and resumes after restart', async ({ page, workspace }) => {
   isolatedWorkspaceTest.setTimeout(90000)
@@ -21,19 +51,11 @@ isolatedWorkspaceTest('a durable scheduled wait stays out of Unread and resumes 
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Check CI and finish the original task' })
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status).toBe('succeeded')
   const detail = await workspace.api(`/api/chats/${chat.id}`)
-  const wakeup = {
-    id: randomUUID(),
-    messageId: detail.execution.chatExecution.messageId,
-    seconds: 420,
-    reason: 'Wait for CI',
-    createdAt: Date.now(),
-    wakeAt: Date.now() + 420000,
-  }
+  const wakeup = scheduledWakeup(detail.execution.chatExecution.messageId, 'Wait for CI')
   workspace.service.store.put('chats', { ...workspace.service.store.get('chats', chat.id)!, wakeup })
   workspace.service.store.event(chat.id, 'chat.sleep', wakeup.reason, wakeup)
   await workspace.restart()
-  await page.goto(workspacePath('/'))
-  await authenticateWorkspace(page)
+  await signIn(page, '/')
   const chatRow = page.locator(`[data-fil-key="chat:${chat.id}"]`)
   const waiting = filList(page).getByRole('region', { name: 'Waiting', exact: true })
   await expect(waiting.getByRole('button', { name: 'Waiting 1', exact: true })).toHaveAttribute('aria-expanded', 'true')
@@ -87,21 +109,13 @@ for (const lateStart of [false, true]) {
     await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status).toBe('succeeded')
     const detail = await workspace.api(`/api/chats/${chat.id}`)
     const reason = Array.from({ length: 12 }).fill('Check Quality and Android on the PR, fix failures, then continue the next batch.').join(' ')
-    const wakeup = {
-      id: randomUUID(),
-      messageId: detail.execution.chatExecution.messageId,
-      seconds: 420,
-      reason,
-      createdAt: Date.now(),
-      wakeAt: Date.now() + 420000,
-    }
+    const wakeup = scheduledWakeup(detail.execution.chatExecution.messageId, reason)
     workspace.service.store.put('chats', { ...workspace.service.store.get('chats', chat.id)!, wakeup })
     workspace.service.store.event(chat.id, 'chat.sleep', reason, wakeup)
     if (lateStart)
       workspace.service.store.event(chat.id, 'turn.started', '', {})
     workspace.service.store.event(chat.id, 'item.completed', '', { item: { id: 'after-wait', type: 'agent_message', text: 'CI is running; I will resume to check it.' } })
-    await page.goto(workspacePath(`/chats/${chat.id}`))
-    await authenticateWorkspace(page)
+    await signIn(page, `/chats/${chat.id}`)
     const card = page.locator('.chat-wait')
     const reply = page.getByText('CI is running; I will resume to check it.')
     await expect(card).toHaveCount(1)
@@ -124,17 +138,9 @@ test('stopping a scheduled wait cancels its wakeup and pauses the conversation',
   const detail = await workspace.api(`/api/chats/${chat.id}`)
   workspace.service.store.put('chats', {
     ...workspace.service.store.get('chats', chat.id)!,
-    wakeup: {
-      id: randomUUID(),
-      messageId: detail.execution.chatExecution.messageId,
-      seconds: 420,
-      reason: 'Wait for review',
-      createdAt: Date.now(),
-      wakeAt: Date.now() + 420000,
-    },
+    wakeup: scheduledWakeup(detail.execution.chatExecution.messageId, 'Wait for review'),
   })
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${chat.id}`)
   // Its scheduling is outside the loaded history: the pending wait still has its card.
   const card = page.locator('.chat-wait')
   await expect(card).toContainText(/Resumes at .+Wait for review/)
@@ -165,8 +171,7 @@ test('a turn that never ends after its wait shows it blocks the resume and resum
   workspace.service.store.event(chat.id, 'chat.sleep', wakeup.reason, wakeup)
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).waitResume?.state).toBe('blocked')
 
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${chat.id}`)
   const card = page.locator('.chat-wait')
   await expect(card).toContainText(/The previous turn is blocking the resume.*Wait for the test suite/)
   await expectPanelStatus(page, 'Wait blocked')
@@ -225,8 +230,7 @@ test('a paused queue still shows its accepted wait resume', async ({ page, works
   workspace.service.store.event(chat.id, 'chat.sleep', wakeup.reason, wakeup)
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).waitResume?.state).toBe('stopping')
 
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${chat.id}`)
   const card = page.locator('.chat-wait')
   await expect(card).toContainText('Resume requested')
   await expect(card).toContainText('The wait continues when you resume the conversation.')
@@ -282,8 +286,7 @@ test('a wait with a retired environment stays visible without a resume action', 
   workspace.service.store.event(chat.id, 'chat.sleep', wakeup.reason, wakeup)
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).waitResume?.state).toBe('environment_lost')
 
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${chat.id}`)
   const card = page.locator('.chat-wait')
   await expect(card).toContainText('The saved environment is unavailable')
   await expect(card).toContainText('The task finished')
@@ -310,12 +313,7 @@ test('a durable condition wait follows a dependency across restart and queue pau
     await workspace.api(`/api/chats/${dependency.id}/messages`, 'POST', { id: randomUUID(), text: 'Condition dependency' })
     await expect.poll(async () => (await workspace.api(`/api/chats/${dependency.id}`)).execution?.status).toBe('queued')
     const wakeup = {
-      id: randomUUID(),
-      messageId: detail.execution.chatExecution.messageId,
-      reason: 'Join dependency',
-      seconds: 420,
-      createdAt: Date.now(),
-      wakeAt: Date.now() + 420000,
+      ...scheduledWakeup(detail.execution.chatExecution.messageId, 'Join dependency'),
       condition: { type: 'task_finished' as const, chatId: dependency.id },
     }
     // A long generated title and a nearly full window crowd the row.
@@ -329,8 +327,7 @@ test('a durable condition wait follows a dependency across restart and queue pau
       },
     } as any)
     await workspace.restart()
-    await page.goto(workspacePath(`/chats/${chat.id}`))
-    await authenticateWorkspace(page)
+    await signIn(page, `/chats/${chat.id}`)
     await expect(page.locator('.chat-wait')).toContainText(/Waiting for a delegated task to finish.*Join dependency.*up to \d+ min/)
     await expectPanelStatus(page, /^Awaiting result · up to \d+ min$/)
     // A countdown stays out of the live region, which would otherwise repeat it every minute.
@@ -393,19 +390,13 @@ test('a large grouped wait pages through every condition and resumes once all ar
     workspace.service.store.updateRun(first.id, { status: 'failed', finishedAt: Date.now() })
     const conditions = targets.map(target => ({ type: 'task_finished' as const, chatId: target.id }))
     const wakeup = {
-      id: randomUUID(),
-      messageId: detail.execution.chatExecution.messageId,
-      reason: 'Join all dependencies',
-      seconds: 420,
-      createdAt: Date.now(),
-      wakeAt: Date.now() + 420000,
+      ...scheduledWakeup(detail.execution.chatExecution.messageId, 'Join all dependencies'),
       condition: { type: 'group' as const, mode: 'all' as const, conditions },
       members: targets.map(() => ({})),
     }
     workspace.service.store.put('chats', { ...workspace.service.store.get('chats', chat.id)!, wakeup })
     workspace.service.store.event(chat.id, 'chat.wait', wakeup.reason, wakeup)
-    await page.goto(workspacePath(`/chats/${chat.id}`))
-    await authenticateWorkspace(page)
+    await signIn(page, `/chats/${chat.id}`)
     const card = page.locator('.chat-wait')
     await expect(card).toContainText('The task failed')
     await expect(card.getByTestId('wait-member')).toHaveCount(0)
@@ -444,13 +435,8 @@ test('a large grouped wait pages through every condition and resumes once all ar
 
 test('verbose tool calls keep their action steps with abbreviated details', async ({ page, workspace }) => {
   const chat = await workspace.api('/api/chats', 'POST', {})
-  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', {
-    id: randomUUID(),
-    text: 'fixture:verbose-tools',
-  })
-  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status, { timeout: 15000 }).toBe('succeeded')
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await sendAndWaitForHttpSuccess(workspace, chat.id, 'fixture:verbose-tools')
+  await signIn(page, `/chats/${chat.id}`)
   await expect(page.getByText('Ready for the next step.', { exact: false }).last()).toBeVisible()
   const actions = page.getByTestId('agent-actions').filter({ hasText: /ran \d+ commands?/i })
   await expect(actions.first()).toBeVisible()
@@ -499,11 +485,7 @@ test('verbose tool calls keep their action steps with abbreviated details', asyn
 test('a delegated team row opens its child conversation directly', async ({ page, workspace }) => {
   const parent = await workspace.api('/api/chats', 'POST', {})
   const child = await workspace.api('/api/chats', 'POST', {})
-  await workspace.api(`/api/chats/${parent.id}/messages`, 'POST', {
-    id: randomUUID(),
-    text: 'Review the send queue.',
-  })
-  await expect.poll(async () => (await workspace.api(`/api/chats/${parent.id}`)).execution?.status, { timeout: 15000 }).toBe('succeeded')
+  await sendAndWaitForHttpSuccess(workspace, parent.id, 'Review the send queue.')
   workspace.service.store.event(parent.id, 'chat.delegated', '', {
     chatId: child.id,
     title: 'Review on another coding agent',
@@ -513,8 +495,7 @@ test('a delegated team row opens its child conversation directly', async ({ page
     model: 'gpt-fixture-mini',
     task: 'Review the pushed send queue changes.',
   })
-  await page.goto(workspacePath(`/chats/${parent.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${parent.id}`)
   const team = page.getByTestId('subagent-team')
   await expect(team).toContainText('1 delegated task')
   const header = team.locator(':scope > button')
@@ -548,8 +529,7 @@ test('a phone panel can open the second delegated task directly', async ({ page,
     }
 
     await page.setViewportSize({ width: 390, height: 844 })
-    await page.goto(workspacePath(`/chats/${parent.id}`))
-    await authenticateWorkspace(page)
+    await signIn(page, `/chats/${parent.id}`)
     await page.getByRole('button', { name: 'Conversation panel', exact: true }).click()
     const bar = page.getByTestId('subagent-bar')
     await expect(bar.getByRole('button', { name: /^Keyboard review,/ })).toBeVisible()
@@ -565,13 +545,8 @@ test('a phone panel can open the second delegated task directly', async ({ page,
 
 test('subagents show as a team with their own steps and report', async ({ page, workspace }) => {
   const chat = await workspace.api('/api/chats', 'POST', {})
-  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', {
-    id: randomUUID(),
-    text: 'fixture:subagents',
-  })
-  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status, { timeout: 15000 }).toBe('succeeded')
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await sendAndWaitForHttpSuccess(workspace, chat.id, 'fixture:subagents')
+  await signIn(page, `/chats/${chat.id}`)
   await expect(page.getByText('Ready for the next step.', { exact: false }).last()).toBeVisible()
   const team = page.getByTestId('subagent-team')
   await expect(team).toContainText('1 subagent')
@@ -604,15 +579,7 @@ test('subagents show as a team with their own steps and report', async ({ page, 
   await page.screenshot({ path: test.info().outputPath('subagent-panel-1280.png'), animations: 'disabled' })
   await panel.getByRole('button', { name: 'Close subagent activity' }).click()
   await expect(panel).toHaveCount(0)
-  for (const colorScheme of ['light', 'dark'] as const) {
-    await page.emulateMedia({ colorScheme })
-    for (const width of [1280, 390]) {
-      await page.setViewportSize({ width, height: 844 })
-      await team.scrollIntoViewIfNeeded()
-      await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1)
-      await page.screenshot({ path: test.info().outputPath(`subagent-team-${colorScheme}-${width}.png`), animations: 'disabled' })
-    }
-  }
+  await captureLayouts(team, 'subagent-team')
 })
 
 async function waitForWorkingSubagents(workspace: Workspace, chatId: string) {
@@ -655,8 +622,7 @@ test('opening a later teammate reveals its focused tab in the conversation panel
     }
 
     await page.setViewportSize({ width: 1440, height: 900 })
-    await page.goto(workspacePath(`/chats/${chat.id}`))
-    await authenticateWorkspace(page)
+    await signIn(page, `/chats/${chat.id}`)
     await page.getByRole('button', { name: 'Conversation panel', exact: true }).click()
     await page.getByTestId('subagent-bar').getByRole('button', { name: /^Accessibility reviewer 5,/ }).press('Enter')
     const tab = page.getByRole('tab', { name: 'Accessibility reviewer 5' })
@@ -676,8 +642,7 @@ test('working subagents open from the conversation panel on desktop and phones',
   try {
     await waitForWorkingSubagents(workspace, chat.id)
     await page.setViewportSize({ width: 1440, height: 900 })
-    await page.goto(workspacePath(`/chats/${chat.id}`))
-    await authenticateWorkspace(page)
+    await signIn(page, `/chats/${chat.id}`)
     const overview = page.getByRole('button', { name: 'Conversation panel', exact: true })
     const closeOverview = page.getByRole('button', { name: 'Close conversation panel', exact: true })
     const bar = page.getByTestId('subagent-bar')
@@ -808,8 +773,7 @@ test('a touch on working subagents survives changes behind the conversation pane
   try {
     await waitForWorkingSubagents(workspace, chat.id)
     await page.setViewportSize({ width: 390, height: 844 })
-    await page.goto(workspacePath(`/chats/${chat.id}`))
-    await authenticateWorkspace(page)
+    await signIn(page, `/chats/${chat.id}`)
     const overview = page.getByRole('button', { name: 'Conversation panel', exact: true })
     const closeOverview = page.getByRole('button', { name: 'Close conversation panel', exact: true })
     const bar = page.getByTestId('subagent-bar')
@@ -892,10 +856,8 @@ test('a touch on working subagents survives changes behind the conversation pane
 
 test('the agent plan shows once where it was written, then each change where it happened', async ({ page, workspace }) => {
   const chat = await workspace.api('/api/chats', 'POST', {})
-  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'fixture:plan' })
-  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status, { timeout: 15000 }).toBe('succeeded')
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await sendAndWaitForHttpSuccess(workspace, chat.id, 'fixture:plan')
+  await signIn(page, `/chats/${chat.id}`)
   const plan = page.getByTestId('agent-plan')
   await expect(plan).toHaveCount(1)
   // A finished plan folds into its summary.
@@ -916,15 +878,7 @@ test('the agent plan shows once where it was written, then each change where it 
   await expect(updates.last()).toContainText('4/4')
   await expect(page.getByText('Updated the plan')).toHaveCount(0)
   await expect(page.getByTestId('plan-bar')).toHaveCount(0)
-  for (const colorScheme of ['light', 'dark'] as const) {
-    await page.emulateMedia({ colorScheme })
-    for (const width of [1280, 390]) {
-      await page.setViewportSize({ width, height: 844 })
-      await plan.scrollIntoViewIfNeeded()
-      await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1)
-      await page.screenshot({ path: test.info().outputPath(`agent-plan-${colorScheme}-${width}.png`), animations: 'disabled' })
-    }
-  }
+  await captureLayouts(plan, 'agent-plan')
 })
 
 test('the plan of the current request stays beside the composer while the agent follows it', async ({ page, workspace }) => {
@@ -934,8 +888,7 @@ test('the plan of the current request stays beside the composer while the agent 
     await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'fixture:plan-working' })
     await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status, { timeout: 15000 }).toBe('running')
     await page.setViewportSize({ width: 1280, height: 844 })
-    await page.goto(workspacePath(`/chats/${chat.id}`))
-    await authenticateWorkspace(page)
+    await signIn(page, `/chats/${chat.id}`)
     const bar = page.getByTestId('plan-bar')
     await expect(bar).toContainText('Add the session expiry migration')
     await expect(bar).toContainText('1/4')
@@ -970,10 +923,8 @@ test('the plan of the current request stays beside the composer while the agent 
 
 test('early and nested subagents keep one row and their own steps', async ({ page, workspace }) => {
   const chat = await workspace.api('/api/chats', 'POST', {})
-  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'fixture:subagents-lifecycle' })
-  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status, { timeout: 15000 }).toBe('succeeded')
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await sendAndWaitForHttpSuccess(workspace, chat.id, 'fixture:subagents-lifecycle')
+  await signIn(page, `/chats/${chat.id}`)
   const team = page.getByTestId('subagent-team').first()
   await expect(team).toContainText('2 subagents')
   await team.locator(':scope > button').click()

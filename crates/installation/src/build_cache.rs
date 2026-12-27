@@ -261,7 +261,6 @@ fn cargo_config_present(plan: &Value, env: &Environment) -> bool {
 
 fn configure_guard(env: &mut Environment, policy: &Value, installed: bool) {
     if !installed
-        || !policy["pool"].is_object()
         || env.contains_key("RUSTC_WRAPPER")
         || env.contains_key("CARGO_BUILD_RUSTC_WRAPPER")
     {

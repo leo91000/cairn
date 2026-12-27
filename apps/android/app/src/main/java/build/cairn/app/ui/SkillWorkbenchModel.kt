@@ -10,8 +10,15 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.*
+import build.cairn.contracts.ReadSkillFileInput
 import build.cairn.contracts.SkillInput
+import build.cairn.contracts.UpdateSkillSourceInput
 import build.cairn.contracts.deleteSkill
+import build.cairn.contracts.forgetSkillSource
+import build.cairn.contracts.getSkillSourceStatus
+import build.cairn.contracts.readSkillBundle
+import build.cairn.contracts.readSkillFile
+import build.cairn.contracts.updateSkillSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -105,24 +112,30 @@ internal class SkillWorkbenchModel : ViewModel() {
         draft = SkillDraft.of(bundle).copy(originals = known)
     }
 
+    private fun loadBundleFiles(vm: CairnViewModel, bundle: SkillBundle) {
+        applyBundle(bundle)
+        selected = selected?.takeIf { draft?.file(it) != null }
+        ensureLoaded(vm, SKILL_FILE)
+        selected?.let { ensureLoaded(vm, it) }
+    }
+
     /** Fetches the saved bundle again, dropping local edits. */
     fun load(vm: CairnViewModel) {
         val current = target ?: return
         editorSession += 1
         fileLoading = emptySet()
         progress = null
+        sourceLoading = false
         loading = true
         conflict = null
         error = null
         val session = editorSession
         viewModelScope.launch {
             try {
-                val bundle = vm.api.skillBundle(current.scope, current.name)
+                val bundle =
+                    vm.api.readSkillBundle(SkillInput(scope = current.scope, name = current.name))
                 if (editorSession != session || target != current) return@launch
-                applyBundle(bundle)
-                if (selected != null && draft?.file(selected!!) == null) selected = null
-                ensureLoaded(vm, SKILL_FILE)
-                selected?.let { ensureLoaded(vm, it) }
+                loadBundleFiles(vm, bundle)
             } catch (e: Exception) {
                 if (editorSession != session) return@launch
                 fail(vm, e)
@@ -143,7 +156,14 @@ internal class SkillWorkbenchModel : ViewModel() {
         val session = editorSession
         viewModelScope.launch {
             try {
-                val content = vm.api.skillFile(current.scope, current.name, origin)
+                val content =
+                    vm.api.readSkillFile(
+                        ReadSkillFileInput(
+                            scope = current.scope,
+                            name = current.name,
+                            path = origin,
+                        )
+                    )
                 val body = withContext(Dispatchers.Default) { SkillBody.of(content) }
                 if (editorSession == session && target == current)
                     draft = draft?.withOriginal(origin, body)
@@ -217,12 +237,7 @@ internal class SkillWorkbenchModel : ViewModel() {
                 applyBundle(bundle, known)
                 saved(next)
                 vm.notify(if (opened.create) "Skill créé" else "Skill enregistré")
-                try {
-                    vm.refresh()
-                } catch (e: Exception) {
-                    if (editorSession != session) return@launch
-                    if (e is CancellationException) throw e
-                }
+                vm.refresh()
             } catch (e: Exception) {
                 if (editorSession != session) return@launch
                 if (e is ApiException && e.status == 409)
@@ -279,7 +294,6 @@ internal class SkillWorkbenchModel : ViewModel() {
 
     /** Adds device documents under [folder] (root when empty); existing paths are replaced. */
     fun addDocuments(
-        vm: CairnViewModel,
         resolver: ContentResolver,
         uris: List<Uri>,
         folder: String,
@@ -306,7 +320,7 @@ internal class SkillWorkbenchModel : ViewModel() {
         }
     }
 
-    fun replaceDocument(vm: CairnViewModel, resolver: ContentResolver, path: String, uri: Uri) {
+    fun replaceDocument(resolver: ContentResolver, path: String, uri: Uri) {
         val limit = draft?.limits?.fileBytes ?: return
         val session = editorSession
         viewModelScope.launch {
@@ -329,7 +343,10 @@ internal class SkillWorkbenchModel : ViewModel() {
         val session = editorSession
         viewModelScope.launch {
             try {
-                val result = vm.api.skillSource(current.scope, current.name)
+                val result =
+                    vm.api.getSkillSourceStatus(
+                        SkillInput(scope = current.scope, name = current.name)
+                    )
                 if (editorSession != session) return@launch
                 source = result
             } catch (e: Exception) {
@@ -349,13 +366,17 @@ internal class SkillWorkbenchModel : ViewModel() {
         val session = editorSession
         viewModelScope.launch {
             try {
-                val bundle = vm.api.updateSkillSource(current.scope, current.name, version, base)
+                val bundle =
+                    vm.api.updateSkillSource(
+                        UpdateSkillSourceInput(
+                            scope = current.scope,
+                            name = current.name,
+                            version = version,
+                            base = base,
+                        )
+                    )
                 if (editorSession != session) return@launch
-                applyBundle(bundle)
-                source = null
-                selected = selected?.takeIf { draft?.file(it) != null }
-                ensureLoaded(vm, SKILL_FILE)
-                selected?.let { ensureLoaded(vm, it) }
+                loadBundleFiles(vm, bundle)
                 done()
                 vm.notify("Skill mis à jour depuis sa source")
                 runCatching { vm.refresh() }
@@ -377,7 +398,7 @@ internal class SkillWorkbenchModel : ViewModel() {
         val session = editorSession
         viewModelScope.launch {
             try {
-                vm.api.detachSkillSource(current.scope, current.name)
+                vm.api.forgetSkillSource(SkillInput(scope = current.scope, name = current.name))
                 if (editorSession != session) return@launch
                 draft = draft?.let { it.copy(base = it.base?.copy(source = null)) }
                 source = null

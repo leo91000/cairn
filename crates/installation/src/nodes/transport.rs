@@ -101,19 +101,7 @@ impl Transport {
         path: &str,
         body: Vec<u8>,
     ) -> Result<Response> {
-        self.request_for_backend(node, method, path, body, false)
-            .await
-    }
-
-    async fn request_for_backend(
-        self: &Arc<Self>,
-        node: &str,
-        method: &str,
-        path: &str,
-        body: Vec<u8>,
-        native: bool,
-    ) -> Result<Response> {
-        self.request_with_options(node, method, path, body, native, false)
+        self.request_with_options(node, method, path, body, false, false)
             .await
     }
 
@@ -494,7 +482,7 @@ mod tests {
         let (request_hub, request_node) = (hub.clone(), node.clone());
         let request = tokio::spawn(async move {
             request_hub
-                .request_for_backend(&request_node, "POST", &path, vec![], true)
+                .request_with_options(&request_node, "POST", &path, vec![], true, false)
                 .await
         });
         let command = hub.poll(&node).await.unwrap();
@@ -523,7 +511,7 @@ mod tests {
         let (request_hub, request_node) = (ordinary.clone(), ordinary_node.clone());
         let request = tokio::spawn(async move {
             request_hub
-                .request_for_backend(&request_node, "GET", "/health", vec![], true)
+                .request_with_options(&request_node, "GET", "/health", vec![], true, false)
                 .await
         });
         let _command = ordinary.poll(&ordinary_node).await.unwrap();
@@ -542,7 +530,7 @@ mod tests {
         let (request_hub, request_node) = (hub.clone(), node.clone());
         let pending = tokio::spawn(async move {
             request_hub
-                .request_for_backend(&request_node, "POST", &path, vec![], true)
+                .request_with_options(&request_node, "POST", &path, vec![], true, false)
                 .await
         });
         let command = hub.poll(&node).await.unwrap();
@@ -579,7 +567,7 @@ mod tests {
             let (request_hub, request_node) = (hub.clone(), node.clone());
             let request = tokio::spawn(async move {
                 request_hub
-                    .request_for_backend(&request_node, "DELETE", &path, vec![], native)
+                    .request_with_options(&request_node, "DELETE", &path, vec![], native, false)
                     .await
             });
             let command = hub.poll(&node).await.unwrap();

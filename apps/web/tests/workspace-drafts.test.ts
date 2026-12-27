@@ -34,6 +34,8 @@ import {
   stashAccountDrafts,
   workspaceDraftKey,
 } from '../src/workspace-drafts'
+import { simulateFullStorage } from './draft-quota-fixture'
+import { storage } from './storage-fixture'
 
 const scope = { accountId: 'member', installationId: 'installation' }
 const provisional = workspaceDraftKey(scope, undefined, 'main', '')
@@ -43,19 +45,41 @@ const slug = workspaceDraftKey(scope, 'chat-slug', '', '')
 const otherChat = workspaceDraftKey(scope, 'chat-id-other', '', '')
 const backupKey = (id: string) => `cairn-account-drafts:account:member:-:installation:${id}`
 
-function storage(full = false) {
-  const entries = new Map<string, string>()
+function boundedStorage(entries: Map<string, string>, limit: number, { countKeys = false, message = 'Storage full' } = {}) {
+  const size = (key: string, value: string) => value.length + (countKeys ? key.length : 0)
+
   return {
     get length() { return entries.size },
     getItem: (key: string) => entries.get(key) ?? null,
     key: (index: number) => [...entries.keys()][index] ?? null,
     removeItem: (key: string) => entries.delete(key),
     setItem(key: string, value: string) {
-      if (full)
-        throw new DOMException('Storage full', 'QuotaExceededError')
+      let next = size(key, value)
+      for (const [otherKey, otherValue] of entries) {
+        if (otherKey !== key)
+          next += size(otherKey, otherValue)
+      }
+
+      if (next > limit)
+        throw new DOMException(message, 'QuotaExceededError')
       entries.set(key, value)
     },
   }
+}
+
+function restoreSnapshotInNewTab(snapshotId: string | undefined) {
+  clearPendingWorkspaceDrafts()
+  vi.stubGlobal('sessionStorage', storage())
+  restoreAccountDrafts(snapshotId, undefined, scope)
+}
+
+function editOriginalDraft(local: Pick<Storage, 'getItem' | 'setItem'>, workingId: string, draftKey: string, text: string) {
+  const batchKey = `cairn-working-drafts:account:member:-:installation:${workingId}`
+  const batch = JSON.parse(local.getItem(batchKey)!) as { entries: [string, { text: string, rev: string }][] }
+  const draft = batch.entries.find(([key]) => key === draftKey)![1]
+  draft.text = text
+  draft.rev = crypto.randomUUID()
+  local.setItem(batchKey, JSON.stringify(batch))
 }
 
 beforeEach(() => {
@@ -196,9 +220,7 @@ it.each([false, true])('restores Account text and Plan in a new tab when origina
   expect(id).toBeDefined()
   expect(stashAccountDrafts(scope.accountId, scope.installationId)).not.toBe(id)
 
-  clearPendingWorkspaceDrafts()
-  vi.stubGlobal('sessionStorage', storage())
-  restoreAccountDrafts(id, undefined, scope)
+  restoreSnapshotInNewTab(id)
   expect(readWorkspaceDraft(chat)).toEqual({ text: 'Plan for the original tab', plan: 'true' })
   expect(sessionStorage.getItem(chat)).toBe('Plan for the original tab')
 })
@@ -320,9 +342,7 @@ it.each([false, true])('consumes only the submitted snapshot text after switchin
   saveWorkspaceDraft(chat, 'Original Account draft', 'false', { scope })
   const id = stashAccountDrafts(scope.accountId, scope.installationId)
 
-  clearPendingWorkspaceDrafts()
-  vi.stubGlobal('sessionStorage', storage())
-  restoreAccountDrafts(id, undefined, scope)
+  restoreSnapshotInNewTab(id)
   const submitted = edited ? 'Second tab edit' : 'Original Account draft'
   if (edited)
     saveWorkspaceDraft(chat, submitted, 'false', { scope })
@@ -332,9 +352,7 @@ it.each([false, true])('consumes only the submitted snapshot text after switchin
 
   expect(readWorkspaceDraft(chat).text).toBe('')
   expect(readWorkspaceDraft(otherChat).text).toBe('Draft in the newly opened conversation')
-  clearPendingWorkspaceDrafts()
-  vi.stubGlobal('sessionStorage', storage())
-  restoreAccountDrafts(id, undefined, scope)
+  restoreSnapshotInNewTab(id)
   expect(readWorkspaceDraft(chat).text).toBe(edited ? 'Original Account draft' : null)
 })
 
@@ -350,9 +368,7 @@ it('only consumes the sent Plan revision of identical Account text', () => {
   prepareWorkspaceDraftSend(scope, chat, { text, plan: true }, 'chat-id')()
   expect(localStorage.getItem(backupKey(plan))).toBeNull()
 
-  clearPendingWorkspaceDrafts()
-  vi.stubGlobal('sessionStorage', storage())
-  restoreAccountDrafts(ordinary, undefined, scope)
+  restoreSnapshotInNewTab(ordinary)
   expect(readWorkspaceDraft(chat)).toEqual({ text, plan: 'false' })
 })
 
@@ -361,17 +377,13 @@ it('invalidates an Account return snapshot when the submitted text and Plan matc
   saveWorkspaceDraft(chat, text, 'false', { scope })
   const snapshot = stashAccountDrafts(scope.accountId, scope.installationId)!
 
-  clearPendingWorkspaceDrafts()
-  vi.stubGlobal('sessionStorage', storage())
-  restoreAccountDrafts(snapshot, undefined, scope)
+  restoreSnapshotInNewTab(snapshot)
   saveWorkspaceDraft(chat, text, 'true', { scope })
   saveWorkspaceDraft(chat, text, 'false', { scope })
   prepareWorkspaceDraftSend(scope, chat, { text, plan: false }, 'chat-id')()
 
   expect(localStorage.getItem(backupKey(snapshot))).toBeNull()
-  clearPendingWorkspaceDrafts()
-  vi.stubGlobal('sessionStorage', storage())
-  restoreAccountDrafts(snapshot, undefined, scope)
+  restoreSnapshotInNewTab(snapshot)
   expect(readWorkspaceDraft(chat)).toEqual({ text: null, plan: null })
 })
 
@@ -427,23 +439,17 @@ it.each([chat, provisional])('invalidates only its linked Account snapshots when
   expect(readWorkspaceDraft(otherChat).text).toBe('Draft in the newly opened conversation')
 
   for (const id of [first, second]) {
-    clearPendingWorkspaceDrafts()
-    vi.stubGlobal('sessionStorage', storage())
-    restoreAccountDrafts(id, undefined, scope)
+    restoreSnapshotInNewTab(id)
     expect(readWorkspaceDraft(chat).text).toBeNull()
     expect(readWorkspaceDraft(slug).text).toBeNull()
     expect(readWorkspaceDraft(provisional).text).toBe(origin === provisional ? null : 'Draft before creating a conversation')
     expect(readWorkspaceDraft(otherChat).text).toBe('Unrelated conversation')
   }
 
-  clearPendingWorkspaceDrafts()
-  vi.stubGlobal('sessionStorage', storage())
-  restoreAccountDrafts(future, undefined, scope)
+  restoreSnapshotInNewTab(future)
   expect(readWorkspaceDraft(chat).text).toBe('Draft under the UUID')
 
-  clearPendingWorkspaceDrafts()
-  vi.stubGlobal('sessionStorage', storage())
-  restoreAccountDrafts(otherTab, undefined, scope)
+  restoreSnapshotInNewTab(otherTab)
   expect(readWorkspaceDraft(chat).text).toBe('Distinct draft in the other tab')
 })
 
@@ -460,9 +466,7 @@ it.each([false, true])('links a departing workspace to its Account snapshot befo
   expect(readWorkspaceDraft(chat).text).toBe('Draft before visiting Account')
   saveWorkspaceDraft(chat, '', 'false', { scope })
 
-  clearPendingWorkspaceDrafts()
-  vi.stubGlobal('sessionStorage', storage())
-  restoreAccountDrafts(id, undefined, scope)
+  restoreSnapshotInNewTab(id)
   expect(readWorkspaceDraft(chat)).toEqual({ text: null, plan: null })
 })
 
@@ -473,9 +477,7 @@ it.each(['', '  '])('scrubs text from the Account link and keeps Plan after a cl
   reconcileConversationDraft(slug, chat, scope)
   saveWorkspaceDraft(chat, clear, 'true', { scope })
 
-  clearPendingWorkspaceDrafts()
-  vi.stubGlobal('sessionStorage', storage())
-  restoreAccountDrafts(id, undefined, scope)
+  restoreSnapshotInNewTab(id)
   reconcileConversationDraft(slug, chat, scope)
   expect(readWorkspaceDraft(chat)).toEqual({ text: '', plan: 'true' })
 })
@@ -772,20 +774,8 @@ it('reconciles UUID and slug drafts against confirmed absence even when external
 it('preserves another tab’s sole working backup when a quota-limited write fails even after eviction', () => {
   const local = new Map<string, string>()
   const limit = 400
-  const used = () => [...local.entries()].reduce((sum, [key, value]) => sum + key.length + value.length, 0)
   vi.stubGlobal('sessionStorage', storage(true))
-  vi.stubGlobal('localStorage', {
-    get length() { return local.size },
-    getItem: (key: string) => local.get(key) ?? null,
-    key: (index: number) => [...local.keys()][index] ?? null,
-    removeItem: (key: string) => local.delete(key),
-    setItem(key: string, value: string) {
-      const next = used() - (local.has(key) ? key.length + local.get(key)!.length : 0) + key.length + value.length
-      if (next > limit)
-        throw new DOMException('Storage full', 'QuotaExceededError')
-      local.set(key, value)
-    },
-  })
+  vi.stubGlobal('localStorage', boundedStorage(local, limit, { countKeys: true }))
 
   // Tab 1 writes its only saved draft copy into localStorage while sessionStorage is full.
   saveWorkspaceDraft(chat, 'Tab 1 unsent draft', 'true', { scope })
@@ -904,21 +894,10 @@ it('preserves an original tab’s later in-place edit when a duplicated tab edit
 })
 
 it('preserves the last durably saved session draft when a larger edit fails both session and local quota', () => {
-  const sessionData = new Map<string, string>()
-  const sessionLimit = 220
-  const sessionUsed = () => [...sessionData.entries()].reduce((sum, [key, value]) => sum + key.length + value.length, 0)
-  vi.stubGlobal('sessionStorage', {
-    get length() { return sessionData.size },
-    getItem: (key: string) => sessionData.get(key) ?? null,
-    key: (index: number) => [...sessionData.keys()][index] ?? null,
-    removeItem: (key: string) => sessionData.delete(key),
-    setItem(key: string, value: string) {
-      const next = sessionUsed() - (sessionData.has(key) ? key.length + sessionData.get(key)!.length : 0) + key.length + value.length
-      if (next > sessionLimit)
-        throw new DOMException('Session storage full', 'QuotaExceededError')
-      sessionData.set(key, value)
-    },
-  })
+  vi.stubGlobal('sessionStorage', boundedStorage(new Map(), 220, {
+    countKeys: true,
+    message: 'Session storage full',
+  }))
   vi.stubGlobal('localStorage', storage(true))
 
   saveWorkspaceDraft(chat, 'Short saved draft', 'true', { scope })
@@ -1002,7 +981,6 @@ it('does not let a live original tab resurrect a quota-fallback draft retired by
 
 it('retires the first draft in a 65-draft quota-fallback batch after a duplicated tab edits and sends it', () => {
   vi.stubGlobal('sessionStorage', storage(true))
-  vi.stubGlobal('localStorage', storage())
 
   const keys = Array.from({ length: 65 }, (_, index) => workspaceDraftKey(scope, `chat-${index + 1}`, '', ''))
   for (const [index, key] of keys.entries())
@@ -1041,13 +1019,7 @@ it('reports false when restoreAccountDrafts cannot persist under double quota so
 
   // Simulate returning from Account with sessionStorage full and localStorage unable to fit a working copy.
   clearPendingWorkspaceDrafts()
-  const baseSetItem = local.setItem.bind(local)
-  let localFull = true
-  vi.spyOn(local, 'setItem').mockImplementation((key, value) => {
-    if (localFull)
-      throw new DOMException('Storage full', 'QuotaExceededError')
-    baseSetItem(key, value)
-  })
+  const releaseQuota = simulateFullStorage(local)
 
   expect(restoreAccountDrafts(snapshotId, undefined, scope)).toBe(false)
   expect(readWorkspaceDraft(chat)).toEqual({ text: 'Account return draft', plan: 'true' })
@@ -1055,14 +1027,13 @@ it('reports false when restoreAccountDrafts cannot persist under double quota so
 
   // Reloading once localStorage has room retries from the preserved snapshot ID.
   clearPendingWorkspaceDrafts()
-  localFull = false
+  releaseQuota()
   expect(restoreAccountDrafts(snapshotId, undefined, scope)).toBe(true)
   expect(readWorkspaceDraft(chat)).toEqual({ text: 'Account return draft', plan: 'true' })
 })
 
 it('retires unchanged sibling-fork copies when sending from the original tab while preserving independent edits', () => {
   vi.stubGlobal('sessionStorage', storage(true))
-  vi.stubGlobal('localStorage', storage())
 
   const draftA = workspaceDraftKey(scope, 'chat-a', '', '')
   const draftB = workspaceDraftKey(scope, 'chat-b', '', '')
@@ -1108,7 +1079,6 @@ it('retires unchanged sibling-fork copies when sending from the original tab whi
 
 it('retires the first ancestor across more than 16 successive quota-backed forks of one draft', () => {
   vi.stubGlobal('sessionStorage', storage(true))
-  vi.stubGlobal('localStorage', storage())
 
   saveWorkspaceDraft(chat, 'Fork 0', 'false', { scope })
   const firstWorkingId = activeWorkingDraftId()!
@@ -1149,19 +1119,7 @@ it('preserves a double-quota recovery snapshot when editing one recovered draft 
   clearPendingWorkspaceDrafts()
   const boundedEntries = new Map<string, string>([[snapshotKey, snapshotValue]])
   const limit = snapshotValue.length + 32
-  const totalBytes = () => [...boundedEntries.values()].reduce((sum, value) => sum + value.length, 0)
-  vi.stubGlobal('localStorage', {
-    get length() { return boundedEntries.size },
-    getItem: (key: string) => boundedEntries.get(key) ?? null,
-    key: (index: number) => [...boundedEntries.keys()][index] ?? null,
-    removeItem: (key: string) => boundedEntries.delete(key),
-    setItem(key: string, value: string) {
-      const next = totalBytes() - (boundedEntries.get(key)?.length ?? 0) + value.length
-      if (next > limit)
-        throw new DOMException('Storage full', 'QuotaExceededError')
-      boundedEntries.set(key, value)
-    },
-  })
+  vi.stubGlobal('localStorage', boundedStorage(boundedEntries, limit))
 
   expect(restoreAccountDrafts(snapshotId, undefined, scope)).toBe(false)
   expect(readWorkspaceDraft(draftA).text).toContain('Long recovered draft A')
@@ -1179,7 +1137,6 @@ it('preserves a double-quota recovery snapshot when editing one recovered draft 
 
 it('retires matching sent revisions in a sibling tab’s existing Account snapshot while preserving independent edits', () => {
   vi.stubGlobal('sessionStorage', storage(true))
-  vi.stubGlobal('localStorage', storage())
 
   const draftA = workspaceDraftKey(scope, 'chat-a', '', '')
   const draftB = workspaceDraftKey(scope, 'chat-b', '', '')
@@ -1244,20 +1201,7 @@ it('keeps lineage for a revision still held by another sibling fork even after t
   const editedSiblingId = activeWorkingDraftId()!
 
   // Simulate the live original tab independently editing A in place inside its owned original batch.
-  const originalKey = `cairn-working-drafts:account:member:-:installation:${originalWorkingId}`
-  const originalBatch = JSON.parse(local.getItem(originalKey)!) as {
-    expiresAt: number
-    entries: [string, {
-      text: string
-      plan: string
-      updatedAt: number
-      rev: string
-    }][]
-  }
-  const originalA = originalBatch.entries.find(([key]) => key === draftA)![1]
-  originalA.text = 'Original tab independent A'
-  originalA.rev = crypto.randomUUID()
-  local.setItem(originalKey, JSON.stringify(originalBatch))
+  editOriginalDraft(local, originalWorkingId, draftA, 'Original tab independent A')
 
   // Fork Sibling 2 and save another draft C; pruning must still keep original A's revision because Sibling 1 holds it.
   clearPendingWorkspaceDrafts()
@@ -1297,19 +1241,7 @@ it('omits inherited lineage from a rewritten working batch once every ancestor l
   expect(local.getItem(forkedKey)).toContain('"inherited"')
 
   // Simulate the original tab replacing A in place so no batch holds the ancestor revision anymore.
-  const originalKey = `cairn-working-drafts:account:member:-:installation:${originalWorkingId}`
-  const originalBatch = JSON.parse(local.getItem(originalKey)!) as {
-    expiresAt: number
-    entries: [string, {
-      text: string
-      plan: string
-      updatedAt: number
-      rev: string
-    }][]
-  }
-  originalBatch.entries[0]![1].text = 'Replaced original A'
-  originalBatch.entries[0]![1].rev = crypto.randomUUID()
-  local.setItem(originalKey, JSON.stringify(originalBatch))
+  editOriginalDraft(local, originalWorkingId, draftA, 'Replaced original A')
 
   // Rewriting the owned forked batch in place by saving another draft must strip the now-empty inherited field completely.
   saveWorkspaceDraft(draftB, 'Draft B', 'false', { scope })
@@ -1330,20 +1262,14 @@ it('exposes the scoped Account recovery pointer until recovered drafts become du
   const otherScope = { accountId: 'member', installationId: 'other-installation' }
 
   clearPendingWorkspaceDrafts()
-  const baseSetItem = local.setItem.bind(local)
-  let localFull = true
-  vi.spyOn(local, 'setItem').mockImplementation((key, value) => {
-    if (localFull)
-      throw new DOMException('Storage full', 'QuotaExceededError')
-    baseSetItem(key, value)
-  })
+  const releaseQuota = simulateFullStorage(local)
 
   expect(restoreAccountDrafts(snapshotId, undefined, scope)).toBe(false)
   expect(activeAccountDraftReturnId(scope)).toBe(snapshotId)
   expect(activeAccountDraftReturnId(otherScope)).toBeUndefined()
 
   // Once the recovered draft is persisted durably, the recovery pointer is cleared.
-  localFull = false
+  releaseQuota()
   saveWorkspaceDraft(chat, 'Now durable', 'false', { scope })
   expect(activeAccountDraftReturnId(scope)).toBeUndefined()
 })
@@ -1361,19 +1287,7 @@ it('does not evict a sole recovery snapshot when deleting an unrelated conversat
   clearPendingWorkspaceDrafts()
   const boundedEntries = new Map<string, string>([[snapshotKey, snapshotValue]])
   const limit = snapshotValue.length + 16
-  const totalBytes = () => [...boundedEntries.values()].reduce((sum, value) => sum + value.length, 0)
-  vi.stubGlobal('localStorage', {
-    get length() { return boundedEntries.size },
-    getItem: (key: string) => boundedEntries.get(key) ?? null,
-    key: (index: number) => [...boundedEntries.keys()][index] ?? null,
-    removeItem: (key: string) => boundedEntries.delete(key),
-    setItem(key: string, value: string) {
-      const next = totalBytes() - (boundedEntries.get(key)?.length ?? 0) + value.length
-      if (next > limit)
-        throw new DOMException('Storage full', 'QuotaExceededError')
-      boundedEntries.set(key, value)
-    },
-  })
+  vi.stubGlobal('localStorage', boundedStorage(boundedEntries, limit))
 
   expect(restoreAccountDrafts(snapshotId, undefined, scope)).toBe(false)
   expect(readWorkspaceDraft(chat)).toEqual({ text: 'Unrelated draft to protect', plan: 'false' })
@@ -1391,7 +1305,6 @@ it('does not evict a sole recovery snapshot when deleting an unrelated conversat
 it('retires an unchanged sibling Account snapshot after sending a normal session-backed draft while preserving independent edits', () => {
   const originalSession = storage()
   vi.stubGlobal('sessionStorage', originalSession)
-  vi.stubGlobal('localStorage', storage())
 
   saveWorkspaceDraft(chat, 'Session draft', 'false', { scope })
 
@@ -1422,15 +1335,11 @@ it('retires an unchanged sibling Account snapshot after sending a normal session
   accept()
 
   // Returning from Account in the sibling tab must not resurrect the sent draft.
-  clearPendingWorkspaceDrafts()
-  vi.stubGlobal('sessionStorage', storage())
-  restoreAccountDrafts(siblingSnapshotId, undefined, scope)
+  restoreSnapshotInNewTab(siblingSnapshotId)
   expect(readWorkspaceDraft(chat)).toEqual({ text: null, plan: null })
 
   // The third tab's independent edit remains intact in its snapshot.
-  clearPendingWorkspaceDrafts()
-  vi.stubGlobal('sessionStorage', storage())
-  restoreAccountDrafts(independentSnapshotId, undefined, scope)
+  restoreSnapshotInNewTab(independentSnapshotId)
   expect(readWorkspaceDraft(chat)).toEqual({ text: 'Independent session edit', plan: 'false' })
 })
 
@@ -1461,19 +1370,7 @@ it('retires old recovery snapshot text when sending an in-memory edited draft un
     [independentSnapshotKey, independentSnapshotValue],
   ])
   const limit = snapshotValue.length + independentSnapshotValue.length + 16
-  const totalBytes = () => [...boundedEntries.values()].reduce((sum, value) => sum + value.length, 0)
-  vi.stubGlobal('localStorage', {
-    get length() { return boundedEntries.size },
-    getItem: (key: string) => boundedEntries.get(key) ?? null,
-    key: (index: number) => [...boundedEntries.keys()][index] ?? null,
-    removeItem: (key: string) => boundedEntries.delete(key),
-    setItem(key: string, value: string) {
-      const next = totalBytes() - (boundedEntries.get(key)?.length ?? 0) + value.length
-      if (next > limit)
-        throw new DOMException('Storage full', 'QuotaExceededError')
-      boundedEntries.set(key, value)
-    },
-  })
+  vi.stubGlobal('localStorage', boundedStorage(boundedEntries, limit))
 
   expect(restoreAccountDrafts(snapshotId, undefined, scope)).toBe(false)
   // Edit A in memory only (both storages reject writes), then send the edited A.

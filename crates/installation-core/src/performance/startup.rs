@@ -130,53 +130,23 @@ impl Drop for Shared {
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_support::{ATTEMPT, Logs, RUN};
     use super::*;
     use serde_json::json;
-    use std::io::Write;
 
-    const RUN: &str = "11111111-1111-4111-8111-111111111111";
-    const ATTEMPT: &str = "22222222-2222-4222-8222-222222222222";
-
-    #[derive(Clone, Default)]
-    struct Logs(Arc<Mutex<Vec<u8>>>);
-
-    impl Write for Logs {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl Logs {
-        fn capture(&self) -> tracing::subscriber::DefaultGuard {
-            let writer = self.clone();
-            tracing::subscriber::set_default(
-                tracing_subscriber::fmt()
-                    .json()
-                    .with_writer(move || writer.clone())
-                    .finish(),
-            )
-        }
-
-        fn records(&self) -> Vec<(String, String)> {
-            String::from_utf8_lossy(&self.0.lock().unwrap())
-                .lines()
-                .map(|line| serde_json::from_str::<Value>(line).unwrap()["fields"].clone())
-                .map(|fields| {
-                    assert_eq!(fields["operation"], "engine_startup");
-                    assert_eq!(fields["run_id"], RUN);
-                    assert!(fields["started_at_ms"].as_u64().unwrap() > 0);
-                    (
-                        text(&fields, "phase").to_owned(),
-                        text(&fields, "event").to_owned(),
-                    )
-                })
-                .collect()
-        }
+    fn records(logs: &Logs) -> Vec<(String, String)> {
+        logs.events()
+            .into_iter()
+            .map(|fields| {
+                assert_eq!(fields["operation"], "engine_startup");
+                assert_eq!(fields["run_id"], RUN);
+                assert!(fields["started_at_ms"].as_u64().unwrap() > 0);
+                (
+                    text(&fields, "phase").to_owned(),
+                    text(&fields, "event").to_owned(),
+                )
+            })
+            .collect()
     }
 
     fn record(phase: &str, event: &str) -> (String, String) {
@@ -204,14 +174,14 @@ mod tests {
         drop((startup, events));
 
         assert_eq!(
-            logs.records(),
+            records(&logs),
             [
                 record("adapter_prepare", "phase_completed"),
                 record("engine_start", "phase_completed"),
                 record("session_open", "completed"),
             ]
         );
-        assert!(!String::from_utf8_lossy(&logs.0.lock().unwrap()).contains("private"));
+        assert!(!logs.contains("private"));
     }
 
     #[tokio::test]
@@ -223,7 +193,7 @@ mod tests {
         drop(startup);
 
         assert_eq!(
-            logs.records(),
+            records(&logs),
             [
                 record("adapter_prepare", "phase_completed"),
                 record("engine_start", "incomplete"),

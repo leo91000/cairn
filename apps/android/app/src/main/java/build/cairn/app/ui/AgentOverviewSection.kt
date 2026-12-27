@@ -253,22 +253,13 @@ internal fun InfoBox(text: String, modifier: Modifier = Modifier) {
 @Composable
 internal fun PowerChip(text: String) {
     val (container, content) = powerColors()
-    Text(
-        text,
-        Modifier.clip(CircleShape)
-            .background(container)
-            .padding(horizontal = 9.dp, vertical = 3.dp),
-        style = MaterialTheme.typography.labelMedium,
-        fontWeight = FontWeight.SemiBold,
-        color = content,
-        maxLines = 1,
-    )
+    Pill(text, container, content)
 }
 
 @Composable
-internal fun LockedChip() {
+internal fun LockedChip(label: String = "🔒 Fixé") {
     Text(
-        "🔒 Fixé",
+        label,
         Modifier.clip(CircleShape)
             .background(MaterialTheme.colorScheme.surfaceVariant)
             .padding(horizontal = 10.dp, vertical = 4.dp),

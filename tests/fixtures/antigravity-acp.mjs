@@ -33,6 +33,9 @@ async function main() {
     let sessionId
     let interruptedPrompt
 
+    const update = update => send({ method: 'session/update', params: { sessionId, update } })
+    const say = text => update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } })
+
     function reportCompactQuota() {
       const refusal = {
         ...capacity,
@@ -60,10 +63,7 @@ async function main() {
         writeFileSync(unrelated, '')
 
         if (existsSync('compact-test')) {
-          send({
-            method: 'session/update',
-            params: { sessionId, update: { sessionUpdate: 'available_commands_update', availableCommands: [{ name: 'compact' }] } },
-          })
+          update({ sessionUpdate: 'available_commands_update', availableCommands: [{ name: 'compact' }] })
         }
 
         respond({
@@ -77,7 +77,6 @@ async function main() {
       }
       else if (request.method === 'session/prompt') {
         const text = request.params.prompt.map(block => block.text).join('\n')
-        const update = update => send({ method: 'session/update', params: { sessionId, update } })
         if (text === '/compact' && existsSync('compact-quota')) {
           reportCompactQuota()
           respond({ stopReason: 'end_turn', usage: { outputTokens: 0 } })
@@ -92,7 +91,7 @@ async function main() {
 
         if (text.includes('fixture:large-acp-answer')) {
           appendFileSync('agy-fixture.jsonl', `${JSON.stringify({ type: 'acp_prompt', sessionId, text })}\n`)
-          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'a'.repeat(4_100_000) } })
+          say('a'.repeat(4_100_000))
           respond({ stopReason: 'end_turn' })
           continue
         }
@@ -109,7 +108,7 @@ async function main() {
 
         if (text.includes('fixture:many-acp-answer-chunks')) {
           for (let i = 0; i < 2500; i++) {
-            update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'a'.repeat(50) } })
+            say('a'.repeat(50))
           }
 
           respond({ stopReason: 'end_turn' })
@@ -123,7 +122,7 @@ async function main() {
         }
 
         if (text.includes('fixture:side-stderr-quota')) {
-          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Partial side text' } })
+          say('Partial side text')
           process.stderr.write(`AGY_ERROR: ${JSON.stringify({ ...capacity, reason: 'QUOTA_EXHAUSTED' })}\n`)
           respond({ stopReason: 'end_turn' })
           continue
@@ -132,7 +131,6 @@ async function main() {
         const presented = /fixture:acp-presented=([\w-]+)/.exec(text)?.[1]
         if (presented) {
           // agy 1.6.3 shows a message for the user and logs the provider error.
-          const say = text => update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } })
           const message = 'You have exhausted your quota on this model.'
           const quota = warning.replace('reason:MODEL_CAPACITY_EXHAUSTED', 'metadata:map[quotaResetTimeStamp:2030-11-28T08:35:49Z] reason:QUOTA_EXHAUSTED')
           const log = error => process.stderr.write(record.replace(warning, error))
@@ -305,7 +303,7 @@ async function main() {
             await delay(10)
           }
 
-          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Main answer' } })
+          say('Main answer')
           respond({ stopReason: 'end_turn' })
           continue
         }
@@ -351,13 +349,7 @@ async function main() {
         else if (text.includes('fixture:acp-native-limit') || text.includes('fixture:acp-diagnostic-stop-race')) {
           appendFileSync('agy-fixture.jsonl', `${JSON.stringify({ type: 'acp_prompt', sessionId, text })}\n`)
           const delayed = text.includes('fixture:acp-diagnostic-stop-race')
-          update({
-            sessionUpdate: 'agent_message_chunk',
-            content: {
-              type: 'text',
-              text: delayed ? `\n⚠ agent executor error: ${warning}\n` : 'Partial answer',
-            },
-          })
+          say(delayed ? `\n⚠ agent executor error: ${warning}\n` : 'Partial answer')
           respond({ stopReason: 'max_tokens' })
           if (delayed) {
             await new Promise(resolve => setTimeout(resolve, 100))
@@ -366,7 +358,7 @@ async function main() {
         }
         else if (text.includes('fixture:acp-interleaved-tools')) {
           appendFileSync('agy-fixture.jsonl', `${JSON.stringify({ type: 'acp_prompt', sessionId, text })}\n`)
-          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Running the tests.' } })
+          say('Running the tests.')
           update({
             sessionUpdate: 'tool_call',
             toolCallId: 'cmd-1',
@@ -381,14 +373,14 @@ async function main() {
             status: 'completed',
             rawOutput: { output: 'ok' },
           })
-          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\n\n' } })
-          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'All checks passed.' } })
+          say('\n\n')
+          say('All checks passed.')
           update({
             sessionUpdate: 'tool_call_update',
             toolCallId: 'cmd-1',
             title: 'Updated label',
           })
-          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: ' Ready to merge.' } })
+          say(' Ready to merge.')
           respond({ stopReason: 'end_turn' })
         }
         else if (text.includes('fixture:acp-subagent')) {
@@ -431,12 +423,12 @@ async function main() {
             rawInput: { action: 'add', name: 'fixer', brief: 'Fix lint.' },
             rawOutput: { output: 'Worker added.' },
           })
-          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'The reviewer approved the diff.' } })
+          say('The reviewer approved the diff.')
           respond({ stopReason: 'end_turn' })
         }
         else if (text.includes('fixture:acp-text-before-final-tool')) {
           appendFileSync('agy-fixture.jsonl', `${JSON.stringify({ type: 'acp_prompt', sessionId, text })}\n`)
-          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Waiting for the background job.' } })
+          say('Waiting for the background job.')
           update({
             sessionUpdate: 'tool_call',
             toolCallId: 'cmd-1',
@@ -447,7 +439,7 @@ async function main() {
             rawOutput: { output: 'done' },
           })
           if (text.includes('fixture:acp-trailing-whitespace')) {
-            update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '  \n' } })
+            say('  \n')
           }
 
           respond({ stopReason: 'end_turn' })
@@ -465,8 +457,8 @@ async function main() {
             })
           }
 
-          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Partial before' } })
-          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: ' oversized tool.' } })
+          say('Partial before')
+          say(' oversized tool.')
           update({
             sessionUpdate: 'tool_call',
             toolCallId: 'big-3',
@@ -478,7 +470,7 @@ async function main() {
           respond({ stopReason: 'end_turn' })
         }
         else if (text.includes('fixture:acp-interleaved-cancel')) {
-          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'First part' } })
+          say('First part')
           interruptedPrompt = {
             id: request.id,
             stopReason: 'cancelled',
@@ -496,7 +488,7 @@ async function main() {
             rawInput: { Path: 'target.txt' },
             rawOutput: `${'x'.repeat(2200)} PRIVATE FILE DIAGNOSTIC EDQUOT`,
           })
-          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Handled the failed write.' } })
+          say('Handled the failed write.')
           respond({ stopReason: 'end_turn' })
         }
         else if (text.includes('fixture:acp-file-projection')) {
@@ -608,6 +600,7 @@ async function main() {
               title: 'Wrote a file',
               content: diff,
             })
+            update({ sessionUpdate: 'tool_call_update', toolCallId: file, content: diff })
           }
 
           update({
@@ -797,7 +790,7 @@ async function main() {
         }
         else if (text.includes('fixture:acp-interrupted-answer')) {
           for (const text of ['First part, ', 'second part.']) {
-            update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } })
+            say(text)
           }
 
           if (text.includes('fixture:acp-interrupted-answer-eof')) {
@@ -844,7 +837,7 @@ async function main() {
           const quota = warning.replace('MODEL_CAPACITY_EXHAUSTED', 'QUOTA_EXHAUSTED')
           for (const diagnostic of [quota, warning]) {
             process.stderr.write(record.replace(warning, diagnostic))
-            update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `\n⚠ agent executor error: ${diagnostic}\n` } })
+            say(`\n⚠ agent executor error: ${diagnostic}\n`)
           }
 
           respond({ stopReason: 'end_turn' })
@@ -860,7 +853,7 @@ async function main() {
         else if (text.includes('fixture:invalid-acp-legacy-errorinfo')) {
           const invalid = warning.replace(' reason:MODEL_CAPACITY_EXHAUSTED', ' metadata:false reason:MODEL_CAPACITY_EXHAUSTED')
           process.stderr.write(record.replace(warning, invalid))
-          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `\n⚠ agent executor error: ${invalid}\n` } })
+          say(`\n⚠ agent executor error: ${invalid}\n`)
           respond({ stopReason: 'end_turn' })
         }
         else if (text.includes('fixture:unverified-acp-auth')) {
@@ -890,7 +883,7 @@ async function main() {
         else if (text.includes('fixture:verified-acp-disk-warning')) {
           const disk = 'Could not save PRIVATE ACP WORKSPACE: EDQUOT'
           process.stderr.write(`E1201 12:00:00.000001   321 errorreport.go:42] agent executor error: ${disk}\n`)
-          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `\n⚠ agent executor error: ${disk}\n` } })
+          say(`\n⚠ agent executor error: ${disk}\n`)
           respond({ stopReason: 'end_turn' })
         }
         else if (text.includes('fixture:embedded-acp-diagnostic')) {
@@ -912,13 +905,7 @@ async function main() {
             embedded += ' '.repeat(16_384)
           if (text.includes('fixture:embedded-acp-diagnostic-warning')) {
             process.stderr.write(`E1201 12:00:00.000001   321 errorreport.go:42] agent executor error: ${embedded}\n`)
-            send({
-              method: 'session/update',
-              params: {
-                sessionId,
-                update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `\n⚠ agent executor error: ${embedded}\n` } },
-              },
-            })
+            say(`\n⚠ agent executor error: ${embedded}\n`)
             respond({ stopReason: 'end_turn' })
           }
           else {
@@ -936,7 +923,7 @@ async function main() {
             const content = text.includes('fixture:nontext-acp-chunk')
               ? { type: 'resource_link', name: 'Report', uri: 'file:///example/report.txt' }
               : { type: 'text', text: [] }
-            send({ method: 'session/update', params: { sessionId, update: { sessionUpdate: 'agent_message_chunk', content } } })
+            update({ sessionUpdate: 'agent_message_chunk', content })
           }
 
           process.stderr.write(`AGY_ERROR: ${JSON.stringify(capacity)}\n`)
@@ -1012,32 +999,22 @@ async function main() {
             appendFileSync(unrelated, record)
           }
 
-          const chunk = text => send({
-            method: 'session/update',
-            params: {
-              sessionId,
-              update: {
-                sessionUpdate: 'agent_message_chunk',
-                content: { type: 'text', text },
-              },
-            },
-          })
           const warningChunk = `\n⚠ agent executor error: ${warning}\n`
           const literal = text.includes('fixture:literal-before-acp-refusal')
           const surround = literal || ['fixture:stale-acp-warning', 'fixture:unrelated-acp-warning', 'fixture:partial-acp-paid-refusal']
             .some(marker => text.includes(marker))
           if (surround) {
-            chunk('Before the diagnostic example.')
+            say('Before the diagnostic example.')
           }
 
-          chunk(warningChunk)
+          say(warningChunk)
           if (surround) {
-            chunk('After the diagnostic example.')
+            say('After the diagnostic example.')
           }
 
           if (literal) {
             process.stderr.write(record)
-            chunk(warningChunk)
+            say(warningChunk)
           }
 
           respond({ stopReason: 'end_turn', usage: { inputTokens: 10 } })
@@ -1075,65 +1052,35 @@ async function main() {
         if (interruptedPrompt.warning) {
           if (interruptedPrompt.nativeWarning)
             process.stderr.write(record)
-          send({
-            method: 'session/update',
-            params: {
-              sessionId,
-              update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `\n⚠ agent executor error: ${warning}\n` } },
-            },
-          })
+          say(`\n⚠ agent executor error: ${warning}\n`)
         }
 
         if (interruptedPrompt.literal) {
-          send({
-            method: 'session/update',
-            params: {
-              sessionId,
-              update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Ordinary partial answer' } },
-            },
-          })
+          say('Ordinary partial answer')
         }
 
         if (interruptedPrompt.burst) {
           for (let i = 0; i < 300; i++) {
-            send({
-              method: 'session/update',
-              params: {
-                sessionId,
-                update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'a'.repeat(50) } },
-              },
-            })
+            say('a'.repeat(50))
           }
         }
 
         if (interruptedPrompt.completeTool) {
           if (interruptedPrompt.saturated) {
             for (let i = 0; i < 260; i++) {
-              send({
-                method: 'session/update',
-                params: {
-                  sessionId,
-                  update: {
-                    sessionUpdate: 'tool_call_update',
-                    toolCallId: 'running-tool',
-                    rawOutput: { output: `Progress ${i}` },
-                  },
-                },
+              update({
+                sessionUpdate: 'tool_call_update',
+                toolCallId: 'running-tool',
+                rawOutput: { output: `Progress ${i}` },
               })
             }
           }
 
-          send({
-            method: 'session/update',
-            params: {
-              sessionId,
-              update: {
-                sessionUpdate: 'tool_call_update',
-                toolCallId: 'running-tool',
-                status: 'completed',
-                rawOutput: { output: 'finished before cancellation' },
-              },
-            },
+          update({
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'running-tool',
+            status: 'completed',
+            rawOutput: { output: 'finished before cancellation' },
           })
         }
 
@@ -1145,83 +1092,41 @@ async function main() {
                 newText: 'synthetic write',
               }))
             : [{ type: 'diff', path: 'late-write.txt', newText: 'synthetic write' }]
-          send({
-            method: 'session/update',
-            params: {
-              sessionId,
-              update: {
-                sessionUpdate: interruptedPrompt.replaceFile ? 'tool_call_update' : 'tool_call',
-                toolCallId: 'late-file-write',
-                kind: 'edit',
-                name: 'write_file',
-                status: 'completed',
-                rawInput: { Path: 'late-write.txt' },
-                content,
-              },
-            },
+          update({
+            sessionUpdate: interruptedPrompt.replaceFile ? 'tool_call_update' : 'tool_call',
+            toolCallId: 'late-file-write',
+            kind: 'edit',
+            name: 'write_file',
+            status: 'completed',
+            rawInput: { Path: 'late-write.txt' },
+            content,
           })
-          send({
-            method: 'session/update',
-            params: {
-              sessionId,
-              update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Late partial output' } },
-            },
-          })
+          say('Late partial output')
         }
 
         if (interruptedPrompt.interleavedCancel) {
-          send({
-            method: 'session/update',
-            params: {
-              sessionId,
-              update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: ' continued' } },
-            },
+          say(' continued')
+          update({
+            sessionUpdate: 'tool_call',
+            toolCallId: 'late-cmd',
+            name: 'run_command',
+            kind: 'execute',
+            status: 'completed',
+            rawInput: { CommandLine: 'printf late' },
+            rawOutput: { output: 'late' },
           })
-          send({
-            method: 'session/update',
-            params: {
-              sessionId,
-              update: {
-                sessionUpdate: 'tool_call',
-                toolCallId: 'late-cmd',
-                name: 'run_command',
-                kind: 'execute',
-                status: 'completed',
-                rawInput: { CommandLine: 'printf late' },
-                rawOutput: { output: 'late' },
-              },
-            },
-          })
-          send({
-            method: 'session/update',
-            params: {
-              sessionId,
-              update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\n\nSecond part' } },
-            },
-          })
+          say('\n\nSecond part')
         }
 
         if (interruptedPrompt.step) {
-          send({
-            method: 'session/update',
-            params: {
-              sessionId,
-              update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Started work' } },
-            },
-          })
+          update({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Started work' } })
         }
 
         if (interruptedPrompt.wait) {
           // Visible output after the step shows that Stop's drain read the step.
           // This answer is admission evidence too; fixture:late-acp-step still
           // covers a lone step, since its cancelled reply proves nothing.
-          send({
-            method: 'session/update',
-            params: {
-              sessionId,
-              update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Late answer without a reply' } },
-            },
-          })
+          say('Late answer without a reply')
         }
         else {
           send({ id: interruptedPrompt.id, result: { stopReason: interruptedPrompt.stopReason } })

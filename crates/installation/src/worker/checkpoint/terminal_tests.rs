@@ -60,14 +60,20 @@ async fn native_cleanup_cause_survives_checkpoint_roundtrip_without_claiming_phy
         let mut saved = RunCheckpoint::from_value(json!({
             "runnerId":"cleanup-attempt", "prepared":{"backend":"native", "isolated":true}, "remainingMs":null,
         }))?;
-        saved.record_controller_result(db, "cleanup-run", "cleanup-attempt", Some(crate::runner::ControllerResult {
-            code:70, finalization_failed:true, physical_finalized:false, terminal_reason:None,
-            native_cleanup:Some(message.into()),
-        }))?;
-        saved.record_controller_result(db, "cleanup-run", "cleanup-attempt", Some(crate::runner::ControllerResult {
-            code:70, finalization_failed:true, physical_finalized:false, terminal_reason:None,
-            native_cleanup:Some("Updated holder diagnostic".into()),
-        }))?;
+        for diagnostic in [message, "Updated holder diagnostic"] {
+            saved.record_controller_result(
+                db,
+                "cleanup-run",
+                "cleanup-attempt",
+                Some(crate::runner::ControllerResult {
+                    code: 70,
+                    finalization_failed: true,
+                    physical_finalized: false,
+                    terminal_reason: None,
+                    native_cleanup: Some(diagnostic.into()),
+                }),
+            )?;
+        }
         saved.store_in(db, "cleanup-run")?;
         assert_eq!(db.events_fixture("cleanup-run", 0, 100)?.len(), 1);
         RunCheckpoint::load_in(db, "cleanup-run")
@@ -338,7 +344,6 @@ async fn controller_reason_preserves_provider_finalization_completion_and_cancel
             json!({}),
             false,
             ControllerResult {
-                native_cleanup: None,
                 terminal_reason: None,
                 ..reported.clone()
             },

@@ -8,8 +8,6 @@ import type {
   SettingField,
 } from './plugins'
 
-export type { PluginSetup } from '../../../packages/contracts/generated/typescript/PluginSetup'
-export type { SetupEffort } from '../../../packages/contracts/generated/typescript/SetupEffort'
 export type { SetupPreset } from '../../../packages/contracts/generated/typescript/SetupPreset'
 export type { SetupRisk } from '../../../packages/contracts/generated/typescript/SetupRisk'
 export type { SetupStep } from '../../../packages/contracts/generated/typescript/SetupStep'

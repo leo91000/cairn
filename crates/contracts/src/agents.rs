@@ -178,12 +178,7 @@ impl AgentSettings {
             (&self.reasoning, "Enter a valid reasoning effort."),
             (&self.speed, "Enter a valid speed."),
         ] {
-            let valid = value.is_empty()
-                || value.bytes().enumerate().all(|(i, c)| {
-                    c.is_ascii_lowercase()
-                        || (i > 0 && (c.is_ascii_digit() || c == b'_' || c == b'-'))
-                });
-            if value.len() > 40 || !valid {
+            if !valid_effort_or_speed(value) {
                 return Err(message);
             }
         }
@@ -228,28 +223,21 @@ impl AgentSettings {
         ]
         .into_iter()
         .flatten()
-        {
+        .chain(self.access.mcp_tools.values_mut())
+        .chain([
+            &mut self.plugins,
+            &mut self.exclusive_nodes,
+            &mut self.node_priorities,
+        ]) {
             let mut seen = std::collections::HashSet::new();
             selection.retain(|id| seen.insert(id.clone()));
         }
-        for tools in self.access.mcp_tools.values_mut() {
-            let mut seen = std::collections::HashSet::new();
-            tools.retain(|tool| seen.insert(tool.clone()));
-        }
-        let mut seen_plugins = std::collections::HashSet::new();
-        self.plugins.retain(|id| seen_plugins.insert(id.clone()));
         self.exclusive_nodes.retain(|node| {
             self.access
                 .nodes
                 .as_ref()
                 .is_none_or(|nodes| nodes.contains(node))
         });
-        let mut seen_exclusive_nodes = std::collections::HashSet::new();
-        self.exclusive_nodes
-            .retain(|id| seen_exclusive_nodes.insert(id.clone()));
-        let mut seen_priorities = std::collections::HashSet::new();
-        self.node_priorities
-            .retain(|id| seen_priorities.insert(id.clone()));
         Ok(())
     }
 }

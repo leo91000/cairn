@@ -9,7 +9,7 @@ import {
   TriangleAlert,
   X,
 } from '../icons'
-import { chooseCredentialSupplier, removeGrant } from '../plugin-grants'
+import { chooseCredentialSupplier, removeGrant, replaceGrantAccess } from '../plugin-grants'
 import AccessChip from './AccessChip.vue'
 import Icon from './Icon.vue'
 import PluginGrantEditor from './PluginGrantEditor.vue'
@@ -27,7 +27,6 @@ const props = defineProps<{
   suspended: string[]
   disabled: boolean
 }>()
-// Granted plugin instance ids.
 const grants = defineModel<GrantDraft>('grants', { required: true })
 const plugins = computed(() => grants.value.grants.map(item => item.instanceId))
 const editorRevisions = ref<Record<string, number>>({})
@@ -54,8 +53,8 @@ function packageName(pluginId: string) {
   return props.packages.find(entry => entry.id === pluginId)?.manifest?.name ?? pluginId
 }
 
-function remove(id: string) {
-  grants.value = removeGrant(grants.value, id)
+function remove(ids: string[]) {
+  grants.value = ids.reduce(removeGrant, grants.value)
 }
 
 function toggleAccess(id: string, on: boolean) {
@@ -63,15 +62,7 @@ function toggleAccess(id: string, on: boolean) {
     ...editorRevisions.value,
     [id]: (editorRevisions.value[id] ?? 0) + 1,
   }
-  grants.value = on
-    ? {
-        ...grants.value,
-        grants: [
-          ...grants.value.grants.filter(item => item.instanceId !== id),
-          { instanceId: id, access: { type: 'full' } },
-        ],
-      }
-    : removeGrant(grants.value, id)
+  grants.value = replaceGrantAccess(grants.value, id, on ? { type: 'full' } : null)
 }
 
 function update(next: GrantDraft, pluginId: string, instanceId: string) {
@@ -207,7 +198,7 @@ function groupAccess(entry: PluginEntry) {
           <UiButton
             size="small"
             :aria-label="`Remove access to ${packageName(connection.pluginId)} ${connection.name}`"
-            @click="remove(connection.id)"
+            @click="remove([connection.id])"
           >
             <Icon :name="X" :size="13" />Remove
           </UiButton>
@@ -223,7 +214,7 @@ function groupAccess(entry: PluginEntry) {
       <UiButton
         size="small"
         aria-label="Remove deleted plugin instances"
-        @click="missing.forEach(remove)"
+        @click="remove(missing)"
       >
         <Icon :name="X" :size="13" />Remove
       </UiButton>

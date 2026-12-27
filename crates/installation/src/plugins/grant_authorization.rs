@@ -1,6 +1,7 @@
 //! Caller-bound authorization retained through scripts, OAuth refresh and effects.
 use super::{connections::Connection, registry::Package};
 use crate::{
+    delegation::requester_profiles,
     error::{Error, Result, required},
     service::Service,
     store::Db,
@@ -92,7 +93,7 @@ impl Snapshot {
                     if run["snapshot"]["agent"]["id"] != agent {
                         return Err(denied());
                     }
-                    requesting_agent(db, &run)?
+                    requester_profiles(db, &run)?
                 } else {
                     Vec::new()
                 };
@@ -121,7 +122,7 @@ impl Snapshot {
             .read(move |db| {
                 expected.authorize(db)?;
                 crate::delegation::authorize_run(db, &caller)?;
-                requesting_agent(db, &caller)
+                requester_profiles(db, &caller)
             })
             .await?;
         snapshot.run_id = Some((
@@ -184,6 +185,14 @@ impl Snapshot {
         let expected = self.clone();
         s.store.read(move |db| expected.authorize(db)).await?;
         let coverage = self.coverage(s).await?;
+        self.recheck_coverage(s, coverage).await
+    }
+
+    async fn recheck_coverage(
+        &self,
+        s: &Service,
+        coverage: Vec<super::grants::Coverage>,
+    ) -> Result<()> {
         let expected = self.clone();
         s.store
             .read(move |db| {
@@ -213,16 +222,7 @@ impl Snapshot {
             } else {
                 crate::project_workspaces::authorize_in(db, bearer)?
             };
-            if run["snapshot"]["agent"]["id"] != self.agent {
-                return Err(denied());
-            }
-            let current = requesting_agent(db, &run)?;
-            if self.requester.len() != current.len() {
-                return Err(denied());
-            }
-            for (expected, live) in self.requester.iter().zip(&current) {
-                authorize_requester(Some(expected), Some(live))?;
-            }
+            self.authorize_lineage(db, &run)?;
         }
         if let Some((run_id, execution)) = &self.run_id {
             let run = required(db.run(run_id)?, "Run not found")?;
@@ -248,16 +248,7 @@ impl Snapshot {
                 return Err(denied());
             }
             crate::delegation::authorize_run(db, &run)?;
-            if run["snapshot"]["agent"]["id"] != self.agent {
-                return Err(denied());
-            }
-            let current = requesting_agent(db, &run)?;
-            if self.requester.len() != current.len() {
-                return Err(denied());
-            }
-            for (expected, live) in self.requester.iter().zip(&current) {
-                authorize_requester(Some(expected), Some(live))?;
-            }
+            self.authorize_lineage(db, &run)?;
         }
         if !self.package.builtin {
             let current = db.plugin_package(&self.package.manifest.id)?;
@@ -270,28 +261,31 @@ impl Snapshot {
         }
         Ok(())
     }
+
+    fn authorize_lineage(&self, db: &Db<'_>, run: &Value) -> Result<()> {
+        if run["snapshot"]["agent"]["id"] != self.agent {
+            return Err(denied());
+        }
+        authorize_requesters(&self.requester, &requester_profiles(db, run)?)
+    }
 }
 
 // A profile save may commit between the first revision check and this
 // lineage read. Only a new revision of the same requester is retryable.
-fn authorize_requester(
-    expected: Option<&(String, String)>,
-    current: Option<&(String, String)>,
-) -> Result<()> {
-    match (expected, current) {
-        (None, None) => Ok(()),
-        (Some((id, revision)), Some((live_id, live_revision))) if id == live_id => {
-            if revision != live_revision {
-                return Err(denied().with_stale_agent_revision());
-            }
-            Ok(())
-        }
-        _ => Err(denied()),
+fn authorize_requesters(expected: &[(String, String)], current: &[(String, String)]) -> Result<()> {
+    if expected.len() != current.len() {
+        return Err(denied());
     }
-}
 
-fn requesting_agent(db: &Db<'_>, run: &Value) -> Result<Vec<(String, String)>> {
-    crate::delegation::requester_profiles(db, run)
+    for ((id, revision), (live_id, live_revision)) in expected.iter().zip(current) {
+        if id != live_id {
+            return Err(denied());
+        }
+        if revision != live_revision {
+            return Err(denied().with_stale_agent_revision());
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -480,15 +474,7 @@ impl Invocation {
                 .authorize(s, &self.instance, Some(self.snapshot.clone()))
                 .await?;
         }
-        let snapshot = self.snapshot.clone();
-        s.store
-            .read(move |db| {
-                for coverage in &coverage {
-                    coverage.authorize(db)?;
-                }
-                snapshot.authorize(db)
-            })
-            .await
+        self.snapshot.recheck_coverage(s, coverage).await
     }
 }
 
@@ -542,14 +528,10 @@ fn designated<'a>(input: &'a Value, path: &str) -> Result<Vec<&'a str>> {
         let key = part.replace("~1", "/").replace("~0", "~");
         let mut next = Vec::new();
         for (node, must_resolve) in nodes {
-            if part == "*" {
-                if let Some(items) = node.as_array() {
-                    next.extend(items.iter().map(|item| (item, true)));
-                } else if let Some(value) = node.get(&key) {
-                    next.push((value, must_resolve));
-                } else if must_resolve {
-                    return Err(denied());
-                }
+            if part == "*"
+                && let Some(items) = node.as_array()
+            {
+                next.extend(items.iter().map(|item| (item, true)));
             } else if let Some(value) = node.get(&key) {
                 next.push((value, must_resolve));
             } else if must_resolve {
@@ -804,20 +786,20 @@ pub(crate) async fn resource_set_covered(
 
 #[test]
 fn requester_recheck_only_retries_a_save_of_the_same_agent() {
-    let original = ("parent".into(), "v1".into());
-    let saved = ("parent".into(), "v2".into());
-    let replacement = ("other".into(), "v2".into());
-    authorize_requester(Some(&original), Some(&original)).unwrap();
-    authorize_requester(None, None).unwrap();
+    let original = [("parent".into(), "v1".into())];
+    let saved = [("parent".into(), "v2".into())];
+    let replacement = [("other".into(), "v2".into())];
+    authorize_requesters(&original, &original).unwrap();
+    authorize_requesters(&[], &[]).unwrap();
 
-    let error = authorize_requester(Some(&original), Some(&saved)).unwrap_err();
+    let error = authorize_requesters(&original, &saved).unwrap_err();
     assert!(error.stale_agent_revision);
     for (expected, current) in [
-        (Some(&original), Some(&replacement)),
-        (Some(&original), None),
-        (None, Some(&replacement)),
+        (&original[..], &replacement[..]),
+        (&original[..], &[]),
+        (&[], &replacement[..]),
     ] {
-        let error = authorize_requester(expected, current).unwrap_err();
+        let error = authorize_requesters(expected, current).unwrap_err();
         assert_eq!(error.status, 403);
         assert!(!error.stale_agent_revision);
     }

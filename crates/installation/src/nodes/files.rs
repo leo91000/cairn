@@ -332,26 +332,12 @@ pub async fn receive(
     root: &Path,
     budget: u64,
 ) -> Result<()> {
-    receive_with_reclaim(reader, root, budget, budget, |_| std::future::ready(Ok(0))).await
-}
-
-pub(crate) async fn receive_with_reclaim<F, Fut>(
-    reader: &mut (impl AsyncBufRead + Unpin),
-    root: &Path,
-    budget: u64,
-    maximum: u64,
-    reclaim: F,
-) -> Result<()>
-where
-    F: FnMut(u64) -> Fut + Send,
-    Fut: std::future::Future<Output = Result<u64>> + Send,
-{
     receive_admitted(
         reader,
         root,
         budget,
-        maximum,
-        reclaim,
+        budget,
+        |_| std::future::ready(Ok(0)),
         Durability::PerFile,
         &mut |_| Ok(()),
     )
@@ -509,15 +495,6 @@ async fn receive_file(
         Durability::StagedTree => {}
     }
     Ok(())
-}
-
-#[cfg(test)]
-async fn receive_contents(
-    reader: &mut (impl AsyncBufRead + Unpin),
-    file: &mut (impl tokio::io::AsyncWrite + Unpin),
-    left: u64,
-) -> Result<()> {
-    receive_contents_admitted(reader, file, left, &mut |_| Ok(())).await
 }
 
 async fn receive_contents_admitted(
@@ -882,7 +859,11 @@ mod tests {
                     release: released,
                     bytes: Vec::new(),
                 };
-                let result = receive_contents(&mut stream.as_slice(), &mut writer, 8).await;
+                let result =
+                    receive_contents_admitted(&mut stream.as_slice(), &mut writer, 8, &mut |_| {
+                        Ok(())
+                    })
+                    .await;
                 (result, writer.bytes)
             });
             let drained = tokio::time::timeout(std::time::Duration::from_secs(2), draining).await;

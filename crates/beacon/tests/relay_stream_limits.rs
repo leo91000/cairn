@@ -129,7 +129,7 @@ async fn a_failed_stream_and_a_panicking_request_leave_other_streams_and_request
                 )
             }),
         )
-        .route("/api/fixture/panic", get(panicking_handler));
+        .route("/api/fixture/panic", get(common::panicking_handler));
     let relay = RelayedInstallation::new(routes).await;
     let mut healthy = relay.get("/chats/stream").response().await;
     healthy.chunk().await.unwrap().unwrap();
@@ -145,16 +145,7 @@ async fn a_failed_stream_and_a_panicking_request_leave_other_streams_and_request
         .expect_status(StatusCode::BAD_GATEWAY)
         .await;
     relay.get("/chats").expect_status(StatusCode::OK).await;
-    relay
-        .app
-        .client
-        .post(format!("{}/chats", relay.base))
-        .header("cookie", &relay.cookie)
-        .header("origin", &relay.app.url)
-        .header("x-csrf-token", relay.session["csrf"].as_str().unwrap())
-        .json(&serde_json::json!({}))
-        .expect_status(StatusCode::OK)
-        .await;
+    relay.create_chat().await;
     assert!(
         tokio::time::timeout(Duration::from_secs(1), healthy.chunk())
             .await
@@ -164,10 +155,6 @@ async fn a_failed_stream_and_a_panicking_request_leave_other_streams_and_request
     );
     drop(healthy);
     relay.close().await;
-}
-
-async fn panicking_handler() -> &'static str {
-    panic!("fixture handler failure");
 }
 
 #[tokio::test]
@@ -230,6 +217,34 @@ async fn finite_response_headers_do_not_extend_the_request_deadline_or_hold_its_
     relay.close().await;
 }
 
+async fn fill_stream_capacity(
+    relay: &RelayedInstallation,
+    cookies: &[String],
+) -> Vec<reqwest::Response> {
+    let mut streams = Vec::new();
+    for index in 0..24 {
+        let response = relay
+            .app
+            .client
+            .get(format!("{}/chats/stream", relay.base))
+            .header("cookie", &cookies[index / 8])
+            .response()
+            .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "cancelled subscriptions must release their slots"
+        );
+        streams.push(response);
+    }
+
+    relay
+        .get("/chats/stream")
+        .expect_status(StatusCode::SERVICE_UNAVAILABLE)
+        .await;
+    streams
+}
+
 #[tokio::test]
 async fn revocation_cancels_a_backpressured_subscription_without_waiting_for_the_browser() {
     let polls = Arc::new(AtomicUsize::new(0));
@@ -254,21 +269,7 @@ async fn revocation_cancels_a_backpressured_subscription_without_waiting_for_the
     // Keep the revoked browser response alive. The full stream capacity must
     // already be reusable, with eight slots reserved for ordinary requests.
     let cookies = common::stream_accounts(&relay).await;
-    let mut healthy = Vec::new();
-    for index in 0..24 {
-        let response = relay
-            .app
-            .client
-            .get(format!("{}/chats/stream", relay.base))
-            .header("cookie", &cookies[index / 8])
-            .expect_status(StatusCode::OK)
-            .await;
-        healthy.push(response);
-    }
-    relay
-        .get("/chats/stream")
-        .expect_status(StatusCode::SERVICE_UNAVAILABLE)
-        .await;
+    let healthy = fill_stream_capacity(&relay, &cookies).await;
     relay.get("/chats").expect_status(StatusCode::OK).await;
     drop(healthy);
     drop(stalled);
@@ -280,26 +281,7 @@ async fn repeated_browser_cancellations_release_all_stream_capacity() {
     let relay = RelayedInstallation::new(Router::new()).await;
     let cookies = common::stream_accounts(&relay).await;
     for _ in 0..10 {
-        let mut streams = Vec::new();
-        for index in 0..24 {
-            let response = relay
-                .app
-                .client
-                .get(format!("{}/chats/stream", relay.base))
-                .header("cookie", &cookies[index / 8])
-                .response()
-                .await;
-            assert_eq!(
-                response.status(),
-                StatusCode::OK,
-                "cancelled subscriptions must release their slots"
-            );
-            streams.push(response);
-        }
-        relay
-            .get("/chats/stream")
-            .expect_status(StatusCode::SERVICE_UNAVAILABLE)
-            .await;
+        let streams = fill_stream_capacity(&relay, &cookies).await;
         drop(streams);
         // A finite round trip lets cancellation reach the real installation,
         // while proving that a burst of stream closures preserves API traffic.

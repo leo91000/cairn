@@ -2,6 +2,7 @@ import type { ChatEvent } from '../../../packages/contracts/contracts'
 import type { TimelineNotice } from '../../../packages/contracts/generated/typescript/TimelineNotice'
 import type { TimelineEntry } from '../../../packages/contracts/live'
 import type { ActivityArtifact } from './activity'
+import { shallowRef, triggerRef, watchEffect } from 'vue'
 import {
   engineNoticeTitle,
   engineRetryDetail,
@@ -107,6 +108,32 @@ export function noticeShown(notice: TimelineNotice, now = Date.now()) {
   if (notice.code === 'usageLimit' && notice.usageLimit)
     return notice.prominent && limitApplies(notice.usageLimit, now)
   return notice.prominent
+}
+
+/** Invalidate cached conversation rows at the next reset, even without new events. */
+export function useNoticeTimeline(source: () => TimelineEntry[], chat: () => boolean) {
+  const timeline = shallowRef<TimelineEntry[]>([])
+  watchEffect((onCleanup) => {
+    timeline.value = source()
+    if (!chat())
+      return
+
+    const now = Date.now()
+    let next = Infinity
+    for (const { content } of timeline.value) {
+      if (content.kind !== 'notice' || content.notice.code !== 'usageLimit')
+        continue
+      const reset = content.notice.usageLimit?.resetsAt
+      if (reset != null && reset < next && noticeShown(content.notice, now))
+        next = reset
+    }
+
+    if (next !== Infinity) {
+      const timer = setTimeout(triggerRef, Math.min(next - now, 2_147_483_647), timeline)
+      onCleanup(() => clearTimeout(timer))
+    }
+  })
+  return timeline
 }
 
 /**

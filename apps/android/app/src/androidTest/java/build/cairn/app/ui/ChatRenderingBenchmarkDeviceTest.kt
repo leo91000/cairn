@@ -163,6 +163,15 @@ class ChatRenderingBenchmarkDeviceTest {
         save("timeline.json", results)
     }
 
+    private inline fun <T : View> T.bindAndLayout(width: Int, bind: (T) -> Unit) {
+        bind(this)
+        measure(
+            View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+        )
+        layout(0, 0, width, measuredHeight)
+    }
+
     @Test
     fun nativePipeline() {
         val context = compose.activity
@@ -217,23 +226,9 @@ class ChatRenderingBenchmarkDeviceTest {
                                         }
                                     )
                                     rendered.forEachIndexed { index, block ->
-                                        views[index].bind(renderer, block)
-                                        views[index].measure(
-                                            View.MeasureSpec.makeMeasureSpec(
-                                                width,
-                                                View.MeasureSpec.EXACTLY,
-                                            ),
-                                            View.MeasureSpec.makeMeasureSpec(
-                                                0,
-                                                View.MeasureSpec.UNSPECIFIED,
-                                            ),
-                                        )
-                                        views[index].layout(
-                                            0,
-                                            0,
-                                            width,
-                                            views[index].measuredHeight,
-                                        )
+                                        views[index].bindAndLayout(width) {
+                                            it.bind(renderer, block)
+                                        }
                                     }
                                 } else {
                                     val view =
@@ -248,18 +243,9 @@ class ChatRenderingBenchmarkDeviceTest {
                                             includeFontPadding = false
                                             setTextIsSelectable(true)
                                         }
-                                    renderer.setParsedMarkdown(view, full!!)
-                                    view.measure(
-                                        View.MeasureSpec.makeMeasureSpec(
-                                            width,
-                                            View.MeasureSpec.EXACTLY,
-                                        ),
-                                        View.MeasureSpec.makeMeasureSpec(
-                                            0,
-                                            View.MeasureSpec.UNSPECIFIED,
-                                        ),
-                                    )
-                                    view.layout(0, 0, width, view.measuredHeight)
+                                    view.bindAndLayout(width) {
+                                        renderer.setParsedMarkdown(it, full!!)
+                                    }
                                 }
                                 mainCpuMs = (Debug.threadCpuTimeNanos() - mainCpuStart) / 1e6
                                 layoutMs = (System.nanoTime() - layoutStart) / 1e6

@@ -14,24 +14,17 @@ wire_status! {
     }
 }
 
-/// Why a conversation's working environment expired.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(rename_all = "kebab-case")]
-pub enum EnvironmentExpirationCause {
-    Inactivity,
-    NodeChange,
-    NodeRevocation,
+wire_enum! {
+    /// Why a conversation's working environment expired.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+    pub enum EnvironmentExpirationCause {
+        Inactivity => "inactivity",
+        NodeChange => "node-change",
+        NodeRevocation => "node-revocation",
+    }
 }
 
 impl EnvironmentExpirationCause {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Inactivity => "inactivity",
-            Self::NodeChange => "node-change",
-            Self::NodeRevocation => "node-revocation",
-        }
-    }
-
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "inactivity" => Some(Self::Inactivity),
@@ -337,12 +330,12 @@ pub struct ContextUsage {
     pub context_tokens: i64,
     #[ts(type = "number | null")]
     #[serde(default)]
-    #[serde(deserialize_with = "nullable_wire")]
+    #[serde(deserialize_with = "optional_wire_integer")]
     #[schemars(range(min = 0_i64, max = 9007199254740991_i64))]
     pub context_window: Option<i64>,
     #[ts(type = "number | null")]
     #[serde(default)]
-    #[serde(deserialize_with = "nullable_wire")]
+    #[serde(deserialize_with = "optional_wire_integer")]
     #[schemars(range(min = 0_i64, max = 9007199254740991_i64))]
     pub cached_tokens: Option<i64>,
     #[serde(default)]
@@ -412,18 +405,18 @@ pub struct Chat {
     pub updated_at: i64,
     #[serde(default)]
     #[ts(optional = nullable, type = "number | null")]
-    #[serde(deserialize_with = "nullable_wire")]
+    #[serde(deserialize_with = "optional_wire_integer")]
     #[schemars(range(min = 0_i64, max = 9007199254740991_i64))]
     pub last_activity_at: Option<i64>,
     #[serde(default)]
     #[ts(optional = nullable, type = "number | null")]
-    #[serde(deserialize_with = "nullable_wire")]
+    #[serde(deserialize_with = "optional_wire_integer")]
     #[schemars(range(min = 0_i64, max = 9007199254740991_i64))]
     pub finished_at: Option<i64>,
     /// Latest visible question or finished turn to acknowledge, independently of its status.
     #[serde(default)]
     #[ts(optional = nullable, type = "number | null")]
-    #[serde(deserialize_with = "nullable_wire")]
+    #[serde(deserialize_with = "optional_wire_integer")]
     #[schemars(range(min = 0_i64, max = 9007199254740991_i64))]
     pub read_at: Option<i64>,
     /// The last turn's own message went back to its author: that turn cannot be resumed,
@@ -440,7 +433,7 @@ pub struct Chat {
     /// next message starts a fresh environment.
     #[serde(default)]
     pub environment_expired: bool,
-    #[serde(default, deserialize_with = "nullable_wire")]
+    #[serde(default, deserialize_with = "optional_wire_integer")]
     #[ts(optional = nullable, type = "number | null")]
     #[schemars(range(min = 0_i64, max = 9007199254740991_i64))]
     pub environment_expired_at: Option<i64>,
@@ -478,7 +471,7 @@ pub struct Chat {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "nullable_wire"
+        deserialize_with = "optional_wire_integer"
     )]
     #[schemars(range(min = 1_i64, max = 9007199254740991_i64))]
     #[ts(optional = nullable, type = "number | null")]
@@ -690,7 +683,10 @@ pub struct ChatMessageInput {
     #[schemars(pattern("^(|codex|claude|opencode|antigravity)$"))]
     pub provider: String,
     #[serde(default)]
-    #[schemars(length(max = 120), pattern(r"^[\w./:\[\]-]*$"))]
+    #[schemars(
+        length(max = 120),
+        pattern(r"^(?:[\w./:\[\]-]*|[\w-]+/[\w./:\[\]@+-]+)$")
+    )]
     pub model: String,
     #[serde(default)]
     #[schemars(pattern("^(?:[a-z][a-z0-9_-]*)?$"), length(max = 40))]
@@ -756,20 +752,14 @@ impl ChatMessageInput {
         ) {
             return Err("Invalid coding agent.".into());
         }
-        if !self
-            .model
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "_./:[]-".contains(c))
-        {
+        if !valid_model_id(
+            &self.model,
+            matches!(self.provider.as_str(), "" | "opencode"),
+        ) {
             return Err("Invalid model.".into());
         }
         for (label, value) in [("reasoning", &self.reasoning), ("speed", &self.speed)] {
-            let valid = value.is_empty()
-                || value.as_bytes()[0].is_ascii_lowercase()
-                    && value.bytes().all(|c| {
-                        c.is_ascii_lowercase() || c.is_ascii_digit() || b"_-".contains(&c)
-                    });
-            if value.len() > 40 || !valid {
+            if !valid_effort_or_speed(value) {
                 return Err(format!("Invalid {label}."));
             }
         }
@@ -874,7 +864,10 @@ pub struct EditChatMessage {
     #[schemars(pattern("^(|codex|claude|opencode|antigravity)$"))]
     pub provider: String,
     #[serde(default)]
-    #[schemars(length(max = 120), pattern(r"^[\w./:\[\]-]*$"))]
+    #[schemars(
+        length(max = 120),
+        pattern(r"^(?:[\w./:\[\]-]*|[\w-]+/[\w./:\[\]@+-]+)$")
+    )]
     pub model: String,
     #[serde(default)]
     #[schemars(pattern("^(?:[a-z][a-z0-9_-]*)?$"), length(max = 40))]
@@ -1076,7 +1069,7 @@ pub struct ChatExecution {
 pub struct CompactionReply {
     pub summary: Option<String>,
     #[ts(type = "number | null")]
-    #[serde(deserialize_with = "nullable_wire")]
+    #[serde(deserialize_with = "optional_wire_integer")]
     #[schemars(range(min = 0_i64, max = 9007199254740991_i64))]
     pub finished_at: Option<i64>,
     #[schemars(with = "Option<BTreeMap<String, serde_json::Value>>", extend("x-kotlin-type" = "TaskOutcome"))]
@@ -1128,16 +1121,6 @@ fn nonnegative_wire<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result
         return Err(serde::de::Error::custom(
             "Expected a nonnegative wire integer",
         ));
-    }
-    Ok(value)
-}
-
-fn nullable_wire<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<i64>, D::Error> {
-    let value = Option::<i64>::deserialize(deserializer)?;
-    if value.is_some_and(|v| !(0..=9_007_199_254_740_991).contains(&v)) {
-        return Err(serde::de::Error::custom("Integer exceeds the wire range"));
     }
     Ok(value)
 }
@@ -1259,31 +1242,17 @@ impl SetConversationRetentionInput {
 #[serde(deny_unknown_fields)]
 pub struct GetConversationRetentionInput {}
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(rename_all = "lowercase")]
-pub enum ConversationStatus {
-    Idle,
-    Queued,
-    Running,
-    Waiting,
-    Succeeded,
-    Failed,
-    Cancelled,
-    Interrupted,
-}
-
-impl ConversationStatus {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Idle => "idle",
-            Self::Queued => "queued",
-            Self::Running => "running",
-            Self::Waiting => "waiting",
-            Self::Succeeded => "succeeded",
-            Self::Failed => "failed",
-            Self::Cancelled => "cancelled",
-            Self::Interrupted => "interrupted",
-        }
+wire_enum! {
+    #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, TS)]
+    pub enum ConversationStatus {
+        Idle => "idle",
+        Queued => "queued",
+        Running => "running",
+        Waiting => "waiting",
+        Succeeded => "succeeded",
+        Failed => "failed",
+        Cancelled => "cancelled",
+        Interrupted => "interrupted",
     }
 }
 

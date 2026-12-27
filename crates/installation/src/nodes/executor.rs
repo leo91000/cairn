@@ -212,15 +212,11 @@ impl Executor {
         } else {
             None
         };
-        if stop.is_cancelled() {
-            return Err(Error::unavailable("Node workspace preparation stopped."));
-        }
+        check_preparing(&stop)?;
         timing.next("seed");
         let mut pin = crate::native::bases::PendingPin::new(&data.join("runs").join(run), attempt)?;
         let plan = stage_plan(&session, &data, descriptor, &stop, publication).await?;
-        if stop.is_cancelled() {
-            return Err(Error::unavailable("Node workspace preparation stopped."));
-        }
+        check_preparing(&stop)?;
         let root = data.join("runs").join(text(&plan, "runId"));
         timing.next("lease");
         grant_lease(&session, &data, &stop).await?;
@@ -865,30 +861,67 @@ async fn refresh_with_slots(
 }
 
 #[cfg(test)]
+pub(super) async fn serve_staging_budget(
+    data: &Path,
+    state: &Path,
+    response: Value,
+) -> tokio::task::JoinHandle<()> {
+    use axum::{Json, Router, routing::get};
+
+    crate::skills::private_dir(data).await.unwrap();
+    crate::skills::private_dir(state).await.unwrap();
+    tokio::fs::write(
+        state.join("storage-policy.json"),
+        serde_json::to_vec(&json!({
+            "reserveMiB": 64,
+            "reservePercent": 1,
+        }))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    tokio::fs::write(
+        state.join(crate::microvm::budget::FILE),
+        serde_json::to_vec(&json!({
+            "nativeModeProtocol": 1,
+            "slots": 1,
+            "limits": { "cpu": 1, "memoryMiB": 1024, "diskMiB": 1024 },
+        }))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+
+    let budget = Router::new().route(
+        "/staging-budget",
+        get(move || async move { Json(response) }),
+    );
+    let socket = tokio::net::UnixListener::bind(state.join("controller.sock")).unwrap();
+    tokio::spawn(async move { axum::serve(socket, budget).await.unwrap() })
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use axum::{Json, Router, body::Body, routing::post};
 
+    fn run_native_child(name: &str, fixture: &Path) {
+        crate::test_process::run_exact(name, |command| {
+            command
+                .arg("--ignored")
+                .env("CAIRN_NODE_BACKEND", "native")
+                .env("DATA_DIR", fixture.join("data"))
+                .env("RUNNER_STATE_DIR", fixture.join("state"));
+        })
+        .assert_passed_once();
+    }
+
     #[test]
     fn native_relay_stop_drains_a_pending_seed() {
         let fixture = tempfile::tempdir().unwrap();
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "nodes::executor::tests::native_relay_stop_child",
-                "--ignored",
-                "--nocapture",
-            ])
-            .env("CAIRN_NODE_BACKEND", "native")
-            .env("DATA_DIR", fixture.path().join("data"))
-            .env("RUNNER_STATE_DIR", fixture.path().join("state"))
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
+        run_native_child(
+            "nodes::executor::tests::native_relay_stop_child",
+            fixture.path(),
         );
     }
 
@@ -899,22 +932,12 @@ mod tests {
 
         let data = crate::nodes::node_data_dir();
         let state = crate::native::state_dir();
-        crate::skills::private_dir(&data).await.unwrap();
-        crate::skills::private_dir(&state).await.unwrap();
-        std::fs::write(
-            state.join("storage-policy.json"),
-            br#"{"reserveMiB":64,"reservePercent":1}"#,
+        let budget_server = serve_staging_budget(
+            &data,
+            &state,
+            json!({ "availableBytes": 16 * 1024 * 1024, "usedBytes": 0 }),
         )
-        .unwrap();
-        std::fs::write(state.join(crate::microvm::budget::FILE), br#"{"nativeModeProtocol":1,"slots":1,"limits":{"cpu":1,"memoryMiB":1024,"diskMiB":1024}}"#).unwrap();
-        let budget = Router::new().route(
-            "/staging-budget",
-            axum::routing::get(|| async {
-                Json(json!({ "availableBytes": 16 * 1024 * 1024, "usedBytes": 0 }))
-            }),
-        );
-        let socket = tokio::net::UnixListener::bind(state.join("controller.sock")).unwrap();
-        let budget_server = tokio::spawn(async move { axum::serve(socket, budget).await.unwrap() });
+        .await;
 
         let (run, attempt) = (crate::config::id(), crate::config::id());
         let descriptor = json!({ "dataRoot": "/guest", "plan": { "id": attempt, "runId": run, "backend": "native", "imports": [] } });
@@ -934,11 +957,8 @@ mod tests {
                 response.headers_mut().insert("x-cairn-seed-allocation", axum::http::HeaderValue::from_static("1048576"));
                 response
             }));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let master: url::Url = format!("http://{}", listener.local_addr().unwrap())
-            .parse()
-            .unwrap();
-        let manager = tokio::spawn(async move { axum::serve(listener, seed).await.unwrap() });
+        let (url, manager) = crate::common::serve_locally(seed).await;
+        let master: url::Url = url.parse().unwrap();
         let executor = Arc::new(Executor::default());
         let client = reqwest::Client::new();
         let session = Session {
@@ -1057,11 +1077,8 @@ mod tests {
                 }),
             )
         };
-        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let origin: url::Url = format!("http://{}", server.local_addr().unwrap())
-            .parse()
-            .unwrap();
-        let server = tokio::spawn(async move { axum::serve(server, route).await.unwrap() });
+        let (url, server) = crate::common::serve_locally(route).await;
+        let origin: url::Url = url.parse().unwrap();
         let target = data.join("runs").join(&run).join("chat-input");
         let session = Session {
             client: client.clone(),
@@ -1101,17 +1118,25 @@ mod tests {
         // Staging syncs the fixture's filesystem; keep it off the host's disk.
         let fixture =
             crate::test_process::tmpfs_tempdir().unwrap_or_else(|| tempfile::tempdir().unwrap());
-        crate::test_process::run_exact(
+        run_native_child(
             "nodes::executor::tests::native_deferred_archive_child",
-            |command| {
-                command
-                    .arg("--ignored")
-                    .env("CAIRN_NODE_BACKEND", "native")
-                    .env("DATA_DIR", fixture.path().join("data"))
-                    .env("RUNNER_STATE_DIR", fixture.path().join("state"));
-            },
-        )
-        .assert_passed_once();
+            fixture.path(),
+        );
+    }
+
+    async fn configuration_frames() -> Vec<u8> {
+        let source = tempfile::tempdir().unwrap();
+        tokio::fs::create_dir(source.path().join("home"))
+            .await
+            .unwrap();
+        tokio::fs::write(source.path().join("home/config"), b"fresh configuration")
+            .await
+            .unwrap();
+        let mut frames = Vec::new();
+        crate::nodes::files::send(source.path(), &mut frames)
+            .await
+            .unwrap();
+        frames
     }
 
     #[tokio::test]
@@ -1119,15 +1144,10 @@ mod tests {
     async fn native_deferred_archive_child() {
         let data = crate::nodes::node_data_dir();
         let state = crate::native::state_dir();
-        let budget_server = serve_staging_budget(&data, &state).await;
+        let budget_server =
+            serve_staging_budget(&data, &state, json!({ "availableBytes": 1_000_000 })).await;
 
-        let source = tempfile::tempdir().unwrap();
-        std::fs::create_dir(source.path().join("home")).unwrap();
-        std::fs::write(source.path().join("home/config"), b"fresh configuration").unwrap();
-        let mut frames = Vec::new();
-        crate::nodes::files::send(source.path(), &mut frames)
-            .await
-            .unwrap();
+        let frames = configuration_frames().await;
         // The complete plan of the attempt being staged, and what the node asked.
         let complete = Arc::new(std::sync::Mutex::new(Value::Null));
         let asked = Arc::new(std::sync::Mutex::new(Vec::<(&str, Value)>::new()));
@@ -1148,11 +1168,8 @@ mod tests {
                     Body::from(frames)
                 }),
             );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let master: url::Url = format!("http://{}", listener.local_addr().unwrap())
-            .parse()
-            .unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (url, server) = crate::common::serve_locally(app).await;
+        let master: url::Url = url.parse().unwrap();
 
         // An interrupted extraction may still need its archives.
         for marker in [Some("block-initialized"), Some("block-seeding"), None] {
@@ -1337,56 +1354,12 @@ mod tests {
             .count()
     }
 
-    async fn serve_staging_budget(data: &Path, state: &Path) -> tokio::task::JoinHandle<()> {
-        crate::skills::private_dir(data).await.unwrap();
-        crate::skills::private_dir(state).await.unwrap();
-        tokio::fs::write(
-            state.join("storage-policy.json"),
-            serde_json::to_vec(&json!({
-                "reserveMiB": 64, "reservePercent": 1,
-            }))
-            .unwrap(),
-        )
-        .await
-        .unwrap();
-        tokio::fs::write(
-            state.join(crate::microvm::budget::FILE),
-            serde_json::to_vec(&json!({
-                "nativeModeProtocol": 1, "slots": 1,
-                "limits": {"cpu": 1, "memoryMiB": 1024, "diskMiB": 1024},
-            }))
-            .unwrap(),
-        )
-        .await
-        .unwrap();
-        let budget = Router::new().route(
-            "/staging-budget",
-            axum::routing::get(|| async { Json(json!({ "availableBytes": 1_000_000 })) }),
-        );
-        let socket = tokio::net::UnixListener::bind(state.join("controller.sock")).unwrap();
-        tokio::spawn(async move { axum::serve(socket, budget).await.unwrap() })
-    }
-
     #[test]
     fn native_archive_resume_stages_generated_imports_for_controller_validation() {
         let fixture = tempfile::tempdir().unwrap();
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "nodes::executor::tests::native_archive_resume_child",
-                "--ignored",
-                "--nocapture",
-            ])
-            .env("CAIRN_NODE_BACKEND", "native")
-            .env("DATA_DIR", fixture.path().join("data"))
-            .env("RUNNER_STATE_DIR", fixture.path().join("state"))
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
+        run_native_child(
+            "nodes::executor::tests::native_archive_resume_child",
+            fixture.path(),
         );
     }
 
@@ -1395,19 +1368,10 @@ mod tests {
     async fn native_archive_resume_child() {
         let data = crate::nodes::node_data_dir();
         let state = crate::native::state_dir();
-        let budget_server = serve_staging_budget(&data, &state).await;
+        let budget_server =
+            serve_staging_budget(&data, &state, json!({ "availableBytes": 1_000_000 })).await;
 
-        let source = tempfile::tempdir().unwrap();
-        tokio::fs::create_dir(source.path().join("home"))
-            .await
-            .unwrap();
-        tokio::fs::write(source.path().join("home/config"), b"fresh configuration")
-            .await
-            .unwrap();
-        let mut frames = Vec::new();
-        crate::nodes::files::send(source.path(), &mut frames)
-            .await
-            .unwrap();
+        let frames = configuration_frames().await;
         let seed = Router::new().route(
             "/internal/node-workspace/{attempt}/seed",
             post(move |Json(selection): Json<Value>| {
@@ -1420,11 +1384,8 @@ mod tests {
                 }
             }),
         );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let master: url::Url = format!("http://{}", listener.local_addr().unwrap())
-            .parse()
-            .unwrap();
-        let seed_server = tokio::spawn(async move { axum::serve(listener, seed).await.unwrap() });
+        let (url, seed_server) = crate::common::serve_locally(seed).await;
+        let master: url::Url = url.parse().unwrap();
 
         for workspace in ["workspace", "workspace-fdeab5b6"] {
             let (run, attempt, project) = (
@@ -1530,11 +1491,8 @@ mod tests {
                 }
             }),
         );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let master = format!("http://{}", listener.local_addr().unwrap())
-            .parse()
-            .unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (url, server) = crate::common::serve_locally(app).await;
+        let master: url::Url = url.parse().unwrap();
         let session = Session {
             client: reqwest::Client::new(),
             master,
@@ -1697,11 +1655,8 @@ mod tests {
                     }
                 }),
             );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let master = format!("http://{}/", listener.local_addr().unwrap())
-            .parse()
-            .unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (url, server) = crate::common::serve_locally(app).await;
+        let master: url::Url = url.parse().unwrap();
         let stop = CancellationToken::new();
         let refresh = tokio::spawn(refresh_inbox(
             Session {
@@ -1743,11 +1698,8 @@ mod tests {
         use crate::background_jobs::protocol::{RESUME_STAGING_FAILED, Request};
 
         let manager = Router::new().fallback(|| async { axum::http::StatusCode::BAD_GATEWAY });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let master: url::Url = format!("http://{}", listener.local_addr().unwrap())
-            .parse()
-            .unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, manager).await.unwrap() });
+        let (url, server) = crate::common::serve_locally(manager).await;
+        let master: url::Url = url.parse().unwrap();
         // The plan is missing, then the manager refuses the turn's files.
         for (native, planned) in [(true, false), (true, true), (false, true)] {
             let root = tempfile::tempdir().unwrap();

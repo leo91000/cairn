@@ -447,10 +447,6 @@ fn budget_properties(budget: &crate::microvm::budget::Budget) -> Vec<String> {
     ]
 }
 
-pub async fn stop_workload(attempt: &str) -> Result<()> {
-    stop_workload_in(&super::state_dir(), attempt).await
-}
-
 pub(super) async fn stop_workload_in(state_directory: &Path, attempt: &str) -> Result<()> {
     let unit = unit(attempt)?;
     // systemd refuses stop jobs for frozen units. Protection/lease fencing can
@@ -569,7 +565,7 @@ fn guardian_unit(attempt: &str) -> Result<String> {
 }
 
 pub async fn stop(attempt: &str) -> Result<()> {
-    stop_workload(attempt).await?;
+    stop_workload_in(&super::state_dir(), attempt).await?;
     let _ = output("/usr/bin/systemctl", &["stop", &guardian_unit(attempt)?]).await?;
     stop_attempt_slice(attempt).await
 }
@@ -693,8 +689,9 @@ pub struct Launch<'a> {
     pub output: &'a Path,
     pub identity: &'a Identity,
     pub conversation: Option<&'a super::identity::Identity>,
-    pub docker_data: Option<&'a Path>,
-    pub docker_runtime: Option<&'a Path>,
+    pub docker_data: &'a Path,
+    pub docker_runtime: &'a Path,
+    pub home_bindings: &'a [super::home::Binding],
     pub temporary: &'a Path,
     pub auth: Option<&'a Path>,
     pub startup_pool: &'a Path,
@@ -831,9 +828,6 @@ pub fn arguments(launch: &Launch<'_>) -> Result<Vec<String>> {
     let mut property = |value: String| args.push(format!("--property={value}"));
     for value in UNIT_PROPERTIES {
         let restriction = value.starts_with("Protect")
-            || value.starts_with("Restrict")
-            || value.starts_with("NoNewPrivileges=")
-            || value.starts_with("CapabilityBoundingSet=")
             || value.starts_with("DevicePolicy=")
             || value == "MountAPIVFS=yes";
         if !administrator || !restriction {
@@ -856,11 +850,10 @@ pub fn arguments(launch: &Launch<'_>) -> Result<Vec<String>> {
         property("NoNewPrivileges=no".into());
         property("CapabilityBoundingSet=~CAP_SYS_MODULE CAP_SYS_RAWIO CAP_SYS_TIME CAP_WAKE_ALARM CAP_SYS_BOOT".into());
         property("SystemCallFilter=~@clock @module @raw-io @reboot @swap".into());
+        let groups = std::fs::read_to_string("/etc/group")?;
         for group in ["render", "video"] {
-            if std::fs::read_to_string("/etc/group")?
-                .lines()
-                .any(|line| line.starts_with(&format!("{group}:")))
-            {
+            let prefix = format!("{group}:");
+            if groups.lines().any(|line| line.starts_with(&prefix)) {
                 property(format!("SupplementaryGroups={group}"));
             }
         }
@@ -877,16 +870,9 @@ pub fn arguments(launch: &Launch<'_>) -> Result<Vec<String>> {
         property("CapabilityBoundingSet=".into());
         property("RestrictSUIDSGID=yes".into());
     }
-    property(format!(
-        "BindsTo={} {}",
-        supervisor_unit()?,
-        guardian_unit(launch.id)?
-    ));
-    property(format!(
-        "After={} {}",
-        supervisor_unit()?,
-        guardian_unit(launch.id)?
-    ));
+    let dependencies = format!("{} {}", supervisor_unit()?, guardian_unit(launch.id)?);
+    property(format!("BindsTo={dependencies}"));
+    property(format!("After={dependencies}"));
     for limit in attempt_resources(cpu, memory) {
         property(limit);
     }
@@ -982,55 +968,47 @@ pub fn arguments(launch: &Launch<'_>) -> Result<Vec<String>> {
         property("TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev".into());
         property("ReadWritePaths=+/dev/shm".into());
     }
-    if let (Some(docker_data), Some(docker_runtime)) = (launch.docker_data, launch.docker_runtime) {
-        for (source, target) in docker_mounts(docker_data, docker_runtime, administrator) {
-            property(format!("BindPaths={}:{}", path_property(&source)?, target));
-            property(format!("ReadWritePaths=+{target}"));
-        }
-        let tools = std::env::var("CAIRN_NATIVE_DOCKER_TOOLS")
-            .unwrap_or_else(|_| "/opt/cairn-native/docker-tools/v2".into());
-        property(format!(
-            "BindReadOnlyPaths={}:/opt/cairn-docker",
-            path_property(Path::new(&tools))?
-        ));
-        if administrator {
-            property(format!(
-                "BindReadOnlyPaths={}:/run/cairn-entrypoint/docker",
-                path_property(&docker_runtime.join("docker"))?
-            ));
 
-            if let Some(mount) = codex_daemon_mount(launch.plan, launch.identity) {
-                property(mount);
-                // Keep PATH discovery intact on hosts with a different installation.
-                if Path::new("/usr/bin/bwrap").is_file() && Path::new("/usr/bin/setpriv").is_file()
-                {
-                    property(format!(
-                        "BindReadOnlyPaths={}:/run/cairn-entrypoint/bwrap",
-                        path_property(&docker_runtime.join("bwrap"))?
-                    ));
-                }
+    for (source, target) in docker_mounts(launch.docker_data, launch.docker_runtime, administrator)
+    {
+        property(format!("BindPaths={}:{}", path_property(&source)?, target));
+        property(format!("ReadWritePaths=+{target}"));
+    }
+    let docker_tools = std::env::var("CAIRN_NATIVE_DOCKER_TOOLS")
+        .unwrap_or_else(|_| "/opt/cairn-native/docker-tools/v2".into());
+    property(format!(
+        "BindReadOnlyPaths={}:/opt/cairn-docker",
+        path_property(Path::new(&docker_tools))?
+    ));
+    if administrator {
+        property(format!(
+            "BindReadOnlyPaths={}:/run/cairn-entrypoint/docker",
+            path_property(&launch.docker_runtime.join("docker"))?
+        ));
+        if let Some(mount) = codex_daemon_mount(launch.plan, launch.identity) {
+            property(mount);
+            // Keep PATH discovery intact on hosts with a different installation.
+            if Path::new("/usr/bin/bwrap").is_file() && Path::new("/usr/bin/setpriv").is_file() {
+                property(format!(
+                    "BindReadOnlyPaths={}:/run/cairn-entrypoint/bwrap",
+                    path_property(&launch.docker_runtime.join("bwrap"))?
+                ));
             }
         }
-        let channel = launch.root.with_extension("r").join("mcp.sock");
-        if channel.exists() {
-            property(format!(
-                "BindReadOnlyPaths={}:/run/cairn-mcp.sock",
-                path_property(&channel)?
-            ));
-        }
-        if !administrator {
-            property("DeviceAllow=/dev/net/tun rw".into());
-            property("BindPaths=/dev/net/tun".into());
-        }
     }
-    let bindings: Vec<super::home::Binding> = serde_json::from_value(
-        launch
-            .plan
-            .get("nativeHomeBindings")
-            .cloned()
-            .unwrap_or_else(|| serde_json::json!([])),
-    )?;
-    for binding in bindings {
+    let channel = launch.root.with_extension("r").join("mcp.sock");
+    if channel.exists() {
+        property(format!(
+            "BindReadOnlyPaths={}:/run/cairn-mcp.sock",
+            path_property(&channel)?
+        ));
+    }
+    if !administrator {
+        property("DeviceAllow=/dev/net/tun rw".into());
+        property("BindPaths=/dev/net/tun".into());
+    }
+
+    for binding in launch.home_bindings {
         let key = if binding.read_only {
             "BindReadOnlyPaths"
         } else {
@@ -1833,17 +1811,14 @@ mod tests {
 
     #[test]
     fn browser_bundle_validates_env_and_required_files() {
-        // Unset or whitespace-only disables native browser mounting cleanly.
         assert_eq!(browser_bundle_from(None).unwrap(), None);
         assert_eq!(browser_bundle_from(Some("   ")).unwrap(), None);
 
-        // Incomplete bundle returns 409 Conflict.
         let dir = tempfile::tempdir().unwrap();
         let dir_str = dir.path().to_str().unwrap();
         let missing = browser_bundle_from(Some(dir_str)).unwrap_err();
         assert_eq!(missing.status, 409);
 
-        // Complete bundle with manifest.json and mcp-server.mjs succeeds.
         std::fs::write(dir.path().join("manifest.json"), "{}").unwrap();
         std::fs::write(dir.path().join("mcp-server.mjs"), "").unwrap();
         assert_eq!(

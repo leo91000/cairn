@@ -45,10 +45,8 @@ local function parameter(value, rule, name)
     if expected == "integer" and (type(value) ~= "number" or value ~= math.floor(value) or math.abs(value) > 9007199254740991) then cairn.fail(`{name} must be a safe integer.`) end
     if expected == "string" and type(value) ~= "string" then cairn.fail(`{name} must be text (including 64-bit history IDs).`) end
     if type(value) == "string" and (#value > 10000 or value:find("%c")) then cairn.fail(`Invalid {name}.`) end
-    if rule.enum then
-        local found = false
-        for _, option in rule.enum do if option == value then found = true end end
-        if not found then cairn.fail(`Invalid {name}; call methods for the accepted values.`) end
+    if rule.enum and not table.find(rule.enum, value) then
+        cairn.fail(`Invalid {name}; call methods for the accepted values.`)
     end
     if rule.minimum and tonumber(value) and tonumber(value) < tonumber(rule.minimum) then cairn.fail(`{name} is too small.`) end
     if rule.maximum and tonumber(value) and tonumber(value) > tonumber(rule.maximum) then cairn.fail(`{name} is too large.`) end

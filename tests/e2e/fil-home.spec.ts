@@ -3,10 +3,11 @@ import type { Workspace } from './fixtures'
 import { Buffer } from 'node:buffer'
 import { randomUUID } from 'node:crypto'
 import {
-  signIn as authenticateWorkspace,
   expect,
   expectSingleScroll,
+  signIn,
   isolatedWorkspaceTest as test,
+  unreadOf,
   useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
@@ -20,8 +21,7 @@ async function start(workspace: Workspace, text: string, values: { agentId?: str
 }
 
 async function openHome(page: Page) {
-  await page.goto(workspacePath('/'))
-  await authenticateWorkspace(page)
+  await signIn(page, '/')
   await expect(page.getByRole('heading', { name: 'Fil', exact: true }).first()).toBeVisible({ timeout: 30000 })
 }
 
@@ -51,7 +51,8 @@ test('the home page answers a plain question in place and leads to what comes ne
 
   // A number typed in the composer is text; anywhere else it points at a choice.
   const message = page.getByRole('textbox', { name: 'Message', exact: true })
-  await message.fill('2')
+  await message.press('2')
+  await expect(message).toHaveValue('2')
   await expect(message).toBeFocused()
   await message.fill('')
   await message.blur()
@@ -172,8 +173,7 @@ test('a message sent before the agents are read leaves the coding agent to the s
     sent.push(route.request().postDataJSON())
     await route.continue()
   })
-  await page.goto(workspacePath(`/chats?project=${project.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats?project=${project.id}`)
 
   const message = page.getByRole('textbox', { name: 'Message', exact: true })
   await message.fill('Check the backups')
@@ -192,8 +192,7 @@ test('a model chosen before the agents are read keeps its coding agent until it 
     sent.push(route.request().postDataJSON())
     await route.fulfill({ status: 502, json: { error: 'Lost' } })
   })
-  await page.goto(workspacePath(`/chats?project=${project.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats?project=${project.id}`)
 
   const picker = page.getByRole('button', { name: /^Agent, model, reasoning and speed/ })
   const menu = page.getByRole('dialog', { name: 'Agent & model' })
@@ -270,8 +269,7 @@ test('a model chosen while a conversation loads keeps its coding agent', async (
     sent.push(route.request().postDataJSON())
     await route.fulfill({ status: 502, json: { error: 'Lost' } })
   })
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${chat.id}`)
   const picker = page.getByRole('button', { name: /^Agent, model, reasoning and speed/ })
   await picker.click()
   await page.getByRole('dialog', { name: 'Agent & model' }).getByRole('radio', { name: 'Deep thinker', exact: true }).click()
@@ -299,8 +297,7 @@ test('editing a waiting message before the agents are read leaves its coding age
       saved.push(route.request().postDataJSON())
     await route.continue()
   })
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${chat.id}`)
   await page.getByRole('button', { name: /^Queued message options/ }).first().click()
   await page.getByRole('dialog', { name: 'Queued message' }).getByRole('button', { name: 'Edit', exact: true }).click()
   await page.getByRole('textbox', { name: 'Message', exact: true }).fill('Check the backups')
@@ -323,8 +320,7 @@ test('a retried first message repeats the first try though its agent was read si
     const response = await route.fetch()
     await (sent.length === 1 ? route.fulfill({ status: 502, json: { error: 'Lost' } }) : route.fulfill({ response }))
   })
-  await page.goto(workspacePath(`/chats?project=${project.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats?project=${project.id}`)
   const message = page.getByRole('textbox', { name: 'Message', exact: true })
   await message.fill('Check the backups')
   await page.getByRole('button', { name: 'Send', exact: true }).click()
@@ -460,21 +456,25 @@ test('words given while the home message is being sent never join it', async ({ 
   await expect(page.getByRole('heading', { name: 'All balanced', level: 1 })).toBeVisible()
   const message = page.getByRole('textbox', { name: 'Message', exact: true })
   await message.fill('Check the backups')
-  await page.getByRole('button', { name: 'Send', exact: true }).click()
-  await expect.poll(() => sent.length).toBe(1)
-  for (const idea of await page.getByRole('button', { name: 'Review recent changes', exact: true }).all())
-    await expect(idea).toBeDisabled()
-
-  await page.keyboard.press('Control+k')
-  await page.getByRole('dialog', { name: 'Search and commands' }).getByRole('combobox').fill('Sort the inbox')
-  await page.getByRole('option', { name: /^Give “Sort the inbox”/ }).click()
-  // The search stays open with the words, ready for another try.
   const search = page.getByRole('dialog', { name: 'Search and commands' })
-  await expect(search.getByRole('status')).toContainText('Your message is still being sent.')
-  await expect(search.getByRole('combobox')).toHaveValue('Sort the inbox')
-  await expect(message).not.toHaveValue(/Sort the inbox/)
+  try {
+    await page.getByRole('button', { name: 'Send', exact: true }).click()
+    await expect.poll(() => sent.length).toBe(1)
+    for (const idea of await page.getByRole('button', { name: 'Review recent changes', exact: true }).all())
+      await expect(idea).toBeDisabled()
 
-  release.resolve()
+    await page.keyboard.press('Control+k')
+    await search.getByRole('combobox').fill('Sort the inbox')
+    await page.getByRole('option', { name: /^Give “Sort the inbox”/ }).click()
+    // The search stays open with the words, ready for another try.
+    await expect(search.getByRole('status')).toContainText('Your message is still being sent.')
+    await expect(search.getByRole('combobox')).toHaveValue('Sort the inbox')
+    await expect(message).not.toHaveValue(/Sort the inbox/)
+  }
+  finally {
+    release.resolve()
+  }
+
   await expect(page).toHaveURL(/\/chats\/.+/)
   await expect(search.getByRole('status')).toHaveCount(0)
   await expect(search.getByRole('combobox')).toHaveValue('Sort the inbox')
@@ -536,6 +536,7 @@ test('the Fil shows one project alone and new work starts there', async ({ page,
   // Another conversation and back: the message is still there, for the project it was written for.
   await rows.getByRole('button', { name: /^Open/ }).click()
   await expect(page).toHaveURL(/\/chats\//)
+  await expect.poll(() => unreadOf(workspace, done.id)).toBe(false)
   await page.getByRole('navigation', { name: 'Workspace navigation' }).getByRole('link', { name: 'Fil', exact: true }).click()
   await expect(message).toHaveValue('Before the release:')
   await expectTarget(page, 'Project', 'Website')
@@ -611,8 +612,7 @@ test('an unsent message comes back with an agent that may work where its link as
   const website = await workspace.service.project({ name: 'Website', path: workspace.projectPath })
   const other = await workspace.service.project({ name: 'Billing API', path: workspace.projectPath })
   workspace.service.agent({ name: 'Accountant', access: { projects: [other.id], skills: null, mcps: null } })
-  await page.goto(workspacePath(`/chats?project=${website.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats?project=${website.id}`)
   const message = page.getByRole('textbox', { name: 'Message', exact: true })
   await expectTarget(page, 'Project', 'Website')
   await message.fill('Check the invoices')

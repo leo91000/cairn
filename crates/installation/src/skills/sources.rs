@@ -432,15 +432,15 @@ pub(crate) async fn import(
         }
         Choice::Folder(folder) => folder,
     };
-    let prefix = join(&chosen, "");
+    let prefix = if chosen.is_empty() {
+        String::new()
+    } else {
+        format!("{chosen}/")
+    };
     let selected = files
         .into_iter()
         .filter_map(|mut file| {
-            file.path = if prefix.is_empty() {
-                file.path
-            } else {
-                file.path.strip_prefix(&format!("{prefix}/"))?.to_owned()
-            };
+            file.path = file.path.strip_prefix(&prefix)?.to_owned();
             Some(file)
         })
         .collect();
@@ -596,8 +596,14 @@ pub(crate) async fn status(
         return Ok(result);
     }
 
-    let (old, _) = files(s, &origin, &location, &record.version, folder).await?;
-    let (new, _) = files(s, &origin, &location, &latest.version, folder).await?;
+    let (old, old_truncated) = files(s, &origin, &location, &record.version, folder).await?;
+    let (new, new_truncated) = files(s, &origin, &location, &latest.version, folder).await?;
+    if old_truncated || new_truncated {
+        return Err(Error::bad(
+            "The source listed only part of this folder, so the versions cannot be compared.",
+        ));
+    }
+
     for file in old.iter().chain(&new) {
         super::bundle::path(&file.path)?;
     }

@@ -116,7 +116,7 @@ export async function expectTarget(page: Page, kind: 'Agent' | 'Project', name: 
 }
 
 /** The account menu at the foot of the sidebar, or beside the installation on phones. */
-export async function openAccountMenu(page: Page) {
+export async function signOutFromMenu(page: Page) {
   const account = page.getByRole('button', { name: /^Account(?::|$)/ })
   if (!await account.isVisible()) {
     const fil = page.getByRole('navigation', { name: 'Quick navigation' }).getByRole('link', { name: 'Fil', exact: true })
@@ -125,17 +125,8 @@ export async function openAccountMenu(page: Page) {
   }
 
   await account.click()
-  return page.getByRole('menu', { name: 'Account' })
-}
-
-export async function signOutFromMenu(page: Page) {
-  await (await openAccountMenu(page)).getByRole('menuitem', { name: 'Sign out' }).click()
-}
-
-/** The installation's Connection sheet: switching, its route and the installation settings. */
-export async function openConnection(page: Page) {
-  await page.locator('.installation-header button[aria-haspopup="dialog"]').filter({ visible: true }).click()
-  return page.getByRole('dialog', { name: 'Connection' })
+  const menu = page.getByRole('menu', { name: 'Account' })
+  await menu.getByRole('menuitem', { name: 'Sign out' }).click()
 }
 
 /** Leaves an agent's page for the list of all agents: from the rail, or the page's own arrow on phones. */

@@ -482,7 +482,6 @@ pub(super) fn receive_signal(tunnel: &Tunnel, id: &str, signal: DirectSignal) {
     if let Some(connection) = access.direct.get(id)
         && connection.accepted
         && connection.authorization.claims.expires_at > unix_time()
-        && signal.valid()
         && tunnel
             .signaling_window
             .lock()

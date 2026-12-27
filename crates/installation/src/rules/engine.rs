@@ -9,7 +9,7 @@ use super::{
     evaluate::{self, Variables},
     interpreter::{Cursor, Facts},
     storage::{RuleRow, VersionRow},
-    validation::{self, RESERVED},
+    validation::{self, payload_identifier},
 };
 use crate::{
     config::{id, now},
@@ -342,16 +342,6 @@ fn snapshot_problem(
 }
 
 /// The variables every formula of a triggering reads, besides steps and loop items.
-fn payload_identifier(name: &str) -> bool {
-    name.len() <= 40
-        && name
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-        && !RESERVED.contains(&name)
-}
-
 fn base(event: &Json, values: Map<String, Json>, started: i64) -> Variables {
     let mut variables = Variables::default();
     let payload = event["payload"].clone();

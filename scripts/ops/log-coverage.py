@@ -16,6 +16,8 @@ COUNTERS = ("records", "bytes", "errors", "panics", "leasesExpired", "fencing", 
 
 
 def timestamp(value):
+    if not isinstance(value, str):
+        raise ValueError("timestamp")
     match = STAMP.fullmatch(value.encode("ascii"))
     if not match:
         raise ValueError("timestamp")
@@ -217,11 +219,16 @@ def collect(request, get_metadata=metadata, reader=read_page, now_ns=None):
     upper = min(requested_upper, (time.time_ns() if now_ns is None else now_ns) - 2 * NANO)
     if lower >= upper:
         raise ValueError("window")
+    prior = request.get("previous")
+    if prior is None:
+        prior = {}
+    if not isinstance(prior, dict):
+        raise ValueError("previous")
     identity = get_metadata(request, deadline)
-    prior = request.get("previous") or {}
     changed = prior.get("identity") is not None and prior["identity"] != identity
     anchor = prior.get("anchor") if not changed else None
-    if anchor and (not isinstance(anchor.get("key"), str) or len(anchor["key"]) > 300 or not str(anchor.get("at", "")).isdigit()):
+    if anchor is not None and (not isinstance(anchor, dict) or not isinstance(anchor.get("key"), str)
+                               or len(anchor["key"]) > 300 or not str(anchor.get("at", "")).isdigit()):
         raise ValueError("anchor")
     continuity = "source_changed" if changed else "unproven_bootstrap" if anchor is None else "anchor_pending"
     counts, partial = empty_counts(), empty_counts()
@@ -280,11 +287,10 @@ def collect(request, get_metadata=metadata, reader=read_page, now_ns=None):
         continuity = "source_changed"
         through = lower
     caught_up = through == requested_upper
-    available = through == upper
     return {"version": 1, "identity": identity, "window": {"since": iso(lower), "until": iso(requested_upper), "sourceUntil": iso(upper)},
             "coveredThrough": iso(through), "anchor": anchor, "pageSpanNs": str(span), "continuity": continuity,
             "continuityUnknown": continuity != "anchor_confirmed", "sourceChanged": continuity == "source_changed",
-            "complete": caught_up and available and continuity not in ("source_changed", "anchor_pending") and bool(last and last["ok"]), "caughtUp": caught_up,
+            "complete": caught_up and continuity not in ("source_changed", "anchor_pending") and bool(last and last["ok"]), "caughtUp": caught_up,
             "pages": pages, "attempts": attempts, "counts": counts, "partialCounts": partial,
             "workBytes": work, "limits": sorted(reasons), "lastExitCode": last["exitCode"] if last else None,
             "eof": bool(last and last["ok"]), "elapsedMs": round((time.monotonic() - began) * 1000)}
@@ -298,13 +304,13 @@ def main():
         if len(args.request) > 4096:
             raise ValueError("request_limit")
         request = json.loads(args.request)
-        if request.get("kind") not in ("docker", "journal", "kernel"):
+        if not isinstance(request, dict) or request.get("kind") not in ("docker", "journal", "kernel"):
             raise ValueError("source_kind")
         target = request.get("container") if request["kind"] == "docker" else request.get("unit", "kernel")
         if not isinstance(target, str) or not re.fullmatch(r"[A-Za-z0-9_.:@-]{1,200}", target) or target.startswith("-"):
             raise ValueError("source_target")
         result = {"ok": True, "data": collect(request)}
-    except (OSError, ValueError, KeyError, TypeError, OverflowError, subprocess.SubprocessError):
+    except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError, subprocess.SubprocessError):
         result = {"ok": False, "reason": "source_or_request_failure"}
     print(json.dumps(result, separators=(",", ":")))
 

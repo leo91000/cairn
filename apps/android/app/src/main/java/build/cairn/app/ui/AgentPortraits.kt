@@ -107,23 +107,17 @@ internal fun AgentPortraitEditor(vm: CairnViewModel, state: Workspace, initial: 
                                 readPortraitBytes(it, 5 * 1024 * 1024)
                             } ?: error("Cette image n’est pas accessible.")
                         }
-                    require(bytes.size <= 5 * 1024 * 1024) {
-                        "Choisissez une image de moins de 5 Mo."
-                    }
                     api.uploadAgentPortrait(agent.id, bytes)
                     refreshAgentPortraits()
                 }
         }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         val help =
-            listOfNotNull(
+            listOf(
                     if (configured) "La génération utilise le quota de votre abonnement Codex."
                     else
                         "Connectez et activez un compte Codex dans Connexions pour générer des portraits.",
-                    "Un portrait illustré sera créé après l’enregistrement."
-                        .takeIf { configured && agent.id.isBlank() },
-                    "Import : PNG, JPEG ou WebP · 5 Mo maximum. L’image est recadrée en carré. Le portrait est enregistré immédiatement."
-                        .takeIf { agent.id.isNotBlank() },
+                    "Import : PNG, JPEG ou WebP · 5 Mo maximum. L’image est recadrée en carré. Le portrait est enregistré immédiatement.",
                 )
                 .joinToString("\n\n")
         Explained("Portrait", help) {
@@ -138,37 +132,33 @@ internal fun AgentPortraitEditor(vm: CairnViewModel, state: Workspace, initial: 
             if (configured) "Utilise votre quota Codex." else "Compte Codex requis pour générer.",
             style = MaterialTheme.typography.bodySmall,
         )
-        if (agent.id.isBlank()) {
-            if (!configured) Text("Enregistrez l’agent pour importer un portrait.")
-        } else {
-            if (agent.avatar?.status == "generating")
-                Text("Création du portrait… Vous pouvez continuer à travailler.")
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (configured)
-                    OutlinedButton(
-                        enabled = !state.busy && agent.avatar?.status != "generating",
-                        onClick = {
-                            vm.perform {
-                                api.generateAgentAvatar(AgentInput(agent.id))
-                                refreshAgentPortraits()
-                            }
-                        },
-                    ) {
-                        Text(if (agent.avatar?.url == null) "Générer" else "Régénérer")
-                    }
-                OutlinedButton(enabled = !state.busy, onClick = { upload.launch("image/*") }) {
-                    Text("Importer")
+        if (agent.avatar?.status == "generating")
+            Text("Création du portrait… Vous pouvez continuer à travailler.")
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (configured)
+                OutlinedButton(
+                    enabled = !state.busy && agent.avatar?.status != "generating",
+                    onClick = {
+                        vm.perform {
+                            api.generateAgentAvatar(AgentInput(agent.id))
+                            refreshAgentPortraits()
+                        }
+                    },
+                ) {
+                    Text(if (agent.avatar?.url == null) "Générer" else "Régénérer")
                 }
+            OutlinedButton(enabled = !state.busy, onClick = { upload.launch("image/*") }) {
+                Text("Importer")
             }
-            Text(
-                "PNG, JPEG, WebP · 5 Mo max. Enregistré immédiatement.",
-                style = MaterialTheme.typography.bodySmall,
-            )
-            if (agent.avatar?.status == "failed")
-                Text(
-                    "Le portrait n’a pas pu être généré. Réessayez ou importez une image.",
-                    color = MaterialTheme.colorScheme.error,
-                )
         }
+        Text(
+            "PNG, JPEG, WebP · 5 Mo max. Enregistré immédiatement.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        if (agent.avatar?.status == "failed")
+            Text(
+                "Le portrait n’a pas pu être généré. Réessayez ou importez une image.",
+                color = MaterialTheme.colorScheme.error,
+            )
     }
 }

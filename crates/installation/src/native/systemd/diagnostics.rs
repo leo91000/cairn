@@ -127,33 +127,7 @@ fn emit(report: &Report<'_>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{
-        io::{self, Write},
-        sync::Arc,
-    };
-    use tracing_subscriber::fmt::MakeWriter;
-
-    #[derive(Clone, Default)]
-    struct Capture(Arc<Mutex<Vec<u8>>>);
-
-    impl Write for Capture {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl<'a> MakeWriter<'a> for Capture {
-        type Writer = Self;
-
-        fn make_writer(&'a self) -> Self {
-            self.clone()
-        }
-    }
+    use crate::test_capture::Capture;
 
     #[test]
     fn emitted_report_excludes_private_parent_span_and_unknown_state() {
@@ -177,7 +151,7 @@ mod tests {
                 observations: 1,
             });
         });
-        let text = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+        let text = output.text();
         assert!(!text.contains(private));
         assert!(!text.contains("workload{"));
         assert!(text.contains("native_workload_fence"));

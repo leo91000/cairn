@@ -1,10 +1,13 @@
 //! Complete current node setup for neighboring domain tests, without records writes.
 #![allow(dead_code)]
 
+use std::sync::Arc;
+
 use cairn_contracts::ExecutionNode;
 use cairn_installation::{
     config::{id, now},
     error::Result,
+    service::Service,
     store::{Db, Store},
 };
 use serde_json::{Value, json};
@@ -94,11 +97,7 @@ impl DbNodeFixture for Db<'_> {
     }
 }
 
-pub async fn configuration(
-    s: &cairn_installation::service::Service,
-    path: &str,
-    mut body: Value,
-) -> Result<Value> {
+pub async fn configuration(s: &Service, path: &str, mut body: Value) -> Result<Value> {
     let parts: Vec<_> = path.trim_start_matches("/api/").split('/').collect();
     if parts.len() == 3
         && parts[0] == "nodes"
@@ -114,6 +113,27 @@ pub async fn configuration(
         && let Some(current) = s.store.node(parts[1]).await?
     {
         body["revision"] = current.revision.into();
+    }
+    Ok(body)
+}
+
+/// Expand concise owner requests to the node and agent command formats.
+pub async fn owner_request_body(
+    service: &Arc<Service>,
+    method: &str,
+    path: &str,
+    mut body: Value,
+) -> Result<Value> {
+    if method == "PUT" {
+        body = configuration(service, path, body).await?;
+    }
+
+    if matches!(method, "POST" | "PUT")
+        && (path == "/api/agents" || path.starts_with("/api/agents/"))
+        && body.get("settings").is_none()
+    {
+        let existing = (method == "PUT").then(|| path.trim_start_matches("/api/agents/"));
+        return super::agent_fixture::agent_command(service, body, existing).await;
     }
     Ok(body)
 }

@@ -161,7 +161,6 @@ struct Assembly {
 pub struct FrameDecoder {
     pending: HashMap<u32, Assembly>,
     discarded: HashMap<u32, Discarded>,
-    buffered: usize,
     budget: ReassemblyBudget,
     request_timeout: std::time::Duration,
 }
@@ -171,7 +170,6 @@ impl Default for FrameDecoder {
         Self {
             pending: HashMap::new(),
             discarded: HashMap::new(),
-            buffered: 0,
             budget: ReassemblyBudget::default(),
             request_timeout: REQUEST_TIMEOUT,
         }
@@ -200,7 +198,6 @@ impl FrameDecoder {
                 return true;
             }
 
-            self.buffered -= frame.bytes.len();
             self.discarded.insert(
                 *id,
                 Discarded {
@@ -228,9 +225,7 @@ impl FrameDecoder {
             return Err("Invalid transfer size".into());
         }
         if total == 0 && offset == 0 && payload.is_empty() {
-            if let Some(frame) = self.pending.remove(&id) {
-                self.buffered -= frame.bytes.len();
-            }
+            self.pending.remove(&id);
             self.discarded.remove(&id);
             return Ok(None);
         }
@@ -265,13 +260,7 @@ impl FrameDecoder {
                     .map_err(|_| DecodeError::Invalid("Invalid application frame"));
             }
 
-            let reserved: usize = self.pending.values().map(|frame| frame.total).sum();
-            let reservation = if reserved + total > MAX_FRAME {
-                Err(DecodeError::Busy)
-            } else {
-                self.budget.reserve(total)
-            };
-            let reservation = match reservation {
+            let reservation = match self.budget.reserve(total) {
                 Ok(reservation) => reservation,
                 Err(DecodeError::Busy) if self.budget.member || !self.pending.is_empty() => {
                     // Backpressure here would prevent this ordered channel from
@@ -313,12 +302,10 @@ impl FrameDecoder {
         }
         frame.bytes.extend(payload);
         frame.last_progress = Instant::now();
-        self.buffered += payload.len();
         if frame.bytes.len() != total {
             return Ok(None);
         }
         let frame = self.pending.remove(&id).unwrap();
-        self.buffered -= frame.bytes.len();
         serde_json::from_slice(&frame.bytes)
             .map(Some)
             .map_err(|_| DecodeError::Invalid("Invalid application frame"))

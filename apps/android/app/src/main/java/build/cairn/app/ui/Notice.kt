@@ -23,10 +23,6 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 
-/**
- * What a notice tells: a state to know about, a completed step, something that may need a look, or
- * a failure.
- */
 internal enum class NoticeTone {
     INFO,
     SUCCESS,

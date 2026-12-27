@@ -29,7 +29,9 @@ data class DelegateTaskInput(
     init {
         agentId?.let { java.util.UUID.fromString(it) }
         maxConcurrentTasks?.let { require(it in 1..32) }
-        model?.let { require(Regex("^[\\w./:\\[\\]-]*\$").containsMatchIn(it)) }
+        model?.let {
+            require(Regex("^(?:[\\w./:\\[\\]-]*|[\\w-]+/[\\w./:\\[\\]@+-]+)\$").containsMatchIn(it))
+        }
         provider?.let {
             require(Regex("^(codex|claude|opencode|antigravity)\$").containsMatchIn(it))
         }

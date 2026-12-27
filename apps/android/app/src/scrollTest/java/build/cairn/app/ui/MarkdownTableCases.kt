@@ -1,9 +1,6 @@
 package build.cairn.app.ui
 
 import android.text.Spanned
-import android.view.View
-import android.view.ViewGroup
-import android.view.inspector.WindowInspector
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -83,16 +80,6 @@ internal class MarkdownTableCases(private val compose: ComposeContentTestRule) {
                 }
             }
         }
-        fun views(): List<MarkdownTextView> {
-            fun collect(view: View): List<MarkdownTextView> =
-                when (view) {
-                    is MarkdownTextView -> listOf(view)
-                    is ViewGroup ->
-                        (0 until view.childCount).flatMap { collect(view.getChildAt(it)) }
-                    else -> emptyList()
-                }
-            return WindowInspector.getGlobalWindowViews().flatMap(::collect)
-        }
         fun rows(view: MarkdownTextView): List<TableRowSpan> {
             val text = view.text as Spanned
             return text.getSpans(0, text.length, TableRowSpan::class.java).sortedBy {
@@ -104,7 +91,7 @@ internal class MarkdownTableCases(private val compose: ComposeContentTestRule) {
             compose.waitForIdle()
         }
         compose.waitUntil(20000) {
-            val tables = views().filter { rows(it).isNotEmpty() }
+            val tables = markdownTextViews().filter { rows(it).isNotEmpty() }
             tables.size == 2 &&
                 tables.all { view ->
                     runCatching { rows(view).last().findLayoutForHorizontalOffset(0) }
@@ -112,7 +99,7 @@ internal class MarkdownTableCases(private val compose: ComposeContentTestRule) {
                 }
         }
         compose.runOnIdle {
-            val all = views()
+            val all = markdownTextViews()
             val prose = all.filter { rows(it).isEmpty() }
             val tables = all.filter { rows(it).isNotEmpty() }
             assertEquals(2, prose.size)
@@ -147,7 +134,7 @@ internal class MarkdownTableCases(private val compose: ComposeContentTestRule) {
             scroll.value() > 0f,
         )
         compose.runOnIdle {
-            val row = rows(views().last()).last()
+            val row = rows(markdownTextViews().last()).last()
             assertTrue(
                 row.findLayoutForHorizontalOffset(row.cellWidth() * 11 + 1)!!
                     .text

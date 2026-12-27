@@ -14,7 +14,7 @@ use url::Url;
 #[derive(Clone)]
 pub struct InstallationHosts {
     origin: String,
-    root: Option<Url>,
+    root: Url,
     enabled: bool,
     service_labels: Vec<String>,
 }
@@ -200,7 +200,7 @@ fn valid_label(slug: &str) -> bool {
 impl InstallationHosts {
     /// Reserve the label beneath our wildcard for endpoints hosted in this zone.
     pub fn reserve_service_host(&mut self, hostname: &str) {
-        let Some(root) = self.root.as_ref().and_then(Url::domain) else {
+        let Some(root) = self.root.domain() else {
             return;
         };
         let host = hostname.trim_end_matches('.').to_ascii_lowercase();
@@ -233,7 +233,7 @@ impl InstallationHosts {
     }
 
     pub(crate) fn validate_subdomain(&self, slug: &str) -> Result<(), ApiError> {
-        let root = self.root.as_ref().and_then(Url::domain).unwrap_or_default();
+        let root = self.root.domain().unwrap_or_default();
         if !valid_label(slug) || slug.len() + 1 + root.len() > 253 {
             return Err(ApiError::Http(
                 StatusCode::BAD_REQUEST,
@@ -276,7 +276,7 @@ impl InstallationHosts {
         }
         Ok(Self {
             origin: root.origin().ascii_serialization(),
-            root: Some(root),
+            root,
             enabled,
             service_labels: Vec::new(),
         })
@@ -314,7 +314,7 @@ impl InstallationHosts {
     }
 
     fn request_origin(&self, headers: &HeaderMap) -> Option<Url> {
-        let root = self.root.as_ref()?;
+        let root = &self.root;
         let authority = headers.get(header::HOST)?.to_str().ok()?;
         if headers.get_all(header::HOST).iter().count() != 1
             || authority.contains(['%', '@', '/', '\\', '?', '#'])
@@ -343,7 +343,7 @@ impl InstallationHosts {
     }
 
     fn slug(&self, origin: &Url) -> Option<String> {
-        let suffix = format!(".{}", self.root.as_ref()?.host_str()?);
+        let suffix = format!(".{}", self.root.host_str()?);
         let slug = origin.host_str()?.strip_suffix(&suffix)?;
         valid_label(slug).then(|| slug.into())
     }
@@ -364,23 +364,18 @@ impl InstallationHosts {
             == expected.as_deref()
     }
 
-    pub(crate) fn cookie(&self, token: &str, max_age: i64, domain: bool) -> String {
+    fn cookie(&self, token: &str, max_age: i64) -> String {
         let secure = if self.origin.starts_with("https://") {
             "; Secure"
         } else {
             ""
         };
-        let scope = if domain
-            && self
+        let scope = if self.enabled {
+            let domain = self
                 .root
-                .as_ref()
-                .and_then(Url::domain)
-                .is_some_and(|host| host.contains('.'))
-        {
-            format!(
-                "; Domain={}",
-                self.root.as_ref().and_then(Url::host_str).unwrap_or("")
-            )
+                .domain()
+                .expect("subdomains require a DNS hostname");
+            format!("; Domain={domain}")
         } else {
             String::new()
         };
@@ -393,8 +388,7 @@ impl InstallationHosts {
         let mut headers = HeaderMap::new();
         headers.append(
             header::SET_COOKIE,
-            HeaderValue::from_str(&self.cookie(token, max_age, self.enabled))
-                .expect("validated cookie"),
+            HeaderValue::from_str(&self.cookie(token, max_age)).expect("validated cookie"),
         );
         headers
     }
@@ -425,12 +419,7 @@ async fn guard(
     mut request: Request,
     next: Next,
 ) -> Response {
-    if (!hosts.enabled
-        && !hosts
-            .root
-            .as_ref()
-            .and_then(Url::domain)
-            .is_some_and(|host| host.contains('.')))
+    if (!hosts.enabled && !hosts.root.domain().is_some_and(|host| host.contains('.')))
         || request.uri().path() == "/health"
         || request.extensions().get::<BrowserHost>().is_some()
     {
@@ -531,7 +520,7 @@ async fn guard(
                 hosts.origin
             ));
         } else {
-            let root = hosts.root.as_ref().expect("configured origin");
+            let root = &hosts.root;
             return redirect(&format!(
                 "{}://{current}.{}{resource}",
                 root.scheme(),

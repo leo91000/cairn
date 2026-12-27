@@ -107,51 +107,23 @@ internal fun PeopleSection(
 ) {
     val name = agentName.ifBlank { "cet agent" }
     Note("Tous les membres voient chaque conversation et peuvent arrêter le travail.")
-    Column(
-        Modifier.fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .background(MaterialTheme.colorScheme.secondaryContainer)
-            .padding(14.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp),
-    ) {
-        Explained(
-            "L’agent agit comme un rôle",
+    AccessNotice(
+        "L’agent agit comme un rôle",
+        "Qui l’utilise obtient tous ses accès, secrets et pouvoirs.",
+        MaterialTheme.colorScheme.secondaryContainer,
+        MaterialTheme.colorScheme.onSecondaryContainer,
+        help =
             "Qui peut l’utiliser obtient tout ce qu’il peut faire : ses projets, secrets, outils et pouvoirs. Ne donnez l’accès qu’à des personnes à qui vous confieriez tout cela.",
-        ) {
-            Text(
-                "L’agent agit comme un rôle",
-                Modifier.weight(1f, fill = false),
-                style = MaterialTheme.typography.titleSmall,
-                color = MaterialTheme.colorScheme.onSecondaryContainer,
-            )
-        }
-        Text(
-            "Qui l’utilise obtient tous ses accès, secrets et pouvoirs.",
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSecondaryContainer,
-        )
-    }
+    )
     if (installation) {
         val (container, content) = powerColors
-        Column(
-            Modifier.fillMaxWidth()
-                .clip(RoundedCornerShape(14.dp))
-                .background(container)
-                .padding(14.dp)
-                .testTag("agent-people-installation"),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            Text(
-                "⚠ Cet agent gère toute l’installation",
-                style = MaterialTheme.typography.titleSmall,
-                color = content,
-            )
-            Text(
-                "Ses utilisateurs peuvent utiliser et modifier tous les agents.",
-                style = MaterialTheme.typography.bodyMedium,
-                color = content,
-            )
-        }
+        AccessNotice(
+            "⚠ Cet agent gère toute l’installation",
+            "Ses utilisateurs peuvent utiliser et modifier tous les agents.",
+            container,
+            content,
+            Modifier.testTag("agent-people-installation"),
+        )
     }
     if (creating) {
         Text(
@@ -210,16 +182,7 @@ internal fun PeopleSection(
                 "Vous · propriétaire",
                 email.ifBlank { "Propriétaire de l’installation" },
             ) {
-                Text(
-                    "🔒 Toujours",
-                    Modifier.clip(CircleShape)
-                        .background(MaterialTheme.colorScheme.surfaceVariant)
-                        .padding(horizontal = 10.dp, vertical = 4.dp),
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                )
+                LockedChip("🔒 Toujours")
             }
             if (people.loading && !people.loaded)
                 Box(Modifier.fillMaxWidth().padding(20.dp), contentAlignment = Alignment.Center) {
@@ -310,6 +273,35 @@ internal fun PeopleSection(
     Note(
         "Effet immédiat, sauf pour les messages déjà en file. Sans accès, les programmations d’un membre sont suspendues."
     )
+}
+
+@Composable
+private fun AccessNotice(
+    title: String,
+    explanation: String,
+    container: Color,
+    content: Color,
+    modifier: Modifier = Modifier,
+    help: String? = null,
+) {
+    Column(
+        modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(container)
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Explained(title, help) {
+            Text(
+                title,
+                Modifier.weight(1f, fill = false),
+                style = MaterialTheme.typography.titleSmall,
+                color = content,
+            )
+        }
+        Text(explanation, style = MaterialTheme.typography.bodyMedium, color = content)
+    }
 }
 
 @Composable

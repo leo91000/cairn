@@ -51,7 +51,7 @@ const props = defineProps<{
   loadingVersions: boolean
   /** In a phone's sheet, with its own way out. */
   sheet?: boolean
-  creatorName?: string
+  creatorName: string
 }>()
 const emit = defineEmits<{ changed: [rule: HookRule | null], close: [], olderVersions: [] }>()
 const router = useRouter()
@@ -67,7 +67,6 @@ const error = ref('')
 let duplicateId = crypto.randomUUID()
 
 const agentName = (id: string) => props.catalog?.agents.find(agent => agent.agentId === id)?.name ?? state.agents.find(agent => agent.id === id)?.name ?? 'Unknown agent'
-const creator = computed(() => props.creatorName ?? (props.rule.creatorAccountId === state.accountId ? 'you' : 'another person'))
 const active = computed(() => props.rule.blocks.length === 0)
 const disabled = computed(() => props.rule.blocks.some(block => block.kind === 'disabled'))
 const paused = computed(() => props.rule.blocks.some(block => block.kind === 'emergencyPaused'))
@@ -261,7 +260,7 @@ const pill = 'press pointer-events-auto inline-flex h-9 items-center justify-cen
           <span class="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-bold" :class="active ? 'bg-success-surface text-success' : rule.blocks[0].kind === 'disabled' ? 'bg-variant text-muted' : 'bg-danger-surface text-danger'">
             <span class="size-1.5 rounded-full bg-current" />{{ active ? 'Active' : blockTitles[rule.blocks[0].kind] }}
           </span>
-          Version {{ rule.version }} · by {{ creator }} · {{ relativeTime(rule.updatedAt) }}
+          Version {{ rule.version }} · by {{ creatorName }} · {{ relativeTime(rule.updatedAt) }}
         </p>
       </div>
       <UiSwitch
@@ -352,8 +351,7 @@ const pill = 'press pointer-events-auto inline-flex h-9 items-center justify-cen
       :rule="rule"
       :catalog="catalog"
       :agent-name="agentName"
-      :creator="creator"
-      heading="h3"
+      :creator="creatorName"
       @open="show"
     />
     <RuleHistory

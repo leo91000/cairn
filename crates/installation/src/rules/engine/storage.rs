@@ -74,6 +74,16 @@ fn triggering(row: &rusqlite::Row<'_>) -> rusqlite::Result<Triggering> {
     })
 }
 
+pub(super) fn json_map(mut rows: rusqlite::Rows<'_>) -> Result<Map<String, Json>> {
+    let mut values = Map::new();
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(0)?;
+        let value: String = row.get(1)?;
+        values.insert(name, serde_json::from_str(&value)?);
+    }
+    Ok(values)
+}
+
 impl Db<'_> {
     pub(super) fn insert_rule_triggering(
         &self,
@@ -184,34 +194,20 @@ impl Db<'_> {
     }
 
     pub(super) fn hook_rule_values(&self, rule: &str) -> Result<Map<String, Json>> {
-        let mut values = Map::new();
         let mut statement = self.0.prepare_cached(
             "SELECT name,value FROM hook_rule_values WHERE rule_id=? ORDER BY name",
         )?;
-        for row in statement.query_map([rule], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })? {
-            let (name, value) = row?;
-            values.insert(name, serde_json::from_str(&value)?);
-        }
-        Ok(values)
+        json_map(statement.query([rule])?)
     }
 
     pub(super) fn completed_step_values(&self, triggering: &str) -> Result<Map<String, Json>> {
-        let mut values = Map::new();
         let mut statement = self.0.prepare_cached(
             "SELECT r.node_id,r.result FROM hook_rule_steps r WHERE r.triggering_id=?1 \
              AND r.status='completed' AND r.result IS NOT NULL AND r.position=( \
                  SELECT max(n.position) FROM hook_rule_steps n WHERE n.triggering_id=r.triggering_id \
                  AND n.node_id=r.node_id AND n.status='completed')",
         )?;
-        for row in statement.query_map([triggering], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })? {
-            let (node, value) = row?;
-            values.insert(node, serde_json::from_str(&value)?);
-        }
-        Ok(values)
+        json_map(statement.query([triggering])?)
     }
 
     pub(super) fn record_step(

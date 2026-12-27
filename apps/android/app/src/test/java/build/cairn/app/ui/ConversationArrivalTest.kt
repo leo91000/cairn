@@ -14,6 +14,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.test.core.app.ApplicationProvider
 import build.cairn.app.data.*
+import build.cairn.app.initializeSynchronousWorkManager
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -57,12 +58,7 @@ class ConversationArrivalTest {
 
     private fun checkArrival(fromCache: Boolean, entering: Boolean = false) {
         val app = ApplicationProvider.getApplicationContext<Application>()
-        androidx.work.testing.WorkManagerTestInitHelper.initializeTestWorkManager(
-            app,
-            androidx.work.Configuration.Builder()
-                .setExecutor(androidx.work.testing.SynchronousExecutor())
-                .build(),
-        )
+        initializeSynchronousWorkManager(app)
         try {
             MockWebServer().use { server ->
                 val state = LiveState(chat = Chat(id = chatId, title = "Arrivées"))
@@ -116,20 +112,8 @@ class ConversationArrivalTest {
                                     else -> MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE)
                                 }
                             }
-                            val body =
-                                when (request.path?.substringBefore('?')) {
-                                    "/api/installations" -> beaconInstallationsFixture()
-                                    "/api/account/session" -> beaconAccountFixture("fixture")
-                                    "/api/installations/fixture/api/projects" ->
-                                        """{"projects":[]}"""
-                                    "/api/installations/fixture/api/agents" -> """{"agents":[]}"""
-                                    "/api/installations/fixture/api/skills" -> "[]"
-                                    "/api/installations/fixture/api/mcps" -> """{"mcps":[]}"""
-                                    else -> "{}"
-                                }
-                            return MockResponse()
-                                .setHeader("Content-Type", "application/json")
-                                .setBody(body)
+
+                            return historyFallbackResponse(request.path?.substringBefore('?'))
                         }
                     }
                 server.start()

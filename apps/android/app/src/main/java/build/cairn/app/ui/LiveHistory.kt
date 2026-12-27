@@ -18,9 +18,7 @@ import build.cairn.app.data.*
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.*
 
 @Composable
 internal fun rememberHistoryPaging(
@@ -298,7 +296,6 @@ internal class TimelineKeys {
 @Composable
 internal fun rememberHistoryPosition(
     vm: CairnViewModel,
-    workspace: Workspace,
     path: String,
     live: LiveSnapshot,
     list: LazyListState,
@@ -334,15 +331,16 @@ internal fun rememberHistoryPosition(
     }
     LaunchedEffect(key, ready) {
         if (ready) {
+            fun position() =
+                ReadingPosition(
+                    list.firstVisibleItemIndex,
+                    list.firstVisibleItemScrollOffset,
+                    currentFollow,
+                    firstEvent,
+                )
+
             try {
-                snapshotFlow {
-                    ReadingPosition(
-                        list.firstVisibleItemIndex,
-                        list.firstVisibleItemScrollOffset,
-                        currentFollow,
-                        firstEvent,
-                    )
-                }
+                snapshotFlow { position() }
                     .collectLatest {
                         // Published only once restored, never masking a saved reader.
                         followLatest(it.follow)
@@ -350,15 +348,7 @@ internal fun rememberHistoryPosition(
                     }
             } finally {
                 withContext(NonCancellable) {
-                    vm.historyCache.position(
-                        key,
-                        ReadingPosition(
-                            list.firstVisibleItemIndex,
-                            list.firstVisibleItemScrollOffset,
-                            currentFollow,
-                            firstEvent,
-                        ),
-                    )
+                    vm.historyCache.position(key, position())
                     vm.historyCache.flush(key)
                 }
             }

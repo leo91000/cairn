@@ -49,7 +49,9 @@ function mail.run(instance, request)
         if #parent ~= 1 then cairn.fail("The original has no valid Message-ID. Compose a new message instead.") end
         local chain = references(header(original.data, "References"))
         table.insert(chain, parent[1])
-        if #chain > 100 then table.remove(chain, 1) end
+        if #chain > 100 then
+            chain = table.move(chain, #chain - 99, #chain, 1, cairn.array())
+        end
         message.inReplyTo = parent
         message.references = chain
         message.subject = subject

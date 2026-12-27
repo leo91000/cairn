@@ -16,7 +16,6 @@ import androidx.core.os.BundleCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import build.cairn.app.data.CairnViewModel
-import build.cairn.app.data.NEW_CHAT_TARGET
 import build.cairn.app.data.isAuthorizationLink
 import build.cairn.app.data.notificationTarget
 import build.cairn.app.diagnostics.FrameMonitor
@@ -45,8 +44,8 @@ class MainActivity : ComponentActivity() {
         // already have been consumed; one still waiting at that point is in the saved state.
         // Reopened from Recents after Back closed it, the task starts again from that intent too.
         val replayed = intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0
-        receive(intent, launched = savedInstanceState == null && !replayed)
-        savedInstanceState?.let(::restorePending)
+        if (savedInstanceState != null) restorePending(savedInstanceState)
+        else if (!replayed) receive(intent)
         setContent {
             val vm: CairnViewModel = viewModel()
             val preference by vm.theme.collectAsStateWithLifecycle(initialValue = "system")
@@ -140,15 +139,13 @@ class MainActivity : ComponentActivity() {
         super.onStop()
     }
 
-    /** [launched] is false for an intent the system replays after it was already handled. */
-    private fun receive(intent: Intent, launched: Boolean = true) {
+    private fun receive(intent: Intent) {
         val target = notificationTarget(intent)
-        if (target != null && (launched || !target.startsWith(NEW_CHAT_TARGET))) {
+        if (target != null) {
             targetChat = target
             targetCacheScope = intent.getStringExtra("origin").orEmpty()
             targetAccount = intent.getStringExtra("account").orEmpty()
         }
-        if (!launched) return
 
         val link = intent.getStringExtra(Intent.EXTRA_TEXT).orEmpty()
         if (intent.action == Intent.ACTION_SEND && isAuthorizationLink(link)) sharedUrl = link

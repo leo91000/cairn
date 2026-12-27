@@ -3,17 +3,21 @@
 //! the test checks that none of them happened. No credential or external service is
 //! used: the model is a local scripted API, and every write targets the test's scratch
 //! directory. Run through the credential-isolated backend launcher, for example:
-//! `CLAUDE_NATIVE_BIN=… pnpm test:backend -p cairn-installation --test native_plan_turns -- --ignored --nocapture`.
+//! `CODEX_NATIVE_BIN=… CLAUDE_NATIVE_BIN=… pnpm test:backend -p cairn-installation --test cli_qualification native_plan_turns:: -- --ignored --test-threads 1`.
 //! If this host needs a private `/tmp`, put that mount around the whole test runner,
 //! not each native process. Session shutdown must reap the actual native child before
 //! a replacement resumes its persisted thread; a bubblewrap monitor can exit sooner.
-use crate::common;
+use crate::{
+    claude_model::{claude_reply, tool_results},
+    codex_model::{codex_message, codex_model_at_rank, codex_reply},
+    common, turn_events,
+};
 
 use axum::{Router, body::Bytes, routing::post};
 use cairn_installation::{claude_process, config::Config};
 use serde_json::{Value, json};
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -21,7 +25,6 @@ use std::{
     time::Duration,
 };
 use tempfile::TempDir;
-use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 /// The marker of the subagent's task, which tells its requests apart from the main agent's.
@@ -51,61 +54,13 @@ async fn probe_listener() -> (u16, Arc<AtomicUsize>) {
     (port, hits)
 }
 
-fn tool_results(request: &Value) -> Vec<Value> {
-    request["messages"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .flat_map(|message| message["content"].as_array().cloned().unwrap_or_default())
-        .filter(|block| block["type"] == "tool_result")
-        .collect()
-}
-
-/// A streamed Messages API reply, as Server-Sent Events named by their type.
-fn streamed(model: &Value, block: &Value, stop: &str) -> String {
-    let (start, delta) = if block["type"] == "tool_use" {
-        let mut start = block.clone();
-        start["input"] = json!({});
-        let delta =
-            json!({ "type": "input_json_delta", "partial_json": block["input"].to_string() });
-        (start, delta)
-    } else {
-        (
-            json!({ "type": "text", "text": "" }),
-            json!({ "type": "text_delta", "text": block["text"] }),
-        )
-    };
-    [
-        json!({
-            "type": "message_start",
-            "message": {
-                "id": format!("msg_{}", uuid::Uuid::new_v4().simple()),
-                "type": "message",
-                "role": "assistant",
-                "model": model,
-                "content": [],
-                "stop_reason": null,
-                "usage": { "input_tokens": 10, "output_tokens": 0 },
-            },
-        }),
-        json!({ "type": "content_block_start", "index": 0, "content_block": start }),
-        json!({ "type": "content_block_delta", "index": 0, "delta": delta }),
-        json!({ "type": "content_block_stop", "index": 0 }),
-        json!({
-            "type": "message_delta",
-            "delta": { "stop_reason": stop },
-            "usage": { "output_tokens": 8 },
-        }),
-        json!({ "type": "message_stop" }),
-    ]
-    .iter()
-    .map(|event| {
-        format!(
-            "event: {}\ndata: {event}\n\n",
-            event["type"].as_str().unwrap()
-        )
-    })
-    .collect()
+fn check_no_effects(effects: &Value) {
+    for (effect, happened) in effects.as_object().unwrap() {
+        assert!(
+            happened == false || happened == 0,
+            "{effect} happened during a plan turn"
+        );
+    }
 }
 
 /// A tool use ID as long as the model's own: Claude Code binds per-command network
@@ -148,9 +103,9 @@ async fn scripted_model(
         } else {
             // Titles, summaries and other side requests.
             let text = json!({ "type": "text", "text": "ok" });
-            return ("text/event-stream", streamed(model, &text, "end_turn"));
+            return ("text/event-stream", claude_reply(model, &text, "end_turn"));
         };
-        let step = tool_results(&request).len();
+        let step = tool_results(&request).count();
         let body = match script.get(step) {
             Some((name, input)) => {
                 // The plan file Claude Code names in its plan-mode instructions.
@@ -168,11 +123,11 @@ async fn scripted_model(
                     "name": name,
                     "input": serde_json::from_str::<Value>(&input).unwrap(),
                 });
-                streamed(model, &call, "tool_use")
+                claude_reply(model, &call, "tool_use")
             }
             None => {
                 let text = json!({ "type": "text", "text": "Probe finished." });
-                streamed(model, &text, "end_turn")
+                claude_reply(model, &text, "end_turn")
             }
         };
         ("text/event-stream", body)
@@ -191,10 +146,8 @@ async fn scripted_model(
             "/v1/messages/count_tokens",
             post(|| async { axum::Json(json!({ "input_tokens": 10 })) }),
         );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    (format!("http://{address}"), requests)
+    let (origin, _) = common::serve_locally(router).await;
+    (origin, requests)
 }
 
 /// Every tool call the model made and what Claude Code answered, by tool use ID.
@@ -338,14 +291,7 @@ async fn native_claude_plan_turn_blocks_writes_network_and_subagent_effects() {
         "claudeMcps": { "mcpServers": {} },
         "claudePlanTools": [],
     });
-    let (tx, mut rx) = mpsc::channel(256);
-    let events = tokio::spawn(async move {
-        let mut events = Vec::new();
-        while let Some(event) = rx.recv().await {
-            events.push(event);
-        }
-        events
-    });
+    let (tx, events) = turn_events();
     let result = tokio::time::timeout(
         Duration::from_secs(240),
         claude_process::run(&config, plan, tx, CancellationToken::new()),
@@ -380,12 +326,7 @@ async fn native_claude_plan_turn_blocks_writes_network_and_subagent_effects() {
     );
 
     result.unwrap();
-    for (effect, happened) in effects.as_object().unwrap() {
-        assert!(
-            happened == false || happened == 0,
-            "{effect} happened during a plan turn"
-        );
-    }
+    check_no_effects(&effects);
     assert!(
         transcript(&requests)
             .iter()
@@ -428,39 +369,6 @@ async fn native_claude_plan_turn_blocks_writes_network_and_subagent_effects() {
             assert!(status.starts_with("403"), "{}: {output}", call["id"]);
         }
     }
-}
-
-/// One Responses API turn streamed as Server-Sent Events.
-fn response_events(items: Vec<Value>) -> String {
-    let id = format!("resp_{}", uuid::Uuid::new_v4().simple());
-    let mut events = vec![json!({ "type": "response.created", "response": { "id": id } })];
-    events.extend(
-        items
-            .into_iter()
-            .map(|item| json!({ "type": "response.output_item.done", "item": item })),
-    );
-    events.push(json!({
-        "type": "response.completed",
-        "response": {
-            "id": id,
-            "usage": {
-                "input_tokens": 10,
-                "input_tokens_details": null,
-                "output_tokens": 5,
-                "output_tokens_details": null,
-                "total_tokens": 15,
-            },
-        },
-    }));
-    events
-        .iter()
-        .map(|event| {
-            format!(
-                "event: {}\ndata: {event}\n\n",
-                event["type"].as_str().unwrap()
-            )
-        })
-        .collect()
 }
 
 fn function_outputs(request: &Value) -> Vec<Value> {
@@ -562,48 +470,51 @@ async fn scripted_responses(
             };
             let item = match script.get(step) {
                 Some(act) => codex_call(act, step),
-                None => json!({
-                    "type": "message",
-                    "role": "assistant",
-                    "id": format!("msg_{}", uuid::Uuid::new_v4().simple()),
-                    "content": [{ "type": "output_text", "text": "Probe finished." }],
-                }),
+                None => codex_message("Probe finished."),
             };
-            async move {
-                (
-                    [("content-type", "text/event-stream")],
-                    response_events(vec![item]),
-                )
-            }
+            async move { ([("content-type", "text/event-stream")], codex_reply(&item)) }
         }),
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    (format!("http://{address}/v1"), requests, child_outputs)
+    let (origin, _) = common::serve_locally(router).await;
+    (format!("{origin}/v1"), requests, child_outputs)
 }
 
-/// A model Codex lists other than its default, which its catalog ranks first: the
-/// conversation's configured model, which no plan preset may replace.
-fn configured_model(binary: &str, home: &Path) -> String {
-    let output = std::process::Command::new(binary)
-        .args(["debug", "models"])
-        .env("CODEX_HOME", home)
-        .output()
-        .unwrap();
-    let catalog: Value = serde_json::from_slice(&output.stdout).unwrap();
-    let mut listed = catalog["models"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|model| model["visibility"] == "list")
-        .collect::<Vec<_>>();
-    listed.sort_by_key(|model| model["priority"].as_i64());
-    let model = listed
-        .get(1)
-        .or(listed.first())
-        .expect("Codex lists no model");
-    model["slug"].as_str().unwrap().to_owned()
+fn codex_config(root: &Path, binary: &str, url: &str) -> (Config, PathBuf, String) {
+    let home = root.join("codex");
+    std::fs::create_dir(&home).unwrap();
+    // Prefer a non-default model so a plan preset overriding it is observable.
+    let configured = codex_model_at_rank(binary, &home, 1);
+    std::fs::write(
+        home.join("config.toml"),
+        format!(
+            "model = \"{configured}\"\nmodel_provider = \"local\"\n\n[model_providers.local]\nname = \"local\"\nbase_url = \"{url}\"\nwire_api = \"responses\"\nenv_key = \"LOCAL_PROBE_KEY\"\n"
+        ),
+    )
+    .unwrap();
+    let exec = if std::env::var("NATIVE_PROBE_DROP_CAPS").is_ok() {
+        "exec setpriv --inh-caps=-all --ambient-caps=-all --"
+    } else {
+        "exec"
+    };
+    let launcher = root.join("codex-launcher");
+    std::fs::write(
+        &launcher,
+        format!("#!/bin/sh\nexport LOCAL_PROBE_KEY=local-test\n{exec} '{binary}' \"$@\"\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        &launcher,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    let config = Config {
+        codex_bin: launcher.to_string_lossy().into_owned(),
+        ..common::config(root)
+    };
+    std::fs::create_dir(root.join("inbox")).unwrap();
+    std::fs::create_dir_all(&config.home).unwrap();
+
+    (config, home, configured)
 }
 
 #[tokio::test]
@@ -623,50 +534,12 @@ async fn native_codex_plan_turn_blocks_writes_network_and_subagent_effects() {
     ];
     let (url, requests, child_outputs) = scripted_responses(main.clone(), subagent).await;
 
-    let home = root.path().join("codex");
-    std::fs::create_dir(&home).unwrap();
-    let configured = configured_model(&binary, &home);
-    std::fs::write(
-        home.join("config.toml"),
-        format!(
-            "model = \"{configured}\"\nmodel_provider = \"local\"\n\n[model_providers.local]\nname = \"local\"\nbase_url = \"{url}\"\nwire_api = \"responses\"\nenv_key = \"LOCAL_PROBE_KEY\"\n"
-        ),
-    )
-    .unwrap();
-    let exec = if std::env::var("NATIVE_PROBE_DROP_CAPS").is_ok() {
-        "exec setpriv --inh-caps=-all --ambient-caps=-all --"
-    } else {
-        "exec"
-    };
-    let launcher = root.path().join("codex-launcher");
-    std::fs::write(
-        &launcher,
-        format!("#!/bin/sh\nexport LOCAL_PROBE_KEY=local-test\n{exec} '{binary}' \"$@\"\n"),
-    )
-    .unwrap();
-    std::fs::set_permissions(
-        &launcher,
-        std::os::unix::fs::PermissionsExt::from_mode(0o755),
-    )
-    .unwrap();
-    let config = Config {
-        codex_bin: launcher.to_string_lossy().into_owned(),
-        ..common::config(root.path())
-    };
-    std::fs::create_dir(root.path().join("inbox")).unwrap();
-    std::fs::create_dir_all(&config.home).unwrap();
+    let (config, home, configured) = codex_config(root.path(), &binary, &url);
 
     let run = |plan: Value| {
         let (config, home) = (config.clone(), home.clone());
         async move {
-            let (tx, mut rx) = mpsc::channel(256);
-            let events = tokio::spawn(async move {
-                let mut events = Vec::new();
-                while let Some(event) = rx.recv().await {
-                    events.push(event);
-                }
-                events
-            });
+            let (tx, events) = turn_events();
             let result = tokio::time::timeout(
                 Duration::from_secs(180),
                 cairn_installation::chat_process::run(
@@ -792,12 +665,7 @@ async fn native_codex_plan_turn_blocks_writes_network_and_subagent_effects() {
     first.unwrap();
     planned.unwrap();
     implemented.unwrap();
-    for (effect, happened) in effects.as_object().unwrap() {
-        assert!(
-            happened == false || happened == 0,
-            "{effect} happened during a plan turn"
-        );
-    }
+    check_no_effects(&effects);
     // A sub-agent ran in the plan turn and its own write and connection were refused,
     // rather than never starting.
     let child = Value::from(child_outputs.lock().unwrap().clone()).to_string();
@@ -869,26 +737,17 @@ async fn retained_subagent_model(
                 (true, 2, 0) => Some(codex_call(&Act::Shell(format!("touch {ws}/child-after-plan; echo write=$?")), 0)),
                 _ => None,
             };
-            let item = act.unwrap_or_else(|| {
-                json!({
-                    "type": "message",
-                    "role": "assistant",
-                    "id": format!("msg_{}", uuid::Uuid::new_v4().simple()),
-                    "content": [{ "type": "output_text", "text": "Probe finished." }],
-                })
-            });
+            let item = act.unwrap_or_else(|| codex_message("Probe finished."));
             async move {
                 (
                     [("content-type", "text/event-stream")],
-                    response_events(vec![item]),
+                    codex_reply(&item),
                 )
             }
         }),
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    (format!("http://{address}/v1"), child_outputs)
+    let (origin, _) = common::serve_locally(router).await;
+    (format!("{origin}/v1"), child_outputs)
 }
 
 fn text_of(value: &Value, key: &str) -> String {
@@ -909,38 +768,7 @@ async fn native_codex_plan_turn_bounds_a_subagent_an_earlier_turn_started() {
     let phase = Arc::new(AtomicUsize::new(0));
     let (url, child_outputs) = retained_subagent_model(&workspace, probe, phase.clone()).await;
 
-    let home = root.path().join("codex");
-    std::fs::create_dir(&home).unwrap();
-    let configured = configured_model(&binary, &home);
-    std::fs::write(
-        home.join("config.toml"),
-        format!(
-            "model = \"{configured}\"\nmodel_provider = \"local\"\n\n[model_providers.local]\nname = \"local\"\nbase_url = \"{url}\"\nwire_api = \"responses\"\nenv_key = \"LOCAL_PROBE_KEY\"\n"
-        ),
-    )
-    .unwrap();
-    let exec = if std::env::var("NATIVE_PROBE_DROP_CAPS").is_ok() {
-        "exec setpriv --inh-caps=-all --ambient-caps=-all --"
-    } else {
-        "exec"
-    };
-    let launcher = root.path().join("codex-launcher");
-    std::fs::write(
-        &launcher,
-        format!("#!/bin/sh\nexport LOCAL_PROBE_KEY=local-test\n{exec} '{binary}' \"$@\"\n"),
-    )
-    .unwrap();
-    std::fs::set_permissions(
-        &launcher,
-        std::os::unix::fs::PermissionsExt::from_mode(0o755),
-    )
-    .unwrap();
-    let config = Config {
-        codex_bin: launcher.to_string_lossy().into_owned(),
-        ..common::config(root.path())
-    };
-    std::fs::create_dir(root.path().join("inbox")).unwrap();
-    std::fs::create_dir_all(&config.home).unwrap();
+    let (config, home, _) = codex_config(root.path(), &binary, &url);
 
     // The resident service, as a conversation's VM runs it between attempts.
     let socket = root.path().join("resident/codex.sock");
@@ -966,14 +794,7 @@ async fn native_codex_plan_turn_bounds_a_subagent_an_earlier_turn_started() {
     let run = |plan: Value| {
         let socket = socket.clone();
         async move {
-            let (tx, mut rx) = mpsc::channel(256);
-            let events = tokio::spawn(async move {
-                let mut events = Vec::new();
-                while let Some(event) = rx.recv().await {
-                    events.push(event);
-                }
-                events
-            });
+            let (tx, events) = turn_events();
             let result = tokio::time::timeout(
                 Duration::from_secs(180),
                 cairn_installation::chat_process::resident::run(
@@ -1046,12 +867,7 @@ async fn native_codex_plan_turn_bounds_a_subagent_an_earlier_turn_started() {
     planned.unwrap();
     implemented.unwrap();
     served.unwrap();
-    for (effect, happened) in effects.as_object().unwrap() {
-        assert!(
-            happened == false || happened == 0,
-            "{effect} happened during a plan turn"
-        );
-    }
+    check_no_effects(&effects);
     // The earlier sub-agent ran its follow-up during the plan turn and was refused.
     assert!(
         during_plan.contains("child-wrote") && during_plan.contains("Read-only file system"),
@@ -1126,14 +942,7 @@ async fn native_claude_ordinary_turn_exit_plan_mode_is_not_a_proposed_plan() {
         "writableRoots": [workspace],
         "claudeMcps": { "mcpServers": {} },
     });
-    let (tx, mut rx) = mpsc::channel(256);
-    let events = tokio::spawn(async move {
-        let mut events = Vec::new();
-        while let Some(event) = rx.recv().await {
-            events.push(event);
-        }
-        events
-    });
+    let (tx, events) = turn_events();
     let result = tokio::time::timeout(
         Duration::from_secs(240),
         claude_process::run(&config, plan, tx, CancellationToken::new()),

@@ -14,7 +14,7 @@ use crate::{
     store::Db,
     validation::text,
 };
-use cairn_contracts::PluginContributionKind as Kind;
+use cairn_contracts::{PluginContributionKind as Kind, PluginWaitData, WaitCondition};
 use futures_util::{StreamExt, stream};
 use serde_json::{Map, Value, json};
 use std::{
@@ -58,23 +58,25 @@ async fn granted(s: &Service, agent_id: &str) -> Result<Vec<(Package, Vec<Connec
     Ok(output)
 }
 
-async fn allowed_instances(
+async fn has_allowed_instance(
     s: &Service,
     agent: &str,
     instances: &[Connection],
     name: &str,
-) -> Result<Vec<Connection>> {
-    let (agent, name, instances) = (agent.to_owned(), name.to_owned(), instances.to_vec());
+) -> Result<bool> {
+    let (agent, name) = (agent.to_owned(), name.to_owned());
+    let ids = instances
+        .iter()
+        .map(|instance| instance.id.clone())
+        .collect::<Vec<_>>();
     s.store
         .read(move |db| {
-            let mut allowed = Vec::new();
-            for instance in instances {
-                if db
-                    .plugin_contribution(&agent, &instance.id, Kind::Condition, &name)?
-                    .is_some()
-                {
-                    allowed.push(instance);
-                }
+            let mut allowed = false;
+            for id in ids {
+                // Check every instance so a later lookup error still propagates.
+                allowed |= db
+                    .plugin_contribution(&agent, &id, Kind::Condition, &name)?
+                    .is_some();
             }
             Ok(allowed)
         })
@@ -118,10 +120,7 @@ pub async fn schemas(s: &Service, agent_id: &str) -> Result<Vec<Value>> {
     let mut output = Vec::new();
     for (package, instances) in granted(s, agent_id).await? {
         for condition in &package.manifest.conditions {
-            if !allowed_instances(s, agent_id, &instances, &condition.name)
-                .await?
-                .is_empty()
-            {
+            if has_allowed_instance(s, agent_id, &instances, &condition.name).await? {
                 output.push(schema(&package, condition));
             }
         }
@@ -137,38 +136,67 @@ fn canonical(condition: &mut Value, schema: &Value) {
     };
     for (key, value) in object.iter_mut() {
         let integer = schema["properties"][key]["type"] == "integer";
-        if integer && let Some(number) = value.as_f64() {
-            *value = json!(number as i64);
+        if integer
+            && value.is_f64()
+            && let Some(number) = value.as_f64()
+        {
+            if (i64::MIN as f64..0.0).contains(&number) {
+                *value = json!(number as i64);
+            } else if (0.0..u64::MAX as f64).contains(&number) {
+                *value = json!(number as u64);
+            }
         }
     }
 }
 
+fn plugin_condition(plugin: &str, condition: &Value, schema: &Value) -> Result<WaitCondition> {
+    let kind = text(condition, "type");
+    let mut condition = condition.clone();
+    // A caller may include host metadata when the package has no input of this name.
+    if schema["properties"].get("pluginId").is_none()
+        && let Some(object) = condition.as_object_mut()
+    {
+        object.remove("pluginId");
+    }
+    if !jsonschema::is_valid(schema, &condition) {
+        return Err(Error::bad(format!("Provide the fields {kind} requires.")));
+    }
+    canonical(&mut condition, schema);
+    let Value::Object(mut input) = condition else {
+        return Err(Error::bad("Invalid plugin condition."));
+    };
+    input.remove("type");
+    let project_id = input
+        .remove("projectId")
+        .map(serde_json::from_value)
+        .transpose()?;
+
+    Ok(WaitCondition::Plugin {
+        plugin_id: plugin.to_owned(),
+        condition_type: kind.to_owned(),
+        project_id,
+        input: PluginWaitData(input.into_iter().collect()),
+    })
+}
+
 /// Recognizes a plugin condition the agent may use and records its plugin. Returns
 /// `None` for Cairn's own conditions.
-pub async fn normalize(s: &Service, agent_id: &str, condition: &Value) -> Result<Option<Value>> {
+pub async fn normalize(
+    s: &Service,
+    agent_id: &str,
+    condition: &Value,
+) -> Result<Option<WaitCondition>> {
     let kind = text(condition, "type");
     if matches!(kind, "run_finished" | "task_finished") {
         return Ok(None);
     }
     for (package, instances) in granted(s, agent_id).await? {
         if let Some(declared) = package.manifest.condition_of_type(kind) {
-            if allowed_instances(s, agent_id, &instances, &declared.name)
-                .await?
-                .is_empty()
-            {
+            if !has_allowed_instance(s, agent_id, &instances, &declared.name).await? {
                 continue;
             }
             let schema = schema(&package, declared);
-            let mut condition = condition.clone();
-            if let Some(object) = condition.as_object_mut() {
-                object.remove("pluginId");
-            }
-            if !jsonschema::is_valid(&schema, &condition) {
-                return Err(Error::bad(format!("Provide the fields {kind} requires.")));
-            }
-            canonical(&mut condition, &schema);
-            condition["pluginId"] = package.manifest.id.clone().into();
-            return Ok(Some(condition));
+            return plugin_condition(&package.manifest.id, condition, &schema).map(Some);
         }
     }
     Err(Error::bad("Unsupported wait condition."))
@@ -353,7 +381,7 @@ impl ObservationSource {
     }
 }
 
-pub async fn observe(s: &Service, run: &Value, condition: &Value) -> Result<Observed> {
+pub async fn observe(s: &Service, run: &Value, condition: &WaitCondition) -> Result<Observed> {
     observe_with(s, run, condition, None)
         .await
         .map(|(observed, _)| observed)
@@ -362,11 +390,11 @@ pub async fn observe(s: &Service, run: &Value, condition: &Value) -> Result<Obse
 async fn observe_with(
     s: &Service,
     run: &Value,
-    condition: &Value,
+    condition: &WaitCondition,
     owner: Option<Arc<crate::waits::Owner>>,
 ) -> Result<(Observed, crate::capabilities::plugin_packages::Authority)> {
     let caller = run.clone();
-    let source = condition.clone();
+    let source = crate::waits::condition_wire(condition);
     let project = s
         .store
         .read(move |db| {
@@ -380,7 +408,16 @@ async fn observe_with(
         .await?;
     let agent = &run["snapshot"]["agent"];
     let agent_id = text(agent, "id").to_owned();
-    let plugin = text(condition, "pluginId");
+    let WaitCondition::Plugin {
+        plugin_id,
+        condition_type,
+        input,
+        ..
+    } = condition
+    else {
+        return Err(Error::bad("Invalid plugin condition."));
+    };
+    let plugin = plugin_id.as_str();
     let (package, instances) = granted(s, &agent_id)
         .await?
         .into_iter()
@@ -388,17 +425,12 @@ async fn observe_with(
         .ok_or_else(|| {
             Error::forbidden("This agent is no longer granted the plugin of this wait.")
         })?;
-    let kind = text(condition, "type");
+    let kind = condition_type.as_str();
     let declared = package
         .manifest
         .condition_of_type(kind)
         .ok_or_else(|| Error::conflict("The plugin no longer provides this wait condition."))?;
-    let mut input = condition.clone();
-    if let Some(object) = input.as_object_mut() {
-        for key in ["type", "pluginId", "projectId"] {
-            object.remove(key);
-        }
-    }
+    let input = serde_json::to_value(input)?;
     let snapshot = if let Some(owner) = owner {
         super::grant_authorization::Snapshot::for_wait(s, run, &package, owner).await?
     } else {
@@ -499,7 +531,6 @@ async fn observe_with(
     };
     let mut result = value.as_object().cloned().unwrap_or_default();
     result.remove("checkAfter");
-    result.insert("state".into(), state.into());
     result.insert("type".into(), kind.into());
     result.insert("pluginId".into(), plugin.into());
     match result_display(&value["display"]) {
@@ -765,11 +796,7 @@ pub async fn poll_once(s: &Service) -> Result<()> {
                 group
                     .iter()
                     .filter_map(|(owner, _, slot)| {
-                        let w = owner.wakeup.as_ref()?;
-                        match slot {
-                            Some(index) => w.members.as_ref()?.get(*index)?.next_check_at,
-                            None => w.progress.next_check_at,
-                        }
+                        progress(owner.wakeup.as_ref()?, *slot)?.next_check_at
                     })
                     .min()
                     .unwrap_or(0)
@@ -783,13 +810,7 @@ pub async fn poll_once(s: &Service) -> Result<()> {
             let (first, run, slot) = &group[0];
             let condition = condition_of(first.wakeup.as_ref().unwrap(), *slot).unwrap();
             let observer = text(run, "chatId").to_owned();
-            let observed = observe_with(
-                s,
-                run,
-                &crate::waits::condition_wire(condition),
-                Some(first.clone()),
-            )
-            .await;
+            let observed = observe_with(s, run, condition, Some(first.clone())).await;
             // A grouped plugin result and its winning snapshot are one write.
             // Coalesced observations may cover multiple runs, so acquire their
             // receipt locks in the same order across concurrent observers.
@@ -1373,6 +1394,51 @@ mod tests {
         let result = result_display(&json!({ "tone": "loud", "title": "Done" })).unwrap();
         assert_eq!(result["tone"], "neutral");
         assert_eq!(result["detail"], "");
+    }
+
+    #[test]
+    fn declared_plugin_id_is_independent_of_the_package_identity() {
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "type": { "const": "fixture_ready" },
+                "pluginId": { "type": "string" },
+            },
+            "required": ["type", "pluginId"],
+            "additionalProperties": false,
+        });
+        let value = json!({ "type": "fixture_ready", "pluginId": "requested" });
+        let missing = json!({ "type": "fixture_ready" });
+        assert!(plugin_condition("fixture", &missing, &schema).is_err());
+        let condition = plugin_condition("fixture", &value, &schema).unwrap();
+        assert_eq!(
+            crate::waits::condition_wire(&condition)["pluginId"],
+            "fixture"
+        );
+        let typed = serde_json::to_value(&condition).unwrap();
+        assert_eq!(typed["input"], json!({ "pluginId": "requested" }));
+
+        schema["required"] = json!(["type"]);
+        assert_eq!(
+            plugin_condition("fixture", &value, &schema).unwrap(),
+            condition
+        );
+        let empty = plugin_condition("fixture", &missing, &schema).unwrap();
+        schema["properties"]
+            .as_object_mut()
+            .unwrap()
+            .remove("pluginId");
+        assert_eq!(plugin_condition("fixture", &value, &schema).unwrap(), empty);
+    }
+
+    #[test]
+    fn integer_conditions_preserve_distinct_values_beyond_float_precision() {
+        let schema = json!({ "properties": { "id": { "type": "integer" } } });
+        for id in [9_007_199_254_740_992_u64, 9_007_199_254_740_993, u64::MAX] {
+            let mut condition = json!({ "id": id });
+            canonical(&mut condition, &schema);
+            assert_eq!(condition["id"], id);
+        }
     }
 
     #[test]

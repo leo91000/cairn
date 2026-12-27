@@ -86,7 +86,8 @@ const draft = computed(() => JSON.stringify([fields.value, code.value]))
 type LimitName = 'triggeringsPerHour' | 'conversationsPerHour'
 
 const unreadLimits = ref<Partial<Record<LimitName, string>>>({})
-const dirty = computed(() => !!original.value && (draft.value !== original.value || !!Object.keys(unreadLimits.value).length))
+const changedSince = (snapshot: string) => draft.value !== snapshot || !!Object.keys(unreadLimits.value).length
+const dirty = computed(() => !!original.value && changedSince(original.value))
 
 const savedCode = computed(() => original.value ? JSON.parse(original.value)[1] as string : '')
 
@@ -156,9 +157,8 @@ function setDescription(event: Event) {
 }
 
 function legacyBuilder() {
-  if (!catalog.value || rule.value || draft.value !== original.value)
+  if (!catalog.value || rule.value || dirty.value)
     return
-  unreadLimits.value = {}
   fields.value = null
   code.value = starterCode(catalog.value, route.query.agent, route.query.instance)
   original.value = draft.value
@@ -357,7 +357,7 @@ async function save() {
       return
     if (typeof saved.id !== 'string' || !saved.id || !saved.definition || typeof saved.allowed?.edit !== 'boolean')
       throw new Error('The save response was incomplete. Your draft is still here; retry saving.')
-    if (draft.value !== submittedDraft || !sameRuleDefinition(saved.definition, submitted)) {
+    if (changedSince(submittedDraft) || !sameRuleDefinition(saved.definition, submitted)) {
       follow(saved)
       conflict.value = saved.allowed.edit ? saved : null
       error.value = 'Your save succeeded. Your later edits are preserved; save them as the next version.'
@@ -612,7 +612,7 @@ onBeforeUnmount(() => {
             <UiHelp about="Reference" :text="referenceHelp" />
           </div>
           <button
-            v-if="fields && !rule && draft === original"
+            v-if="fields && !rule && !dirty"
             type="button"
             class="text-sm underline"
             @click="legacyBuilder"

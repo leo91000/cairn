@@ -71,14 +71,5 @@ internal fun pluginPackageInput(files: Map<String, String>): InstallPluginPackag
     )
 }
 
-internal fun readPluginFile(input: java.io.InputStream): ByteArray {
-    val output = java.io.ByteArrayOutputStream()
-    val buffer = ByteArray(8192)
-    while (true) {
-        val size = input.read(buffer)
-        if (size < 0) break
-        require(output.size() + size <= 458_752) { "Le package est trop volumineux." }
-        output.write(buffer, 0, size)
-    }
-    return output.toByteArray()
-}
+internal fun readPluginFile(input: java.io.InputStream): ByteArray =
+    input.readBoundedBytes(458_752) { IllegalArgumentException("Le package est trop volumineux.") }

@@ -385,6 +385,28 @@ async fn direct_read(
     result.map_err(|_| "Direct negotiation timed out")?
 }
 
+fn check_marker(body: &[u8], marker: &str) -> TestResult<()> {
+    if !String::from_utf8_lossy(body).contains(marker) {
+        return Err("Conversation marker missing".into());
+    }
+    Ok(())
+}
+
+async fn check_relay_response(response: reqwest::Response, marker: &str) -> TestResult<()> {
+    if response.status() != reqwest::StatusCode::OK {
+        return Err(format!("Expected relay HTTP 200, received {}", response.status()).into());
+    }
+    if response
+        .headers()
+        .get("x-cairn-transport")
+        .and_then(|value| value.to_str().ok())
+        != Some("relay")
+    {
+        return Err("Authenticated relay route missing".into());
+    }
+    check_marker(&response.bytes().await?, marker)
+}
+
 #[tokio::main]
 async fn main() -> TestResult<()> {
     let args: Vec<_> = std::env::args().collect();
@@ -405,25 +427,17 @@ async fn main() -> TestResult<()> {
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
     let started = Instant::now();
-    let relay = http
-        .get(format!(
-            "{}/api/installations/{}{}",
-            args[1], args[2], args[3]
-        ))
-        .header("cookie", &cookie)
-        .send()
-        .await?
-        .error_for_status()?;
-    let relay_route = relay
-        .headers()
-        .get("x-cairn-transport")
-        .ok_or("Observed relay route missing")?
-        .to_str()?
-        .to_owned();
-    let relay_body = relay.bytes().await?;
-    if relay_route != "relay" || !String::from_utf8_lossy(&relay_body).contains(&args[4]) {
-        return Err("Authenticated relay preflight marker missing".into());
-    }
+    let relay_url = format!("{}/api/installations/{}{}", args[1], args[2], args[3]);
+    let relay_read = async || {
+        let response = http
+            .get(&relay_url)
+            .header("cookie", &cookie)
+            .send()
+            .await?;
+        check_relay_response(response, &args[4]).await
+    };
+    relay_read().await?;
+
     let mut diagnostics = NegotiationDiagnostics::new();
     if args.len() == 6 {
         diagnostics.request_loss = Some(Arc::new(std::sync::Mutex::new(fault::Plan::default())));
@@ -452,39 +466,19 @@ async fn main() -> TestResult<()> {
             "timedOut": error.to_string() == "Direct negotiation timed out",
         })
     });
-    let (body, route, candidates) = match direct {
-        Ok((body, local, remote)) => (
-            body,
-            "direct".to_owned(),
-            Some(json!({ "local": local, "remote": remote })),
-        ),
+    let (route, candidates) = match direct {
+        Ok((body, local, remote)) => {
+            check_marker(&body, &args[4])?;
+            ("direct", Some(json!({ "local": local, "remote": remote })))
+        }
         Err(error) if protocol_refusal(error.as_ref()) => return Err(error),
         Err(_) => {
             // Prove authenticated recovery after the failure, rather than label
             // the preflight body as a newly completed relay operation.
-            let response = http
-                .get(format!(
-                    "{}/api/installations/{}{}",
-                    args[1], args[2], args[3]
-                ))
-                .header("cookie", &cookie)
-                .send()
-                .await?
-                .error_for_status()?;
-            if response
-                .headers()
-                .get("x-cairn-transport")
-                .and_then(|value| value.to_str().ok())
-                != Some("relay")
-            {
-                return Err("Authenticated fallback route missing".into());
-            }
-            (response.bytes().await?.to_vec(), relay_route, None)
+            relay_read().await?;
+            ("relay", None)
         }
     };
-    if !String::from_utf8_lossy(&body).contains(&args[4]) {
-        return Err("Conversation marker missing".into());
-    }
     let request_loss = diagnostics.request_loss.as_ref().map(|plan| {
         let plan = plan.lock().unwrap();
         json!({
@@ -530,6 +524,24 @@ fn protocol_refusal(error: &(dyn std::error::Error + 'static)) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn relay_requires_http_200_and_the_expected_route_and_marker() {
+        for (status, route, body, valid) in [
+            (200_u16, "relay", "fixture marker", true),
+            (202, "relay", "fixture marker", false),
+            (200, "direct", "fixture marker", false),
+            (200, "relay", "other", false),
+        ] {
+            let response = axum::http::Response::builder()
+                .status(status)
+                .header("x-cairn-transport", route)
+                .body(body)
+                .unwrap();
+            let result = check_relay_response(response.into(), "marker").await;
+            assert_eq!(result.is_ok(), valid, "HTTP {status} {route} {body}");
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn response_phase_can_have_only_one_second_of_shared_budget() {

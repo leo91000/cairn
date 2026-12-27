@@ -5,6 +5,14 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { expect, it } from 'vitest'
 
+function runNodeTapSuite(suitePath) {
+  return execFileSync(process.execPath, ['--test', '--test-reporter=tap', suitePath], {
+    encoding: 'utf8',
+    timeout: 10000,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+}
+
 function expectNodeTapSuitePasses(output, suitePath) {
   const counts = Object.fromEntries([...output.matchAll(/^# (tests|pass|fail|cancelled|skipped|todo) (\d+)$/gm)]
     .map(([, name, count]) => [name, Number(count)]))
@@ -35,20 +43,12 @@ it('rejects empty or all-skipped Node TAP child suites', () => {
     writeFileSync(emptySuitePath, '')
     writeFileSync(allSkippedSuitePath, allSkippedSource)
 
-    const emptyOutput = execFileSync(process.execPath, ['--test', '--test-reporter=tap', emptySuitePath], {
-      encoding: 'utf8',
-      timeout: 10000,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    })
+    const emptyOutput = runNodeTapSuite(emptySuitePath)
     expect(emptyOutput).toContain(`# Subtest: ${emptySuitePath}`)
     expect(emptyOutput).toContain('# fail 0')
     expect(() => expectNodeTapSuitePasses(emptyOutput, emptySuitePath)).toThrow()
 
-    const allSkippedOutput = execFileSync(process.execPath, ['--test', '--test-reporter=tap', allSkippedSuitePath], {
-      encoding: 'utf8',
-      timeout: 10000,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    })
+    const allSkippedOutput = runNodeTapSuite(allSkippedSuitePath)
     expect(allSkippedOutput).toMatch(/^# skipped [1-9]\d*$/m)
     expect(allSkippedOutput).toContain('# fail 0')
     expect(() => expectNodeTapSuitePasses(allSkippedOutput, allSkippedSuitePath)).toThrow()
@@ -71,14 +71,9 @@ it('accepts a named child beneath a nested Node TAP parent', () => {
 
   try {
     writeFileSync(suitePath, source)
-    const output = execFileSync(process.execPath, ['--test', '--test-reporter=tap', suitePath], {
-      encoding: 'utf8',
-      timeout: 10000,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    })
+    const output = runNodeTapSuite(suitePath)
 
     expect(output).toMatch(/^[ \t]+ok \d+ - named nested child$/m)
-    expect(output).toContain(`# fail 0`)
     expectNodeTapSuitePasses(output, suitePath)
   }
   finally {
@@ -88,11 +83,6 @@ it('accepts a named child beneath a nested Node TAP parent', () => {
 
 it('tracks only the observed current admission wait without modifying evidence state', () => {
   const suitePath = fileURLToPath(new URL('./admission-wait.node.mjs', import.meta.url))
-  const output = execFileSync(process.execPath, ['--test', '--test-reporter=tap', suitePath], {
-    encoding: 'utf8',
-    timeout: 10000,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  })
-  expect(output).toContain('# fail 0')
+  const output = runNodeTapSuite(suitePath)
   expectNodeTapSuitePasses(output, suitePath)
 })

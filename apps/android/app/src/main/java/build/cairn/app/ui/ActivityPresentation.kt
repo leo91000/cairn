@@ -404,16 +404,11 @@ private fun presentEvent(event: ChatEvent): ActivityPresentation {
             )
         }
         "todo_list" -> base.copy(kind = ActivityKind.PLAN, title = "Plan de travail")
-        "proposed_plan" ->
-            base.copy(
-                kind = ActivityKind.THINKING,
-                title = "Proposition du sous-agent",
-                output = item.string("text"),
-            )
+        "proposed_plan",
         "reasoning" ->
             base.copy(
                 kind = ActivityKind.THINKING,
-                title = "Réflexion",
+                title = if (type == "proposed_plan") "Proposition du sous-agent" else "Réflexion",
                 output = item.string("text"),
             )
         "web_search" ->

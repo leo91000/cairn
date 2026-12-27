@@ -493,19 +493,7 @@ mod tests {
         let second = state.path().join("disks").join(crate::config::id());
         fs::create_dir_all(&first).unwrap();
         fs::create_dir_all(&second).unwrap();
-        let budget = budget::Budget {
-            slots: 2,
-            limits: crate::nodes::Resources {
-                cpu: 2,
-                memory_mi_b: 1024,
-                disk_mi_b: 16,
-            },
-        };
-        fs::write(
-            state.path().join(budget::FILE),
-            serde_json::to_vec(&budget).unwrap(),
-        )
-        .unwrap();
+        configure_disk(state.path(), 16);
         let policy = super::super::policy::Policy {
             reserve_mi_b: 64,
             reserve_percent: 1,

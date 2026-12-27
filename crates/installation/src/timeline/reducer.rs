@@ -126,6 +126,19 @@ impl Card {
     }
 }
 
+/// A user card reads all of its content from its source event.
+pub(super) fn user_placeholder() -> TimelineContent {
+    TimelineContent::UserMessage {
+        plan: false,
+        text: String::new(),
+        message_id: None,
+        received_by: None,
+        question_id: None,
+        sent_at: 0,
+        attachments: Vec::new(),
+    }
+}
+
 /// The cards an event may change, beyond the ones it creates.
 pub(crate) trait Cards {
     fn card(&mut self, id: &str) -> Result<Option<Card>>;
@@ -398,18 +411,17 @@ pub(crate) fn notice_detail(event: &Event<'_>, code: NoticeCode) -> Option<Strin
 pub(crate) fn source_notice_fields(notice: &mut TimelineNotice, event: &Event<'_>) {
     let data = event.data();
     if notice.code == NoticeCode::BackgroundTasks {
-        notice.tasks = data["tasks"]
+        (notice.tasks, notice.task_ids) = data["tasks"]
             .as_array()
             .into_iter()
             .flatten()
-            .map(|task| text(task, "description").trim().to_owned())
-            .collect();
-        notice.task_ids = data["tasks"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|task| text(task, "id").to_owned())
-            .collect();
+            .map(|task| {
+                (
+                    text(task, "description").trim().to_owned(),
+                    text(task, "id").to_owned(),
+                )
+            })
+            .unzip();
     }
     if let Some(account) = &mut notice.account
         && let Some(found) = ACCOUNT.captures(event.text)
@@ -606,16 +618,16 @@ impl<C: Cards> Reducer<'_, C> {
             || *kind == EventKind::ThreadStarted
             || (kind.as_str().starts_with("turn.") && *kind != EventKind::TurnWaiting)
             || (kind.as_str().starts_with("item.") && !subagent);
+        let waiting_for_tasks = *kind == EventKind::TurnWaiting
+            && data["tasks"]
+                .as_array()
+                .is_some_and(|tasks| !tasks.is_empty());
         if (resumed || *kind == EventKind::TurnWaiting)
             && let Some(previous) = self.state.active_wait.take()
         {
             self.update(&previous.card, |notice| notice.waiting_since = None)?;
             // Consecutive non-empty announcements belong to the same wait.
-            if *kind == EventKind::TurnWaiting
-                && data["tasks"]
-                    .as_array()
-                    .is_some_and(|tasks| !tasks.is_empty())
-            {
+            if waiting_for_tasks {
                 self.state.active_wait = Some(previous);
             }
         }
@@ -647,18 +659,7 @@ impl<C: Cards> Reducer<'_, C> {
             {
                 self.state.failure = None;
             }
-            self.create(
-                format!("user:{}", event.id),
-                TimelineContent::UserMessage {
-                    plan: false,
-                    text: String::new(),
-                    message_id: None,
-                    received_by: None,
-                    question_id: None,
-                    sent_at: 0,
-                    attachments: Vec::new(),
-                },
-            );
+            self.create(format!("user:{}", event.id), user_placeholder());
             return Ok(());
         }
 
@@ -768,11 +769,7 @@ impl<C: Cards> Reducer<'_, C> {
 
         let mut notice = self.notice(&event, connection);
         let id = format!("notice:{}", event.id);
-        if *kind == EventKind::TurnWaiting
-            && data["tasks"]
-                .as_array()
-                .is_some_and(|tasks| !tasks.is_empty())
-        {
+        if waiting_for_tasks {
             let since = self
                 .state
                 .active_wait

@@ -107,7 +107,6 @@ test('both coding agents share one account list, detail panel and sign-in', asyn
   await workspace.api(`/api/chats/${chat.id}/stop`, 'POST')
   await expect(codex.getByRole('button', { name: /^Work,/ })).not.toContainText('running', { timeout: 20000 })
 
-  // Everything else about an account is in its detail panel.
   await page.setViewportSize({ width: 1440, height: 1000 })
   await page.emulateMedia({ colorScheme: 'light' })
   await codex.getByRole('button', { name: /^Work,/ }).click()
@@ -138,7 +137,6 @@ test('both coding agents share one account list, detail panel and sign-in', asyn
   await page.getByRole('button', { name: 'Check usage now', exact: true }).click()
   await expect(codex.getByRole('button', { name: /^Personal,/ })).toContainText('Resets in')
 
-  // Removing an account deletes it and its credentials.
   await codex.getByRole('button', { name: /^Almost empty,/ }).click()
   panel = page.getByRole('dialog', { name: 'Almost empty' })
   await panel.getByRole('button', { name: 'Remove', exact: true }).click()

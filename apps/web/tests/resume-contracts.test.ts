@@ -15,9 +15,8 @@ describe('generated resume contracts', () => {
   it('decodes the shared object, tagged variants, defaults, nulls, IDs, list/map, integers and errors', () => {
     for (const value of corpus.valid) {
       const decoded: unknown = JSON.parse(JSON.stringify(value))
-      expect(validate(decoded), JSON.stringify(validate.errors)).toBe(true)
       if (!validate(decoded))
-        throw new Error('Invalid fixture')
+        throw new Error(JSON.stringify(validate.errors))
       expect(typeof decoded.enabled).toBe('boolean')
       expect(Number.isSafeInteger(decoded.count)).toBe(true)
       expect(decoded.names.run).toBe('mission')

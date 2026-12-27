@@ -1,4 +1,6 @@
+import type { Locator, Page, TestInfo } from '@playwright/test'
 import type { CodingAgentAccounts } from '../../packages/contracts/generated/typescript/CodingAgentAccounts'
+import type { Workspace } from './fixtures'
 import {
   createAgent,
   expect,
@@ -12,24 +14,40 @@ import {
 } from './fixtures'
 import { expectHelp } from './help'
 
+async function captureOpenCode(page: Page, testInfo: TestInfo, name: string, options: { region?: Locator, singleScroll?: boolean } = {}) {
+  for (const [width, colorScheme] of [[1440, 'light'], [390, 'dark']] as const) {
+    await page.setViewportSize({ width, height: 900 })
+    await page.emulateMedia({ colorScheme })
+    if (options.singleScroll)
+      await expectSingleScroll(page)
+    await (options.region ?? page).screenshot({ path: testInfo.outputPath(`opencode-${name}-${width}.png`), animations: 'disabled' })
+  }
+}
+
+async function ensureOpenCodeAccounts(workspace: Workspace, requested: { modelProvider: 'opencode' | 'opencode-go', name: string, apiKey: string }[]) {
+  const { accounts }: CodingAgentAccounts = await workspace.api('/api/accounts')
+  const result: CodingAgentAccounts['accounts'] = []
+  for (const settings of requested) {
+    const existing = accounts.find(account => account.modelProvider === settings.modelProvider)
+    result.push(existing ?? (await workspace.api('/api/accounts', 'POST', { provider: 'opencode', ...settings })).account)
+  }
+
+  return result
+}
+
 test('OpenCode connects a Zen key, selects native models and runs a conversation', async ({ page, workspace }, testInfo) => {
   test.setTimeout(120000)
   initializeRepository(workspace.projectPath)
   const errors: string[] = []
   page.on('pageerror', error => errors.push(error.message))
-  await page.goto(workspacePath('/connections'))
-  await signIn(page)
+  await signIn(page, '/connections')
   await page.getByRole('button', { name: 'Add account', exact: true }).click()
   const dialog = page.getByRole('dialog', { name: 'Add an account' })
   await dialog.getByRole('radio', { name: /OpenCode/ }).click()
   await dialog.getByLabel('Name', { exact: true }).fill('OpenCode Zen')
   await expect(dialog.getByLabel('Model provider')).toContainText('OpenCode Zen')
   await expect(dialog.getByRole('button', { name: 'Save API key' })).toBeDisabled()
-  for (const [width, colorScheme] of [[1440, 'light'], [390, 'dark']] as const) {
-    await page.setViewportSize({ width, height: 900 })
-    await page.emulateMedia({ colorScheme })
-    await page.screenshot({ path: testInfo.outputPath(`opencode-connect-${width}.png`), animations: 'disabled' })
-  }
+  await captureOpenCode(page, testInfo, 'connect')
 
   await dialog.getByLabel('API key', { exact: true }).fill('synthetic-browser-zen-key')
   await dialog.getByRole('button', { name: 'Save API key' }).click()
@@ -60,11 +78,7 @@ test('OpenCode connects a Zen key, selects native models and runs a conversation
   await expect(menu.getByText('Via OpenCode Zen · Credits')).toBeVisible()
   await expect(menu.getByRole('radiogroup', { name: 'Connection' })).toHaveCount(0)
   await menu.getByRole('radiogroup', { name: 'Reasoning' }).getByRole('radio', { name: 'High', exact: true }).click()
-  for (const [width, colorScheme] of [[1440, 'light'], [390, 'dark']] as const) {
-    await page.setViewportSize({ width, height: 900 })
-    await page.emulateMedia({ colorScheme })
-    await page.screenshot({ path: testInfo.outputPath(`opencode-models-${width}.png`), animations: 'disabled' })
-  }
+  await captureOpenCode(page, testInfo, 'models')
 
   await menu.getByRole('button', { name: 'Close', exact: true }).click()
   await createAgent(page)
@@ -77,36 +91,35 @@ test('OpenCode connects a Zen key, selects native models and runs a conversation
   const slug = new URL(page.url()).pathname.split('/').at(-1)!
   await expect.poll(async () => (await workspace.api(`/api/chats/${slug}`)).execution?.status, { timeout: 30000 }).toBe('succeeded')
   await expect(page.getByText(/I checked the workspace and prepared a compact status panel/).last()).toBeVisible()
-  for (const [width, colorScheme] of [[1440, 'light'], [390, 'dark']] as const) {
-    await page.setViewportSize({ width, height: 900 })
-    await page.emulateMedia({ colorScheme })
-    await expectSingleScroll(page)
-    await page.screenshot({ path: testInfo.outputPath(`opencode-conversation-${width}.png`), animations: 'disabled' })
-  }
+  await captureOpenCode(page, testInfo, 'conversation', { singleScroll: true })
 
   // Resume the same native session for a second request.
   const previous = await workspace.api(`/api/chats/${slug}`)
   await page.getByRole('textbox', { name: 'Message', exact: true }).fill('Now add the project status.')
   await page.getByRole('button', { name: 'Send', exact: true }).click()
-  await expect.poll(async () => (await workspace.api(`/api/chats/${slug}`)).execution?.summary, { timeout: 30000 }).toContain('compact status panel')
-  await expect.poll(async () => (await workspace.api(`/api/chats/${slug}`)).execution.resumeCount, { timeout: 30000 }).toBeGreaterThan(previous.execution.resumeCount ?? 0)
-  await expect.poll(async () => (await workspace.api(`/api/chats/${slug}`)).execution.status, { timeout: 30000 }).toBe('succeeded')
-  expect((await workspace.api(`/api/chats/${slug}`)).execution.sessionId).toBe(previous.execution.sessionId)
+  await expect.poll(async () => {
+    const { execution } = await workspace.api(`/api/chats/${slug}`)
+    return {
+      resumed: execution?.resumeCount > (previous.execution.resumeCount ?? 0),
+      status: execution?.status,
+      summary: execution?.summary,
+      sessionId: execution?.sessionId,
+    }
+  }, { timeout: 30000 }).toEqual({
+    resumed: true,
+    status: 'succeeded',
+    summary: expect.stringContaining('compact status panel'),
+    sessionId: previous.execution.sessionId,
+  })
   expect(errors).toEqual([])
 })
 
 test('OpenCode answers common questionnaires, steers a busy session and replaces an idle key', async ({ workspace }) => {
   test.setTimeout(90000)
   initializeRepository(workspace.projectPath)
-  let account = (await workspace.api('/api/accounts')).accounts.find((a: { modelProvider?: string }) => a.modelProvider === 'opencode')
-  if (!account) {
-    account = (await workspace.api('/api/accounts', 'POST', {
-      provider: 'opencode',
-      name: 'Zen test',
-      modelProvider: 'opencode',
-      apiKey: 'synthetic-browser-zen-key',
-    })).account
-  }
+  const [account] = await ensureOpenCodeAccounts(workspace, [
+    { modelProvider: 'opencode', name: 'Zen test', apiKey: 'synthetic-browser-zen-key' },
+  ])
 
   const chat = await workspace.api('/api/chats', 'POST', {})
   const model = 'opencode/ling-3.1-flash-free'
@@ -178,19 +191,10 @@ test('OpenCode Auto runs a model on the first connection, then the next one at i
   initializeRepository(workspace.projectPath)
   const errors: string[] = []
   page.on('pageerror', error => errors.push(error.message))
-  const existing = (await workspace.api('/api/accounts')).accounts
-  const zen = existing.find((a: { modelProvider?: string }) => a.modelProvider === 'opencode') ?? (await workspace.api('/api/accounts', 'POST', {
-    provider: 'opencode',
-    name: 'OpenCode Zen',
-    modelProvider: 'opencode',
-    apiKey: 'synthetic-browser-zen-key',
-  })).account
-  const go = existing.find((a: { modelProvider?: string }) => a.modelProvider === 'opencode-go') ?? (await workspace.api('/api/accounts', 'POST', {
-    provider: 'opencode',
-    name: 'OpenCode Go',
-    modelProvider: 'opencode-go',
-    apiKey: 'synthetic-browser-go-key',
-  })).account
+  const [zen, go] = await ensureOpenCodeAccounts(workspace, [
+    { modelProvider: 'opencode', name: 'OpenCode Zen', apiKey: 'synthetic-browser-zen-key' },
+    { modelProvider: 'opencode-go', name: 'OpenCode Go', apiKey: 'synthetic-browser-go-key' },
+  ])
   const ordered = (await workspace.api('/api/accounts')).accounts.filter((a: { provider: string }) => a.provider === 'opencode').map((a: { id: string }) => a.id)
   await workspace.api('/api/accounts/order', 'POST', { provider: 'opencode', ids: [go.id, ...ordered.filter((id: string) => id !== go.id)] })
 
@@ -204,16 +208,11 @@ test('OpenCode Auto runs a model on the first connection, then the next one at i
   expect(ling.supportedReasoningEfforts.map((e: { reasoningEffort: string }) => e.reasoningEffort)).toEqual(['medium', 'high'])
   expect(catalog.models.some((m: { routes: { provider: string }[] }) => m.routes.some(r => r.provider === 'openrouter'))).toBe(false)
 
-  await page.goto(workspacePath('/connections'))
-  await signIn(page)
+  await signIn(page, '/connections')
   const region = page.getByRole('region', { name: 'OpenCode accounts' })
   await expect(region.getByRole('button', { name: /^OpenCode Go, / })).toBeVisible()
   await expect(region.getByRole('button', { name: 'Move OpenCode Go up' })).toBeDisabled()
-  for (const [width, colorScheme] of [[1440, 'light'], [390, 'dark']] as const) {
-    await page.setViewportSize({ width, height: 900 })
-    await page.emulateMedia({ colorScheme })
-    await region.screenshot({ path: testInfo.outputPath(`opencode-order-${width}.png`), animations: 'disabled' })
-  }
+  await captureOpenCode(page, testInfo, 'order', { region })
 
   // Establish usage before the synthetic limit. A first healthy reading after
   // exhaustion would legitimately recover the same Go account instead of Zen.
@@ -255,11 +254,7 @@ test('OpenCode Auto runs a model on the first connection, then the next one at i
   const connection = menu.getByRole('radiogroup', { name: 'Connection' })
   await expect(connection.getByRole('radio', { name: 'Auto' })).toHaveAttribute('aria-checked', 'true')
   await expect(menu.getByText('Tries OpenCode Go, then OpenCode Zen, in your Connections order.')).toBeVisible()
-  for (const [width, colorScheme] of [[1440, 'light'], [390, 'dark']] as const) {
-    await page.setViewportSize({ width, height: 900 })
-    await page.emulateMedia({ colorScheme })
-    await page.screenshot({ path: testInfo.outputPath(`opencode-routes-${width}.png`), animations: 'disabled' })
-  }
+  await captureOpenCode(page, testInfo, 'routes')
 
   // Pinning a connection keeps the model and shows the provider beside it.
   await connection.getByRole('radio', { name: /^OpenCode Zen/ }).click()
@@ -272,18 +267,11 @@ test('OpenCode Auto runs a model on the first connection, then the next one at i
 
 test('OpenCode keeps an explicitly selected model and reasoning after opening and reloading a new chat', async ({ page, workspace }, testInfo) => {
   test.setTimeout(90000)
-  const accounts = (await workspace.api('/api/accounts')).accounts
-  if (!accounts.some((account: { modelProvider?: string }) => account.modelProvider === 'opencode')) {
-    await workspace.api('/api/accounts', 'POST', {
-      provider: 'opencode',
-      name: 'Model continuity',
-      modelProvider: 'opencode',
-      apiKey: 'synthetic-model-continuity-key',
-    })
-  }
+  await ensureOpenCodeAccounts(workspace, [
+    { modelProvider: 'opencode', name: 'Model continuity', apiKey: 'synthetic-model-continuity-key' },
+  ])
 
-  await page.goto(workspacePath('/chats'))
-  await signIn(page)
+  await signIn(page, '/chats')
   const picker = page.getByRole('button', { name: /^Agent, model, reasoning and speed/ })
   const menu = page.getByRole('dialog', { name: 'Agent & model' })
   await picker.click()
@@ -338,19 +326,13 @@ test('OpenCode explains a regional Privacy refusal and offers retry or a new con
     text: 'fixture:opencode-region Check the workspace status.',
   })
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status, { timeout: 30000 }).toBe('failed')
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await signIn(page)
+  await signIn(page, `/chats/${chat.id}`)
   const notice = page.getByRole('alert').filter({ hasText: 'This model needs a Privacy change' })
   await expect(notice).toBeVisible()
   await expect(notice).toContainText('Global')
   await expect(notice.getByRole('link', { name: /OpenCode settings/ })).toHaveAttribute('href', 'https://opencode.ai/console/')
   await expect(page.getByText('Sensitive provider detail')).toHaveCount(0)
-  for (const [width, colorScheme] of [[1440, 'light'], [390, 'dark']] as const) {
-    await page.setViewportSize({ width, height: 900 })
-    await page.emulateMedia({ colorScheme })
-    await expectSingleScroll(page)
-    await page.screenshot({ path: testInfo.outputPath(`opencode-privacy-${width}.png`), animations: 'disabled' })
-  }
+  await captureOpenCode(page, testInfo, 'privacy', { singleScroll: true })
 
   const previous = (await workspace.api(`/api/chats/${chat.id}`)).execution
   await notice.getByRole('button', { name: 'Retry response', exact: true }).click()
@@ -373,8 +355,7 @@ test('OpenCode Go displays three quotas, reset times and the provider balance se
     apiKey,
   })).account
   await workspace.api('/api/accounts/refresh', 'POST')
-  await page.goto(workspacePath('/connections'))
-  await signIn(page)
+  await signIn(page, '/connections')
   const row = page.getByRole('button', { name: /^Go usage, / })
   await expect(row.getByRole('progressbar', { name: 'Go usage 5-hour window remaining' })).toHaveAttribute('aria-valuenow', '75')
   await row.click()
@@ -384,11 +365,7 @@ test('OpenCode Go displays three quotas, reset times and the provider balance se
   await expect(panel.getByText('Monthly · 15%')).toBeVisible()
   await expect(panel.getByRole('definition')).toHaveText([/Resets in /, /Resets /, /Resets /])
   await expect(panel.getByText(/paid Zen credits/)).toHaveCount(0)
-  for (const [width, colorScheme] of [[1440, 'light'], [390, 'dark']] as const) {
-    await page.setViewportSize({ width, height: 900 })
-    await page.emulateMedia({ colorScheme })
-    await page.screenshot({ path: testInfo.outputPath(`opencode-go-usage-${width}.png`), animations: 'disabled' })
-  }
+  await captureOpenCode(page, testInfo, 'go-usage')
 
   workspace.setOpenCodeGoUsage(account.id, apiKey, {
     useBalance: true,
@@ -427,8 +404,7 @@ test('OpenCode explains an unavailable connection without claiming its quota is 
       text: 'Check the connection before starting.',
     })
     await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.accountWaitReason).toContain(`No enabled OpenCode account supports model ${model}`)
-    await page.goto(workspacePath(`/chats/${chat.id}`))
-    await signIn(page)
+    await signIn(page, `/chats/${chat.id}`)
     for (const width of [1440, 390]) {
       await page.setViewportSize({ width, height: 900 })
       await expect(page.getByText(`No enabled OpenCode account supports model ${model}. Choose a model available through your connections or connect its model provider.`, { exact: true }).first()).toBeVisible()

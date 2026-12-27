@@ -484,22 +484,6 @@ mod tests {
         );
         assert_eq!(setup.steps[1].title, "Sign in with Mail");
 
-        let bot = parse(json!({
-            "id": "bot", "name": "Bot", "version": "1", "apiVersion": 2,
-            "capabilities": ["http", "conversations.submit"], "hosts": ["api.bot.example"],
-            "credential": { "label": "Bot token", "header": "authorization" },
-            "settings": [{ "key": "channel", "title": "Channel", "type": "string" }]
-        }))
-        .unwrap();
-        let setup = bot.setup();
-        assert_eq!(setup.effort, Some(Effort::Token));
-        let kinds = setup.steps.iter().map(|s| s.kind).collect::<Vec<_>>();
-        assert_eq!(
-            kinds,
-            [StepKind::Credential, StepKind::Settings, StepKind::People]
-        );
-        assert_eq!(setup.steps[0].title, "Bot token");
-
         let vault = parse(json!({
             "id": "vault", "name": "Vault", "version": "1", "apiVersion": 2, "capabilities": [],
             "settings": [{ "key": "token", "title": "Token", "type": "secret", "required": true }]

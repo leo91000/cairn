@@ -307,7 +307,6 @@ pub(crate) struct RuleGrantUse {
 
 struct ResourceReduction {
     instance: String,
-    agent: String,
     snapshot: super::grant_authorization::Snapshot,
     held: PluginContributionGrant,
     proposed: Vec<PluginResourceRef>,
@@ -326,7 +325,7 @@ impl ResourceReduction {
             &super::grant_authorization::ResourceAuthorization {
                 package,
                 instance,
-                agent: &self.agent,
+                agent: &self.snapshot.agent,
                 snapshot: self.snapshot.clone(),
                 preparation: Some(authority.clone()),
             },
@@ -557,7 +556,6 @@ pub(crate) async fn replace(
                     })?;
                 let reduction = ResourceReduction {
                     instance: instance.id.clone(),
-                    agent: caller_agent.to_owned(),
                     snapshot: snapshot.clone(),
                     held: held.clone(),
                     proposed: next.resources.clone(),
@@ -824,7 +822,7 @@ async fn check_coverage_inner(
         .await?;
     let (left, right) = (requester.clone(), target.clone());
     let expected = (current.revision.clone(), proposed.revision.clone());
-    let mut authority = Some(authority.unwrap_or_default().with_guard(move |db| {
+    let mut authority = authority.unwrap_or_default().with_guard(move |db| {
         if required(db.agent(&left)?, "Requesting agent not found")?.revision != expected.0
             || required(db.agent(&right)?, "Agent not found")?.revision != expected.1
         {
@@ -834,7 +832,7 @@ async fn check_coverage_inner(
             .with_stale_agent_revision());
         }
         Ok(())
-    }));
+    });
     let mut resolved = Vec::new();
     if requester != target {
         for next in &proposed.grants {
@@ -859,10 +857,7 @@ async fn check_coverage_inner(
                     "Plugin instance not found",
                 )?;
                 let package = super::registry::active(s, &instance.plugin_id).await?;
-                let (reader, snapshot) = if let Some(bearer) = authority
-                    .as_ref()
-                    .and_then(|authority| authority.bearer.as_deref())
-                {
+                let (reader, snapshot) = if let Some(bearer) = authority.bearer.as_deref() {
                     let caller = crate::installation_mcp::authorize(s, bearer).await?;
                     let agent =
                         crate::validation::text(&caller["snapshot"]["agent"], "id").to_owned();
@@ -879,10 +874,10 @@ async fn check_coverage_inner(
                     (requester.clone(), snapshot)
                 };
                 let expected = (instance.clone(), snapshot.clone());
-                authority = Some(authority.take().unwrap_or_default().with_guard(move |db| {
+                authority = authority.with_guard(move |db| {
                     super::connections::check_revision(db, &expected.0)?;
                     expected.1.authorize(db)
-                }));
+                });
                 resolved.push((instance.clone(), snapshot.clone()));
                 for next in proposed {
                     let held = current
@@ -896,7 +891,7 @@ async fn check_coverage_inner(
                             instance: &instance,
                             agent: &reader,
                             snapshot: snapshot.clone(),
-                            preparation: authority.clone(),
+                            preparation: Some(authority.clone()),
                         },
                         held,
                         &next.resources,
@@ -910,9 +905,7 @@ async fn check_coverage_inner(
         profiles: [(requester, current.revision), (target, proposed.revision)],
         resolved,
     };
-    if let Some(authority) = &authority {
-        authority.recheck(s).await?;
-    }
+    authority.recheck(s).await?;
     let expected = coverage.clone();
     s.store.read(move |db| expected.authorize(db)).await?;
     Ok(coverage)

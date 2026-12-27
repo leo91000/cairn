@@ -120,15 +120,7 @@ struct StoredReply {
 /// tagged union would be buffered whole before decoding on every read and write.
 fn card_with(mut card: Card, (kind, content): &(String, String)) -> Result<Card> {
     card.content = match kind.as_str() {
-        "userMessage" => TimelineContent::UserMessage {
-            plan: false,
-            text: String::new(),
-            message_id: None,
-            received_by: None,
-            question_id: None,
-            sent_at: 0,
-            attachments: Vec::new(),
-        },
+        "userMessage" => reducer::user_placeholder(),
         "agentMessage" => {
             let reply: StoredReply = serde_json::from_str(content)?;
             TimelineContent::AgentMessage {
@@ -385,7 +377,7 @@ fn reads_payload(content: &TimelineContent) -> bool {
 }
 
 /// A reply's text, decoding only its item's text rather than the whole snapshot.
-fn hydrate_reply(card: Card, text: &str, payload: Option<&str>, run: &str) -> TimelineEntry {
+fn hydrate_reply(mut card: Card, text: &str, payload: Option<&str>, run: &str) -> TimelineEntry {
     #[derive(serde::Deserialize)]
     struct Item {
         text: Option<String>,
@@ -400,38 +392,15 @@ fn hydrate_reply(card: Card, text: &str, payload: Option<&str>, run: &str) -> Ti
         .and_then(|item| item.text)
         .filter(|reply| !reply.is_empty())
         .unwrap_or_else(|| text.to_owned());
-    let TimelineContent::AgentMessage {
-        item_id,
-        state,
-        via,
-        echo,
-        ..
-    } = card.content
-    else {
+    let TimelineContent::AgentMessage { text, .. } = &mut card.content else {
         unreachable!("a reply card")
     };
-    TimelineEntry {
-        id: card.id,
-        chat_id: run.to_owned(),
-        position: card.position,
-        revision: card.revision,
-        source: card.source,
-        turn: card.turn,
-        attempt: card.attempt,
-        created_at: card.created_at,
-        updated_at: card.updated_at,
-        content: TimelineContent::AgentMessage {
-            item_id,
-            text: reply,
-            state,
-            via,
-            echo,
-        },
-    }
+    *text = reply;
+    hydrated_entry(card, run)
 }
 
 /// Reads the card's text and details from its source event.
-fn hydrate(card: Card, source: &Source, run: &str) -> TimelineEntry {
+fn hydrate(mut card: Card, source: &Source, run: &str) -> TimelineEntry {
     let event = Event {
         id: card.source,
         created_at: source.created_at,
@@ -439,7 +408,7 @@ fn hydrate(card: Card, source: &Source, run: &str) -> TimelineEntry {
         text: &source.text,
         payload: source.payload.as_ref(),
     };
-    let content = match card.content {
+    match &mut card.content {
         TimelineContent::UserMessage { .. } => {
             let payload = source.payload.as_ref().unwrap_or(&Value::Null);
             let string = |key: &str| {
@@ -452,7 +421,7 @@ fn hydrate(card: Card, source: &Source, run: &str) -> TimelineEntry {
                 .as_i64()
                 .filter(|sent| *sent > 0 && *sent <= source.created_at)
                 .unwrap_or(source.created_at);
-            TimelineContent::UserMessage {
+            card.content = TimelineContent::UserMessage {
                 plan: payload["plan"].as_bool().unwrap_or(false),
                 text: reducer::message_text(&event),
                 message_id: string("messageId"),
@@ -463,23 +432,11 @@ fn hydrate(card: Card, source: &Source, run: &str) -> TimelineEntry {
                     payload["attachments"].clone(),
                 )
                 .unwrap_or_default(),
-            }
+            };
         }
-        TimelineContent::AgentMessage {
-            item_id,
-            state,
-            via,
-            echo,
-            ..
-        } => TimelineContent::AgentMessage {
-            item_id,
-            text: reducer::message_text(&event),
-            state,
-            via,
-            echo,
-        },
-        TimelineContent::Notice { mut notice } => {
-            reducer::source_notice_fields(&mut notice, &event);
+        TimelineContent::AgentMessage { text, .. } => *text = reducer::message_text(&event),
+        TimelineContent::Notice { notice } => {
+            reducer::source_notice_fields(notice, &event);
             if notice.detail.is_some() {
                 notice.detail = reducer::notice_detail(&event, notice.code);
             }
@@ -489,9 +446,12 @@ fn hydrate(card: Card, source: &Source, run: &str) -> TimelineEntry {
             if let Some(quota) = &mut notice.quota {
                 quota.message = reducer::quota_failure(&event).unwrap_or_default();
             }
-            TimelineContent::Notice { notice }
         }
-    };
+    }
+    hydrated_entry(card, run)
+}
+
+fn hydrated_entry(card: Card, run: &str) -> TimelineEntry {
     TimelineEntry {
         id: card.id,
         chat_id: run.to_owned(),
@@ -502,7 +462,7 @@ fn hydrate(card: Card, source: &Source, run: &str) -> TimelineEntry {
         attempt: card.attempt,
         created_at: card.created_at,
         updated_at: card.updated_at,
-        content,
+        content: card.content,
     }
 }
 
@@ -655,23 +615,6 @@ pub(crate) fn changes_after(
         Some(256 * 1024 - 1024),
         false,
         true,
-    )
-}
-
-/// The cards of a window that starts at `oldest`, including a card that began
-/// before it and changed within it, such as a reply still streaming.
-#[cfg(test)]
-fn window(db: &Db<'_>, run: &str, oldest: i64) -> Result<Vec<TimelineEntry>> {
-    // Two index ranges: an OR of both columns would scan every card of the run.
-    let changed_earlier = SELECT.replace(
-        "FROM timeline_entries t",
-        "FROM timeline_entries t INDEXED BY timeline_entries_revision",
-    ) + " WHERE t.chat_id=?1 AND t.revision>=?2 AND t.position<?2";
-    entries(
-        db,
-        run,
-        &format!("t.chat_id=?1 AND t.position>=?2 UNION ALL {changed_earlier} ORDER BY 2"),
-        params![run, oldest],
     )
 }
 

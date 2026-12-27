@@ -32,7 +32,7 @@ impl OAuthDiscovery {
     }
 }
 
-/// Encrypted per-connection credentials (`mcp-secret:{id}` in the vault).
+/// Encrypted per-connection credentials.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpSecrets {

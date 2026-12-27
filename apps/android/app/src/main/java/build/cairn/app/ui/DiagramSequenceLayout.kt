@@ -1,12 +1,13 @@
 package build.cairn.app.ui
 
+import build.cairn.app.data.jsNumberString
 import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.min
 
 private class Head(val participant: Participant, val text: TextBlock, val w: Double, val h: Double)
 
-private class Prepared(val item: SequenceItem, val text: TextBlock?)
+private data class Prepared(val item: SequenceItem, val text: TextBlock?)
 
 private class Activation(val column: Int, val start: Double, val end: Double, val depth: Int)
 
@@ -83,6 +84,11 @@ internal fun layoutSequence(diagram: SequenceDiagram, measure: TextMeasure): Sce
         if (have < distance) gaps[b - 1] += distance - have
     }
 
+    fun frameLabel(label: String): TextBlock {
+        val bracketed = if (label.isNotEmpty()) "[$label]" else ""
+        return textBlock(bracketed, LABEL_FONT, 500, 280.0, measure)
+    }
+
     val prepared =
         diagram.items.map { item ->
             when (item) {
@@ -143,30 +149,20 @@ internal fun layoutSequence(diagram: SequenceDiagram, measure: TextMeasure): Sce
 
                     Prepared(item, text)
                 }
-                is SequenceBlock -> {
-                    val label = if (item.label.isNotEmpty()) "[${item.label}]" else ""
-                    Prepared(item, textBlock(label, LABEL_FONT, 500, 280.0, measure))
-                }
-                is SequenceBranch -> {
-                    val label = if (item.label.isNotEmpty()) "[${item.label}]" else ""
-                    Prepared(item, textBlock(label, LABEL_FONT, 500, 280.0, measure))
-                }
+                is SequenceBlock -> Prepared(item, frameLabel(item.label))
+                is SequenceBranch -> Prepared(item, frameLabel(item.label))
                 else -> Prepared(item, null)
             }
         }
 
     val centers = mutableListOf<Double>()
-    var x = MARGIN + max(0.0, leftRoom) + (heads.firstOrNull()?.w ?: 0.0) / 2
+    var x = MARGIN + leftRoom + heads.first().w / 2
     for (column in heads.indices) {
         centers.add(x)
         x += gaps.getOrNull(column) ?: 0.0
     }
 
-    val right =
-        (centers.lastOrNull() ?: 0.0) +
-            (heads.lastOrNull()?.w ?: 0.0) / 2 +
-            max(0.0, rightRoom) +
-            MARGIN
+    val right = centers.last() + heads.last().w / 2 + rightRoom + MARGIN
 
     // Rows.
     val rows = mutableListOf<SceneItem>()
@@ -229,7 +225,7 @@ internal fun layoutSequence(diagram: SequenceDiagram, measure: TextMeasure): Sce
         return centers[column] + (if (toward >= centers[column]) 5 else -5) + (depth - 1) * 4
     }
 
-    for ((item, text) in prepared.map { it.item to it.text }) {
+    for ((item, text) in prepared) {
         when (item) {
             is SequenceMessage -> {
                 val from = index.getValue(item.from)
@@ -313,10 +309,10 @@ internal fun layoutSequence(diagram: SequenceDiagram, measure: TextMeasure): Sce
                         rows.addAll(messageHead(item.head, Pt(x0, y), Pt(-direction, 0.0), paint))
                     val middle = (x0 + x1) / 2
                     val labelX = middle + (if (item.number == null) 0.0 else 11.0)
-                    val badgeX = x0 + direction * 14
                     val badgeHalfWidth =
                         if (item.number == null) 0.0
                         else sequenceBadgeWidth(item.number, measure) / 2
+                    val badgeX = x0 + direction * (startInset + 5 + badgeHalfWidth)
                     rows.addAll(messageText(block, labelX, labelY, TextAnchor.MIDDLE))
                     extend(
                         minOf(x0, x1, labelX - block.width / 2, badgeX - badgeHalfWidth),
@@ -434,7 +430,6 @@ internal fun layoutSequence(diagram: SequenceDiagram, measure: TextMeasure): Sce
                     frame.high = max(frame.high, frameRight - framePadding)
                     finished.add(frame)
                     for (parent in stack) {
-                        parent.columns.addAll(frame.columns)
                         parent.low = min(parent.low, frame.low - 8)
                         parent.high = max(parent.high, frame.high + 8)
                     }
@@ -665,19 +660,7 @@ internal fun layoutSequence(diagram: SequenceDiagram, measure: TextMeasure): Sce
     }
 
     val width = ceil(max(widest, if (titleBlock != null) titleBlock.width + MARGIN * 2 else 0.0))
-    if (titleBlock != null) {
-        items.add(
-            TextItem(
-                x = width / 2,
-                y = MARGIN + titleBlock.height / 2,
-                lines = titleBlock.lines,
-                size = TITLE_FONT,
-                weight = 600,
-                anchor = TextAnchor.MIDDLE,
-                fill = diagramTone("ink"),
-            )
-        )
-    }
+    if (titleBlock != null) items.add(sceneTitle(width, titleBlock))
 
     fun translucent(item: SceneItem) = item is PathItem && item.opacity != null
     items.addAll(frames.filter(::translucent))

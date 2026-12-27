@@ -2,9 +2,7 @@ package build.cairn.app.data
 
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
-import androidx.work.Configuration
-import androidx.work.testing.SynchronousExecutor
-import androidx.work.testing.WorkManagerTestInitHelper
+import build.cairn.app.initializeSynchronousWorkManager
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -16,10 +14,7 @@ import org.robolectric.annotation.Config
 class NativePushTest : NativePushCases() {
     @Before
     fun configureWork() {
-        WorkManagerTestInitHelper.initializeTestWorkManager(
-            ApplicationProvider.getApplicationContext<Context>(),
-            Configuration.Builder().setExecutor(SynchronousExecutor()).build(),
-        )
+        initializeSynchronousWorkManager(ApplicationProvider.getApplicationContext<Context>())
     }
 
     @Test

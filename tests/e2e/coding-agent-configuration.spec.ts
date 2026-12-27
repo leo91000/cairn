@@ -1,4 +1,4 @@
-import type { Locator } from '@playwright/test'
+import type { Locator, Page } from '@playwright/test'
 import type { Workspace } from './fixtures'
 import {
   createAgent,
@@ -21,8 +21,7 @@ import {
 
 const read = (workspace: Workspace, provider = 'codex', agentId: string | null = null) => workspace.api('/api/settings/coding-agents/read', 'POST', { provider, agentId })
 test.beforeEach(async ({ page }) => {
-  await page.goto(workspacePath('/'))
-  await signIn(page)
+  await signIn(page, '/')
   await page.waitForURL(url => url.pathname === workspacePath('/'))
 })
 
@@ -192,6 +191,31 @@ async function save(workspace: Workspace, document: string, provider = 'codex', 
   })
 }
 
+async function openContextSetting(page: Page, workspace: Workspace) {
+  await save(workspace, 'model_context_window = 200000\n')
+  await page.goto(workspacePath('/settings/coding-agents/codex'))
+  return page.getByLabel('Context window', { exact: true })
+}
+
+async function openRawEditor(page: Page, comments?: string) {
+  await page.goto(workspacePath('/settings/coding-agents/codex'))
+  await page.getByRole('button', { name: 'config.toml', exact: true }).click()
+  const raw = page.getByRole('textbox', { name: 'Native configuration', exact: true })
+  if (comments !== undefined) {
+    await raw.fill(`${comments}\nmodel_context_window = 200000\n`)
+    await expect(page.getByRole('button', { name: 'Save configuration', exact: true })).toBeEnabled()
+  }
+
+  await page.evaluate(() => document.fonts.ready)
+  return raw
+}
+
+async function resizeFocusedAction(action: Locator, viewport: { width: number, height: number }, placement: 'inline' | 'detached') {
+  await action.page().setViewportSize(viewport)
+  await expect.poll(() => action.evaluate(element => element.closest('.page') ? 'inline' : 'detached')).toBe(placement)
+  await expect(action).toBeFocused()
+}
+
 test('new agent reasoning inherits the installation without an implicit personalization', async ({ page, workspace }) => {
   test.setTimeout(60000)
   await save(workspace, 'model = "fixture-deep"\nmodel_reasoning_effort = "ultra"\n')
@@ -257,9 +281,7 @@ test('native form and text share comments and advanced options across save and r
 })
 
 test('discarding or saving from the keyboard leaves it on the actions', async ({ page, workspace }) => {
-  await save(workspace, 'model_context_window = 200000\n')
-  await page.goto(workspacePath('/settings/coding-agents/codex'))
-  const context = page.getByLabel('Context window', { exact: true })
+  const context = await openContextSetting(page, workspace)
   const actions = page.getByRole('group', { name: 'Configuration actions', exact: true })
   await context.fill('300000')
   await expect(actions).toContainText('Unsaved changes')
@@ -279,9 +301,7 @@ test('discarding or saving from the keyboard leaves it on the actions', async ({
 })
 
 test('a configuration changed elsewhere is not a value to fix', async ({ page, workspace }) => {
-  await save(workspace, 'model_context_window = 200000\n')
-  await page.goto(workspacePath('/settings/coding-agents/codex'))
-  const context = page.getByLabel('Context window', { exact: true })
+  const context = await openContextSetting(page, workspace)
   const actions = page.getByRole('group', { name: 'Configuration actions', exact: true })
   await expect(context).toHaveValue('200000')
   await save(workspace, 'model_context_window = 250000\n')
@@ -318,9 +338,7 @@ test('a reset that could not be checked is checked again as a reset', async ({ p
 
 test('a check that could not run does not ask to fix the value', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
-  await save(workspace, 'model_context_window = 200000\n')
-  await page.goto(workspacePath('/settings/coding-agents/codex'))
-  const context = page.getByLabel('Context window', { exact: true })
+  const context = await openContextSetting(page, workspace)
   const actions = page.getByRole('group', { name: 'Configuration actions', exact: true })
   await expect(context).toHaveValue('200000')
   await page.route('**/api/settings/coding-agents/preview', route => route.fulfill({ status: 503, json: { error: 'The disk is asleep.' } }))
@@ -346,9 +364,7 @@ test('a check that could not run does not ask to fix the value', async ({ page, 
 
 test('a change whose discard fails is checked again and saved whole', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
-  await save(workspace, 'model_context_window = 200000\n')
-  await page.goto(workspacePath('/settings/coding-agents/codex'))
-  const context = page.getByLabel('Context window', { exact: true })
+  const context = await openContextSetting(page, workspace)
   await expect(context).toHaveValue('200000')
   let failing = true
   await page.route('**/api/settings/coding-agents/read', route => failing ? route.fulfill({ status: 503, json: { error: 'The disk is asleep.' } }) : route.continue())
@@ -386,9 +402,7 @@ test('a choice that could not be checked stays the one shown', async ({ page, wo
 
 test('the save shortcut waits for a discard to finish', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
-  await save(workspace, 'model_context_window = 200000\n')
-  await page.goto(workspacePath('/settings/coding-agents/codex'))
-  const context = page.getByLabel('Context window', { exact: true })
+  const context = await openContextSetting(page, workspace)
   await expect(context).toHaveValue('200000')
   await context.fill('300000')
   const actions = page.getByRole('group', { name: 'Configuration actions', exact: true })
@@ -421,9 +435,7 @@ test('the save shortcut waits for a discard to finish', async ({ page, workspace
 
 test('a reset whose discard fails stays a reset', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
-  await save(workspace, 'model_context_window = 200000\n')
-  await page.goto(workspacePath('/settings/coding-agents/codex'))
-  const context = page.getByLabel('Context window', { exact: true })
+  const context = await openContextSetting(page, workspace)
   await expect(context).toHaveValue('200000')
   await page.route('**/api/settings/coding-agents/read', route => route.fulfill({ status: 503, json: { error: 'The disk is asleep.' } }))
   const answer = Promise.withResolvers<void>()
@@ -476,6 +488,26 @@ test('agent customizations reset to live installation values without pinning unr
   await expect(context).toHaveValue('500000')
 })
 
+test('clearing an agent setting that matches the installation still restores inheritance', async ({ page, workspace }) => {
+  await save(workspace, 'model_verbosity = "low"\n')
+  const agent = await workspace.api('/api/agents', 'POST', {
+    name: 'Inherited detail',
+    provider: 'codex',
+    model: '',
+    reasoning: '',
+  })
+  await save(workspace, 'model_verbosity = "high"\n', 'codex', agent.id)
+  await save(workspace, 'model_verbosity = "high"\n')
+  await page.goto(workspacePath(`/agents/${agent.id}/configuration/codex`))
+  const detail = page.getByLabel('Response detail', { exact: true })
+  await expect(detail).toHaveValue('high')
+  await detail.selectOption('')
+  await expect(detail).toHaveValue('high')
+  await page.getByRole('button', { name: 'Save configuration', exact: true }).click()
+  await expect(page.getByText('All changes saved', { exact: true })).toBeVisible()
+  expect((await read(workspace, 'codex', agent.id)).customizedPaths).not.toContain('/model_verbosity')
+})
+
 test('invalid fields remain editable and unsaved text survives a cancelled navigation', async ({ page, workspace }) => {
   await save(workspace, '')
   await page.goto(workspacePath('/settings/coding-agents/codex'))
@@ -506,9 +538,7 @@ test('a validation message keeps the focused setting reachable', async ({ page, 
   await expect(page.getByRole('button', { name: 'Save configuration', exact: true })).toBeEnabled()
   const field = page.getByLabel('Tool output limit', { exact: true })
   await expect(field).toHaveValue('4000')
-  await page.evaluate(async () => {
-    await document.fonts.ready
-  })
+  await page.evaluate(() => document.fonts.ready)
   await field.focus()
   await field.evaluate((element) => {
     const scrollport = element.closest('.page')!
@@ -530,9 +560,7 @@ test('resizing preserves reading in a partially visible wrapped setting', async 
   await save(workspace, `developer_instructions = """\n${instructions}\n"""\n`)
   await page.goto(workspacePath('/settings/coding-agents/codex'))
   const field = page.locator('textarea[id$="/developer_instructions"]')
-  await page.evaluate(async () => {
-    await document.fonts.ready
-  })
+  await page.evaluate(() => document.fonts.ready)
   await field.focus()
   await field.evaluate((element: HTMLTextAreaElement) => {
     element.setSelectionRange(0, 0)
@@ -558,9 +586,7 @@ test('resizing preserves reading in a partially visible wrapped setting', async 
 })
 
 test('reset all replaces invalid form drafts and can save the engine defaults', async ({ page, workspace }) => {
-  await save(workspace, 'model_context_window = 200000\n')
-  await page.goto(workspacePath('/settings/coding-agents/codex'))
-  const context = page.getByLabel('Context window', { exact: true })
+  const context = await openContextSetting(page, workspace)
   const compaction = page.getByLabel('Automatic compaction threshold', { exact: true })
   await compaction.fill('800000')
   await context.fill('0')
@@ -621,9 +647,7 @@ isolatedWorkspaceTest('an existing conversation displays and launches the change
 
 test('the same focused save action stays reachable when a short window puts it in the form scroll', async ({ page, workspace }) => {
   await page.setViewportSize({ width: 360, height: 640 })
-  await save(workspace, 'model_context_window = 200000\n')
-  await page.goto(workspacePath('/settings/coding-agents/codex'))
-  const field = page.getByLabel('Context window', { exact: true })
+  const field = await openContextSetting(page, workspace)
   await field.fill('1000000')
   const mainContent = page.getByRole('main')
   await expect(mainContent).toHaveCount(1)
@@ -638,28 +662,20 @@ test('the same focused save action stays reachable when a short window puts it i
     return element.scrollTop
   })
   expect(readingPosition).toBeGreaterThan(0)
-  await page.setViewportSize({ width: 360, height: 100 })
-  await expect.poll(() => button.evaluate(element => element.closest('.page') !== null)).toBe(true)
-  await expect(button).toBeFocused()
+  await resizeFocusedAction(button, { width: 360, height: 100 }, 'inline')
   await expectUncovered(button)
-  await page.setViewportSize({ width: 360, height: 640 })
-  await expect.poll(() => button.evaluate(element => element.closest('.page') === null)).toBe(true)
-  await expect(button).toBeFocused()
+  await resizeFocusedAction(button, { width: 360, height: 640 }, 'detached')
   await expectUncovered(button)
   await expect.poll(() => editor.evaluate(element => element.scrollTop)).toBe(readingPosition)
 
-  await page.setViewportSize({ width: 360, height: 100 })
-  await expect.poll(() => button.evaluate(element => element.closest('.page') !== null)).toBe(true)
-  await expect(button).toBeFocused()
+  await resizeFocusedAction(button, { width: 360, height: 100 }, 'inline')
   await expectUncovered(button)
   const laterPosition = await editor.evaluate((element) => {
     element.scrollTop = 800
     return element.scrollTop
   })
   expect(laterPosition).toBeGreaterThan(readingPosition)
-  await page.setViewportSize({ width: 360, height: 640 })
-  await expect.poll(() => button.evaluate(element => element.closest('.page') === null)).toBe(true)
-  await expect(button).toBeFocused()
+  await resizeFocusedAction(button, { width: 360, height: 640 }, 'detached')
   await expect.poll(() => editor.evaluate(element => element.scrollTop)).toBe(laterPosition)
 
   await page.setViewportSize({ width: 360, height: 100 })
@@ -677,9 +693,7 @@ test('the same focused save action stays reachable when a short window puts it i
     return remaining
   })
   expect(extraScroll).toBeGreaterThan(0)
-  await page.setViewportSize({ width: 360, height: 640 })
-  await expect.poll(() => button.evaluate(element => element.closest('.page') === null)).toBe(true)
-  await expect(button).toBeFocused()
+  await resizeFocusedAction(button, { width: 360, height: 640 }, 'detached')
   await expect.poll(() => editor.evaluate(element => element.scrollHeight - element.clientHeight - element.scrollTop)).toBeLessThan(1)
 
   const actions = [button, mainContent.getByRole('button', { name: 'Discard', exact: true })]
@@ -697,9 +711,7 @@ test('the same focused save action stays reachable when a short window puts it i
   // Wider, the actions take fewer lines and leave the form its room until the window is shorter.
   for (const [width, height] of [[320, 180], [200, 192]] as const) {
     await button.focus()
-    await page.setViewportSize({ width, height })
-    await expect.poll(() => button.evaluate(element => element.closest('.page') !== null)).toBe(true)
-    await expect(button).toBeFocused()
+    await resizeFocusedAction(button, { width, height }, 'inline')
     await expectUncovered(button)
 
     await field.focus()
@@ -712,9 +724,7 @@ test('the same focused save action stays reachable when a short window puts it i
     await expectUncovered(field)
 
     await button.focus()
-    await page.setViewportSize({ width, height: 640 })
-    await expect.poll(() => button.evaluate(element => element.closest('.page') === null)).toBe(true)
-    await expect(button).toBeFocused()
+    await resizeFocusedAction(button, { width, height: 640 }, 'detached')
   }
 })
 
@@ -722,9 +732,8 @@ for (const [width, scrollFirst] of [[360, false], [200, false], [360, true], [20
   const action = scrollFirst ? 'scrolling then switching' : 'switching'
   test(`${action} between compact save actions preserves the editor position at ${width}px`, async ({ page, workspace }) => {
     await page.setViewportSize({ width, height: 640 })
-    await save(workspace, 'model_context_window = 200000\n')
-    await page.goto(workspacePath('/settings/coding-agents/codex'))
-    await page.getByLabel('Context window', { exact: true }).fill('1000000')
+    const context = await openContextSetting(page, workspace)
+    await context.fill('1000000')
     const editor = page.getByRole('main').locator('.page')
     const saveButton = page.getByRole('button', { name: 'Save configuration', exact: true })
     const discard = page.getByRole('button', { name: 'Discard', exact: true })
@@ -735,9 +744,7 @@ for (const [width, scrollFirst] of [[360, false], [200, false], [360, true], [20
       element.scrollTop = 500
     })
 
-    await page.setViewportSize({ width, height: 100 })
-    await expect.poll(() => saveButton.evaluate(element => element.closest('.page') !== null)).toBe(true)
-    await expect(saveButton).toBeFocused()
+    await resizeFocusedAction(saveButton, { width, height: 100 }, 'inline')
     await expectUncovered(saveButton)
     if (scrollFirst) {
       await editor.evaluate(async (element) => {
@@ -753,9 +760,7 @@ for (const [width, scrollFirst] of [[360, false], [200, false], [360, true], [20
     await expect(discard).toBeFocused()
     await expectUncovered(discard)
 
-    await page.setViewportSize({ width, height: 640 })
-    await expect.poll(() => discard.evaluate(element => element.closest('.page') === null)).toBe(true)
-    await expect(discard).toBeFocused()
+    await resizeFocusedAction(discard, { width, height: 640 }, 'detached')
     await expect.poll(() => editor.evaluate(element => element.scrollTop)).toBe(scrollFirst ? 800 : 500)
   })
 }
@@ -763,15 +768,11 @@ for (const [width, scrollFirst] of [[360, false], [200, false], [360, true], [20
 for (const [width, compactHeight, fieldTop] of [[360, 150, null], [200, 190, 36]] as const) {
   test(`a focused setting stays visible when the save row moves at ${width}px`, async ({ page, workspace }) => {
     await page.setViewportSize({ width, height: compactHeight })
-    await save(workspace, 'model_context_window = 200000\n')
-    await page.goto(workspacePath('/settings/coding-agents/codex'))
-    const field = page.getByLabel('Context window', { exact: true })
+    const field = await openContextSetting(page, workspace)
     const button = page.getByRole('button', { name: 'Save configuration', exact: true })
     await field.fill('1000000')
     await expect(button).toBeEnabled()
-    await page.evaluate(async () => {
-      await document.fonts.ready
-    })
+    await page.evaluate(() => document.fonts.ready)
     await expect.poll(() => button.evaluate(element => element.closest('.page') !== null)).toBe(true)
     await field.focus()
     await field.evaluate((element, top) => {
@@ -804,14 +805,10 @@ for (const [width, compactHeight, fieldTop] of [[360, 150, null], [200, 190, 36]
 
 test('a slightly clipped focused setting stays in view after resizing', async ({ page, workspace }) => {
   await page.setViewportSize({ width: 360, height: 640 })
-  await save(workspace, 'model_context_window = 200000\n')
-  await page.goto(workspacePath('/settings/coding-agents/codex'))
-  const field = page.getByLabel('Context window', { exact: true })
+  const field = await openContextSetting(page, workspace)
   await field.fill('1000000')
   await expect(page.getByRole('button', { name: 'Save configuration', exact: true })).toBeEnabled()
-  await page.evaluate(async () => {
-    await document.fonts.ready
-  })
+  await page.evaluate(() => document.fonts.ready)
   await field.focus()
   await field.evaluate(async (control) => {
     const scrollport = control.closest('.page')!
@@ -834,13 +831,10 @@ for (const [name, focusOffscreen] of [
 ] as const) {
   test(`narrowing the configuration keeps the reading position in view ${name}`, async ({ page, workspace }) => {
     await page.setViewportSize({ width: 360, height: 640 })
-    await save(workspace, 'model_context_window = 200000\n')
-    await page.goto(workspacePath('/settings/coding-agents/codex'))
-    await page.getByLabel('Context window', { exact: true }).fill('1000000')
+    const context = await openContextSetting(page, workspace)
+    await context.fill('1000000')
     await expect(page.getByRole('button', { name: 'Save configuration', exact: true })).toBeEnabled()
-    await page.evaluate(async () => {
-      await document.fonts.ready
-    })
+    await page.evaluate(() => document.fonts.ready)
     const focused = focusOffscreen ? page.getByRole('button', { name: 'Settings', exact: true }) : page.locator('body')
     if (focusOffscreen) {
       await focused.focus()
@@ -875,14 +869,10 @@ for (const [name, focusOffscreen] of [
 
 test('a focused setting survives scroll anchoring when the editor narrows', async ({ page, workspace }) => {
   await page.setViewportSize({ width: 360, height: 640 })
-  await save(workspace, 'model_context_window = 200000\n')
-  await page.goto(workspacePath('/settings/coding-agents/codex'))
-  const field = page.getByLabel('Context window', { exact: true })
+  const field = await openContextSetting(page, workspace)
   await field.fill('1000000')
   await expect(page.getByRole('button', { name: 'Save configuration', exact: true })).toBeEnabled()
-  await page.evaluate(async () => {
-    await document.fonts.ready
-  })
+  await page.evaluate(() => document.fonts.ready)
   await field.focus()
   await field.evaluate(async (control) => {
     const scrollport = control.closest('.page')!
@@ -902,13 +892,10 @@ test('a focused setting survives scroll anchoring when the editor narrows', asyn
 for (const label of ['Automatic compaction threshold', 'Web search']) {
   test(`${label} stays reachable when the editor gets wider and shorter`, async ({ page, workspace }) => {
     await page.setViewportSize({ width: 240, height: 640 })
-    await save(workspace, 'model_context_window = 200000\n')
-    await page.goto(workspacePath('/settings/coding-agents/codex'))
-    await page.getByLabel('Context window', { exact: true }).fill('1000000')
+    const context = await openContextSetting(page, workspace)
+    await context.fill('1000000')
     await expect(page.getByRole('button', { name: 'Save configuration', exact: true })).toBeEnabled()
-    await page.evaluate(async () => {
-      await document.fonts.ready
-    })
+    await page.evaluate(() => document.fonts.ready)
     const field = page.getByLabel(label, { exact: true })
     await field.focus()
     await field.evaluate(async (control) => {
@@ -930,12 +917,7 @@ for (const label of ['Automatic compaction threshold', 'Web search']) {
 
 test('a focused native editor stays accessible when the save actions wrap', async ({ page }) => {
   await page.setViewportSize({ width: 360, height: 640 })
-  await page.goto(workspacePath('/settings/coding-agents/codex'))
-  await page.getByRole('button', { name: 'config.toml', exact: true }).click()
-  const raw = page.getByRole('textbox', { name: 'Native configuration', exact: true })
-  await page.evaluate(async () => {
-    await document.fonts.ready
-  })
+  const raw = await openRawEditor(page)
   await raw.evaluate(async (control) => {
     const editor = control as HTMLTextAreaElement
     const scrollport = editor.closest('.page')!
@@ -1008,15 +990,8 @@ for (const {
   ]) {
   test(`the native editor keeps a focused line visible ${name}`, async ({ page }) => {
     await page.setViewportSize({ width: 360, height: startHeight })
-    await page.goto(workspacePath('/settings/coding-agents/codex'))
-    await page.getByRole('button', { name: 'config.toml', exact: true }).click()
-    const raw = page.getByRole('textbox', { name: 'Native configuration', exact: true })
     const comments = Array.from({ length: lines }, (_, index) => `# comment ${index}`).join('\n')
-    await raw.fill(`${comments}\nmodel_context_window = 200000\n`)
-    await expect(page.getByRole('button', { name: 'Save configuration', exact: true })).toBeEnabled()
-    await page.evaluate(async () => {
-      await document.fonts.ready
-    })
+    const raw = await openRawEditor(page, comments)
     const clickPoint = await raw.evaluate(async (control, { top, line, textScroll }) => {
       const editor = control as HTMLTextAreaElement
       const scrollport = editor.closest('.page')!
@@ -1056,15 +1031,8 @@ for (const {
 
 test('resizing keeps the native editor reading position when its caret is offscreen', async ({ page }) => {
   await page.setViewportSize({ width: 360, height: 640 })
-  await page.goto(workspacePath('/settings/coding-agents/codex'))
-  await page.getByRole('button', { name: 'config.toml', exact: true }).click()
-  const raw = page.getByRole('textbox', { name: 'Native configuration', exact: true })
   const comments = Array.from({ length: 17 }, (_, index) => `# comment ${index}`).join('\n')
-  await raw.fill(`${comments}\nmodel_context_window = 200000\n`)
-  await expect(page.getByRole('button', { name: 'Save configuration', exact: true })).toBeEnabled()
-  await page.evaluate(async () => {
-    await document.fonts.ready
-  })
+  const raw = await openRawEditor(page, comments)
   const readingPosition = await raw.evaluate(async (control) => {
     const editor = control as HTMLTextAreaElement
     const scrollport = editor.closest('.page')!
@@ -1086,14 +1054,7 @@ test.describe('native editor horizontal scrolling', () => {
   for (const caretIsVisible of [false, true]) {
     test(`resizing preserves the native editor when its caret is ${caretIsVisible ? 'visible' : 'offscreen'} after horizontal scrolling`, async ({ page }) => {
       await page.setViewportSize({ width: 360, height: 640 })
-      await page.goto(workspacePath('/settings/coding-agents/codex'))
-      await page.getByRole('button', { name: 'config.toml', exact: true }).click()
-      const raw = page.getByRole('textbox', { name: 'Native configuration', exact: true })
-      await raw.fill(`# ${'x'.repeat(220)}\nmodel_context_window = 200000\n`)
-      await expect(page.getByRole('button', { name: 'Save configuration', exact: true })).toBeEnabled()
-      await page.evaluate(async () => {
-        await document.fonts.ready
-      })
+      const raw = await openRawEditor(page, `# ${'x'.repeat(220)}`)
       const point = await raw.evaluate(async (control) => {
         const scrollport = control.closest('.page')!
         control.scrollLeft = 0
@@ -1147,32 +1108,25 @@ test.describe('native editor horizontal scrolling', () => {
 
 test('a focused Save button stays visible when compact actions wrap', async ({ page, workspace }) => {
   await page.setViewportSize({ width: 360, height: 100 })
-  await save(workspace, 'model_context_window = 200000\n')
-  await page.goto(workspacePath('/settings/coding-agents/codex'))
-  await page.getByLabel('Context window', { exact: true }).fill('1000000')
+  const context = await openContextSetting(page, workspace)
+  await context.fill('1000000')
   const button = page.getByRole('button', { name: 'Save configuration', exact: true })
   await expect(button).toBeEnabled()
   await button.focus()
   await expectUncovered(button)
 
-  await page.setViewportSize({ width: 260, height: 100 })
-  await expect.poll(() => button.evaluate(element => element.closest('.page') !== null)).toBe(true)
-  await expect(button).toBeFocused()
+  await resizeFocusedAction(button, { width: 260, height: 100 }, 'inline')
   await expectUncovered(button)
 })
 
 test('a focused setting stays visible when a detached action row wraps', async ({ page, workspace }) => {
   await page.setViewportSize({ width: 360, height: 400 })
-  await save(workspace, 'model_context_window = 200000\n')
-  await page.goto(workspacePath('/settings/coding-agents/codex'))
-  const field = page.getByLabel('Context window', { exact: true })
+  const field = await openContextSetting(page, workspace)
   await field.fill('1000000')
   const button = page.getByRole('button', { name: 'Save configuration', exact: true })
   await expect(button).toBeEnabled()
   await expect.poll(() => button.evaluate(element => element.closest('.page') === null)).toBe(true)
-  await page.evaluate(async () => {
-    await document.fonts.ready
-  })
+  await page.evaluate(() => document.fonts.ready)
   await field.focus()
   await field.evaluate((element) => {
     const scrollport = element.closest('.page')!
@@ -1254,9 +1208,8 @@ test.describe('detached configuration keyboard actions', () => {
   }
 
   test('PageDown scrolls after clicking status and saving', async ({ page, workspace }) => {
-    await save(workspace, 'model_context_window = 200000\n')
-    await page.goto(workspacePath('/settings/coding-agents/codex'))
-    await page.getByLabel('Context window', { exact: true }).fill('1000000')
+    const context = await openContextSetting(page, workspace)
+    await context.fill('1000000')
     const button = page.getByRole('button', { name: 'Save configuration', exact: true })
     const scrollport = page.getByRole('main').locator('.page')
     await expect(button).toBeEnabled()
@@ -1312,15 +1265,11 @@ isolatedWorkspaceTest('configuration navigation keeps the same scrollport mounte
 
 test('pressing the exposed part of a setting reset at the scroll edge activates it', async ({ page, workspace }) => {
   await page.setViewportSize({ width: 360, height: 640 })
-  await save(workspace, 'model_context_window = 200000\n')
-  await page.goto(workspacePath('/settings/coding-agents/codex'))
-  const field = page.getByLabel('Context window', { exact: true })
+  const field = await openContextSetting(page, workspace)
   const reset = field.locator('..').getByRole('button', { name: 'Use engine default', exact: true })
   await expect(reset).toBeEnabled()
   await expect(page.getByRole('button', { name: 'Save configuration', exact: true })).toBeVisible()
-  await page.evaluate(async () => {
-    await document.fonts.ready
-  })
+  await page.evaluate(() => document.fonts.ready)
   const point = await reset.evaluate(async (element) => {
     const scroller = element.closest('.page')!
     const before = element.getBoundingClientRect()
@@ -1352,9 +1301,8 @@ isolatedWorkspaceTest.describe('desktop configuration actions', () => {
       platform: { value: 'MacIntel' },
       vendor: { value: '' },
     }))
-    await save(workspace, 'model_context_window = 200000\n')
-    await page.goto(workspacePath('/settings/coding-agents/codex'))
-    await page.getByLabel('Context window', { exact: true }).fill('1000000')
+    const context = await openContextSetting(page, workspace)
+    await context.fill('1000000')
     const actions = page.locator('#coding-configuration-actions')
     const button = actions.getByRole('button', { name: 'Save configuration', exact: true })
     await expect(button).toBeEnabled()
@@ -1474,9 +1422,7 @@ isolatedWorkspaceTest.describe('touch configuration actions', () => {
   isolatedWorkspaceTest.skip(({ browserName }) => browserName !== 'chromium', 'Native swipe injection uses Chromium CDP.')
 
   isolatedWorkspaceTest('a touch can stop a flick or continue into a drag without activating an action', async ({ page, workspace }) => {
-    await save(workspace, 'model_context_window = 200000\n')
-    await page.goto(workspacePath('/settings/coding-agents/codex'))
-    const field = page.getByLabel('Context window', { exact: true })
+    const field = await openContextSetting(page, workspace)
     const actions = page.getByRole('main').getByRole('group', { name: 'Configuration actions', exact: true })
     const scroller = page.locator('.page')
     const scrollTop = () => scroller.evaluate(element => element.scrollTop)

@@ -1,6 +1,7 @@
 package build.cairn.app.ui
 
 import androidx.test.core.app.ApplicationProvider
+import build.cairn.app.initializeSynchronousWorkManager
 import org.junit.*
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -13,12 +14,7 @@ import org.robolectric.annotation.GraphicsMode
 class CairnAccountJourneyTest : CairnAccountCases() {
     @Before
     fun initializeWork() {
-        androidx.work.testing.WorkManagerTestInitHelper.initializeTestWorkManager(
-            ApplicationProvider.getApplicationContext(),
-            androidx.work.Configuration.Builder()
-                .setExecutor(androidx.work.testing.SynchronousExecutor())
-                .build(),
-        )
+        initializeSynchronousWorkManager(ApplicationProvider.getApplicationContext())
     }
 
     @After

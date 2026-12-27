@@ -200,14 +200,12 @@ it('resumes direct authorization and availability polls if the draft handoff fai
   }
 })
 
-it.each(['Private palette phrase', ''])('marks a keyboard conversation destination and waits for opaque transfer when it has text (%j)', async (text) => {
+function centralAccountSetup() {
   vi.resetModules()
   const location = new URL('https://cairn.test/installations/quiet-cedar/settings/account')
   vi.stubGlobal('window', { location })
   vi.stubGlobal('document', { getElementById: () => ({ getAttribute: (name: string) => name === 'data-beacon-subdomains' ? 'true' : null }) })
   const redirect = vi.fn()
-  const transfer = Promise.withResolvers<string>()
-  const handoff = vi.fn(() => transfer.promise)
   vi.doMock('../src/api', () => ({
     installationRoute: 'quiet-cedar',
     state: {
@@ -218,6 +216,13 @@ it.each(['Private palette phrase', ''])('marks a keyboard conversation destinati
     },
     redirect,
   }))
+  return redirect
+}
+
+it.each(['Private palette phrase', ''])('marks a keyboard conversation destination and waits for opaque transfer when it has text (%j)', async (text) => {
+  const redirect = centralAccountSetup()
+  const transfer = Promise.withResolvers<string>()
+  const handoff = vi.fn(() => transfer.promise)
   vi.doMock('../src/draft-transfer', () => ({ transferInstallationDrafts: handoff, transferParameter: 'cairn_draft_transfer' }))
 
   try {
@@ -246,20 +251,7 @@ it.each(['Private palette phrase', ''])('marks a keyboard conversation destinati
 })
 
 it('marks keyboard settings destinations leaving central Account without marking pointer clicks', async () => {
-  vi.resetModules()
-  const location = new URL('https://cairn.test/installations/quiet-cedar/settings/account')
-  vi.stubGlobal('window', { location })
-  vi.stubGlobal('document', { getElementById: () => ({ getAttribute: (name: string) => name === 'data-beacon-subdomains' ? 'true' : null }) })
-  vi.doMock('../src/api', () => ({
-    installationRoute: 'quiet-cedar',
-    state: {
-      authenticated: true,
-      ready: true,
-      accountId: 'account',
-      installationId: 'install',
-    },
-    redirect: vi.fn(),
-  }))
+  centralAccountSetup()
 
   try {
     const { workspaceNavigationTarget } = await import('../src/router')

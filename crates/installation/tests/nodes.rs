@@ -2,7 +2,6 @@ use common::McpFixture;
 use common::StoreAgentFixture;
 use common::attempt_fixture::*;
 use common::node_fixture::*;
-use common::run_fixture::DbRunFixture;
 use common::run_fixture::*;
 
 mod backend_migration;
@@ -63,6 +62,12 @@ struct Owner {
     host: String,
 }
 
+// Attempt insertion links to the conversation only when it already exists.
+enum InsertOrder {
+    RunFirst,
+    AttemptFirst,
+}
+
 impl Owner {
     async fn new() -> Self {
         Self::at(common::HOST.into()).await
@@ -91,6 +96,21 @@ impl Owner {
             root,
             session,
         }
+    }
+
+    async fn with_disk_usage(local_bytes: u64) -> (Self, tokio::task::JoinHandle<()>) {
+        let runner = Router::new().fallback(move || async move {
+            Json(json!({
+                "mode": "vm-image",
+                "availability": "available",
+                "localBytes": local_bytes,
+                "paused": false,
+                "waitingFor": null,
+            }))
+        });
+        let (runner_url, server) = common::serve_locally(runner).await;
+        let owner = Self::with_runner(common::HOST.into(), runner_url).await;
+        (owner, server)
     }
 
     fn root(&self) -> &Path {
@@ -142,24 +162,9 @@ impl Owner {
 
     /// Calls an owner endpoint.
     async fn send(&self, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
-        let body = if method == "PUT" {
-            common::node_fixture::configuration(&self.service, path, body)
-                .await
-                .unwrap()
-        } else {
-            body
-        };
-        let body = if matches!(method, "POST" | "PUT")
-            && (path == "/api/agents" || path.starts_with("/api/agents/"))
-            && body.get("settings").is_none()
-        {
-            let existing = (method == "PUT").then(|| path.trim_start_matches("/api/agents/"));
-            common::agent_fixture::agent_command(&self.service, body, existing)
-                .await
-                .unwrap()
-        } else {
-            body
-        };
+        let body = owner_request_body(&self.service, method, path, body)
+            .await
+            .unwrap();
         self.call(method, path, body, None).await
     }
 
@@ -196,6 +201,18 @@ impl Owner {
         .1
     }
 
+    async fn revoke_node(&self, node: &str) -> Value {
+        let (status, body) = self
+            .send(
+                "POST",
+                &format!("/api/nodes/{node}/revoke"),
+                json!({ "discardWorkingFiles": true }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body
+    }
+
     async fn put_attempt_fixture(&self, value: Value) {
         self.service.store.put_attempt_fixture(value).await.unwrap();
     }
@@ -213,14 +230,6 @@ impl Owner {
     }
 
     async fn put(&self, kind: &str, document: Value) {
-        if kind == "node-attempts" {
-            self.service
-                .store
-                .put_attempt_fixture(document)
-                .await
-                .unwrap();
-            return;
-        }
         if kind == "agents" {
             self.service
                 .store
@@ -240,8 +249,6 @@ impl Owner {
             self.service.store.agent_snapshot(id).await.unwrap()
         } else if kind == "nodes" {
             self.service.store.node_boundary(id).await.unwrap()
-        } else if kind == "chats" {
-            self.service.store.conversation_boundary(id).await.unwrap()
         } else {
             self.service.store.get(kind, id).await.unwrap()
         }
@@ -257,6 +264,33 @@ impl Owner {
 
     async fn set_checkpoint(&self, run: &str, checkpoint: Value) {
         common::set_checkpoint(&self.service.store, run, checkpoint).await;
+    }
+
+    async fn running_attempt(&self, node: &str, order: InsertOrder) -> (String, String) {
+        let (run, attempt) = (id(), id());
+        let mut record = run_record(&run, RunStatus::Running);
+        record["snapshot"] = json!({ "agent": { "id": MAIN_AGENT_ID } });
+        let placement = json!({
+            "id": attempt,
+            "runId": run,
+            "nodeId": node,
+            "released": false,
+        });
+
+        match order {
+            InsertOrder::RunFirst => {
+                self.add_run_fixture(&record).await;
+                self.put_attempt_fixture(placement).await;
+            }
+            InsertOrder::AttemptFirst => {
+                self.put_attempt_fixture(placement).await;
+                self.add_run_fixture(&record).await;
+            }
+        }
+
+        self.set_checkpoint(&run, json!({ "nodeId": node, "runnerId": attempt }))
+            .await;
+        (run, attempt)
     }
 
     /// Lets `token` authenticate as `node`.
@@ -279,6 +313,27 @@ impl Owner {
         self.authorize_node(node, token).await;
     }
 
+    async fn register_protected_node(&self, node: &str, token: &str, person: &str) {
+        self.register_node(node, token).await;
+        self.put_node_fixture(json!({
+            "id": node,
+            "revoked": false,
+            "accepting": true,
+            "capabilities": { "backend": "native" },
+            "nativeEnabled": true,
+            "nativeModeObserved": { "mode": "protected", "generation": null, "status": "applied" },
+            "nativeAccounts": [person],
+        }))
+        .await;
+
+        let authority = json!({ "observedAt": now(), "accounts": { person: {} } });
+        self.service
+            .store
+            .set("native-authority", authority, None)
+            .await
+            .unwrap();
+    }
+
     async fn grant_nodes(&self, agent: &str, nodes: Value) {
         self.put(
             "agents",
@@ -287,10 +342,52 @@ impl Owner {
         .await;
     }
 
+    fn spawn_connector(
+        &self,
+        identity: &Value,
+        manager_url: &str,
+        runner: &str,
+    ) -> tokio::process::Child {
+        let node_directory = self.root().join("node");
+        std::fs::create_dir(&node_directory).unwrap();
+        std::fs::write(
+            node_directory.join("identity.json"),
+            json!({
+                "master": manager_url,
+                "nodeId": identity["nodeId"],
+                "token": identity["token"],
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_cairn"))
+            .args(["node-connect", node_directory.to_str().unwrap()])
+            .env("DATA_DIR", &self.service.config.data_dir)
+            .env("RUNNER_URL", runner)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    }
+
     /// Serves the router on `listener` until the task is aborted.
     fn serve(&self, listener: tokio::net::TcpListener) -> tokio::task::JoinHandle<()> {
         common::serve(listener, self.app.clone())
     }
+}
+
+fn connector_controller() -> Router {
+    Router::new()
+        .route(
+            "/health",
+            axum::routing::get(async || Json(json!({ "runtimeId": "development" }))),
+        )
+        .route(
+            "/runs/{id}/lease",
+            axum::routing::post(async || Json(json!({}))),
+        )
 }
 
 fn bearer(token: &str) -> String {
@@ -488,14 +585,7 @@ async fn enrollment_is_single_use_and_revocation_removes_node_access() {
         .await;
     assert_eq!(status, StatusCode::OK);
     let node = identity["nodeId"].as_str().unwrap();
-    let (status, _) = owner
-        .send(
-            "POST",
-            &format!("/api/nodes/{node}/revoke"),
-            json!({ "discardWorkingFiles": true }),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK);
+    owner.revoke_node(node).await;
     assert_eq!(
         owner
             .call("POST", HEARTBEAT, json!({}), Some(token))
@@ -744,17 +834,7 @@ async fn direct_node_channel_accepts_private_proxy_hosts_and_keeps_credentials_r
         }
 
         let node = identity["nodeId"].as_str().unwrap();
-        assert_eq!(
-            owner
-                .send(
-                    "POST",
-                    &format!("/api/nodes/{node}/revoke"),
-                    json!({ "discardWorkingFiles": true })
-                )
-                .await
-                .0,
-            StatusCode::OK
-        );
+        owner.revoke_node(node).await;
         assert_eq!(
             client
                 .post(format!("{base}{HEARTBEAT}"))
@@ -1085,17 +1165,27 @@ async fn node_credentials_cannot_administer_nodes_and_owner_sessions_cannot_impe
         common::send(&owner.app, request).await.status(),
         StatusCode::UNAUTHORIZED
     );
-    assert_eq!(
-        owner.call("POST", HEARTBEAT, json!({}), None).await.0,
-        StatusCode::UNAUTHORIZED
-    );
-    assert_eq!(
-        owner
-            .call("POST", HEARTBEAT, json!({}), Some("not-a-node-token"))
-            .await
-            .0,
-        StatusCode::UNAUTHORIZED
-    );
+    for token in [None, Some("not-a-node-token")] {
+        assert_eq!(
+            owner.call("POST", HEARTBEAT, json!({}), token).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+
+        let mut request = owner.session.authorize(owner.request("POST", HEARTBEAT));
+        if let Some(token) = token {
+            request = request.header("authorization", bearer(token));
+        }
+        let request = request
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({ "runtimeId": "development" }).to_string(),
+            ))
+            .unwrap();
+        assert_eq!(
+            common::send(&owner.app, request).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
 }
 
 #[tokio::test]
@@ -1120,14 +1210,7 @@ async fn revocation_clears_agent_preferences(wildcard: bool) {
     let grant = json!({ "name": "Main", "access": { "nodes": selection }, "nodePriorities": [node, LOCAL_NODE_ID] });
     assert_eq!(owner.send("PUT", &main, grant).await.0, StatusCode::OK);
     let before = owner.service.agent_snapshot(MAIN_AGENT_ID).await.unwrap()["revision"].clone();
-    let (status, _) = owner
-        .send(
-            "POST",
-            &format!("/api/nodes/{node}/revoke"),
-            json!({ "discardWorkingFiles": true }),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK);
+    owner.revoke_node(node).await;
     let (_, agents) = owner.get("/api/agents").await;
     let mut main_agent = find_by_id(&agents, MAIN_AGENT_ID);
     assert_eq!(
@@ -1247,14 +1330,7 @@ async fn revoking_a_replaced_node_can_release_its_conversation_placements() {
     }
 
     // A plain revocation keeps explicit placements: the owner chose to wait for that machine.
-    let (status, value) = owner
-        .send(
-            "POST",
-            &format!("/api/nodes/{plain}/revoke"),
-            json!({ "discardWorkingFiles": true }),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{value}");
+    let value = owner.revoke_node(&plain).await;
     assert_eq!(value["releasedPlacements"], 0);
     assert_eq!(owner.run(&kept).await["pinnedNodeId"], plain.as_str());
 
@@ -1316,21 +1392,7 @@ async fn workspace_seed_omits_projects_only_for_an_explicit_vm_resume() {
         ),
         ("firecracker", true, json!({"kind":"initial"}), true),
     ] {
-        let (run, attempt) = (id(), id());
-        let mut record = run_record(&run, RunStatus::Running);
-        record["snapshot"] = json!({"agent":{"id":MAIN_AGENT_ID}});
-        owner.add_run_fixture(&record).await;
-        owner
-            .put_attempt_fixture(json!({
-                "id": attempt,
-                "runId": run,
-                "nodeId": node,
-                "released": false,
-            }))
-            .await;
-        owner
-            .set_checkpoint(&run, json!({"nodeId":node,"runnerId":attempt}))
-            .await;
+        let (run, attempt) = owner.running_attempt(node, InsertOrder::RunFirst).await;
         let data = &owner.service.config.data_dir;
         let root = data.join("runs").join(&run);
         for directory in ["workspace/project", "home/.config/cairn", "chat-input"] {
@@ -1406,22 +1468,7 @@ async fn a_node_refusing_archives_receives_the_pinned_project_expanded_on_demand
     let owner = Owner::new().await;
     common::managed_codex_home(&owner.service.config.home);
     let (node, token, run, attempt) = (id(), auth::token(), id(), id());
-    owner.register_node(&node, &token).await;
-    owner
-        .put_node_fixture(json!({
-            "id": node, "revoked": false, "accepting": true,
-            "capabilities": { "backend": "native" }, "nativeEnabled": true,
-            "nativeModeObserved": { "mode": "protected", "generation": null, "status": "applied" },
-            "nativeAccounts": ["person"],
-        }))
-        .await;
-    let authority = json!({ "observedAt": now(), "accounts": { "person": {} } });
-    owner
-        .service
-        .store
-        .set("native-authority", authority, None)
-        .await
-        .unwrap();
+    owner.register_protected_node(&node, &token, "person").await;
 
     let source = owner.service.config.workspace_roots[0].join("pinned-source");
     std::fs::create_dir_all(&source).unwrap();
@@ -1570,25 +1617,7 @@ async fn assert_native_project_archive_handshake(workspace_directory: &str) {
     let owner = Owner::new().await;
     let (node, token, person, project, run, attempt) =
         (id(), auth::token(), id(), id(), id(), id());
-    owner.register_node(&node, &token).await;
-    owner
-        .put_node_fixture(json!({
-            "id": node, "revoked": false, "accepting": true,
-            "capabilities": { "backend": "native" }, "nativeEnabled": true,
-            "nativeModeObserved": { "mode": "protected", "generation": null, "status": "applied" },
-            "nativeAccounts": [person],
-        }))
-        .await;
-    owner
-        .service
-        .store
-        .set(
-            "native-authority",
-            json!({ "observedAt": now(), "accounts": { person.clone(): {} } }),
-            None,
-        )
-        .await
-        .unwrap();
+    owner.register_protected_node(&node, &token, &person).await;
     let root = owner.service.config.data_dir.join("runs").join(&run);
     let project_root = root.join(workspace_directory);
     let project_path = project_root.join(&project);
@@ -1737,21 +1766,7 @@ async fn node_preparations_isolate_conversations_and_coalesce_duplicate_attempts
     let data = &owner.service.config.data_dir;
     let mut attempts = Vec::new();
     for _ in 0..2 {
-        let (run, attempt) = (id(), id());
-        let mut record = run_record(&run, RunStatus::Running);
-        record["snapshot"] = json!({"agent":{"id":MAIN_AGENT_ID}});
-        owner.add_run_fixture(&record).await;
-        owner
-            .put_attempt_fixture(json!({
-                "id": attempt,
-                "runId": run,
-                "nodeId": node,
-                "released": false,
-            }))
-            .await;
-        owner
-            .set_checkpoint(&run, json!({"nodeId":node,"runnerId":attempt}))
-            .await;
+        let (run, attempt) = owner.running_attempt(node, InsertOrder::RunFirst).await;
         let root = data.join("runs").join(&run);
         std::fs::create_dir_all(root.join("workspace/project")).unwrap();
         std::fs::create_dir_all(root.join("home")).unwrap();
@@ -1817,35 +1832,8 @@ async fn node_preparations_isolate_conversations_and_coalesce_duplicate_attempts
         }
     }));
     let (manager_url, manager) = common::serve_locally(app).await;
-    let controller = Router::new()
-        .route(
-            "/health",
-            axum::routing::get(async || Json(json!({ "runtimeId": "development" }))),
-        )
-        .route(
-            "/runs/{id}/lease",
-            axum::routing::post(async || Json(json!({}))),
-        );
-    let (runner, runner_server) = common::serve_locally(controller).await;
-    let node_directory = owner.root().join("node");
-    std::fs::create_dir(&node_directory).unwrap();
-    std::fs::write(
-        node_directory.join("identity.json"),
-        json!({
-            "master":manager_url,"nodeId":node,"token":identity["token"],
-        })
-        .to_string(),
-    )
-    .unwrap();
-    let mut connector = tokio::process::Command::new(env!("CARGO_BIN_EXE_cairn"))
-        .args(["node-connect", node_directory.to_str().unwrap()])
-        .env("DATA_DIR", data)
-        .env("RUNNER_URL", runner)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
+    let (runner, runner_server) = common::serve_locally(connector_controller()).await;
+    let mut connector = owner.spawn_connector(&identity, &manager_url, &runner);
     let prepare = |attempt: String| {
         let transport = owner.service.node_transport.clone();
         let node = node.to_owned();
@@ -1899,21 +1887,9 @@ async fn prepared_node_disks_preserve_the_local_owner() {
         .enroll("VPN node", &capabilities(true, 4, 8192, 65536))
         .await;
     let node_id = identity["nodeId"].as_str().unwrap();
-    let (run, attempt) = (id(), id());
     owner.grant_nodes(MAIN_AGENT_ID, json!([node_id])).await;
-    owner
-        .put_attempt_fixture(json!({
-            "id": attempt,
-            "runId": run,
-            "nodeId": node_id,
-            "released": false,
-        }))
-        .await;
-    let mut record = run_record(&run, RunStatus::Running);
-    record["snapshot"] = json!({ "agent": { "id": MAIN_AGENT_ID } });
-    owner.add_run_fixture(&record).await;
-    owner
-        .set_checkpoint(&run, json!({ "nodeId": node_id, "runnerId": attempt }))
+    let (run, attempt) = owner
+        .running_attempt(node_id, InsertOrder::AttemptFirst)
         .await;
     let data = &owner.service.config.data_dir;
     std::fs::create_dir_all(data.join("runs").join(&run)).unwrap();
@@ -1935,51 +1911,22 @@ async fn prepared_node_disks_preserve_the_local_owner() {
 
     // The controller consumes the prepared plan through its existing start
     // contract; this fixture returns the disk configuration it would mount.
-    let controller = Router::new()
-        .route(
-            "/health",
-            axum::routing::get(async || Json(json!({ "runtimeId": "development" }))),
-        )
-        .route(
-            "/runs/{id}/lease",
-            axum::routing::post(async || Json(json!({}))),
-        )
-        .route(
-            "/runs/{id}",
-            axum::routing::post(move || {
-                let plan_path = plan_path.clone();
-                async move {
-                    let plan: Value =
-                        serde_json::from_slice(&tokio::fs::read(plan_path).await.unwrap()).unwrap();
-                    Json(plan["storage"].clone())
-                }
-            }),
-        );
+    let controller = connector_controller().route(
+        "/runs/{id}",
+        axum::routing::post(move || {
+            let plan_path = plan_path.clone();
+            async move {
+                let plan: Value =
+                    serde_json::from_slice(&tokio::fs::read(plan_path).await.unwrap()).unwrap();
+                Json(plan["storage"].clone())
+            }
+        }),
+    );
     let (runner, runner_server) = common::serve_locally(controller).await;
     let (listener, address) = common::bind().await;
     let manager_url = format!("http://{address}/");
     let manager = owner.serve(listener);
-    let node_directory = owner.root().join("node");
-    std::fs::create_dir(&node_directory).unwrap();
-    std::fs::write(
-        node_directory.join("identity.json"),
-        json!({
-            "master": manager_url,
-            "nodeId": node_id,
-            "token": identity["token"],
-        })
-        .to_string(),
-    )
-    .unwrap();
-    let mut connector = tokio::process::Command::new(env!("CARGO_BIN_EXE_cairn"))
-        .args(["node-connect", node_directory.to_str().unwrap()])
-        .env("DATA_DIR", data)
-        .env("RUNNER_URL", runner)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
+    let mut connector = owner.spawn_connector(&identity, &manager_url, &runner);
     let prepared = tokio::time::timeout(
         Duration::from_secs(10),
         owner.service.node_transport.request(
@@ -2483,8 +2430,6 @@ async fn runtime_settings_remove_publication_controls_and_preserve_the_last_good
     let owner = Owner::new().await;
     let (status, initial) = owner.get(NODE_SETTINGS).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(initial.get("destination").is_none());
-    assert!(initial.get("retention").is_none());
     assert_eq!(
         initial,
         json!({ "disconnectTimeoutSeconds": 60, "shutdownTimeoutSeconds": 300 })
@@ -2684,19 +2629,11 @@ async fn native_auth_relays_refresh_all_providers_and_stop_after_grant_revocatio
     ] {
         let (listener, address) = common::bind().await;
         let owner = Owner::at(address.to_string()).await;
-        let (node, attempt, run, token) = (id(), id(), id(), auth::token());
+        let (node, token) = (id(), auth::token());
         owner.register_node(&node, &token).await;
         owner.grant_nodes(MAIN_AGENT_ID, json!([node])).await;
-        owner
-            .put_attempt_fixture(
-                json!({ "id": attempt, "runId": run, "nodeId": node, "released": false }),
-            )
-            .await;
-        let mut record = run_record(&run, RunStatus::Running);
-        record["snapshot"] = json!({ "agent": { "id": MAIN_AGENT_ID } });
-        owner.add_run_fixture(&record).await;
-        owner
-            .set_checkpoint(&run, json!({ "nodeId": node, "runnerId": attempt }))
+        let (run, attempt) = owner
+            .running_attempt(&node, InsertOrder::AttemptFirst)
             .await;
         let plans = owner.service.config.data_dir.join("runner-plans");
         std::fs::create_dir_all(&plans).unwrap();
@@ -2780,8 +2717,13 @@ async fn mcp_through(
         .send()
         .await
         .unwrap();
-    let status = response.status().as_u16();
-    (status, response.json().await.unwrap_or(Value::Null))
+    let status = response.status();
+    let body = if status.is_success() {
+        response.json().await.expect("expected JSON from MCP")
+    } else {
+        response.json().await.unwrap_or(Value::Null)
+    };
+    (status.as_u16(), body)
 }
 
 #[tokio::test]
@@ -3047,6 +2989,10 @@ async fn remote_vm_agents_reach_workspace_tools_only_through_their_node_session(
     assert_eq!(status, 200, "{called}");
     assert!(called["error"].is_null(), "{called}");
     assert_ne!(called["result"]["isError"], true, "{called}");
+    assert_eq!(
+        called["result"]["structuredContent"]["nodes"][0]["id"], node,
+        "{called}"
+    );
     let echo = json!({ "name": "echo", "arguments": {} });
     let gateway = format!("/mcp-gateway/{connection}");
     let (status, proxied) = mcp_through(&socket, &gateway, run_token, "tools/call", echo).await;
@@ -3091,17 +3037,7 @@ async fn remote_vm_agents_reach_workspace_tools_only_through_their_node_session(
 async fn retained_completed_disk_monitor_discovers_late_writes() {
     use cairn_installation::nodes::storage;
 
-    let runner = Router::new().fallback(|| async {
-        Json(json!({
-            "mode": "vm-image",
-            "availability": "available",
-            "localBytes": 114688,
-            "paused": false,
-            "waitingFor": null,
-        }))
-    });
-    let (runner_url, server) = common::serve_locally(runner).await;
-    let owner = Owner::with_runner(common::HOST.into(), runner_url).await;
+    let (owner, server) = Owner::with_disk_usage(114688).await;
     let run = id();
     let mut record = run_record(&run, RunStatus::Succeeded);
     record["nodeId"] = LOCAL_NODE_ID.into();
@@ -3128,17 +3064,7 @@ async fn retained_completed_disk_monitor_discovers_late_writes() {
 async fn completed_run_storage_refresh_replaces_stale_local_usage() {
     use cairn_installation::nodes::storage;
 
-    let runner = Router::new().fallback(|| async {
-        Json(json!({
-            "mode": "vm-image",
-            "availability": "available",
-            "localBytes": 4096,
-            "paused": false,
-            "waitingFor": null,
-        }))
-    });
-    let (runner_url, server) = common::serve_locally(runner).await;
-    let owner = Owner::with_runner(common::HOST.into(), runner_url).await;
+    let (owner, server) = Owner::with_disk_usage(4096).await;
     let run = id();
     let volume = format!("{run}:{LOCAL_NODE_ID}");
     let mut record = run_record(&run, RunStatus::Succeeded);
@@ -3163,7 +3089,7 @@ async fn completed_run_storage_refresh_replaces_stale_local_usage() {
     owner
         .service
         .store
-        .update_run_boundary_fixture(
+        .change_run_fixture(
             &run,
             json!({ "nodeId": id(), "storage": { "localBytes": 42 } }),
         )
@@ -3514,13 +3440,13 @@ async fn stale_disk_sweep_waits_for_online_node_and_protects_active_and_uncertai
         owner.put("node-volumes", volume).await;
     }
     owner
-        .put(
-            "node-attempts",
-            json!({
-                "id": id(), "runId": active, "nodeId": node,
-                "released": false, "leaseExpiresAt": 1,
-            }),
-        )
+        .put_attempt_fixture(json!({
+            "id": id(),
+            "runId": active,
+            "nodeId": node,
+            "released": false,
+            "leaseExpiresAt": 1,
+        }))
         .await;
     owner
         .put("environment-expirations", json!({ "id": pending }))
@@ -3844,18 +3770,9 @@ async fn stale_node_disks_are_reported_and_freed_on_request() {
             .add_run_fixture(&run_record(run, RunStatus::Succeeded))
             .await;
         owner.set_checkpoint(run, json!({ "nodeId": node })).await;
-        owner
-            .put(
-                "node-volumes",
-                json!({
-                    "id": format!("{run}:{LOCAL_NODE_ID}"),
-                    "runId": run,
-                    "nodeId": LOCAL_NODE_ID,
-                    "materialized": true,
-                    "diskMiB": total,
-                }),
-            )
-            .await;
+        let mut volume = old_volume(run, LOCAL_NODE_ID);
+        volume["diskMiB"] = total.into();
+        owner.put("node-volumes", volume).await;
     }
     let stale_disks =
         async || find_by_id(&owner.get("/api/nodes").await.1, LOCAL_NODE_ID)["staleDisks"].clone();
@@ -3881,7 +3798,6 @@ async fn stale_node_disks_are_reported_and_freed_on_request() {
     assert_eq!(stale_disks().await, json!({ "count": 0, "diskMiB": 0 }));
 }
 
-/// A running isolated conversation placed on `node`.
 #[tokio::test]
 async fn slot_shortage_reports_free_slots_and_check_reserves_nothing() {
     let owner = Owner::new().await;

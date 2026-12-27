@@ -75,28 +75,25 @@ function mergeContributions(
 
     // Removing a contribution is an explicit revocation. Do not let a concurrent
     // edit to its roots restore it during rebase.
-    if (baseItem && (!mineItem || !theirsItem))
+    if (!mineItem || !theirsItem)
       return []
 
     const identity = (resource: PluginResourceRef) => `${resource.resourceType}:${resource.id}`
-    const template = mineItem || theirsItem || baseItem
-    if (!template)
-      return []
-    const merged = mergeSet(baseItem?.resources ?? [], mineItem?.resources ?? [], theirsItem?.resources ?? [], identity)
+    const merged = mergeSet(baseItem?.resources ?? [], mineItem.resources, theirsItem.resources, identity)
     const mergedTypes = new Set(merged.map(root => root.resourceType))
-    const remoteTypes = new Set(theirsItem?.resources.map(root => root.resourceType))
+    const remoteTypes = new Set(theirsItem.resources.map(root => root.resourceType))
     // Each missing type is unrestricted, even when another type still has roots.
     // Keep the local restriction if both sides retained it but their removals
     // eliminated its final root. Other types still merge independently.
-    const retained = mineItem?.resources.filter(root => remoteTypes.has(root.resourceType) && !mergedTypes.has(root.resourceType)) ?? []
+    const retained = mineItem.resources.filter(root => remoteTypes.has(root.resourceType) && !mergedTypes.has(root.resourceType))
     const resources = [...merged, ...retained].sort((a, b) => {
       const left = identity(a)
       const right = identity(b)
       return left < right ? -1 : left > right ? 1 : 0
     })
     if (resources.length > MAX_PLUGIN_RESOURCE_ROOTS_PER_CONTRIBUTION)
-      return mineItem ? [mineItem] : theirsItem ? [theirsItem] : []
-    return [{ ...template, resources }]
+      return [mineItem]
+    return [{ ...mineItem, resources }]
   })
 }
 
@@ -149,12 +146,7 @@ function mergeCredentialSuppliers(
   return packages.flatMap((packageId) => {
     const baseSupplier = supplierFor(base, packageId)
     const mineSupplier = supplierFor(mine, packageId)
-    const theirsSupplier = supplierFor(theirs, packageId)
-    const supplier = mineSupplier === baseSupplier
-      ? theirsSupplier
-      : theirsSupplier === baseSupplier || mineSupplier === theirsSupplier
-        ? mineSupplier
-        : mineSupplier
+    const supplier = mineSupplier === baseSupplier ? supplierFor(theirs, packageId) : mineSupplier
     return supplier ? [supplier] : []
   })
 }
@@ -246,20 +238,7 @@ export function staleResourceRestrictions(resources: PluginResourceRef[], select
 }
 
 function hasNonRustWhitespace(value: string): boolean {
-  return [...value].some((character) => {
-    const codePoint = character.codePointAt(0)!
-    return !(codePoint >= 0x09 && codePoint <= 0x0D)
-      && codePoint !== 0x20
-      && codePoint !== 0x85
-      && codePoint !== 0xA0
-      && codePoint !== 0x1680
-      && !(codePoint >= 0x2000 && codePoint <= 0x200A)
-      && codePoint !== 0x2028
-      && codePoint !== 0x2029
-      && codePoint !== 0x202F
-      && codePoint !== 0x205F
-      && codePoint !== 0x3000
-  })
+  return /\P{White_Space}/u.test(value)
 }
 
 export function contributions(manifest: PluginManifest): Contribution[] {
@@ -400,13 +379,11 @@ export function grantKey(draft: GrantDraft): string {
   })
 }
 
-export function grantDescription(draft: GrantDraft, instance: string): string {
-  const grant = draft.grants.find(item => item.instanceId === instance)
-  if (!grant)
-    return 'No access'
-  if (grant.access.type === 'full')
-    return 'Full access, including future contributions'
-  return grant.access.contributions.map(item => `${item.kind}${item.name ? ` ${item.name}` : ''}: ${item.resources.length ? item.resources.map(resource => `${resource.resourceType} ${resource.id} and descendants`).join(', ') : 'unrestricted'}`).join('; ')
+export function changedGrantInstances(previous: GrantDraft, current: GrantDraft): string[] {
+  const saved = new Map(previous.grants.map(item => [item.instanceId, item]))
+  const edited = new Map(current.grants.map(item => [item.instanceId, item]))
+  return [...new Set([...saved.keys(), ...edited.keys()])]
+    .filter(instance => grantValueKey(saved.get(instance)) !== grantValueKey(edited.get(instance)))
 }
 
 export function removeGrant(draft: GrantDraft, instance: string): GrantDraft {

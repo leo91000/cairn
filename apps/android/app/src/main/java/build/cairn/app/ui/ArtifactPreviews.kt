@@ -88,7 +88,6 @@ internal fun parseDelimited(source: String, delimiter: Char, limit: Int = 200): 
             rows.add(row)
             rowStarted = false
             row = mutableListOf()
-            cell.clear()
             if (rows.size >= rowLimit) {
                 rowsTruncated = index + 1 < text.length
                 break

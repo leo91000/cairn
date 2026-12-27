@@ -49,6 +49,7 @@ internal fun RuleDetailPanel(
     edit: (String) -> Unit,
     openConversation: (String) -> Unit,
     creator: String,
+    refreshError: String,
     /** Absent where the rule sits beside the list. */
     back: (() -> Unit)?,
 ) {
@@ -153,6 +154,8 @@ internal fun RuleDetailPanel(
         }
         if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
         RuleBody(scroll) {
+            if (refreshError.isNotEmpty())
+                Text(refreshError, color = MaterialTheme.colorScheme.error)
             blocks.forEach { block ->
                 RuleBlockNotice(block) {
                     if (block.text("kind") == "budgetExhausted" && rule.allowed("liftBudget"))
@@ -548,7 +551,8 @@ internal fun RuleHistoryPanel(
     var cursor by remember(ruleId) { mutableStateOf<String?>(null) }
     var paged by remember(ruleId) { mutableStateOf(false) }
     var loading by remember(ruleId) { mutableStateOf(false) }
-    var expanded by rememberSaveable(ruleId) { mutableStateOf("") }
+    // Only keep the expansion while the page containing its row is in memory.
+    var expanded by remember(ruleId) { mutableStateOf("") }
     var detail by remember(ruleId) { mutableStateOf<JsonObject?>(null) }
     var error by remember { mutableStateOf("") }
     val scope = rememberCoroutineScope()

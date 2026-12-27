@@ -2,7 +2,6 @@
 //! vault, usage from `account/rateLimits/read`, and banked resets redeemed at 2% remaining.
 use super::{
     Account, AccountState, Driver, Lease, Login, broker, lenient, remove_directory, remove_file,
-    save,
     usage::{self, Resets, Usage},
 };
 use crate::platform::os::unix::fs::PermissionsExt;
@@ -99,13 +98,9 @@ fn auth_input(value: Value) -> Result<Value> {
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RateLimits {
-    #[serde(default)]
     rate_limits: Option<Bucket>,
-    #[serde(default)]
     rate_limits_by_limit_id: Option<BTreeMap<String, Bucket>>,
-    #[serde(default)]
     ordinary_usage_allowed: Option<Value>,
-    #[serde(default)]
     rate_limit_reset_credits: Option<Value>,
     #[serde(default, deserialize_with = "lenient::string")]
     account_id: String,
@@ -124,16 +119,13 @@ struct Bucket {
     rate_limit_reached_type: String,
     #[serde(default, deserialize_with = "lenient::flag")]
     spend_control_reached: bool,
-    #[serde(default)]
     primary: Option<RawWindow>,
-    #[serde(default)]
     secondary: Option<RawWindow>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawWindow {
-    #[serde(default)]
     used_percent: Option<serde_json::Number>,
     #[serde(default, deserialize_with = "lenient::integer")]
     window_duration_mins: Option<i64>,
@@ -506,7 +498,7 @@ async fn read_usage(
     let redemption = reset(s, &account, model, rpc, &tokens).await?;
     let mut account = s.accounts.account(s, id).await?;
     redemption.apply(&mut account, checked_at);
-    save(s, &account).await
+    s.store.save_coding_account(&account).await
 }
 
 /// A banked reset request, persisted until its outcome is known.
@@ -619,6 +611,41 @@ fn a_codex_refresh_in_flight_cannot_lift_a_newer_quota_refusal() {
     }
 }
 
+#[tokio::test]
+async fn fast_polling_includes_low_capacity_on_a_later_active_model() {
+    let fixture = broker::tests::Fixture::new(Provider::Codex).await;
+    let s = &fixture.service;
+    let mut account = s
+        .accounts
+        .account(s, &fixture.lease.account_id)
+        .await
+        .unwrap();
+    let limits = RateLimits::parse(json!({
+        "rateLimits": { "primary": { "usedPercent": 20 } },
+        "rateLimitsByLimitId": {
+            "fixture-fast": { "primary": { "usedPercent": 50 } },
+            "limited": { "primary": { "usedPercent": 91 } },
+        },
+        "rateLimitResetCredits": { "availableCount": 1 },
+    }))
+    .unwrap();
+    account.usage = Some(limits.usage(now()));
+    assert!(!Codex.due(s, &account, now() - 15_000).await.unwrap());
+
+    let second = Lease {
+        run_id: format!("{}-second", fixture.lease.run_id),
+        model: "limited".into(),
+        ..fixture.lease.clone()
+    };
+    s.store
+        .transaction(move |db| db.reserve_account_lease(&second))
+        .await
+        .unwrap();
+    assert!(Codex.due(s, &account, now() - 15_000).await.unwrap());
+    account.enabled = false;
+    assert!(!Codex.due(s, &account, now() - 15_000).await.unwrap());
+}
+
 fn restored(usage: &Usage, model: &str) -> bool {
     !usage.blocked(model) && usage.remaining(model).unwrap_or(0.) > RESET_AT
 }
@@ -681,8 +708,7 @@ async fn settle(
     attempt: &ResetAttempt,
     current: &Usage,
 ) -> Result<Option<Redemption>> {
-    let restored = restored(current, &attempt.model);
-    if account.exhausted.is_none() && restored {
+    if restored(current, &attempt.model) && (account.exhausted.is_none() || attempt.confirmed) {
         s.store.delete(key).await?;
         return Ok(Some(Redemption::new(
             current.clone(),
@@ -693,11 +719,7 @@ async fn settle(
     if !attempt.confirmed {
         return Ok(None);
     }
-    if !restored {
-        return Ok(Some(Redemption::new(current.clone(), RESET_PENDING, false)));
-    }
-    s.store.delete(key).await?;
-    Ok(Some(Redemption::new(current.clone(), "", true)))
+    Ok(Some(Redemption::new(current.clone(), RESET_PENDING, false)))
 }
 
 /// A new request for the usable credit that expires first.
@@ -866,10 +888,7 @@ impl Driver for Codex {
         let verified = self.refresh(s, id, &[]).await;
         if verified.is_err() {
             // Keep the previous working credentials when the new sign-in cannot be verified.
-            match previous {
-                Some(previous) => replace_credentials(s, id, Some(&previous)).await?,
-                None => replace_credentials(s, id, None).await?,
-            }
+            replace_credentials(s, id, previous.as_ref()).await?;
         }
         verified
     }
@@ -900,20 +919,14 @@ impl Driver for Codex {
     }
 
     async fn due(&self, s: &Service, account: &Account, attempted: i64) -> Result<bool> {
-        let model = s
-            .accounts
-            .active(s, &account.id)
-            .await?
-            .first()
-            .map_or_else(
-                || account.exhausted_model("").to_owned(),
-                |l| l.model.clone(),
-            );
+        let active = s.accounts.active(s, &account.id).await?;
         let pending = s.store.kv(&reset_key(&account.id)).await?.is_some();
         let usage = account.usage();
+        let low = |model: &str| usage.remaining(model).is_some_and(|n| n <= super::LOW);
         let attention = account.exhausted.is_some()
             || pending
-            || usage.remaining(&model).is_some_and(|n| n <= super::LOW);
+            || low("")
+            || active.iter().any(|lease| low(&lease.model));
         let redeemable = pending || usage.available_resets() > 0;
         // Poll quickly near exhaustion while a banked reset can restore capacity.
         let interval = if account.enabled && attention && redeemable {

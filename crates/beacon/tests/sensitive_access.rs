@@ -22,17 +22,8 @@ async fn removing_members_requires_proof_and_preserves_access_on_refusal() {
         .json(&json!({ "email": "member@example.test" }))
         .response_json()
         .await;
-    app.authenticated(
-        &member_cookie,
-        &member_session,
-        Method::POST,
-        &format!(
-            "/api/account/invitations/{}/accept",
-            invitation["id"].as_str().unwrap()
-        ),
-    )
-    .expect_status(StatusCode::NO_CONTENT)
-    .await;
+    app.accept_browser_invitation(&member_cookie, &member_session, &invitation)
+        .await;
     let member = member_session["account"]["id"].as_str().unwrap();
     let route = format!("/api/installations/{id}/sharing/members/{member}");
     let mut stream = app
@@ -72,9 +63,7 @@ async fn removing_members_requires_proof_and_preserves_access_on_refusal() {
     .expect_status(StatusCode::OK)
     .await;
 
-    query("UPDATE account_rate_limits SET resets_at = now() - interval '1 second' WHERE key LIKE 'email:%'")
-        .execute(&app.pool).await.unwrap();
-    let (confirmed_cookie, confirmed_session) = login(app, "relay-owner@example.test").await;
+    let (confirmed_cookie, confirmed_session) = relay.fresh_owner_session().await;
     app.authenticated(
         &confirmed_cookie,
         &confirmed_session,
@@ -124,9 +113,7 @@ async fn personal_tokens_require_proof_in_the_calling_session() {
         .await;
     assert_eq!(grants, json!([]));
 
-    query("UPDATE account_rate_limits SET resets_at = now() - interval '1 second' WHERE key LIKE 'email:%'")
-        .execute(&app.pool).await.unwrap();
-    let (confirmed_cookie, confirmed_session) = login(app, "relay-owner@example.test").await;
+    let (confirmed_cookie, confirmed_session) = relay.fresh_owner_session().await;
     create(&relay.cookie, &relay.session)
         .expect_status(StatusCode::FORBIDDEN)
         .await;
@@ -156,9 +143,7 @@ async fn revoking_other_sessions_requires_proof_but_self_logout_does_not() {
     let relay = RelayedInstallation::new(axum::Router::new()).await;
     let app = &relay.app;
     let id = relay.session["installations"][0]["id"].as_str().unwrap();
-    query("UPDATE account_rate_limits SET resets_at = now() - interval '1 second' WHERE key LIKE 'email:%'")
-        .execute(&app.pool).await.unwrap();
-    let (other_cookie, other_session) = login(app, "relay-owner@example.test").await;
+    let (other_cookie, other_session) = relay.fresh_owner_session().await;
     let sessions: Value = relay
         .owner_request(Method::GET, "/api/account/sessions")
         .response_json()
@@ -218,9 +203,7 @@ async fn revoking_other_sessions_requires_proof_but_self_logout_does_not() {
     .expect_status(StatusCode::OK)
     .await;
 
-    query("UPDATE account_rate_limits SET resets_at = now() - interval '1 second' WHERE key LIKE 'email:%'")
-        .execute(&app.pool).await.unwrap();
-    let (confirmed_cookie, confirmed_session) = login(app, "relay-owner@example.test").await;
+    let (confirmed_cookie, confirmed_session) = relay.fresh_owner_session().await;
     app.authenticated(
         &confirmed_cookie,
         &confirmed_session,
@@ -240,19 +223,15 @@ async fn revoking_other_sessions_requires_proof_but_self_logout_does_not() {
     relay.close().await;
 }
 
-#[tokio::test]
-async fn mcp_consent_requires_proof_for_approval_but_not_denial() {
+async fn register_mcp_client(app: &common::Fixture, name: &str) -> (Value, String) {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     use sha2::{Digest, Sha256};
 
-    let relay = RelayedInstallation::new(axum::Router::new()).await;
-    let app = &relay.app;
-    let id = relay.session["installations"][0]["id"].as_str().unwrap();
     let client: Value = app
         .client
         .post(format!("{}/oauth/register", app.url))
         .json(&json!({
-            "client_name": "Confirmed client",
+            "client_name": name,
             "redirect_uris": ["http://localhost:9999/callback"],
         }))
         .response_json()
@@ -266,8 +245,44 @@ async fn mcp_consent_requires_proof_for_approval_but_not_denial() {
         "code_challenge": URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes())),
         "resource": format!("{}/mcp", app.url),
         "scope": "read",
-        "state": "preserved-state",
     });
+    (parameters, verifier)
+}
+
+fn approval_code(approval: &Value) -> String {
+    let redirect = url::Url::parse(approval["redirect"].as_str().unwrap()).unwrap();
+    redirect
+        .query_pairs()
+        .find(|(key, _)| key == "code")
+        .unwrap()
+        .1
+        .into_owned()
+}
+
+fn token_exchange(
+    app: &common::Fixture,
+    parameters: &Value,
+    verifier: &str,
+    code: &str,
+) -> reqwest::RequestBuilder {
+    app.client.post(format!("{}/oauth/token", app.url)).form(&[
+        ("grant_type", "authorization_code"),
+        ("client_id", parameters["client_id"].as_str().unwrap()),
+        ("redirect_uri", parameters["redirect_uri"].as_str().unwrap()),
+        ("code", code),
+        ("code_verifier", verifier),
+        ("resource", parameters["resource"].as_str().unwrap()),
+    ])
+}
+
+#[tokio::test]
+async fn mcp_consent_requires_proof_for_approval_but_not_denial() {
+    let relay = RelayedInstallation::new(axum::Router::new()).await;
+    let app = &relay.app;
+    let id = relay.session["installations"][0]["id"].as_str().unwrap();
+    let (mut parameters, verifier) = register_mcp_client(app, "Confirmed client").await;
+    parameters["state"] = json!("preserved-state");
+
     let consent = |cookie: &str, session: &Value, approved: bool| {
         app.authenticated(cookie, session, Method::POST, "/api/mcp/oauth/consent")
             .json(&json!({
@@ -301,31 +316,13 @@ async fn mcp_consent_requires_proof_for_approval_but_not_denial() {
         .await;
     assert_eq!(grants, json!([]));
 
-    query("UPDATE account_rate_limits SET resets_at = now() - interval '1 second' WHERE key LIKE 'email:%'")
-        .execute(&app.pool).await.unwrap();
-    let (confirmed_cookie, confirmed_session) = login(app, "relay-owner@example.test").await;
+    let (confirmed_cookie, confirmed_session) = relay.fresh_owner_session().await;
     let approved = consent(&confirmed_cookie, &confirmed_session, true)
         .expect_status(StatusCode::OK)
         .await;
     let approval: Value = approved.json().await.unwrap();
-    let redirect = url::Url::parse(approval["redirect"].as_str().unwrap()).unwrap();
-    let code = redirect
-        .query_pairs()
-        .find(|(key, _)| key == "code")
-        .unwrap()
-        .1
-        .into_owned();
-    let exchange = app
-        .client
-        .post(format!("{}/oauth/token", app.url))
-        .form(&[
-            ("grant_type", "authorization_code"),
-            ("client_id", client["client_id"].as_str().unwrap()),
-            ("redirect_uri", "http://localhost:9999/callback"),
-            ("code", &code),
-            ("code_verifier", &verifier),
-            ("resource", &format!("{}/mcp", app.url)),
-        ])
+    let code = approval_code(&approval);
+    let exchange = token_exchange(app, &parameters, &verifier, &code)
         .response()
         .await;
     assert_eq!(exchange.status(), StatusCode::OK);
@@ -345,31 +342,10 @@ async fn mcp_consent_requires_proof_for_approval_but_not_denial() {
 
 #[tokio::test]
 async fn confirmed_token_creation_can_wait_for_access_without_deadlocking_oauth_exchange() {
-    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-    use sha2::{Digest, Sha256};
-
     let relay = RelayedInstallation::new(axum::Router::new()).await;
     let app = &relay.app;
     let id = relay.session["installations"][0]["id"].as_str().unwrap();
-    let client: Value = app
-        .client
-        .post(format!("{}/oauth/register", app.url))
-        .json(&json!({
-            "client_name": "Concurrent client",
-            "redirect_uris": ["http://localhost:9999/callback"],
-        }))
-        .response_json()
-        .await;
-    let verifier = "a".repeat(43);
-    let parameters = json!({
-        "client_id": client["client_id"],
-        "redirect_uri": "http://localhost:9999/callback",
-        "response_type": "code",
-        "code_challenge_method": "S256",
-        "code_challenge": URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes())),
-        "resource": format!("{}/mcp", app.url),
-        "scope": "read",
-    });
+    let (parameters, verifier) = register_mcp_client(app, "Concurrent client").await;
     let approval: Value = relay
         .owner_request(Method::POST, "/api/mcp/oauth/consent")
         .json(&json!({
@@ -379,13 +355,7 @@ async fn confirmed_token_creation_can_wait_for_access_without_deadlocking_oauth_
         }))
         .response_json()
         .await;
-    let redirect = url::Url::parse(approval["redirect"].as_str().unwrap()).unwrap();
-    let code = redirect
-        .query_pairs()
-        .find(|(key, _)| key == "code")
-        .unwrap()
-        .1
-        .into_owned();
+    let code = approval_code(&approval);
 
     // Hold the same installation read lock used by an in-flight OAuth exchange.
     let mut barrier = app.pool.begin().await.unwrap();
@@ -402,23 +372,9 @@ async fn confirmed_token_creation_can_wait_for_access_without_deadlocking_oauth_
         .owner_request(Method::POST, &format!("/api/installations/{id}/tokens"))
         .json(&json!({ "label": "Waiting personal client", "scopes": ["read"] }));
     let personal = tokio::spawn(async move { request.response().await });
-    tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            let (waiting,): (bool,) = sqlx_core::query_as::query_as(
-                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))",
-            ).bind(barrier_pid).fetch_one(&app.pool).await.unwrap();
-            if waiting { break; }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    }).await.expect("personal creation must wait behind the installation read lock");
-    let exchange_request = app.client.post(format!("{}/oauth/token", app.url)).form(&[
-        ("grant_type", "authorization_code"),
-        ("client_id", client["client_id"].as_str().unwrap()),
-        ("redirect_uri", "http://localhost:9999/callback"),
-        ("code", &code),
-        ("code_verifier", &verifier),
-        ("resource", &format!("{}/mcp", app.url)),
-    ]);
+    app.wait_for_blocked_request_with_timeout(barrier_pid, Duration::from_secs(3))
+        .await;
+    let exchange_request = token_exchange(app, &parameters, &verifier, &code);
     let exchanged = tokio::time::timeout(Duration::from_secs(3), exchange_request.send()).await;
 
     // Release the barrier even on failure, so the test does not leave a pending request.

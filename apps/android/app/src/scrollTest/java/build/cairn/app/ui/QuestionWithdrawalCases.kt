@@ -46,7 +46,7 @@ abstract class QuestionWithdrawalCases {
                             wireJson.decodeFromString<List<QuestionField>>(
                                 """[{"id":"scope","title":"Quelle portée ?","options":[{"id":"same","label":"Application entière"},{"id":"same","label":"Un seul module"}]}]"""
                             )
-                        else listOf(fieldFixture("scope", "Quelle portée ?")),
+                        else listOf(QuestionField(id = "scope", title = "Quelle portée ?")),
                 )
             server.dispatcher =
                 object : Dispatcher() {
@@ -69,24 +69,7 @@ abstract class QuestionWithdrawalCases {
                                 path == "/api/installations" -> beaconInstallationsFixture()
                                 path.endsWith("/overview") -> installationOverviewFixture()
                                 path.endsWith("/models") -> """{"connected":true,"models":[]}"""
-                                else ->
-                                    if (
-                                        request.requestUrl
-                                            ?.encodedPath
-                                            ?.endsWith("/api/projects") == true
-                                    )
-                                        """{"projects":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/agents") ==
-                                            true
-                                    )
-                                        """{"agents":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
-                                            true
-                                    )
-                                        """{"mcps":[]}"""
-                                    else "[]"
+                                else -> emptyCollectionBody(request.requestUrl?.encodedPath)
                             }
                         return MockResponse()
                             .setHeader("Content-Type", "application/json")
@@ -97,11 +80,7 @@ abstract class QuestionWithdrawalCases {
             val vm =
                 CairnViewModel(
                     ApplicationProvider.getApplicationContext<Application>(),
-                    object : SessionVault {
-                        override fun read(origin: String): String? = null
-
-                        override fun write(origin: String, cookie: String?) {}
-                    },
+                    NoOpSessionVault(),
                     beaconOrigin = "",
                 )
             val models = ViewModelStore().apply { put("fixture", vm) }
@@ -182,21 +161,21 @@ abstract class QuestionWithdrawalCases {
                     "00000000-0000-4000-8000-000000000088",
                     fields =
                         listOf(
-                            fieldFixture(
-                                "platforms",
-                                "Quelles plateformes ?",
+                            QuestionField(
+                                id = "platforms",
+                                title = "Quelles plateformes ?",
                                 mode = "multiple",
                                 minChoices = 2,
                                 maxChoices = 2,
                                 options =
                                     listOf(
-                                        optionFixture(
-                                            "Android",
+                                        QuestionOption(
+                                            label = "Android",
                                             id = "android",
                                             recommended = true,
                                         ),
-                                        optionFixture("Web", id = "web"),
-                                        optionFixture("Desktop", id = "desktop"),
+                                        QuestionOption(label = "Web", id = "web"),
+                                        QuestionOption(label = "Desktop", id = "desktop"),
                                     ),
                             )
                         ),
@@ -233,11 +212,7 @@ abstract class QuestionWithdrawalCases {
             val vm =
                 CairnViewModel(
                     ApplicationProvider.getApplicationContext<Application>(),
-                    object : SessionVault {
-                        override fun read(origin: String): String? = null
-
-                        override fun write(origin: String, cookie: String?) {}
-                    },
+                    NoOpSessionVault(),
                     beaconOrigin = "",
                 )
             val models = ViewModelStore().apply { put("fixture", vm) }

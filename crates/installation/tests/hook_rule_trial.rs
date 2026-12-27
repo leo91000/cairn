@@ -711,6 +711,7 @@ async fn an_action_its_conversation_would_refuse_fails_in_a_trial_too() {
     assert_eq!(status, StatusCode::OK, "{rule}");
     let open = bind(&f, "open", false).await;
     let held = bind(&f, "held", true).await;
+    bind(&f, "  ", false).await;
 
     let begin = |key: &str, extra: Value| {
         let mut start = start(literal(json!("Go")));
@@ -792,6 +793,7 @@ async fn an_action_its_conversation_would_refuse_fails_in_a_trial_too() {
         begin("free", json!({})),
         // Any text is a key to start with.
         begin(" ", json!({})),
+        on("steerConversation", "  ", "message"),
         begin("open", json!({ "ifBound": steer })),
         on("steerConversation", "open", "message"),
         on("cancelConversation", "held", ""),
@@ -850,22 +852,29 @@ async fn an_action_its_conversation_would_refuse_fails_in_a_trial_too() {
     assert_eq!(trial["actions"][1]["input"]["prompt"], "Blue");
 
     // What an earlier action would change is no longer known.
-    let steps = json!([
-        action("first", begin("free", json!({}))),
-        action("second", on("steerConversation", "free", "message"))
-    ]);
-    let output = tried(&f, definition(&f, steps)).await;
-    assert_eq!(kinds(&output["trials"][0]).len(), 2, "{output}");
-    assert_eq!(output["trials"][0]["outcome"], "acts");
+    for key in ["free", " "] {
+        let steps = json!([
+            action("first", begin(key, json!({}))),
+            action("second", on("steerConversation", key, "message"))
+        ]);
+        let output = tried(&f, definition(&f, steps)).await;
+        assert_eq!(kinds(&output["trials"][0]).len(), 2, "{output}");
+        assert_eq!(output["trials"][0]["outcome"], "acts");
+    }
 
     // What no conversation would take is still refused.
     let payload = json!({ "channel": "support", "author": "alice", "large": "x".repeat(40_000) });
     keep(&f, "large", 0, payload).await;
     let mut large = remember("free");
     large["value"] = json!({ "type": "template", "text": "{{large}}{{large}}" });
+    let oversized_key = json!({
+        "type": "steerConversation",
+        "key": { "type": "template", "text": "{{large}}" },
+        "message": literal(json!("Hello")),
+    });
     for (second, error) in [
         (large, "at most 64 KiB"),
-        (on("steerConversation", " ", "message"), "conversation key"),
+        (oversized_key, "conversation key"),
     ] {
         let steps = json!([
             action("first", begin("free", json!({}))),

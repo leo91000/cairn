@@ -34,7 +34,7 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     os::unix::fs::{FileTypeExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Weak},
@@ -83,6 +83,10 @@ impl LogChanges {
         signal
     }
 
+    fn clear_partial_stdout(&self, id: &str) {
+        self.subscribe(id).activity.lock().unwrap().partial_stdout = false;
+    }
+
     fn begin_write(&self, id: &str) -> Option<PendingWrite> {
         let signal = self.subscribe(id);
         {
@@ -124,6 +128,9 @@ const LOG_RETIREMENT_LIMIT: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 struct LogActivity {
+    // Writers and execution keep this signal alive across records. A late
+    // write can only update its own signal, even after log retirement.
+    partial_stdout: bool,
     pending: usize,
     admitted: usize,
     deadline: Option<tokio::time::Instant>,
@@ -200,7 +207,6 @@ impl Drop for PendingWrite {
 
 struct LogState {
     epoch: uuid::Uuid,
-    partial_stdout: HashSet<String>,
     /// Offset where each retained attempt's current output budget begins:
     /// its latest turn start, then that turn's end once it seals.
     budget_starts: HashMap<String, u64>,
@@ -210,7 +216,6 @@ impl Default for LogState {
     fn default() -> Self {
         Self {
             epoch: uuid::Uuid::new_v4(),
-            partial_stdout: HashSet::new(),
             budget_starts: HashMap::new(),
         }
     }
@@ -234,6 +239,18 @@ fn disk_retirement_busy() -> Error {
         crate::nodes::disk_capacity::NATIVE_DISK_RETIRING,
         crate::nodes::disk_capacity::NATIVE_DISK_RETIRING_MESSAGE,
     )
+}
+
+async fn wait_for_continuation_retry(cutoff: u64, stop: &CancellationToken) -> Result<()> {
+    let remaining = cutoff.saturating_sub(crate::nodes::boot_ms());
+    tokio::select! {
+        () = stop.cancelled() => Err(Error::coded(
+            409,
+            crate::background_jobs::protocol::NATIVE_RECOVERY_ADMISSION_REFUSED,
+            "Execution stopped before the native continuation started.",
+        )),
+        () = tokio::time::sleep(Duration::from_millis(remaining.min(250))) => Ok(()),
+    }
 }
 
 async fn wait_for_disk_retirement(retirements: &mut watch::Receiver<usize>) {
@@ -554,9 +571,7 @@ impl Controller {
             plan: plan.clone(),
         };
         let initial = if let Some(mut until) = plan["nativeRecoveryBeforeBootMs"].as_u64() {
-            use crate::background_jobs::protocol::{
-                NATIVE_RECOVERY_ADMISSION_REFUSED, RESUME_PAUSED_BY_STORAGE,
-            };
+            use crate::background_jobs::protocol::RESUME_PAUSED_BY_STORAGE;
 
             let storage = self.attempt_storage(id).await;
             let paused = || {
@@ -582,15 +597,7 @@ impl Controller {
                     Err(error) if error.code.as_deref() == Some(RESUME_PAUSED_BY_STORAGE) => {
                         // This refusal happened before dispatch, after the last
                         // readback. Retry under the same (possibly shortened) cutoff.
-                        tokio::select! {
-                            () = stop.cancelled() => return Err(Error::coded(
-                                409, NATIVE_RECOVERY_ADMISSION_REFUSED,
-                                "Execution stopped before the native continuation started.",
-                            )),
-                            () = tokio::time::sleep(Duration::from_millis(
-                                until.saturating_sub(crate::nodes::boot_ms()).min(250)
-                            )) => {}
-                        }
+                        wait_for_continuation_retry(until, &stop).await?;
                     }
                     response => break response?,
                 }
@@ -694,14 +701,8 @@ impl Controller {
                     Some(EnvironmentEvent::ProcessUnstopped { uid }) => {
                         return Err(self.process_failure(id, &control, uid).await);
                     }
-                    Some(EnvironmentEvent::TurnFailed { message, .. }) => {
-                        return Err(Error::coded(
-                            502,
-                            crate::background_jobs::protocol::CONTROL_INTERRUPTED,
-                            message,
-                        ));
-                    }
-                    Some(EnvironmentEvent::JobChanged {
+                    Some(EnvironmentEvent::TurnFailed { message, .. })
+                    | Some(EnvironmentEvent::JobChanged {
                         outcome: crate::background_jobs::Outcome::Unknown { message },
                         ..
                     }) => {
@@ -836,7 +837,7 @@ impl Controller {
     ) -> Result<()> {
         let observed = tokio::time::Instant::now();
         let mut log = self.log_lock.lock().await;
-        log.partial_stdout.remove(id);
+        self.log_changes.clear_partial_stdout(id);
         let length = match tokio::fs::metadata(self.file(id, "log")).await {
             Ok(metadata) => metadata.len(),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
@@ -859,7 +860,7 @@ impl Controller {
         let mut log = self.log_lock.lock().await;
         let length = tokio::fs::metadata(self.file(id, "log")).await?.len();
         control.finished(id, turn_id, code, length).await?;
-        log.partial_stdout.remove(id);
+        self.log_changes.clear_partial_stdout(id);
         log.budget_starts.insert(id.to_owned(), length);
         Ok(())
     }
@@ -1772,7 +1773,7 @@ impl Controller {
         if purpose == LogPurpose::CapacityNotice {
             // These are independent controller events. Only splice one into
             // provider stdout between complete lines, before the turn seals.
-            if log.partial_stdout.contains(id) {
+            if pending.signal.activity.lock().unwrap().partial_stdout {
                 return Ok(());
             }
             let control = self.environments.lock().await.get(id).cloned();
@@ -1828,19 +1829,15 @@ impl Controller {
         } else {
             None
         };
-        let attempt = id.to_owned();
         let pending = pending.admit()?;
         // Once admitted, keep the observation fence until the buffered write
         // drains, including when a stop aborts the calling output reader.
         tokio::spawn(async move {
-            let _pending = pending;
+            let _log = log;
+            let write = pending;
             wire::write(&mut file, &event).await?;
             if let Some(complete) = stdout_boundary {
-                if complete {
-                    log.partial_stdout.remove(&attempt);
-                } else {
-                    log.partial_stdout.insert(attempt);
-                }
+                write.signal.activity.lock().unwrap().partial_stdout = !complete;
             }
             Ok(())
         })
@@ -1877,8 +1874,8 @@ impl Controller {
         loop {
             let count = reader.read(&mut buffer).await?;
             if count == 0 {
-                if !stderr && let Ok(mut log) = self.log_lock.try_lock() {
-                    log.partial_stdout.remove(id);
+                if !stderr && let Ok(_log) = self.log_lock.try_lock() {
+                    self.log_changes.clear_partial_stdout(id);
                 }
                 return Ok(());
             }
@@ -2105,7 +2102,7 @@ impl Controller {
                 let state = self.state.clone();
                 let owned_plan = plan.clone();
                 let owned_stop = stop.clone();
-                let receive = super::cleanup::prepare(workspace_owner.clone(), move || {
+                let mut receive = super::cleanup::prepare(workspace_owner.clone(), move || {
                     Box::pin(async move {
                         directory::mount(
                             &state,
@@ -2116,7 +2113,6 @@ impl Controller {
                         .await
                     })
                 })?;
-                let mut receive = receive;
                 // A first start may have spent the wait for its disk on a clone.
                 let (mount_deadline, _) = disk_admission_deadline(plan, wait);
                 let mounted = match tokio::time::timeout_at(mount_deadline, &mut receive).await {
@@ -2594,11 +2590,7 @@ impl Controller {
             // Managed rootful Docker uses its own store and the workload cgroup.
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
             let origin = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
-            for field in MCP_FIELDS {
-                if let Some(value) = plan["chat"].get_mut(field) {
-                    crate::microvm::mcp::replace_origin(value, &origin);
-                }
-            }
+            crate::microvm::mcp::replace_chat_origin(&mut plan["chat"], &origin);
             if let Some(value) = plan.get_mut("args") {
                 crate::microvm::mcp::replace_origin(value, &origin);
             }
@@ -2625,7 +2617,6 @@ impl Controller {
             .await;
         }
         if !administrator && channel.exists() {
-            use std::os::unix::fs::FileTypeExt;
             if !tokio::fs::symlink_metadata(&channel)
                 .await?
                 .file_type()
@@ -2718,8 +2709,9 @@ impl Controller {
             output: &launch_view.output,
             identity: &self.identity,
             conversation: (!administrator).then_some(&identity),
-            docker_data: Some(docker_data.as_path()),
-            docker_runtime: Some(runtime.as_path()),
+            docker_data: &docker_data,
+            docker_runtime: &runtime,
+            home_bindings: &bindings,
             temporary: &temporary,
             auth: auth.as_deref(),
             startup_pool: &startup_pool,

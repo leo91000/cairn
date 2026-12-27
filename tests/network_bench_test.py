@@ -7,6 +7,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
+spec = importlib.util.spec_from_file_location("network_bench", "tests/network-bench.py")
+bench = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(bench)
+
 
 class NetworkBenchTest(unittest.TestCase):
     def probe(self, scenario):
@@ -19,9 +23,6 @@ class NetworkBenchTest(unittest.TestCase):
             return json.loads(output.read_text())
 
     def test_cleanup_continues_after_a_namespace_has_disappeared(self):
-        spec = importlib.util.spec_from_file_location("network_bench", "tests/network-bench.py")
-        bench = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(bench)
         network = bench.Network()
         try:
             first = network.namespace("first")
@@ -34,19 +35,13 @@ class NetworkBenchTest(unittest.TestCase):
                 subprocess.run(["sudo", "-n", "ip", "netns", "del", namespace], capture_output=True)
 
     def test_same_lan_delivers_udp_between_participants(self):
-        with tempfile.TemporaryDirectory() as directory:
-            output = Path(directory) / "network.json"
-            subprocess.run(
-                ["python3", "tests/network-bench.py", "same-lan",
-                 "--probe-only", "--output", str(output)], check=True,
-            )
-            report = json.loads(output.read_text())
-            self.assertEqual(report["scenario"], "same-lan")
-            self.assertEqual(report["stunResponder"], "beacon-rust")
-            self.assertEqual(report["probe"]["received"], 10)
-            self.assertEqual(report["probe"]["sent"], 10)
-            self.assertFalse(report["probe"]["translated"])
-            self.assertEqual(report["peerProbe"]["received"], 10)
+        report = self.probe("same-lan")
+        self.assertEqual(report["scenario"], "same-lan")
+        self.assertEqual(report["stunResponder"], "beacon-rust")
+        self.assertEqual(report["probe"]["received"], 10)
+        self.assertEqual(report["probe"]["sent"], 10)
+        self.assertFalse(report["probe"]["translated"])
+        self.assertEqual(report["peerProbe"]["received"], 10)
 
     def test_mdns_only_client_has_no_translated_client_candidate_and_an_inbound_filtered_peer(self):
         report = self.probe("mdns-only-client")
@@ -89,9 +84,6 @@ class NetworkBenchTest(unittest.TestCase):
         self.assertEqual(report["stun"]["installation"]["address"], "10.102.2.1")
 
     def test_same_server_client_first_reserves_the_reply_tuple_and_remaps_masquerade(self):
-        spec = importlib.util.spec_from_file_location("network_bench", "tests/network-bench.py")
-        bench = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(bench)
         network = bench.Network()
         with tempfile.TemporaryDirectory() as directory:
             network.directory = Path(directory)
@@ -132,9 +124,6 @@ sock.sendto(b'check', ('198.18.102.2', 52568))
             self.assertEqual(report["installationProbe"]["received"], 8)
 
     def test_packet_loss_does_not_starve_periodic_retransmissions(self):
-        spec = importlib.util.spec_from_file_location("network_bench", "tests/network-bench.py")
-        bench = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(bench)
         network = bench.Network()
         with tempfile.TemporaryDirectory() as directory:
             network.directory = Path(directory)

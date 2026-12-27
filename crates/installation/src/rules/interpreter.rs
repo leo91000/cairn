@@ -6,7 +6,8 @@
 use super::evaluate::Evaluator;
 use cairn_contracts::{RuleCondition, RuleNode, RuleOperator, RuleValue};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value as Json};
+use serde_json::{Map, Number, Value as Json};
+use std::cmp::Ordering;
 
 /// Blocks and iterations one triggering may run, actions excluded.
 pub(crate) const MAX_STEPS: u32 = super::validation::MAX_STEPS;
@@ -279,22 +280,19 @@ pub(super) fn lenient(
     }
 }
 
-fn number(value: &Json) -> Option<f64> {
-    value.as_f64()
+fn compare_numbers(left: &Number, right: &Number) -> Option<Ordering> {
+    // Both signed and unsigned JSON integers fit without rounding.
+    match (left.as_i128(), right.as_i128()) {
+        (Some(left), Some(right)) => Some(left.cmp(&right)),
+        _ => left.as_f64()?.partial_cmp(&right.as_f64()?),
+    }
 }
 
 fn equal(left: &Json, right: &Json) -> bool {
-    if let (Some(left), Some(right)) = (left.as_i64(), right.as_i64()) {
-        return left == right;
-    }
-    if let (Some(left), Some(right)) = (left.as_u64(), right.as_u64()) {
-        return left == right;
-    }
-    if (left.is_i64() || left.is_u64()) && (right.is_i64() || right.is_u64()) {
-        return false;
-    }
-    match (number(left), number(right)) {
-        (Some(left), Some(right)) => left == right,
+    match (left, right) {
+        (Json::Number(left), Json::Number(right)) => {
+            compare_numbers(left, right) == Some(Ordering::Equal)
+        }
         _ => left == right,
     }
 }
@@ -332,15 +330,15 @@ fn compare(left: &Json, operator: RuleOperator, right: &Json) -> Result<bool, St
         RuleOperator::Present => !left.is_null(),
         RuleOperator::Absent => left.is_null(),
         RuleOperator::GreaterThan | RuleOperator::LessThan => {
-            let ordering = match (number(left), number(right), text(left), text(right)) {
-                (Some(left), Some(right), _, _) => left.partial_cmp(&right),
-                (_, _, Some(left), Some(right)) => Some(left.cmp(right)),
-                _ if left.is_null() || right.is_null() => None,
+            let ordering = match (left, right) {
+                (Json::Number(left), Json::Number(right)) => compare_numbers(left, right),
+                (Json::String(left), Json::String(right)) => Some(left.cmp(right)),
+                (Json::Null, _) | (_, Json::Null) => None,
                 _ => return Err("Compare numbers with numbers, or texts with texts.".into()),
             };
             match operator {
-                RuleOperator::GreaterThan => ordering == Some(std::cmp::Ordering::Greater),
-                _ => ordering == Some(std::cmp::Ordering::Less),
+                RuleOperator::GreaterThan => ordering == Some(Ordering::Greater),
+                _ => ordering == Some(Ordering::Less),
             }
         }
     })
@@ -405,10 +403,12 @@ pub(crate) fn condition(
             _ => Err("This formula does not evaluate to true or false.".into()),
         },
         RuleCondition::AuthorIn { author, people } => {
-            let author = lenient(author, evaluator, items)?;
-            Ok(author
-                .as_str()
-                .is_some_and(|author| people.iter().any(|person| person.id == author)))
+            let author = match lenient(author, evaluator, items)? {
+                Json::String(author) => author,
+                Json::Number(number) => number.to_string(),
+                _ => return Ok(false),
+            };
+            Ok(people.iter().any(|person| person.id == author))
         }
         RuleCondition::ConversationExists { key } => Ok(context
             .facts
@@ -484,7 +484,6 @@ mod tests {
         let first = cursor.advance(&steps, &base, &NoFacts).unwrap().unwrap();
         assert_eq!(first.id(), "post");
         assert_eq!(cursor.items()["entry"], json!("a"));
-        cursor.steps.insert("post".into(), json!({ "ok": 1 }));
 
         // The position survives persistence between actions.
         let mut cursor: Cursor =
@@ -528,22 +527,21 @@ mod tests {
             .unwrap();
             let evaluator = evaluator("alice");
             let mut cursor = Cursor::default();
-            let mut actions = 0;
-            loop {
-                match cursor.advance(&steps, &evaluator, &NoFacts) {
-                    Ok(Some(_)) => actions += 1,
-                    Ok(None) => {
-                        assert_eq!(actions, length);
-                        assert_eq!(cursor.count as usize, length + 1);
-                        break;
-                    }
-                    Err(error) => {
-                        assert_eq!(length, 500);
-                        assert_eq!(actions, 499);
-                        assert!(error.contains("500 blocks and iterations"), "{error}");
-                        break;
-                    }
-                }
+            for _ in 0..length.min(499) {
+                assert!(
+                    cursor
+                        .advance(&steps, &evaluator, &NoFacts)
+                        .unwrap()
+                        .is_some()
+                );
+            }
+            let end = cursor.advance(&steps, &evaluator, &NoFacts);
+            if length == 500 {
+                let error = end.unwrap_err();
+                assert!(error.contains("500 blocks and iterations"), "{error}");
+            } else {
+                assert!(end.unwrap().is_none());
+                assert_eq!(cursor.count as usize, length + 1);
             }
         }
     }
@@ -553,6 +551,9 @@ mod tests {
         let left = json!(1234567890123456789_i64);
         let right = json!(1234567890123456788_i64);
         assert!(!equal(&left, &right));
+        assert!(compare(&left, RuleOperator::GreaterThan, &right).unwrap());
+        assert!(compare(&right, RuleOperator::LessThan, &left).unwrap());
+        assert!(compare(&json!(-1), RuleOperator::LessThan, &json!(u64::MAX)).unwrap());
         assert!(!compare(&left, RuleOperator::In, &json!([1234567890123456788_u64])).unwrap());
         assert!(equal(&json!(u64::MAX), &json!(u64::MAX)));
         assert!(!equal(&json!(u64::MAX), &json!(-1)));
@@ -563,6 +564,22 @@ mod tests {
     fn operators_compare_values_and_missing_fields_read_as_null() {
         let v = evaluator("alice");
         let cases = [
+            (
+                json!({
+                    "type": "authorIn",
+                    "author": { "type": "formula", "expression": "payload.n" },
+                    "people": [{ "resourceType": "person", "id": "3" }],
+                }),
+                true,
+            ),
+            (
+                json!({
+                    "type": "authorIn",
+                    "author": { "type": "formula", "expression": "payload.missing" },
+                    "people": [{ "resourceType": "person", "id": "null" }],
+                }),
+                false,
+            ),
             (
                 json!({ "type": "compare", "left": { "type": "formula", "expression": "payload.n" }, "operator": "greaterThan", "right": { "type": "literal", "value": 2.5 } }),
                 true,

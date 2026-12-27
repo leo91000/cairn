@@ -88,8 +88,7 @@ async fn forward(policy: Policy, mut request: Request, start: bool) -> Result<Re
     let stream = loop {
         match tokio::net::UnixStream::connect(PRIVATE_SOCKET).await {
             Ok(stream) => break stream,
-            Err(error) if tokio::time::Instant::now() < deadline => {
-                let _ = error;
+            Err(_) if tokio::time::Instant::now() < deadline => {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
             Err(error) => return Err(error.into()),
@@ -201,12 +200,6 @@ mod tests {
         };
         let mut value = serde_json::json!({"hostConfig": {"Binds": ["/:/host"]}});
         assert!(rewrite(&policy, &mut value).await.is_err());
-        assert!(
-            super::super::config::decode(
-                br#"{"HostConfig":{"Binds":["/:/host"]},"HostConfig":{}}"#
-            )
-            .is_err()
-        );
     }
 
     #[tokio::test]

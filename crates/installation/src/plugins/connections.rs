@@ -14,9 +14,7 @@ use serde_json::{Map, Value, json};
 
 pub use cairn_contracts::{PluginAccessMode as AccessMode, PluginLabel as Label};
 
-fn per_person() -> u32 {
-    5
-}
+const DEFAULT_MAX_PER_PERSON_PER_HOUR: u32 = 5;
 
 /// Approval snapshot at the boundary of the still-unconverted native run domain.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
@@ -94,7 +92,7 @@ impl Connection {
             user_ids: Vec::new(),
             people: Vec::new(),
             max_messages_per_hour: 0,
-            max_per_person_per_hour: per_person(),
+            max_per_person_per_hour: DEFAULT_MAX_PER_PERSON_PER_HOUR,
             agent_ids: Vec::new(),
             secret_keys,
             updated_at: now(),
@@ -325,7 +323,6 @@ pub(crate) fn setting(field: &Value, value: &Value) -> Result<Value> {
         "number" => {
             let number = value
                 .as_f64()
-                .filter(|number| number.is_finite())
                 .ok_or_else(|| Error::bad(format!("{title} must be a number.")))?;
             let low = field["minimum"].as_f64().unwrap_or(f64::MIN);
             let high = field["maximum"].as_f64().unwrap_or(f64::MAX);
@@ -673,14 +670,8 @@ where
     let package = registry::active(s, plugin_id).await?;
     let manifest = package.manifest.clone();
     let source = command.shared_from.map(|id| id.to_string());
-    let shared = shared_from(
-        s,
-        &manifest,
-        plugin_id,
-        source.as_deref(),
-        existing.is_some(),
-    )
-    .await?;
+    let updating = existing.is_some();
+    let shared = shared_from(s, &manifest, plugin_id, source.as_deref(), updating).await?;
     let mut settings_input = serde_json::to_value(&command.settings)?;
     let mut secrets_input = command
         .secrets
@@ -696,24 +687,22 @@ where
         .map(|shared| shared.source.clone())
         .into_iter()
         .collect::<Vec<_>>();
-    let mut current_settings = None;
-    let expected_revision = match existing {
-        Some(instance) => {
-            let current = get(s, plugin_id, instance).await?;
-            let revision = command
-                .revision
-                .as_ref()
-                .ok_or_else(|| Error::bad("Supply the instance revision before replacing it."))?;
-            if revision != &current.revision {
-                return Err(Error::conflict(
-                    "This instance changed. Reload it before saving.",
-                ));
-            }
-            prepared.push(current.clone());
-            current_settings = Some(current.settings);
-            Some(current.revision)
+    let current_settings = if let Some(instance) = existing {
+        let current = get(s, plugin_id, instance).await?;
+        let revision = command
+            .revision
+            .as_ref()
+            .ok_or_else(|| Error::bad("Supply the instance revision before replacing it."))?;
+        if revision != &current.revision {
+            return Err(Error::conflict(
+                "This instance changed. Reload it before saving.",
+            ));
         }
-        None => None,
+        let settings = current.settings.clone();
+        prepared.push(current);
+        Some(settings)
+    } else {
+        None
     };
     let owner = crate::relay::task_author_policy(s).await?;
     let origin = crate::native::policy::origin();
@@ -785,21 +774,14 @@ where
     }
     let people = user_ids
         .iter()
-        .map(|id| {
-            command
+        .map(|id| Label {
+            id: id.clone(),
+            name: command
                 .people
                 .iter()
                 .find(|person| person.id == *id)
-                .map_or_else(
-                    || Label {
-                        id: id.clone(),
-                        name: String::new(),
-                    },
-                    |person| Label {
-                        id: id.clone(),
-                        name: label(&person.name),
-                    },
-                )
+                .map(|person| label(&person.name))
+                .unwrap_or_default(),
         })
         .collect();
     let enabled = command.enabled;
@@ -831,7 +813,7 @@ where
         .trim();
     if token.len() > 16_384
         || token.chars().any(|c| c.is_whitespace() || c.is_control())
-        || (existing.is_none() && token.is_empty() && manifest.credential.is_some())
+        || (!updating && token.is_empty() && manifest.credential.is_some())
     {
         let label = manifest
             .credential
@@ -851,19 +833,19 @@ where
         ));
     }
     let connection_id = existing.map_or_else(id, str::to_owned);
-    uuid(&connection_id)?;
+
     // Existing grants require a revision-guarded profile command. Setup may
     // grant the newly created instance atomically, before any editor can hold it.
-    if existing.is_some() && command.agent_ids.is_some() {
+    if updating && command.agent_ids.is_some() {
         return Err(Error::bad(
             "Edit plugin grants from the agent page with its current revision.",
         ));
     }
-    let keep_agents = existing.is_some();
     let agent_ids = agent_grants(&manifest, command.agent_ids.as_deref())?;
-    let saved = match existing {
-        Some(_) => secret_values(s, &connection_id).await?,
-        None => Map::new(),
+    let saved = if updating {
+        secret_values(s, &connection_id).await?
+    } else {
+        Map::new()
     };
     let secret_fields = secrets(&manifest, &secrets_input, &saved)?;
     if let Some(record) = &signed_record
@@ -982,12 +964,15 @@ where
         user_ids: if delegates { user_ids } else { Vec::new() },
         people: if delegates { people } else { Vec::new() },
         max_messages_per_hour: if delegates { limit } else { 20 },
-        max_per_person_per_hour: if delegates { per_person } else { 5 },
+        max_per_person_per_hour: if delegates {
+            per_person
+        } else {
+            DEFAULT_MAX_PER_PERSON_PER_HOUR
+        },
         agent_ids,
         secret_keys,
         updated_at: now(),
     };
-    let updating = existing.is_some();
     if let Some(authority) = &management {
         authority.recheck(s).await?;
     }
@@ -1002,14 +987,6 @@ where
             }
             let previous = db.plugin_instance(&connection.id)?;
             if let Some(current) = &previous {
-                if expected_revision
-                    .as_ref()
-                    .is_some_and(|revision| current.revision != *revision)
-                {
-                    return Err(Error::conflict(
-                        "This instance changed while it was being checked. Reload it and retry.",
-                    ));
-                }
                 if current.plugin_id != connection.plugin_id {
                     return Err(Error::not_found("Plugin connection not found."));
                 }
@@ -1025,8 +1002,6 @@ where
                         super::provider_webhooks::reset_gmail_watch(db, &connection.id)?;
                     }
                 }
-            } else if updating {
-                return Err(Error::not_found("Plugin connection not found."));
             }
             if !updating && db.plugin_instances()?.len() >= 64 {
                 return Err(Error::bad(
@@ -1076,7 +1051,7 @@ where
                 )?;
             }
             db.save_plugin_instance(&connection)?;
-            if !keep_agents {
+            if !updating {
                 crate::agent_grants::set_instance_agents(
                     db,
                     &connection.id,
@@ -1293,7 +1268,6 @@ pub(crate) fn delegation_effects(
 
 /// Loads a connection and checks it belongs to the plugin named in the route.
 pub async fn get(s: &Service, plugin_id: &str, connection_id: &str) -> Result<Connection> {
-    uuid(connection_id)?;
     let connection = load(s, connection_id).await?;
     if connection.plugin_id != plugin_id {
         return Err(Error::not_found("Plugin connection not found."));

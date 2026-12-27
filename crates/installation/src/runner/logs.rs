@@ -84,7 +84,6 @@ where
             return Err(Error::bad("Log cursor is not a record boundary."));
         }
     }
-    file.seek(std::io::SeekFrom::Start(offset)).await?;
     let reader = Reader {
         file,
         offset,

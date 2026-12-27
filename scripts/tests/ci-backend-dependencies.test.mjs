@@ -131,17 +131,6 @@ function node(cwd, args) {
   })
 }
 
-it('goes red/green through the actual Node ESM resolver in the separate candidate without NODE_PATH', () => {
-  const f = fixture()
-  const args = ['--input-type=module', '-e', 'import \'tsx\'; import \'@modelcontextprotocol/client\';']
-  const red = node(f.candidate, args)
-  assert.equal(red.status, 1)
-  assert.match(red.stderr, /ERR_MODULE_NOT_FOUND/)
-  const proof = prepareBackendDependencies(f.options)
-  assert.equal(node(f.candidate, args).status, 0)
-  assert.deepEqual(verifyBackendDependencies(f.options, proof), proof)
-})
-
 it.each([false, true])('checks pinned manifests across script-only relocation, altered dependency: %s', (changedDependency) => {
   const f = fixture()
   const manifest = f.meta['package.json']
@@ -163,10 +152,16 @@ it.each([false, true])('checks pinned manifests across script-only relocation, a
   }
 })
 
-it('covers every real provider/official-client/stdio import and records canonical ESM entrypoints', () => {
+it('resolves every provider, official client and stdio import only after preparing the candidate without NODE_PATH', () => {
+  assert.ok(requiredImports.includes('tsx'))
+  assert.ok(requiredImports.includes('@modelcontextprotocol/client'))
+
   const f = fixture()
   const args = ['--input-type=module', '-e', requiredImports.map(name => `import ${JSON.stringify(name)};`).join('\n')]
-  assert.match(node(f.candidate, args).stderr, /ERR_MODULE_NOT_FOUND/)
+  const red = node(f.candidate, args)
+  assert.equal(red.status, 1)
+  assert.match(red.stderr, /ERR_MODULE_NOT_FOUND/)
+
   const proof = prepareBackendDependencies(f.options)
   assert.equal(node(f.candidate, args).status, 0)
   const recordedImports = Object.values(proof.packages).flatMap(entry => Object.keys(entry.entrypoints)).sort()
@@ -363,6 +358,7 @@ it('keeps provisioning backend-only after setup and before the durable action/he
   const setup = steps.findIndex(step => step.uses === './.github/actions/setup-pnpm')
   const provision = steps.findIndex(step => step.run === 'node scripts/ci/ci-backend-dependencies.mjs')
   const action = steps.findIndex(step => step.uses === './.github/actions/backend-durable-evidence')
+  assert.ok(setup >= 0)
   assert.ok(setup < provision && provision < action)
   assert.equal(steps[provision].if, 'inputs.ci-diagnostic == \'backend\'')
   assert.ok(!workflow.jobs['native-runtime'].steps.some(step => step.run?.includes('ci-backend-dependencies')))

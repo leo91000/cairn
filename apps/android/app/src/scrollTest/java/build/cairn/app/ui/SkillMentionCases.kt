@@ -7,7 +7,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
-import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.test.core.app.ApplicationProvider
 import build.cairn.app.data.*
@@ -32,38 +31,8 @@ abstract class SkillMentionCases {
     private fun skillJourney(noSkills: Boolean, slowRefresh: Boolean = false) {
         MockWebServer().use { server ->
             val sent = CopyOnWriteArrayList<JsonObject>()
-            val agent =
-                Agent(
-                    exclusiveNodes = emptyList(),
-                    plugins = emptyList(),
-                    revision = "",
-                    createdAt = 0,
-                    access =
-                        AccessPolicy(
-                            mcpTools = build.cairn.contracts.McpTools(emptyMap()),
-                            projects = null,
-                            skills = null,
-                            mcps = null,
-                        ),
-                    id = MAIN_AGENT_ID,
-                    name = "Agent principal",
-                )
-            val execution =
-                ConversationExecution(
-                    chatId = "6cc6efab-10af-54c7-a91b-dcff664166a1",
-                    status = "succeeded",
-                    snapshot =
-                        Snapshot(
-                            agent = agent,
-                            task =
-                                build.cairn.contracts.ConversationTaskSnapshot(
-                                    agentId = build.cairn.app.data.MAIN_AGENT_ID,
-                                    id = "00000000-0000-4000-8000-000000000003",
-                                    name = "Fixture",
-                                    prompt = "Fixture",
-                                ),
-                        ),
-                )
+            val agent = mainAgentFixture("Agent principal")
+            val execution = succeededExecutionFixture(agent)
             val chat =
                 Chat(
                     id = "6cc6efab-10af-54c7-a91b-dcff664166a1",
@@ -103,14 +72,7 @@ abstract class SkillMentionCases {
                         ) {
                             val frame =
                                 "event: batch\nid: 1\ndata: ${wireJson.encodeToString(timelineBatch(history, LiveState(chat = chat, execution = execution), true, false))}\n\n"
-                            return MockResponse()
-                                .setHeader("Content-Type", "text/event-stream")
-                                .setBody(frame + ": keepalive\n\n".repeat(10000))
-                                .throttleBody(
-                                    frame.toByteArray().size.toLong(),
-                                    1,
-                                    java.util.concurrent.TimeUnit.SECONDS,
-                                )
+                            return throttledFrameResponse(frame)
                         }
                         val body =
                             when (path) {
@@ -137,24 +99,7 @@ abstract class SkillMentionCases {
                                     """{"connected":true,"models":[]}"""
                                 "/api/installations/fixture/api/overview" ->
                                     installationOverviewFixture()
-                                else ->
-                                    if (
-                                        request.requestUrl
-                                            ?.encodedPath
-                                            ?.endsWith("/api/projects") == true
-                                    )
-                                        """{"projects":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/agents") ==
-                                            true
-                                    )
-                                        """{"agents":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
-                                            true
-                                    )
-                                        """{"mcps":[]}"""
-                                    else "[]"
+                                else -> emptyCollectionBody(request.requestUrl?.encodedPath)
                             }
                         return MockResponse().setBody(body).apply {
                             if (slowRefresh && path.endsWith("/skills"))
@@ -166,32 +111,29 @@ abstract class SkillMentionCases {
             val vm =
                 CairnViewModel(
                     ApplicationProvider.getApplicationContext<Application>(),
-                    SkillVault(),
+                    MemoryVault(),
                     beaconOrigin = "",
                 )
-            val models = ViewModelStore().apply { put("fixture", vm) }
-            var mounted by mutableStateOf(true)
+            val ui = FixtureUi(compose)
             var backDispatcher: OnBackPressedDispatcher? = null
             try {
-                compose.setContent {
-                    if (mounted) {
-                        backDispatcher =
-                            LocalOnBackPressedDispatcherOwner.current?.onBackPressedDispatcher
-                        val state by vm.state.collectAsStateWithLifecycle()
-                        LaunchedEffect(Unit) {
-                            vm.state.first { it.ready }
-                            if (!vm.state.value.session.authenticated)
-                                vm.connect(server.url("/").toString())
-                        }
-                        CairnTheme {
-                            if (state.session.authenticated)
-                                ChatScreen(
-                                    vm,
-                                    state,
-                                    "6cc6efab-10af-54c7-a91b-dcff664166a1",
-                                    openChat = {},
-                                )
-                        }
+                ui.setContent(vm) {
+                    backDispatcher =
+                        LocalOnBackPressedDispatcherOwner.current?.onBackPressedDispatcher
+                    val state by vm.state.collectAsStateWithLifecycle()
+                    LaunchedEffect(Unit) {
+                        vm.state.first { it.ready }
+                        if (!vm.state.value.session.authenticated)
+                            vm.connect(server.url("/").toString())
+                    }
+                    CairnTheme {
+                        if (state.session.authenticated)
+                            ChatScreen(
+                                vm,
+                                state,
+                                "6cc6efab-10af-54c7-a91b-dcff664166a1",
+                                openChat = {},
+                            )
                     }
                 }
                 // History and suggestions render asynchronously on slower machines.
@@ -203,6 +145,18 @@ abstract class SkillMentionCases {
                     compose.waitUntil(15000) {
                         compose.onAllNodes(matcher).fetchSemanticsNodes().isEmpty()
                     }
+                fun sendAndReadText(): String? {
+                    compose.waitUntil(15000) {
+                        compose
+                            .onAllNodes(hasTestTag("conversation-send") and isEnabled())
+                            .fetchSemanticsNodes()
+                            .isNotEmpty()
+                    }
+                    compose.onNodeWithTag("conversation-send").performClick()
+                    compose.waitUntil(10000) { sent.size == 1 }
+                    return sent.single()["text"]?.jsonPrimitive?.content
+                }
+
                 shown(hasText("Merci d’utiliser \$review ici"))
                 // The placeholder and history can render while connect() is still refreshing
                 // the installation. A disabled TextField deliberately has no SetText action.
@@ -247,15 +201,7 @@ abstract class SkillMentionCases {
                     gone(hasTestTag("skill-suggestions"))
                     field.performTextReplacement("\$css")
                     shown(empty)
-                    compose.waitUntil(15000) {
-                        compose
-                            .onAllNodes(hasTestTag("conversation-send") and isEnabled())
-                            .fetchSemanticsNodes()
-                            .isNotEmpty()
-                    }
-                    compose.onNodeWithTag("conversation-send").performClick()
-                    compose.waitUntil(10000) { sent.size == 1 }
-                    assertEquals("\$css", sent[0]["text"]?.jsonPrimitive?.content)
+                    assertEquals("\$css", sendAndReadText())
                     return
                 }
                 field.performTextInput("\$unknown")
@@ -292,34 +238,14 @@ abstract class SkillMentionCases {
                 // `$5` is not a skill and must not reopen the list.
                 field.performTextInput(" pour \$5")
                 compose.onNodeWithTag("skill-suggestions").assertDoesNotExist()
-                compose.waitUntil(15000) {
-                    compose
-                        .onAllNodes(hasTestTag("conversation-send") and isEnabled())
-                        .fetchSemanticsNodes()
-                        .isNotEmpty()
-                }
-                compose.onNodeWithTag("conversation-send").performClick()
-                compose.waitUntil(10000) { sent.size == 1 }
-                assertEquals(
-                    "Lance \$review maintenant pour \$5",
-                    sent[0]["text"]?.jsonPrimitive?.content,
-                )
+                assertEquals("Lance \$review maintenant pour \$5", sendAndReadText())
             } finally {
-                // Dispose UI-owned connections before clearing the model and closing HTTP.
-                compose.runOnIdle { mounted = false }
-                compose.waitForIdle()
-                compose.runOnIdle { models.clear() }
+                try {
+                    compose.waitForIdle()
+                } finally {
+                    ui.close()
+                }
             }
         }
-    }
-}
-
-private class SkillVault : SessionVault {
-    private val values = mutableMapOf<String, String>()
-
-    override fun read(origin: String) = values[origin]
-
-    override fun write(origin: String, cookie: String?) {
-        if (cookie == null) values.remove(origin) else values[origin] = cookie
     }
 }

@@ -56,6 +56,12 @@ impl ProjectSettings {
         let mut branch = self.base_branch.chars();
         if !branch.next().is_some_and(|c| c.is_ascii_alphanumeric())
             || !branch.all(|c| c.is_ascii_alphanumeric() || "_/.-".contains(c))
+            || self.base_branch.contains("..")
+            || self.base_branch.ends_with('.')
+            || self
+                .base_branch
+                .split('/')
+                .any(|part| part.is_empty() || part.starts_with('.') || part.ends_with(".lock"))
         {
             return Err("Enter a valid base branch.");
         }
@@ -145,6 +151,34 @@ fn creation_id<'de, D: serde::Deserializer<'de>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn base_branch_must_form_a_valid_git_ref() {
+        let mut settings: ProjectSettings = serde_json::from_value(serde_json::json!({
+            "name": "Project",
+            "path": "/workspace",
+            "baseBranch": "feature/1.2-rc_1",
+        }))
+        .unwrap();
+        settings.validate().unwrap();
+
+        for branch in [
+            "feature..x",
+            "main/",
+            "main.",
+            "a//b",
+            "a/.b",
+            "a.lock/b",
+            "main.lock",
+        ] {
+            settings.base_branch = branch.into();
+            assert_eq!(
+                settings.validate(),
+                Err("Enter a valid base branch."),
+                "{branch}"
+            );
+        }
+    }
 
     #[test]
     fn project_contracts_apply_defaults_and_reject_invalid_commands() {

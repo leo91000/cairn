@@ -38,19 +38,25 @@ internal fun ChatPlanSettings(
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
-    suspend fun reload() {
+
+    suspend fun request(update: ChatPlanSettings? = null) {
+        if (busy) return
         busy = true
         error = null
         try {
-            settings = load()
+            settings = if (update == null) load() else save(update)
         } catch (e: Exception) {
             if (e is CancellationException) throw e
-            error = e.message ?: "Impossible de charger les paramètres."
+            error =
+                e.message
+                    ?: if (update == null) "Impossible de charger les paramètres."
+                    else "Impossible d’enregistrer les paramètres."
         } finally {
             busy = false
         }
     }
-    LaunchedEffect(Unit) { reload() }
+
+    LaunchedEffect(Unit) { request() }
     Panel {
         Explained(
             "Mode Plan du chat",
@@ -72,25 +78,14 @@ internal fun ChatPlanSettings(
                 checked = current.enabled,
                 enabled = !busy,
                 onCheckedChange = { enabled ->
-                    scope.launch {
-                        busy = true
-                        error = null
-                        try {
-                            settings = save(current.copy(enabled = enabled))
-                        } catch (e: Exception) {
-                            if (e is CancellationException) throw e
-                            error = e.message ?: "Impossible d’enregistrer les paramètres."
-                        } finally {
-                            busy = false
-                        }
-                    }
+                    scope.launch { request(current.copy(enabled = enabled)) }
                 },
             )
         }
         if (busy) LinearProgressIndicator()
         error?.let {
             Text(it, color = MaterialTheme.colorScheme.error)
-            OutlinedButton(enabled = !busy, onClick = { scope.launch { reload() } }) {
+            OutlinedButton(enabled = !busy, onClick = { scope.launch { request() } }) {
                 Text("Recharger les paramètres du mode Plan")
             }
         }

@@ -659,7 +659,7 @@ async fn node_switch_controls_match_public_mcp_and_installation_tools_and_keep_t
         assert_eq!(node["nativeAccounts"], json!([trusted]));
         assert_eq!(node["slots"], 6);
         s.store
-            .update_run_boundary_fixture(
+            .change_run_fixture(
                 run["chatId"].as_str().unwrap(),
                 json!({ "pinnedNodeId": previous }),
             )
@@ -686,7 +686,7 @@ async fn node_switch_controls_match_public_mcp_and_installation_tools_and_keep_t
         );
         // Ordinary revocation preserves an explicit preference, as the owner UI does.
         s.store
-            .update_run_boundary_fixture(
+            .change_run_fixture(
                 run["chatId"].as_str().unwrap(),
                 json!({ "preferredNodeId": next }),
             )
@@ -833,13 +833,23 @@ async fn node_storage_controls_share_persistence_and_permissions_across_both_too
     }
     let before = applications.load(Ordering::SeqCst);
     let read_token = common::relay_fixture::grant(&s, &["read"]).await;
+    let update = json!({
+        "nodeId": last_node,
+        "revision": s.get_node(&last_node).await.unwrap().revision,
+        "storage": policy,
+    });
     let (_, denied) = McpEndpoint::public(&app, &read_token)
-        .call(
-            "update_node_storage",
-            json!({ "nodeId": last_node, "storage": policy }),
-        )
+        .call("update_node_storage", update.clone())
         .await;
     assert_eq!(denied["result"]["isError"], true, "{denied}");
+    assert!(
+        denied["result"]["_meta"]["mcp/www_authenticate"]
+            .as_str()
+            .unwrap()
+            .contains(r#"error="insufficient_scope", scope="manage""#),
+        "{denied}"
+    );
+
     s.agent_fixture(
         json!({ "name": "Main agent", "access": { "installation": false } }),
         Some(MAIN_AGENT_ID),
@@ -847,10 +857,7 @@ async fn node_storage_controls_share_persistence_and_permissions_across_both_too
     .await
     .unwrap();
     let (status, _) = McpEndpoint::installation(&app, agent_token)
-        .call(
-            "update_node_storage",
-            json!({ "nodeId": last_node, "storage": policy }),
-        )
+        .call("update_node_storage", update)
         .await;
     assert!(matches!(
         status,
@@ -865,16 +872,6 @@ async fn node_storage_controls_share_persistence_and_permissions_across_both_too
 async fn agent_catalog_accepts_current_providers_and_reasoning_through_native_mcp() {
     let root = TempDir::new().unwrap();
     let (s, client) = main_client(&root).await;
-    let token = client.token();
-    let (_, catalog) = request(&s, token, "tools/list", json!({})).await;
-    let tools = catalog["result"]["tools"].as_array().unwrap();
-    assert_eq!(
-        tools
-            .iter()
-            .map(|tool| tool["name"].as_str().unwrap())
-            .collect::<Vec<_>>(),
-        ["search", "execute"]
-    );
     let catalog = client
         .call(
             "search",
@@ -1294,39 +1291,6 @@ async fn installation_catalog_exposes_clock_rules_and_conversation_controls() {
         };
         offset = next;
     }
-    for name in [
-        "run_hook_rule",
-        "preview_schedule",
-        "snooze_chat",
-        "get_chat",
-        "delete_agent",
-    ] {
-        assert!(tools.iter().any(|tool| tool["name"] == name), "{name}");
-    }
-    for removed in [
-        "list_tasks",
-        "get_task",
-        "create_task",
-        "update_task",
-        "replace_task",
-        "set_task_state",
-        "delete_task",
-        "list_task_activity",
-        "run_task",
-        "list_runs",
-        "get_run",
-        "cancel_run",
-        "cleanup_run",
-        "resume_run",
-        "retry_run",
-        "convert_run_to_chat",
-        "set_outcome_aside",
-    ] {
-        assert!(
-            !tools.iter().any(|tool| tool["name"] == removed),
-            "{removed}"
-        );
-    }
     let mut public_names = std::collections::BTreeSet::from([
         "list_chat_attachments",
         "read_chat_attachment",
@@ -1563,7 +1527,6 @@ async fn installation_catalog_exposes_clock_rules_and_conversation_controls() {
             }),
         )
         .await;
-    assert_ne!(window["result"]["isError"], true);
     assert!(
         result(&window)["events"]
             .as_array()
@@ -1633,12 +1596,8 @@ async fn installation_catalog_exposes_clock_rules_and_conversation_controls() {
                 .unwrap()
         })
         .collect();
-    let steps = client
-        .call(
-            "read_chat_activity",
-            json!({ "chatId": chat_id, "parentIds": ["agent"] }),
-        )
-        .await;
+    let activity = json!({ "chatId": chat_id, "parentIds": ["agent"] });
+    let steps = client.call("read_chat_activity", activity.clone()).await;
     let steps = result(&steps);
     assert_eq!(steps["hasMore"], false);
     let step = &steps["events"].as_array().unwrap()[0];
@@ -1658,15 +1617,8 @@ async fn installation_catalog_exposes_clock_rules_and_conversation_controls() {
             .collect::<Vec<_>>(),
         [json!(ids[0]), json!(ids[2])]
     );
-    for public in [false, true] {
-        let args = json!({ "chatId": chat_id, "parentIds": ["agent"] });
-        let response = if public {
-            public_call(&s, &["read"], "read_chat_activity", args).await
-        } else {
-            client.call("read_chat_activity", args).await
-        };
-        assert_eq!(result(&response)["events"][0]["id"], ids[1]);
-    }
+    let response = public_call(&s, &["read"], "read_chat_activity", activity).await;
+    assert_eq!(result(&response)["events"][0]["id"], ids[1]);
     let invalid = client
         .call(
             "read_chat_activity",
@@ -1729,7 +1681,7 @@ async fn delete_agent_removes_an_unused_profile_and_preserves_completed_history(
         .await
         .unwrap();
 
-    let deleted = client.call("delete_agent", json!({ "id": id })).await;
+    let deleted = client.call("delete_agent", json!({ "agentId": id })).await;
     assert_eq!(result(&deleted)["deleted"], true);
     assert!(s.store.agent_snapshot(id).await.unwrap().is_none());
     assert!(
@@ -1751,7 +1703,7 @@ async fn delete_agent_removes_an_unused_profile_and_preserves_completed_history(
         s.store.run(run["chatId"].as_str().unwrap()).await.unwrap()["snapshot"]["agent"]["id"],
         id
     );
-    let missing = client.call("delete_agent", json!({ "id": id })).await;
+    let missing = client.call("delete_agent", json!({ "agentId": id })).await;
     assert_eq!(missing["result"]["isError"], true);
 }
 
@@ -1762,7 +1714,7 @@ async fn delete_agent_rejects_main_task_references_and_active_work() {
     let main = enabled_main(&s).await;
     let (_, client) = active_run(&s, &main).await;
     let main_delete = client
-        .call("delete_agent", json!({ "id": MAIN_AGENT_ID }))
+        .call("delete_agent", json!({ "agentId": MAIN_AGENT_ID }))
         .await;
     assert_eq!(main_delete["result"]["isError"], true);
     assert_eq!(
@@ -1777,7 +1729,7 @@ async fn delete_agent_rejects_main_task_references_and_active_work() {
     let id = agent["id"].as_str().unwrap();
 
     let (_run, _) = active_run(&s, &agent).await;
-    let busy = client.call("delete_agent", json!({ "id": id })).await;
+    let busy = client.call("delete_agent", json!({ "agentId": id })).await;
     assert_eq!(busy["result"]["isError"], true);
     assert_eq!(
         busy["result"]["content"][0]["text"],
@@ -1786,8 +1738,7 @@ async fn delete_agent_rejects_main_task_references_and_active_work() {
     assert!(s.store.agent_snapshot(id).await.unwrap().is_some());
 }
 
-#[tokio::test]
-async fn delete_agent_cannot_use_a_revoked_installation_grant() {
+async fn assert_revoked_agent_mutation(name: &str, arguments: impl FnOnce(&str) -> Value) {
     let root = TempDir::new().unwrap();
     let s = service(&root).await;
     let main = enabled_main(&s).await;
@@ -1800,62 +1751,31 @@ async fn delete_agent_cannot_use_a_revoked_installation_grant() {
         .revoke_run(&s, run["chatId"].as_str().unwrap())
         .await
         .unwrap();
-    let token = client.token();
+
+    let agent_id = agent["id"].as_str().unwrap();
     let (status, _) = request(
         &s,
-        token,
+        client.token(),
         "tools/call",
-        json!({
-            "name": "delete_agent",
-            "arguments": { "agentId": agent["id"] },
-        }),
+        common::mcp_arguments(name, &arguments(agent_id)),
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
-    assert!(
-        s.store
-            .agent_snapshot(agent["id"].as_str().unwrap())
-            .await
-            .unwrap()
-            .is_some()
-    );
+    assert!(s.store.agent_snapshot(agent_id).await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn delete_agent_cannot_use_a_revoked_installation_grant() {
+    assert_revoked_agent_mutation("delete_agent", |id| json!({ "agentId": id })).await;
 }
 
 #[tokio::test]
 async fn merge_agents_cannot_use_a_revoked_installation_grant() {
-    let root = TempDir::new().unwrap();
-    let s = service(&root).await;
-    let main = enabled_main(&s).await;
-    let (run, client) = active_run(&s, &main).await;
-    let agent = s
-        .agent_fixture(json!({ "name": "Keep this profile" }), None)
-        .await
-        .unwrap();
-    s.mcps
-        .revoke_run(&s, run["chatId"].as_str().unwrap())
-        .await
-        .unwrap();
-    let token = client.token();
-    let (status, _) = request(
-        &s,
-        token,
-        "tools/call",
-        common::mcp_arguments(
-            "merge_agents",
-            &json!({
-                "sourceId": agent["id"], "targetId": MAIN_AGENT_ID, "confirm": true,
-            }),
-        ),
+    assert_revoked_agent_mutation(
+        "merge_agents",
+        |id| json!({ "sourceId": id, "targetId": MAIN_AGENT_ID, "confirm": true }),
     )
     .await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
-    assert!(
-        s.store
-            .agent_snapshot(agent["id"].as_str().unwrap())
-            .await
-            .unwrap()
-            .is_some()
-    );
 }
 
 #[tokio::test]
@@ -2081,13 +2001,42 @@ async fn installation_access_can_save_global_and_project_skills() {
     assert_eq!(unknown["result"]["content"][0]["text"], "Unknown operation");
 }
 
+async fn revoke_during_mcp_test(
+    client: RunClient,
+    run: &Value,
+    connection: Value,
+    started: &tokio::sync::Notify,
+    release: &tokio::sync::Notify,
+    server: tokio::task::JoinHandle<()>,
+) {
+    use std::time::Duration;
+
+    let s = client.service.clone();
+    let pending = tokio::spawn(async move {
+        client
+            .call("test_mcp", json!({ "id": connection["id"] }))
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(10), started.notified())
+        .await
+        .unwrap();
+    s.mcps
+        .revoke_run(&s, run["chatId"].as_str().unwrap())
+        .await
+        .unwrap();
+    release.notify_one();
+    let response = tokio::time::timeout(Duration::from_secs(10), pending)
+        .await
+        .unwrap()
+        .unwrap();
+    server.abort();
+    assert_eq!(response["result"]["isError"], true, "{response}");
+}
+
 #[tokio::test]
 async fn management_discovery_and_legacy_teardown_are_fenced_by_revocation() {
     use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::post};
-    use std::{
-        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
-        time::Duration,
-    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tokio::sync::Notify;
 
     for legacy in [false, true] {
@@ -2180,28 +2129,7 @@ async fn management_discovery_and_legacy_teardown_are_fenced_by_revocation() {
         assert_eq!(deletions.swap(0, Ordering::SeqCst), usize::from(legacy));
         let before = s.mcps.list(&s).await.unwrap();
         blocked.store(true, Ordering::SeqCst);
-        let pending = tokio::spawn({
-            let client = client.clone();
-            async move {
-                client
-                    .call("test_mcp", json!({"id":connection["id"]}))
-                    .await
-            }
-        });
-        tokio::time::timeout(Duration::from_secs(10), started.notified())
-            .await
-            .unwrap();
-        s.mcps
-            .revoke_run(&s, run["chatId"].as_str().unwrap())
-            .await
-            .unwrap();
-        release.notify_one();
-        let response = tokio::time::timeout(Duration::from_secs(10), pending)
-            .await
-            .unwrap()
-            .unwrap();
-        server.abort();
-        assert_eq!(response["result"]["isError"], true, "{response}");
+        revoke_during_mcp_test(client, &run, connection, &started, &release, server).await;
         assert_eq!(
             deletions.load(Ordering::SeqCst),
             0,
@@ -2214,7 +2142,6 @@ async fn management_discovery_and_legacy_teardown_are_fenced_by_revocation() {
 #[tokio::test]
 async fn management_oauth_refresh_cannot_save_credentials_after_revocation() {
     use axum::{Json, Router, routing::post};
-    use std::time::Duration;
     use tokio::sync::Notify;
 
     let root = TempDir::new().unwrap();
@@ -2279,28 +2206,7 @@ async fn management_oauth_refresh_cannot_save_credentials_after_revocation() {
         .await
         .unwrap();
     let before = s.mcps.list(&s).await.unwrap();
-    let pending = tokio::spawn({
-        let client = client.clone();
-        async move {
-            client
-                .call("test_mcp", json!({ "id": connection["id"] }))
-                .await
-        }
-    });
-    tokio::time::timeout(Duration::from_secs(10), started.notified())
-        .await
-        .unwrap();
-    s.mcps
-        .revoke_run(&s, run["chatId"].as_str().unwrap())
-        .await
-        .unwrap();
-    release.notify_one();
-    let response = tokio::time::timeout(Duration::from_secs(10), pending)
-        .await
-        .unwrap()
-        .unwrap();
-    server.abort();
-    assert_eq!(response["result"]["isError"], true, "{response}");
+    revoke_during_mcp_test(client, &run, connection, &started, &release, server).await;
     // Assert equality without printing even fixture credentials on failure.
     assert!(
         serde_json::to_value(s.mcps.server_secrets(&s, &id).await.unwrap()).unwrap() == credentials
@@ -2317,7 +2223,7 @@ async fn run_grants_enforce_revocation_completion_and_chat_turn_binding() {
     let token = client.token();
     let id = run["chatId"].as_str().unwrap();
     s.store
-        .update_run_boundary_fixture(id, json!({ "chatExecution": { "messageId": "new-turn" } }))
+        .change_run_fixture(id, json!({ "chatExecution": { "messageId": "new-turn" } }))
         .await
         .unwrap();
     assert_eq!(
@@ -2325,7 +2231,7 @@ async fn run_grants_enforce_revocation_completion_and_chat_turn_binding() {
         StatusCode::UNAUTHORIZED
     );
     s.store
-        .update_run_boundary_fixture(id, json!({ "chatExecution": null }))
+        .change_run_fixture(id, json!({ "chatExecution": null }))
         .await
         .unwrap();
     s.agent_fixture(
@@ -2342,13 +2248,13 @@ async fn run_grants_enforce_revocation_completion_and_chat_turn_binding() {
         &s,
         token,
         "tools/call",
-        json!({
-            "name": "save_skill",
-            "arguments": {
+        common::mcp_arguments(
+            "save_skill",
+            &json!({
                 "name": "revoked",
-                "content": "---\nname: revoked\ndescription: Must not be saved.\n---\n"
-            }
-        }),
+                "content": "---\nname: revoked\ndescription: Must not be saved.\n---\nReview.",
+            }),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);

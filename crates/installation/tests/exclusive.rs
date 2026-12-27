@@ -17,7 +17,7 @@ use tokio::sync::Mutex;
 const NATIVE_NODE_ID: &str = "e160ec69-e129-464c-846c-42b99ec69484";
 
 struct Fixture {
-    root: tempfile::TempDir,
+    _root: tempfile::TempDir,
     s: Arc<Service>,
     remote: Arc<Mutex<Value>>,
     run: String,
@@ -80,7 +80,7 @@ impl Fixture {
         .await
         .unwrap();
         let mut fixture = Self {
-            root,
+            _root: root,
             s,
             remote,
             run: String::new(),
@@ -177,11 +177,7 @@ async fn backup_without_requests_releases_an_orphaned_controller_reservation() {
     });
     assert!(
         f.s.store
-            .read(|db| Ok(db
-                .exclusive_reservations()?
-                .into_iter()
-                .map(|record| serde_json::to_value(record).unwrap())
-                .collect::<Vec<_>>()))
+            .read(|db| db.exclusive_reservations())
             .await
             .unwrap()
             .is_empty()
@@ -262,7 +258,6 @@ async fn manager_acquisition_is_idempotent_fenced_and_released_before_waiting() 
             .unwrap()["exclusiveReservation"]
             .is_null()
     );
-    assert!(f.root.path().exists());
 }
 
 #[tokio::test]
@@ -372,29 +367,32 @@ async fn another_run_cannot_release_and_the_next_request_waits_in_order() {
     );
     let mut pending = request();
     pending["waitSeconds"] = 5.into();
-    let s = f.s.clone();
-    let task = tokio::spawn(async move { exclusive::acquire(&s, &token, &pending).await.unwrap() });
-    while f
-        .s
-        .store
-        .read(|db| {
-            Ok(db
-                .exclusive_reservations()?
-                .into_iter()
-                .map(|record| serde_json::to_value(record).unwrap())
-                .collect::<Vec<_>>())
-        })
-        .await
-        .unwrap()
-        .len()
-        < 2
-    {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert_eq!(f.remote.lock().await["reservation"]["id"], acquired["id"]);
-    exclusive::release(&f.s, &f.token, &release).await.unwrap();
+
+    let release_when_queued = async {
+        while f
+            .s
+            .store
+            .read(|db| db.exclusive_reservations())
+            .await?
+            .len()
+            < 2
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(f.remote.lock().await["reservation"]["id"], acquired["id"]);
+        exclusive::release(&f.s, &f.token, &release).await
+    };
+    let (next, _) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::try_join!(
+            exclusive::acquire(&f.s, &token, &pending),
+            release_when_queued
+        )
+    })
+    .await
+    .expect("second reservation did not queue and acquire after release")
+    .unwrap();
     f.until(|record| record["state"] == "released").await;
-    assert_eq!(task.await.unwrap()["state"], "acquired");
+    assert_eq!(next["state"], "acquired");
     assert_eq!(f.remote.lock().await["reservation"]["epoch"], 44);
     assert_eq!(
         exclusive::release(&f.s, &f.token, &release).await.unwrap()["state"],

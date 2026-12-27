@@ -119,6 +119,7 @@ internal class ActivityReader(
                 Opened.Read(source.content(chatId, eventId))
             } catch (e: CancellationException) {
                 details.remove(key)
+                detailOrder.remove(key)
                 throw e
             } catch (e: Exception) {
                 Opened.Failed(failure(e))

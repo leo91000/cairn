@@ -2,6 +2,7 @@ import type { Page } from '@playwright/test'
 import type { PluginConnection } from '../../apps/web/src/plugins'
 import type { Account, SignIn } from '../../packages/contracts/accounts'
 import type { McpView } from '../../packages/contracts/mcp'
+import type { Workspace } from './fixtures'
 import { Buffer } from 'node:buffer'
 import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
@@ -21,6 +22,12 @@ import {
 import { expectTarget, openSettings, sectionLink } from './navigation'
 import { scheduleDefinition } from './schedule-fixture'
 
+async function startProjectChat(workspace: Workspace, projectId: string, text: string, agentId?: string) {
+  const chat = await workspace.api('/api/chats', 'POST', { projectId, agentId })
+  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text })
+  return chat
+}
+
 test('a project card says what happens in it and starts a task there', async ({ page, workspace }) => {
   initializeRepository(workspace.projectPath)
   // Nothing runs in this one, so nothing is fetched from its address.
@@ -36,12 +43,10 @@ test('a project card says what happens in it and starts a task there', async ({ 
   })
   const system = (await workspace.api('/api/projects')).projects.find((project: { name: string }) => project.name === 'Design system')
   workspace.service.agent({ name: 'Writer', access: { projects: [system.id] } })
-  const chat = await workspace.api('/api/chats', 'POST', { projectId: system.id })
-  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Rebuild the settings page. fixture:chat-hang' })
+  await startProjectChat(workspace, system.id, 'Rebuild the settings page. fixture:chat-hang')
 
   await page.setViewportSize({ width: 1440, height: 900 })
-  await page.goto(workspacePath('/projects'))
-  await signIn(page)
+  await signIn(page, '/projects')
   const card = (name: string) => page.getByTestId('project-card').filter({ has: page.getByRole('heading', { name, exact: true }) })
   const work = card('Design system').getByRole('link', { name: /^Main agent is working on / })
   await expect(work).toBeVisible({ timeout: 20000 })
@@ -86,8 +91,7 @@ test('a project page gathers its conversations, rules, agents and code', async (
   await workspace.api('/api/chats', 'POST', { projectId: website.id, agentId: designer.id })
   await workspace.api('/api/chats', 'POST', { projectId: other.id })
 
-  await page.goto(workspacePath('/projects'))
-  await signIn(page)
+  await signIn(page, '/projects')
   await page.getByRole('link', { name: 'Website', exact: true }).press('Enter')
   await expect(page).toHaveURL(workspacePath(`/projects/${website.id}`))
   await expect(page.getByRole('heading', { name: 'Website', level: 1 })).toBeFocused()
@@ -150,8 +154,7 @@ test('a project page gathers its conversations, rules, agents and code', async (
 
 test('a project page left empty by a deletion says so, and deleting there returns to the list', async ({ page, workspace }) => {
   const website = await workspace.service.project({ name: 'Website', path: workspace.projectPath })
-  await page.goto(workspacePath('/projects/00000000-0000-4000-8000-0000000000aa'))
-  await signIn(page)
+  await signIn(page, '/projects/00000000-0000-4000-8000-0000000000aa')
   await expect(page.getByText('This project no longer exists.')).toBeVisible()
   await page.getByRole('main').getByRole('link', { name: 'Back to projects', exact: true }).last().click()
   await page.getByRole('link', { name: 'Website', exact: true }).click()
@@ -168,15 +171,12 @@ test('a project card puts what waits for the person first', async ({ page, works
   const system = (await workspace.api('/api/projects')).projects.find((project: { name: string }) => project.name === 'Design system')
   // This agent asks for an environment the test installation does not have.
   const writer = workspace.service.agent({ name: 'Writer', access: { projects: [system.id] } })
-  const failed = await workspace.api('/api/chats', 'POST', { projectId: system.id, agentId: writer!.id })
-  await workspace.api(`/api/chats/${failed.id}/messages`, 'POST', { id: randomUUID(), text: 'Rename the tokens' })
+  const failed = await startProjectChat(workspace, system.id, 'Rename the tokens', writer!.id)
   await expect.poll(async () => (await workspace.api(`/api/chats/${failed.id}`)).execution?.status, { timeout: 20000 }).toBe('failed')
-  const working = await workspace.api('/api/chats', 'POST', { projectId: system.id })
-  await workspace.api(`/api/chats/${working.id}/messages`, 'POST', { id: randomUUID(), text: 'Rebuild the settings page. fixture:chat-hang' })
+  const working = await startProjectChat(workspace, system.id, 'Rebuild the settings page. fixture:chat-hang')
   await expect.poll(async () => (await workspace.api(`/api/chats/${working.id}`)).execution?.status, { timeout: 20000 }).toBe('running')
 
-  await page.goto(workspacePath('/projects'))
-  await signIn(page)
+  await signIn(page, '/projects')
   const card = page.getByTestId('project-card').filter({ has: page.getByRole('heading', { name: 'Design system', exact: true }) })
   await expect(card.getByRole('link', { name: 'Rename the tokens', exact: true })).toBeVisible()
   await expect(card).toContainText('Failed')
@@ -184,24 +184,17 @@ test('a project card puts what waits for the person first', async ({ page, works
 
 test('a project card puts a question before a later failure, and an unread result before a later conversation', async ({ page, workspace }) => {
   const system = (await workspace.api('/api/projects')).projects.find((project: { name: string }) => project.name === 'Design system')
-  const start = async (text: string, agentId?: string) => {
-    const chat = await workspace.api('/api/chats', 'POST', { projectId: system.id, agentId })
-    await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text })
-    return chat
-  }
-
   const status = (id: string) => expect.poll(async () => (await workspace.api(`/api/chats/${id}`)).execution?.status, { timeout: 20000 })
   const unread = async (id: string) => (await workspace.api('/api/chats')).find((chat: { id: string }) => chat.id === id)?.unread
   // What ends before the first list is not to read.
   await workspace.api('/api/chats')
-  const result = await start('Name the colours')
+  const result = await startProjectChat(workspace, system.id, 'Name the colours')
   await status(result.id).toBe('succeeded')
-  const read = await start('Name the icons')
+  const read = await startProjectChat(workspace, system.id, 'Name the icons')
   await status(read.id).toBe('succeeded')
 
   await page.setViewportSize({ width: 390, height: 844 })
-  await page.goto(workspacePath(`/chats/${read.id}`))
-  await signIn(page)
+  await signIn(page, `/chats/${read.id}`)
   await expect.poll(() => unread(read.id)).toBe(false)
   expect(await unread(result.id)).toBe(true)
   await page.goto(workspacePath('/projects'))
@@ -213,11 +206,11 @@ test('a project card puts a question before a later failure, and an unread resul
   for (const control of [link, card.getByRole('link', { name: 'Design system', exact: true })])
     expect((await control.boundingBox())!.height).toBeGreaterThanOrEqual(44)
 
-  await start('Pick a font. fixture:cairn-question')
+  await startProjectChat(workspace, system.id, 'Pick a font. fixture:cairn-question')
   await expect(link).toContainText('Pick a font')
   // This agent asks for an environment the test installation does not have.
   const writer = workspace.service.agent({ name: 'Writer', access: { projects: [system.id] } })
-  const failed = await start('Rename the tokens', writer!.id)
+  const failed = await startProjectChat(workspace, system.id, 'Rename the tokens', writer!.id)
   await status(failed.id).toBe('failed')
   await page.reload()
   await expect(link).toContainText('Pick a font')
@@ -226,15 +219,9 @@ test('a project card puts a question before a later failure, and an unread resul
 test('a project card shows a queued conversation before an unread result', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   const system = (await workspace.api('/api/projects')).projects.find((project: { name: string }) => project.name === 'Design system')
-  const start = async (text: string) => {
-    const chat = await workspace.api('/api/chats', 'POST', { projectId: system.id })
-    await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text })
-    return chat
-  }
-
   await workspace.api('/api/chats')
-  const waiting = await start('Rebuild the settings page')
-  const result = await start('Name the colours')
+  const waiting = await startProjectChat(workspace, system.id, 'Rebuild the settings page')
+  const result = await startProjectChat(workspace, system.id, 'Name the colours')
   for (const chat of [waiting, result])
     await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status, { timeout: 20000 }).toBe('succeeded')
   // The first one waits for its machine; the other one ended and is unread.
@@ -264,8 +251,7 @@ test('a project card shows a queued conversation before an unread result', async
     body: `id: 0\nevent: batch\ndata: ${JSON.stringify(batch)}\n\n`,
   }))
 
-  await page.goto(workspacePath('/projects'))
-  await signIn(page)
+  await signIn(page, '/projects')
   const card = page.getByTestId('project-card').filter({ has: page.getByRole('heading', { name: 'Design system', exact: true }) })
   await expect(card.getByRole('link').nth(1)).toContainText('Rebuild the settings page')
   await expect(card).toContainText('Needs a free runner')
@@ -274,8 +260,7 @@ test('a project card shows a queued conversation before an unread result', async
 test('adding an account for a coding agent that has none leaves the keyboard on the page', async ({ page, workspace }) => {
   await seedCodexAccount(workspace, 'Studio', limits(34, 39))
   workspace.service.agent({ name: 'Reviewer', provider: 'claude' })
-  await page.goto(workspacePath('/connections'))
-  await signIn(page)
+  await signIn(page, '/connections')
   await page.getByRole('button', { name: 'Add Claude Code account', exact: true }).click()
   await page.getByRole('dialog').getByRole('button', { name: 'Continue to sign-in' }).click()
   const dialog = page.getByRole('dialog', { name: 'Connect your Claude account' })
@@ -295,8 +280,7 @@ test('adding an account for a coding agent that has none leaves the keyboard on 
 test('an account added elsewhere for a coding agent that had none leaves the keyboard on the page', async ({ page, workspace }) => {
   workspace.service.agent({ name: 'Reviewer', provider: 'codex' })
   workspace.service.store.set('codex-accounts-enabled', true)
-  await page.goto(workspacePath('/connections'))
-  await signIn(page)
+  await signIn(page, '/connections')
   const add = page.getByRole('button', { name: 'Add Codex account', exact: true })
   await add.focus()
   await seedCodexAccount(workspace, 'Studio', limits(34, 39))
@@ -305,8 +289,7 @@ test('an account added elsewhere for a coding agent that had none leaves the key
 })
 
 test('a finished sign-in gives the focus back to Add account', async ({ page }) => {
-  await page.goto(workspacePath('/connections'))
-  await signIn(page)
+  await signIn(page, '/connections')
   await page.getByRole('button', { name: 'Add account', exact: true }).click()
   const add = page.getByRole('dialog', { name: 'Add an account' })
   await add.getByRole('radio', { name: /Claude Code/ }).click()
@@ -320,19 +303,27 @@ test('a finished sign-in gives the focus back to Add account', async ({ page }) 
   await expect(page.getByRole('button', { name: 'Add account', exact: true })).toBeFocused()
 })
 
+const pendingClaudeSignIn: SignIn = {
+  accountId: 'fixture',
+  provider: 'claude',
+  state: 'pending',
+  phase: 'authorizing',
+  url: 'https://claude.example.test/authorize',
+  code: null,
+  acceptsCode: true,
+  expiresAt: null,
+  error: '',
+}
+
 test('a sign-in tried again, then being verified, keeps the keyboard in its window', async ({ page }) => {
   await useRelayForHttpMocks(page)
   let step: 'failed' | 'code' | 'verifying' = 'failed'
   let refusing = true
   const signingIn = (): SignIn => ({
-    accountId: 'fixture',
-    provider: 'claude',
+    ...pendingClaudeSignIn,
     state: step === 'failed' ? 'failed' : 'pending',
     phase: step === 'verifying' ? 'verifying' : 'authorizing',
-    url: 'https://claude.example.test/authorize',
-    code: null,
     acceptsCode: step === 'code',
-    expiresAt: null,
     error: step === 'failed' ? 'The code has expired.' : '',
   })
   await page.route(/\/api\/accounts(?:\/.*)?$/, async (route) => {
@@ -344,8 +335,7 @@ test('a sign-in tried again, then being verified, keeps the keyboard in its wind
     const response = await route.fetch({ url: route.request().url().replace(/\/api\/accounts.*$/, '/api/accounts'), method: 'GET', postData: undefined })
     return route.fulfill({ response, json: { ...await response.json(), signIn: signingIn() } })
   })
-  await page.goto(workspacePath('/connections'))
-  await signIn(page)
+  await signIn(page, '/connections')
   await page.getByRole('dialog', { name: 'Let’s try that again' }).getByRole('button', { name: 'Try again', exact: true }).press('Enter')
   const content = page.getByRole('dialog').getByRole('region', { name: 'Connect your Claude account' })
   await expect(content).toBeFocused()
@@ -364,15 +354,8 @@ test('a sign-in that ends well leaves no refusal on the page', async ({ page }) 
   await useRelayForHttpMocks(page)
   let finished = false
   const signingIn = (): SignIn => ({
-    accountId: 'fixture',
-    provider: 'claude',
+    ...pendingClaudeSignIn,
     state: finished ? 'complete' : 'pending',
-    phase: 'authorizing',
-    url: 'https://claude.example.test/authorize',
-    code: null,
-    acceptsCode: true,
-    expiresAt: null,
-    error: '',
   })
   await page.route(/\/api\/accounts(?:\/.*)?$/, async (route) => {
     if (route.request().url().endsWith('/code')) {
@@ -384,8 +367,7 @@ test('a sign-in that ends well leaves no refusal on the page', async ({ page }) 
     const response = await route.fetch()
     return route.fulfill({ response, json: { ...await response.json(), signIn: signingIn() } })
   })
-  await page.goto(workspacePath('/connections'))
-  await signIn(page)
+  await signIn(page, '/connections')
   await page.getByLabel('Claude authorization code').fill('fixture-code')
   await page.getByRole('button', { name: 'Finish sign-in', exact: true }).press('Enter')
   await expect(page.getByRole('dialog')).toHaveCount(0)
@@ -395,17 +377,6 @@ test('a sign-in that ends well leaves no refusal on the page', async ({ page }) 
 
 /** An overview of the accounts in which someone else starts a Claude sign-in, once `start` is called. */
 async function signInElsewhere(page: Page, answer: (accounts: Account[]) => Account[] = accounts => accounts) {
-  const pending: SignIn = {
-    accountId: 'fixture',
-    provider: 'claude',
-    state: 'pending',
-    phase: 'authorizing',
-    url: 'https://claude.example.test/authorize',
-    code: null,
-    acceptsCode: true,
-    expiresAt: null,
-    error: '',
-  }
   let started = false
   let polls = 0
   let cancelled = 0
@@ -417,7 +388,7 @@ async function signInElsewhere(page: Page, answer: (accounts: Account[]) => Acco
     // A refusal before signing in, or what else is read under this address.
     if (!Array.isArray(overview.accounts))
       return route.fulfill({ response })
-    const signIn = started ? pending : null
+    const signIn = started ? pendingClaudeSignIn : null
     await route.fulfill({ response, json: { ...overview, accounts: answer(overview.accounts), signIn } })
     if (signIn)
       polls++
@@ -443,8 +414,7 @@ test('a sign-in started elsewhere waits for the form in use to close', async ({ 
   await seedCodexAccount(workspace, 'Studio', limits(34, 39))
   let removed = false
   const elsewhere = await signInElsewhere(page, accounts => removed ? [] : accounts)
-  await page.goto(workspacePath('/connections'))
-  await signIn(page)
+  await signIn(page, '/connections')
   await page.getByRole('button', { name: 'Connect something', exact: true }).click()
   await page.getByRole('menuitem', { name: 'An MCP server', exact: true }).click()
   const form = page.getByRole('dialog')
@@ -474,8 +444,7 @@ test('a sign-in started elsewhere leaves the form of an account and what was typ
     modelProvider: 'opencode',
     modelProviderName: 'OpenCode',
   })))
-  await page.goto(workspacePath('/connections'))
-  await signIn(page)
+  await signIn(page, '/connections')
   await page.getByRole('button', { name: 'Add account', exact: true }).click()
   const add = page.getByRole('dialog', { name: 'Add an account' })
   const name = add.getByRole('textbox', { name: 'Name', exact: true })
@@ -517,8 +486,7 @@ test('an account that changes place while the page is read again keeps the keybo
     }))
     return route.fulfill({ response, json: { ...overview, accounts } })
   })
-  await page.goto(workspacePath('/connections'))
-  await signIn(page)
+  await signIn(page, '/connections')
   const rows = page.getByRole('region', { name: 'Claude Code accounts' }).getByRole('button', { name: /^(?:First|Second|Third)\b/ })
   await expect(rows.last()).toHaveAccessibleName(/^Third/)
   await rows.last().focus()
@@ -533,8 +501,7 @@ test('a sign-in that could not be cancelled keeps its window and says why', asyn
   await page.route(/\/api\/accounts\/sign-in$/, route => refused && route.request().method() === 'DELETE'
     ? route.fulfill({ status: 503, json: { error: 'The sign-in could not be stopped.' } })
     : route.continue())
-  await page.goto(workspacePath('/connections'))
-  await signIn(page)
+  await signIn(page, '/connections')
   await page.getByRole('button', { name: 'Add account', exact: true }).click()
   const add = page.getByRole('dialog', { name: 'Add an account' })
   await add.getByRole('radio', { name: /Claude Code/ }).click()
@@ -551,9 +518,14 @@ test('a sign-in that could not be cancelled keeps its window and says why', asyn
     await answer.promise
     await route.fulfill({ status: 503, json: { error: 'The accounts are out of reach.' } })
   })
-  await cancel.click()
-  await expect(page.getByRole('dialog')).toHaveCount(0)
-  answer.resolve()
+  try {
+    await cancel.click()
+    await expect(page.getByRole('dialog')).toHaveCount(0)
+  }
+  finally {
+    answer.resolve()
+  }
+
   await expect(page.getByText('The accounts are out of reach.')).toBeVisible()
   await expect(page.getByRole('dialog')).toHaveCount(0)
 })
@@ -570,8 +542,7 @@ test('Connections shows the accounts and the tools in use, and what waits for th
     auth: 'none',
   })
   await page.setViewportSize({ width: 1440, height: 900 })
-  await page.goto(workspacePath('/projects'))
-  await signIn(page)
+  await signIn(page, '/projects')
   // Never tested, the server waits for its owner: the list says so before the page is opened.
   await expect(sectionLink(page, 'Connections')).toHaveAccessibleDescription('1 needs you')
 
@@ -602,8 +573,7 @@ test('Connections shows the accounts and the tools in use, and what waits for th
 test('a paused account says which runs wait for it, on a phone too', async ({ page, workspace }) => {
   await seedCodexAccount(workspace, 'Personal', limits(), { enabled: false })
   await page.setViewportSize({ width: 390, height: 844 })
-  await page.goto(workspacePath('/connections'))
-  await signIn(page)
+  await signIn(page, '/connections')
   await expect(page.getByRole('region', { name: 'Codex accounts' })).toContainText('Codex runs wait until you resume an account.')
   await expect.poll(() => page.getByRole('main').evaluate(main => Math.max(...[main, ...main.querySelectorAll('*')]
     .filter(element => /auto|scroll/.test(getComputedStyle(element).overflowY))
@@ -629,13 +599,18 @@ async function serversRead(page: Page) {
   })
   return {
     fail: (failing: boolean) => control.failing = failing,
-    /** Holds the next reads: `asked` once one arrives, and `answer` lets them go. */
-    hold() {
+    /** Hold reads until the callback returns. The first request resolves `asked`. */
+    async hold(check: (asked: Promise<void>) => Promise<void>) {
       const asked = Promise.withResolvers<void>()
       const answer = Promise.withResolvers<void>()
       control.asked = asked.resolve
       control.held = answer.promise
-      return { asked: asked.promise, answer: answer.resolve }
+      try {
+        await check(asked.promise)
+      }
+      finally {
+        answer.resolve()
+      }
     },
   }
 }
@@ -643,20 +618,18 @@ async function serversRead(page: Page) {
 test('an empty list of servers keeps the keyboard in place while it is read again', async ({ page }) => {
   const servers = await serversRead(page)
   await page.setViewportSize({ width: 1440, height: 900 })
-  await page.goto(workspacePath('/mcps'))
-  await signIn(page)
+  await signIn(page, '/mcps')
   const add = page.getByRole('button', { name: 'Add your first MCP', exact: true })
   await expect(add).toBeVisible()
   await add.focus()
 
-  const { asked, answer } = servers.hold()
-  // Coming back to the tab reads what the list beside the page shows.
-  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
-  await asked
-  await expect(page.getByText('Loading connections…')).toHaveCount(0)
-  await expect(add).toBeFocused()
-
-  answer()
+  await servers.hold(async (asked) => {
+    // Coming back to the tab reads what the list beside the page shows.
+    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+    await asked
+    await expect(page.getByText('Loading connections…')).toHaveCount(0)
+    await expect(add).toBeFocused()
+  })
   await expect(add).toBeFocused()
 })
 
@@ -664,20 +637,19 @@ test('a list of servers that failed keeps its message and the keyboard while it 
   const servers = await serversRead(page)
   servers.fail(true)
   await page.setViewportSize({ width: 1440, height: 900 })
-  await page.goto(workspacePath('/mcps'))
-  await signIn(page)
+  await signIn(page, '/mcps')
   const failure = page.getByRole('alert').filter({ hasText: 'The servers are out of reach.' })
   const retry = failure.getByRole('button', { name: 'Try again', exact: true })
   await expect(retry).toBeVisible()
   await retry.focus()
 
-  const { asked, answer } = servers.hold()
-  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
-  await asked
-  await expect(retry).toBeFocused()
+  await servers.hold(async (asked) => {
+    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+    await asked
+    await expect(retry).toBeFocused()
 
-  servers.fail(false)
-  answer()
+    servers.fail(false)
+  })
   await expect(failure).toHaveCount(0)
   await expect(page.getByRole('button', { name: 'Add your first MCP', exact: true })).toBeVisible()
   await expect(page.getByRole('heading', { name: 'MCP servers', exact: true })).toBeFocused()
@@ -691,8 +663,7 @@ for (const [path, heading] of [['/connections', 'Tools'], ['/plugins', 'Plugins'
       ? route.fulfill({ status: 503, json: { error: 'The plugins are out of reach.' } })
       : route.continue())
     await page.setViewportSize({ width: 1440, height: 900 })
-    await page.goto(workspacePath(path))
-    await signIn(page)
+    await signIn(page, path)
     const failure = page.getByRole('alert').filter({ hasText: 'The plugins are out of reach.' })
     const retry = failure.getByRole('button', { name: 'Try again', exact: true })
     await retry.focus()
@@ -724,8 +695,7 @@ test('servers do not say that no agent uses them when the agents could not be re
     ? route.fulfill({ status: 503, json: { error: 'The agents are out of reach.' } })
     : route.continue())
   await page.setViewportSize({ width: 1440, height: 900 })
-  await page.goto(workspacePath('/mcps'))
-  await signIn(page)
+  await signIn(page, '/mcps')
   const row = page.locator('.mcp-row').filter({ hasText: 'Tickets' })
   await expect(row).toContainText('Not known yet')
   await expect(row).not.toContainText('No agent yet')
@@ -759,8 +729,7 @@ test('an account whose usage was read long ago says so', async ({ page, workspac
     const value = await response.json()
     return route.fulfill({ response, json: { ...value, accounts: value.accounts.map((account: object) => ({ ...account, stale })) } })
   })
-  await page.goto(workspacePath('/connections'))
-  await signIn(page)
+  await signIn(page, '/connections')
   const studio = page.getByRole('button', { name: /^Studio,/ })
   await expect(studio).toHaveAccessibleDescription(/Out of date.*66% left/)
   await expect(studio.getByText('Out of date', { exact: true })).toBeVisible()
@@ -771,20 +740,18 @@ test('an account whose usage was read long ago says so', async ({ page, workspac
 
 test('a lost connection does not leave the servers said to be missing while they are read again', async ({ page }) => {
   const servers = await serversRead(page)
-  await page.goto(workspacePath('/mcps'))
-  await signIn(page)
+  await signIn(page, '/mcps')
   const add = page.getByRole('button', { name: 'Add your first MCP', exact: true })
   await expect(add).toBeVisible()
 
-  const { asked, answer } = servers.hold()
-  await page.evaluate(() => window.dispatchEvent(new Event('offline')))
-  await expect(add).toHaveCount(0)
-  await page.evaluate(() => window.dispatchEvent(new Event('online')))
-  await asked
-  await expect(page.getByText('Loading connections…')).toBeVisible()
-  await expect(add).toHaveCount(0)
-
-  answer()
+  await servers.hold(async (asked) => {
+    await page.evaluate(() => window.dispatchEvent(new Event('offline')))
+    await expect(add).toHaveCount(0)
+    await page.evaluate(() => window.dispatchEvent(new Event('online')))
+    await asked
+    await expect(page.getByText('Loading connections…')).toBeVisible()
+    await expect(add).toHaveCount(0)
+  })
   await expect(add).toBeVisible()
 })
 
@@ -795,8 +762,7 @@ test('accounts that could not be read are not said to be missing', async ({ page
     ? route.fulfill({ status: 503, json: { error: 'The accounts are out of reach.' } })
     : route.continue())
   await page.setViewportSize({ width: 1440, height: 900 })
-  await page.goto(workspacePath('/connections'))
-  await signIn(page)
+  await signIn(page, '/connections')
   const none = page.getByText('No account yet.')
   await expect(page.getByRole('alert').filter({ hasText: 'The accounts are out of reach.' })).toBeVisible()
   await expect(none).toHaveCount(0)
@@ -812,8 +778,7 @@ test('lists that fail together are reported once', async ({ page }) => {
     ? route.fulfill({ status: 500, json: { error: 'Something broke.' } })
     : route.continue())
   await page.setViewportSize({ width: 1440, height: 900 })
-  await page.goto(workspacePath('/projects'))
-  await signIn(page)
+  await signIn(page, '/projects')
   const failures = page.getByRole('main').getByRole('alert').filter({ hasText: 'Something broke.' })
   await expect(failures).toHaveCount(1)
 
@@ -833,8 +798,7 @@ test('controls disabled while the accounts are read give the keyboard back', asy
   }
 
   await page.setViewportSize({ width: 390, height: 844 })
-  await page.goto(workspacePath('/connections'))
-  await signIn(page)
+  await signIn(page, '/connections')
   const check = page.getByRole('button', { name: 'Check usage now', exact: true })
   await check.press('Enter')
   await expect(check).toBeDisabled()
@@ -856,8 +820,7 @@ test('controls disabled while the accounts are read give the keyboard back', asy
 
 test('removing an account leaves the keyboard on the page', async ({ page, workspace }) => {
   await seedCodexAccount(workspace, 'Studio', limits(34, 39))
-  await page.goto(workspacePath('/connections'))
-  await signIn(page)
+  await signIn(page, '/connections')
   const studio = page.getByRole('button', { name: /^Studio,/ })
   await studio.press('Enter')
   const removal = page.getByRole('dialog', { name: 'Remove Studio?' })
@@ -884,8 +847,7 @@ test('a refused change to an account stays readable while the accounts are read 
     : route.continue())
   let renamed = 0
   page.on('request', request => renamed += request.method() === 'PUT' && /\/api\/accounts\/[^/]+$/.test(new URL(request.url()).pathname) ? 1 : 0)
-  await page.goto(workspacePath('/connections'))
-  await signIn(page)
+  await signIn(page, '/connections')
   await page.getByRole('button', { name: /^Studio,/ }).click()
   const detail = page.getByRole('dialog', { name: /^Studio/ })
   await detail.getByRole('button', { name: 'Remove', exact: true }).click()
@@ -917,8 +879,7 @@ test('a refused switch goes back, and one parallel run leaves the keyboard on th
   await page.route(/\/api\/accounts\/[^/]+$/, route => refusing && route.request().method() === 'PUT'
     ? route.fulfill({ status: 503, json: { error: 'The account could not be saved.' } })
     : route.continue())
-  await page.goto(workspacePath('/connections'))
-  await signIn(page)
+  await signIn(page, '/connections')
   await page.getByRole('button', { name: /^Studio,/ }).click()
   const detail = page.getByRole('dialog', { name: /^Studio/ })
   const enabled = detail.getByRole('switch', { name: 'Use for new runs', exact: true })
@@ -949,23 +910,27 @@ test('a project whose removal ends after leaving the page is gone when coming ba
     await answer.promise
     return route.fulfill({ status: 200, json: { deleted: true } })
   })
-  await page.goto(workspacePath('/connections'))
-  await signIn(page)
+  await signIn(page, '/connections')
   await sectionLink(page, 'Projects').click()
   await page.getByRole('button', { name: 'More for Design system', exact: true }).click()
   await page.getByRole('menuitem', { name: /^(?:Remove|Delete)/ }).click()
   const dialog = page.getByRole('dialog', { name: 'Remove this item?' })
-  await dialog.getByRole('button', { name: 'Remove', exact: true }).click()
-  await expect(dialog.getByRole('button', { name: 'Removing…', exact: true })).toBeVisible()
-  await page.goBack()
-  await expect(page).toHaveURL(/\/connections$/)
-  // The list read after the removal does not have it any more.
-  await page.route(/\/api\/projects$/, async (route) => {
-    const response = await route.fetch()
-    const output = await response.json() as { projects: { name: string }[] }
-    return route.fulfill({ response, json: { ...output, projects: output.projects.filter(project => project.name !== 'Design system') } })
-  })
-  answer.resolve()
+  try {
+    await dialog.getByRole('button', { name: 'Remove', exact: true }).click()
+    await expect(dialog.getByRole('button', { name: 'Removing…', exact: true })).toBeVisible()
+    await page.goBack()
+    await expect(page).toHaveURL(/\/connections$/)
+    // The list read after the removal does not have it any more.
+    await page.route(/\/api\/projects$/, async (route) => {
+      const response = await route.fetch()
+      const output = await response.json() as { projects: { name: string }[] }
+      return route.fulfill({ response, json: { ...output, projects: output.projects.filter(project => project.name !== 'Design system') } })
+    })
+  }
+  finally {
+    answer.resolve()
+  }
+
   await expect(page.locator('.toast')).toContainText('Removed')
   await sectionLink(page, 'Projects').click()
   await expect(page.getByRole('heading', { name: 'Projects', exact: true })).toBeVisible()
@@ -975,8 +940,7 @@ test('a project whose removal ends after leaving the page is gone when coming ba
 test('a list asked for before a deletion does not bring the project back', async ({ page, workspace }) => {
   await workspace.service.project({ name: 'Field notes', path: workspace.projectPath })
   await useRelayForHttpMocks(page)
-  await page.goto(workspacePath('/projects'))
-  await signIn(page)
+  await signIn(page, '/projects')
   await expect(page.getByRole('link', { name: 'Design system', exact: true })).toBeVisible()
   await page.route(/\/api\/projects\/[^/]+$/, route => route.request().method() === 'DELETE'
     ? route.fulfill({ status: 200, json: { deleted: true } })
@@ -1003,15 +967,20 @@ test('a list asked for before a deletion does not bring the project back', async
     await expect(page.getByRole('link', { name, exact: true })).toHaveCount(0)
   }
 
-  await remove('Field notes')
-  await remove('Design system')
-  await expect.poll(() => reads).toBe(2)
-  const answered = page.waitForResponse(/\/api\/projects$/)
-  early.resolve()
-  await answered
-  await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))))
-  await expect(page.getByRole('link', { name: 'Design system', exact: true })).toHaveCount(0)
-  late.resolve()
+  try {
+    await remove('Field notes')
+    await remove('Design system')
+    await expect.poll(() => reads).toBe(2)
+    const answered = page.waitForResponse(/\/api\/projects$/)
+    early.resolve()
+    await answered
+    await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))))
+    await expect(page.getByRole('link', { name: 'Design system', exact: true })).toHaveCount(0)
+  }
+  finally {
+    early.resolve()
+    late.resolve()
+  }
 })
 
 test('a refused project keeps its form and the keyboard on Save', async ({ page }) => {
@@ -1019,8 +988,7 @@ test('a refused project keeps its form and the keyboard on Save', async ({ page 
   await page.route(/\/api\/projects\/[^/]+$/, route => route.request().method() === 'PUT'
     ? route.fulfill({ status: 409, json: { error: 'This project changed elsewhere.' } })
     : route.continue())
-  await page.goto(workspacePath('/projects'))
-  await signIn(page)
+  await signIn(page, '/projects')
   await page.getByRole('button', { name: 'More for Design system', exact: true }).click()
   await page.getByRole('menuitem', { name: 'Edit Design system', exact: true }).click()
   const editor = page.getByRole('dialog', { name: 'Edit project' })
@@ -1037,8 +1005,7 @@ test('a refused server keeps its form and the keyboard on Add', async ({ page })
   await page.route(/\/api\/mcps$/, route => route.request().method() === 'POST'
     ? route.fulfill({ status: 422, json: { error: 'This command cannot be saved.' } })
     : route.continue())
-  await page.goto(workspacePath('/mcps'))
-  await signIn(page)
+  await signIn(page, '/mcps')
   await page.getByRole('button', { name: 'Add your first MCP', exact: true }).click()
   const dialog = page.getByRole('dialog', { name: 'Add MCP' })
   await dialog.getByRole('textbox').first().fill(JSON.stringify({ mcpServers: { tickets: { command: 'node', args: ['tickets.mjs'] }, wiki: { command: 'node', args: ['wiki.mjs'] } } }))
@@ -1053,29 +1020,30 @@ test('a removal asked twice is done once, even when the list cannot be read righ
   await useRelayForHttpMocks(page)
   let removals = 0
   let failing = false
-  let release!: () => void
-  const held = new Promise<void>((resolve) => {
-    release = resolve
-  })
+  const answer = Promise.withResolvers<void>()
   await page.route(/\/api\/projects\/[^/]+$/, async (route) => {
     if (route.request().method() !== 'DELETE')
       return route.continue()
     removals++
-    await held
+    await answer.promise
     failing = true
     return route.continue()
   })
   await page.route(/\/api\/projects$/, route => failing
     ? route.fulfill({ status: 503, json: { error: 'The projects are out of reach.' } })
     : route.continue())
-  await page.goto(workspacePath('/projects'))
-  await signIn(page)
+  await signIn(page, '/projects')
   await page.getByRole('button', { name: 'More for Design system', exact: true }).click()
   await page.getByRole('menuitem', { name: 'Delete Design system', exact: true }).click()
   const dialog = page.getByRole('dialog', { name: 'Remove this item?' })
-  await dialog.getByRole('button', { name: 'Remove', exact: true }).press('Enter')
-  await dialog.getByRole('button', { name: 'Removing…', exact: true }).press('Enter')
-  release()
+  try {
+    await dialog.getByRole('button', { name: 'Remove', exact: true }).press('Enter')
+    await dialog.getByRole('button', { name: 'Removing…', exact: true }).press('Enter')
+  }
+  finally {
+    answer.resolve()
+  }
+
   await expect(dialog).toHaveCount(0)
   await expect(page.getByRole('heading', { name: 'Design system', exact: true })).toHaveCount(0)
   await expect(page.getByText('The projects are out of reach.')).toHaveCount(1)
@@ -1092,8 +1060,7 @@ test('a removal that fails says so in its dialog, even after Escape was pressed 
     await answer.promise
     return route.fulfill({ status: 503, json: { error: 'The project could not be removed.' } })
   })
-  await page.goto(workspacePath('/projects'))
-  await signIn(page)
+  await signIn(page, '/projects')
   const ask = async () => {
     await page.getByRole('button', { name: 'More for Design system', exact: true }).click()
     await page.getByRole('menuitem', { name: 'Delete Design system', exact: true }).click()
@@ -1101,12 +1068,17 @@ test('a removal that fails says so in its dialog, even after Escape was pressed 
 
   await ask()
   const dialog = page.getByRole('dialog', { name: 'Remove this item?' })
-  await dialog.getByRole('button', { name: 'Remove', exact: true }).click()
-  // The browser closes a dialog asked twice in a row, whatever its page answers.
-  await page.keyboard.press('Escape')
-  await page.keyboard.press('Escape')
-  await expect(dialog.getByRole('button', { name: 'Removing…', exact: true })).toBeVisible()
-  answer.resolve()
+  try {
+    await dialog.getByRole('button', { name: 'Remove', exact: true }).click()
+    // The browser closes a dialog asked twice in a row, whatever its page answers.
+    await page.keyboard.press('Escape')
+    await page.keyboard.press('Escape')
+    await expect(dialog.getByRole('button', { name: 'Removing…', exact: true })).toBeVisible()
+  }
+  finally {
+    answer.resolve()
+  }
+
   await expect(dialog.getByText('The project could not be removed.')).toBeVisible()
 
   await page.keyboard.press('Escape')
@@ -1116,8 +1088,7 @@ test('a removal that fails says so in its dialog, even after Escape was pressed 
 })
 
 test('leaving the choice of a file keeps the window that asked for it', async ({ page }) => {
-  await page.goto(workspacePath('/connections'))
-  await signIn(page)
+  await signIn(page, '/connections')
   await page.getByRole('button', { name: 'Add account', exact: true }).click()
   const dialog = page.getByRole('dialog', { name: 'Add an account' })
   await expect(dialog).toBeVisible()
@@ -1136,8 +1107,7 @@ test('saving or discarding anywhere in a server keeps the page in place and the 
     auth: 'none',
   })
   await page.setViewportSize({ width: 1440, height: 800 })
-  await page.goto(workspacePath(`/mcps/${server.id}?section=server`))
-  await signIn(page)
+  await signIn(page, `/mcps/${server.id}?section=server`)
   const bar = page.getByRole('region', { name: 'Unsaved changes' })
   // At the start of a section taller than the page, then where both of its ends are out of view.
   for (const [argument, name] of [[1, 'Discard'], [1, 'Save'], [28, 'Discard'], [28, 'Save']] as const) {
@@ -1179,8 +1149,7 @@ test('the first project and the first servers leave the keyboard on their page',
   const [system] = (await workspace.api('/api/projects')).projects
   initializeRepository(workspace.projectPath)
   await workspace.api(`/api/projects/${system.id}`, 'DELETE')
-  await page.goto(workspacePath('/projects'))
-  await signIn(page)
+  await signIn(page, '/projects')
   await page.getByRole('button', { name: 'Add your first project', exact: true }).press('Enter')
   const editor = page.getByRole('dialog', { name: 'New project' })
   await editor.getByLabel('Name', { exact: true }).fill('Field notes')
@@ -1211,8 +1180,7 @@ test('a refused removal is said once, and a removed project leaves the keyboard 
   await page.route(/\/api\/projects\/[^/]+$/, route => refusing && route.request().method() === 'DELETE'
     ? route.fulfill({ status: 409, json: { error: 'A task still uses this project.' } })
     : route.continue())
-  await page.goto(workspacePath('/projects'))
-  await signIn(page)
+  await signIn(page, '/projects')
   const askRemoval = async (name: string) => {
     await page.getByRole('button', { name: `More for ${name}`, exact: true }).press('Enter')
     await page.getByRole('menuitem', { name: `Delete ${name}`, exact: true }).press('Enter')
@@ -1251,8 +1219,7 @@ test('a server that answers its test keeps the keyboard, in its new place', asyn
     }
 
     await page.setViewportSize({ width: 1440, height: 900 })
-    await page.goto(workspacePath('/mcps'))
-    await signIn(page)
+    await signIn(page, '/mcps')
     const row = (name: string) => page.locator('.mcp-row').filter({ hasText: name })
     await row('Tickets').getByRole('button', { name: 'Test', exact: true }).press('Enter')
     await expect(row('Tickets')).toContainText('Connected')
@@ -1302,13 +1269,22 @@ test('files of a plugin that changed ask for a review, not for a repair', async 
     }
     return route.fulfill({ response, json: { ...catalog, packages: [...catalog.packages, changed], connections: [connection] } })
   })
-  await page.goto(workspacePath('/connections'))
-  await signIn(page)
+  await signIn(page, '/connections')
   const notes = page.getByTestId('tool-card').filter({ hasText: 'Team notes' })
   await expect(notes).toContainText('Needs approval')
   await expect(notes).toContainText('Review')
   await expect(notes).not.toContainText('Open')
 })
+
+async function stagePluginPackage(page: Page) {
+  await page.getByRole('button', { name: 'Install package', exact: true }).click()
+  const install = page.getByRole('dialog', { name: 'Install a plugin package' })
+  await install.locator('input[type=file]').first().setInputFiles([
+    { name: 'manifest.json', mimeType: 'application/json', buffer: Buffer.from('{}') },
+    { name: 'main.luau', mimeType: 'text/plain', buffer: Buffer.from('return {}') },
+  ])
+  return install
+}
 
 test('an installed package says so even when the list cannot be read right after', async ({ page }) => {
   await useRelayForHttpMocks(page)
@@ -1328,14 +1304,8 @@ test('an installed package says so even when the list cannot be read right after
       },
     })
   })
-  await page.goto(workspacePath('/plugins'))
-  await signIn(page)
-  await page.getByRole('button', { name: 'Install package', exact: true }).click()
-  const install = page.getByRole('dialog', { name: 'Install a plugin package' })
-  await install.locator('input[type=file]').first().setInputFiles([
-    { name: 'manifest.json', mimeType: 'application/json', buffer: Buffer.from('{}') },
-    { name: 'main.luau', mimeType: 'text/plain', buffer: Buffer.from('return {}') },
-  ])
+  await signIn(page, '/plugins')
+  const install = await stagePluginPackage(page)
   await install.getByRole('button', { name: 'Install', exact: true }).click()
   await expect(install).toHaveCount(0)
   await expect(page.getByText('Team notes installed · review it to activate')).toBeVisible()
@@ -1350,14 +1320,8 @@ test('an installed package says so even when the list cannot be read right after
 test('a package the installation refuses leaves the keyboard on Install', async ({ page }) => {
   await useRelayForHttpMocks(page)
   await page.route(/\/api\/plugins\/packages$/, route => route.fulfill({ status: 400, json: { error: 'This package asks for an unknown capability.' } }))
-  await page.goto(workspacePath('/plugins'))
-  await signIn(page)
-  await page.getByRole('button', { name: 'Install package', exact: true }).click()
-  const install = page.getByRole('dialog', { name: 'Install a plugin package' })
-  await install.locator('input[type=file]').first().setInputFiles([
-    { name: 'manifest.json', mimeType: 'application/json', buffer: Buffer.from('{}') },
-    { name: 'main.luau', mimeType: 'text/plain', buffer: Buffer.from('return {}') },
-  ])
+  await signIn(page, '/plugins')
+  const install = await stagePluginPackage(page)
   const submit = install.getByRole('button', { name: 'Install', exact: true })
   await submit.press('Enter')
   await expect(install.getByText('This package asks for an unknown capability.', { exact: true })).toBeVisible()
@@ -1400,8 +1364,7 @@ test('an approved package keeps the keyboard on its card, and an uninstalled one
     status = removed ? 'gone' : 'active'
     return route.fulfill({ json: removed ? { deleted: true } : { version: '1.0.0', approved: true } })
   })
-  await page.goto(workspacePath('/plugins'))
-  await signIn(page)
+  await signIn(page, '/plugins')
   await page.getByRole('button', { name: 'Team notes · Review', exact: true }).press('Enter')
   const review = page.getByRole('dialog', { name: 'Review Team notes' })
   await review.getByRole('button', { name: /^Approve/ }).press('Enter')
@@ -1517,11 +1480,21 @@ async function mockNotes(page: Page) {
   return notes
 }
 
+test('Connections distinguishes full plugin access from grants for selected tools', async ({ page }) => {
+  await useRelayForHttpMocks(page)
+  const notes = await mockNotes(page)
+  notes.asking = false
+  await page.goto(workspacePath('/connections'))
+  await signIn(page)
+  const card = page.getByTestId('tool-card').filter({ hasText: 'Team notes' })
+  await expect(card).toContainText('No full access grants')
+  await expect(card).not.toContainText('No agent yet')
+})
+
 test('acting on a plugin keeps the keyboard in place, and a refusal is said where it was asked', async ({ page }) => {
   await useRelayForHttpMocks(page)
   const notes = await mockNotes(page)
-  await page.goto(workspacePath('/plugins/notes'))
-  await signIn(page)
+  await signIn(page, '/plugins/notes')
   const connection = page.getByRole('article', { name: 'Notes', exact: true })
   await connection.getByRole('button', { name: 'Approve', exact: true }).press('Enter')
   await expect(connection.getByRole('button', { name: 'Approve', exact: true })).toHaveCount(0)
@@ -1570,8 +1543,7 @@ test('a refused uninstall keeps its question, and a done one leaves the keyboard
   const notes = await mockNotes(page)
   notes.connected = false
   notes.refusal = 'A rule still uses this plugin.'
-  await page.goto(workspacePath('/plugins/notes'))
-  await signIn(page)
+  await signIn(page, '/plugins/notes')
   await page.getByRole('button', { name: 'Access and versions', exact: true }).press('Enter')
   const review = page.getByRole('dialog', { name: /Team notes/ })
   await review.getByRole('button', { name: 'Uninstall', exact: true }).press('Enter')
@@ -1599,8 +1571,7 @@ test('a refused uninstall keeps its question, and a done one leaves the keyboard
 test('a plugin that could not be read says so until it is, and its card describes it', async ({ page }) => {
   await useRelayForHttpMocks(page)
   const notes = await mockNotes(page)
-  await page.goto(workspacePath('/plugins'))
-  await signIn(page)
+  await signIn(page, '/plugins')
   const card = page.getByRole('link', { name: /^Team notes/ })
   await expect(card).toHaveAccessibleDescription(/^Answers from the notes of the team\. .*1 request/)
 
@@ -1623,8 +1594,7 @@ test('a plugin that could not be read says so until it is, and its card describe
 test('a plugin read slower than its interval still updates the page', async ({ page }) => {
   await useRelayForHttpMocks(page)
   const notes = await mockNotes(page)
-  await page.goto(workspacePath('/plugins'))
-  await signIn(page)
+  await signIn(page, '/plugins')
   await page.clock.install()
   await page.goto(workspacePath('/plugins/notes'))
   const connection = page.getByRole('article', { name: 'Notes', exact: true })
@@ -1641,11 +1611,16 @@ test('a plugin read slower than its interval still updates the page', async ({ p
     await answer.promise
     await route.fallback()
   })
-  await page.clock.runFor(5000)
-  await expect.poll(() => reads).toBe(1)
-  await page.clock.runFor(5000)
-  notes.asking = false
-  answer.resolve()
+  try {
+    await page.clock.runFor(5000)
+    await expect.poll(() => reads).toBe(1)
+    await page.clock.runFor(5000)
+    notes.asking = false
+  }
+  finally {
+    answer.resolve()
+  }
+
   await expect(deny).toHaveCount(0)
 })
 
@@ -1666,8 +1641,7 @@ test('testing and deleting a server from its page keep the keyboard on the page'
       allowPrivateNetwork: true,
     })
     await page.setViewportSize({ width: 1440, height: 900 })
-    await page.goto(workspacePath(`/mcps/${server.id}`))
-    await signIn(page)
+    await signIn(page, `/mcps/${server.id}`)
     const failure = page.getByRole('main').getByText('The agents are out of reach.')
     await expect(failure).toBeVisible()
     down = false
@@ -1693,10 +1667,8 @@ test('testing and deleting a server from its page keep the keyboard on the page'
 
 test('a run that ends leaves the keyboard on the conversation of its project', async ({ page, workspace }) => {
   const system = (await workspace.api('/api/projects')).projects.find((project: { name: string }) => project.name === 'Design system')
-  const chat = await workspace.api('/api/chats', 'POST', { projectId: system.id })
-  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Rebuild the settings page. fixture:chat-hang' })
-  await page.goto(workspacePath('/projects'))
-  await signIn(page)
+  const chat = await startProjectChat(workspace, system.id, 'Rebuild the settings page. fixture:chat-hang')
+  await signIn(page, '/projects')
   const card = page.getByTestId('project-card').filter({ has: page.getByRole('heading', { name: 'Design system', exact: true }) })
   const work = card.getByRole('link', { name: /is working on/ })
   await work.focus({ timeout: 20000 })
@@ -1720,8 +1692,7 @@ test('a server fixed elsewhere keeps the keyboard, in its new place', async ({ p
     return route.fulfill({ response, json: { mcps: mcps.map(server => fixed ? { ...server, state: 'connected', error: null } : { ...server, state: 'error', error: 'Connection refused' }) } })
   })
   await page.setViewportSize({ width: 1440, height: 900 })
-  await page.goto(workspacePath('/mcps'))
-  await signIn(page)
+  await signIn(page, '/mcps')
   await page.locator('.mcp-row').getByRole('button', { name: 'Retry', exact: true }).focus()
   fixed = true
   // Coming back to the window reads the lists again.
@@ -1733,8 +1704,7 @@ test('a server fixed elsewhere keeps the keyboard, in its new place', async ({ p
 test('a request answered elsewhere leaves the keyboard on its connection', async ({ page }) => {
   await useRelayForHttpMocks(page)
   const notes = await mockNotes(page)
-  await page.goto(workspacePath('/plugins/notes'))
-  await signIn(page)
+  await signIn(page, '/plugins/notes')
   const connection = page.getByRole('article', { name: 'Notes', exact: true })
   const deny = connection.getByRole('button', { name: 'Deny', exact: true })
   await deny.focus()
@@ -1748,8 +1718,7 @@ test('a package approved elsewhere keeps the keyboard on its card', async ({ pag
   const notes = await mockNotes(page)
   notes.status = 'needs_approval'
   await page.clock.install()
-  await page.goto(workspacePath('/plugins'))
-  await signIn(page)
+  await signIn(page, '/plugins')
   await page.getByRole('button', { name: 'Team notes · Review', exact: true }).focus()
   notes.status = 'active'
   await page.clock.runFor(61_000)

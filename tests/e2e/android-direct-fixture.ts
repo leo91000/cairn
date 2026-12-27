@@ -52,9 +52,7 @@ async function main() {
 
   try {
     const service = fixture.beacon()
-    await until(() => fetch(`${fixture.url}/health`).then(response => response.ok).catch(() => false), Boolean)
-    if (service.exitCode !== null)
-      throw new Error('Beacon fixture exited')
+    await fixture.waitForBeacon(service, 30000)
     const challenge = await request('/account/email-code', { email: `android-direct-${Date.now()}@example.test` })
     await until(async () => fixture.messages.length, value => value > 0)
     const code = fixture.messages[0]!.match(/\b\d{8}\b/)![0]

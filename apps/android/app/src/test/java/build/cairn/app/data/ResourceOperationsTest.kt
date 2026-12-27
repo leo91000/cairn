@@ -21,18 +21,26 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
 class ResourceOperationsTest {
-    @Test
-    fun generatedImportsAwaitTheManagerResult() = runTest {
+    private fun completed(result: String) =
+        """{"id":"job","state":"completed","result":$result,"error":null}"""
+
+    private suspend fun withOperation(
+        job: String,
+        test: suspend (MockWebServer, CairnApi) -> Unit,
+    ) {
         MockWebServer().use { server ->
             server.start()
             server.enqueue(MockResponse().setBody("""{"operation":"job"}"""))
-            server.enqueue(
-                MockResponse()
-                    .setBody(
-                        """{"id":"job","state":"completed","result":{"kind":"skillImport","imported":{"imported":null,"candidates":["one","two"]}},"error":null}"""
-                    )
-            )
-            val api = CairnApi(server.url("/"), MemoryVault(), installationId = "i")
+            server.enqueue(MockResponse().setBody(job))
+            test(server, CairnApi(server.url("/"), MemoryVault(), installationId = "i"))
+        }
+    }
+
+    @Test
+    fun generatedImportsAwaitTheManagerResult() = runTest {
+        val resultBody =
+            """{"kind":"skillImport","imported":{"imported":null,"candidates":["one","two"]}}"""
+        withOperation(completed(resultBody)) { server, api ->
             val result = api.importSkill(ImportSkillInput.A(scope = "global", upload = "up"))
             assertNull(result.imported)
             assertEquals(listOf("one", "two"), result.candidates)
@@ -46,16 +54,8 @@ class ResourceOperationsTest {
 
     @Test
     fun generatedSourceReadsPollWithoutSendingGetBodies() = runTest {
-        MockWebServer().use { server ->
-            server.start()
-            server.enqueue(MockResponse().setBody("""{"operation":"job"}"""))
-            server.enqueue(
-                MockResponse()
-                    .setBody(
-                        """{"id":"job","state":"completed","result":{"kind":"sourceProjects","page":{"items":[],"nextPage":null}},"error":null}"""
-                    )
-            )
-            val api = CairnApi(server.url("/"), MemoryVault(), installationId = "i")
+        val resultBody = """{"kind":"sourceProjects","page":{"items":[],"nextPage":null}}"""
+        withOperation(completed(resultBody)) { server, api ->
             val page =
                 api.listSourceProjects(
                     ListSourceProjectsInput(
@@ -75,22 +75,13 @@ class ResourceOperationsTest {
     @Test
     fun generatedResourceReadsPollAndDecodePagesAndAncestors() = runTest {
         for (resolve in listOf(false, true)) {
-            MockWebServer().use { server ->
-                server.start()
-                server.enqueue(MockResponse().setBody("""{"operation":"job"}"""))
-                val item =
-                    """{"resourceType":"repository","id":"repo","name":"Repository","parent":null}"""
-                val value =
-                    if (resolve)
-                        """{"kind":"resourceAncestry","resolution":{"resource":$item,"ancestors":[]}}"""
-                    else """{"kind":"resourcePage","page":{"items":[$item],"nextPage":null}}"""
-                server.enqueue(
-                    MockResponse()
-                        .setBody(
-                            """{"id":"job","state":"completed","result":$value,"error":null}"""
-                        )
-                )
-                val api = CairnApi(server.url("/"), MemoryVault(), installationId = "i")
+            val item =
+                """{"resourceType":"repository","id":"repo","name":"Repository","parent":null}"""
+            val value =
+                if (resolve)
+                    """{"kind":"resourceAncestry","resolution":{"resource":$item,"ancestors":[]}}"""
+                else """{"kind":"resourcePage","page":{"items":[$item],"nextPage":null}}"""
+            withOperation(completed(value)) { server, api ->
                 if (resolve) {
                     val result =
                         api.resolvePluginResource(
@@ -128,16 +119,9 @@ class ResourceOperationsTest {
 
     @Test
     fun revisionConflictsKeepTheirStatusAfterPreparation() = runTest {
-        MockWebServer().use { server ->
-            server.start()
-            server.enqueue(MockResponse().setBody("""{"operation":"job"}"""))
-            server.enqueue(
-                MockResponse()
-                    .setBody(
-                        """{"id":"job","state":"failed","result":null,"error":"Reload the skill","errorStatus":409}"""
-                    )
-            )
-            val api = CairnApi(server.url("/"), MemoryVault(), installationId = "i")
+        val failure =
+            """{"id":"job","state":"failed","result":null,"error":"Reload the skill","errorStatus":409}"""
+        withOperation(failure) { _, api ->
             val error =
                 runCatching { api.pluginOperation("/skills/import") }.exceptionOrNull()
                     as ApiException

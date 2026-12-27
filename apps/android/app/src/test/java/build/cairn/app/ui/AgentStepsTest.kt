@@ -324,12 +324,14 @@ class AgentStepsTest {
         assertEquals(StepRange(0, 30), pageRange(extended, members))
     }
 
+    private val presentationCache = ActivityPresentationCache()
+
+    private fun show(events: List<ChatEvent>) =
+        presentationCache.present(timelineEntries(events, chat = true).single())
+
     @Test
     fun `an already failed parallel call inserted by a prepend waits for refresh`() {
         val calls = (3L..32L).map { command(it, "echo task-$it") }
-        val cache = ActivityPresentationCache()
-        fun show(events: List<ChatEvent>) =
-            cache.present(timelineEntries(events, chat = true).single())
         val page = pageMembers(agentSteps(show(calls)))
         val earlier = calls.first().copy(id = 1, type = "item.started")
         val extended = show(listOf(earlier, command(2, "false", 1)) + calls)
@@ -339,9 +341,6 @@ class AgentStepsTest {
     @Test
     fun `a late failure stays pending when its older start moves before the page`() {
         val calls = (2L..61L).map { command(it, "echo task-$it") }
-        val cache = ActivityPresentationCache()
-        fun show(events: List<ChatEvent>) =
-            cache.present(timelineEntries(events, chat = true).single())
         val page = pageMembers(agentSteps(show(calls)).takeLast(30))
         val failed = command(62, "echo failed", 1)
         val earlier = failed.copy(id = 1, type = "item.started")
@@ -355,9 +354,6 @@ class AgentStepsTest {
     @Test
     fun `an older start keeps earlier pages out of the update count`() {
         val calls = (2L..101L).map { command(it, "echo task-$it") }
-        val cache = ActivityPresentationCache()
-        fun show(events: List<ChatEvent>) =
-            cache.present(timelineEntries(events, chat = true).single())
         val initial = show(calls)
         val members = pageMembers(agentSteps(initial.takeLast(30)))
         val order = initial.mapIndexed { index, item -> item.eventId to index }.toMap()
@@ -442,6 +438,20 @@ class AgentStepsTest {
         // A failed read stays on its own line.
         val failedRead = presentActivity(command(9, "cat missing.md", exit = 1))
         assertEquals(2, agentSteps(listOf(presentations[1], failedRead)).size)
+    }
+
+    @Test
+    fun `grouped reads distinguish matching names and deduplicate only the same path`() {
+        val first = presentActivity(command(1, "cat a/index.ts"))
+        val second = presentActivity(command(2, "cat b/index.ts"))
+        val distinct = agentSteps(listOf(first, second)).single()
+        assertEquals("Lire 2 fichiers", distinct.title)
+        assertEquals("a/index.ts · b/index.ts", distinct.detail)
+
+        val repeated =
+            agentSteps(listOf(first, presentActivity(command(3, "cat a/index.ts")))).single()
+        assertEquals("Lire index.ts", repeated.title)
+        assertEquals("index.ts", repeated.detail)
     }
 
     @Test
@@ -548,14 +558,6 @@ class AgentStepsTest {
         compose.onNodeWithTag("agent-actions-success", useUnmergedTree = true).assertDoesNotExist()
     }
 
-    @Test
-    fun `a group with only the running step shows nothing while the agent works`() {
-        compose.setContent {
-            CairnTheme { AgentActions("activity:7", presentations.takeLast(1), hideRunning = true) }
-        }
-        compose.onNodeWithTag("agent-actions").assertDoesNotExist()
-    }
-
     private fun capture(name: String) {
         val dir = System.getProperty("cairn.screenshots.dir") ?: return
         compose.waitForIdle()
@@ -564,13 +566,9 @@ class AgentStepsTest {
             if (compose.onAllNodes(isDialog()).fetchSemanticsNodes().isNotEmpty())
                 compose.onNode(isDialog())
             else compose.onRoot()
-        target
-            .captureToImage()
-            .asAndroidBitmap()
-            .compress(
-                android.graphics.Bitmap.CompressFormat.PNG,
-                100,
-                File(dir, "$name.png").outputStream(),
-            )
+        val bitmap = target.captureToImage().asAndroidBitmap()
+        File(dir, "$name.png").outputStream().use {
+            assertTrue(bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it))
+        }
     }
 }

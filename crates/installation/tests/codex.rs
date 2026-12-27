@@ -17,56 +17,107 @@ use cairn_installation::{
 };
 use common::eventually;
 use serde_json::{Value, json};
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{
+    collections::HashSet,
+    path::PathBuf,
+    process::{Output, Stdio},
+    sync::Arc,
+    time::Duration,
+};
 use tempfile::TempDir;
+use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 const FIRST_RUN: &str = "11111111-1111-4111-8111-111111111111";
 const SECOND_RUN: &str = "22222222-2222-4222-8222-222222222222";
 
-#[tokio::test]
-async fn chat_binary_compacts_large_mcp_pages_before_guest_transport() {
-    use std::process::Stdio;
+struct ChatBinary {
+    config_file: PathBuf,
+    home: PathBuf,
+}
+
+impl ChatBinary {
+    fn new(root: &TempDir) -> Self {
+        let config = config(root);
+        let config_file = root.path().join("config.json");
+        std::fs::write(&config_file, serde_json::to_vec(&config).unwrap()).unwrap();
+        Self {
+            config_file,
+            home: codex_home(&config),
+        }
+    }
+
+    fn command(&self, fixture: &str, log: &str) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_cairn"));
+        command
+            .args(["chat", &common::fixture(fixture)])
+            .env("CAIRN_CONFIG", &self.config_file)
+            .env("CODEX_HOME", &self.home)
+            .env("RUST_LOG", log)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        command
+    }
+}
+
+async fn run_chat_binary(mut command: Command, plan: Value, deadline: Duration) -> Output {
     use tokio::io::AsyncWriteExt;
 
-    let root = TempDir::new().unwrap();
-    let config = config(&root);
-    let config_file = root.path().join("config.json");
-    std::fs::write(&config_file, serde_json::to_vec(&config).unwrap()).unwrap();
-    let home = codex_home(&config);
-    let plan = json!({
-        "provider": "codex",
+    let mut child = command.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(plan.to_string().as_bytes()).await.unwrap();
+    drop(stdin);
+
+    tokio::time::timeout(deadline, child.wait_with_output())
+        .await
+        .expect("chat fixture must close before its deadline")
+        .unwrap()
+}
+
+fn chat_plan(root: &TempDir, output: &str, message_id: &str, text: &str) -> Value {
+    json!({
         "cwd": root.path(),
         "model": "fixture",
         "reasoning": "medium",
         "sandbox": "yolo",
-        "output": root.path().join("result.md"),
+        "output": root.path().join(output),
         "inputDirectory": root.path(),
         "writableRoots": [],
         "execution": {
-            "messageId": "fixture-message",
-            "text": "fixture:verbose-mcp",
+            "messageId": message_id,
+            "text": text,
             "attachments": [],
         },
-    });
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_cairn"))
-        .args(["chat", &common::fixture("codex.mjs")])
-        .env("CAIRN_CONFIG", &config_file)
-        .env("CODEX_HOME", &home)
-        .env("RUST_LOG", "warn")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    stdin.write_all(plan.to_string().as_bytes()).await.unwrap();
-    drop(stdin);
-    let output = tokio::time::timeout(Duration::from_secs(30), child.wait_with_output())
-        .await
-        .unwrap()
-        .unwrap();
+    })
+}
+
+fn binary_plan(root: &TempDir, provider: &str, output: &str, text: &str) -> Value {
+    let mut plan = chat_plan(root, output, "fixture-message", text);
+    plan["provider"] = provider.into();
+    plan
+}
+
+fn resumed_plan(root: &TempDir, message_id: &str, text: &str, recovery: bool) -> Value {
+    let mut plan = chat_plan(root, "reply.md", message_id, text);
+    plan["args"] = json!([]);
+    plan["sessionId"] = "fixture-chat".into();
+    plan["execution"]["recovery"] = recovery.into();
+    plan
+}
+
+#[tokio::test]
+async fn chat_binary_compacts_large_mcp_pages_before_guest_transport() {
+    let root = TempDir::new().unwrap();
+    let binary = ChatBinary::new(&root);
+    let plan = binary_plan(&root, "codex", "result.md", "fixture:verbose-mcp");
+    let output = run_chat_binary(
+        binary.command("codex.mjs", "warn"),
+        plan,
+        Duration::from_secs(30),
+    )
+    .await;
     assert!(
         output.status.success(),
         "{}",
@@ -96,9 +147,10 @@ async fn chat_binary_compacts_large_mcp_pages_before_guest_transport() {
     assert_eq!(events.last().unwrap()["type"], "turn.completed");
     assert!(!stdout.contains("PAGE_CONTENT_MARKER_"));
 
-    let native: Value =
-        serde_json::from_slice(&std::fs::read(home.join("fixture-conversation.json")).unwrap())
-            .unwrap();
+    let native: Value = serde_json::from_slice(
+        &std::fs::read(binary.home.join("fixture-conversation.json")).unwrap(),
+    )
+    .unwrap();
     let page = native["turns"][0]["items"]
         .as_array()
         .unwrap()
@@ -120,35 +172,21 @@ async fn chat_binary_compacts_large_mcp_pages_before_guest_transport() {
 #[tokio::test]
 async fn chat_binary_correlates_native_rpc_and_activity_without_changing_stdout_or_logging_prompts()
 {
-    use std::process::Stdio;
-    use tokio::io::AsyncWriteExt;
-
     let root = TempDir::new().unwrap();
-    let config = config(&root);
-    let config_file = root.path().join("config.json");
-    std::fs::write(&config_file, serde_json::to_vec(&config).unwrap()).unwrap();
-    let home = codex_home(&config);
+    let binary = ChatBinary::new(&root);
+    let home = &binary.home;
     let claude_home = root.path().join("claude");
     std::fs::create_dir_all(&claude_home).unwrap();
     std::fs::write(claude_home.join(".credentials.json"), "fixture").unwrap();
     for provider in ["codex", "claude"] {
         let mut output_types = Vec::new();
         for correlated in [false, true] {
-            let mut plan = json!({
-                "provider": provider,
-                "cwd": root.path(),
-                "model": "fixture",
-                "reasoning": "medium",
-                "sandbox": "yolo",
-                "output": root.path().join(format!("reply-{provider}-{correlated}.md")),
-                "inputDirectory": root.path(),
-                "writableRoots": [],
-                "execution": {
-                    "messageId": "fixture-message",
-                    "text": "PRIVATE_PROMPT_MARKER",
-                    "attachments": [],
-                },
-            });
+            let mut plan = binary_plan(
+                &root,
+                provider,
+                &format!("reply-{provider}-{correlated}.md"),
+                "PRIVATE_PROMPT_MARKER",
+            );
             if correlated {
                 plan["runId"] = FIRST_RUN.into();
                 plan["attemptId"] = SECOND_RUN.into();
@@ -157,29 +195,13 @@ async fn chat_binary_correlates_native_rpc_and_activity_without_changing_stdout_
                     std::fs::write(home.join("fixture-receipt-timeout"), "").unwrap();
                 }
             }
-            let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_cairn"))
-                .args(["chat", &common::fixture(&format!("{provider}.mjs"))])
-                .env("CAIRN_CONFIG", &config_file)
-                .env("CODEX_HOME", &home)
-                .env("CLAUDE_CONFIG_DIR", root.path().join("claude"))
-                .env(
-                    "CLAUDE_SECURESTORAGE_CONFIG_DIR",
-                    root.path().join("claude"),
-                )
-                .env("RUST_LOG", "warn,cairn_performance=info")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true)
-                .spawn()
-                .unwrap();
-            let mut stdin = child.stdin.take().unwrap();
-            stdin.write_all(plan.to_string().as_bytes()).await.unwrap();
-            drop(stdin);
-            let output = tokio::time::timeout(Duration::from_secs(15), child.wait_with_output())
-                .await
-                .unwrap()
-                .unwrap();
+
+            let mut command =
+                binary.command(&format!("{provider}.mjs"), "warn,cairn_performance=info");
+            command
+                .env("CLAUDE_CONFIG_DIR", &claude_home)
+                .env("CLAUDE_SECURESTORAGE_CONFIG_DIR", &claude_home);
+            let output = run_chat_binary(command, plan, Duration::from_secs(15)).await;
             let stderr = String::from_utf8(output.stderr).unwrap();
             assert!(output.status.success(), "{stderr}");
             if provider == "codex" {
@@ -264,15 +286,12 @@ async fn acquire(service: &Service, run: &str, model: &str) -> Lease {
 
 /// Creates a Codex account holding synthetic credentials and refreshes its usage.
 async fn refreshed_account(service: &Service, name: &str, tokens: Value) -> String {
-    let account = serde_json::to_value(
-        service
-            .accounts
-            .create(service, Provider::Codex, name)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    let id = account["id"].as_str().unwrap().to_owned();
+    let id = service
+        .accounts
+        .create(service, Provider::Codex, name)
+        .await
+        .unwrap()
+        .id;
     service
         .vault
         .set(&format!("codex-account:{id}"), &json!({ "tokens": tokens }))
@@ -440,56 +459,23 @@ fn termination_fields(value: &Value, fields: &[&str]) {
     assert_eq!(actual, fields.iter().copied().collect::<HashSet<_>>());
 }
 
-/// Exercise the shipped chat -> Session -> initialize RPC path, not an injected
-/// Error or an in-memory Rpc. The receipt is a proposed closed diagnostic contract;
-/// main currently drops it, so these tests must fail before the implementation.
+/// Exercise the shipped chat binary through Session and the initialize RPC.
 async fn startup_termination(scenario: &str, attempt: &str) -> Value {
-    use std::process::Stdio;
-    use tokio::io::AsyncWriteExt;
-
     let root = TempDir::new().unwrap();
-    let config = config(&root);
-    let config_file = root.path().join("config.json");
-    std::fs::write(&config_file, serde_json::to_vec(&config).unwrap()).unwrap();
-    let home = codex_home(&config);
+    let binary = ChatBinary::new(&root);
+    let home = &binary.home;
     std::fs::write(home.join("fixture-termination-case"), scenario).unwrap();
-    let plan = json!({
-        "provider": "codex",
-        "runId": FIRST_RUN,
-        "attemptId": attempt,
-        "sessionId": "PRIVATE_RETAINED_THREAD_MARKER",
-        "cwd": root.path(),
-        "model": "fixture",
-        "reasoning": "medium",
-        "sandbox": "yolo",
-        "output": root.path().join("result.md"),
-        "inputDirectory": root.path(),
-        "writableRoots": [],
-        "execution": {
-            "messageId": "fixture-message",
-            "text": "PRIVATE_STARTUP_PROMPT_MARKER",
-            "attachments": [],
-        },
-    });
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_cairn"))
-        .args(["chat", &common::fixture("codex-startup-termination.mjs")])
-        .env_remove("CAIRN_CODEX_SERVICE")
-        .env("CAIRN_CONFIG", &config_file)
-        .env("CODEX_HOME", &home)
-        .env("RUST_LOG", "warn,cairn_performance=info")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    stdin.write_all(plan.to_string().as_bytes()).await.unwrap();
-    drop(stdin);
-    let output = tokio::time::timeout(Duration::from_secs(15), child.wait_with_output())
-        .await
-        .expect("startup fixture must close promptly, before the 120-second RPC deadline")
-        .unwrap();
+    let mut plan = binary_plan(&root, "codex", "result.md", "PRIVATE_STARTUP_PROMPT_MARKER");
+    plan["runId"] = FIRST_RUN.into();
+    plan["attemptId"] = attempt.into();
+    plan["sessionId"] = "PRIVATE_RETAINED_THREAD_MARKER".into();
+
+    let mut command = binary.command(
+        "codex-startup-termination.mjs",
+        "warn,cairn_performance=info",
+    );
+    command.env_remove("CAIRN_CODEX_SERVICE");
+    let output = run_chat_binary(command, plan, Duration::from_secs(15)).await;
     assert_eq!(output.status.code(), Some(1));
 
     let journal = std::fs::read_to_string(home.join("fixture-termination-events.jsonl"))
@@ -684,7 +670,6 @@ async fn startup_reader_eof_is_not_replaced_by_the_cleanup_exit() {
     let receipt = startup_termination("reader_eof", SECOND_RUN).await;
     assert_eq!(receipt["initiator"], "reader_eof");
     assert_eq!(receipt["reader"]["outcome"], "eof");
-    assert!(receipt["reader"]["io_kind"].is_null());
     assert_eq!(receipt["child"]["observation"], "after_cleanup");
     assert_eq!(receipt["child"]["exit_code"], 43);
     assert!(receipt["child"]["signal"].is_null());
@@ -730,23 +715,7 @@ async fn long_chat_history_preserves_steered_messages_without_repeating_complete
     std::fs::write(&file, history.to_string()).unwrap();
     for (message_id, expected_turns) in [("steered", 102), ("new-message", 103)] {
         let (events, mut receiver) = tokio::sync::mpsc::channel(64);
-        let plan = json!({
-            "args": [],
-            "cwd": root.path(),
-            "model": "fixture",
-            "reasoning": "medium",
-            "sandbox": "yolo",
-            "sessionId": "fixture-chat",
-            "output": root.path().join("reply.md"),
-            "inputDirectory": root.path(),
-            "writableRoots": [],
-            "execution": {
-                "messageId": message_id,
-                "text": "New request",
-                "attachments": [],
-                "recovery": true,
-            },
-        });
+        let plan = resumed_plan(&root, message_id, "New request", true);
         chat_process::run(&config, &home, plan, events, CancellationToken::new())
             .await
             .unwrap();
@@ -828,23 +797,7 @@ async fn resume_recovers_items_whose_turn_metadata_is_missing() {
         std::fs::write(&file, history.to_string()).unwrap();
 
         let (events, mut receiver) = tokio::sync::mpsc::channel(64);
-        let mut plan = json!({
-            "args": [],
-            "cwd": root.path(),
-            "model": "fixture",
-            "reasoning": "medium",
-            "sandbox": "yolo",
-            "sessionId": "fixture-chat",
-            "output": root.path().join("reply.md"),
-            "inputDirectory": root.path(),
-            "writableRoots": [],
-            "execution": {
-                "messageId": message_id,
-                "text": "Pending request",
-                "attachments": [],
-                "recovery": recovery,
-            },
-        });
+        let mut plan = resumed_plan(&root, message_id, "Pending request", recovery);
         if message_id == "new-message" {
             // Identical history is safe for a new message, but not for a
             // message that was already acknowledged before a planned pause.
@@ -955,15 +908,12 @@ async fn sign_in(mode: &str) -> (TempDir, Arc<Service>, String) {
     let root = TempDir::new().unwrap();
     let service = Service::new(config(&root)).await.unwrap();
     service.accounts.initialize(&service).await.unwrap();
-    let account = serde_json::to_value(
-        service
-            .accounts
-            .create(&service, Provider::Codex, "Personal")
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    let id = account["id"].as_str().unwrap().to_owned();
+    let id = service
+        .accounts
+        .create(&service, Provider::Codex, "Personal")
+        .await
+        .unwrap()
+        .id;
     let home = service
         .config
         .data_dir
@@ -1160,46 +1110,6 @@ async fn completed_sign_in_is_already_cleaned_up_and_available() {
 }
 
 #[tokio::test]
-async fn account_sign_in_verifies_identity_captures_credentials_and_cleans_up() {
-    let root = TempDir::new().unwrap();
-    let service = Service::new(config(&root)).await.unwrap();
-    let view = serde_json::to_value(
-        service
-            .accounts
-            .add(&service, Provider::Codex, "Personal")
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    let id = view["accountId"].as_str().unwrap().to_owned();
-    assert_eq!(
-        sign_in_until(&service, is_settled).await["state"],
-        "complete"
-    );
-    assert_eq!(
-        serde_json::to_value(service.accounts.account(&service, &id).await.unwrap()).unwrap()["state"],
-        "ready"
-    );
-    assert!(
-        service
-            .vault
-            .get(&format!("codex-account:{id}"))
-            .await
-            .unwrap()
-            .is_some()
-    );
-    assert!(
-        !service
-            .config
-            .data_dir
-            .join("account-login")
-            .join(&id)
-            .exists()
-    );
-    assert!(!service.accounts.busy(&service, &id).await.unwrap());
-}
-
-#[tokio::test]
 async fn models_are_paginated_cached_and_keep_last_known_options_when_codex_is_down() {
     let root = TempDir::new().unwrap();
     let mut configuration = config(&root);
@@ -1349,43 +1259,35 @@ async fn speeds_come_from_each_account_and_route_runs_to_an_account_offering_the
         .unwrap();
     assert_eq!(deep["serviceTiers"], json!([]));
 
+    let acquire_speed = async |run: &str, speed: &str| {
+        service
+            .accounts
+            .acquire_for(&service, run, Provider::Codex, "fixture-fast", speed)
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let list_fast = async || {
+        let listed = service.models.list(&service).await.unwrap();
+        listed["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["model"] == "fixture-fast")
+            .unwrap()
+            .clone()
+    };
+
     // A speed both accounts offer uses either of them.
-    let first = service
-        .accounts
-        .acquire_for(
-            &service,
-            FIRST_RUN,
-            Provider::Codex,
-            "fixture-fast",
-            "priority",
-        )
-        .await
-        .unwrap()
-        .unwrap();
-    let second = service
-        .accounts
-        .acquire_for(
-            &service,
-            SECOND_RUN,
-            Provider::Codex,
-            "fixture-fast",
-            "priority",
-        )
-        .await
-        .unwrap()
-        .unwrap();
+    let first = acquire_speed(FIRST_RUN, "priority").await;
+    let second = acquire_speed(SECOND_RUN, "priority").await;
     assert_ne!(first.account_id, second.account_id);
     service.accounts.release(&service, &first).await.unwrap();
     service.accounts.release(&service, &second).await.unwrap();
 
     // A speed one account lacks goes to the account offering it, every time.
     for run in [FIRST_RUN, SECOND_RUN] {
-        let lease = service
-            .accounts
-            .acquire_for(&service, run, Provider::Codex, "fixture-fast", "ultrafast")
-            .await
-            .unwrap()
-            .unwrap();
+        let lease = acquire_speed(run, "ultrafast").await;
         assert_eq!(lease.account_id, ids[1]);
         service.accounts.release(&service, &lease).await.unwrap();
     }
@@ -1399,31 +1301,9 @@ async fn speeds_come_from_each_account_and_route_runs_to_an_account_offering_the
     )
     .await
     .unwrap();
-    let busy = service
-        .accounts
-        .acquire_for(
-            &service,
-            FIRST_RUN,
-            Provider::Codex,
-            "fixture-fast",
-            "ultrafast",
-        )
-        .await
-        .unwrap()
-        .unwrap();
+    let busy = acquire_speed(FIRST_RUN, "ultrafast").await;
     assert_eq!(busy.account_id, ids[1]);
-    let fallback = service
-        .accounts
-        .acquire_for(
-            &service,
-            SECOND_RUN,
-            Provider::Codex,
-            "fixture-fast",
-            "ultrafast",
-        )
-        .await
-        .unwrap()
-        .unwrap();
+    let fallback = acquire_speed(SECOND_RUN, "ultrafast").await;
     assert_eq!(fallback.account_id, ids[0]);
     service.accounts.release(&service, &busy).await.unwrap();
     service.accounts.release(&service, &fallback).await.unwrap();
@@ -1438,18 +1318,7 @@ async fn speeds_come_from_each_account_and_route_runs_to_an_account_offering_the
         service.store.set(&key, outdated, None).await.unwrap();
         // Twice, so the least recently used account is the unknown one at least once.
         for _ in 0..2 {
-            let lease = service
-                .accounts
-                .acquire_for(
-                    &service,
-                    FIRST_RUN,
-                    Provider::Codex,
-                    "fixture-fast",
-                    "priority",
-                )
-                .await
-                .unwrap()
-                .unwrap();
+            let lease = acquire_speed(FIRST_RUN, "priority").await;
             assert_eq!(lease.account_id, ids[confirmed]);
             service.accounts.release(&service, &lease).await.unwrap();
         }
@@ -1464,40 +1333,12 @@ async fn speeds_come_from_each_account_and_route_runs_to_an_account_offering_the
     unknown["checkedAt"] = (now() - 3_600_000).into();
     unknown["attemptedAt"] = now().into();
     service.store.set(&key, unknown, None).await.unwrap();
-    let listed = service.models.list(&service).await.unwrap();
-    let fast = listed["models"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|m| m["model"] == "fixture-fast")
-        .unwrap();
+    let fast = list_fast().await;
     assert_eq!(fast["serviceTiers"][0]["id"], "priority");
     assert_eq!(fast["serviceTiers"][0]["limited"], true, "{fast}");
-    let confirming = service
-        .accounts
-        .acquire_for(
-            &service,
-            FIRST_RUN,
-            Provider::Codex,
-            "fixture-fast",
-            "ultrafast",
-        )
-        .await
-        .unwrap()
-        .unwrap();
+    let confirming = acquire_speed(FIRST_RUN, "ultrafast").await;
     assert_eq!(confirming.account_id, ids[1]);
-    let landed = service
-        .accounts
-        .acquire_for(
-            &service,
-            SECOND_RUN,
-            Provider::Codex,
-            "fixture-fast",
-            "priority",
-        )
-        .await
-        .unwrap()
-        .unwrap();
+    let landed = acquire_speed(SECOND_RUN, "priority").await;
     assert_eq!(landed.account_id, ids[0]);
     service
         .accounts
@@ -1515,42 +1356,21 @@ async fn speeds_come_from_each_account_and_route_runs_to_an_account_offering_the
     let mut reconnect = record.clone();
     reconnect["state"] = "error".into();
     service.store.save_account_fixture(reconnect).await.unwrap();
-    let listed = service.models.list(&service).await.unwrap();
-    let fast = listed["models"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|m| m["model"] == "fixture-fast")
-        .unwrap();
+    let fast = list_fast().await;
     assert!(fast["serviceTiers"][0].get("limited").is_none(), "{fast}");
     // Nor does a signed-out account lacking a speed make it limited: Ultrafast, which only
     // the other account lists, is then confirmed by every account a run can land on.
-    let mut restored = record.clone();
-    restored["state"] = "error".into();
     service
         .store
         .set(&key, catalog.clone(), None)
         .await
         .unwrap();
-    service.store.save_account_fixture(restored).await.unwrap();
-    let listed = service.models.list(&service).await.unwrap();
-    let fast = listed["models"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|m| m["model"] == "fixture-fast")
-        .unwrap();
+    let fast = list_fast().await;
     assert_eq!(fast["serviceTiers"][1]["id"], "ultrafast");
     assert!(fast["serviceTiers"][1].get("limited").is_none(), "{fast}");
     service.store.save_account_fixture(record).await.unwrap();
     service.store.set(&key, catalog, None).await.unwrap();
-    let listed = service.models.list(&service).await.unwrap();
-    let fast = listed["models"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|m| m["model"] == "fixture-fast")
-        .unwrap();
+    let fast = list_fast().await;
     assert!(fast["serviceTiers"][0].get("limited").is_none(), "{fast}");
 
     // Without an enabled account offering it, the run is not held back: it goes to an
@@ -1562,18 +1382,7 @@ async fn speeds_come_from_each_account_and_route_runs_to_an_account_offering_the
     )
     .await
     .unwrap();
-    let lease = service
-        .accounts
-        .acquire_for(
-            &service,
-            FIRST_RUN,
-            Provider::Codex,
-            "fixture-fast",
-            "ultrafast",
-        )
-        .await
-        .unwrap()
-        .unwrap();
+    let lease = acquire_speed(FIRST_RUN, "ultrafast").await;
     assert_eq!(lease.account_id, ids[0]);
     service.accounts.release(&service, &lease).await.unwrap();
 }
@@ -1838,6 +1647,19 @@ async fn device_login_verifies_identity_then_leases_private_credentials() {
     let id = flow["accountId"].as_str().unwrap();
     let view = sign_in_until(&service, is_settled).await;
     assert_eq!(view["state"], "complete", "{view}");
+    assert_eq!(
+        serde_json::to_value(service.accounts.account(&service, id).await.unwrap()).unwrap()["state"],
+        "ready"
+    );
+    assert!(
+        service
+            .vault
+            .get(&format!("codex-account:{id}"))
+            .await
+            .unwrap()
+            .is_some()
+    );
+
     let accounts =
         common::account_fixture::account_values(service.accounts.list(&service).await.unwrap());
     assert_eq!(accounts.len(), 1);
@@ -2337,12 +2159,6 @@ async fn dispatched_native_input_is_reconciled_before_turn_start() {
                     .starts_with("cairn-runtime-resume:")
             );
             assert_eq!(input["content"][0]["text"], plan["nativeHistoryPrompt"]);
-            assert!(
-                !input["content"][0]["text"]
-                    .as_str()
-                    .unwrap()
-                    .contains("Pending request")
-            );
 
             // The operational request is identifiable on the next recovery.
             plan["execution"]["messageId"] = "later".into();

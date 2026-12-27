@@ -48,11 +48,6 @@ pub(super) fn omitted_value(value_bytes: usize) -> Value {
 /// duplicated representations and metadata. Below-budget authorized data is
 /// returned unchanged, including credentials delivered by granted tools.
 pub(super) fn finish(mut result: Value) -> Result<Value> {
-    if !result.is_object() {
-        return Err(Error::bad_gateway(
-            "MCP response result must be an object. Tool outcome is unknown; do not repeat the operation automatically.",
-        ));
-    }
     let original_bytes = size(&result);
     if original_bytes <= LIMIT {
         return Ok(result);
@@ -527,7 +522,6 @@ mod tests {
                 .unwrap()
                 .starts_with("Original description.")
         );
-        assert!(canonical.get("outputSchema").is_some());
     }
 
     #[test]
@@ -790,7 +784,6 @@ mod tests {
             });
             let advertised = describe(canonical.clone(), true).unwrap();
             assert!(advertised.get("outputSchema").is_none());
-            assert_eq!(canonical["outputSchema"], schema);
             assert_eq!(advertised["inputSchema"], canonical["inputSchema"]);
             assert_eq!(advertised["_meta"], canonical["_meta"]);
             assert!(

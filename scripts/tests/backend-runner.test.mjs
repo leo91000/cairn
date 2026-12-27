@@ -24,6 +24,7 @@ function invoke(args, status = 0, buildStatus = 0, threads, wrongFixture = false
 const fs = require('node:fs');
 const path = require('node:path');
 const args = process.argv.slice(2);
+const targets = args.flatMap((arg, index) => arg === '--target' ? [args[index + 1]] : arg.startsWith('--target=') ? [arg.slice(9)] : []);
 const fixtures = process.env.CAIRN_TEST_WORKER_FIXTURES && JSON.parse(process.env.CAIRN_TEST_WORKER_FIXTURES);
 const codeWorkers = process.env.CAIRN_TEST_CODE_WORKERS && JSON.parse(process.env.CAIRN_TEST_CODE_WORKERS);
 const fixture = fixtures && fixtures[0].binary;
@@ -31,7 +32,6 @@ if (args[0] !== 'build' && fixture) for (const source of JSON.parse(fs.readFileS
 fs.appendFileSync(process.env.CAIRN_FIXTURE_CALLS, JSON.stringify({ args, worker: process.env.CAIRN_TEST_CODE_WORKER, codeWorkers: codeWorkers && codeWorkers.length > 1 ? codeWorkers : undefined, reused: process.env.CAIRN_TEST_REUSED_BUILD, auth: process.env.CAIRN_AUTH_SOCKET, attempt: process.env.CAIRN_NATIVE_ATTEMPT_ID, threads: (args.includes('--doc') || process.env.CAIRN_FIXTURE_CAPTURE_THREADS) ? process.env.RUST_TEST_THREADS : undefined, fixture, fixtures, fixtureContents: fixture && fs.readFileSync(fixture, 'utf8'), allFixtureContents: fixtures && fixtures.map(item => fs.readFileSync(item.binary, 'utf8')) }) + '\\n');
 if (args[0] === 'build' && args.includes('worker_fixture')) {
   if (Number(process.env.CAIRN_FIXTURE_BUILD_STATUS)) process.exit(Number(process.env.CAIRN_FIXTURE_BUILD_STATUS));
-  const targets = args.flatMap((arg, index) => arg === '--target' ? [args[index + 1]] : arg.startsWith('--target=') ? [arg.slice(9)] : []);
   const sources = targets.length > 1 ? targets.map(target => path.join(process.env.CAIRN_FIXTURE_ROOT, target, 'debug', 'examples', 'worker_fixture')) : [process.env.CAIRN_FIXTURE_WORKER_SOURCE];
   for (const source of sources) {
     fs.mkdirSync(path.dirname(source), { recursive: true });
@@ -40,7 +40,6 @@ if (args[0] === 'build' && args.includes('worker_fixture')) {
   }
   fs.writeFileSync(process.env.CAIRN_FIXTURE_SOURCE_LIST, JSON.stringify(sources));
 } else if (args[0] === 'build') {
-  const targets = args.flatMap((arg, index) => arg === '--target' ? [args[index + 1]] : arg.startsWith('--target=') ? [arg.slice(9)] : []);
   const workers = targets.length > 1 ? targets.map(target => path.join(process.env.CAIRN_FIXTURE_ROOT, target, 'debug', 'cairn')) : ['/fixture/cairn'];
   for (const worker of workers) console.log(JSON.stringify({ reason: 'compiler-artifact', target: { name: 'cairn' }, executable: worker }));
 }

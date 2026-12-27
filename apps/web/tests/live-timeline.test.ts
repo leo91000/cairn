@@ -1,5 +1,5 @@
 import type { ChatEvent } from '../../../packages/contracts/contracts'
-import type { TimelineEntry } from '../../../packages/contracts/live'
+import type { TimelineChange, TimelineEntry } from '../../../packages/contracts/live'
 import { expect, it } from 'vitest'
 import { LiveTimeline } from '../src/live-timeline'
 
@@ -34,6 +34,17 @@ function reply(position: number, revision: number, text: string): TimelineEntry 
   }
 }
 
+function appendText(id: string, revision: number, text: string): TimelineChange {
+  return {
+    kind: 'append',
+    id,
+    revision,
+    source: revision,
+    updatedAt: revision,
+    text,
+  }
+}
+
 it('prepends ordered history without changing the prior snapshot, and resolves overlaps in favor of loaded events', () => {
   const live = new LiveTimeline()
   live.apply([event(6), event(7)])
@@ -54,14 +65,7 @@ it('prepends ordered history without changing the prior snapshot, and resolves o
 it('applies batches, duplicates and reconnects without repeating events or regressing cards', () => {
   const live = new LiveTimeline()
   live.apply([event(1), event(2)], [{ kind: 'upsert', entry: reply(3, 3, 'Hello') }], 3)
-  live.apply([event(2), event(4)], [{
-    kind: 'append',
-    id: 'message:1:3',
-    revision: 5,
-    source: 5,
-    updatedAt: 5,
-    text: ' world',
-  }], 5)
+  live.apply([event(2), event(4)], [appendText('message:1:3', 5, ' world')], 5)
   // A history page read earlier carries an older revision of the same card.
   live.merge([event(1)], [reply(3, 3, 'Hello')])
   expect(live.events.map(item => item.id)).toEqual([1, 2, 4])
@@ -84,36 +88,16 @@ it('applies batches, duplicates and reconnects without repeating events or regre
 
 it('refuses appended text without the baseline this stream delivered', () => {
   const live = new LiveTimeline()
-  expect(() => live.apply([], [{
-    kind: 'append',
-    id: 'missing',
-    revision: 2,
-    source: 2,
-    updatedAt: 2,
-    text: 'x',
-  }])).toThrow('Missing streamed message baseline')
+  expect(() => live.apply([], [appendText('missing', 2, 'x')])).toThrow('Missing streamed message baseline')
 })
 
 it('ignores repeated appends and stale upserts without regressing the stream baseline', () => {
   const live = new LiveTimeline()
   const baseline = { kind: 'upsert' as const, entry: reply(1, 1, 'Hello') }
-  const append = {
-    kind: 'append' as const,
-    id: 'message:1:1',
-    revision: 2,
-    source: 2,
-    updatedAt: 2,
-    text: ' world',
-  }
+  const append = appendText('message:1:1', 2, ' world')
   live.apply([], [baseline, append], 2)
   live.apply([], [append, baseline], 2)
-  live.apply([], [{
-    ...append,
-    revision: 3,
-    source: 3,
-    updatedAt: 3,
-    text: '!',
-  }], 3)
+  live.apply([], [appendText('message:1:1', 3, '!')], 3)
   expect(live.entries()).toMatchObject([{ revision: 3, content: { text: 'Hello world!' } }])
 })
 
@@ -121,23 +105,9 @@ it('keeps the stream baseline separate from a newer overlapping history page', (
   const live = new LiveTimeline()
   live.apply([], [{ kind: 'upsert', entry: reply(3, 3, 'A') }], 3)
   live.merge([], [reply(3, 5, 'ABC')])
-  live.apply([], [{
-    kind: 'append',
-    id: 'message:1:3',
-    revision: 4,
-    source: 4,
-    updatedAt: 4,
-    text: 'B',
-  }], 4)
+  live.apply([], [appendText('message:1:3', 4, 'B')], 4)
   expect(live.entries()).toMatchObject([{ revision: 5, content: { text: 'ABC' } }])
-  live.apply([], [{
-    kind: 'append',
-    id: 'message:1:3',
-    revision: 6,
-    source: 6,
-    updatedAt: 6,
-    text: 'CD',
-  }], 6)
+  live.apply([], [appendText('message:1:3', 6, 'CD')], 6)
   expect(live.entries()).toMatchObject([{ revision: 6, content: { text: 'ABCD' } }])
 })
 

@@ -632,12 +632,6 @@ mod tests {
         received.recv_timeout(Duration::from_secs(3)).unwrap();
         let health = tokio::time::timeout(Duration::from_millis(100), controller.health()).await;
         controller.stop.cancel();
-        let shutting_down = controller.clone();
-        tokio::time::timeout(Duration::from_millis(100), async move {
-            drop(shutting_down);
-        })
-        .await
-        .unwrap();
         release.send(()).unwrap();
         assert_eq!(health.unwrap()["backend"], "native");
         assert!(matches!(
@@ -783,7 +777,6 @@ mod tests {
             .unwrap();
         let (_root, controller) = runtime.block_on(super::super::tests::fixture());
         let attempt = crate::config::id();
-        std::fs::create_dir_all(controller.file(&attempt, "lease").parent().unwrap()).unwrap();
         let release_path = std::path::PathBuf::from(std::env::var("CAIRN_NATIVE_TOOLS").unwrap())
             .parent()
             .unwrap()

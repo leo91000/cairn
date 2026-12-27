@@ -80,9 +80,7 @@ private fun DateAndTime(
         ) {
             Text(value.toLocalDate().toString())
         }
-        TimeOfDay(value.toLocalTime()) {
-            changed(value.withHour(it.hour).withMinute(it.minute))
-        }
+        TimeOfDay(value.toLocalTime()) { changed(value.toLocalDate().atTime(it)) }
     }
 }
 
@@ -195,9 +193,7 @@ internal fun ClockScheduleFields(
     var date by rememberSaveable {
         val zone = clockDisplayZone(timezone.trim())
         val value = initial.at?.let { Instant.ofEpochMilli(it).atZone(zone).toLocalDateTime() }
-        mutableStateOf(
-            (value ?: LocalDateTime.now(zone).plusDays(1).withHour(9).withMinute(0)).toString()
-        )
+        mutableStateOf((value ?: LocalDate.now(zone).plusDays(1).atTime(9, 0)).toString())
     }
     val local = LocalDateTime.parse(date)
     fun update() {

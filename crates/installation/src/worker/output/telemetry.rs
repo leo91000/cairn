@@ -179,11 +179,6 @@ impl Publisher {
     }
 
     #[cfg(test)]
-    pub(in crate::worker) fn probe_fixture(&mut self, probe: std::sync::Arc<Probe>) {
-        self.probe = Some(probe);
-    }
-
-    #[cfg(test)]
     pub(in crate::worker) fn channel_fixture(
         run: &str,
         attempt: &str,

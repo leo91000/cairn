@@ -11,7 +11,7 @@ use crate::fixture;
 
 use crate::hooks;
 
-use hooks::{MEMBER, OWNER, mcp_result};
+use hooks::{MEMBER, OWNER, mcp_result, person_conversation};
 
 use fixture::Fixture;
 
@@ -107,24 +107,6 @@ fn install(f: &Fixture, parameters: &Value) -> Value {
 async fn rule_count(f: &Fixture) -> usize {
     let (_, listed) = f.get(OWNER, "/api/hook-rules").await;
     listed["rules"].as_array().unwrap().len()
-}
-
-async fn person_conversation(f: &Fixture, account: &str) -> (String, String) {
-    let (status, created) = f
-        .post(account, "/api/chats", json!({ "agentId": MAIN_AGENT_ID }))
-        .await;
-    assert_eq!(status, StatusCode::OK, "{created}");
-    let chat = text(&created, "id").to_owned();
-    let (status, sent) = f
-        .post(
-            account,
-            &format!("/api/chats/{chat}/messages"),
-            json!({ "id": cairn_installation::config::id(), "text": "Install my support rules." }),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{sent}");
-    let bearer = fixture::running_conversation(&f.s, &chat).await;
-    (chat, bearer)
 }
 
 const INSTALL: &str = "/api/hook-rules/templates/install";
@@ -330,10 +312,11 @@ async fn template_installation_follows_the_rule_authority() {
     assert_eq!(installed["rules"][0]["allowed"]["edit"], true);
 
     // An installation agent lists templates without tainting its eligible conversation.
+    let (chat, bearer) = person_conversation(&f, OWNER).await;
     let listed = f
         .mcp(
             "/mcp-installation",
-            &f.bearer,
+            &bearer,
             "list_hook_rule_templates",
             json!({}),
         )
@@ -343,7 +326,6 @@ async fn template_installation_follows_the_rule_authority() {
         mcp_result(&listed)["templates"][0]["template"]["name"],
         "support"
     );
-    let (chat, bearer) = person_conversation(&f, OWNER).await;
     let installed = f
         .mcp(
             "/mcp-installation",
@@ -413,6 +395,10 @@ async fn template_installation_follows_the_rule_authority() {
         .mcp("/mcp", &reader, "list_hook_rule_templates", json!({}))
         .await;
     assert_ne!(listed["result"]["isError"], true, "{listed}");
+    let template = &mcp_result(&listed)["templates"][0];
+    assert_eq!(template["instanceId"], f.instance.as_str());
+    assert_eq!(template["template"]["name"], "support");
+
     let refused = f
         .mcp(
             "/mcp",

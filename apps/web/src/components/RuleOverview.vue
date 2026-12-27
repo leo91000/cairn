@@ -47,7 +47,6 @@ const props = defineProps<{
   catalog: HookRuleCatalog | null
   agentName: (id: string) => string
   creator: string
-  heading: 'h2' | 'h3'
 }>()
 const emit = defineEmits<{ open: [tab: 'history' | 'code' | 'versions'] }>()
 
@@ -142,9 +141,9 @@ watch(error, async (next) => {
 <template>
   <div class="grid grid-cols-1 gap-x-12 gap-y-9 @min-[820px]:grid-cols-[minmax(0,1fr)_19rem]">
     <section aria-labelledby="rule-flow" class="min-w-0">
-      <component :is="heading" id="rule-flow" class="mb-3 text-lg! font-bold!">
+      <h3 id="rule-flow" class="mb-3 text-lg! font-bold!">
         What happens
-      </component>
+      </h3>
       <ol ref="flow" class="flow grid grid-cols-1">
         <li class="card">
           <PluginMark
@@ -177,7 +176,6 @@ watch(error, async (next) => {
           :key="step.key"
           tabindex="-1"
           class="card focus-visible:outline-2 focus-visible:outline-accent"
-          :class="{ 'has-branch': step.branch }"
           :style="{ marginLeft: `${Math.min(step.depth, 3) * 22 + Math.max(0, step.depth - 3) * 10}px` }"
         >
           <span v-if="step.branch" class="branch">{{ step.branch }}</span>
@@ -225,7 +223,7 @@ watch(error, async (next) => {
         :rule-id="rule.id"
         :catalog="catalog"
         :agent-name="agentName"
-        :heading="heading"
+        heading="h3"
       />
       <section
         v-if="!outdated"
@@ -234,14 +232,9 @@ watch(error, async (next) => {
         class="min-w-0"
       >
         <div class="mb-3 flex items-center gap-1">
-          <component
-            :is="heading"
-            id="rule-lately"
-            tabindex="-1"
-            class="text-lg! font-bold!"
-          >
+          <h3 id="rule-lately" tabindex="-1" class="text-lg! font-bold!">
             Last {{ DAYS }} days
-          </component>
+          </h3>
           <UiHelp :about="`Last ${DAYS} days`" :text="`${summary.skipped ? 'A launch is skipped while a conversation of the rule still works. ' : ''}An event that led to no action leaves no run here.`" />
         </div>
         <div v-if="error" class="grid justify-items-start gap-2 text-[13px] text-muted" role="alert">
@@ -293,9 +286,9 @@ watch(error, async (next) => {
       </section>
 
       <section aria-labelledby="rule-version" class="min-w-0">
-        <component :is="heading" id="rule-version" class="mb-1.5 text-lg! font-bold!">
+        <h3 id="rule-version" class="mb-1.5 text-lg! font-bold!">
           Versions
-        </component>
+        </h3>
         <p class="text-[13px] text-muted">
           Version {{ rule.version }}, by {{ creator }}, {{ relativeTime(rule.updatedAt, now) }}.
           <button type="button" class="font-semibold text-accent hover:underline phone:min-h-11" @click="emit('open', 'versions')">
@@ -320,7 +313,6 @@ watch(error, async (next) => {
   background: var(--color-surface);
   padding: 14px 16px;
 }
-/* The thread that leads from one step to the next. */
 .card + .card::before {
   content: '';
   position: absolute;

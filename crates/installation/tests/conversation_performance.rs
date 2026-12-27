@@ -3,7 +3,7 @@
 use crate::common;
 
 use axum::body::Body;
-use cairn_installation::{config::MAIN_AGENT_ID, service::Service};
+use cairn_installation::service::Service;
 use common::run_fixture::DbRunFixture;
 use serde_json::json;
 use std::time::Instant;
@@ -22,20 +22,18 @@ async fn conversation_list_by_saved_execution_size() {
                 let instructions = "x".repeat(kib * 1024);
                 for index in 0..100 {
                     let chat = format!("chat-{index}");
-                    let run = format!("run-{index}");
                     db.add_run_fixture(&json!({
-                        "id": run, "taskId": chat, "status": "succeeded",
+                        "chatId": chat,
+                        "status": "succeeded",
                         "sessionId": "fixture-session",
-                        "finishedAt": 1, "summary": "## Completed\n\nFixture **answer**.",
+                        "finishedAt": 1,
+                        "summary": "## Completed\n\nFixture **answer**.",
                         "snapshot": { "agent": { "instructions": instructions } },
                     }))?;
-                    db.save_conversation_boundary(&json!({
-                        "id": chat, "agentId": MAIN_AGENT_ID, "runId": run,
-                    }))?;
                     db.0.execute(
-                        "INSERT INTO run_checkpoints(run_id,state) VALUES(?,?)",
+                        "INSERT INTO conversation_checkpoints(chat_id,state) VALUES(?,?)",
                         rusqlite::params![
-                            run,
+                            chat,
                             json!({ "prepared": { "instructions": instructions } }).to_string(),
                         ],
                     )?;

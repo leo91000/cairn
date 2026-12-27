@@ -1,21 +1,19 @@
 import { Buffer } from 'node:buffer'
 import { readFileSync } from 'node:fs'
 import {
-  signIn as authenticateWorkspace,
   expect,
   expectChatReady,
   expectSingleScroll,
   initializeRepository,
+  signIn,
   test,
   useRelayForHttpMocks,
-  workspacePath,
 } from './fixtures'
 
 test('unconfirmed deliveries preserve an image-only resend and leave the draft alone', async ({ page, workspace }) => {
   const chat = await workspace.api('/api/chats', 'POST', {})
   await workspace.api(`/api/chats/${chat.id}/pause`, 'POST', { paused: true })
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${chat.id}`)
   const composer = page.getByRole('textbox', { name: 'Message', exact: true })
   await page.getByLabel('Attach files', { exact: true }).setInputFiles([{
     name: 'only.svg',
@@ -70,8 +68,7 @@ test('sent SVGs remain images in the mosaic, viewer and clipboard', async ({ pag
     })
   })
   initializeRepository(workspace.projectPath)
-  await page.goto(workspacePath('/chats'))
-  await authenticateWorkspace(page)
+  await signIn(page, '/chats')
   await page.getByLabel('Attach files', { exact: true }).setInputFiles([{
     name: 'logo.svg',
     mimeType: 'image/svg+xml',
@@ -112,8 +109,7 @@ test('download failures stay visible inside the attachment viewer', async ({ pag
   const failure = 'The file could not be downloaded. Try again.'
   await page.route(/\/chats\/[^/]+\/attachments\/[^/?]+\/stream$/, route => route.fulfill({ status: 500, json: { error: failure } }))
   initializeRepository(workspace.projectPath)
-  await page.goto(workspacePath('/chats'))
-  await authenticateWorkspace(page)
+  await signIn(page, '/chats')
   await page.getByLabel('Attach files', { exact: true }).setInputFiles([{
     name: 'retry.txt',
     mimeType: 'text/plain',
@@ -154,8 +150,7 @@ test('uploads images and files, previews them and preserves attachments while ed
     })
   })
   initializeRepository(workspace.projectPath)
-  await page.goto(workspacePath('/chats'))
-  await authenticateWorkspace(page)
+  await signIn(page, '/chats')
   const image = { name: 'design.png', mimeType: 'image/png', buffer: readFileSync('docs/screenshots/overview-desktop.png') }
   const notes = { name: 'review-notes.md', mimeType: 'text/markdown', buffer: Buffer.from('# Design review\nMake the controls easier to reach on mobile.') }
   await page.getByLabel('Attach files', { exact: true }).setInputFiles([image])
@@ -249,6 +244,9 @@ test('uploads images and files, previews them and preserves attachments while ed
   await page.getByLabel('Attach files', { exact: true }).setInputFiles([image])
   await page.getByRole('button', { name: 'Send after this turn', exact: true }).click()
   await expect(page.getByTestId('queued-message')).toHaveCount(1)
+  const lastMessage = async () => (await workspace.api(`/api/chats/${chatId}`)).messages.at(-1)
+  const queued = await lastMessage()
+  expect(queued).toMatchObject({ status: 'queued', attachments: [{ id: expect.any(String), name: image.name }] })
   // A refused item blocks sending but still counts as an unsent draft.
   await page.getByLabel('Attach files', { exact: true }).setInputFiles([{ name: 'refused.dat', mimeType: 'application/octet-stream', buffer: Buffer.alloc(10 * 1024 * 1024 + 1) }])
   await page.getByRole('textbox', { name: 'Message', exact: true }).fill('Keep this unsent draft')
@@ -263,8 +261,10 @@ test('uploads images and files, previews them and preserves attachments while ed
   await expect(page.getByRole('button', { name: 'Remove design.png' })).toBeVisible()
   await page.getByRole('textbox', { name: 'Message', exact: true }).fill('Review this image next.')
   await page.getByRole('button', { name: 'Save', exact: true }).click()
-  const detail = await workspace.api(`/api/chats/${chatId}`)
-  expect(detail.messages.at(-1).attachments).toHaveLength(1)
+  await expect.poll(lastMessage).toMatchObject({
+    text: 'Review this image next.',
+    attachments: [{ id: queued.attachments[0].id }],
+  })
   await expect(page.getByLabel('Attach files', { exact: true })).toBeEnabled()
   await page.getByLabel('Attach files', { exact: true }).setInputFiles([{ ...notes, name: 'follow-up.md' }, { ...image, name: 'mobile-design.png' }])
   await page.getByRole('textbox', { name: 'Message', exact: true }).fill('Use this extra context.')

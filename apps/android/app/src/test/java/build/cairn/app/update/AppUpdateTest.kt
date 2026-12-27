@@ -17,6 +17,17 @@ class AppUpdateTest {
         )
 
     @Test
+    fun recheckBlocksDownloadingThePreviousRelease() {
+        val checking = UpdateState(available = update, checking = true)
+        assertNull(checking.downloadTarget)
+
+        val newer = update.copy(versionCode = update.versionCode + 1)
+        val checked = checking.copy(available = newer, checking = false)
+        assertEquals(newer, checked.downloadTarget)
+        assertNull(checked.copy(downloading = true).downloadTarget)
+    }
+
+    @Test
     fun acceptsOnlyCompatibleNewerVersions() {
         update.validate()
         assertTrue(update.isNewer(28, 26))

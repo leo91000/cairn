@@ -92,7 +92,12 @@ impl QuestionSample {
             Self::Prepared { current, .. } | Self::Current(current) => {
                 serde_json::to_value(current).unwrap()
             }
-            Self::Previous(previous) => serde_json::to_value(previous).unwrap(),
+            Self::Previous(previous) => {
+                let mut value = serde_json::to_value(previous).unwrap();
+                // Only the frozen reader retains the separate run ID.
+                value.as_object_mut().unwrap().remove("runId");
+                value
+            }
         }
     }
 }
@@ -374,15 +379,31 @@ impl StorageEntity for Continuation {
 #[tokio::test]
 #[ignore = "local measurement; run alone with --ignored --nocapture --test-threads=1"]
 async fn a8_question_storage_layouts() {
-    let values=(0..1000).map(|n|serde_json::from_value(json!({
-        "id":format!("{n:064x}"),"chatId":CHAT,"runId":uuid::Uuid::from_u128((4_u128<<76)|(2_u128<<62)|n as u128).to_string(),"source":"cairn","blocking":false,"status":"pending","createdAt":1700000000000i64+n,
-        "fields":(0..3).map(|f|json!({"id":format!("field-{f}"),"title":"Deterministic questionnaire storage qualification. ".repeat(4),"secret":f==2,"mode":"multiple","options":(0..4).map(|o|json!({"id":format!("option-{o}"),"label":format!("Choice {o}"),"description":"Reproducible synthetic option. ".repeat(3),"recommended":o==0})).collect::<Vec<_>>()})).collect::<Vec<_>>()
-    })).unwrap()).collect::<Vec<ChatQuestion>>();
-    let measured = values
-        .into_iter()
-        .map(|current| {
-            let previous =
-                Box::new(serde_json::from_value(serde_json::to_value(&current).unwrap()).unwrap());
+    let measured = (0..1000)
+        .map(|n| {
+            let fixture = json!({
+                "id": format!("{n:064x}"),
+                "chatId": CHAT,
+                "runId": owner(n),
+                "source": "cairn",
+                "blocking": false,
+                "status": "pending",
+                "createdAt": 1700000000000_i64 + n as i64,
+                "fields": (0..3).map(|f| json!({
+                    "id": format!("field-{f}"),
+                    "title": "Deterministic questionnaire storage qualification. ".repeat(4),
+                    "secret": f == 2,
+                    "mode": "multiple",
+                    "options": (0..4).map(|o| json!({
+                        "id": format!("option-{o}"),
+                        "label": format!("Choice {o}"),
+                        "description": "Reproducible synthetic option. ".repeat(3),
+                        "recommended": o == 0,
+                    })).collect::<Vec<_>>(),
+                })).collect::<Vec<_>>(),
+            });
+            let previous = serde_json::from_value(fixture.clone()).unwrap();
+            let current = serde_json::from_value(fixture).unwrap();
             MeasuredQuestion(QuestionSample::Prepared { current, previous })
         })
         .collect::<Vec<_>>();

@@ -42,11 +42,32 @@ function start(text) {
   const handle = chatFixture()
   handle({ id: 1, method: 'thread/start', params: { cwd: directory, config: {} } })
   handle({ id: 2, method: 'turn/start', params: { input: [{ type: 'text', text }] } })
+  return handle
 }
 
 function parts() {
   return messages.filter(message => message.method === 'item/agentMessage/delta' && /^ \d{3}$/.test(message.params.delta)).map(message => Number(message.params.delta))
 }
+
+it('keeps bounded stream text local to one turn of a resident fixture', () => {
+  writeFileSync(path.join(directory, 'fixture-text-stream.json'), JSON.stringify({ text: 'Streamed', deltaCharacters: 3 }))
+  const handle = start('fixture:bounded-text-stream')
+  handle({ id: 3, method: 'turn/start', params: { input: [{ type: 'text', text: 'Next prompt' }] } })
+  vi.runAllTimers()
+
+  const replies = messages.filter(message => message.method === 'turn/completed').map(message => message.params.turn.items.at(-1).text)
+  expect(replies).toEqual(['Streamed', expect.stringContaining('Next prompt')])
+})
+
+it('ignores a completion timer left behind by a turn finished through steering', () => {
+  const handle = start('First prompt')
+  handle({ id: 3, method: 'turn/steer', params: { expectedTurnId: 'turn-1', input: [{ type: 'text', text: 'finish now' }] } })
+  handle({ id: 4, method: 'turn/start', params: { input: [{ type: 'text', text: 'fixture:hang' }] } })
+  vi.advanceTimersByTime(500)
+
+  const completed = messages.filter(message => message.method === 'turn/completed')
+  expect(completed.map(message => message.params.turn.id)).toEqual(['turn-1'])
+})
 
 it('holds provider output at each consumer checkpoint without completing or duplicating the stream', () => {
   const limit = path.join(directory, 'stream-limit')

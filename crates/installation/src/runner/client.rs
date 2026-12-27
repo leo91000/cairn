@@ -5,6 +5,7 @@ use crate::{
     background_jobs::protocol::{CONTROL_INTERRUPTED, INVALID_CONTROL_FRAME},
     error::{Error, Result},
     microvm::{protocol::Event, wire},
+    nodes::disk_capacity::native_preparation_refused,
     run_output,
     validation::uuid,
 };
@@ -62,29 +63,18 @@ struct Controller {
     token: String,
 }
 
-fn native_preparation_refused(
-    status: StatusCode,
-    reason: Option<&str>,
-    code: Option<&str>,
-) -> bool {
-    crate::nodes::disk_capacity::native_preparation_refused(status.as_u16(), reason, code)
+async fn bounded_body(response: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
+    let stream = response.bytes_stream().map_err(std::io::Error::other);
+    crate::process::read_bounded(tokio_util::io::StreamReader::new(stream), limit).await
 }
 
 /// Normalize explicit controller capacity refusals into the manager's wait contract.
-fn startup_rejection(
-    status: StatusCode,
-    reason: Option<&str>,
-    native_refusal: bool,
-) -> (String, bool) {
-    let mut message = format!("Execution controller rejected startup (HTTP {status}).");
-    if let Some(reason) = reason {
-        message.push(' ');
-        message.push_str(reason);
-    }
+fn startup_rejection(status: StatusCode, reason: &str, native_refusal: bool) -> (String, bool) {
+    let message = format!("Execution controller rejected startup (HTTP {status}). {reason}");
     let capacity = status == StatusCode::SERVICE_UNAVAILABLE
         && matches!(
             reason,
-            Some("All VM slots are occupied." | "Shared node resources are under pressure.")
+            "All VM slots are occupied." | "Shared node resources are under pressure."
         )
         || native_refusal;
     if capacity {
@@ -131,16 +121,13 @@ impl Controller {
                 return Err(unconfirmed());
             }
             let status = response.status();
-            let body = tokio_util::io::StreamReader::new(
-                response.bytes_stream().map_err(std::io::Error::other),
-            );
-            let body = crate::process::read_bounded(body, ERROR_BODY_LIMIT)
+            let body = bounded_body(response, ERROR_BODY_LIMIT)
                 .await
                 .map_err(|_| unconfirmed())?;
             let error: Value = serde_json::from_slice(&body).map_err(|_| unconfirmed())?;
             let reason = error["error"].as_str().ok_or_else(unconfirmed)?;
             let code = error["code"].as_str();
-            let native_refusal = native_preparation_refused(status, Some(reason), code);
+            let native_refusal = native_preparation_refused(status.as_u16(), Some(reason), code);
             let reason = if native_refusal
                 && code == Some(crate::nodes::disk_capacity::NATIVE_DISK_RETIRING)
             {
@@ -152,8 +139,7 @@ impl Controller {
                 .then(|| error["diskShortfallBytes"].as_u64())
                 .flatten();
             let detail = crate::nodes::disk_capacity::preparation_detail(reason, measured);
-            let (message, capacity_rejection) =
-                startup_rejection(status, Some(&detail), native_refusal);
+            let (message, capacity_rejection) = startup_rejection(status, &detail, native_refusal);
             let input_not_dispatched = capacity_rejection
                 || (status == StatusCode::CONFLICT
                     && matches!(
@@ -204,10 +190,6 @@ impl Controller {
         Ok(logs)
     }
 
-    async fn wait(&self) -> Result<ControllerResult> {
-        wait_for_exit(&self.http, &self.url, &self.token).await
-    }
-
     async fn output(&self) -> Result<()> {
         relay_attempt_output(
             |offset| self.logs(offset),
@@ -227,7 +209,8 @@ impl Controller {
         }
         report_disk_admission().await?;
         let output = self.output();
-        let (output, status) = collect_completion(output, self.wait()).await;
+        let status = wait_for_exit(&self.http, &self.url, &self.token);
+        let (output, status) = collect_completion(output, status).await;
         if let Err(error) = output {
             eprintln!("{}", error.message);
             // Report the missing output independently of the controller result.
@@ -254,10 +237,7 @@ impl Controller {
         // Preserve the last complete frames even when the next one was cut.
         let _ = tokio::io::stdout().flush().await;
         let _ = tokio::io::stderr().flush().await;
-        match status {
-            Ok(result) => Ok(result.code),
-            Err(error) => Err(error),
-        }
+        status.map(|result| result.code)
     }
 
     async fn run_turn(&self, turn: &str, started: Option<&AtomicBool>) -> Result<i32> {
@@ -285,10 +265,7 @@ impl Controller {
         match response.status() {
             StatusCode::SERVICE_UNAVAILABLE | StatusCode::ACCEPTED => {
                 let pending = if response.status() == StatusCode::ACCEPTED {
-                    let stream = response
-                        .bytes_stream()
-                        .map(|result| result.map_err(std::io::Error::other));
-                    crate::process::read_bounded(tokio_util::io::StreamReader::new(stream), 1024)
+                    bounded_body(response, 1024)
                         .await
                         .ok()
                         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
@@ -329,15 +306,7 @@ impl Controller {
                     status,
                     StatusCode::CONFLICT | StatusCode::INSUFFICIENT_STORAGE
                 ) {
-                    let stream = response
-                        .bytes_stream()
-                        .map(|result| result.map_err(std::io::Error::other));
-                    let body = match crate::process::read_bounded(
-                        tokio_util::io::StreamReader::new(stream),
-                        ERROR_BODY_LIMIT,
-                    )
-                    .await
-                    {
+                    let body = match bounded_body(response, ERROR_BODY_LIMIT).await {
                         Ok(body) => body,
                         Err(error) if error.is_internal() => {
                             return Ok(TurnStart::Interrupted(
@@ -512,15 +481,9 @@ impl Controller {
                         status,
                         StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE
                     ) {
-                        let stream = response
-                            .bytes_stream()
-                            .map(|result| result.map_err(std::io::Error::other));
-                        let body = crate::process::read_bounded(
-                            tokio_util::io::StreamReader::new(stream),
-                            ERROR_BODY_LIMIT,
-                        )
-                        .await
-                        .map_err(|_| Error::unavailable(TURN_RECEIPT_UNAVAILABLE))?;
+                        let body = bounded_body(response, ERROR_BODY_LIMIT)
+                            .await
+                            .map_err(|_| Error::unavailable(TURN_RECEIPT_UNAVAILABLE))?;
                         let body = serde_json::from_slice::<Value>(&body).unwrap_or_default();
                         if !matches!(
                             (status, body["code"].as_str()),
@@ -1379,6 +1342,20 @@ async fn preserve_codex_attempt(attempt: &str) -> bool {
 mod prefix_tests;
 
 #[cfg(test)]
+async fn serve_controller(
+    app: axum::Router,
+    suffix: &str,
+) -> (Controller, tokio::task::JoinHandle<()>) {
+    let (url, server) = crate::common::serve_locally(app).await;
+    let controller = Controller {
+        http: reqwest::Client::new(),
+        url: format!("{url}{suffix}"),
+        token: "fixture".into(),
+    };
+    (controller, server)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1406,15 +1383,25 @@ mod tests {
         };
         for code in [0, super::super::CONTROLLER_FAILED] {
             for logs_first in [true, false] {
+                let (requests, count) = tokio::sync::watch::channel(0);
                 let logs = move || async move {
+                    requests.send_modify(|n| *n += 1);
                     if !logs_first {
                         tokio::time::sleep(Duration::from_millis(30)).await;
                     }
-                    // A partial final frame is a real relay_output failure.
-                    Body::from("{\"type\":")
+                    (
+                        [("content-type", super::super::logs::CONTENT_TYPE)],
+                        Body::from("{\"type\":"),
+                    )
                 };
+                let mut retries = count.clone();
                 let wait = move || async move {
                     if logs_first {
+                        // Let the relay exhaust its retries before confirming the exit.
+                        tokio::time::timeout(Duration::from_secs(5), retries.wait_for(|n| *n == 4))
+                            .await
+                            .unwrap()
+                            .unwrap();
                         tokio::time::sleep(Duration::from_millis(30)).await;
                     }
                     axum::Json(json!({ "StatusCode": code }))
@@ -1423,21 +1410,13 @@ mod tests {
                     .route("/runs/fixture", post(|| async {}))
                     .route("/runs/fixture/logs", get(logs))
                     .route("/runs/fixture/wait", post(wait));
-                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-                let address = listener.local_addr().unwrap();
-                let server = tokio::spawn(async move {
-                    axum::serve(listener, app).await.unwrap();
-                });
-                let controller = Controller {
-                    http: reqwest::Client::new(),
-                    url: format!("http://{address}/runs/fixture"),
-                    token: "fixture".into(),
-                };
+                let (controller, server) = serve_controller(app, "/runs/fixture").await;
                 assert_eq!(
                     controller.run(None, None).await.unwrap(),
                     code,
                     "logs_first={logs_first}"
                 );
+                assert_eq!(*count.borrow(), 4, "truncated frames trigger three retries");
                 server.abort();
             }
         }
@@ -1511,16 +1490,7 @@ mod tests {
                     }
                 }),
             );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-        let controller = Controller {
-            http: reqwest::Client::new(),
-            url: format!("http://{address}/runs/fixture"),
-            token: "fixture".into(),
-        };
+        let (controller, server) = serve_controller(app, "/runs/fixture").await;
         assert!(
             controller
                 .run(None, None)
@@ -1615,9 +1585,7 @@ mod tests {
             }))
             .route("/vm-capacity", post(|| async { Error::unavailable("All VM slots are occupied.") }))
             .route("/conflict", post(|| async { Error::conflict("Execution already stopped.") }));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (url, server) = crate::common::serve_locally(app).await;
         for (path, expected_capacity) in [
             ("relayed", None),
             ("malformed", None),
@@ -1632,7 +1600,7 @@ mod tests {
         ] {
             let controller = Controller {
                 http: reqwest::Client::new(),
-                url: format!("http://{address}/{path}"),
+                url: format!("{url}/{path}"),
                 token: "fixture".into(),
             };
             let mut events = Vec::new();
@@ -1677,7 +1645,7 @@ mod tests {
     fn startup_rejections_are_backend_neutral_and_preserve_capacity_detection() {
         let (message, capacity) = startup_rejection(
             StatusCode::CONFLICT,
-            Some("Native workspace is still active."),
+            "Native workspace is still active.",
             false,
         );
         assert!(message.starts_with("Execution controller rejected startup"));
@@ -1688,34 +1656,34 @@ mod tests {
             "The native execution slot is occupied.",
             "Shared node resources are under pressure.",
         ] {
-            let native_refusal =
-                native_preparation_refused(StatusCode::SERVICE_UNAVAILABLE, Some(reason), None);
-            let (message, capacity) = startup_rejection(
-                StatusCode::SERVICE_UNAVAILABLE,
+            let native_refusal = native_preparation_refused(
+                StatusCode::SERVICE_UNAVAILABLE.as_u16(),
                 Some(reason),
-                native_refusal,
+                None,
             );
+            let (message, capacity) =
+                startup_rejection(StatusCode::SERVICE_UNAVAILABLE, reason, native_refusal);
             assert!(message.starts_with(crate::nodes::placement::NO_CAPACITY));
             assert!(capacity);
         }
         assert!(native_preparation_refused(
-            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::SERVICE_UNAVAILABLE.as_u16(),
             Some(crate::nodes::disk_capacity::NATIVE_SLOT_OCCUPIED),
             None,
         ));
         assert!(native_preparation_refused(
-            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::SERVICE_UNAVAILABLE.as_u16(),
             Some("Shared node resources are under pressure."),
             Some(crate::nodes::disk_capacity::NATIVE_DISK_RETIRING),
         ));
         assert!(!native_preparation_refused(
-            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::SERVICE_UNAVAILABLE.as_u16(),
             Some("All VM slots are occupied."),
             None,
         ));
         let (_, capacity) = startup_rejection(
             StatusCode::SERVICE_UNAVAILABLE,
-            Some("VM controller unavailable"),
+            "VM controller unavailable",
             false,
         );
         assert!(!capacity);
@@ -1725,13 +1693,17 @@ mod tests {
         ] {
             let (message, capacity) = startup_rejection(
                 StatusCode::INSUFFICIENT_STORAGE,
-                Some(reason),
-                native_preparation_refused(StatusCode::INSUFFICIENT_STORAGE, Some(reason), None),
+                reason,
+                native_preparation_refused(
+                    StatusCode::INSUFFICIENT_STORAGE.as_u16(),
+                    Some(reason),
+                    None,
+                ),
             );
             assert!(message.starts_with(crate::nodes::placement::NO_CAPACITY));
             assert!(capacity);
         }
-        assert!(!startup_rejection(StatusCode::INSUFFICIENT_STORAGE, None, false).1);
+        assert!(!startup_rejection(StatusCode::INSUFFICIENT_STORAGE, "Unknown refusal.", false).1);
     }
 }
 
@@ -1757,9 +1729,21 @@ mod physical_result_tests {
         assert!(native_cleanup_failure(&value, &attempt).is_none());
     }
 
+    async fn wait_for_fixture(value: Value) -> ControllerResult {
+        use axum::{Router, routing::post};
+
+        let app = Router::new().route(
+            "/runs/fixture/wait",
+            post(move || async move { axum::Json(value) }),
+        );
+        let (controller, server) = serve_controller(app, "/runs/fixture").await;
+        let result = wait_for_exit(&controller.http, &controller.url, &controller.token).await;
+        server.abort();
+        result.unwrap()
+    }
+
     #[tokio::test]
     async fn terminal_reason_requires_a_closed_value_and_failed_physically_finalized_status() {
-        use axum::{Router, routing::post};
         for (value, expected) in [
             (
                 json!({
@@ -1829,24 +1813,7 @@ mod physical_result_tests {
             ),
         ] {
             let code = value["StatusCode"].as_i64().unwrap() as i32;
-            let app = Router::new().route(
-                "/wait",
-                post(move || {
-                    let value = value.clone();
-                    async move { axum::Json(value) }
-                }),
-            );
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let address = listener.local_addr().unwrap();
-            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-            let result = wait_for_exit(
-                &reqwest::Client::new(),
-                &format!("http://{address}"),
-                "fixture",
-            )
-            .await;
-            server.abort();
-            let result = result.unwrap();
+            let result = wait_for_fixture(value).await;
             assert_eq!(result.code, code);
             assert_eq!(result.terminal_reason, expected);
         }
@@ -1854,7 +1821,6 @@ mod physical_result_tests {
 
     #[tokio::test]
     async fn exit_code_and_legacy_markers_never_substitute_for_a_physical_certificate() {
-        use axum::{Router, routing::post};
         for (value, confirmed) in [
             (
                 json!({
@@ -1893,29 +1859,10 @@ mod physical_result_tests {
         ] {
             let expected_failure = value["StatusCode"] == super::super::CONTROLLER_FAILED
                 && value["FinalizationFailed"] == true;
-            let app = Router::new().route(
-                "/runs/fixture/wait",
-                post(move || {
-                    let value = value.clone();
-                    async move { axum::Json(value) }
-                }),
-            );
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let address = listener.local_addr().unwrap();
-            let server = tokio::spawn(async move {
-                axum::serve(listener, app).await.unwrap();
-            });
-            let result = wait_for_exit(
-                &reqwest::Client::new(),
-                &format!("http://{address}/runs/fixture"),
-                "fixture",
-            )
-            .await
-            .unwrap();
+            let result = wait_for_fixture(value).await;
             assert_eq!(result.physical_finalized, confirmed);
             assert_eq!(result.finalization_failed, expected_failure);
             assert!(result.native_cleanup.is_none());
-            server.abort();
         }
     }
 
@@ -1949,14 +1896,8 @@ mod physical_result_tests {
                 get(|| async { super::super::vm_disk_refusal(Error::new(507, "reserve")) }),
             )
             .route("/unknown", get(|| async { Error::new(507, "unknown") }));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let controller = Controller {
-            http: reqwest::Client::new(),
-            url: url.clone(),
-            token: "fixture".into(),
-        };
+        let (controller, server) = serve_controller(app, "").await;
+        let url = &controller.url;
         assert!(matches!(
             controller.poll_turn_start(&format!("{url}/refused")).await,
             Ok(TurnStart::VmDiskRefused)
@@ -1987,14 +1928,8 @@ mod physical_result_tests {
                     std::future::pending::<StatusCode>().await
                 }),
             );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let controller = Controller {
-            http: reqwest::Client::new(),
-            url: format!("http://{address}/runs/{}", crate::config::id()),
-            token: "fixture".into(),
-        };
+        let (controller, server) =
+            serve_controller(app, &format!("/runs/{}", crate::config::id())).await;
         let turn = crate::config::id();
         let run = controller.run_turn(&turn, None);
         tokio::pin!(run);
@@ -2015,81 +1950,19 @@ mod physical_result_tests {
         );
     }
 
-    #[tokio::test]
-    async fn provider_turn_start_truncated_response_is_a_controller_interruption() {
+    async fn scripted_controller(
+        replies: &'static [(&str, &str)],
+    ) -> (Controller, tokio::task::JoinHandle<()>) {
         use tokio::io::AsyncBufReadExt;
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
+        let (listener, address) = crate::common::bind().await;
         let server = tokio::spawn(async move {
-            for (method, response) in [
-                (
-                    "POST ",
-                    "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                ),
-                (
-                    "GET ",
-                    "HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{\"offset\":",
-                ),
-            ] {
+            for &(method, response) in replies {
                 let (socket, _) = listener.accept().await.unwrap();
                 let mut socket = BufReader::new(socket);
                 let mut line = String::new();
                 socket.read_line(&mut line).await.unwrap();
                 assert!(line.starts_with(method), "{line:?}");
-                loop {
-                    line.clear();
-                    assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
-                    if line == "\r\n" {
-                        break;
-                    }
-                }
-                socket.write_all(response.as_bytes()).await.unwrap();
-                socket.shutdown().await.unwrap();
-            }
-        });
-        let controller = Controller {
-            http: reqwest::Client::new(),
-            url: format!("http://{address}/runs/{}", crate::config::id()),
-            token: "fixture".into(),
-        };
-
-        let error = controller
-            .run_turn(&crate::config::id(), None)
-            .await
-            .unwrap_err();
-        tokio::time::timeout(Duration::from_secs(5), server)
-            .await
-            .unwrap()
-            .unwrap();
-
-        assert!(error.is_unavailable(), "{error:?}");
-        assert_eq!(
-            error.message,
-            "Provider turn start response body was interrupted."
-        );
-    }
-
-    #[tokio::test]
-    async fn a_lost_start_response_does_not_repeat_admission_or_lose_the_refusal() {
-        use tokio::io::AsyncBufReadExt;
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            for (method, response) in [
-                ("POST ", "200 OK\r\nContent-Length: 0\r\n\r\n"),
-                ("GET ", "409 Conflict\r\nContent-Length: 40\r\n\r\n{"),
-                (
-                    "GET ",
-                    "409 Conflict\r\nContent-Length: 40\r\n\r\n{\"code\":\"antigravity_turn_not_admitted\"}",
-                ),
-            ] {
-                let (socket, _) = listener.accept().await.unwrap();
-                let mut socket = BufReader::new(socket);
-                let mut line = String::new();
-                socket.read_line(&mut line).await.unwrap();
-                assert!(line.starts_with(method));
                 loop {
                     line.clear();
                     assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
@@ -2110,6 +1983,47 @@ mod physical_result_tests {
             url: format!("http://{address}/runs/{}", crate::config::id()),
             token: "fixture".into(),
         };
+        (controller, server)
+    }
+
+    #[tokio::test]
+    async fn provider_turn_start_truncated_response_is_a_controller_interruption() {
+        let (controller, server) = scripted_controller(&[
+            ("POST ", "200 OK\r\nContent-Length: 0\r\n\r\n"),
+            ("GET ", "200 OK\r\nContent-Length: 12\r\n\r\n{\"offset\":"),
+        ])
+        .await;
+
+        let error = controller
+            .run_turn(&crate::config::id(), None)
+            .await
+            .unwrap_err();
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert!(error.is_unavailable(), "{error:?}");
+        assert_eq!(
+            error.message,
+            "Provider turn start response body was interrupted."
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lost_start_response_does_not_repeat_admission_or_lose_the_refusal() {
+        let (controller, server) = scripted_controller(&[
+            ("POST ", "200 OK\r\nContent-Length: 0\r\n\r\n"),
+            ("GET ", "409 Conflict\r\nContent-Length: 40\r\n\r\n{"),
+            (
+                "GET ",
+                concat!(
+                    "409 Conflict\r\nContent-Length: 40\r\n\r\n",
+                    "{\"code\":\"antigravity_turn_not_admitted\"}"
+                ),
+            ),
+        ])
+        .await;
         assert_eq!(
             controller
                 .run_turn(&crate::config::id(), None)
@@ -2192,14 +2106,7 @@ mod physical_result_tests {
                         >())
                     }),
                 );
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let address = listener.local_addr().unwrap();
-            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-            let controller = Controller {
-                http: reqwest::Client::new(),
-                url: format!("http://{address}/runs/{attempt}"),
-                token: "fixture".into(),
-            };
+            let (controller, server) = serve_controller(app, &format!("/runs/{attempt}")).await;
             let result = controller.observe_turn(&turn).await;
             server.abort();
             if succeeds {
@@ -2254,16 +2161,7 @@ mod physical_result_tests {
                     >())
                 }),
             );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-        let controller = Controller {
-            http: reqwest::Client::new(),
-            url: format!("http://{address}/runs/{attempt}"),
-            token: "fixture".into(),
-        };
+        let (controller, server) = serve_controller(app, &format!("/runs/{attempt}")).await;
         let result = controller.run_turn(&turn, None).await;
         server.abort();
 
@@ -2453,14 +2351,7 @@ mod physical_result_tests {
                 }
             }),
         );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let controller = Controller {
-            http: reqwest::Client::new(),
-            url: format!("http://{address}"),
-            token: "fixture".into(),
-        };
+        let (controller, server) = serve_controller(app, "").await;
         let output_ended = CancellationToken::new();
         let completion = async {
             connected.notified().await;
@@ -2508,14 +2399,7 @@ mod physical_result_tests {
                 async { "{\"type\":\"heartbeat\"}\n" }
             }),
         );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let controller = Controller {
-            http: reqwest::Client::new(),
-            url: format!("http://{address}"),
-            token: "fixture".into(),
-        };
+        let (controller, server) = serve_controller(app, "").await;
         let output_ended = CancellationToken::new();
         let completion = async {
             output_ended.cancelled().await;
@@ -2644,14 +2528,7 @@ mod physical_result_tests {
                 }
             }),
         );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let controller = Controller {
-            http: reqwest::Client::new(),
-            url: format!("http://{address}"),
-            token: "fixture".into(),
-        };
+        let (controller, server) = serve_controller(app, "").await;
         let completion = async {
             receipt_failed.notify_one();
             Err(Error::unavailable("Receipt unavailable"))
@@ -2696,14 +2573,7 @@ mod physical_result_tests {
                 async move { (status, body) }
             }),
         );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let controller = Controller {
-            http: reqwest::Client::new(),
-            url: format!("http://{address}"),
-            token: "fixture".into(),
-        };
+        let (controller, server) = serve_controller(app, "").await;
         let output_ended = CancellationToken::new();
         let completion = async {
             output_ended.cancelled().await;
@@ -2790,14 +2660,8 @@ mod physical_result_tests {
                     }
                 }),
             );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let controller = Controller {
-            http: reqwest::Client::new(),
-            url: format!("http://{address}/runs/{}", crate::config::id()),
-            token: "fixture".into(),
-        };
+        let (controller, server) =
+            serve_controller(app, &format!("/runs/{}", crate::config::id())).await;
         let turn = crate::config::id();
         let result =
             tokio::time::timeout(Duration::from_secs(5), controller.run_turn(&turn, None)).await;
@@ -2863,16 +2727,7 @@ mod physical_result_tests {
                 >())
             }),
         );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-        let controller = Controller {
-            http: reqwest::Client::new(),
-            url: format!("http://{address}"),
-            token: "fixture".into(),
-        };
+        let (controller, server) = serve_controller(app, "").await;
         let completion = async {
             Ok(TurnReceipt {
                 attempt_id: "a".into(),
@@ -2955,16 +2810,7 @@ mod physical_result_tests {
                 }
             }),
         );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-        let controller = Controller {
-            http: reqwest::Client::new(),
-            url: format!("http://{address}"),
-            token: "fixture".into(),
-        };
+        let (controller, server) = serve_controller(app, "").await;
         let completion = async move {
             ready.notified().await;
             completed.notify_one();

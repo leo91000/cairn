@@ -7,7 +7,6 @@ use crate::{
     config::now,
     error::{Error, Result},
     service::Service,
-    validation::text,
 };
 use serde_json::{Value, json};
 
@@ -33,7 +32,7 @@ pub async fn claim(
         .as_str()
         .filter(|v| !v.is_empty() && v.len() <= 200 && !v.chars().any(char::is_control))
         .ok_or_else(|| Error::bad("Use a stable idempotency key of at most 200 characters."))?;
-    if matches!(text(args, "method"), "GET" | "HEAD")
+    if matches!(super::capabilities::http_method(args), "GET" | "HEAD")
         || args.get("responseFile").is_some_and(|v| !v.is_null())
     {
         return Err(Error::bad(
@@ -123,6 +122,25 @@ pub async fn complete(
 mod tests {
     use super::*;
     use futures_util::FutureExt;
+
+    #[tokio::test]
+    async fn keyed_reads_are_refused_even_when_the_method_defaults_to_get() {
+        let f = crate::plugin_grant_fixture::Fixture::new().await;
+        let connection = connections::get(&f.s, "grant-probe", &f.instance)
+            .await
+            .unwrap();
+        for args in [
+            json!({ "idempotencyKey": "read" }),
+            json!({ "idempotencyKey": "read", "method": null }),
+            json!({ "idempotencyKey": "read", "method": "GET" }),
+        ] {
+            assert!(matches!(
+                claim(&f.s, &connection, &args, None).now_or_never(),
+                Some(Err(error)) if error.status == 400
+            ));
+        }
+        f.s.shutdown.cancel();
+    }
 
     #[tokio::test]
     async fn unkeyed_claims_do_not_yield_between_authorization_and_send() {

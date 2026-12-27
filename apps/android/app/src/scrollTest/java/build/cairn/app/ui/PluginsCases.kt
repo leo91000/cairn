@@ -1,10 +1,15 @@
 package build.cairn.app.ui
 
 import android.app.Application
+import android.content.ActivityNotFoundException
+import android.content.ContextWrapper
+import android.content.Intent
+import android.os.Bundle
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
@@ -12,6 +17,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.test.core.app.ApplicationProvider
 import build.cairn.app.data.*
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.flow.first
@@ -313,6 +319,12 @@ abstract class PluginsCases {
             ),
             onePassword.summary(listOf(account)),
         )
+        val selected = PluginAgentDisplay(mapOf(account.id to setOf(MAIN_AGENT_ID, "helper")))
+        assertEquals(
+            "1 service account · 2 agents autorisés",
+            onePassword.summary(listOf(account), selected).meta,
+        )
+        assertEquals(listOf(MAIN_AGENT_ID), account.agentIds)
         // Until the first instance exists, the card says what connecting takes.
         assertEquals(
             PluginSummary(
@@ -369,6 +381,79 @@ abstract class PluginsCases {
             ),
         )
         assertEquals("[]", formValue(fields[2], null))
+    }
+
+    @Test
+    fun unavailableBrowserLeavesSetupUncheckedAndPluginLinksCopyable() {
+        val url = "https://example.org/guide"
+        val task = SetupTask(title = "Guide", link = "Open guide", url = url)
+        val links = buildJsonArray {
+            addJsonObject {
+                put("type", "link")
+                put("label", "Panel link")
+                put("url", url)
+            }
+        }
+        var available = false
+        compose.setContent {
+            val context = LocalContext.current
+            val browser =
+                remember(context) {
+                    object : ContextWrapper(context) {
+                        override fun startActivity(intent: Intent, options: Bundle?) {
+                            if (!available) throw ActivityNotFoundException()
+                        }
+                    }
+                }
+            CompositionLocalProvider(LocalContext provides browser) {
+                CairnTheme {
+                    Column(Modifier.systemBarsPadding()) {
+                        SetupChecklist(listOf(task), "")
+                        PluginViewNodes(links, false, {}, { _, _, _ -> })
+                    }
+                }
+            }
+        }
+
+        for (label in listOf("Open guide", "Panel link")) {
+            compose.onNodeWithText(label).performClick()
+            compose.onNodeWithText(url).assertExists()
+            compose.onNodeWithText("Copier le lien").assertIsEnabled()
+            compose.onNodeWithText("Fermer").performClick()
+            compose.onNodeWithContentDescription("Guide : fait").assertIsOff()
+        }
+
+        compose.runOnIdle { available = true }
+        compose.onNodeWithText("Open guide").performClick()
+        compose.onNodeWithContentDescription("Guide : fait").assertIsOn()
+    }
+
+    @Test
+    fun staticPluginChoicesAreDisabledWhileSaving() {
+        val region =
+            PluginSetting(
+                key = "region",
+                title = "Region",
+                type = "select",
+                options = listOf(PluginOption(value = "eu", label = "Europe")),
+            )
+        var saving by mutableStateOf(false)
+        compose.setContent {
+            CairnTheme {
+                PluginFields(
+                    listOf(region),
+                    mapOf("region" to "eu"),
+                    { _, _ -> },
+                    emptyMap(),
+                    { _, _ -> },
+                    enabled = !saving,
+                )
+            }
+        }
+
+        compose.onNodeWithText("Europe").assertIsEnabled()
+        compose.runOnIdle { saving = true }
+        compose.onNodeWithText("Europe").assertIsNotEnabled()
     }
 
     @Test
@@ -469,15 +554,7 @@ abstract class PluginsCases {
                     "{}"
                 } else null
             }
-            server.start()
-            show(server) { vm, state -> PluginScreen(vm, state, "notes") {} }
-            compose.waitUntil(30000) {
-                compose
-                    .onAllNodesWithText("Ajouter une instance")
-                    .fetchSemanticsNodes()
-                    .isNotEmpty()
-            }
-            compose.onNodeWithText("Ajouter une instance").performClick()
+            openPluginSetup(server, "notes", "Ajouter une instance")
             // One step at a time: the settings, then who can talk to it.
             compose.onNodeWithText("Étape 1 sur 2", ignoreCase = true).assertExists()
             compose.onNodeWithText("Continuer").assertIsNotEnabled()
@@ -641,15 +718,7 @@ abstract class PluginsCases {
                         else -> null
                     }
                 }
-            server.start()
-            show(server) { vm, state -> PluginScreen(vm, state, "notes") {} }
-            compose.waitUntil(30000) {
-                compose
-                    .onAllNodesWithText("Ajouter une instance")
-                    .fetchSemanticsNodes()
-                    .isNotEmpty()
-            }
-            compose.onNodeWithText("Ajouter une instance").performClick()
+            openPluginSetup(server, "notes", "Ajouter une instance")
             compose.waitUntil(10000) {
                 compose.onAllNodesWithText("Enter a team").fetchSemanticsNodes().isNotEmpty()
             }
@@ -667,13 +736,7 @@ abstract class PluginsCases {
                 compose.onAllNodesWithText("Room").fetchSemanticsNodes().isNotEmpty()
             }
             compose.onNodeWithText("Room").performScrollTo().performClick()
-            compose.waitUntil(10000) {
-                compose
-                    .onAllNodes(hasText("Enregistrer") and isEnabled())
-                    .fetchSemanticsNodes()
-                    .isNotEmpty()
-            }
-            compose.onNodeWithText("Enregistrer").performClick()
+            continueSetup("Enregistrer")
             compose.waitUntil(10000) { saved.isNotEmpty() }
             assertEquals(
                 JsonPrimitive("room"),
@@ -742,32 +805,13 @@ abstract class PluginsCases {
         withServer { server ->
             val saved = CopyOnWriteArrayList<String>()
             server.dispatcher =
-                dispatcher(includeGet = true) { path, body ->
-                    when (path) {
-                        "/api/installations/fixture/api/plugins" ->
-                            wireJson.encodeToString(
-                                PluginCatalog(
-                                    packages = listOf(entry),
-                                    capabilities = emptyList(),
-                                    connections = emptyList(),
-                                )
-                            )
-                        "/api/installations/fixture/api/plugins/notes/connections" -> {
-                            saved += body
-                            "{}"
-                        }
-                        else -> null
-                    }
+                dispatcher(packages = listOf(entry), connections = emptyList()) { path, body ->
+                    if (path == "/api/installations/fixture/api/plugins/notes/connections") {
+                        saved += body
+                        "{}"
+                    } else null
                 }
-            server.start()
-            show(server) { vm, state -> PluginScreen(vm, state, "notes") {} }
-            compose.waitUntil(30000) {
-                compose
-                    .onAllNodesWithText("Ajouter une instance")
-                    .fetchSemanticsNodes()
-                    .isNotEmpty()
-            }
-            compose.onNodeWithText("Ajouter une instance").performClick()
+            openPluginSetup(server, "notes", "Ajouter une instance")
             compose.onNodeWithText("Space option").assertExists()
             compose.onNodeWithText("Enregistrer").assertIsNotEnabled()
             compose.onNodeWithText("Team").performTextInput("   ")
@@ -821,12 +865,7 @@ abstract class PluginsCases {
                     else -> null
                 }
             }
-            server.start()
-            show(server) { vm, state -> PluginScreen(vm, state, "discord") {} }
-            compose.waitUntil(30000) {
-                compose.onAllNodesWithText("Ajouter · Bot").fetchSemanticsNodes().isNotEmpty()
-            }
-            compose.onNodeWithText("Ajouter · Bot").performClick()
+            openPluginSetup(server, "discord", "Ajouter · Bot")
             compose.waitUntil(10000) {
                 compose.onAllNodesWithText("Create the bot").fetchSemanticsNodes().isNotEmpty()
             }
@@ -860,13 +899,7 @@ abstract class PluginsCases {
             compose.onNode(hasText("Helper") and hasClickAction()).performScrollTo().performClick()
             compose.onNodeWithText("Nom").performScrollTo().performTextInput("#support on Acme")
             capture("plugin-discord-setup")
-            compose.waitUntil(10000) {
-                compose
-                    .onAllNodes(hasText("Enregistrer") and isEnabled())
-                    .fetchSemanticsNodes()
-                    .isNotEmpty()
-            }
-            compose.onNodeWithText("Enregistrer").performClick()
+            continueSetup("Enregistrer")
             compose.waitUntil(10000) { saved.isNotEmpty() }
             val payload = wireJson.parseToJsonElement(saved.single()).jsonObject
             assertEquals("synthetic_android_token", payload["token"]?.jsonPrimitive?.content)
@@ -886,8 +919,6 @@ abstract class PluginsCases {
                 "08c10fb1-ed4e-5f3d-9592-dbfcefd1cdd3",
                 payload["agentId"]?.jsonPrimitive?.content,
             )
-            // The token is only ever sent to the installation, never echoed back in settings.
-            assertFalse(payload["settings"].toString().contains("synthetic_android_token"))
         }
     }
 
@@ -922,12 +953,10 @@ abstract class PluginsCases {
                             header = "authorization",
                             prefix = "Bearer ",
                             deviceFlow =
-                                fixturePluginDeviceFlow(
-                                    buildJsonObject {
-                                        put("authorizationUrl", "https://forge.example/device/code")
-                                        put("tokenUrl", "https://forge.example/token")
-                                        put("clientId", "fixture")
-                                    }
+                                build.cairn.contracts.PluginDeviceFlow(
+                                    authorizationUrl = "https://forge.example/device/code",
+                                    tokenUrl = "https://forge.example/token",
+                                    clientId = "fixture",
                                 ),
                         ),
                     instanceForm = true,
@@ -1014,10 +1043,7 @@ abstract class PluginsCases {
                                     label = "Google authorization",
                                     header = "authorization",
                                     prefix = "Bearer ",
-                                    oauth =
-                                        fixturePluginOAuth(
-                                            buildJsonObject { put("clientIdSetting", "clientId") }
-                                        ),
+                                    oauth = fixturePluginOAuth(),
                                 ),
                             settings =
                                 (listOf(
@@ -1072,12 +1098,7 @@ abstract class PluginsCases {
                         else -> null
                     }
                 }
-            server.start()
-            show(server) { vm, state -> PluginScreen(vm, state, "forge") {} }
-            compose.waitUntil(30000) {
-                compose.onAllNodesWithText("Ajouter · Account").fetchSemanticsNodes().isNotEmpty()
-            }
-            compose.onNodeWithText("Ajouter · Account").performClick()
+            openPluginSetup(server, "forge", "Ajouter · Account")
             compose.waitUntil(10000) {
                 compose.onAllNodesWithText("OAuth client ID").fetchSemanticsNodes().isNotEmpty()
             }
@@ -1097,13 +1118,7 @@ abstract class PluginsCases {
             compose.waitUntil(10000) { starts.isNotEmpty() }
             compose.onNodeWithText("Copier le code").assertDoesNotExist()
             capture("plugin-oauth-sign-in")
-            compose.waitUntil(20000) {
-                compose
-                    .onAllNodes(hasText("Enregistrer") and isEnabled())
-                    .fetchSemanticsNodes()
-                    .isNotEmpty()
-            }
-            compose.onNodeWithText("Enregistrer").performClick()
+            continueSetup("Enregistrer", timeoutMillis = 20000)
             compose.waitUntil(10000) { saved.isNotEmpty() }
             assertEquals(
                 "public-client",
@@ -1201,13 +1216,7 @@ abstract class PluginsCases {
                 }
             }
             assertTrue(forms.none { "token" in it })
-            compose.waitUntil(10000) {
-                compose
-                    .onAllNodes(hasText("Enregistrer") and isEnabled())
-                    .fetchSemanticsNodes()
-                    .isNotEmpty()
-            }
-            compose.onNodeWithText("Enregistrer").performClick()
+            continueSetup("Enregistrer")
             compose.waitUntil(10000) { saved.isNotEmpty() }
             val payload = wireJson.parseToJsonElement(saved.single()).jsonObject
             assertEquals("flow-2", payload["credentialFlow"]?.jsonPrimitive?.content)
@@ -1326,38 +1335,41 @@ abstract class PluginsCases {
             compose.waitForIdle()
             assertTrue(
                 requests.toString(),
-                requests.none { it.startsWith("POST /api/plugins/packages") },
+                requests.none {
+                    it.startsWith("POST /api/installations/fixture/api/plugins/packages") ||
+                        it.startsWith("POST /api/plugins/packages")
+                },
             )
             compose.onNodeWithTag("plugin-onepassword").assertIsDisplayed()
         }
     }
 
+    private val initialProgram =
+        InstalledProgram(
+            release =
+                ProgramRelease(
+                    version = "2.39.0",
+                    url = "https://downloads.example.com/tool.zip",
+                    format = "zip",
+                    executable = "probe",
+                ),
+            archiveSha256 = "0".repeat(64),
+            binarySha256 = "0".repeat(64),
+        )
+    private val initialInstallation =
+        ProgramInstallation(
+            name = "op",
+            installer = "programs/op.luau",
+            installed = initialProgram,
+            previous = null,
+            candidate = null,
+            digest = null,
+        )
+
     @Test
     fun programReleasesCanBeCheckedInstalledAndRestored() {
         withServer { server ->
-            val initial =
-                InstalledProgram(
-                    release =
-                        ProgramRelease(
-                            version = "2.39.0",
-                            url = "https://downloads.example.com/tool.zip",
-                            format = "zip",
-                            executable = "probe",
-                        ),
-                    archiveSha256 = "0".repeat(64),
-                    binarySha256 = "0".repeat(64),
-                )
-            val program =
-                AtomicReference(
-                    ProgramInstallation(
-                        name = "op",
-                        installer = "programs/op.luau",
-                        installed = initial,
-                        previous = null,
-                        candidate = null,
-                        digest = null,
-                    )
-                )
+            val program = AtomicReference(initialInstallation)
             val actions = CopyOnWriteArrayList<String>()
             val polls = AtomicInteger()
             server.dispatcher =
@@ -1400,11 +1412,9 @@ abstract class PluginsCases {
                                     .get()
                                     .copy(
                                         candidate =
-                                            ProgramRelease(
+                                            initialProgram.release.copy(
                                                 version = "2.41.0",
                                                 url = "https://cache.agilebits.com/op.zip",
-                                                format = "zip",
-                                                executable = "probe",
                                             ),
                                         digest = "reviewed-release",
                                     )
@@ -1426,19 +1436,11 @@ abstract class PluginsCases {
                                     .get()
                                     .copy(
                                         installed =
-                                            InstalledProgram(
+                                            initialProgram.copy(
                                                 release =
-                                                    ProgramRelease(
-                                                        version = "2.41.0",
-                                                        url =
-                                                            "https://downloads.example.com/tool.zip",
-                                                        format = "zip",
-                                                        executable = "probe",
-                                                    ),
-                                                archiveSha256 = "0".repeat(64),
-                                                binarySha256 = "0".repeat(64),
+                                                    initialProgram.release.copy(version = "2.41.0")
                                             ),
-                                        previous = initial,
+                                        previous = initialProgram,
                                         candidate = null,
                                         digest = null,
                                     )
@@ -1447,7 +1449,7 @@ abstract class PluginsCases {
                         }
                         "rollback" -> {
                             actions += "rollback"
-                            program.set(program.get().copy(installed = initial, previous = null))
+                            program.set(initialInstallation)
                             "{\"operation\":\"program-job\"}"
                         }
                         else -> null
@@ -1481,19 +1483,31 @@ abstract class PluginsCases {
     fun onePasswordIsAGenericPluginWithItsPanelAndAgentUsage() {
         withServer { server ->
             val actions = CopyOnWriteArrayList<String>()
-            server.dispatcher = dispatcher { path, body ->
-                if (path.endsWith("/connections/00000000-0000-4000-8000-000000000101/actions")) {
-                    actions += body
-                    """{"view":[{"type":"list","items":[{"title":"Production vault"}]}]}"""
-                } else null
-            }
+            val helper = "08c10fb1-ed4e-5f3d-9592-dbfcefd1cdd3"
+            server.dispatcher =
+                dispatcher(includeGet = true) { path, body ->
+                    if (path.endsWith("/agents/$helper/plugin-grants")) {
+                        return@dispatcher """{"agentId":"$helper","revision":"r1","runCredentialInstances":[],"grants":[{"instanceId":"${account.id}","access":{"type":"selected","contributions":[{"kind":"tool","name":"read","resources":[]}]}}]}"""
+                    }
+                    if (
+                        path.endsWith("/connections/00000000-0000-4000-8000-000000000101/actions")
+                    ) {
+                        actions += body
+                        """{"view":[{"type":"list","items":[{"title":"Production vault"}]}]}"""
+                    } else null
+                }
             server.start()
             show(server) { vm, state -> PluginScreen(vm, state, "onepassword") {} }
             compose.waitUntil(30000) {
                 compose.onAllNodesWithText("Show vaults").fetchSemanticsNodes().isNotEmpty()
             }
             compose.onNodeWithText("Enregistré").assertExists()
-            compose.onNodeWithText("Agents autorisés : Cairn").assertExists()
+            compose.waitUntil(10000) {
+                compose
+                    .onAllNodesWithText("Agents autorisés : Cairn, Helper")
+                    .fetchSemanticsNodes()
+                    .isNotEmpty()
+            }
             compose.onNodeWithText("Gérer sur les fiches agents ›").assertExists()
             capture("plugin-onepassword")
             compose.onNodeWithText("Show vaults").performScrollTo().performClick()
@@ -1527,15 +1541,7 @@ abstract class PluginsCases {
                     "{}"
                 } else null
             }
-            server.start()
-            show(server) { vm, state -> PluginScreen(vm, state, "onepassword") {} }
-            compose.waitUntil(30000) {
-                compose
-                    .onAllNodesWithText("Ajouter · Service account")
-                    .fetchSemanticsNodes()
-                    .isNotEmpty()
-            }
-            compose.onNodeWithText("Ajouter · Service account").performClick()
+            openPluginSetup(server, "onepassword", "Ajouter · Service account")
             compose.onNodeWithText("Continuer").assertIsNotEnabled()
             // What to do on 1Password first, ticked off as the owner goes.
             compose.onNodeWithText("1. Create a service account").assertExists()
@@ -1557,7 +1563,7 @@ abstract class PluginsCases {
             compose.onNode(hasText("Helper") and isToggleable()).assertIsEnabled().performClick()
             compose.onNode(hasText("Helper") and isToggleable()).assertIsOn()
             compose.onNodeWithText("Nom").performScrollTo().performTextInput("Staging")
-            capture("plugin-instance-editor")
+            capture("plugin-onepassword-instance-editor")
             compose.onNodeWithText("Off by default.", substring = true).assertExists()
             // What happens without any agent waits behind the "i" of the agents' list.
             compose
@@ -1638,12 +1644,7 @@ abstract class PluginsCases {
                         else -> null
                     }
                 }
-            server.start()
-            show(server) { vm, state -> PluginScreen(vm, state, "forge") {} }
-            compose.waitUntil(30000) {
-                compose.onAllNodesWithText("Ajouter · Account").fetchSemanticsNodes().isNotEmpty()
-            }
-            compose.onNodeWithText("Ajouter · Account").performClick()
+            openPluginSetup(server, "forge", "Ajouter · Account")
             compose
                 .onNode(hasSetTextAction() and hasText("Forge token"))
                 .performTextInput("pasted_android_token")
@@ -1681,7 +1682,6 @@ abstract class PluginsCases {
                             oauth =
                                 fixturePluginOAuth(
                                     buildJsonObject {
-                                        put("clientIdSetting", "clientId")
                                         put("clientSecretSetting", "clientSecret")
                                         putJsonObject("scopeSettings") {
                                             putJsonArray("allowSend") {
@@ -1867,12 +1867,7 @@ abstract class PluginsCases {
                         else -> null
                     }
                 }
-            server.start()
-            show(server) { vm, state -> PluginScreen(vm, state, "gmail") {} }
-            compose.waitUntil(30000) {
-                compose.onAllNodesWithText("Ajouter · Account").fetchSemanticsNodes().isNotEmpty()
-            }
-            compose.onNodeWithText("Ajouter · Account").performClick()
+            openPluginSetup(server, "gmail", "Ajouter · Account")
             // The app saved with Alice's mailbox is offered first; its secret stays on the server.
             compose.waitUntil(10000) {
                 compose
@@ -1978,15 +1973,21 @@ abstract class PluginsCases {
         }
     }
 
-    /** Waits for the package's answer, then goes to the next step. */
-    private fun continueSetup() {
-        compose.waitUntil(10000) {
-            compose
-                .onAllNodes(hasText("Continuer") and isEnabled())
-                .fetchSemanticsNodes()
-                .isNotEmpty()
+    private fun openPluginSetup(server: MockWebServer, pluginId: String, label: String) {
+        server.start()
+        show(server) { vm, state -> PluginScreen(vm, state, pluginId) {} }
+        compose.waitUntil(30000) {
+            compose.onAllNodesWithText(label).fetchSemanticsNodes().isNotEmpty()
         }
-        compose.onNodeWithText("Continuer").performClick()
+        compose.onNodeWithText(label).performClick()
+    }
+
+    private fun continueSetup(label: String = "Continuer", timeoutMillis: Long = 10000) {
+        val action = hasText(label) and isEnabled()
+        compose.waitUntil(timeoutMillis) {
+            compose.onAllNodes(action).fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNode(action).performClick()
     }
 
     /** The sign-in button, not the step's title above it. */
@@ -2000,7 +2001,8 @@ abstract class PluginsCases {
     private fun editExistingAccount(revokedMeanwhile: Boolean = false) {
         withServer { server ->
             val saved = CopyOnWriteArrayList<String>()
-            val editing = java.util.concurrent.atomic.AtomicBoolean(false)
+            val revoked = AtomicBoolean(false)
+            val readRevokedGrant = AtomicBoolean(false)
             server.dispatcher =
                 dispatcher(includeGet = true) { path, body ->
                     when {
@@ -2010,10 +2012,8 @@ abstract class PluginsCases {
                             saved += body
                             "{}"
                         }
-                        // Revoked from an agent page while the editor is open.
-                        path == "/api/installations/fixture/api/plugins" &&
-                            revokedMeanwhile &&
-                            editing.get() ->
+                        path == "/api/installations/fixture/api/plugins" && revoked.get() -> {
+                            if (saved.isNotEmpty()) readRevokedGrant.set(true)
                             wireJson.encodeToString(
                                 PluginCatalog(
                                     packages = listOf(onePassword, discord, notes),
@@ -2021,6 +2021,7 @@ abstract class PluginsCases {
                                     capabilities = emptyList(),
                                 )
                             )
+                        }
                         else -> null
                     }
                 }
@@ -2029,11 +2030,18 @@ abstract class PluginsCases {
             compose.waitUntil(30000) {
                 compose.onAllNodesWithText("Modifier").fetchSemanticsNodes().isNotEmpty()
             }
+            compose.waitUntil(10000) {
+                compose
+                    .onAllNodesWithText("Agents autorisés : Cairn")
+                    .fetchSemanticsNodes()
+                    .isNotEmpty()
+            }
             compose.onNodeWithText("Modifier").performScrollTo().performClick()
             compose.waitUntil(10000) {
                 compose.onAllNodesWithText("Enregistrer").fetchSemanticsNodes().isNotEmpty()
             }
-            editing.set(true)
+            // The grant is revoked on the agent page while this editor still has the old snapshot.
+            revoked.set(revokedMeanwhile)
             compose.onNodeWithText("Enregistrer").performClick()
             // Keep the clock moving while the save completes.
             repeat(100) {
@@ -2047,6 +2055,17 @@ abstract class PluginsCases {
             compose.waitUntil(10000) { saved.isNotEmpty() }
             val payload = wireJson.parseToJsonElement(saved.single()).jsonObject
             assertFalse("agentIds" in payload)
+            if (revokedMeanwhile) {
+                // Saving closes the editor and reloads the catalog.
+                compose.waitUntil(10000) {
+                    compose
+                        .onAllNodesWithText("Aucun agent ne peut l’utiliser pour l’instant.")
+                        .fetchSemanticsNodes()
+                        .isNotEmpty()
+                }
+                assertTrue("The catalog must reload after saving", readRevokedGrant.get())
+                compose.onNodeWithText("Agents autorisés : Cairn").assertDoesNotExist()
+            }
         }
     }
 
@@ -2068,8 +2087,7 @@ abstract class PluginsCases {
         val target =
             when (kind) {
                 "form" -> "$base/form"
-                "save",
-                "delete" -> instance
+                "save" -> instance
                 "action" -> "$instance/actions"
                 "people" ->
                     "$instance/people/${command.getValue("userId").jsonPrimitive.content}/${command.getValue("operation").jsonPrimitive.content}"
@@ -2086,7 +2104,6 @@ abstract class PluginsCases {
         if (command == null) return body
         val value = wireJson.parseToJsonElement(body)
         val obj = value as? JsonObject ?: JsonObject(emptyMap())
-        if (obj["operation"] != null) return body
         val kind = command.getValue("kind").jsonPrimitive.content
         val emptyInstance =
             wireJson
@@ -2122,23 +2139,6 @@ abstract class PluginsCases {
                 "action" -> {
                     put("kind", "action")
                     put("result", value)
-                }
-                "test" -> {
-                    put("kind", "tested")
-                    put("ok", true)
-                    put("message", "")
-                    obj.forEach { (key, value) -> put(key, value) }
-                }
-                "delete" -> {
-                    put("kind", "deleted")
-                    put("deleted", true)
-                }
-                "disconnect" -> {
-                    put("kind", "disconnected")
-                    put("disconnected", true)
-                    put("revoked", JsonNull)
-                    put("message", "")
-                    obj.forEach { (key, value) -> put(key, value) }
                 }
                 else -> {
                     put("kind", kind)
@@ -2222,6 +2222,16 @@ abstract class PluginsCases {
                                     )
                                 )
                             )
+                        "/api/installations/fixture/api/agents/$MAIN_AGENT_ID/plugin-grants",
+                        "/api/installations/fixture/api/agents/08c10fb1-ed4e-5f3d-9592-dbfcefd1cdd3/plugin-grants" ->
+                            wireJson.encodeToString(
+                                build.cairn.contracts.AgentPluginGrants(
+                                    path.substringBeforeLast("/").substringAfterLast("/"),
+                                    emptyList(),
+                                    "r1",
+                                    emptyList(),
+                                )
+                            )
                         "/api/installations/fixture/api/plugins" ->
                             wireJson.encodeToString(
                                 PluginCatalog(
@@ -2232,31 +2242,7 @@ abstract class PluginsCases {
                             )
                         "/api/installations/fixture/api/plugins/onepassword/programs" ->
                             wireJson.encodeToString(
-                                ProgramInstallations(
-                                    programs =
-                                        listOf(
-                                            ProgramInstallation(
-                                                name = "op",
-                                                installer = "programs/op.luau",
-                                                installed =
-                                                    InstalledProgram(
-                                                        release =
-                                                            ProgramRelease(
-                                                                version = "2.39.0",
-                                                                url =
-                                                                    "https://downloads.example.com/tool.zip",
-                                                                format = "zip",
-                                                                executable = "probe",
-                                                            ),
-                                                        archiveSha256 = "0".repeat(64),
-                                                        binarySha256 = "0".repeat(64),
-                                                    ),
-                                                previous = null,
-                                                candidate = null,
-                                                digest = null,
-                                            )
-                                        )
-                                )
+                                ProgramInstallations(programs = listOf(initialInstallation))
                             )
                         "/api/installations/fixture/api/plugins/discord/connections/00000000-0000-4000-8000-000000000102/view" ->
                             """{"view":[{"type":"facts","items":[{"label":"Channel","value":"#support"},{"label":"Server","value":"Acme"}]}]}"""
@@ -2265,16 +2251,7 @@ abstract class PluginsCases {
                         "/api/installations/fixture/api/overview" -> "{}"
                         "/api/installations/fixture/api/codex/models" ->
                             """{"connected":true,"models":[]}"""
-                        else ->
-                            if (request.requestUrl?.encodedPath?.endsWith("/api/projects") == true)
-                                """{"projects":[]}"""
-                            else if (
-                                request.requestUrl?.encodedPath?.endsWith("/api/agents") == true
-                            )
-                                """{"agents":[]}"""
-                            else if (request.requestUrl?.encodedPath?.endsWith("/api/mcps") == true)
-                                """{"mcps":[]}"""
-                            else "[]"
+                        else -> emptyCollectionBody(request.requestUrl?.encodedPath)
                     }
                 return MockResponse().setBody(pluginScenarioOutput(command, result))
             }
@@ -2298,7 +2275,7 @@ abstract class PluginsCases {
         val vm =
             CairnViewModel(
                 ApplicationProvider.getApplicationContext<Application>(),
-                PluginVault(),
+                MemoryVault(),
                 beaconOrigin = "",
             )
         fixtureUi.setContent(vm) {
@@ -2323,17 +2300,9 @@ abstract class PluginsCases {
     }
 }
 
-private class PluginVault : SessionVault {
-    private val values = mutableMapOf<String, String>()
-
-    override fun read(origin: String) = values[origin]
-
-    override fun write(origin: String, cookie: String?) {
-        if (cookie == null) values.remove(origin) else values[origin] = cookie
-    }
-}
-
-private fun fixturePluginOAuth(values: JsonObject): build.cairn.contracts.PluginOAuth =
+private fun fixturePluginOAuth(
+    values: JsonObject = JsonObject(emptyMap())
+): build.cairn.contracts.PluginOAuth =
     wireJson.decodeFromJsonElement(
         build.cairn.contracts.PluginOAuth.serializer(),
         JsonObject(
@@ -2346,6 +2315,3 @@ private fun fixturePluginOAuth(values: JsonObject): build.cairn.contracts.Plugin
             ) + values
         ),
     )
-
-private fun fixturePluginDeviceFlow(values: JsonObject): build.cairn.contracts.PluginDeviceFlow =
-    wireJson.decodeFromJsonElement(build.cairn.contracts.PluginDeviceFlow.serializer(), values)

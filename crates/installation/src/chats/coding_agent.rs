@@ -323,7 +323,6 @@ impl Service {
                 };
                 let run = required(db.run(id)?, "Execution not found")?;
                 if run["chatExecution"]["messageId"] != saved["turnId"]
-                    || !saved["turnId"].is_string()
                     || !provider_blocked(db, &run)?
                 {
                     return Err(Error::conflict(
@@ -452,15 +451,7 @@ async fn advance(
             else {
                 return Ok(());
             };
-            let chat = chat(db, &id)?;
-            super::require_active(&chat)?;
-            if chat["cancelledByDeletion"] == true {
-                return Err(Error::conflict("The conversation changed while switching."));
-            }
-            let run = required(db.run(&id)?, "Execution not found")?;
-            if run["chatExecution"]["messageId"].as_str() != Some(pending.turn_id.as_str()) {
-                return Err(Error::conflict("The pending turn changed."));
-            }
+            let (chat, run) = pending_turn(db, &id, &current.turn_id)?;
             if RunCheckpoint::antigravity_replay_refused_in(db, &run)?
                 || RunCheckpoint::wait_launch_claimed_in(db, &run)?
                 || RunCheckpoint::native_replay_refused_in(db, &id)?
@@ -499,7 +490,13 @@ async fn advance(
                 text: text(&run["chatExecution"], "text").to_owned(),
                 attachments: serde_json::from_value(run["chatExecution"]["attachments"].clone())?,
                 recovery: true,
-                context: Some(handoff_context(db, run_id)?),
+                // continue_run builds the handoff for a provider change. A persisted
+                // same-provider request can keep its session and still needs history.
+                context: if Provider::of_run(&run).is_ok_and(|provider| provider != target) {
+                    None
+                } else {
+                    Some(handoff_context(db, run_id)?)
+                },
                 // The switched turn keeps its plan boundary, or the restore after one.
                 plan: super::planning(&run),
                 after_plan: run["chatExecution"]["afterPlan"] == true,
@@ -572,18 +569,24 @@ async fn pending_run(
                 return Ok(None);
             }
 
-            let chat = chat(db, &id)?;
-            super::require_active(&chat)?;
-            if chat["cancelledByDeletion"] == true {
-                return Err(Error::conflict("The conversation changed while switching."));
-            }
-            let run = required(db.run(&id)?, "Execution not found")?;
-            if run["chatExecution"]["messageId"].as_str() != Some(current.turn_id.as_str()) {
-                return Err(Error::conflict("The pending turn changed."));
-            }
+            let (_, run) = pending_turn(db, &id, &current.turn_id)?;
             Ok(Some(run))
         })
         .await
+}
+
+fn pending_turn(db: &Db<'_>, id: &str, turn_id: &str) -> Result<(Value, Value)> {
+    let chat = chat(db, id)?;
+    super::require_active(&chat)?;
+    if chat["cancelledByDeletion"] == true {
+        return Err(Error::conflict("The conversation changed while switching."));
+    }
+
+    let run = required(db.run(id)?, "Execution not found")?;
+    if run["chatExecution"]["messageId"].as_str() != Some(turn_id) {
+        return Err(Error::conflict("The pending turn changed."));
+    }
+    Ok((chat, run))
 }
 
 fn same_pending_request(

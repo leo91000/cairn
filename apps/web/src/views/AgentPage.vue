@@ -50,7 +50,6 @@ import {
   effectiveExclusive,
   errorSection,
   issues as findIssues,
-  grantablePackages,
   machineProblem,
   mainLockedSections,
   nativeReviewNodes,
@@ -126,7 +125,7 @@ import { findCatalogModel } from '../model-selection'
 import { modelCatalogs } from '../models'
 import { focusAndReveal, focusIsUnclaimed } from '../navigation-focus'
 import {
-  grantDescription,
+  changedGrantInstances,
   grantDetails,
   grantKey,
   grantSummary,
@@ -175,12 +174,32 @@ const saved = ref<AgentDraft>(newAgentDraft())
 const draft = ref<AgentDraft>(newAgentDraft())
 const nodes = ref<ExecutionNode[]>([])
 const catalog = ref<Catalog>({ packages: [], capabilities: [], connections: [] })
-// Only a loaded catalogue says which grants exist: on failure, plugin access is shown read-only.
-const catalogError = ref('')
-// Never restrict from an empty list: when nodes cannot be loaded, node access is read-only.
-const nodesError = ref('')
-const nodesLoading = ref(false)
-const catalogLoading = ref(false)
+// A missing list leaves only its own access section read-only.
+const {
+  error: catalogError,
+  loading: catalogLoading,
+  load: loadCatalog,
+  retry: retryCatalog,
+} = optionalList(
+  () => listPluginPackages(api, {}),
+  'Plugins could not be loaded.',
+  (plugins) => {
+    catalog.value = plugins
+    void loadSuspension()
+  },
+)
+const {
+  error: nodesError,
+  loading: nodesLoading,
+  load: loadNodes,
+  retry: retryNodes,
+} = optionalList(
+  () => listNodes(api, {}),
+  'Machines could not be loaded.',
+  (list) => {
+    nodes.value = list
+  },
+)
 const suspended = ref<string[]>([])
 const busy = ref(false)
 const serverError = ref('')
@@ -241,10 +260,25 @@ const dirty = computed(() => loaded.value && !notFound.value && changed.value.le
 const displayDraft = computed(() => ({ ...draft.value, plugins: heldPluginAccess.value }))
 const issues = computed(() => loaded.value ? findIssues(displayDraft.value, context.value, isMain.value, isNew.value ? null : id.value) : [])
 
-const allProjects = computed({
-  get: () => draft.value.access.projects,
-  set: (value: string[] | null) => draft.value.access.projects = value,
+const unloadedWorkspace = computed(() => {
+  const section = detail.value
+  if (state.workspaceLoaded || (section !== 'projects' && section !== 'skills' && section !== 'mcps'))
+    return null
+
+  const selected = access.value[section]
+  const summary = selected === null ? 'All, including future' : selected.length ? `${selected.length} selected` : 'None'
+  const limits = section === 'mcps' ? Object.keys(access.value.mcpTools ?? {}).length : 0
+  const messages = {
+    projects: 'Projects could not be loaded, so this agent’s projects cannot be shown or changed.',
+    skills: 'Skills could not be loaded, so this agent’s skills cannot be shown or changed.',
+    mcps: 'MCP connections could not be loaded, so this agent’s MCP connections cannot be shown or changed.',
+  }
+  return {
+    message: messages[section],
+    summary: limits ? `${summary} · tools limited on ${limits}` : summary,
+  }
 })
+
 const projectItems = computed<SelectionItem[]>(() => state.projects.map(project => ({ id: project.id, name: project.name, detail: project.description || undefined })))
 const permittedSkills = computed(() => state.skills.filter(skill => skill.valid && (skill.scope === 'global' || access.value.projects === null || access.value.projects.includes(skill.scope))))
 const skillItems = computed<SelectionItem[]>(() => {
@@ -263,11 +297,18 @@ const skillItems = computed<SelectionItem[]>(() => {
   })
 })
 
-function connectionName(id: string) {
+function pluginInstance(id: string) {
   const connection = catalog.value.connections.find(item => item.id === id)
-  const plugin = catalog.value.packages.find(entry => entry.id === connection?.pluginId)
-  return `${plugin?.manifest?.name ?? 'Plugin'} “${connection?.name ?? 'Removed instance'}”`
+  const manifest = catalog.value.packages.find(entry => entry.id === connection?.pluginId)?.manifest ?? undefined
+  return {
+    id,
+    manifest,
+    pluginName: manifest?.name ?? 'Plugin',
+    instanceName: connection?.name ?? 'Removed instance',
+  }
 }
+
+const grantedInstances = computed(() => grants.value.grants.map(item => pluginInstance(item.instanceId)))
 
 const provider = computed(() => codingAgents[draft.value.provider] ?? codingAgents.codex)
 const followupModes = [
@@ -293,11 +334,8 @@ const exclusiveNodes = computed(() => effectiveExclusive(draft.value, nodes.valu
 const delegations = computed(() => isNew.value ? [] : catalog.value.connections.filter(connection => connection.agentId === id.value))
 const pluginSummary = computed(() => {
   const counts = new Map<string, number>()
-  for (const granted of grants.value.grants.map(item => item.instanceId)) {
-    const connection = catalog.value.connections.find(item => item.id === granted)
-    const name = catalog.value.packages.find(entry => entry.id === connection?.pluginId)?.manifest?.name ?? 'Plugin'
-    counts.set(name, (counts.get(name) ?? 0) + 1)
-  }
+  for (const { pluginName } of grantedInstances.value)
+    counts.set(pluginName, (counts.get(pluginName) ?? 0) + 1)
 
   return [...counts].map(([name, count]) => name === '1Password' ? `1Password: ${count} ${count === 1 ? 'account' : 'accounts'}` : count > 1 ? `${name} (${count})` : name).join(' · ')
 })
@@ -334,7 +372,6 @@ const modelText = computed(() => [
   catalogModel.value?.displayName || draft.value.model || `${provider.value.label}, default model`,
   draft.value.reasoning && `${effortLabel(draft.value.reasoning).toLowerCase()} effort`,
 ].filter(Boolean).join(', '))
-const pluginNames = computed(() => grants.value.grants.map(item => ({ id: item.instanceId, name: connectionName(item.instanceId).replace(/ “.*$/, '') })))
 const exclusiveText = computed(() => nodesError.value
   ? 'Not loaded: machines could not be loaded.'
   : exclusiveNodes.value.length
@@ -395,7 +432,11 @@ const cards = computed(() => {
             detail: 'Plugin access could not be loaded',
             chip: unavailable,
           }
-        : { summary: pluginSummary.value || 'None', names: grants.value.grants.slice(0, NAMES).map(item => ({ id: item.instanceId, name: connectionName(item.instanceId) })), more: Math.max(0, grants.value.grants.length - NAMES) }),
+        : {
+            summary: pluginSummary.value || 'None',
+            names: grantedInstances.value.slice(0, NAMES).map(({ id, pluginName, instanceName }) => ({ id, name: `${pluginName} “${instanceName}”` })),
+            more: Math.max(0, grantedInstances.value.length - NAMES),
+          }),
       ...(delegations.value.length ? { detail: delegations.value.map(item => `Answers on ${item.name}`).join(' · ') } : {}),
     },
     {
@@ -436,7 +477,7 @@ const cards = computed(() => {
 })
 
 const glance = computed(() => {
-  const tools = [...pluginNames.value.map(item => item.name), ...(access.value.mcps ?? state.mcps.map(item => item.id)).map(id => state.mcps.find(item => item.id === id)?.name ?? 'Removed connection')]
+  const tools = [...grantedInstances.value.map(item => item.pluginName), ...(access.value.mcps ?? state.mcps.map(item => item.id)).map(id => state.mcps.find(item => item.id === id)?.name ?? 'Removed connection')]
   const count = (chosen: string[] | null, noun: string) => chosen === null || isMain.value ? `Every ${noun}` : chosen.length === 1 ? `1 ${noun}` : `${chosen.length || 'No'} ${noun}s`
   return [
     {
@@ -453,10 +494,10 @@ const glance = computed(() => {
       text: count(access.value.projects, 'project'),
     },
     {
-      section: (pluginNames.value.length ? 'plugins' : 'mcps') as SectionId,
+      section: (grantedInstances.value.length ? 'plugins' : 'mcps') as SectionId,
       icon: Plug,
       label: 'Tools',
-      text: catalogError.value || grantsError.value || (!isMain.value && !state.workspaceLoaded) ? 'Not loaded' : isMain.value && !pluginNames.value.length ? 'Every MCP connection' : names([...new Set(tools)], name => name) || 'No tools',
+      text: catalogError.value || grantsError.value || (!isMain.value && !state.workspaceLoaded) ? 'Not loaded' : isMain.value && !grantedInstances.value.length ? 'Every MCP connection' : names([...new Set(tools)], name => name) || 'No tools',
     },
     {
       section: 'nodes' as const,
@@ -480,19 +521,29 @@ function apply(found: Agent) {
   attempted.value = false
 }
 
+let suspensionRequest = 0
+
 async function loadSuspension() {
-  if (!delegations.value.length || !agent.value)
+  const request = ++suspensionRequest
+  const target = agent.value
+  if (!delegations.value.length || !target) {
+    suspended.value = []
     return
+  }
+
   try {
     const preview = await previewAgent(api, {
       agentId: id.value,
-      revision: agent.value!.revision,
+      revision: target.revision,
       settings: saved.value,
       review: { nativeNodeReviews: [], reapproveDelegations: [] },
     })
-    suspended.value = preview.delegations.filter(item => item.suspended).map(item => item.id)
+    if (request === suspensionRequest && target === agent.value)
+      suspended.value = preview.delegations.filter(item => item.suspended).map(item => item.id)
   }
-  catch {}
+  catch {
+    // Keep the last known badges until a fresh preview succeeds.
+  }
 }
 
 // Reloads projects, skills and MCP connections; a failure leaves them flagged as not loaded.
@@ -512,56 +563,39 @@ async function retryWorkspace() {
   }
 }
 
-// An installation without plugins still edits every other permission.
-async function loadCatalog() {
-  try {
-    const loadedCatalog = await listPluginPackages(api, {})
-    catalogError.value = ''
-    return loadedCatalog
-  }
-  catch (e) {
-    catalogError.value = (e as Error).message || 'Plugins could not be loaded.'
-    return null
-  }
-}
+function optionalList<T>(read: () => Promise<T>, fallback: string, applyRetry: (result: T) => void) {
+  const error = ref('')
+  const loading = ref(false)
 
-async function retryCatalog() {
-  catalogLoading.value = true
-  try {
-    const plugins = await loadCatalog()
-    if (plugins) {
-      catalog.value = plugins
-      void loadSuspension()
+  async function load() {
+    try {
+      const result = await read()
+      error.value = ''
+      return result
+    }
+    catch (e) {
+      error.value = (e as Error).message || fallback
+      return null
     }
   }
-  finally {
-    catalogLoading.value = false
-  }
-}
 
-// Like plugins, nodes that cannot be loaded leave the rest of the page usable.
-async function loadNodes() {
-  try {
-    const nodeList = await listNodes(api, {})
-    nodesError.value = ''
-    return nodeList
-  }
-  catch (e) {
-    nodesError.value = (e as Error).message || 'Machines could not be loaded.'
-    return null
-  }
-}
-
-async function retryNodes() {
-  nodesLoading.value = true
-  try {
-    const nodeList = await loadNodes()
-    if (nodeList) {
-      nodes.value = nodeList
+  async function retry() {
+    loading.value = true
+    try {
+      const result = await load()
+      if (result !== null)
+        applyRetry(result)
+    }
+    finally {
+      loading.value = false
     }
   }
-  finally {
-    nodesLoading.value = false
+
+  return {
+    error,
+    loading,
+    load,
+    retry,
   }
 }
 
@@ -627,31 +661,20 @@ async function loadGrants(expectedAgent = agent.value): Promise<boolean> {
 const grantEffect = 'Plugin permission checks apply immediately, including in running conversations. Credentials already loaded into those runs remain available until they finish.'
 
 function instanceLabel(id: string) {
-  const connection = catalog.value.connections.find(item => item.id === id)
-  const plugin = catalog.value.packages.find(entry => entry.id === connection?.pluginId)
-  return `${plugin?.manifest?.name ?? 'Plugin'} · ${connection?.name ?? 'Removed instance'}`
-}
-
-function instanceManifest(id: string) {
-  const connection = catalog.value.connections.find(item => item.id === id)
-  return catalog.value.packages.find(entry => entry.id === connection?.pluginId)?.manifest ?? undefined
+  const { pluginName, instanceName } = pluginInstance(id)
+  return `${pluginName} · ${instanceName}`
 }
 
 function resourceName(instance: string, root: PluginResourceRef) {
-  const manifest = instanceManifest(instance)
+  const manifest = pluginInstance(instance).manifest
   return (manifest && cachedPluginResourcePath(manifest.id, instance, root))
     || `${resourceTypeLabel(manifest?.resources ?? [], root.resourceType)} · ${root.id}`
 }
 
-function changedGrantInstances() {
-  return [...new Set([...savedGrants.value.grants, ...grants.value.grants].map(item => item.instanceId))]
-    .filter(instance => grantDescription(savedGrants.value, instance) !== grantDescription(grants.value, instance))
-}
-
 /** Names the resource roots the review lists; after a few seconds it falls back to their type and id. */
 async function resolveGrantResourceNames() {
-  const roots = changedGrantInstances().flatMap((instance) => {
-    const manifest = instanceManifest(instance)
+  const roots = changedGrantInstances(savedGrants.value, grants.value).flatMap((instance) => {
+    const manifest = pluginInstance(instance).manifest
     const held = [savedGrants.value, grants.value].flatMap(draft => draft.grants.filter(item => item.instanceId === instance))
     return manifest
       ? held.flatMap(grant => grant.access.type === 'selected' ? grant.access.contributions.flatMap(item => item.resources) : []).map(root => ({ manifest, instance, root }))
@@ -667,12 +690,12 @@ async function resolveGrantResourceNames() {
 function grantReviewLines(): ReviewLine[] {
   if (!grantsChanged.value)
     return []
-  const lines: ReviewLine[] = changedGrantInstances().map((instance) => {
+  const lines: ReviewLine[] = changedGrantInstances(savedGrants.value, grants.value).map((instance) => {
     const previous = savedGrants.value.grants.find(item => item.instanceId === instance)
     const current = grants.value.grants.find(item => item.instanceId === instance)
     const title = instanceLabel(instance)
     const change = `${grantSummary(savedGrants.value, instance)} → ${grantSummary(grants.value, instance)}`
-    const granted = grantDetails(grants.value, instance, instanceManifest(instance), root => resourceName(instance, root))
+    const granted = grantDetails(grants.value, instance, pluginInstance(instance).manifest, root => resourceName(instance, root))
     const removed = previous && !current
     return {
       kind: removed ? 'reduction' as const : 'secret' as const,
@@ -686,7 +709,7 @@ function grantReviewLines(): ReviewLine[] {
   })
 
   const suppliers = (draft: GrantDraft) => draft.runCredentialInstances.map(instanceLabel).join(', ') || 'None'
-  if (JSON.stringify(savedGrants.value.runCredentialInstances) !== JSON.stringify(grants.value.runCredentialInstances)) {
+  if (JSON.stringify(savedGrants.value.runCredentialInstances.toSorted()) !== JSON.stringify(grants.value.runCredentialInstances.toSorted())) {
     const change = `${suppliers(savedGrants.value)} → ${suppliers(grants.value)}`
     lines.push({
       kind: 'secret',
@@ -708,7 +731,6 @@ async function load() {
     const [agents, nodeList, plugins] = await Promise.all([
       listAgents(api, {}).then(output => output.agents),
       loadNodes(),
-      // An installation without plugins still edits every other permission.
       loadCatalog(),
       // Usually loaded with the workspace already: only fetched again when it is not.
       state.workspaceLoaded ? Promise.resolve() : loadWorkspace(),
@@ -796,7 +818,6 @@ async function requestSave() {
     return
   attempted.value = true
   serverError.value = ''
-  conflict.value = false
   if (!validate()) {
     await showError(Object.keys(fieldErrors.value)[0] as SectionId)
     return
@@ -1098,7 +1119,6 @@ async function commit(reapprove: string[], reviewed = review.value?.reviewed ?? 
     return
   }
 
-  suspended.value = []
   void loadBrowserProfile(result.id)
   void loadSuspension()
 }
@@ -1449,23 +1469,23 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
             </div>
           </template>
 
-          <template v-else-if="detail === 'projects'">
-            <div v-if="!state.workspaceLoaded" class="grid gap-3 rounded-xl border border-line bg-surface p-5" role="alert">
-              <p class="text-sm">
-                Projects could not be loaded, so this agent’s projects cannot be shown or changed.
-              </p>
-              <p class="text-sm text-muted">
-                {{ access.projects === null ? 'All, including future' : access.projects.length ? `${access.projects.length} selected` : 'None' }}
-              </p>
-              <div>
-                <UiButton size="small" :disabled="workspaceLoading" @click="retryWorkspace">
-                  {{ workspaceLoading ? 'Loading…' : 'Try again' }}
-                </UiButton>
-              </div>
+          <div v-else-if="unloadedWorkspace" class="grid gap-3 rounded-xl border border-line bg-surface p-5" role="alert">
+            <p class="text-sm">
+              {{ unloadedWorkspace.message }}
+            </p>
+            <p class="text-sm text-muted">
+              {{ unloadedWorkspace.summary }}
+            </p>
+            <div>
+              <UiButton size="small" :disabled="workspaceLoading" @click="retryWorkspace">
+                {{ workspaceLoading ? 'Loading…' : 'Try again' }}
+              </UiButton>
             </div>
+          </div>
+
+          <template v-else-if="detail === 'projects'">
             <AgentSelection
-              v-else
-              v-model="allProjects"
+              v-model="draft.access.projects"
               title="Projects"
               noun="project"
               :items="projectItems"
@@ -1482,21 +1502,7 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
           </template>
 
           <template v-else-if="detail === 'skills'">
-            <div v-if="!state.workspaceLoaded" class="grid gap-3 rounded-xl border border-line bg-surface p-5" role="alert">
-              <p class="text-sm">
-                Skills could not be loaded, so this agent’s skills cannot be shown or changed.
-              </p>
-              <p class="text-sm text-muted">
-                {{ access.skills === null ? 'All, including future' : access.skills.length ? `${access.skills.length} selected` : 'None' }}
-              </p>
-              <div>
-                <UiButton size="small" :disabled="workspaceLoading" @click="retryWorkspace">
-                  {{ workspaceLoading ? 'Loading…' : 'Try again' }}
-                </UiButton>
-              </div>
-            </div>
             <AgentSelection
-              v-else
               v-model="draft.access.skills"
               title="Skills"
               noun="skill"
@@ -1512,22 +1518,7 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
             </AgentSelection>
           </template>
 
-          <template v-else-if="detail === 'mcps'">
-            <div v-if="!state.workspaceLoaded" class="grid gap-3 rounded-xl border border-line bg-surface p-5" role="alert">
-              <p class="text-sm">
-                MCP connections could not be loaded, so this agent’s MCP connections cannot be shown or changed.
-              </p>
-              <p class="text-sm text-muted">
-                {{ access.mcps === null ? 'All, including future' : access.mcps.length ? `${access.mcps.length} selected` : 'None' }}{{ Object.keys(access.mcpTools ?? {}).length ? ` · tools limited on ${Object.keys(access.mcpTools).length}` : '' }}
-              </p>
-              <div>
-                <UiButton size="small" :disabled="workspaceLoading" @click="retryWorkspace">
-                  {{ workspaceLoading ? 'Loading…' : 'Try again' }}
-                </UiButton>
-              </div>
-            </div>
-            <AgentMcpSection v-else v-model:access="draft.access" :mcps="state.mcps" />
-          </template>
+          <AgentMcpSection v-else-if="detail === 'mcps'" v-model:access="draft.access" :mcps="state.mcps" />
 
           <template v-else-if="detail === 'plugins'">
             <div v-if="catalogError || grantsError" class="grid gap-3 rounded-xl border border-line bg-surface p-5" role="alert">
@@ -1554,7 +1545,7 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
               :suspended="suspended"
               :disabled="busy"
             />
-            <p v-if="!catalogError && !grantablePackages(catalog.packages).length && !catalog.packages.length" class="text-xs text-muted">
+            <p v-if="!catalogError && !catalog.packages.length" class="text-xs text-muted">
               Plugins add secrets and tools that you grant per agent.
             </p>
           </template>

@@ -25,17 +25,8 @@ async fn access_changes_have_a_private_transactional_audit_without_email_or_cred
         .response_json()
         .await;
     let (cookie, session) = login(app, "member@example.test").await;
-    app.authenticated(
-        &cookie,
-        &session,
-        Method::POST,
-        &format!(
-            "/api/account/invitations/{}/accept",
-            invitation["id"].as_str().unwrap()
-        ),
-    )
-    .expect_status(StatusCode::NO_CONTENT)
-    .await;
+    app.accept_browser_invitation(&cookie, &session, &invitation)
+        .await;
     let member_id = session["account"]["id"].as_str().unwrap();
     relay
         .owner_request(Method::DELETE, &format!("{sharing}/members/{member_id}"))
@@ -114,17 +105,8 @@ async fn a_member_can_read_their_own_access_history_after_leaving() {
         .json(&json!({ "email": "member@example.test" }))
         .response_json()
         .await;
-    app.authenticated(
-        &cookie,
-        &session,
-        Method::POST,
-        &format!(
-            "/api/account/invitations/{}/accept",
-            invitation["id"].as_str().unwrap()
-        ),
-    )
-    .expect_status(StatusCode::NO_CONTENT)
-    .await;
+    app.accept_browser_invitation(&cookie, &session, &invitation)
+        .await;
     app.authenticated(
         &cookie,
         &session,

@@ -32,7 +32,6 @@ DROP TABLE kv; CREATE TABLE kv(key TEXT PRIMARY KEY,data TEXT NOT NULL,expires I
 
 impl StorageEntity for ChatAttachment {
     const KIND: &'static str = "attachments";
-    const TABLE: &'static str = "attachments";
     const SAVE: &'static str = "attachment.saved";
 
     fn id(&self) -> String {
@@ -266,18 +265,21 @@ async fn two_conversation_uploads() {
             }
             let bytes = vec![b'x'; 256 * 1024];
             let lock = Arc::new(tokio::sync::Mutex::new(()));
+            let upload = async |chat: &str, id: &str| {
+                if reference {
+                    previous_upload(&s, &lock, chat, id, &bytes).await;
+                } else {
+                    s.store_attachment(chat, id, "file.txt", &bytes)
+                        .await
+                        .unwrap();
+                }
+            };
             let uploads = async |chat: &str| {
                 let mut times = Vec::new();
                 for n in 0..20 {
                     let id = uuid::Uuid::from_u128((4_u128 << 76) | (2_u128 << 62) | n).to_string();
                     let start = Instant::now();
-                    if reference {
-                        previous_upload(&s, &lock, chat, &id, &bytes).await;
-                    } else {
-                        s.store_attachment(chat, &id, "file.txt", &bytes)
-                            .await
-                            .unwrap();
-                    }
+                    upload(chat, &id).await;
                     times.push(start.elapsed().as_nanos());
                 }
                 times
@@ -285,13 +287,7 @@ async fn two_conversation_uploads() {
             for n in 100..102 {
                 let id = uuid::Uuid::from_u128((4_u128 << 76) | (2_u128 << 62) | n).to_string();
                 for chat in [&a, &b] {
-                    if reference {
-                        previous_upload(&s, &lock, chat, &id, &bytes).await;
-                    } else {
-                        s.store_attachment(chat, &id, "file.txt", &bytes)
-                            .await
-                            .unwrap();
-                    }
+                    upload(chat, &id).await;
                 }
             }
             let cpu_start = cpu();

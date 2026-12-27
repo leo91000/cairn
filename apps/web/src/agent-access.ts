@@ -60,10 +60,6 @@ export const sandboxOptions = [
   },
 ] as const
 
-/**
- * The execution modes as they apply to the agent's backend: a native process runs under a managed
- * account on the host, without sudo or Docker (see docs/NATIVE-NODES.md).
- */
 export function sandboxOptionsFor(backend: Backend) {
   if (backend === 'auto') {
     return sandboxOptions.map(option => option.value === 'yolo'

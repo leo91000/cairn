@@ -36,6 +36,13 @@ fn json_request(method: &str, path: &str) -> Builder {
     request(method, path).header("content-type", "application/json")
 }
 
+fn member_request(method: &str, path: &str) -> Builder {
+    json_request(method, path).extension(InstallationIdentity::trusted(
+        InstallationRole::Member,
+        "member-account",
+    ))
+}
+
 fn setup_request() -> Builder {
     json_request("POST", "/api/setup")
 }
@@ -119,16 +126,10 @@ async fn member_identity_can_list_conversations_but_cannot_manage_nodes() {
         ("/api/chats", StatusCode::OK),
         ("/api/nodes", StatusCode::FORBIDDEN),
     ] {
-        let mut request = session
-            .authorize(json_request("GET", path))
+        let request = session
+            .authorize(member_request("GET", path))
             .body(Body::empty())
             .unwrap();
-        request
-            .extensions_mut()
-            .insert(InstallationIdentity::trusted(
-                InstallationRole::Member,
-                "member-account",
-            ));
 
         assert_eq!(send(&app, request).await.status(), expected, "{path}");
     }
@@ -167,13 +168,7 @@ async fn member_identity_cannot_manage_installation_resources() {
     ];
 
     for (method, path) in management {
-        let mut request = json_request(method, &path).body(Body::empty()).unwrap();
-        request
-            .extensions_mut()
-            .insert(InstallationIdentity::trusted(
-                InstallationRole::Member,
-                "member-account",
-            ));
+        let request = member_request(method, &path).body(Body::empty()).unwrap();
 
         assert_eq!(
             send(&app, request).await.status(),
@@ -199,15 +194,9 @@ async fn member_identity_cannot_manage_installation_resources() {
 
     // Choosing an agent for a conversation is available to every member.
     for method in ["GET", "HEAD"] {
-        let mut request = json_request(method, "/api/agents")
+        let request = member_request(method, "/api/agents")
             .body(Body::empty())
             .unwrap();
-        request
-            .extensions_mut()
-            .insert(InstallationIdentity::trusted(
-                InstallationRole::Member,
-                "member-account",
-            ));
         assert_eq!(send(&app, request).await.status(), StatusCode::OK);
     }
 }
@@ -216,16 +205,9 @@ async fn member_identity_cannot_manage_installation_resources() {
 async fn member_identity_can_create_and_stream_conversations_without_a_local_session() {
     let (_root, app, service) = app().await;
     let create = || {
-        let mut create = json_request("POST", "/api/chats")
+        member_request("POST", "/api/chats")
             .body(Body::from("{}"))
-            .unwrap();
-        create
-            .extensions_mut()
-            .insert(InstallationIdentity::trusted(
-                InstallationRole::Member,
-                "member-account",
-            ));
-        create
+            .unwrap()
     };
 
     // Members start conversations only with the agents the owner lets them use.
@@ -239,13 +221,7 @@ async fn member_identity_can_create_and_stream_conversations_without_a_local_ses
         "/api/chats/stream".to_owned(),
         format!("/api/chats/{}/stream", chat["id"].as_str().unwrap()),
     ] {
-        let mut request = json_request("GET", &path).body(Body::empty()).unwrap();
-        request
-            .extensions_mut()
-            .insert(InstallationIdentity::trusted(
-                InstallationRole::Member,
-                "member-account",
-            ));
+        let request = member_request("GET", &path).body(Body::empty()).unwrap();
         let response = send(&app, request).await;
         assert_eq!(response.status(), StatusCode::OK, "{path}");
         assert_eq!(response.headers()["content-type"], "text/event-stream");
@@ -370,7 +346,6 @@ async fn health_and_deployment_lease_report_live_worker_ownership() {
     );
 }
 
-/// Sends `bytes` to an attachment endpoint.
 async fn attachment(
     app: &Router,
     credentials: Credentials<'_>,
@@ -725,22 +700,31 @@ async fn agent_bootstrap_defaults_to_unlimited_and_preserves_configured_limits()
         assert!(s.agent_fixture(invalid, None).await.is_err());
     }
     let main_agent = |minutes: i64| json!({ "name": "Main agent", "timeoutMinutes": minutes });
-    for (previous, expected) in [(90, 90), (120, 120)] {
-        s.agent_fixture(main_agent(previous), Some(MAIN_AGENT_ID))
+    for minutes in [90, 120, 120] {
+        s.agent_fixture(main_agent(minutes), Some(MAIN_AGENT_ID))
             .await
             .unwrap();
         let restarted = Service::new(s.config.clone()).await.unwrap();
-        assert_eq!(timeout_of_main(&restarted).await, expected);
+        assert_eq!(
+            timeout_of_main(&restarted).await,
+            minutes,
+            "An explicit limit must survive restart"
+        );
     }
-    s.agent_fixture(main_agent(120), Some(MAIN_AGENT_ID))
-        .await
-        .unwrap();
-    let restarted = Service::new(s.config.clone()).await.unwrap();
-    assert_eq!(
-        timeout_of_main(&restarted).await,
-        120,
-        "An explicit limit must survive restart"
-    );
+}
+
+async fn exhaust_chat_read_budget(app: &Router, identity: &InstallationIdentity) {
+    for _ in 0..300 {
+        let response = send(
+            app,
+            json_request("GET", "/api/chats")
+                .extension(identity.clone())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
 }
 
 #[tokio::test]
@@ -751,17 +735,7 @@ async fn history_reads_do_not_block_sending_a_message() {
     let identity = InstallationIdentity::trusted(InstallationRole::Owner, "reading-account");
 
     // Reads made by navigation, pagination and background refresh share this account.
-    for _ in 0..300 {
-        let response = send(
-            &app,
-            json_request("GET", "/api/chats")
-                .extension(identity.clone())
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(response.status(), StatusCode::OK);
-    }
+    exhaust_chat_read_budget(&app, &identity).await;
 
     let response = send(
         &app,
@@ -789,17 +763,7 @@ async fn account_reads_share_a_bounded_budget_across_paths_and_methods() {
     let app = cairn_installation::http::router(service).await.unwrap();
     let identity = InstallationIdentity::trusted(InstallationRole::Member, "reading-account");
 
-    for _ in 0..300 {
-        let response = send(
-            &app,
-            json_request("GET", "/api/chats")
-                .extension(identity.clone())
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(response.status(), StatusCode::OK);
-    }
+    exhaust_chat_read_budget(&app, &identity).await;
 
     let response = send(
         &app,

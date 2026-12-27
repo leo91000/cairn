@@ -166,7 +166,6 @@ mod tests {
         let mut value = json!({
             "type": "chatgptDeviceCode",
             "loginId": "fixture-login",
-            "userCode": "ABCD-12345",
             "verificationUrl": "https://auth.openai.com/codex/device",
         });
         for code in ["ABCD-1234", "ABCD-12345", "abcd-12345"] {

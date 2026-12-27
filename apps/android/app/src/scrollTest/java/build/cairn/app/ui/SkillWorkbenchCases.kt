@@ -1,6 +1,7 @@
 package build.cairn.app.ui
 
 import android.app.Application
+import android.graphics.Bitmap
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.systemBarsPadding
@@ -13,11 +14,15 @@ import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.test.core.app.ApplicationProvider
 import build.cairn.app.data.*
 import java.util.Base64
 import java.util.concurrent.CopyOnWriteArrayList
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.job
 import kotlinx.serialization.json.*
 import okhttp3.mockwebserver.*
 import org.junit.Assert.*
@@ -233,16 +238,17 @@ abstract class SkillWorkbenchCases {
     private class Fixture {
         val batches = CopyOnWriteArrayList<Pair<String, JsonObject>>()
         var saveGate: java.util.concurrent.CountDownLatch? = null
-        @Volatile var saveReturned = false
         var deleteGate: java.util.concurrent.CountDownLatch? = null
         @Volatile var deleteStarted = false
-        @Volatile var deleteReturned = false
         val referenceReads = java.util.concurrent.atomic.AtomicInteger()
         var oldReferenceGate: java.util.concurrent.CountDownLatch? = null
         var newReferenceGate: java.util.concurrent.CountDownLatch? = null
-        @Volatile var oldReferenceReturned = false
         @Volatile var referenceUpdated = false
+        var sourceGate: java.util.concurrent.CountDownLatch? = null
+        @Volatile var failPdfLoad = false
+        var image: ByteArray? = null
         val imports = CopyOnWriteArrayList<JsonObject>()
+        var importGate: java.util.concurrent.CountDownLatch? = null
         val updates = CopyOnWriteArrayList<JsonObject>()
         @Volatile var conflict = false
         @Volatile var bundleLoads = 0
@@ -297,7 +303,6 @@ abstract class SkillWorkbenchCases {
                     path == "$api/skills/global/review" && request.method == "DELETE" -> {
                         fixture.deleteStarted = true
                         fixture.deleteGate?.await(60, java.util.concurrent.TimeUnit.SECONDS)
-                        fixture.deleteReturned = true
                         json("""{"deleted":true}""")
                     }
                     path == "$api/projects" ->
@@ -313,8 +318,8 @@ abstract class SkillWorkbenchCases {
                         json(wireJson.encodeToString(fixture.bundle ?: reviewBundle))
                     }
                     path == "$api/skills/global/review/file" -> {
-                        val bytes = contents.getValue(query!!)
                         val binary = query == "assets/logo.png"
+                        val bytes = fixture.image?.takeIf { binary } ?: contents.getValue(query!!)
                         json(
                             wireJson.encodeToString(
                                 SkillFileContent(
@@ -332,7 +337,6 @@ abstract class SkillWorkbenchCases {
                         val body = wireJson.parseToJsonElement(request.body.readUtf8()).jsonObject
                         fixture.batches += path to body
                         fixture.saveGate?.await(60, java.util.concurrent.TimeUnit.SECONDS)
-                        fixture.saveReturned = true
                         if (fixture.conflict)
                             MockResponse()
                                 .setResponseCode(409)
@@ -365,16 +369,19 @@ abstract class SkillWorkbenchCases {
                             )
                     }
                     path == "$api/skills/global/pdf-tools/bundle" ->
-                        json(wireJson.encodeToString(pdfBundle))
+                        if (fixture.failPdfLoad)
+                            MockResponse()
+                                .setResponseCode(404)
+                                .setBody("""{"error":"Reload failed"}""")
+                        else json(wireJson.encodeToString(pdfBundle))
                     path == "$api/skills/global/pdf-tools/file" -> {
                         if (query == "reference.md") {
-                            val index = fixture.referenceReads.incrementAndGet()
                             val content =
                                 if (fixture.referenceUpdated) "Updated reference"
                                 else "Old reference"
+                            val index = fixture.referenceReads.incrementAndGet()
                             (if (index == 1) fixture.oldReferenceGate else fixture.newReferenceGate)
                                 ?.await(60, java.util.concurrent.TimeUnit.SECONDS)
-                            if (index == 1) fixture.oldReferenceReturned = true
                             json(
                                 wireJson.encodeToString(
                                     SkillFileContent(
@@ -388,8 +395,10 @@ abstract class SkillWorkbenchCases {
                                 """{"content":"---\nname: pdf-tools\ndescription: Extraire du texte et des tableaux depuis des PDF.\n---\n\n# PDF\n","encoding":"utf-8","size":120,"executable":false}"""
                             )
                     }
-                    path == "$api/skills/global/pdf-tools/source" ->
+                    path == "$api/skills/global/pdf-tools/source" -> {
+                        fixture.sourceGate?.await(60, java.util.concurrent.TimeUnit.SECONDS)
                         json(wireJson.encodeToString(sourceStatus))
+                    }
                     path == "$api/skills/global/pdf-tools/source/update" -> {
                         fixture.referenceUpdated = true
                         fixture.updates +=
@@ -407,6 +416,7 @@ abstract class SkillWorkbenchCases {
                     path == "$api/skills/import" -> {
                         val body = wireJson.parseToJsonElement(request.body.readUtf8()).jsonObject
                         fixture.imports += body
+                        fixture.importGate?.await(60, java.util.concurrent.TimeUnit.SECONDS)
                         if (body["folder"] == null)
                             json(
                                 """{"imported":null,"candidates":["skills/pdf","skills/docx","skills/xlsx"]}"""
@@ -426,18 +436,7 @@ abstract class SkillWorkbenchCases {
                     path == "$api/overview" -> json(installationOverviewFixture())
                     path == "$api/usable-agents" -> json("""{"agentIds":[]}""")
                     path.endsWith("/models") -> json("""{"connected":true,"models":[]}""")
-                    else ->
-                        json(
-                            if (request.requestUrl?.encodedPath?.endsWith("/api/projects") == true)
-                                """{"projects":[]}"""
-                            else if (
-                                request.requestUrl?.encodedPath?.endsWith("/api/agents") == true
-                            )
-                                """{"agents":[]}"""
-                            else if (request.requestUrl?.encodedPath?.endsWith("/api/mcps") == true)
-                                """{"mcps":[]}"""
-                            else "[]"
-                        )
+                    else -> json(emptyCollectionBody(request.requestUrl?.encodedPath))
                 }
             }
         }
@@ -501,6 +500,8 @@ abstract class SkillWorkbenchCases {
     private val openedAgents = CopyOnWriteArrayList<String>()
 
     private var keyboard: androidx.compose.ui.platform.SoftwareKeyboardController? = null
+    private lateinit var vm: CairnViewModel
+    private lateinit var workbench: SkillWorkbenchModel
 
     private fun launch(
         fixture: Fixture,
@@ -512,18 +513,10 @@ abstract class SkillWorkbenchCases {
         val server = MockWebServer()
         server.dispatcher = skillDispatcher(fixture, role)
         server.start()
-        val vm =
+        vm =
             CairnViewModel(
                 ApplicationProvider.getApplicationContext<Application>(),
-                object : SessionVault {
-                    private val values = mutableMapOf<String, String>()
-
-                    override fun read(origin: String) = values[origin]
-
-                    override fun write(origin: String, cookie: String?) {
-                        if (cookie == null) values.remove(origin) else values[origin] = cookie
-                    }
-                },
+                MemoryVault(),
                 beaconOrigin = "",
             )
         compose.setContent {
@@ -542,6 +535,7 @@ abstract class SkillWorkbenchCases {
                     if (state.session.authenticated && state.skills.isNotEmpty())
                         CompositionLocalProvider(LocalChatBottomInset provides systemBar) {
                             SkillsScreen(vm, shownState(state), openAgent = { openedAgents += it })
+                            workbench = viewModel<SkillWorkbenchModel>(key = "skill-workbench")
                         }
                 }
             }
@@ -623,6 +617,18 @@ abstract class SkillWorkbenchCases {
         shown(hasTestTag("skill-file-actions"))
     }
 
+    /** Capture the request's client job while blocked, before a new draft starts its own reads. */
+    private fun gatedWorkbenchJob(start: () -> Unit): Job {
+        val scope = workbench.viewModelScope.coroutineContext.job
+        val existing = scope.children.toSet()
+        start()
+        return scope.children.single { it !in existing }
+    }
+
+    // The response resumes the client on the main looper, which Robolectric pauses.
+    private fun waitForClient(condition: () -> Boolean) =
+        compose.waitUntil(15000) { compose.runOnIdle(condition) }
+
     @Test
     fun delayedDeletionDoesNotCloseTheNextSkillDraft() {
         val gate = java.util.concurrent.CountDownLatch(1)
@@ -643,11 +649,12 @@ abstract class SkillWorkbenchCases {
                 val edited =
                     "---\nname: pdf-tools\ndescription: Draft B\n---\nB survives deletion\n"
                 compose.onNodeWithTag("skill-code-editor").performTextReplacement(edited)
+
+                // Deletion runs in vm.perform, which clears busy after the close callback.
+                assertTrue(vm.state.value.busy)
                 gate.countDown()
-                compose.waitUntil(15000) { fixture.deleteReturned }
-                compose.waitForIdle()
-                Thread.sleep(500)
-                compose.waitForIdle()
+                waitForClient { !vm.state.value.busy }
+                assertNull(vm.state.value.error)
                 compose
                     .onNodeWithTag("skill-code-editor")
                     .assertTextContains("B survives deletion", substring = true)
@@ -720,8 +727,10 @@ abstract class SkillWorkbenchCases {
                 compose
                     .onNodeWithTag("skill-code-editor")
                     .performTextReplacement(skillMarkdown + "A draft\n")
-                compose.onNodeWithTag("skill-save").performClick()
-                compose.waitUntil(15000) { fixture.batches.size == 1 }
+                val save = gatedWorkbenchJob {
+                    compose.onNodeWithTag("skill-save").performClick()
+                    compose.waitUntil(15000) { fixture.batches.size == 1 }
+                }
                 hideKeyboard()
                 backToFiles()
                 compose.onNodeWithContentDescription("Retour").performClick()
@@ -733,12 +742,11 @@ abstract class SkillWorkbenchCases {
                 shown(hasText("# PDF", substring = true))
                 val edited = "---\nname: pdf-tools\ndescription: Draft B\n---\nB stays here\n"
                 compose.onNodeWithTag("skill-code-editor").performTextReplacement(edited)
+
+                assertTrue(save.isActive)
                 gate.countDown()
-                compose.waitUntil(15000) { fixture.saveReturned }
-                // Drain the released HTTP response and subsequent main-thread UI work.
-                compose.waitForIdle()
-                Thread.sleep(500)
-                compose.waitForIdle()
+                waitForClient { save.isCompleted }
+                assertFalse(save.isCancelled)
                 compose
                     .onNodeWithTag("skill-code-editor")
                     .assertTextContains("B stays here", substring = true)
@@ -763,6 +771,33 @@ abstract class SkillWorkbenchCases {
     }
 
     @Test
+    fun failedReloadReenablesAnInterruptedSourceCheck() {
+        val gate = java.util.concurrent.CountDownLatch(1)
+        val fixture = Fixture().apply { sourceGate = gate }
+        launch(fixture).use {
+            try {
+                openSkill("global-pdf-tools")
+                shown(hasTestTag("skill-source-chip"))
+                compose.onNodeWithTag("skill-source-chip").performClick()
+                shown(hasTestTag("skill-source-check"))
+                compose.onNodeWithTag("skill-source-check").performClick()
+                shown(hasText("Vérification…"))
+                compose.onNodeWithContentDescription("Fermer la source").performClick()
+                gone(hasTestTag("skill-source-sheet"))
+
+                fixture.failPdfLoad = true
+                compose.onNodeWithContentDescription("Plus d’actions").performClick()
+                compose.onNodeWithText("Recharger").performClick()
+                shown(hasText("Reload failed"))
+                compose.onNodeWithTag("skill-source-chip").performClick()
+                shown(hasTestTag("skill-source-check") and isEnabled())
+            } finally {
+                gate.countDown()
+            }
+        }
+    }
+
+    @Test
     fun sourceUpdatesIgnoreFileReadsFromThePrecedingRevision() {
         val oldGate = java.util.concurrent.CountDownLatch(1)
         val newGate = java.util.concurrent.CountDownLatch(1)
@@ -774,8 +809,10 @@ abstract class SkillWorkbenchCases {
         launch(fixture).use {
             try {
                 openSkill("global-pdf-tools")
-                openFile("reference.md")
-                compose.waitUntil(15000) { fixture.referenceReads.get() == 1 }
+                val oldRead = gatedWorkbenchJob {
+                    openFile("reference.md")
+                    compose.waitUntil(15000) { fixture.referenceReads.get() == 1 }
+                }
                 backToFiles()
                 compose.onNodeWithTag("skill-source-chip").performClick()
                 shown(hasTestTag("skill-source-check"))
@@ -787,10 +824,15 @@ abstract class SkillWorkbenchCases {
                 gone(hasTestTag("skill-source-sheet"))
                 openFile("reference.md")
                 compose.waitUntil(15000) { fixture.referenceReads.get() == 2 }
+
+                assertTrue(oldRead.isActive)
                 oldGate.countDown()
-                compose.waitUntil(15000) { fixture.oldReferenceReturned }
-                compose.waitForIdle()
-                Thread.sleep(500)
+                waitForClient { oldRead.isCompleted }
+                assertFalse(oldRead.isCancelled)
+                compose.onNodeWithTag("skill-editor").assertExists()
+                compose.onNodeWithText("Old reference", substring = true).assertDoesNotExist()
+                compose.onNodeWithTag("skill-code-editor").assertDoesNotExist()
+
                 newGate.countDown()
                 shown(hasText("Updated reference", substring = true))
                 compose
@@ -920,6 +962,34 @@ abstract class SkillWorkbenchCases {
     }
 
     @Test
+    fun sampledImageReportsOriginalDimensions() {
+        val bitmap = Bitmap.createBitmap(4096, 128, Bitmap.Config.ARGB_8888)
+        val bytes =
+            java.io.ByteArrayOutputStream().use {
+                bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)
+                it.toByteArray()
+            }
+        bitmap.recycle()
+        val fixture =
+            Fixture().apply {
+                image = bytes
+                bundle =
+                    reviewBundle.copy(
+                        files =
+                            files(
+                                contents + ("assets/logo.png" to bytes),
+                                setOf("scripts/check.sh"),
+                            )
+                    )
+            }
+        launch(fixture).use {
+            openSkill("global-review")
+            openFile("assets/logo.png")
+            shown(hasText("4096 × 128 px", substring = true))
+        }
+    }
+
+    @Test
     fun conflictingSaveExplainsAndReloadsTheLatestVersion() {
         val fixture = Fixture().apply { conflict = true }
         launch(fixture).use {
@@ -947,10 +1017,36 @@ abstract class SkillWorkbenchCases {
     }
 
     @Test
+    fun menuReloadRequiresConfirmationBeforeDiscardingEdits() {
+        val fixture = Fixture()
+        launch(fixture).use {
+            openSkill("global-review")
+            fileActions("old.md")
+            compose.onNodeWithText("Supprimer").performClick()
+            gone(hasTestTag("skill-file-actions"))
+            val loads = fixture.bundleLoads
+
+            compose.onNodeWithContentDescription("Plus d’actions").performClick()
+            compose.onNodeWithText("Recharger").performClick()
+            shown(hasText("Abandonner les modifications ?"))
+            compose.onNodeWithText("Continuer l’édition").performClick()
+            compose.onNodeWithTag("skill-save").assertExists()
+            assertEquals(loads, fixture.bundleLoads)
+
+            compose.onNodeWithContentDescription("Plus d’actions").performClick()
+            compose.onNodeWithText("Recharger").performClick()
+            shown(hasText("Abandonner"))
+            compose.onNodeWithText("Abandonner").performClick()
+            compose.waitUntil(15000) { fixture.bundleLoads == loads + 1 }
+            gone(hasTestTag("skill-save"))
+            treeRow("old.md")
+        }
+    }
+
+    @Test
     fun leavingWithUnsavedChangesAsksBeforeDiscarding() {
         launch(Fixture()).use {
             openSkill("global-review")
-            treeRow("old.md")
             fileActions("old.md")
             compose.onNodeWithText("Supprimer").performClick()
             gone(hasTestTag("skill-file-actions"))
@@ -997,7 +1093,8 @@ abstract class SkillWorkbenchCases {
 
     @Test
     fun pluginImportLetsTheOwnerChooseAmongSeveralSkills() {
-        val fixture = Fixture()
+        val gate = java.util.concurrent.CountDownLatch(1)
+        val fixture = Fixture().apply { importGate = gate }
         launch(fixture).use {
             addSkill("skill-import")
             shown(hasTestTag("skill-import-sheet"))
@@ -1007,8 +1104,17 @@ abstract class SkillWorkbenchCases {
             compose.onNodeWithTag("skill-import-submit").assertIsNotEnabled()
             compose.onNodeWithText("Repository").performTextInput("anthropics/skills")
             compose.onNodeWithText("Branch, tag or commit").performTextInput("main")
-            compose.onNodeWithTag("skill-import-submit").performScrollTo().performClick()
+            try {
+                compose.onNodeWithTag("skill-import-submit").performScrollTo().performClick()
+                compose.waitUntil(15000) { fixture.imports.isNotEmpty() }
+                compose.onNodeWithTag("skill-import-archive").assertIsNotEnabled()
+                compose.onNodeWithTag("skill-import-path").assertIsNotEnabled()
+            } finally {
+                gate.countDown()
+            }
             shown(hasTestTag("skill-candidate-skills/pdf"))
+            compose.onNodeWithTag("skill-import-archive").assertIsEnabled()
+            compose.onNodeWithTag("skill-import-path").assertIsEnabled()
             assertNull(fixture.imports[0]["folder"])
             assertEquals("plugin", fixture.imports[0]["source"]!!.jsonPrimitive.content)
             assertEquals("github", fixture.imports[0]["pluginId"]!!.jsonPrimitive.content)
@@ -1040,6 +1146,10 @@ abstract class SkillWorkbenchCases {
             compose.onNodeWithTag("skill-new-confirm").assertIsNotEnabled()
             compose.onNodeWithTag("skill-new-name").performTextReplacement("review")
             compose.onNodeWithTag("skill-new-confirm").assertIsNotEnabled()
+            compose.onNodeWithTag("skill-new-name").performTextReplacement("a".repeat(65))
+            compose.onNodeWithTag("skill-new-confirm").assertIsNotEnabled()
+            compose.onNodeWithTag("skill-new-name").performTextReplacement("a".repeat(64))
+            compose.onNodeWithTag("skill-new-confirm").assertIsEnabled()
             compose.onNodeWithTag("skill-new-name").performTextReplacement("release-checklist")
             compose.onNodeWithTag("skill-new-confirm").performClick()
             treeRow("SKILL.md")
@@ -1085,11 +1195,11 @@ abstract class SkillWorkbenchCases {
             openFile("scripts/check.sh")
             shown(hasText(checkScript.trimEnd(), substring = true))
             compose.onNodeWithTag("skill-executable").assertIsNotEnabled()
-            // Read-only: no edit reaches the draft, even through accessibility actions.
-            runCatching {
-                compose.onNodeWithTag("skill-code-editor").performTextReplacement("rm -rf /\n")
-            }
-            compose.waitForIdle()
+            // A read-only editor must not offer text replacement through accessibility.
+            val editor = compose.onNodeWithTag("skill-code-editor")
+            editor.assertTextEquals(checkScript)
+            editor.performClick()
+            editor.assert(!hasSetTextAction()).assertTextEquals(checkScript)
             compose.onNodeWithText("modifié").assertDoesNotExist()
         }
     }
@@ -1137,7 +1247,6 @@ abstract class SkillWorkbenchCases {
     fun theSaveBarStaysAboveTheSystemBar() {
         launch(Fixture(), systemBar = 48.dp).use {
             openSkill("global-review")
-            treeRow("old.md")
             fileActions("old.md")
             compose.onNodeWithText("Supprimer").performClick()
             gone(hasTestTag("skill-file-actions"))

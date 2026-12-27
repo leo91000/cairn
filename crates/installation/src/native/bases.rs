@@ -257,7 +257,7 @@ fn remember_verified(key: &str, contents: &std::fs::Metadata) {
         .insert((key.to_owned(), contents.dev(), contents.ino()));
 }
 
-fn forget_verified(key: &str) {
+pub(super) fn forget_verification(key: &str) {
     verified()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -269,11 +269,6 @@ fn forget_verified(key: &str) {
 pub(super) fn record_earlier_digest(bases: &Bases, key: &str) {
     let digest = base_signature(&bases.contents(key)).unwrap();
     std::fs::write(bases.root().join(key).join("contents.digest"), digest).unwrap();
-}
-
-#[cfg(test)]
-pub(crate) fn forget_verification(key: &str) {
-    forget_verified(key);
 }
 
 /// Probe once per pool and controller process. A probe that could not run is
@@ -443,8 +438,6 @@ impl Bases {
         Ok(Some((root, contents, ready)))
     }
 
-    /// Hashes a base once per controller process. Later lookups trust the
-    /// sealed root-only tree after checking its records and directory identity.
     pub(super) fn claimable_spare(&self, run: &str, key: &str) -> Result<bool> {
         let format = storage::environment::directory(&self.state, run)?;
         if let Some(pending) = initializing_base(&format)? {
@@ -575,7 +568,7 @@ impl Bases {
     /// Unpublish the control record first: a crash then leaves orphan pool
     /// contents for startup cleanup, never a record naming partial contents.
     async fn unpublish(&self, name: &str) -> Result<Option<PathBuf>> {
-        forget_verified(name);
+        forget_verification(name);
         remove_tree(&self.root().join(name)).await?;
         tokio::fs::File::open(self.root()).await?.sync_all().await?;
         if !valid_key(name) {
@@ -1399,10 +1392,7 @@ fn initializing_base(directory: &Path) -> Result<Option<InitializingBase>> {
                 "Invalid prepared native initialization intent.",
             ));
         };
-        if key.len() != 64
-            || !key
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        if !valid_key(key)
             || crate::validation::uuid(attempt).is_err()
             || !entry.file_type()?.is_file()
             || pending.is_some()
@@ -1553,7 +1543,6 @@ pub(super) fn contents_digest(
 
 /// Digest of bases that an earlier controller published.
 fn base_signature(root: &Path) -> std::io::Result<String> {
-    use std::io::Read;
     let mut pending = vec![root.to_owned()];
     let mut hash = blake3::Hasher::new();
     while let Some(path) = pending.pop() {
@@ -1574,15 +1563,7 @@ fn base_signature(root: &Path) -> std::io::Result<String> {
             entries.sort();
             pending.extend(entries.into_iter().rev());
         } else if metadata.is_file() {
-            let mut file = std::fs::File::open(&path)?;
-            let mut buffer = vec![0; 131072];
-            loop {
-                let length = file.read(&mut buffer)?;
-                if length == 0 {
-                    break;
-                }
-                hash.update(&buffer[..length]);
-            }
+            hash.update_reader(std::fs::File::open(&path)?)?;
         } else if metadata.file_type().is_symlink() {
             hash.update(std::fs::read_link(&path)?.as_os_str().as_encoded_bytes());
         } else {
@@ -1817,8 +1798,7 @@ mod payload_size_tests {
         super::super::quota::retire(&control).await.unwrap();
     }
 
-    #[tokio::test]
-    async fn cache_publication_exposes_only_fully_sealed_contents() {
+    fn base_without_zip(logical_bytes: u64) -> (tempfile::TempDir, Bases, Archive) {
         let fixture = tempfile::tempdir().unwrap();
         let bases = Bases {
             data: fixture.path().join("data"),
@@ -1833,8 +1813,14 @@ mod payload_size_tests {
             key: "b".repeat(64),
             hash: "c".repeat(64),
             bytes: 1,
-            logical_bytes: 5,
+            logical_bytes,
         };
+        (fixture, bases, archive)
+    }
+
+    #[tokio::test]
+    async fn cache_publication_exposes_only_fully_sealed_contents() {
+        let (_fixture, bases, archive) = base_without_zip(5);
         let inputs = Inputs::new(std::slice::from_ref(&archive), 128, bases.identity).unwrap();
         let id = crate::config::id();
         let control = bases.state.join("environments").join(&id);
@@ -1920,22 +1906,7 @@ mod payload_size_tests {
 
     #[tokio::test]
     async fn large_verified_directory_payloads_remain_discoverable_and_do_not_rebuild() {
-        let fixture = tempfile::tempdir().unwrap();
-        let bases = Bases {
-            data: fixture.path().join("data"),
-            state: fixture.path().join("state"),
-            identity: (unsafe { libc::geteuid() }, unsafe { libc::getegid() }),
-            build_fixture: BuildFixture::Real,
-        };
-        let archive = Archive {
-            project_id: crate::config::id(),
-            revision: "a".repeat(40),
-            origin_hash: None,
-            key: "b".repeat(64),
-            hash: "c".repeat(64),
-            bytes: 1,
-            logical_bytes: 300 * disk::MIB,
-        };
+        let (_fixture, bases, archive) = base_without_zip(300 * disk::MIB);
         let inputs = Inputs::new(std::slice::from_ref(&archive), 512, bases.identity).unwrap();
         let key = inputs.key().unwrap();
         let root = bases.root().join(&key);

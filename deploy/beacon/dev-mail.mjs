@@ -4,6 +4,7 @@ import { createServer } from 'node:http'
 const messages = []
 createServer(async (request, response) => {
   if (request.method === 'POST' && request.url === '/emails') {
+    request.setEncoding('utf8')
     let body = ''
     for await (const chunk of request) {
       body += chunk

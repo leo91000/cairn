@@ -5,38 +5,52 @@ import type { ReadLargeTimelineInput } from '../../../packages/contracts/generat
 import type { TimelineEntry } from '../../../packages/contracts/generated/typescript/TimelineEntry'
 import { api } from './api'
 
+type ContentSource = Pick<ReadLargeTimelineInput, 'snapshot'> | { chatId: string, eventId: number }
+
+async function readChunks(path: string, source: ContentSource, signal?: AbortSignal) {
+  const timeline = 'snapshot' in source
+  const kind = timeline ? 'timeline' : 'event'
+  const chatId = timeline ? source.snapshot.chatId : source.chatId
+  const url = `${path.replace(/\/stream$/, '')}/${kind}-content`
+  const encoder = new TextEncoder()
+  const chunks: string[] = []
+  let offset = 0
+  let sha256: string | undefined
+  let total: number | undefined
+  for (;;) {
+    const part: ChatContentOutput = await api(url, {
+      method: 'POST',
+      body: JSON.stringify({ ...source, offset, sha256: sha256 ?? null }),
+      signal,
+    })
+    const invalidSource = timeline
+      ? part.entryId !== source.snapshot.id
+      : part.eventId !== source.eventId || part.totalBytes > 256 * 1024 * 1024 || part.totalBytes < 0
+    if (invalidSource || part.chatId !== chatId || part.offset !== offset
+      || (sha256 && part.sha256 !== sha256) || (total !== undefined && part.totalBytes !== total)) {
+      throw new Error(timeline ? 'Timeline content changed while loading' : 'Event content changed while loading')
+    }
+
+    sha256 = part.sha256
+    total = part.totalBytes
+    chunks.push(part.data)
+    const end = offset + encoder.encode(part.data).length
+    if (end > total || (part.nextOffset === null ? end !== total : part.nextOffset !== end))
+      throw new Error(`Invalid ${kind} content length`)
+    if (part.nextOffset === null)
+      return chunks.join('')
+    if (part.nextOffset <= offset)
+      throw new Error(`Invalid ${kind} content cursor`)
+    offset = part.nextOffset
+  }
+}
+
 /** Resolve complete cards before committing a page or a stream cursor. */
 export async function readLargeTimeline(path: string, previews: LargeTimelineReference[], signal?: AbortSignal): Promise<TimelineEntry[]> {
   const cards: TimelineEntry[] = []
   for (const preview of previews) {
     const snapshot = preview.snapshot
-    const chunks: string[] = []
-    let offset = 0
-    let sha256: string | undefined
-    let total: number | undefined
-    for (;;) {
-      const request: ReadLargeTimelineInput = { snapshot, offset, sha256: sha256 ?? null }
-      const part = await api<ChatContentOutput>(`${path.replace(/\/stream$/, '')}/timeline-content`, {
-        method: 'POST',
-        body: JSON.stringify(request),
-        signal,
-      })
-      if (part.entryId !== snapshot.id || part.chatId !== snapshot.chatId || part.offset !== offset || (sha256 && part.sha256 !== sha256) || (total !== undefined && part.totalBytes !== total))
-        throw new Error('Timeline content changed while loading')
-      sha256 = part.sha256
-      total = part.totalBytes
-      chunks.push(part.data)
-      const end = offset + new TextEncoder().encode(part.data).length
-      if (end > total || (part.nextOffset === null ? end !== total : part.nextOffset !== end))
-        throw new Error('Invalid timeline content length')
-      if (part.nextOffset === null)
-        break
-      if (part.nextOffset <= offset || part.nextOffset > total)
-        throw new Error('Invalid timeline content cursor')
-      offset = part.nextOffset
-    }
-
-    const card = JSON.parse(chunks.join('')) as TimelineEntry
+    const card = JSON.parse(await readChunks(path, { snapshot }, signal)) as TimelineEntry
     if (card.id !== snapshot.id || card.chatId !== snapshot.chatId || card.position !== snapshot.position || card.revision !== snapshot.revision || card.source !== snapshot.source)
       throw new Error('Timeline card changed while loading')
     cards.push(card)
@@ -52,41 +66,8 @@ export async function readLargeEvents(path: string, events: ChatEvent[], signal?
 
 /** Reads one stored event whole, in chunks: an envelope's content, or a summarized call's details. */
 export async function readEventContent(path: string, preview: Pick<ChatEvent, 'id' | 'chatId' | 'type' | 'createdAt'>, signal?: AbortSignal): Promise<ChatEvent> {
-  const chunks: string[] = []
-  let offset = 0
-  let sha256: string | undefined
-  let total: number | undefined
-  for (;;) {
-    const part = await api<ChatContentOutput>(`${path.replace(/\/stream$/, '')}/event-content`, {
-      method: 'POST',
-      body: JSON.stringify({
-        chatId: preview.chatId,
-        eventId: preview.id,
-        offset,
-        sha256: sha256 ?? null,
-      }),
-      signal,
-    })
-    if (part.eventId !== preview.id || part.chatId !== preview.chatId || part.offset !== offset
-      || part.totalBytes > 256 * 1024 * 1024 || part.totalBytes < 0
-      || (sha256 && part.sha256 !== sha256) || (total !== undefined && part.totalBytes !== total)) {
-      throw new Error('Event content changed while loading')
-    }
-
-    sha256 = part.sha256
-    total = part.totalBytes
-    chunks.push(part.data)
-    const end = offset + new TextEncoder().encode(part.data).length
-    if (end > total || (part.nextOffset === null ? end !== total : part.nextOffset !== end))
-      throw new Error('Invalid event content length')
-    if (part.nextOffset === null)
-      break
-    if (part.nextOffset <= offset)
-      throw new Error('Invalid event content cursor')
-    offset = part.nextOffset
-  }
-
-  const event = JSON.parse(chunks.join('')) as ChatEvent
+  const source = { chatId: preview.chatId, eventId: preview.id }
+  const event = JSON.parse(await readChunks(path, source, signal)) as ChatEvent
   if (event.id !== preview.id || event.chatId !== preview.chatId || event.type !== preview.type
     || event.createdAt !== preview.createdAt || event.payload?._cairnEventContent === true) {
     throw new Error('Event identity changed while loading')

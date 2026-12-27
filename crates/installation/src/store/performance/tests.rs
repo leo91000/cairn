@@ -1,33 +1,76 @@
 use super::*;
-use crate::store::{Pool, Store};
-use std::{
-    io::{self, Write},
-    sync::{Arc, Mutex, atomic::AtomicU64},
+use crate::{
+    store::{Pool, Store},
+    test_capture::Capture,
 };
+use std::sync::{Arc, Mutex, atomic::AtomicU64};
 use tokio::sync::{mpsc, watch};
-use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::prelude::*;
 
-#[derive(Clone, Default)]
-struct Capture(Arc<Mutex<Vec<u8>>>);
+fn plain_capture() -> (Capture, impl tracing::Subscriber + Send + Sync + 'static) {
+    let capture = Capture::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(capture.clone())
+        .finish();
+    (capture, subscriber)
+}
 
-impl Write for Capture {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
+fn assert_json_rows_without_spans(output: &str) {
+    let rows = output
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows.iter()
+            .all(|row| row.get("span").is_none() && row.get("spans").is_none())
+    );
+}
 
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+fn fixed_completion(caller: &'static str) -> Completed {
+    Completed {
+        caller,
+        queue: Duration::ZERO,
+        execution: Duration::ZERO,
+        cpu: None,
+        failed: false,
+        abandoned_reply: false,
     }
 }
 
-impl<'a> MakeWriter<'a> for Capture {
-    type Writer = Self;
+fn single_queue_store() -> (Store, mpsc::Receiver<crate::store::Job>) {
+    let (sender, receiver) = mpsc::channel(4);
+    let store = Store(Arc::new(Pool {
+        writer: sender.clone(),
+        readers: sender,
+        changes: watch::channel(0).0,
+        discarded_changes: Arc::new(AtomicU64::new(0)),
+    }));
+    (store, receiver)
+}
 
-    fn make_writer(&'a self) -> Self {
-        self.clone()
-    }
+fn two_job_writer(
+    subscriber: impl tracing::Subscriber + Send + Sync + 'static,
+    check: fn(&Completed),
+) -> (Store, std::thread::JoinHandle<()>) {
+    let dispatcher = tracing::Dispatch::new(subscriber);
+    let (store, mut receiver) = single_queue_store();
+    let actor = std::thread::spawn(move || {
+        tracing::dispatcher::with_default(&dispatcher, || {
+            let mut connection = Connection::open_in_memory().unwrap();
+            let mut metrics = Metrics::new("write", 0, &connection);
+            for _ in 0..2 {
+                let completed = receiver.blocking_recv().unwrap()(&mut connection);
+                check(&completed);
+                metrics.since = Instant::now() - Duration::from_secs(31);
+                metrics.record(&completed, &connection);
+            }
+            assert_eq!(metrics.window, 2);
+        });
+    });
+    (store, actor)
 }
 
 // Tracing interest and the bounded diagnostic worker are process-global. Give
@@ -38,16 +81,13 @@ fn isolated_observation(name: &'static str) -> bool {
     if std::env::var(KEY).ok().as_deref() == Some(test.as_str()) {
         return false;
     }
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", &test, "--nocapture", "--test-threads=1"])
-        .env(KEY, &test)
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let output = crate::test_process::run_exact(&test, |command| {
+        command.arg("--test-threads=1").env(KEY, &test);
+    });
     assert!(
-        output.status.success() && stdout.contains("1 passed; 0 failed; 0 ignored"),
-        "isolated observation {test} did not pass exactly once:\n{stdout}\n{stderr}"
+        output.status.success() && output.stdout.contains("1 passed; 0 failed; 0 ignored"),
+        "{}",
+        output.failure("did not pass exactly once")
     );
     true
 }
@@ -136,26 +176,7 @@ async fn blocked_diagnostic_output_cannot_delay_later_sqlite_jobs() {
     let subscriber = tracing_subscriber::fmt()
         .with_writer(move || BlockedWriter(writer.clone()))
         .finish();
-    let dispatcher = tracing::Dispatch::new(subscriber);
-    let (sender, mut receiver) = mpsc::channel::<crate::store::Job>(4);
-    let actor = std::thread::spawn(move || {
-        tracing::dispatcher::with_default(&dispatcher, || {
-            let mut connection = Connection::open_in_memory().unwrap();
-            let mut metrics = Metrics::new("write", 0, &connection);
-            for _ in 0..2 {
-                let completed = receiver.blocking_recv().unwrap()(&mut connection);
-                metrics.since = Instant::now() - Duration::from_secs(31);
-                metrics.record(&completed, &connection);
-            }
-            assert_eq!(metrics.window, 2);
-        });
-    });
-    let store = Store(Arc::new(Pool {
-        writer: sender.clone(),
-        readers: sender,
-        changes: watch::channel(0).0,
-        discarded_changes: Arc::new(AtomicU64::new(0)),
-    }));
+    let (store, actor) = two_job_writer(subscriber, |_| {});
     store.write(|db| {
         db.0.execute_batch("CREATE TABLE output_progress(value INTEGER); INSERT INTO output_progress VALUES (17)")?;
         Ok(())
@@ -214,26 +235,7 @@ async fn failing_close_writer_child() {
         .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
         .with_writer(move || FailingWriter(observed_attempts.clone()))
         .finish();
-    let dispatcher = tracing::Dispatch::new(subscriber);
-    let (sender, mut receiver) = mpsc::channel::<crate::store::Job>(4);
-    let actor = std::thread::spawn(move || {
-        tracing::dispatcher::with_default(&dispatcher, || {
-            let mut connection = Connection::open_in_memory().unwrap();
-            let mut metrics = Metrics::new("write", 0, &connection);
-            for _ in 0..2 {
-                let completed = receiver.blocking_recv().unwrap()(&mut connection);
-                metrics.since = Instant::now() - Duration::from_secs(31);
-                metrics.record(&completed, &connection);
-            }
-            assert_eq!(metrics.window, 2);
-        });
-    });
-    let store = Store(Arc::new(Pool {
-        writer: sender.clone(),
-        readers: sender,
-        changes: watch::channel(0).0,
-        discarded_changes: Arc::new(AtomicU64::new(0)),
-    }));
+    let (store, actor) = two_job_writer(subscriber, |_| {});
     let written = store.write(|db| {
         db.0.execute_batch("CREATE TABLE protected_writer(value INTEGER); INSERT INTO protected_writer VALUES (17)")?;
         Ok(17)
@@ -274,27 +276,7 @@ async fn failing_diagnostic_filter_cannot_interrupt_real_sqlite_jobs() {
     });
     let subscriber = tracing_subscriber::registry()
         .with(tracing_subscriber::layer::Identity::new().with_filter(filter));
-    let dispatcher = tracing::Dispatch::new(subscriber);
-    let (sender, mut receiver) = mpsc::channel::<crate::store::Job>(4);
-    let actor = std::thread::spawn(move || {
-        tracing::dispatcher::with_default(&dispatcher, || {
-            let mut connection = Connection::open_in_memory().unwrap();
-            let mut metrics = Metrics::new("write", 0, &connection);
-            for _ in 0..2 {
-                let completed = receiver.blocking_recv().unwrap()(&mut connection);
-                assert!(completed.cpu.is_none());
-                metrics.since = Instant::now() - Duration::from_secs(31);
-                metrics.record(&completed, &connection);
-            }
-            assert_eq!(metrics.window, 2);
-        });
-    });
-    let store = Store(Arc::new(Pool {
-        writer: sender.clone(),
-        readers: sender,
-        changes: watch::channel(0).0,
-        discarded_changes: Arc::new(AtomicU64::new(0)),
-    }));
+    let (store, actor) = two_job_writer(subscriber, |completed| assert!(completed.cpu.is_none()));
     let written = store.write(|db| {
         db.0.execute_batch("CREATE TABLE protected_jobs(value INTEGER); INSERT INTO protected_jobs VALUES (17)")?;
         Ok(17)
@@ -320,20 +302,9 @@ async fn caller_costs_include_failed_work_after_its_receiver_is_abandoned() {
     if isolated_observation("caller_costs_include_failed_work_after_its_receiver_is_abandoned") {
         return;
     }
-    let capture = Capture::default();
-    let subscriber = tracing_subscriber::fmt()
-        .without_time()
-        .with_ansi(false)
-        .with_writer(capture.clone())
-        .finish();
+    let (capture, subscriber) = plain_capture();
     let dispatcher = tracing::Dispatch::new(subscriber);
-    let (sender, mut receiver) = mpsc::channel::<crate::store::Job>(4);
-    let store = Store(Arc::new(Pool {
-        writer: sender.clone(),
-        readers: sender,
-        changes: watch::channel(0).0,
-        discarded_changes: Arc::new(AtomicU64::new(0)),
-    }));
+    let (store, mut receiver) = single_queue_store();
     let private = "synthetic-private-failed-caller-never-log";
     let task = tokio::spawn(async move { failed_cost_probe(&store, private.into()).await });
     let job = receiver.recv().await.unwrap();
@@ -353,7 +324,7 @@ async fn caller_costs_include_failed_work_after_its_receiver_is_abandoned() {
     .join()
     .unwrap();
     flush_diagnostics();
-    let output = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    let output = capture.text();
     assert!(!output.contains(private));
     let caller = output
         .lines()
@@ -370,12 +341,7 @@ async fn real_reader_jobs_report_cpu_sampling_and_caller_cost_rows() {
     if isolated_observation("real_reader_jobs_report_cpu_sampling_and_caller_cost_rows") {
         return;
     }
-    let capture = Capture::default();
-    let subscriber = tracing_subscriber::fmt()
-        .without_time()
-        .with_ansi(false)
-        .with_writer(capture.clone())
-        .finish();
+    let (capture, subscriber) = plain_capture();
     let dispatcher = tracing::Dispatch::new(subscriber);
     let (writer, _writer_receiver) = mpsc::channel::<crate::store::Job>(4);
     let (readers, mut receiver) = mpsc::channel::<crate::store::Job>(4);
@@ -402,7 +368,7 @@ async fn real_reader_jobs_report_cpu_sampling_and_caller_cost_rows() {
     .unwrap();
     assert_eq!(task.await.unwrap(), "private-reader-value".len());
     flush_diagnostics();
-    let output = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    let output = capture.text();
     assert_eq!(output.lines().count(), 2);
     assert!(output.contains("operation=\"database_actor\""));
     let available = cfg!(target_os = "linux");
@@ -432,7 +398,7 @@ async fn json_cost_rows_isolate_both_current_span_and_span_list() {
         .with_writer(capture.clone())
         .finish();
     let dispatcher = tracing::Dispatch::new(subscriber);
-    let (sender, mut receiver) = mpsc::channel::<crate::store::Job>(4);
+    let (store, mut receiver) = single_queue_store();
     let actor = std::thread::spawn(move || {
         tracing::dispatcher::with_default(&dispatcher, || {
             let mut connection = Connection::open_in_memory().unwrap();
@@ -447,29 +413,15 @@ async fn json_cost_rows_isolate_both_current_span_and_span_list() {
             metrics.record(&completed, &connection);
         });
     });
-    let store = Store(Arc::new(Pool {
-        writer: sender.clone(),
-        readers: sender,
-        changes: watch::channel(0).0,
-        discarded_changes: Arc::new(AtomicU64::new(0)),
-    }));
     let private = "synthetic-private-json-capture-never-log";
     assert_eq!(write_probe(&store, private.into()).await, private.len());
     actor.join().unwrap();
     flush_diagnostics();
-    let output = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    let output = capture.text();
     assert!(!output.contains(private));
     assert!(!output.contains("synthetic_private_json_parent"));
     assert!(!output.contains("synthetic-private-json-parent-never-log"));
-    let rows = output
-        .lines()
-        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
-        .collect::<Vec<_>>();
-    assert_eq!(rows.len(), 2);
-    assert!(
-        rows.iter()
-            .all(|row| row.get("span").is_none() && row.get("spans").is_none())
-    );
+    assert_json_rows_without_spans(&output);
 }
 
 #[test]
@@ -504,19 +456,12 @@ fn per_layer_filters_cannot_restore_private_json_context() {
         let mut metrics = Metrics::new("write", 0, &connection);
         metrics.since = Instant::now() - Duration::from_secs(31);
         metrics.record(
-            &Completed {
-                caller: "fixed_layered_filter_caller",
-                queue: Duration::ZERO,
-                execution: Duration::ZERO,
-                cpu: None,
-                failed: false,
-                abandoned_reply: false,
-            },
+            &fixed_completion("fixed_layered_filter_caller"),
             &connection,
         );
     });
     flush_diagnostics();
-    let output = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    let output = capture.text();
     assert!(output.contains("database_actor"));
     assert!(output.contains("database_caller"));
     assert!(
@@ -558,33 +503,15 @@ fn event_only_filter_reports_without_inheriting_private_context() {
         let connection = Connection::open_in_memory().unwrap();
         let mut metrics = Metrics::new("write", 0, &connection);
         metrics.since = Instant::now() - Duration::from_secs(31);
-        metrics.record(
-            &Completed {
-                caller: "fixed_filter_test_caller",
-                queue: Duration::ZERO,
-                execution: Duration::ZERO,
-                cpu: None,
-                failed: false,
-                abandoned_reply: false,
-            },
-            &connection,
-        );
-        assert_eq!(metrics.completed, 0);
+        metrics.record(&fixed_completion("fixed_filter_test_caller"), &connection);
+        assert_eq!(metrics.totals.completed, 0);
         assert_eq!(metrics.window, 1);
     });
     flush_diagnostics();
-    let output = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    let output = capture.text();
     assert!(!output.contains("synthetic-private-filter-never-log"));
     assert!(!output.contains("synthetic_private_filter_span"));
-    let rows = output
-        .lines()
-        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
-        .collect::<Vec<_>>();
-    assert_eq!(rows.len(), 2);
-    assert!(
-        rows.iter()
-            .all(|row| row.get("span").is_none() && row.get("spans").is_none())
-    );
+    assert_json_rows_without_spans(&output);
 }
 
 #[tokio::test]
@@ -594,14 +521,9 @@ async fn writer_reports_cumulative_costs_for_real_originating_jobs_without_value
     ) {
         return;
     }
-    let capture = Capture::default();
-    let subscriber = tracing_subscriber::fmt()
-        .without_time()
-        .with_ansi(false)
-        .with_writer(capture.clone())
-        .finish();
+    let (capture, subscriber) = plain_capture();
     let dispatcher = tracing::Dispatch::new(subscriber);
-    let (sender, mut receiver) = mpsc::channel::<crate::store::Job>(4);
+    let (store, mut receiver) = single_queue_store();
     let actor = std::thread::spawn(move || {
         tracing::dispatcher::with_default(&dispatcher, || {
             let mut connection = Connection::open_in_memory().unwrap();
@@ -620,17 +542,11 @@ async fn writer_reports_cumulative_costs_for_real_originating_jobs_without_value
                 metrics.record(&completed, &connection);
             }
             assert_eq!(metrics.callers.len(), 0);
-            assert_eq!(metrics.cpu_us, 0);
-            assert_eq!(metrics.cpu_sampled_jobs, 0);
+            assert_eq!(metrics.totals.cpu_us, 0);
+            assert_eq!(metrics.totals.cpu_sampled_jobs, 0);
             assert_eq!(metrics.window, 1);
         });
     });
-    let store = Store(Arc::new(Pool {
-        writer: sender.clone(),
-        readers: sender,
-        changes: watch::channel(0).0,
-        discarded_changes: Arc::new(AtomicU64::new(0)),
-    }));
     let private = "synthetic-private-caller-cost-never-log";
     for _ in 0..3 {
         assert_eq!(
@@ -642,7 +558,7 @@ async fn writer_reports_cumulative_costs_for_real_originating_jobs_without_value
     actor.join().unwrap();
 
     flush_diagnostics();
-    let output = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    let output = capture.text();
     assert!(!output.contains(private));
     assert!(!output.contains("synthetic-private-parent-never-log"));
     assert!(!output.contains("SELECT"));
@@ -678,12 +594,7 @@ fn caller_cost_rows_bound_cardinality_and_account_for_omitted_jobs() {
     if isolated_observation("caller_cost_rows_bound_cardinality_and_account_for_omitted_jobs") {
         return;
     }
-    let capture = Capture::default();
-    let subscriber = tracing_subscriber::fmt()
-        .without_time()
-        .with_ansi(false)
-        .with_writer(capture.clone())
-        .finish();
+    let (capture, subscriber) = plain_capture();
     let mut callers = Callers::default();
     for index in 0..66 {
         let name: &'static str =
@@ -717,7 +628,7 @@ fn caller_cost_rows_bound_cardinality_and_account_for_omitted_jobs() {
         );
     });
     flush_diagnostics();
-    let output = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    let output = capture.text();
     let rows = output.lines().collect::<Vec<_>>();
     assert!(rows.len() <= 17);
     assert!(!output.contains("bounded_test_caller_64"));
@@ -747,12 +658,7 @@ fn caller_cost_rows_include_cpu_and_wall_leaders_without_duplicates() {
     if isolated_observation("caller_cost_rows_include_cpu_and_wall_leaders_without_duplicates") {
         return;
     }
-    let capture = Capture::default();
-    let subscriber = tracing_subscriber::fmt()
-        .without_time()
-        .with_ansi(false)
-        .with_writer(capture.clone())
-        .finish();
+    let (capture, subscriber) = plain_capture();
     let mut callers = Callers::default();
     for index in 0..17 {
         let name: &'static str =
@@ -786,7 +692,7 @@ fn caller_cost_rows_include_cpu_and_wall_leaders_without_duplicates() {
         );
     });
     flush_diagnostics();
-    let output = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    let output = capture.text();
     assert_eq!(output.lines().count(), 17);
     for index in 0..16 {
         assert_eq!(
@@ -813,14 +719,9 @@ async fn reports_originating_read_write_and_transaction_without_captured_values(
     ) {
         return;
     }
-    let capture = Capture::default();
-    let subscriber = tracing_subscriber::fmt()
-        .without_time()
-        .with_ansi(false)
-        .with_writer(capture.clone())
-        .finish();
+    let (capture, subscriber) = plain_capture();
     let dispatcher = tracing::Dispatch::new(subscriber);
-    let (sender, mut receiver) = mpsc::channel::<crate::store::Job>(4);
+    let (store, mut receiver) = single_queue_store();
     let actor = std::thread::spawn(move || {
         tracing::dispatcher::with_default(&dispatcher, || {
             let mut db = Connection::open_in_memory().unwrap();
@@ -836,12 +737,6 @@ async fn reports_originating_read_write_and_transaction_without_captured_values(
             }
         });
     });
-    let store = Store(Arc::new(Pool {
-        writer: sender.clone(),
-        readers: sender,
-        changes: watch::channel(0).0,
-        discarded_changes: Arc::new(AtomicU64::new(0)),
-    }));
     let private = "synthetic-private-value-never-log";
     assert_eq!(read_probe(&store, private.into()).await, private.len());
     assert_eq!(write_probe(&store, private.into()).await, private.len());
@@ -852,7 +747,7 @@ async fn reports_originating_read_write_and_transaction_without_captured_values(
     actor.join().unwrap();
 
     flush_diagnostics();
-    let output = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    let output = capture.text();
     assert!(!output.contains(private));
     let lines = output
         .lines()
@@ -870,8 +765,6 @@ async fn reports_originating_read_write_and_transaction_without_captured_values(
         .iter()
         .zip(["read_probe", "write_probe", "transaction_probe"])
     {
-        assert!(line.contains("max_execution_caller="));
-        assert!(line.contains("max_queue_caller="));
         for field in ["max_execution_caller", "max_queue_caller"] {
             let value = line
                 .split_once(&format!("{field}=\""))
@@ -910,7 +803,7 @@ fn keeps_queue_and_execution_origins_separate_and_resets_between_windows() {
 
     metrics.since = Instant::now() - Duration::from_secs(31);
     metrics.record(&completed("fast_caller", 1, 1), &connection);
-    assert_eq!(metrics.completed, 0);
+    assert_eq!(metrics.totals.completed, 0);
     assert_eq!(metrics.max_queue_caller, "none");
     assert_eq!(metrics.max_execution_caller, "none");
     metrics.record(&completed("next_window_caller", 0, 0), &connection);
@@ -962,30 +855,15 @@ fn reports_wal_frames_without_checkpointing_or_changing_durability() {
     let database_before = std::fs::read(&database).unwrap();
     let wal_before = std::fs::read(database.with_extension("db-wal")).unwrap();
     let changes_before = connection.total_changes();
-    let capture = Capture::default();
-    let subscriber = tracing_subscriber::fmt()
-        .without_time()
-        .with_ansi(false)
-        .with_writer(capture.clone())
-        .finish();
+    let (capture, subscriber) = plain_capture();
     let mut metrics = Metrics::new("write", 0, &connection);
     metrics.since = Instant::now() - Duration::from_secs(31);
     tracing::subscriber::with_default(subscriber, || {
-        metrics.record(
-            &Completed {
-                caller: "fixed_test_caller",
-                queue: Duration::ZERO,
-                execution: Duration::ZERO,
-                cpu: None,
-                failed: false,
-                abandoned_reply: false,
-            },
-            &connection,
-        );
+        metrics.record(&fixed_completion("fixed_test_caller"), &connection);
     });
 
     flush_diagnostics();
-    let output = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    let output = capture.text();
     assert!(output.contains("wal_available=true"));
     assert!(output.contains(&format!("wal_frames={}", before.0)));
     assert!(output.contains(&format!("wal_checkpointed_frames={}", before.1)));

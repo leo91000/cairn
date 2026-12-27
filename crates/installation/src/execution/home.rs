@@ -290,24 +290,20 @@ async fn recorded_bundle(skill: &Value, config: &Config) -> Result<std::path::Pa
     Ok(path)
 }
 
-pub(super) struct HomeOptions<'a> {
-    pub credentials: &'a RunCredentials,
-    pub account_home: Option<&'a Path>,
-}
-
 /// Populates `home` with provider credentials, Git configuration and skills.
 pub(super) async fn prepare_home(
     run: &Value,
     home: &Path,
     config: &Config,
-    options: &HomeOptions<'_>,
+    credentials: &RunCredentials,
+    account_home: Option<&Path>,
 ) -> Result<Vec<Value>> {
     Provider::of_run(run)?
         .adapter()
-        .prepare_isolated_home(config, home, options.account_home)
+        .prepare_isolated_home(config, home, account_home)
         .await?;
     let run_directory = super::run_directory(run, config);
-    run_credentials(home, &run_directory, options.credentials).await?;
-    configure_git(home, config, options.credentials).await?;
+    run_credentials(home, &run_directory, credentials).await?;
+    configure_git(home, config, credentials).await?;
     install_skills(home, &run["snapshot"]["skills"], config).await
 }

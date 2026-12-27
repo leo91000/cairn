@@ -136,8 +136,7 @@ export class DirectChannel {
       return
     await new Promise<void>((resolve, reject) => {
       let timeout: ReturnType<typeof setTimeout>
-      let ready: () => void
-      const finish = () => {
+      const ready = () => {
         clearTimeout(timeout)
         this.channel.removeEventListener('bufferedamountlow', ready)
         this.channel.removeEventListener('close', ready)
@@ -147,15 +146,14 @@ export class DirectChannel {
           resolve()
       }
 
-      ready = finish
       timeout = setTimeout(() => {
-        finish()
+        ready()
         this.failed()
       }, 30000)
       this.channel.addEventListener('bufferedamountlow', ready)
       this.channel.addEventListener('close', ready)
       if (this.channel.bufferedAmount <= 32768 || this.closed)
-        finish()
+        ready()
     })
     return this.capacity()
   }

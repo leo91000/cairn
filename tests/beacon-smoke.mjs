@@ -7,8 +7,7 @@ import { createServer } from 'node:http'
 import process from 'node:process'
 import { setTimeout } from 'node:timers/promises'
 
-export async function startBeacon() {
-  assert.ok(process.env.CAIRN_BEACON_TEST_DATABASE_URL, 'Use a disposable beacon Postgres database for the container smoke test')
+export function createBeaconMailbox() {
   const messages = []
   const mail = createServer(async (request, response) => {
     let body = ''
@@ -17,6 +16,36 @@ export async function startBeacon() {
     messages.push(JSON.parse(body).text)
     response.writeHead(200).end('{}')
   })
+
+  async function signIn(origin, email) {
+    const post = (path, body) => fetch(`${origin}${path}`, {
+      method: 'POST',
+      headers: { 'origin': origin, 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    })
+    const requested = await post('/api/account/email-code', { email })
+    assert.equal(requested.status, 202)
+    const challenge = await requested.json()
+    const verified = await post('/api/account/verify', {
+      challenge: challenge.challenge,
+      code: messages[0].match(/\b\d{8}\b/)[0],
+    })
+    assert.equal(verified.status, 200, 'Beacon must support sign-in against migrated Postgres')
+    const session = await verified.json()
+    return {
+      'cookie': verified.headers.get('set-cookie').split(';')[0],
+      'x-csrf-token': session.csrf,
+      'content-type': 'application/json',
+      'origin': origin,
+    }
+  }
+
+  return { mail, signIn }
+}
+
+export async function startBeacon() {
+  assert.ok(process.env.CAIRN_BEACON_TEST_DATABASE_URL, 'Use a disposable beacon Postgres database for the container smoke test')
+  const { mail, signIn } = createBeaconMailbox()
   mail.listen(0, '127.0.0.1')
   await once(mail, 'listening')
   const reservation = createServer()
@@ -70,27 +99,8 @@ export async function startBeacon() {
       await setTimeout(200)
     }
 
-    const post = (path, body, headers = {}) => fetch(`${origin}${path}`, {
-      method: 'POST',
-      headers: { 'origin': origin, 'content-type': 'application/json', ...headers },
-      body: JSON.stringify(body),
-    })
-    const requested = await post('/api/account/email-code', { email: `smoke-${randomUUID()}@example.test` })
-    assert.equal(requested.status, 202)
-    const challenge = await requested.json()
-    const verified = await post('/api/account/verify', {
-      challenge: challenge.challenge,
-      code: messages[0].match(/\b\d{8}\b/)[0],
-    })
-    assert.equal(verified.status, 200)
-    const session = await verified.json()
-    const headers = {
-      'cookie': verified.headers.get('set-cookie').split(';')[0],
-      'x-csrf-token': session.csrf,
-      'content-type': 'application/json',
-      'origin': origin,
-    }
-    const claim = await post('/api/installations/claim-code', {}, headers)
+    const headers = await signIn(origin, `smoke-${randomUUID()}@example.test`)
+    const claim = await fetch(`${origin}/api/installations/claim-code`, { method: 'POST', headers, body: '{}' })
     assert.equal(claim.status, 201)
     return {
       origin,

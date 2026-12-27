@@ -51,7 +51,10 @@ def replay_readiness_boundary(source, role, observed=True, failed=False, local=F
         root = Path(directory)
         if failed:
             (root / 'attempt.exit').write_text('{"StatusCode": 9}')
-            (root / 'attempt.log').write_text(json.dumps(dict(data=base64.b64encode((private_text + ' failure').encode()).decode())) + '\n')
+            chunks = ['startup: test-private-', 'token ', private_text + ' failure']
+            (root / 'attempt.log').write_text(''.join(
+                json.dumps(dict(data=base64.b64encode(chunk.encode()).decode())) + '\n' for chunk in chunks
+            ))
         namespace = dict(start_diagnostics=lambda selected: observer, progress=phases.append,
                          supervisor='fixture-supervisor.service', attempt='attempt', state=root,
                          completed_short_turns=set(), long=True,
@@ -82,6 +85,7 @@ class NativePhaseTests(unittest.TestCase):
                 self.assertEqual(observed['outcome'], ('AssertionError', 'Synthetic workload failed before readiness.'))
                 self.assertEqual(len(observed['commands']), 4)
                 self.assertIn('Synthetic workload exit code:', observed['evidence'])
+                self.assertIn('startup: ' + '[fixture-secret] ' * 4 + 'failure', observed['stderr'])
                 for secret in (runtime.SECRET, 'test-private-token', 'test-private-grant'):
                     self.assertNotIn(secret, observed['stderr'])
                     self.assertNotIn(secret, observed['evidence'])

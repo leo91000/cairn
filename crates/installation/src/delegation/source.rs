@@ -153,11 +153,8 @@ impl Source {
             )
             .await?;
             let result = async {
-                let job = source
-                    .start_job(&s, &bearer, capture_call, &capture_args)
-                    .await?;
                 let receipt = source
-                    .wait(&s, &caller, &job, Duration::from_secs(60))
+                    .run_job(&s, &bearer, &caller, capture_call, &capture_args)
                     .await?;
                 let captured = capture_digest(&receipt)?;
                 project_workspaces::authorize(&s, &bearer).await?;
@@ -184,11 +181,8 @@ impl Source {
             }
             .await;
             let cleanup = async {
-                let job = source
-                    .start_job(&s, &bearer, cleanup_call, &cleanup_args)
-                    .await?;
                 let receipt = source
-                    .wait(&s, &caller, &job, Duration::from_secs(60))
+                    .run_job(&s, &bearer, &caller, cleanup_call, &cleanup_args)
                     .await?;
                 if receipt.exit_code != Some(0) || receipt.stopped || receipt.timed_out {
                     return Err(Error::unavailable(
@@ -225,13 +219,14 @@ impl Source {
         ))
     }
 
-    async fn start_job(
+    async fn run_job(
         &self,
         s: &Service,
         bearer: &str,
+        caller: &Value,
         call: Value,
         args: &Value,
-    ) -> Result<String> {
+    ) -> Result<Receipt> {
         let job = held::CALL_ID
             .scope(
                 call,
@@ -240,16 +235,7 @@ impl Source {
             .await?;
         let job = text(&job, "jobId");
         uuid(job)?;
-        Ok(job.to_owned())
-    }
 
-    async fn wait(
-        &self,
-        s: &Service,
-        caller: &Value,
-        job: &str,
-        timeout: Duration,
-    ) -> Result<Receipt> {
         let operation = async {
             loop {
                 match held::observe_job_status(s, caller, &self.attempt, job).await? {
@@ -271,7 +257,7 @@ impl Source {
                 }
             }
         };
-        tokio::time::timeout(timeout, operation)
+        tokio::time::timeout(Duration::from_secs(60), operation)
             .await
             .map_err(|_| {
                 Error::gateway_timeout(

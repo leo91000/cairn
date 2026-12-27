@@ -167,10 +167,7 @@ async fn instance(
     } else {
         Scope::Instance(Box::new(connection))
     };
-    let scope = match authority {
-        Some(authority) => Scope::Managed(Box::new(scope), authority),
-        None => scope,
-    };
+    let scope = scope.with_management(authority);
     Ok(Read { package, scope })
 }
 
@@ -416,15 +413,12 @@ mod tests {
             }
             drop(held);
 
-            let result = access.await;
-            assert!(
-                result.is_err(),
-                "OAuth must refuse the revoked named-agent authority after waiting (package={revoke_package})"
-            );
-            assert_eq!(
-                result.unwrap_err().status,
-                if revoke_package { 409 } else { 403 }
-            );
+            let Err(error) = access.await else {
+                panic!(
+                    "OAuth must refuse the revoked named-agent authority after waiting (package={revoke_package})"
+                );
+            };
+            assert_eq!(error.status, if revoke_package { 409 } else { 403 });
             f.s.shutdown.cancel();
         }
     }

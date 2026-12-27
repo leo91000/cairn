@@ -8,7 +8,7 @@
 //! of the chain it belongs to, which only Cairn records.
 use super::conversations::{MAX_CHAIN_DEPTH, values};
 use super::*;
-use crate::{run_status::RunStatus, validation::text};
+use crate::{rules::creator, run_status::RunStatus, validation::text};
 use cairn_contracts::CairnHookKind;
 
 /// About how often a working turn reports a short step.
@@ -186,11 +186,7 @@ fn reply(db: &Db<'_>, run: &str, started: i64, end: i64) -> Result<Json> {
     let mut text = text.unwrap_or_default();
     let truncated = text.len() > MAX_REPLY_BYTES;
     if truncated {
-        let mut cut = MAX_REPLY_BYTES;
-        while !text.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        text.truncate(cut);
+        text.truncate(text.floor_char_boundary(MAX_REPLY_BYTES));
     }
     let deliverables = db
         .0
@@ -705,11 +701,7 @@ fn fanout(
         };
         // A rule receives the hooks of its creator's keys while they keep access to
         // the conversation's agent.
-        let creator = super::super::validation::Creator {
-            account: row.creator_account_id.clone(),
-            owner: row.creator_owner,
-        };
-        if !creator.uses_agent(db, &bound.agent)? {
+        if !creator(&row).uses_agent(db, &bound.agent)? {
             continue;
         }
         if oversized {
@@ -730,18 +722,17 @@ fn fanout(
     Ok(delivered.then_some(event))
 }
 
-fn apply(db: &Db<'_>, chat: &str, at: i64) -> Result<bool> {
+fn apply(db: &Db<'_>, chat: &str, at: i64) -> Result<()> {
     let Some(Advanced {
         cursor,
         mut watch,
         emissions,
     }) = advance(db, chat, at)?
     else {
-        return Ok(false);
+        return Ok(());
     };
     let bound = required(load(db, chat)?, "Bound conversation not found")?;
     let remembered = values(db, chat)?;
-    let mut delivered = false;
     for Emission {
         hook,
         fields,
@@ -767,20 +758,19 @@ fn apply(db: &Db<'_>, chat: &str, at: i64) -> Result<bool> {
             )?;
         }
         if hook == CairnHookKind::Progress {
-            watch.progress_event.clone_from(&event);
+            watch.progress_event = event;
         }
-        delivered |= event.is_some();
     }
     db.0.execute(
         "UPDATE hook_rule_conversations SET cursor=?2,watch=?3 WHERE chat_id=?1",
         params![chat, cursor, serde_json::to_string(&watch)?],
     )?;
-    Ok(delivered)
+    Ok(())
 }
 
 /// Follows every bound conversation with something new, and emits its hooks. Reads
 /// first, so that an idle installation never takes the writer.
-pub(super) async fn observe(s: &Service) -> Result<bool> {
+pub(super) async fn observe(s: &Service) -> Result<()> {
     let at = now();
     let candidates = s
         .store
@@ -810,7 +800,6 @@ pub(super) async fn observe(s: &Service) -> Result<bool> {
             Ok(due)
         })
         .await?;
-    let mut delivered = false;
     for chat in candidates {
         let applied = s
             .store
@@ -819,12 +808,9 @@ pub(super) async fn observe(s: &Service) -> Result<bool> {
                 move |db| apply(db, &chat, now())
             })
             .await;
-        match applied {
-            Ok(applied) => delivered |= applied,
-            Err(error) => {
-                tracing::warn!(chat = %chat, error = %error, "Cairn hooks could not be emitted");
-            }
+        if let Err(error) = applied {
+            tracing::warn!(chat = %chat, error = %error, "Cairn hooks could not be emitted");
         }
     }
-    Ok(delivered)
+    Ok(())
 }

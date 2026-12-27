@@ -41,15 +41,17 @@ internal class FilAttentionCases(private val compose: ComposeContentTestRule) {
         compose.setContent { CairnTheme { FilAvatar(item, 28.dp) } }
         compose.mainClock.advanceTimeByFrame()
         compose.onNodeWithContentDescription(item.statusLabel).assertIsDisplayed()
-        val first = workingPixels()
+        val avatar = compose.onNodeWithTag("chat-working-avatar", useUnmergedTree = true)
+        val first = pixels(avatar)
         compose.mainClock.advanceTimeBy(256)
-        assertFalse("The working comet must visibly turn", first.contentEquals(workingPixels()))
+        assertFalse("The working comet must visibly turn", first.contentEquals(pixels(avatar)))
 
         compose.runOnIdle { item = item.copy(working = false, statusLabel = "En attente") }
         compose.mainClock.advanceTimeByFrame()
-        val queued = markPixels()
+        val mark = compose.onNodeWithTag("fil-mark")
+        val queued = pixels(mark)
         compose.mainClock.advanceTimeBy(256)
-        assertTrue("Queued work must stay still", queued.contentEquals(markPixels()))
+        assertTrue("Queued work must stay still", queued.contentEquals(pixels(mark)))
 
         compose.mainClock.autoAdvance = true
         compose.runOnIdle {
@@ -140,19 +142,8 @@ internal class FilAttentionCases(private val compose: ComposeContentTestRule) {
         }
     }
 
-    private fun workingPixels(): IntArray {
-        val bitmap =
-            compose
-                .onNodeWithTag("chat-working-avatar", useUnmergedTree = true)
-                .captureToImage()
-                .asAndroidBitmap()
-        return IntArray(bitmap.width * bitmap.height).also {
-            bitmap.getPixels(it, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
-        }
-    }
-
-    private fun markPixels(): IntArray {
-        val bitmap = compose.onNodeWithTag("fil-mark").captureToImage().asAndroidBitmap()
+    private fun pixels(node: SemanticsNodeInteraction): IntArray {
+        val bitmap = node.captureToImage().asAndroidBitmap()
         return IntArray(bitmap.width * bitmap.height).also {
             bitmap.getPixels(it, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
         }

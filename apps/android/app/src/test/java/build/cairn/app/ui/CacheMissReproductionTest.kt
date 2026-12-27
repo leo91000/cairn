@@ -11,6 +11,7 @@ import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.test.core.app.ApplicationProvider
 import build.cairn.app.data.*
+import build.cairn.app.initializeSynchronousWorkManager
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -44,12 +45,7 @@ class CacheMissReproductionTest {
 
     private fun reopen(large: Boolean, paged: Boolean = false) {
         val app = ApplicationProvider.getApplicationContext<Application>()
-        androidx.work.testing.WorkManagerTestInitHelper.initializeTestWorkManager(
-            app,
-            androidx.work.Configuration.Builder()
-                .setExecutor(androidx.work.testing.SynchronousExecutor())
-                .build(),
-        )
+        initializeSynchronousWorkManager(app)
         try {
             MockWebServer().use { server ->
                 val requests = CopyOnWriteArrayList<String>()
@@ -183,33 +179,17 @@ class CacheMissReproductionTest {
                                     .setHeader("Content-Type", "application/json")
                                     .setBody(
                                         wireJson.encodeToString(
-                                            withTimeline((1..20).map(::message)).let {
-                                                (events, cards) ->
-                                                HistoryPage(
-                                                    entries = cards,
-                                                    events = events,
-                                                    history = "v2:fixture:1",
-                                                    oldest = 1,
-                                                    hasOlder = false,
-                                                )
-                                            }
+                                            timelinePage(
+                                                events = (1..20).map(::message),
+                                                history = "v2:fixture:1",
+                                                oldest = 1,
+                                                hasOlder = false,
+                                            )
                                         )
                                     )
                             }
-                            val body =
-                                when (request.path?.substringBefore('?')) {
-                                    "/api/installations" -> beaconInstallationsFixture()
-                                    "/api/account/session" -> beaconAccountFixture("fixture")
-                                    "/api/installations/fixture/api/projects" ->
-                                        """{"projects":[]}"""
-                                    "/api/installations/fixture/api/agents" -> """{"agents":[]}"""
-                                    "/api/installations/fixture/api/skills" -> "[]"
-                                    "/api/installations/fixture/api/mcps" -> """{"mcps":[]}"""
-                                    else -> "{}"
-                                }
-                            return MockResponse()
-                                .setHeader("Content-Type", "application/json")
-                                .setBody(body)
+
+                            return historyFallbackResponse(request.path?.substringBefore('?'))
                         }
                     }
                 server.start()

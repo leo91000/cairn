@@ -7,8 +7,6 @@ import android.os.Bundle
 import androidx.compose.runtime.MutableState
 import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ApplicationProvider
-import androidx.work.Configuration
-import androidx.work.testing.SynchronousExecutor
 import androidx.work.testing.WorkManagerTestInitHelper
 import build.cairn.app.data.CairnViewModel
 import build.cairn.app.system.SharedContent
@@ -30,10 +28,7 @@ import org.robolectric.annotation.Config
 class MainActivityShareTest {
     @Before
     fun initializeWork() {
-        WorkManagerTestInitHelper.initializeTestWorkManager(
-            ApplicationProvider.getApplicationContext<Application>(),
-            Configuration.Builder().setExecutor(SynchronousExecutor()).build(),
-        )
+        initializeSynchronousWorkManager(ApplicationProvider.getApplicationContext<Application>())
     }
 
     @After
@@ -144,6 +139,32 @@ class MainActivityShareTest {
             val reopened = Robolectric.buildActivity(MainActivity::class.java, history).setup()
             assertEquals("", reopened.get().pending("targetChat"))
             assertNull(reopened.get().pending("shared"))
+            reopened.pause().stop().destroy()
+        }
+    }
+
+    @Test
+    fun `consumed notification targets stay cleared on restore but a fresh tap still works`() {
+        val chat = "11111111-1111-4111-8111-111111111111"
+        val openChat = Intent("build.cairn.app.OPEN_CHAT").putExtra("chat", chat)
+        val openInstallation = Intent("build.cairn.app.OPEN_INSTALLATION")
+        for ((launch, target) in listOf(openChat to chat, openInstallation to "@installation")) {
+            val first = Robolectric.buildActivity(MainActivity::class.java, launch).setup()
+            assertEquals(target, first.get().pending("targetChat"))
+            first.get().state<String>("targetChat").value = ""
+            val saved = Bundle()
+            first.saveInstanceState(saved)
+            first.pause().stop().destroy()
+
+            val restored = Robolectric.buildActivity(MainActivity::class.java, launch).setup(saved)
+            assertEquals("", restored.get().pending("targetChat"))
+            restored.newIntent(Intent(launch))
+            assertEquals(target, restored.get().pending("targetChat"))
+            restored.pause().stop().destroy()
+
+            val history = Intent(launch).addFlags(Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY)
+            val reopened = Robolectric.buildActivity(MainActivity::class.java, history).setup()
+            assertEquals("", reopened.get().pending("targetChat"))
             reopened.pause().stop().destroy()
         }
     }

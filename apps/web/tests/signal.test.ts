@@ -1,4 +1,3 @@
-import type { ChatView } from '../../../packages/contracts/chats'
 import type { ChatEvent, ConversationExecution } from '../../../packages/contracts/contracts'
 import { describe, expect, it } from 'vitest'
 import { exclusiveSuspensionLabel } from '../src/run-status'
@@ -17,37 +16,8 @@ import {
   workingStep,
 } from '../src/signal'
 import { liveElapsed, shortAge } from '../src/time'
+import { chat } from './chat-fixture'
 import { fixtureEntries } from './timeline-fixture'
-
-function chat(id: string, values: Partial<ChatView> = {}): ChatView {
-  return {
-    questions: [],
-    execution: null,
-    messages: [],
-    slug: '',
-    revision: '',
-    lifecycle: 'active',
-    personParticipated: false,
-    unread: false,
-    environmentExpired: false,
-
-    id,
-    title: id,
-    agentId: 'main',
-    projectId: null,
-    paused: false,
-    createdAt: 1,
-    updatedAt: 1,
-    pendingQuestions: 0,
-    pendingSideQuestions: 0,
-    canAskSideQuestion: false,
-    sideQuestions: [],
-    agentName: 'Cairn',
-    projectName: null,
-    status: 'idle',
-    ...values,
-  }
-}
 
 it('narrows the Fil to one project and counts what each project has to follow', () => {
   const fil = filOf([

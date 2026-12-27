@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { ConversationExecution } from '../../../../packages/contracts/contracts'
-import { computed } from 'vue'
+import { computed, ref, watchEffect } from 'vue'
 import Modal from './Modal.vue'
 
 const props = defineProps<{
@@ -13,11 +13,21 @@ function formatTimestamp(ms: number | null | undefined) {
   return ms ? new Date(ms).toLocaleString() : '—'
 }
 
+const now = ref(Date.now())
+watchEffect((onCleanup) => {
+  if (!props.execution.startedAt || props.execution.finishedAt != null)
+    return
+
+  now.value = Date.now()
+  const timer = setInterval(() => now.value = Date.now(), 1000)
+  onCleanup(() => clearInterval(timer))
+})
+
 const duration = computed(() => {
   const { startedAt, finishedAt } = props.execution
   if (!startedAt)
     return '—'
-  const totalSeconds = Math.max(0, Math.round(((finishedAt ?? Date.now()) - startedAt) / 1000))
+  const totalSeconds = Math.max(0, Math.round(((finishedAt ?? now.value) - startedAt) / 1000))
   const hours = Math.floor(totalSeconds / 3600)
   const minutes = Math.floor((totalSeconds % 3600) / 60)
   const seconds = totalSeconds % 60

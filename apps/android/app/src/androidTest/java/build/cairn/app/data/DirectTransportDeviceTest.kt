@@ -74,6 +74,16 @@ class DirectTransportDeviceTest {
 
                 override fun write(origin: String, cookie: String?) {}
             }
+        fun Response.withGrantExpiry(expiry: () -> Long): Response {
+            val grant = wireJson.parseToJsonElement(body.string()).jsonObject
+            val signed = grant.getValue("grant").jsonObject
+            val claims = signed.getValue("claims").jsonObject
+            val updatedClaims = JsonObject(claims + ("expires_at" to JsonPrimitive(expiry())))
+            val updatedSigned = JsonObject(signed + ("claims" to updatedClaims))
+            val updated = JsonObject(grant + ("grant" to updatedSigned))
+            return newBuilder().body(updated.toString().toResponseBody(body.contentType())).build()
+        }
+
         // Observe control acknowledgement without retaining SDP, IDs, headers or credentials.
         val control = ConcurrentLinkedQueue<String>()
         val initialExpiry = AtomicLong()
@@ -147,31 +157,9 @@ class DirectTransportDeviceTest {
                     if (
                         scenario == "same-lan" && path.endsWith("/renew") && response.isSuccessful
                     ) {
-                        // Model a session-capped renewal through the HTTP seam. The actual
-                        // installation
-                        // still validates the real signed renewal; only this client's scheduling
-                        // input is capped.
-                        val grant = wireJson.parseToJsonElement(response.body.string()).jsonObject
-                        val signed = grant["grant"]!!.jsonObject
-                        val claims = signed["claims"]!!.jsonObject
-                        val capped =
-                            JsonObject(
-                                grant +
-                                    ("grant" to
-                                        JsonObject(
-                                            signed +
-                                                ("claims" to
-                                                    JsonObject(
-                                                        claims +
-                                                            ("expires_at" to
-                                                                JsonPrimitive(initialExpiry.get()))
-                                                    ))
-                                        ))
-                            )
-                        response
-                            .newBuilder()
-                            .body(capped.toString().toResponseBody(response.body.contentType()))
-                            .build()
+                        // The installation still validates the real signed renewal. Cap only
+                        // this client's scheduling input to model a session-capped renewal.
+                        response.withGrantExpiry { initialExpiry.get() }
                     } else response
                 }
                 .build()
@@ -392,35 +380,7 @@ class DirectTransportDeviceTest {
                             // beyond the former 10 s fixture precondition before testing
                             // the unavailable renewal.
                             Thread.sleep(12000)
-                            val grant =
-                                wireJson.parseToJsonElement(response.body.string()).jsonObject
-                            val signed = grant["grant"]!!.jsonObject
-                            val claims = signed["claims"]!!.jsonObject
-                            val scheduling =
-                                JsonObject(
-                                    grant +
-                                        ("grant" to
-                                            JsonObject(
-                                                signed +
-                                                    ("claims" to
-                                                        JsonObject(
-                                                            claims +
-                                                                ("expires_at" to
-                                                                    JsonPrimitive(
-                                                                        System.currentTimeMillis() /
-                                                                            1000 + 40
-                                                                    ))
-                                                        ))
-                                            ))
-                                )
-                            response
-                                .newBuilder()
-                                .body(
-                                    scheduling
-                                        .toString()
-                                        .toResponseBody(response.body.contentType())
-                                )
-                                .build()
+                            response.withGrantExpiry { System.currentTimeMillis() / 1000 + 40 }
                         } else if (path.endsWith("/renew") && response.isSuccessful) {
                             // Capture the first real response boundary, before the client
                             // can react. A later reply must never move this baseline.
@@ -665,98 +625,96 @@ class DirectTransportDeviceTest {
                     read()
                     assertEquals("relay", api.transport.route.value)
                 }
-                assertTrue(control.contains("authorize:200"))
-                assertTrue(control.contains("signal:204"))
                 assertEquals(0, directReads)
             } else {
                 awaitDirect()
                 if (scenario == "same-lan") assertTrue(refusedCandidates.get() > 0)
                 primaryRoute = api.transport.route.value
-                assertTrue(control.contains("authorize:200"))
-                assertTrue(control.contains("signal:204"))
+            }
+            assertTrue(control.contains("authorize:200"))
+            assertTrue(control.contains("signal:204"))
 
-                if (scenario == "network-change") {
-                    val manager = context.getSystemService(ConnectivityManager::class.java)
-                    shell("svc data enable")
-                    for ((command, target) in
-                        listOf(
-                            "svc wifi disable" to NetworkCapabilities.TRANSPORT_CELLULAR,
-                            "svc wifi enable" to NetworkCapabilities.TRANSPORT_WIFI,
-                        )) {
-                        val previous = manager.activeNetwork
-                        assertNotNull(previous)
-                        val fallback = CompletableDeferred<Unit>()
-                        val observer =
-                            launch(Dispatchers.Default) {
-                                api.transport.route.collect {
-                                    if (it == "relay") fallback.complete(Unit)
-                                }
+            if (scenario == "network-change") {
+                val manager = context.getSystemService(ConnectivityManager::class.java)
+                shell("svc data enable")
+                for ((command, target) in
+                    listOf(
+                        "svc wifi disable" to NetworkCapabilities.TRANSPORT_CELLULAR,
+                        "svc wifi enable" to NetworkCapabilities.TRANSPORT_WIFI,
+                    )) {
+                    val previous = manager.activeNetwork
+                    assertNotNull(previous)
+                    val fallback = CompletableDeferred<Unit>()
+                    val observer =
+                        launch(Dispatchers.Default) {
+                            api.transport.route.collect {
+                                if (it == "relay") fallback.complete(Unit)
                             }
-                        val authorizations = control.count { it == "authorize:200" }
-                        try {
-                            shell(command)
-                            duringPhase("network transition", 15000) {
-                                while (
-                                    manager.activeNetwork == previous ||
-                                        manager
-                                            .getNetworkCapabilities(manager.activeNetwork)
-                                            ?.hasTransport(target) != true
-                                ) delay(100)
-                                fallback.await()
-                            }
-                            awaitDirect()
-                            assertTrue(control.count { it == "authorize:200" } > authorizations)
-                            networkChanges++
-                        } finally {
-                            observer.cancelAndJoin()
                         }
-                    }
-                    assertEquals(2, networkChanges)
-                }
-
-                if (scenario == "same-lan") {
                     val authorizations = control.count { it == "authorize:200" }
-                    val inFlight =
-                        List(8) {
-                            async(Dispatchers.IO) {
-                                repeat(8) { assertEquals("[]", api.request("GET", "/chats")) }
-                            }
+                    try {
+                        shell(command)
+                        duringPhase("network transition", 15000) {
+                            while (
+                                manager.activeNetwork == previous ||
+                                    manager
+                                        .getNetworkCapabilities(manager.activeNetwork)
+                                        ?.hasTransport(target) != true
+                            ) delay(100)
+                            fallback.await()
                         }
-                    instrumentation.runOnMainSync { assertTrue(activity.moveTaskToBack(true)) }
-                    duringPhase("background transport stop", 5000) {
-                        while (api.transport.route.value != "relay") delay(100)
+                        awaitDirect()
+                        assertTrue(control.count { it == "authorize:200" } > authorizations)
+                        networkChanges++
+                    } finally {
+                        observer.cancelAndJoin()
                     }
-                    delay(500)
-                    val stoppedControlCount = control.size
-                    delay(2000)
-                    assertEquals(
-                        "No signaling while the app is stopped",
-                        stoppedControlCount,
-                        control.size,
-                    )
-                    inFlight.awaitAll()
-                    backgroundStopped = true
-                    instrumentation.runOnMainSync {
-                        activity.startActivity(
-                            Intent(activity, activity.javaClass)
-                                .addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
-                        )
-                    }
-                    awaitDirect()
-                    assertTrue(control.count { it == "authorize:200" } > authorizations)
-
-                    exerciseForegroundBackoff()
-
-                    exerciseUnavailableRenewal()
-
-                    exerciseSuspendedControl()
-
-                    exerciseLargeRequest()
-
-                    exerciseSelectedInstallation()
-
-                    exerciseRenewalAndRevocation()
                 }
+                assertEquals(2, networkChanges)
+            }
+
+            if (scenario == "same-lan") {
+                val authorizations = control.count { it == "authorize:200" }
+                val inFlight =
+                    List(8) {
+                        async(Dispatchers.IO) {
+                            repeat(8) { assertEquals("[]", api.request("GET", "/chats")) }
+                        }
+                    }
+                instrumentation.runOnMainSync { assertTrue(activity.moveTaskToBack(true)) }
+                duringPhase("background transport stop", 5000) {
+                    while (api.transport.route.value != "relay") delay(100)
+                }
+                delay(500)
+                val stoppedControlCount = control.size
+                delay(2000)
+                assertEquals(
+                    "No signaling while the app is stopped",
+                    stoppedControlCount,
+                    control.size,
+                )
+                inFlight.awaitAll()
+                backgroundStopped = true
+                instrumentation.runOnMainSync {
+                    activity.startActivity(
+                        Intent(activity, activity.javaClass)
+                            .addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+                    )
+                }
+                awaitDirect()
+                assertTrue(control.count { it == "authorize:200" } > authorizations)
+
+                exerciseForegroundBackoff()
+
+                exerciseUnavailableRenewal()
+
+                exerciseSuspendedControl()
+
+                exerciseLargeRequest()
+
+                exerciseSelectedInstallation()
+
+                exerciseRenewalAndRevocation()
             }
             File(context.filesDir, "direct-evidence.json")
                 .writeText(

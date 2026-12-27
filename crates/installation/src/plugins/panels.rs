@@ -13,8 +13,7 @@ use cairn_plugin_api::{validate_action_result, validate_view};
 use serde_json::{Value, json};
 
 fn action_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 40
+    name.len() <= 40
         && name.starts_with(|c: char| c.is_ascii_lowercase())
         && name
             .bytes()
@@ -44,11 +43,7 @@ pub(crate) async fn view_managed(
     }
     let webhook =
         super::provider_webhooks::dashboard(s, &connection, owner && management.is_none()).await?;
-    let scope = Scope::Instance(Box::new(connection));
-    let scope = match management {
-        Some(authority) => Scope::Managed(Box::new(scope), authority),
-        None => scope,
-    };
+    let scope = Scope::Instance(Box::new(connection)).with_management(management);
     let payload = json!({ "instance": scope.instances()[0] });
     let mut view = scope::invoke(s, &package, "view", payload, &scope).await?;
     if let (Some(nodes), Some(webhook)) = (view.as_array_mut(), webhook) {
@@ -85,7 +80,7 @@ pub(crate) async fn action_managed(
     }
     let payload = input.payload.clone().unwrap_or(Value::Null);
     let values = serde_json::to_value(&input.values)?;
-    if !fits(&payload, 4096) || !values.is_object() || !fits(&values, 16_384) {
+    if !fits(&payload, 4096) || !fits(&values, 16_384) {
         return Err(Error::bad("The action input is too large or invalid."));
     }
     if let Some(mut result) = super::provider_webhooks::action(
@@ -105,11 +100,7 @@ pub(crate) async fn action_managed(
         validate_action_result(&result).map_err(Error::bad_gateway)?;
         return Ok(result);
     }
-    let scope = Scope::Instance(Box::new(connection));
-    let scope = match management {
-        Some(authority) => Scope::Managed(Box::new(scope), authority),
-        None => scope,
-    };
+    let scope = Scope::Instance(Box::new(connection)).with_management(management);
     let event = json!({
         "action": name,
         "payload": payload,
@@ -137,13 +128,20 @@ pub(crate) async fn test_managed(
     if !package.manifest.instance_test {
         return Err(Error::not_found("This plugin has no connection test."));
     }
-    let scope = Scope::Instance(Box::new(connection));
-    let scope = match management {
-        Some(authority) => Scope::Managed(Box::new(scope), authority),
-        None => scope,
-    };
+    let scope = Scope::Instance(Box::new(connection)).with_management(management);
     let payload = json!({ "instance": scope.instances()[0] });
     let result = scope::invoke(s, &package, "test", payload, &scope).await?;
+    test_message(&result)
+}
+
+fn test_message(result: &Value) -> Result<String> {
+    // The worker returns null for a missing handler.
+    if result.is_null() {
+        return Err(Error::bad_gateway(
+            "The plugin returned no connection test result.",
+        ));
+    }
+
     let message = result["message"]
         .as_str()
         .map(|message| message.chars().take(300).collect::<String>())
@@ -156,4 +154,17 @@ pub(crate) async fn test_managed(
         }));
     }
     Ok(message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_test_result_is_not_success() {
+        assert_eq!(test_message(&Value::Null).unwrap_err().status, 502);
+        assert_eq!(test_message(&json!({ "message": "OK" })).unwrap(), "OK");
+        let failure = test_message(&json!({ "ok": false, "message": "Failed" })).unwrap_err();
+        assert_eq!(failure.message, "Failed");
+    }
 }

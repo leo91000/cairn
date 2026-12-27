@@ -32,24 +32,17 @@ class NativeNotificationReceiver(
     suspend fun receive(data: Map<String, String>): Boolean {
         val account = data["accountId"] ?: return false
         val installationId = data["installationId"] ?: return false
-        val rule =
-            data["ruleId"]?.takeIf {
-                runCatching { UUID.fromString(it).toString() == it }.getOrDefault(false)
-            }
+        val rule = data["ruleId"]?.takeIf(::isCanonicalUuid)
         if (data.containsKey("ruleId") && rule == null) return false
         val chat = data["chatId"].orEmpty()
         if (
-            (listOf(account, installationId) + if (rule == null) listOf(chat) else emptyList())
-                .any {
-                    runCatching { UUID.fromString(it).toString() == it }.getOrDefault(false).not()
-                }
+            !isCanonicalUuid(account) ||
+                !isCanonicalUuid(installationId) ||
+                (rule == null && !isCanonicalUuid(chat))
         )
             return false
         val question = data["questionId"]?.takeIf { Regex("[a-f0-9]{64}").matches(it) }
-        val alert =
-            (data["alertId"] ?: data["turnId"])?.takeIf {
-                runCatching { UUID.fromString(it).toString() == it }.getOrDefault(false)
-            }
+        val alert = (data["alertId"] ?: data["turnId"])?.takeIf(::isCanonicalUuid)
         if ((question == null) == (alert == null) || (rule != null && alert == null)) return false
         val turn = data["turn"]?.let { value -> TurnEnd.entries.find { it.value == value } }
         if (data.containsKey("turn") != data.containsKey("turnId")) return false
@@ -111,7 +104,10 @@ class NativeNotificationReceiver(
         val notifier = ChatNotifier(context, address)
         if (question != null) {
             // Answered or withdrawn while the push was on its way.
-            if (detail != null && detail.questions.none { it.id == question && it.pending })
+            if (
+                detail != null &&
+                    detail.questions.none { it.id == question && it.status == "pending" }
+            )
                 return false
             return notifier.question(question, detail)
         }
@@ -178,5 +174,6 @@ class NativeNotificationReceiver(
     }
 }
 
-private val ChatQuestion.pending
-    get() = status == "pending"
+private fun isCanonicalUuid(value: String): Boolean {
+    return runCatching { UUID.fromString(value).toString() == value }.getOrDefault(false)
+}

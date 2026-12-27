@@ -11,15 +11,14 @@ fn response() -> ApiResponse {
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn an_expired_request_deadline_wins_over_a_closed_response_channel() {
+async fn assert_expired_deadline_wins(finish: impl FnOnce(oneshot::Sender<ApiResponse>)) {
     let (reply, receiver) = oneshot::channel();
     let waiting = installation_response(receiver);
     tokio::pin!(waiting);
     assert!(futures_util::poll!(&mut waiting).is_pending());
 
     tokio::time::advance(REQUEST_TIMEOUT).await;
-    drop(reply);
+    finish(reply);
 
     assert_eq!(
         waiting.await.err().unwrap().into_response().status(),
@@ -28,19 +27,13 @@ async fn an_expired_request_deadline_wins_over_a_closed_response_channel() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_expired_request_deadline_wins_over_a_closed_response_channel() {
+    assert_expired_deadline_wins(drop).await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_expired_request_deadline_wins_over_a_ready_response() {
-    let (reply, receiver) = oneshot::channel();
-    let waiting = installation_response(receiver);
-    tokio::pin!(waiting);
-    assert!(futures_util::poll!(&mut waiting).is_pending());
-
-    tokio::time::advance(REQUEST_TIMEOUT).await;
-    assert!(reply.send(response()).is_ok());
-
-    assert_eq!(
-        waiting.await.err().unwrap().into_response().status(),
-        StatusCode::GATEWAY_TIMEOUT
-    );
+    assert_expired_deadline_wins(|reply| assert!(reply.send(response()).is_ok())).await;
 }
 
 #[tokio::test(start_paused = true)]

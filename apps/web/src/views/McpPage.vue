@@ -85,6 +85,7 @@ import {
   fixLabel,
   fixSection,
   groupTools,
+  healthLabels,
   isSlackMcpEndpoint,
   MAX_PICKED_TOOLS,
   oauthSettingsRequired,
@@ -346,14 +347,6 @@ watch([connection, dirty], ([item]) => {
 
 const health = computed<ConnectionHealth>(() => connection.value ? connectionHealth(connection.value) : 'untested')
 const fix = computed(() => connection.value ? connectionFix(connection.value) : null)
-const healthLabels: Record<ConnectionHealth, string> = {
-  'error': 'Connection error',
-  'sign-in': 'Sign in required',
-  'credentials': 'Credentials required',
-  'untested': 'Not tested',
-  'connected': 'Connected',
-  'off': 'Off',
-}
 const healthTones: Record<ConnectionHealth, string> = {
   'error': 'bg-coral-soft text-danger',
   'sign-in': 'bg-warning-surface text-warning',
@@ -398,7 +391,15 @@ const groups = computed(() => {
   const visible = new Set(shownTools.value.map(tool => tool.name))
   return catalogueGroups.value.map((group) => {
     const tools = group.tools.filter(tool => visible.has(tool.name))
-    return { ...group, tools, filtered: tools.length !== group.tools.length }
+    const names = tools.map(tool => tool.name)
+    const enabled = names.filter(name => toolEnabled(draft.value, name)).length
+    return {
+      ...group,
+      tools,
+      names,
+      enabled,
+      filtered: tools.length !== group.tools.length,
+    }
   }).filter(group => group.tools.length)
 })
 
@@ -444,11 +445,6 @@ function setTools(names: string[], on: boolean) {
 
   // Catalogue order first, so turning a tool off and on again is no change.
   draft.value.enabledTools = [...catalogue.filter(name => picked.has(name)), ...[...picked].filter(name => !catalogue.includes(name))]
-}
-
-function groupState(names: string[]) {
-  const on = names.filter(name => toolEnabled(draft.value, name)).length
-  return { checked: on === names.length, indeterminate: on > 0 && on < names.length }
 }
 
 // Saving
@@ -1066,7 +1062,6 @@ const accountState = computed(() => {
               <UiHelp v-if="sectionHelp" :about="titles[section]" :text="sectionHelp" />
             </div>
 
-            <!-- Server -->
             <template v-if="section === 'server'">
               <label>Name<input :value="draft.name" required @input="draft.name = editedMcpName($event)"></label>
               <UiSegments
@@ -1173,7 +1168,6 @@ const accountState = computed(() => {
               </p>
             </template>
 
-            <!-- Sign-in -->
             <template v-else-if="section === 'sign-in'">
               <p v-if="endpointChanged" class="text-xs text-warning">
                 {{ endpointNotice }}
@@ -1271,7 +1265,6 @@ const accountState = computed(() => {
               </div>
             </template>
 
-            <!-- Tools -->
             <template v-else-if="section === 'tools'">
               <div class="grid grid-cols-[repeat(auto-fit,minmax(min(100%,200px),1fr))] gap-2.5" role="radiogroup" aria-label="Tool access">
                 <button
@@ -1361,16 +1354,16 @@ const accountState = computed(() => {
                   <summary v-if="showToolGroups" class="flex cursor-pointer list-none items-center gap-3 bg-inset px-4 py-2.5 text-[13px] font-bold [&::-webkit-details-marker]:hidden">
                     <input
                       type="checkbox"
-                      :checked="groupState(group.tools.map(tool => tool.name)).checked"
-                      :indeterminate="groupState(group.tools.map(tool => tool.name)).indeterminate"
+                      :checked="group.enabled === group.names.length"
+                      :indeterminate="group.enabled > 0 && group.enabled < group.names.length"
                       :aria-label="group.filtered ? `All matching ${group.label} tools` : `All ${group.label} tools`"
                       :disabled="!canToggleTools"
                       class="size-4"
                       @click.stop
-                      @change="setTools(group.tools.map(tool => tool.name), ($event.target as HTMLInputElement).checked)"
+                      @change="setTools(group.names, ($event.target as HTMLInputElement).checked)"
                     >
                     {{ group.label }}
-                    <span class="text-xs font-medium text-muted">{{ group.tools.filter(tool => toolEnabled(draft, tool.name)).length }} of {{ group.tools.length }}</span>
+                    <span class="text-xs font-medium text-muted">{{ group.enabled }} of {{ group.tools.length }}</span>
                     <span v-if="group.filtered" class="text-xs font-medium text-muted">Matching tools</span>
                     <Icon :name="ChevronRight" :size="16" class="ml-auto text-subtle transition-transform [details[open]_&]:rotate-90" />
                   </summary>
@@ -1395,7 +1388,6 @@ const accountState = computed(() => {
               </div>
             </template>
 
-            <!-- Agents -->
             <template v-else-if="section === 'agents'">
               <p v-if="!connection.enabled || !draft.enabled" class="rounded-xl bg-hover px-5 py-3.5 text-sm text-muted">
                 Turned off: agents keep their selection but cannot call this MCP until it is available again.
@@ -1431,7 +1423,6 @@ const accountState = computed(() => {
               </p>
             </template>
 
-            <!-- Network -->
             <template v-else-if="section === 'network'">
               <div class="flex items-center justify-between gap-4 rounded-[18px] border border-line bg-surface px-5 py-4">
                 <span class="min-w-0">

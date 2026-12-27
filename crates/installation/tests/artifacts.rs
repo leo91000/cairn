@@ -8,8 +8,9 @@ use common::relay_fixture::router;
 use axum::{
     Json, Router,
     body::{Body, Bytes, to_bytes},
+    extract::State,
     http::{Request, StatusCode},
-    response::IntoResponse,
+    response::{IntoResponse, Response},
     routing::post,
 };
 use cairn_installation::{
@@ -25,7 +26,8 @@ use common::{Credentials, RelayContext, eventually, request, send};
 use serde_json::{Value, json};
 use std::{path::Path, sync::Arc, time::Duration};
 use tempfile::TempDir;
-use tokio::task::JoinHandle;
+use tokio::sync::Notify;
+use tokio_util::task::AbortOnDropHandle;
 
 /// A running task whose run can publish artifacts through its MCP grant.
 struct Fixture {
@@ -34,12 +36,19 @@ struct Fixture {
     run: String,
     token: String,
     /// The runner guest that serves exported files.
-    server: JoinHandle<()>,
+    server: AbortOnDropHandle<()>,
+    transfer: Arc<Transfer>,
+}
+
+#[derive(Default)]
+struct Transfer {
+    started: Notify,
+    release: Notify,
 }
 
 /// Serves the guest files the runner exports, keyed by their guest path.
-fn guest_exports() -> Router {
-    Router::new().fallback(post(|Json(value): Json<Value>| async move {
+fn guest_exports(transfer: Arc<Transfer>) -> Router {
+    async fn export(State(transfer): State<Arc<Transfer>>, Json(value): Json<Value>) -> Response {
         match text(&value, "path") {
             path if path.starts_with("/tmp/remote") => {
                 let length = match path {
@@ -120,19 +129,22 @@ fn guest_exports() -> Router {
                 ([("content-length", "100")], Body::from_stream(stream)).into_response()
             }
             "/tmp/slow.md" => {
-                let stream = futures_util::stream::once(async {
-                    tokio::time::sleep(Duration::from_millis(150)).await;
+                let stream = futures_util::stream::once(async move {
+                    transfer.started.notify_one();
+                    transfer.release.notified().await;
                     Ok::<_, std::io::Error>(Bytes::from_static(b"# Late file"))
                 });
                 ([("content-length", "11")], Body::from_stream(stream)).into_response()
             }
             _ => "# First revision\n".into_response(),
         }
-    }))
+    }
+
+    Router::new().fallback(post(export)).with_state(transfer)
 }
 
 /// Starts a conversation run and marks it running.
-async fn start_run(s: &Arc<Service>, _name: &str, prompt: &str) -> Value {
+async fn start_run(s: &Arc<Service>, prompt: &str) -> Value {
     let (_chat, run) = s
         .chat_run_fixture(MAIN_AGENT_ID, None, prompt)
         .await
@@ -156,7 +168,8 @@ impl Fixture {
     async fn new() -> Self {
         let root = TempDir::new().unwrap();
         common::managed_codex_home(&root.path().join("home"));
-        let (url, server) = common::serve_locally(guest_exports()).await;
+        let transfer = Arc::new(Transfer::default());
+        let (url, server) = common::serve_locally(guest_exports(transfer.clone())).await;
         let s = Service::new(Config {
             runner_url: url,
             ..common::config(root.path())
@@ -164,7 +177,7 @@ impl Fixture {
         .await
         .unwrap();
         common::relay_fixture::claimed(&s).await.unwrap();
-        let run = start_run(&s, "Artifacts", "Create a report").await;
+        let run = start_run(&s, "Create a report").await;
         let run_id = text(&run, "chatId").to_owned();
         common::set_checkpoint(&s.store, &run_id, json!({ "runnerId": id() })).await;
         let token = run_token(&s, &run).await;
@@ -173,7 +186,8 @@ impl Fixture {
             s,
             run: run_id,
             token,
-            server,
+            server: AbortOnDropHandle::new(server),
+            transfer,
         }
     }
 
@@ -220,7 +234,6 @@ async fn workspace_returns_copyable_media_references_for_the_published_version()
             assert!(file.get("inlineMarkdown").is_none());
         }
     }
-    f.server.abort();
 }
 
 #[tokio::test]
@@ -240,7 +253,6 @@ async fn publication_through_node_channel_survives_missing_content_length() {
         to_bytes(response.into_body(), 1024).await.unwrap(),
         "# First revision\n"
     );
-    f.server.abort();
 }
 
 #[tokio::test]
@@ -295,7 +307,6 @@ async fn node_artifact_size_validation_rejects_invalid_and_incomplete_exports() 
             assert_eq!(std::fs::read_dir(directory).unwrap().count(), 0, "{path}");
         }
     }
-    f.server.abort();
 }
 
 #[tokio::test]
@@ -317,7 +328,6 @@ async fn empty_node_artifact_is_published_without_http_length() {
             .unwrap()
             .is_empty()
     );
-    f.server.abort();
 }
 
 /// Downloads an artifact of `run` through the authenticated route handler.
@@ -389,7 +399,6 @@ async fn publication_preserves_legal_control_characters_and_utf8_byte_bounds() {
         assert_eq!(f.publish(&args).await.unwrap_err().status, 400);
     }
     assert_eq!(f.listed().await.len(), 3);
-    f.server.abort();
 }
 
 #[tokio::test]
@@ -496,7 +505,6 @@ async fn publication_checks_grants_and_downloads_require_authentication_and_corr
     );
     s.mcps.revoke_run(s, &f.run).await.unwrap();
     assert_eq!(f.publish(&args).await.unwrap_err().status, 401);
-    f.server.abort();
 }
 
 #[tokio::test]
@@ -630,7 +638,6 @@ async fn vector_images_are_never_rasterized_or_served_as_inline_documents() {
             .unwrap()
             .starts_with("attachment;")
     );
-    f.server.abort();
 }
 
 #[tokio::test]
@@ -642,8 +649,11 @@ async fn interrupted_transfers_and_revoked_in_flight_grants_do_not_publish_parti
     assert!(f.listed().await.is_empty());
     let slow = json!({ "path": "/tmp/slow.md", "title": "Report", "key": "report" });
     let revoke = async {
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::timeout(Duration::from_secs(5), f.transfer.started.notified())
+            .await
+            .expect("transfer did not start");
         s.mcps.revoke_run(s, &f.run).await.unwrap();
+        f.transfer.release.notify_one();
     };
     let (published, ()) = tokio::join!(f.publish(&slow), revoke);
     assert_eq!(published.unwrap_err().status, 401);
@@ -652,7 +662,6 @@ async fn interrupted_transfers_and_revoked_in_flight_grants_do_not_publish_parti
     if artifacts.is_dir() {
         assert_eq!(std::fs::read_dir(artifacts).unwrap().count(), 0);
     }
-    f.server.abort();
 }
 
 #[tokio::test]
@@ -678,7 +687,6 @@ async fn rejected_metadata_commit_removes_the_durable_unpublished_file() {
             .count(),
         0
     );
-    f.server.abort();
 }
 
 #[tokio::test]
@@ -728,7 +736,6 @@ async fn preview_is_prepared_asynchronously_or_reports_missing_optional_tools_wi
             .join(text(&artifact, "id"))
             .is_file()
     );
-    f.server.abort();
 }
 
 /// Makes `item` public through the owner route, which requires the trusted owner context.
@@ -845,7 +852,7 @@ async fn public_links_are_scoped_revocable_and_survive_restart_without_exposing_
             .is_err()
     );
     // A grant for another active run cannot change a known artifact ID.
-    let other_run = start_run(s, "Other", "Other task").await;
+    let other_run = start_run(s, "Other task").await;
     let other_token = run_token(s, &other_run).await;
     assert_eq!(
         sharing::for_agent(s, &other_token, &visibility(&item, "private"))
@@ -869,7 +876,6 @@ async fn public_links_are_scoped_revocable_and_survive_restart_without_exposing_
             .status,
         401
     );
-    f.server.abort();
 }
 
 #[tokio::test]
@@ -903,7 +909,6 @@ async fn agent_publication_is_explicit_per_version_and_idempotent() {
         .await
         .unwrap();
     assert_eq!(rpc["structuredContent"]["visibility"], "private");
-    f.server.abort();
 }
 
 async fn delete_files(
@@ -1023,7 +1028,6 @@ async fn owner_deletes_all_versions_originals_previews_and_public_links_but_keep
         StatusCode::CONFLICT
     );
     assert_eq!(f.listed().await.len(), 2);
-    f.server.abort();
 }
 
 #[tokio::test]
@@ -1067,12 +1071,10 @@ async fn deletion_reopens_both_publication_limits_and_accepts_a_full_selection()
         assert_eq!(all.status(), StatusCode::OK);
         assert!(f.listed().await.is_empty());
         assert_ne!(f.publish(&args).await.unwrap()["id"], published["id"]);
-        f.server.abort();
     }
 }
 
-#[tokio::test]
-async fn failed_file_cleanup_retries_without_republishing_or_waiting_for_orphan_expiry() {
+async fn published_report() -> (Fixture, Router, RelayContext, Value) {
     let f = Fixture::new().await;
     let app = router(f.s.clone()).await.unwrap();
     let owner = RelayContext::new(&common::relay_fixture::context(&f.s).await);
@@ -1084,6 +1086,12 @@ async fn failed_file_cleanup_retries_without_republishing_or_waiting_for_orphan_
         }))
         .await
         .unwrap();
+    (f, app, owner, file)
+}
+
+#[tokio::test]
+async fn failed_file_cleanup_retries_without_republishing_or_waiting_for_orphan_expiry() {
+    let (f, app, owner, file) = published_report().await;
     let dir = f.s.config.data_dir.join("artifacts");
     let preview = dir.join(format!("{}.jpg", text(&file, "id")));
     std::fs::create_dir(&preview).unwrap();
@@ -1105,24 +1113,13 @@ async fn failed_file_cleanup_retries_without_republishing_or_waiting_for_orphan_
             .unwrap()
             .is_empty()
     );
-    f.server.abort();
 }
 
 #[tokio::test]
 async fn owner_can_remove_files_after_native_execution_access_ends() {
     use common::{AgentFixture, run_fixture::RunFixture};
 
-    let f = Fixture::new().await;
-    let app = router(f.s.clone()).await.unwrap();
-    let owner = RelayContext::new(&common::relay_fixture::context(&f.s).await);
-    let file = f
-        .publish(&json!({
-            "path": "/tmp/report.md",
-            "key": "report",
-            "title": "Report",
-        }))
-        .await
-        .unwrap();
+    let (f, app, owner, file) = published_report().await;
 
     let native = json!({
         "backend": "native",
@@ -1144,5 +1141,4 @@ async fn owner_can_remove_files_after_native_execution_access_ends() {
     let response = delete_files(&app, &owner, &f.run, json!([file["id"]])).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert!(f.listed().await.is_empty());
-    f.server.abort();
 }

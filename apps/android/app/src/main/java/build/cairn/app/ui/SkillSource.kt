@@ -35,11 +35,11 @@ private const val DIFF_PREVIEW_LINES = 120
 internal fun SkillSourceSheet(
     vm: CairnViewModel,
     model: SkillWorkbenchModel,
-    draft: SkillDraft,
+    source: SkillSource,
+    hasChanges: Boolean,
     owner: Boolean,
     close: () -> Unit,
 ) {
-    val source = draft.base?.source ?: return
     val status = model.source
     var confirmUpdate by remember { mutableStateOf(false) }
     var confirmDetach by remember { mutableStateOf(false) }
@@ -146,14 +146,13 @@ internal fun SkillSourceSheet(
         }
     }
     if (confirmUpdate && status != null) {
-        val blocked = draft.changes().isNotEmpty()
         AlertDialog(
             onDismissRequest = { confirmUpdate = false },
             title = { Text("Mettre à jour depuis la source ?") },
             text = {
                 Text(
                     when {
-                        blocked -> "Enregistrez ou annulez d’abord vos modifications en cours."
+                        hasChanges -> "Enregistrez ou annulez d’abord vos modifications en cours."
                         source.modified ->
                             "Les fichiers du skill seront remplacés par ceux de la version ${shortVersion(status.latest.version)}. Les modifications faites dans Cairn seront perdues."
                         else ->
@@ -162,7 +161,7 @@ internal fun SkillSourceSheet(
                 )
             },
             confirmButton = {
-                if (!blocked)
+                if (!hasChanges)
                     TextButton(
                         onClick = {
                             confirmUpdate = false
@@ -175,7 +174,7 @@ internal fun SkillSourceSheet(
             },
             dismissButton = {
                 TextButton(onClick = { confirmUpdate = false }) {
-                    Text(if (blocked) "Fermer" else "Annuler")
+                    Text(if (hasChanges) "Fermer" else "Annuler")
                 }
             },
         )

@@ -27,6 +27,16 @@ fn config() -> ProgramCache {
     }
 }
 
+async fn wait_for_daemon_exit(daemon: &Daemon) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while daemon.alive() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn invalidating_an_identity_cancels_its_leases_and_stops_its_daemon() {
     let root = TempDir::new().unwrap();
@@ -52,13 +62,7 @@ async fn invalidating_an_identity_cancels_its_leases_and_stops_its_daemon() {
         .await
         .unwrap();
     assert!(lease.stop().is_cancelled());
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while lease.entry.daemon.get().unwrap().alive() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    wait_for_daemon_exit(lease.entry.daemon.get().unwrap()).await;
     assert_ne!(home, replacement.home());
     drop(lease);
     assert!(!home.exists());
@@ -259,13 +263,7 @@ async fn transient_leases_are_canceled_by_connection_and_package_changes() {
             caches.forget(&identity.connection);
         }
         assert!(lease.stop().is_cancelled());
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while lease.entry.daemon.get().unwrap().alive() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
+        wait_for_daemon_exit(lease.entry.daemon.get().unwrap()).await;
         drop(lease);
         assert!(!home.exists());
         assert!(caches.transient.lock().unwrap().is_empty());
@@ -354,13 +352,7 @@ async fn real_cli_background_replacement_is_also_reaped() {
         .unwrap();
     let daemon = lease.entry.daemon.get().unwrap();
     daemon.child.lock().unwrap().start_kill().unwrap();
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while daemon.alive() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    wait_for_daemon_exit(daemon).await;
     // Reproduce the vendor client's automatic replacement using the same official
     // executable and private socket, without issuing an authenticated request.
     let status = tokio::process::Command::new(executable)

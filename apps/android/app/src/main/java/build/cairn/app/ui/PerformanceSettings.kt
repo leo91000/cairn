@@ -43,7 +43,8 @@ internal fun PerformanceSettings(
     suspend fun refresh() {
         val data =
             withContext(Dispatchers.Default) {
-                Performance.store.snapshot() to Performance.report()
+                val current = Performance.store.snapshot()
+                current to Performance.report(current)
             }
         snapshot = data.first
         report = data.second

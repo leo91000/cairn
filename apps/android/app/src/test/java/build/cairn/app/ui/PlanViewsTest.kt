@@ -13,7 +13,6 @@ import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
-import java.io.File
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -94,7 +93,7 @@ class PlanViewsTest {
                 substring = true,
             )
             .assertContentDescriptionContains("2 sur 4", substring = true)
-        shot("agent-plan-card")
+        compose.screenshot("agent-plan-card", settle = true)
 
         compose.runOnIdle {
             plan =
@@ -128,14 +127,14 @@ class PlanViewsTest {
             .assertContentDescriptionEquals(
                 "Plan, 2 sur 4 terminée(s). Rafraîchissement des jetons. Afficher le plan"
             )
-        shot("agent-plan-bar")
+        compose.screenshot("agent-plan-bar", settle = true)
         compose.onNodeWithTag("plan-bar").performClick()
         compose.onNodeWithTag("plan-sheet").assertIsDisplayed()
         compose.onNodeWithText("2 sur 4").assertIsDisplayed()
         compose
             .onNodeWithText("Le modèle de données d’abord, puis le middleware.")
             .assertIsDisplayed()
-        shot("agent-plan-sheet")
+        compose.screenshot("agent-plan-sheet", settle = true) { onNodeWithTag("plan-sheet") }
     }
 
     @Test
@@ -205,12 +204,6 @@ class PlanViewsTest {
             "ring" to image("plan-bar"),
         )
 
-    /** The first frames after a change is applied: enough for an instant change to show. */
-    private fun frames() {
-        compose.waitForIdle()
-        repeat(3) { compose.mainClock.advanceTimeByFrame() }
-    }
-
     private fun settle() = compose.mainClock.advanceTimeBy(2_000)
 
     @Test
@@ -220,7 +213,7 @@ class PlanViewsTest {
         compose.mainClock.autoAdvance = false
 
         plan = stepFinished
-        frames()
+        compose.advanceFirstFrames()
         val moving = marks()
         settle()
         val rest = marks()
@@ -235,7 +228,7 @@ class PlanViewsTest {
         compose.mainClock.autoAdvance = false
 
         plan = stepFinished.copy(steps = stepFinished.steps.drop(1))
-        frames()
+        compose.advanceFirstFrames()
         val moving = image("plan-step-check")
         val filling = image("segments")
         settle()
@@ -250,7 +243,7 @@ class PlanViewsTest {
         compose.mainClock.autoAdvance = false
 
         plan = planFinished
-        frames()
+        compose.advanceFirstFrames()
         val moving = image("plan-mark")
         settle()
 
@@ -279,7 +272,7 @@ class PlanViewsTest {
             compose.mainClock.autoAdvance = false
 
             plan = stepFinished
-            frames()
+            compose.advanceFirstFrames()
             val first = marks()
             settle()
 
@@ -288,18 +281,6 @@ class PlanViewsTest {
             }
         } finally {
             Settings.Global.putFloat(resolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f)
-        }
-    }
-
-    private fun shot(name: String) {
-        val dir = System.getProperty("cairn.screenshots.dir") ?: return
-        File(dir).mkdirs()
-        File(dir, "$name.png").outputStream().use {
-            compose
-                .onRoot()
-                .captureToImage()
-                .asAndroidBitmap()
-                .compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
         }
     }
 }

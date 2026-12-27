@@ -30,6 +30,7 @@ import {
   textBlock,
   textOn,
   TITLE_FONT,
+  titleItem,
 } from './scene'
 import { DiagramError } from './types'
 
@@ -62,7 +63,6 @@ interface LEdge {
   index: number
   u: string
   v: string
-  minlen: number
   reversed: boolean
   label?: TextBlock
   chain: LNode[]
@@ -73,6 +73,40 @@ interface Box {
   y: number
   w: number
   h: number
+}
+
+/** Iterative depth-first search finds edges to nodes still on the stack. */
+function backLinks<T>(starts: Iterable<string>, outgoing: Map<string, T[]>, target: (link: T) => string) {
+  const state = new Map<string, 1 | 2>()
+  const backward = new Set<T>()
+  for (const start of starts) {
+    if (state.has(start))
+      continue
+    const stack: [string, number][] = [[start, 0]]
+    state.set(start, 1)
+    while (stack.length) {
+      const top = stack.at(-1)!
+      const list = outgoing.get(top[0]) ?? []
+      if (top[1] >= list.length) {
+        state.set(top[0], 2)
+        stack.pop()
+        continue
+      }
+
+      const link = list[top[1]++]!
+      const next = target(link)
+      const seen = state.get(next)
+      if (seen === 1) {
+        backward.add(link)
+      }
+      else if (!seen) {
+        state.set(next, 1)
+        stack.push([next, 0])
+      }
+    }
+  }
+
+  return backward
 }
 
 export function layoutGraph(graph: GraphDiagram, measure: TextMeasure): Scene {
@@ -196,11 +230,9 @@ export function layoutGraph(graph: GraphDiagram, measure: TextMeasure): Scene {
     edge: GraphEdge
     index: number
     label?: TextBlock
-    back: boolean
   }[] = []
   const loops: {
     edge: GraphEdge
-    index: number
     node: LNode
     label?: TextBlock
     reach: number
@@ -219,7 +251,6 @@ export function layoutGraph(graph: GraphDiagram, measure: TextMeasure): Scene {
         node.rankPadding = Math.max(node.rankPadding ?? 0, (rankExtent - node.h) / 2 + 6)
         loops.push({
           edge,
-          index,
           node,
           label,
           reach,
@@ -233,44 +264,19 @@ export function layoutGraph(graph: GraphDiagram, measure: TextMeasure): Scene {
       edge,
       index,
       label,
-      back: false,
     })
   })
 
   // Break cycles twice: first between links as written, with subgraphs as single ends, so a
   // link back into a subgraph is the one reversed; then between the members it expands to.
-  const linkState = new Map<string, 1 | 2>()
   const linksFrom = new Map<string, typeof links>()
   for (const link of links)
     append(linksFrom, link.edge.from, link)
-  for (const start of [...graph.nodes.map(node => node.id), ...clusters.keys()]) {
-    if (linkState.has(start))
-      continue
-    const stack: [string, number][] = [[start, 0]]
-    linkState.set(start, 1)
-    while (stack.length) {
-      const top = stack.at(-1)!
-      const list = linksFrom.get(top[0]) ?? []
-      if (top[1] >= list.length) {
-        linkState.set(top[0], 2)
-        stack.pop()
-        continue
-      }
-
-      const link = list[top[1]++]!
-      const seen = linkState.get(link.edge.to)
-      if (seen === 1) {
-        link.back = true
-      }
-      else if (!seen) {
-        linkState.set(link.edge.to, 1)
-        stack.push([link.edge.to, 0])
-      }
-    }
-  }
+  const starts = [...graph.nodes.map(node => node.id), ...clusters.keys()]
+  const back = backLinks(starts, linksFrom, link => link.edge.to)
 
   for (const link of links) {
-    const [from, to] = link.back ? [link.edge.to, link.edge.from] : [link.edge.from, link.edge.to]
+    const [from, to] = back.has(link) ? [link.edge.to, link.edge.from] : [link.edge.from, link.edge.to]
     for (const u of ends(from)) {
       for (const v of ends(to)) {
         if (u !== v) {
@@ -285,34 +291,7 @@ export function layoutGraph(graph: GraphDiagram, measure: TextMeasure): Scene {
   const outgoing = new Map<string, Constraint[]>()
   for (const constraint of constraints)
     append(outgoing, constraint.u, constraint)
-  const state = new Map<string, 1 | 2>()
-  const backward = new Set<Constraint>()
-  for (const start of nodes.keys()) {
-    if (state.has(start))
-      continue
-    const stack: [string, number][] = [[start, 0]]
-    state.set(start, 1)
-    while (stack.length) {
-      const top = stack.at(-1)!
-      const list = outgoing.get(top[0]) ?? []
-      if (top[1] >= list.length) {
-        state.set(top[0], 2)
-        stack.pop()
-        continue
-      }
-
-      const constraint = list[top[1]++]!
-      const seen = state.get(constraint.v)
-      if (seen === 1) {
-        backward.add(constraint)
-      }
-      else if (!seen) {
-        state.set(constraint.v, 1)
-        stack.push([constraint.v, 0])
-      }
-    }
-  }
-
+  const backward = backLinks(nodes.keys(), outgoing, constraint => constraint.v)
   for (const constraint of backward)
     [constraint.u, constraint.v] = [constraint.v, constraint.u]
 
@@ -365,7 +344,6 @@ export function layoutGraph(graph: GraphDiagram, measure: TextMeasure): Scene {
   }
 
   const edges: LEdge[] = []
-  const flats: LEdge[] = []
   for (const { edge, index, label } of links) {
     const middle = (id: string) => {
       const ranks = ends(id).map(key => nodes.get(key)!.rank)
@@ -377,23 +355,19 @@ export function layoutGraph(graph: GraphDiagram, measure: TextMeasure): Scene {
     if (u === v)
       continue
     const reversed = nodes.get(u)!.rank > nodes.get(v)!.rank
-    const link: LEdge = {
+    edges.push({
       edge,
       index,
       u: reversed ? v : u,
       v: reversed ? u : v,
-      minlen: edge.length * 2,
       reversed,
       label,
       chain: [],
-    }
-    if (nodes.get(u)!.rank === nodes.get(v)!.rank)
-      flats.push(link)
-    else
-      edges.push(link)
+    })
   }
 
-  // Each edge becomes a chain of dummies, one per intermediate rank; labels take the middle one.
+  // Each distinct pair is constrained at least two ranks apart, so every edge has
+  // an intermediate dummy on which to place its label.
   const lca = (a: string | undefined, b: string | undefined) => {
     const left = chainOf(a)
     const right = chainOf(b)
@@ -790,8 +764,6 @@ export function layoutGraph(graph: GraphDiagram, measure: TextMeasure): Scene {
   for (let pass = 0; pass < 2; pass++) {
     for (const edge of edges) {
       const inner = edge.chain.slice(1, -1)
-      if (!inner.length)
-        continue
       const a = edge.chain[0]!
       const b = edge.chain.at(-1)!
       const target = (node: LNode) => a.x + (b.x - a.x) * (node.rank - a.rank) / (b.rank - a.rank)
@@ -1017,18 +989,8 @@ export function layoutGraph(graph: GraphDiagram, measure: TextMeasure): Scene {
     }
   }
 
-  if (titleBlock) {
-    items.push({
-      kind: 'text',
-      x: width / 2,
-      y: MARGIN + titleBlock.height / 2,
-      lines: titleBlock.lines,
-      size: TITLE_FONT,
-      weight: 600,
-      anchor: 'middle',
-      fill: { tone: 'ink' },
-    })
-  }
+  if (titleBlock)
+    items.push(titleItem(titleBlock, width))
 
   for (const cluster of [...graph.clusters].sort((a, b) => clusterDepth(a.id) - clusterDepth(b.id))) {
     const box = boxes.get(cluster.id)
@@ -1159,45 +1121,10 @@ export function layoutGraph(graph: GraphDiagram, measure: TextMeasure): Scene {
     edgeItems.push(...headPaths(endHead, transform(tipEnd), axis(1), paint, width))
     edgeItems.push(...headPaths(startHead, transform(tipStart), axis(-1), paint, width))
 
-    const labelNode = chain.find(node => node.kind === 'label')
     if (edge.label) {
-      const middle = points[Math.floor(points.length / 2)]!
-      const before = points[Math.floor(points.length / 2) - 1] ?? middle
-      const at: [number, number] = labelNode ? [labelNode.x, labelNode.y] : [(middle[0] + before[0]) / 2, (middle[1] + before[1]) / 2]
-      labelItems.push(...edgeLabel(edge.label, transform(at)))
+      const labelNode = chain.find(node => node.kind === 'label')!
+      labelItems.push(...edgeLabel(edge.label, transform([labelNode.x, labelNode.y])))
     }
-  }
-
-  // Links between nodes of one rank run straight across it.
-  for (const edge of flats) {
-    const { edge: source } = edge
-    if (source.line === 'invisible')
-      continue
-    const [a, b] = [nodes.get(edge.u)!, nodes.get(edge.v)!].sort((left, right) => left.x - right.x) as [LNode, LNode]
-    const forward = a.key === (edge.reversed ? edge.v : edge.u)
-    const startHead = forward ? source.start : source.end
-    const endHead = forward ? source.end : source.start
-    const tipStart: [number, number] = [a.x + a.w / 2 + a.extra, a.y]
-    const tipEnd: [number, number] = [b.x - b.w / 2, b.y]
-    const from: [number, number] = [tipStart[0] + headInset(startHead), a.y]
-    const to: [number, number] = [tipEnd[0] - headInset(endHead), b.y]
-    const third = (to[0] - from[0]) / 3
-    const paint = edgePaint(source)
-    const width = edgeWidth(source)
-    const [x0, y0] = transform([0, 0])
-    const [x1, y1] = transform([1, 0])
-    const across: [number, number] = [x1 - x0, y1 - y0]
-    edgeItems.push({
-      kind: 'path',
-      d: [['M', ...transform(from)], ['C', ...transform([from[0] + third, from[1]]), ...transform([to[0] - third, to[1]]), ...transform(to)]],
-      stroke: paint,
-      width,
-      ...(source.line === 'dotted' || source.style?.dashed ? { dash: [4, 4] } : {}),
-    })
-    edgeItems.push(...headPaths(endHead, transform(tipEnd), across, paint, width))
-    edgeItems.push(...headPaths(startHead, transform(tipStart), [-across[0], -across[1]], paint, width))
-    if (edge.label)
-      labelItems.push(...edgeLabel(edge.label, transform([(from[0] + to[0]) / 2, a.y - edge.label.height / 2 - 6])))
   }
 
   for (const loop of loops) {

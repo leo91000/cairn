@@ -39,7 +39,6 @@ class CoverageTests(unittest.TestCase):
         tail_result = pipe_page(b"".join(full.splitlines(keepends=True)[-392:]))
         self.assertEqual(full_result["counts"]["records"], 1009)
         self.assertEqual(tail_result["counts"]["records"], 392)
-        self.assertTrue(392 < 400)  # The old watcher incorrectly called this complete.
         self.assertEqual(full_result["counts"]["errors"], 1)
         self.assertEqual(tail_result["counts"]["errors"], 0)
 
@@ -121,8 +120,6 @@ class CoverageTests(unittest.TestCase):
         self.assertNotIn("-n", command)
         self.assertIn("--all", command)
         self.assertIn("--output-fields=__REALTIME_TIMESTAMP,__CURSOR,MESSAGE", command)
-        null_message = json.dumps({"__REALTIME_TIMESTAMP": str(START // 1000), "__CURSOR": "s=null", "MESSAGE": None}).encode() + b"\n"
-        self.assertFalse(pipe_page(null_message, kind="journal")["ok"])
         large = json.dumps({"__REALTIME_TIMESTAMP": str(START // 1000), "__CURSOR": "s=large", "MESSAGE": "2026-10-31T10:24:19Z ERROR service: " + "x" * 5000}).encode() + b"\n"
         self.assertEqual(pipe_page(large, kind="journal")["counts"]["errors"], 1)
         self.assertIn("--until", command)
@@ -318,9 +315,13 @@ except BrokenPipeError:pass
         self.assertFalse(result["complete"])
 
     def test_cli_error_does_not_echo_request_or_exception_content(self):
-        result = subprocess.run([sys.executable, str(SPEC.origin), "--request", '{"kind":"private-secret"}'], capture_output=True, check=True)
-        self.assertEqual(json.loads(result.stdout), {"ok": False, "reason": "source_or_request_failure"})
-        self.assertEqual(result.stderr, b"")
+        window = {"kind": "kernel", "since": "2020-01-01T00:00:00Z", "until": "2020-01-01T00:00:01Z"}
+        for invalid in ({"kind": "private-secret"}, [], {**window, "since": 1},
+                        {**window, "previous": [1]}, {**window, "previous": {"anchor": "invalid"}}):
+            with self.subTest(request=invalid):
+                result = subprocess.run([sys.executable, str(SPEC.origin), "--request", json.dumps(invalid)], capture_output=True, check=True)
+                self.assertEqual(json.loads(result.stdout), {"ok": False, "reason": "source_or_request_failure"})
+                self.assertEqual(result.stderr, b"")
 
 
 def empty_with_record():

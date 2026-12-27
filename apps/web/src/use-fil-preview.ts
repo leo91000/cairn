@@ -97,7 +97,6 @@ export function useFilPreview(sections: WatchSource<unknown>, flat: ComputedRef<
       return
     clearTimeout(peekTimer)
     peekTimer = undefined
-    keepPeek()
     hidePeekTimer = setTimeout(unpeek, 150)
   }
 

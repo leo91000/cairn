@@ -2,6 +2,7 @@ use crate::account_fixture::AccountFixtures;
 
 use super::*;
 use crate::agent_fixture::AgentFixture;
+use crate::common::serve_locally;
 use std::{future::Future, task::Poll};
 
 fn background(run: Value, state: ExecutionState) -> QueuedRun {
@@ -63,38 +64,23 @@ fn a_replacement_attempt_can_observe_while_the_old_attempt_is_in_flight() {
     assert_eq!(observers.in_flight.len(), 2);
 }
 
-async fn fixture() -> (
+type ScheduleFixture = (
     tempfile::TempDir,
     Arc<Service>,
     String,
     String,
     std::path::PathBuf,
-) {
+);
+
+async fn fixture() -> ScheduleFixture {
     fixture_with_runner(String::new()).await
 }
 
-async fn fixture_with_runner(
-    runner_url: String,
-) -> (
-    tempfile::TempDir,
-    Arc<Service>,
-    String,
-    String,
-    std::path::PathBuf,
-) {
+async fn fixture_with_runner(runner_url: String) -> ScheduleFixture {
     fixture_with_urls("http://localhost:4310".into(), runner_url).await
 }
 
-async fn fixture_with_urls(
-    public_url: String,
-    runner_url: String,
-) -> (
-    tempfile::TempDir,
-    Arc<Service>,
-    String,
-    String,
-    std::path::PathBuf,
-) {
+async fn fixture_with_urls(public_url: String, runner_url: String) -> ScheduleFixture {
     let root = tempfile::tempdir().unwrap();
     let service = Service::new(crate::config::Config {
         public_url,
@@ -125,6 +111,18 @@ async fn fixture_with_urls(
         .unwrap();
 
     (root, service, chat_id, run_id, workspace)
+}
+
+async fn required_checkpoint(store: &Store, run: &str) -> RunCheckpoint {
+    RunCheckpoint::load(store, run)
+        .await
+        .expect("failed to read the checkpoint")
+        .expect("missing checkpoint")
+}
+
+async fn recover_latest(service: &Service, run: &str) -> bool {
+    let current = service.store.run(run).await.unwrap();
+    recover(service, &current).await.unwrap()
 }
 
 #[tokio::test]
@@ -408,7 +406,7 @@ fn disk_wait_keeps_the_refusing_node_while_other_candidates_are_busy() {
         let previous = format!(
             "{CAPACITY_WAIT_REASON} No authorized node can accept this execution right now. {cause} Selected node: Titan."
         );
-        for nodes in [[pending, busy], [busy, pending]] {
+        for nodes in [&[pending][..], &[pending, busy], &[busy, pending]] {
             let detail = format!(
                 "{prefix}\n{}. The existing environment is preserved.",
                 nodes.join(";\n")
@@ -420,7 +418,7 @@ fn disk_wait_keeps_the_refusing_node_while_other_candidates_are_busy() {
                 assert_eq!(wait.node_name.as_deref(), Some("Titan"));
                 assert!(wait.checking);
                 assert!(wait.shortfall_gb.is_none());
-                assert!(reason.contains(busy));
+                assert_eq!(reason.contains(busy), nodes.contains(&busy));
             } else {
                 assert_eq!(reason, previous);
                 assert!(wait.is_none());
@@ -437,20 +435,6 @@ fn disk_wait_keeps_the_refusing_node_while_other_candidates_are_busy() {
                 .as_deref(),
             Some("Vega")
         );
-    }
-}
-
-#[test]
-fn disk_wait_does_not_replace_a_slot_or_workspace_refusal_with_a_disk_check() {
-    use crate::nodes::disk_capacity::{NATIVE_SLOT_OCCUPIED, NATIVE_WORKSPACE_BUSY_MESSAGE};
-    let pending = "No authorized node has a free execution slot and enough shared headroom.\nTitan is awaiting a fresh capacity measurement after refusing preparation. The existing environment is preserved.";
-    for cause in [NATIVE_SLOT_OCCUPIED, NATIVE_WORKSPACE_BUSY_MESSAGE] {
-        let previous = format!(
-            "{CAPACITY_WAIT_REASON} No authorized node can accept this execution right now. {cause} Selected node: Titan."
-        );
-        let reason = super::super::disk_wait::capacity_reason(Some(&previous), pending);
-        assert_eq!(reason, previous);
-        assert!(super::super::disk_wait(&reason).is_none());
     }
 }
 
@@ -558,6 +542,17 @@ async fn disk_wait_rechecks_on_a_new_report_only_after_a_disk_refusal() {
     }).await.unwrap();
 }
 
+async fn launch_background(service: &Arc<Service>, id: &str) {
+    let run = service.store.run(id).await.unwrap();
+    let state = service.store.run_state(id).await.unwrap();
+
+    service
+        .worker
+        .try_launch(service, background(run, state), &mut Pass::default())
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn delegated_resume_replaces_a_stale_disk_wait_when_siblings_take_the_slots() {
     let (_root, service, queued, _, _) = fixture().await;
@@ -603,12 +598,7 @@ async fn delegated_resume_replaces_a_stale_disk_wait_when_siblings_take_the_slot
             .await
             .insert(id.clone(), CancellationToken::new());
     }
-    let run = service.store.run(&queued).await.unwrap();
-    let state = service.store.run_state(&queued).await.unwrap();
-    worker
-        .try_launch(&service, background(run, state), &mut Pass::default())
-        .await
-        .unwrap();
+    launch_background(&service, &queued).await;
 
     let waiting = service.store.run_state(&queued).await.unwrap();
     assert_eq!(waiting.status, RunStatus::Queued);
@@ -706,12 +696,7 @@ async fn a_queued_message_wakes_the_owner_of_its_environment() {
         .lock()
         .await
         .insert(queued.clone(), hold.clone());
-    let run = service.store.run(&queued).await.unwrap();
-    let state = service.store.run_state(&queued).await.unwrap();
-    worker
-        .try_launch(&service, background(run, state), &mut Pass::default())
-        .await
-        .unwrap();
+    launch_background(&service, &queued).await;
     tokio::time::timeout(Duration::from_secs(1), hold.wake.notified())
         .await
         .expect("the owner kept waiting for its next poll");
@@ -760,15 +745,7 @@ async fn work_refused_for_capacity_closes_idle_environments_on_that_node_only() 
         })
         .await
         .unwrap();
-    let launch = async || {
-        let run = service.store.run(&queued).await.unwrap();
-        let state = service.store.run_state(&queued).await.unwrap();
-        worker
-            .try_launch(&service, background(run, state), &mut Pass::default())
-            .await
-            .unwrap();
-    };
-    launch().await;
+    launch_background(&service, &queued).await;
     let waiting = service.store.run_state(&queued).await.unwrap();
     let reason = waiting.account_wait_reason.unwrap();
     assert!(reason.contains("0 free slots"), "{reason}");
@@ -788,7 +765,7 @@ async fn work_refused_for_capacity_closes_idle_environments_on_that_node_only() 
         .await
         .unwrap();
     let elsewhere = hold_on(&full).await;
-    launch().await;
+    launch_background(&service, &queued).await;
     assert!(!elsewhere.release.is_cancelled());
     assert!(!kept.release.is_cancelled());
 
@@ -952,11 +929,8 @@ async fn check_busy_workspace_recovery(case: BusyWorkspaceRecovery) {
                 receipt(attempt, receipt_from_wait).into_response()
             }),
         );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let (_root, service, _, run, workspace) =
-        fixture_with_runner(format!("http://{address}")).await;
+    let (url, server) = serve_locally(app).await;
+    let (_root, service, _, run, workspace) = fixture_with_runner(url).await;
     let attempt = crate::config::id();
     if expired {
         use crate::attempt_fixture::StoreAttemptFixture;
@@ -1030,10 +1004,7 @@ async fn check_busy_workspace_recovery(case: BusyWorkspaceRecovery) {
         .unwrap();
 
     if matches!(case, BusyWorkspaceRecovery::LiveDelete { .. }) {
-        let saved = RunCheckpoint::load(&service.store, &run)
-            .await
-            .unwrap()
-            .unwrap();
+        let saved = required_checkpoint(&service.store, &run).await;
         let checkpoint = Checkpoint::new(service.store.clone(), run.clone(), saved);
         super::super::execution::record_failure_fixture(
             &service,
@@ -1050,15 +1021,10 @@ async fn check_busy_workspace_recovery(case: BusyWorkspaceRecovery) {
         );
     }
 
-    recover(&service, &service.store.run(&run).await.unwrap())
-        .await
-        .unwrap();
+    recover_latest(&service, &run).await;
     let state = service.store.run_state(&run).await.unwrap();
     assert_eq!(state.session_id.as_deref(), Some("saved-session"));
-    let saved = RunCheckpoint::load(&service.store, &run)
-        .await
-        .unwrap()
-        .unwrap();
+    let saved = required_checkpoint(&service.store, &run).await;
     if matches!(case, BusyWorkspaceRecovery::LiveDelete { .. }) {
         let run_id = run.clone();
         let events = service
@@ -1140,18 +1106,7 @@ async fn check_busy_workspace_recovery(case: BusyWorkspaceRecovery) {
         service.worker.cancel(&service, &run).await.unwrap();
         assert!(token.is_cancelled());
         service.worker.active.lock().await.remove(&run);
-        service
-            .worker
-            .try_launch(
-                &service,
-                background(
-                    service.store.run(&run).await.unwrap(),
-                    service.store.run_state(&run).await.unwrap(),
-                ),
-                &mut Pass::default(),
-            )
-            .await
-            .unwrap();
+        launch_background(&service, &run).await;
         let state = service.store.run_state(&run).await.unwrap();
         assert_eq!(state.status, RunStatus::Cancelled);
         assert!(!state.recovery_pending);
@@ -1183,9 +1138,7 @@ async fn check_busy_workspace_recovery(case: BusyWorkspaceRecovery) {
     )
     .await
     .unwrap();
-    recover(&service, &service.store.run(&run).await.unwrap())
-        .await
-        .unwrap();
+    recover_latest(&service, &run).await;
     let state = service.store.run_state(&run).await.unwrap();
     assert_eq!(state.status, RunStatus::Failed);
     assert_eq!(
@@ -1251,12 +1204,9 @@ async fn check_interrupted_cleanup_retry(status: RunStatus, resume: bool) {
                 }
             }),
         );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (url, server) = serve_locally(app).await;
 
-    let (_root, service, chat, run, workspace) =
-        fixture_with_runner(format!("http://{address}")).await;
+    let (_root, service, chat, run, workspace) = fixture_with_runner(url).await;
     tokio::fs::create_dir_all(&service.config.home)
         .await
         .unwrap();
@@ -1313,10 +1263,7 @@ async fn check_interrupted_cleanup_retry(status: RunStatus, resume: bool) {
     }
 
     let waiting = service.store.run(&run).await.unwrap();
-    let saved = RunCheckpoint::load(&service.store, &run)
-        .await
-        .unwrap()
-        .unwrap();
+    let saved = required_checkpoint(&service.store, &run).await;
     assert!(
         saved
             .pending_native_cleanup()
@@ -1377,6 +1324,24 @@ async fn check_interrupted_cleanup_retry(status: RunStatus, resume: bool) {
     server.abort();
 }
 
+async fn observe_cleanup_and_wait(service: &Arc<Service>, interval: Duration) {
+    observe_native_cleanup(service).await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while service
+            .worker
+            .deferred_cleanup_observers
+            .lock()
+            .await
+            .is_observing()
+        {
+            tokio::time::sleep(interval).await;
+        }
+    })
+    .await
+    .expect("native cleanup observers did not finish within five seconds");
+}
+
 /// Nothing reported the state of that disk before the message was accepted.
 #[tokio::test]
 async fn a_message_returned_by_an_idle_environment_waits_for_its_disk() {
@@ -1408,11 +1373,8 @@ async fn a_message_returned_by_an_idle_environment_waits_for_its_disk() {
                     }
                 }),
             );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let (_root, service, _chat, run, workspace) =
-            fixture_with_runner(format!("http://{address}")).await;
+        let (url, server) = serve_locally(app).await;
+        let (_root, service, _chat, run, workspace) = fixture_with_runner(url).await;
         tokio::fs::create_dir_all(&service.config.home)
             .await
             .unwrap();
@@ -1456,23 +1418,11 @@ async fn a_message_returned_by_an_idle_environment_waits_for_its_disk() {
         assert_eq!(waiting["recoveryPending"], true);
         assert!(recover(&service, &waiting).await.is_err());
 
-        let observe = async || {
-            observe_native_cleanup(&service).await.unwrap();
-            while service
-                .worker
-                .deferred_cleanup_observers
-                .lock()
-                .await
-                .is_observing()
-            {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        };
-        observe().await;
+        observe_cleanup_and_wait(&service, Duration::from_millis(5)).await;
         assert!(recover(&service, &waiting).await.is_err());
 
         *disk.lock().unwrap() = (flushed, true);
-        observe().await;
+        observe_cleanup_and_wait(&service, Duration::from_millis(5)).await;
         let ready = service.store.run(&run).await.unwrap();
         assert_eq!(recover(&service, &ready).await.unwrap(), flushed);
         let settled = service.store.run_state(&run).await.unwrap();
@@ -1513,11 +1463,9 @@ async fn the_next_chat_turn_waits_for_old_native_cleanup_after_the_deadline() {
             }
         }),
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (url, server) = serve_locally(app).await;
 
-    let (_root, service, chat, run, _) = fixture_with_runner(format!("http://{address}")).await;
+    let (_root, service, chat, run, _) = fixture_with_runner(url).await;
     tokio::fs::create_dir_all(&service.config.home)
         .await
         .unwrap();
@@ -1565,20 +1513,7 @@ async fn the_next_chat_turn_waits_for_old_native_cleanup_after_the_deadline() {
     for _ in 0..2 {
         service.chat_tick(&HashSet::new()).await.unwrap();
     }
-    observe_native_cleanup(&service).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while service
-            .worker
-            .deferred_cleanup_observers
-            .lock()
-            .await
-            .is_observing()
-        {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    observe_cleanup_and_wait(&service, Duration::from_millis(10)).await;
     let blocked = service.store.run_state(&run).await.unwrap();
     assert_eq!(blocked.status, RunStatus::Failed);
     assert!(!blocked.recovery_pending);
@@ -1596,20 +1531,7 @@ async fn the_next_chat_turn_waits_for_old_native_cleanup_after_the_deadline() {
         .unwrap();
 
     cleared.store(true, Ordering::Release);
-    observe_native_cleanup(&service).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while service
-            .worker
-            .deferred_cleanup_observers
-            .lock()
-            .await
-            .is_observing()
-        {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    observe_cleanup_and_wait(&service, Duration::from_millis(10)).await;
     service.chat_tick(&HashSet::new()).await.unwrap();
     let queued = service.store.run(&run).await.unwrap();
     assert_eq!(RunStatus::of(&queued), Some(RunStatus::Queued));
@@ -1663,10 +1585,7 @@ async fn stopping_a_queued_native_resume_keeps_observing_the_old_disk() {
     let cancelled = service.store.run_state(&run).await.unwrap();
     assert_eq!(cancelled.status, RunStatus::Cancelled);
     assert!(!cancelled.recovery_pending);
-    let saved = RunCheckpoint::load(&service.store, &run)
-        .await
-        .unwrap()
-        .unwrap();
+    let saved = required_checkpoint(&service.store, &run).await;
     assert!(
         saved
             .pending_native_cleanup()
@@ -1811,14 +1730,11 @@ async fn manual_resume_resets_the_budget_but_still_fences_the_old_attempt() {
             }
         }),
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (url, server) = serve_locally(app).await;
 
     for (minutes, budget) in [(0, None), (10, Some(600_000))] {
         fail.store(true, Ordering::SeqCst);
-        let (_root, service, _chat, run, workspace) =
-            fixture_with_runner(format!("http://{address}")).await;
+        let (_root, service, _chat, run, workspace) = fixture_with_runner(url.clone()).await;
         service
             .store
             .transaction({
@@ -1869,10 +1785,7 @@ async fn manual_resume_resets_the_budget_but_still_fences_the_old_attempt() {
 
         let resumed = service.worker.resume(&service, &run).await.unwrap();
         assert!(recover(&service, &resumed).await.is_err());
-        let blocked = RunCheckpoint::load(&service.store, &run)
-            .await
-            .unwrap()
-            .unwrap();
+        let blocked = required_checkpoint(&service.store, &run).await;
         assert!(blocked.held_environment.is_none());
         assert_eq!(blocked.runner_id(), Some("old-attempt"));
         assert_eq!(blocked.remaining_ms, Some(budget));
@@ -1886,10 +1799,7 @@ async fn manual_resume_resets_the_budget_but_still_fences_the_old_attempt() {
         );
 
         assert!(recover(&service, &resumed).await.unwrap());
-        let saved = RunCheckpoint::load(&service.store, &run)
-            .await
-            .unwrap()
-            .unwrap();
+        let saved = required_checkpoint(&service.store, &run).await;
         assert!(saved.held_environment.is_none());
         assert_eq!(saved.remaining_ms, Some(budget));
         assert_eq!(saved.runner_id(), Some("old-attempt"));
@@ -1928,9 +1838,9 @@ async fn manual_resume_resets_the_budget_but_still_fences_the_old_attempt() {
     server.abort();
 }
 
-#[tokio::test]
-async fn shutdown_during_active_observation_keeps_pending_checkpoint() {
+fn pending_controller() -> (axum::Router, Arc<tokio::sync::Notify>) {
     use axum::{Router, routing::any};
+
     let entered = Arc::new(tokio::sync::Notify::new());
     let seen = entered.clone();
     let app = Router::new().fallback(any(move || {
@@ -1940,18 +1850,29 @@ async fn shutdown_during_active_observation_keeps_pending_checkpoint() {
             std::future::pending::<axum::http::StatusCode>().await
         }
     }));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let (_root, service, _chat, run, _workspace) =
-        fixture_with_runner(format!("http://{address}")).await;
+
+    (app, entered)
+}
+
+async fn save_completed_checkpoint(store: &Store, run: &str) -> RunCheckpoint {
     let saved = RunCheckpoint::from_value(json!({
         "prepared": { "backend": "native", "isolated": true },
-        "runnerId": "old-attempt", "completed": true, "controllerRecoveries": 3,
+        "runnerId": "old-attempt",
+        "completed": true,
+        "controllerRecoveries": 3,
         "remainingMs": null,
     }))
     .unwrap();
-    saved.store(&service.store, &run).await.unwrap();
+    saved.store(store, run).await.unwrap();
+    saved
+}
+
+#[tokio::test]
+async fn shutdown_during_active_observation_keeps_pending_checkpoint() {
+    let (app, entered) = pending_controller();
+    let (url, server) = serve_locally(app).await;
+    let (_root, service, _chat, run, _workspace) = fixture_with_runner(url).await;
+    let saved = save_completed_checkpoint(&service.store, &run).await;
     let checkpoint = Arc::new(super::super::checkpoint::Checkpoint::new(
         service.store.clone(),
         run.clone(),
@@ -1964,10 +1885,7 @@ async fn shutdown_during_active_observation_keeps_pending_checkpoint() {
     entered.notified().await;
     service.shutdown.cancel();
     task.await.unwrap().unwrap();
-    let saved = RunCheckpoint::load(&service.store, &run)
-        .await
-        .unwrap()
-        .unwrap();
+    let saved = required_checkpoint(&service.store, &run).await;
     assert!(saved.terminal_code.is_none());
     let observation = saved.controller_observation.unwrap();
     assert_eq!(observation.requests, 1);
@@ -1991,11 +1909,8 @@ async fn active_observation_cannot_overwrite_replacement() {
             }
         }
     }));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let (_root, service, _chat, run, _workspace) =
-        fixture_with_runner(format!("http://{address}")).await;
+    let (url, server) = serve_locally(app).await;
+    let (_root, service, _chat, run, _workspace) = fixture_with_runner(url).await;
     let original = RunCheckpoint::from_value(json!({
         "prepared": { "backend": "native", "isolated": true },
         "runnerId": "old-attempt", "remainingMs": null,
@@ -2018,10 +1933,7 @@ async fn active_observation_cannot_overwrite_replacement() {
     replacement.store(&service.store, &run).await.unwrap();
     gate.add_permits(1);
     assert!(task.await.unwrap().is_err());
-    let current = RunCheckpoint::load(&service.store, &run)
-        .await
-        .unwrap()
-        .unwrap();
+    let current = required_checkpoint(&service.store, &run).await;
     assert_eq!(current.runner_id(), Some("new-attempt"));
     assert!(current.terminal_code.is_none());
     assert!(current.controller_observation.is_none());
@@ -2222,9 +2134,7 @@ async fn shutdown_preserves_an_in_flight_antigravity_retry_receipt() {
             }),
         )
         .route("/runs/runner", delete(|| async { Json(json!({})) }));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (url, server) = serve_locally(app).await;
     let (_root, service, _chat, run, _workspace) = fixture_with_runner(url).await;
     service
         .store
@@ -2389,9 +2299,7 @@ async fn codex_routing_timeout_recovers_from_an_exact_turn_receipt() {
                 }
             }),
         );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (url, server) = serve_locally(app).await;
     let (_root, service, _chat, run, _workspace) = fixture_with_runner(url).await;
 
     for (attempt, turn, startup, expected_retry) in [
@@ -2504,9 +2412,7 @@ async fn rejected_codex_close_recovery_fences_wait_for_the_next_scheduler_tick()
             "/runs/runner/wait",
             post(|| async { Json(json!({ "StatusCode": 143 })) }),
         );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (url, server) = serve_locally(app).await;
     let (_root, service, _chat, run, _workspace) = fixture_with_runner(url).await;
     service
         .store
@@ -2635,9 +2541,7 @@ async fn restart_reads_the_codex_exit_after_the_close_lease_expires() {
                 Json(json!({}))
             }),
         );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (url, server) = serve_locally(app).await;
     let (_root, service, _chat, run, _workspace) = fixture_with_runner(url).await;
     service
         .store
@@ -2680,10 +2584,7 @@ async fn restart_reads_the_codex_exit_after_the_close_lease_expires() {
     assert!(state.recovery_pending);
     assert_eq!(state.session_id.as_deref(), Some("saved-session"));
     assert!(!deleted.load(Ordering::SeqCst));
-    let mut saved = RunCheckpoint::load(&service.store, &run)
-        .await
-        .unwrap()
-        .unwrap();
+    let mut saved = required_checkpoint(&service.store, &run).await;
     assert_eq!(saved.turn_failure_confirmed, Some(true));
     assert_eq!(saved.terminal_code, Some(None));
     let run_deadline = saved.recovery_deadline_ms.unwrap();
@@ -2776,9 +2677,7 @@ async fn verify_codex_recovery_cancellation(receipt_pending: bool) {
             post(std::future::pending::<Json<Value>>),
         )
         .route("/runs/runner", delete(|| async { Json(json!({})) }));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (url, server) = serve_locally(app).await;
     let (_root, service, _chat, run, _workspace) = fixture_with_runner(url).await;
     service
         .store
@@ -3175,36 +3074,20 @@ async fn interrupted_observations_keep_a_durable_per_attempt_limit() {
             std::future::pending::<axum::response::Response>().await
         }
     }));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let (_root, service, _chat, run, _workspace) =
-        fixture_with_runner(format!("http://{address}")).await;
-    let saved = RunCheckpoint::from_value(json!({
-        "prepared": { "backend": "native", "isolated": true },
-        "runnerId": "old-attempt", "completed": true, "controllerRecoveries": 3,
-        "remainingMs": null,
-    }))
-    .unwrap();
-    saved.store(&service.store, &run).await.unwrap();
+    let (url, server) = serve_locally(app).await;
+    let (_root, service, _chat, run, _workspace) = fixture_with_runner(url).await;
+    save_completed_checkpoint(&service.store, &run).await;
     let (s, id) = (service.clone(), run.clone());
     let task = tokio::spawn(async move { recover(&s, &s.store.run(&id).await.unwrap()).await });
     entered.notified().await;
     task.abort();
     let _ = task.await;
-    let saved = RunCheckpoint::load(&service.store, &run)
-        .await
-        .unwrap()
-        .unwrap();
+    let saved = required_checkpoint(&service.store, &run).await;
     assert!(saved.terminal_code.is_none());
     let observation = saved.controller_observation.unwrap();
     assert_eq!(observation.requests, 1);
     assert!(observation.in_flight);
-    assert!(
-        !recover(&service, &service.store.run(&run).await.unwrap())
-            .await
-            .unwrap()
-    );
+    assert!(!recover_latest(&service, &run).await);
     assert_eq!(reads.load(Ordering::SeqCst), 1);
     assert_eq!(
         service.store.run_state(&run).await.unwrap().status,
@@ -3233,22 +3116,15 @@ async fn recovery_deadline_stops_further_controller_observations() {
             std::future::pending::<axum::response::Response>().await
         }
     }));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let (_root, service, _chat, run, _workspace) =
-        fixture_with_runner(format!("http://{address}")).await;
+    let (url, server) = serve_locally(app).await;
+    let (_root, service, _chat, run, _workspace) = fixture_with_runner(url).await;
     let saved = RunCheckpoint::from_value(json!({
         "prepared": { "backend": "native", "isolated": true }, "runnerId": "old-attempt",
         "completed": false, "remainingMs": 200,
     }))
     .unwrap();
     saved.store(&service.store, &run).await.unwrap();
-    assert!(
-        !recover(&service, &service.store.run(&run).await.unwrap())
-            .await
-            .unwrap()
-    );
+    assert!(!recover_latest(&service, &run).await);
     // The deadline can expire before the first request is sent; either way
     // it must prevent a second observation.
     assert!(reads.load(Ordering::SeqCst) <= 1);
@@ -3284,12 +3160,9 @@ async fn expired_recovery_deadline_never_observes_controller() {
             std::future::pending::<axum::response::Response>().await
         }
     }));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (url, server) = serve_locally(app).await;
     for (in_budget, expected) in [(false, "Run exceeded its time limit."), (true, "ENOSPC")] {
-        let (_root, service, _chat, run, _workspace) =
-            fixture_with_runner(format!("http://{address}")).await;
+        let (_root, service, _chat, run, _workspace) = fixture_with_runner(url.clone()).await;
         let mut checkpoint_value = json!({
             "prepared": { "backend": "native", "isolated": true }, "runnerId": "old-attempt",
             "completed": false, "remainingMs": 200,
@@ -3302,12 +3175,13 @@ async fn expired_recovery_deadline_never_observes_controller() {
         let mut saved = RunCheckpoint::from_value(checkpoint_value).unwrap();
         saved.recovery_deadline_ms = Some(now() - 1);
         saved.store(&service.store, &run).await.unwrap();
+
+        let before = pause_reads.load(Ordering::SeqCst);
+        assert!(!recover_latest(&service, &run).await);
         assert!(
-            !recover(&service, &service.store.run(&run).await.unwrap())
-                .await
-                .unwrap()
+            pause_reads.load(Ordering::SeqCst) > before,
+            "recovery must check administrative pause for in_budget={in_budget}"
         );
-        assert!(pause_reads.load(Ordering::SeqCst) > 0);
         assert_eq!(reads.load(Ordering::SeqCst), 0);
         let state = service.store.run_state(&run).await.unwrap();
         assert_eq!(state.status, RunStatus::Failed);
@@ -3334,11 +3208,8 @@ async fn recovery_pause_counter_is_durable_monotone_and_attempt_scoped() {
             axum::Json(json!({ "administrativePausedMs": total })).into_response()
         }
     }));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let (_root, service, _chat, run, _workspace) =
-        fixture_with_runner(format!("http://{address}")).await;
+    let (url, server) = serve_locally(app).await;
+    let (_root, service, _chat, run, _workspace) = fixture_with_runner(url).await;
     let deadline = now() + 10_000;
     let mut saved = RunCheckpoint::from_value(json!({
         "prepared": { "backend": "native", "isolated": true },
@@ -3362,10 +3233,7 @@ async fn recovery_pause_counter_is_durable_monotone_and_attempt_scoped() {
                 .unwrap(),
             Some(expected)
         );
-        saved = RunCheckpoint::load(&service.store, &run)
-            .await
-            .unwrap()
-            .unwrap();
+        saved = required_checkpoint(&service.store, &run).await;
     }
     let stale = saved.clone();
     saved.runner_id = Some(Some("new-attempt".into()));
@@ -3383,10 +3251,7 @@ async fn recovery_pause_counter_is_durable_monotone_and_attempt_scoped() {
             .unwrap(),
         Some(deadline + 110)
     );
-    let reloaded = RunCheckpoint::load(&service.store, &run)
-        .await
-        .unwrap()
-        .unwrap();
+    let reloaded = required_checkpoint(&service.store, &run).await;
     assert_eq!(
         refresh_recovery_pause(&service, &run, Some(&reloaded))
             .await
@@ -3412,11 +3277,8 @@ async fn admin_pause_during_recovery_does_not_spend_budget() {
         tokio::time::sleep(Duration::from_millis(300)).await;
         axum::http::StatusCode::NO_CONTENT.into_response()
     }));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let (_root, service, _chat, run, _workspace) =
-        fixture_with_runner(format!("http://{address}")).await;
+    let (url, server) = serve_locally(app).await;
+    let (_root, service, _chat, run, _workspace) = fixture_with_runner(url).await;
     let saved = RunCheckpoint::from_value(json!({
         "prepared": { "backend": "native", "isolated": true }, "runnerId": "old-attempt",
         "completed": false, "remainingMs": 200,
@@ -3435,9 +3297,7 @@ async fn admin_pause_during_recovery_does_not_spend_budget() {
         )
         .await
         .unwrap();
-    let ready = recover(&service, &service.store.run(&run).await.unwrap())
-        .await
-        .unwrap();
+    let ready = recover_latest(&service, &run).await;
     let state = service.store.run_state(&run).await.unwrap();
     let final_checkpoint = RunCheckpoint::load(&service.store, &run).await.unwrap();
     assert!(ready, "state={state:?} checkpoint={final_checkpoint:?}");
@@ -3463,11 +3323,8 @@ async fn failed_fences_spend_the_same_durable_deadline() {
             }
         }
     }));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let (_root, service, _chat, run, _workspace) =
-        fixture_with_runner(format!("http://{address}")).await;
+    let (url, server) = serve_locally(app).await;
+    let (_root, service, _chat, run, _workspace) = fixture_with_runner(url).await;
     let saved = RunCheckpoint::from_value(json!({
         "prepared": { "backend": "native", "isolated": true },
         "runnerId": "old-attempt", "completed": true, "terminalCode": 0,
@@ -3494,10 +3351,7 @@ async fn failed_fences_spend_the_same_durable_deadline() {
                 .await
                 .unwrap()
         );
-        let saved = RunCheckpoint::load(&service.store, &run)
-            .await
-            .unwrap()
-            .unwrap();
+        let saved = required_checkpoint(&service.store, &run).await;
         let remaining = saved.remaining_ms.flatten().unwrap();
         assert!(remaining <= previous && (index != 0 || remaining < previous));
         assert!(saved.recovery_deadline_ms.is_some());
@@ -3519,11 +3373,7 @@ async fn failed_fences_spend_the_same_durable_deadline() {
         Some(EXPIRED_RECOVERY_WAIT)
     );
     allow.store(true, Ordering::SeqCst);
-    assert!(
-        !recover(&service, &service.store.run(&run).await.unwrap())
-            .await
-            .unwrap()
-    );
+    assert!(!recover_latest(&service, &run).await);
     let state = service.store.run_state(&run).await.unwrap();
     assert_eq!(state.status, RunStatus::Failed);
     assert_eq!(state.error.as_deref(), Some("Run exceeded its time limit."));
@@ -3621,11 +3471,8 @@ async fn refused_native_preparation_fences_its_saved_process_and_offline_lease()
         "/internal/execution/{node}/runs/{attempt}",
         delete(|| async { StatusCode::SERVICE_UNAVAILABLE }),
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move { axum::serve(listener, relay).await.unwrap() });
-    let (_root, service, _chat, run, _workspace) =
-        fixture_with_urls(format!("http://{address}"), String::new()).await;
+    let (url, server) = serve_locally(relay).await;
+    let (_root, service, _chat, run, _workspace) = fixture_with_urls(url, String::new()).await;
     let mut client = tokio::process::Command::new("sleep")
         .arg("60")
         .kill_on_drop(true)
@@ -3714,10 +3561,8 @@ async fn capacity_wait_before_reservation_does_not_recover_a_local_runner() {
     assert_eq!(state.status, RunStatus::Queued);
     assert!(!state.recovery_pending);
     assert!(
-        RunCheckpoint::load(&service.store, &run)
+        required_checkpoint(&service.store, &run)
             .await
-            .unwrap()
-            .unwrap()
             .runner_id()
             .is_none()
     );
@@ -3735,13 +3580,22 @@ async fn capacity_wait_before_reservation_does_not_recover_a_local_runner() {
 
 #[tokio::test]
 async fn recovery_fences_completed_failed_turn() {
-    use axum::{Router, routing::any};
-    let app = Router::new().fallback(any(|| async { axum::http::StatusCode::NO_CONTENT }));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let (_root, service, _chat, run, _workspace) =
-        fixture_with_runner(format!("http://{address}")).await;
+    use axum::{Router, http::StatusCode, routing::delete};
+    use std::sync::atomic::AtomicBool;
+
+    let fenced = Arc::new(AtomicBool::new(false));
+    let app = Router::new().route(
+        "/runs/old-attempt",
+        delete({
+            let fenced = fenced.clone();
+            move || async move {
+                fenced.store(true, Ordering::SeqCst);
+                StatusCode::NO_CONTENT
+            }
+        }),
+    );
+    let (url, server) = serve_locally(app).await;
+    let (_root, service, _chat, run, _workspace) = fixture_with_runner(url).await;
     for (terminal_code, cancelled) in [(70, false), (0, false), (70, true), (0, true)] {
         let saved = RunCheckpoint::from_value(json!({
             "prepared": { "backend": "native", "isolated": true },
@@ -3762,10 +3616,10 @@ async fn recovery_fences_completed_failed_turn() {
             )
             .await
             .unwrap();
+        assert!(!recover_latest(&service, &run).await);
         assert!(
-            !recover(&service, &service.store.run(&run).await.unwrap())
-                .await
-                .unwrap()
+            fenced.swap(false, Ordering::SeqCst),
+            "missing fence for terminal code {terminal_code}, cancelled={cancelled}"
         );
         let state = service.store.run_state(&run).await.unwrap();
         assert_eq!(
@@ -3778,10 +3632,7 @@ async fn recovery_fences_completed_failed_turn() {
                 RunStatus::Failed
             }
         );
-        let current = RunCheckpoint::load(&service.store, &run)
-            .await
-            .unwrap()
-            .unwrap();
+        let current = required_checkpoint(&service.store, &run).await;
         assert!(current.completed());
         assert_eq!(current.terminal_code(), Some(terminal_code));
     }
@@ -3805,24 +3656,24 @@ async fn failed_observation_commit_does_not_repeat_network_reads() {
             axum::Json(json!({ "StatusCode": 0 })).into_response()
         }
     }));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let (_root, service, _chat, run, _workspace) =
-        fixture_with_runner(format!("http://{address}")).await;
-    let saved = RunCheckpoint::from_value(json!({
-        "prepared": { "backend": "native", "isolated": true },
-        "runnerId": "old-attempt", "completed": true, "controllerRecoveries": 3,
-        "remainingMs": null,
-    }))
-    .unwrap();
-    saved.store(&service.store, &run).await.unwrap();
+    let (url, server) = serve_locally(app).await;
+    let (_root, service, _chat, run, _workspace) = fixture_with_runner(url).await;
+    save_completed_checkpoint(&service.store, &run).await;
     service.store.write(|db| {
         db.0.execute_batch("CREATE TRIGGER refuse_checkpoint BEFORE UPDATE ON conversation_checkpoints WHEN json_extract(OLD.state, '$.controllerObservation.requests') >= 1 BEGIN SELECT RAISE(ABORT, 'fixture write refused'); END")?;
         Ok(())
     }).await.unwrap();
     for _ in 0..2 {
-        let _ = recover(&service, &service.store.run(&run).await.unwrap()).await;
+        let current = service.store.run(&run).await.unwrap();
+        let error = recover(&service, &current).await.unwrap_err();
+
+        // The trigger's SQLite constraint violation maps to a conflict.
+        assert_eq!(error.status, 409);
+        let saved = required_checkpoint(&service.store, &run).await;
+        assert!(saved.terminal_code.is_none());
+        let observation = saved.controller_observation.unwrap();
+        assert_eq!(observation.requests, 1);
+        assert!(observation.in_flight);
     }
     service
         .store
@@ -3832,11 +3683,7 @@ async fn failed_observation_commit_does_not_repeat_network_reads() {
         })
         .await
         .unwrap();
-    assert!(
-        !recover(&service, &service.store.run(&run).await.unwrap())
-            .await
-            .unwrap()
-    );
+    assert!(!recover_latest(&service, &run).await);
     assert_eq!(
         reads.load(Ordering::SeqCst),
         1,
@@ -3848,38 +3695,16 @@ async fn failed_observation_commit_does_not_repeat_network_reads() {
 
 #[tokio::test]
 async fn shutdown_during_recovery_observation_preserves_pending_result() {
-    use axum::{Router, routing::any};
-    let entered = Arc::new(tokio::sync::Notify::new());
-    let seen = entered.clone();
-    let app = Router::new().fallback(any(move || {
-        let seen = seen.clone();
-        async move {
-            seen.notify_one();
-            std::future::pending::<()>().await;
-            axum::http::StatusCode::OK
-        }
-    }));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let (_root, service, _chat, run, _workspace) =
-        fixture_with_runner(format!("http://{address}")).await;
-    let saved = RunCheckpoint::from_value(json!({
-        "prepared": { "backend": "native", "isolated": true },
-        "runnerId": "old-attempt", "completed": true, "controllerRecoveries": 3,
-        "remainingMs": null,
-    }))
-    .unwrap();
-    saved.store(&service.store, &run).await.unwrap();
+    let (app, entered) = pending_controller();
+    let (url, server) = serve_locally(app).await;
+    let (_root, service, _chat, run, _workspace) = fixture_with_runner(url).await;
+    save_completed_checkpoint(&service.store, &run).await;
     let (s, id) = (service.clone(), run.clone());
     let task = tokio::spawn(async move { recover(&s, &s.store.run(&id).await.unwrap()).await });
     entered.notified().await;
     service.shutdown.cancel();
     let _ = task.await.unwrap();
-    let saved = RunCheckpoint::load(&service.store, &run)
-        .await
-        .unwrap()
-        .unwrap();
+    let saved = required_checkpoint(&service.store, &run).await;
     assert!(
         saved.terminal_code.is_none(),
         "shutdown must leave observation pending"
@@ -3927,23 +3752,9 @@ fn recovery_observation_is_capped_by_the_remaining_execution_deadline() {
 
 #[tokio::test]
 async fn cancellation_interrupts_a_pending_scheduler_observation() {
-    use axum::{Router, routing::any};
-    let entered = Arc::new(tokio::sync::Notify::new());
-    let app = Router::new().fallback(any({
-        let entered = entered.clone();
-        move || {
-            let entered = entered.clone();
-            async move {
-                entered.notify_one();
-                std::future::pending::<axum::http::StatusCode>().await
-            }
-        }
-    }));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let (_root, service, _chat, run, _workspace) =
-        fixture_with_runner(format!("http://{address}")).await;
+    let (app, entered) = pending_controller();
+    let (url, server) = serve_locally(app).await;
+    let (_root, service, _chat, run, _workspace) = fixture_with_runner(url).await;
     RunCheckpoint::from_value(json!({
         "prepared":{"backend":"native","isolated":true},"runnerId":"old-attempt","remainingMs":null
     }))
@@ -3968,10 +3779,7 @@ async fn cancellation_interrupts_a_pending_scheduler_observation() {
     // assert the pending observation itself was released promptly.
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
-            let saved = RunCheckpoint::load(&service.store, &run)
-                .await
-                .unwrap()
-                .unwrap();
+            let saved = required_checkpoint(&service.store, &run).await;
             if saved
                 .controller_observation
                 .as_ref()
@@ -3995,6 +3803,7 @@ async fn delayed_native_interruption_reports_progress_only_for_reserved_recovery
     service
         .store
         .transaction(move |db| {
+            let mut after = 0;
             for (reserved, remaining, retry) in [
                 (true, None, true),
                 (true, Some(0), false),
@@ -4016,13 +3825,21 @@ async fn delayed_native_interruption_reports_progress_only_for_reserved_recovery
                 }))?;
                 saved.store_in(db, &run)?;
                 assert_eq!(finish_recovery(db, &run, Some(&saved))?, retry);
-                let events = db.events_fixture(&run, 0, 100)?;
+                let events = db.event_page(&run, after, 100)?;
                 let event = events
                     .iter()
                     .rev()
-                    .find(|e| e["text"] == "Connection interrupted")
-                    .unwrap();
-                assert_eq!(event["type"], if retry { "status" } else { "error" });
+                    .find(|event| event.text == "Connection interrupted")
+                    .expect("this recovery must publish its own interruption");
+                assert_eq!(
+                    event.kind,
+                    if retry {
+                        EventKind::Status
+                    } else {
+                        EventKind::Error
+                    }
+                );
+                after = events.last().unwrap().id;
             }
             Ok(())
         })
@@ -4517,11 +4334,8 @@ async fn verify_native_cleanup_with_process_failure(queued: bool) {
                 }))
             }),
         );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let (_root, service, _chat, run, _workspace) =
-        fixture_with_runner(format!("http://{address}")).await;
+    let (url, server) = serve_locally(app).await;
+    let (_root, service, _chat, run, _workspace) = fixture_with_runner(url).await;
     let id = run.clone();
     let saved = service
         .store
@@ -4557,10 +4371,7 @@ async fn verify_native_cleanup_with_process_failure(queued: bool) {
         .unwrap();
     if queued {
         assert!(matches!(disposition, recovery::FenceDisposition::Fenced));
-        let saved = RunCheckpoint::load(&service.store, &run)
-            .await
-            .unwrap()
-            .unwrap();
+        let saved = required_checkpoint(&service.store, &run).await;
         assert!(saved.native_cleanup_failure());
         assert!(saved.finalization_error().unwrap().contains("disk pending"));
         server.abort();
@@ -4571,10 +4382,7 @@ async fn verify_native_cleanup_with_process_failure(queued: bool) {
         disposition,
         recovery::FenceDisposition::DeferredNativeCleanup
     ));
-    let saved = RunCheckpoint::load(&service.store, &run)
-        .await
-        .unwrap()
-        .unwrap();
+    let saved = required_checkpoint(&service.store, &run).await;
     recovery::observe_pending_native_cleanup(&service, &run, saved)
         .await
         .unwrap();
@@ -4611,11 +4419,8 @@ async fn vm_fence_reports_an_unstopped_process_before_turn_settlement() {
             }))
         }),
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let (_root, service, _chat, run, _workspace) =
-        fixture_with_runner(format!("http://{address}")).await;
+    let (url, server) = serve_locally(app).await;
+    let (_root, service, _chat, run, _workspace) = fixture_with_runner(url).await;
     for (completed, pending) in [(false, false), (true, false), (false, true)] {
         let id = run.clone();
         let checkpoint = service
@@ -4673,11 +4478,8 @@ async fn a_queued_fresh_turn_cannot_hide_the_old_controller_flush_failure() {
         "/runs/old-attempt",
         delete(|| async { Json(json!({ "StatusCode": 70, "FinalizationFailed": true })) }),
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let (_root, service, _chat, run, _workspace) =
-        fixture_with_runner(format!("http://{address}")).await;
+    let (url, server) = serve_locally(app).await;
+    let (_root, service, _chat, run, _workspace) = fixture_with_runner(url).await;
     let checkpoint = service
         .store
         .transaction({
@@ -4765,11 +4567,8 @@ async fn expiry_keeps_a_control_fault_received_only_by_the_background_observer()
             )
         }),
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let (_root, service, _chat, run, _workspace) =
-        fixture_with_runner(format!("http://{address}")).await;
+    let (url, server) = serve_locally(app).await;
+    let (_root, service, _chat, run, _workspace) = fixture_with_runner(url).await;
     let deadline = now() - 1;
     service.store.transaction({
         let run = run.clone();
@@ -4845,11 +4644,8 @@ async fn expiry_keeps_a_control_fault_delivered_late_only_while_its_turn_is_curr
                 }
             }),
         );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let (_root, service, _chat, run, _workspace) =
-            fixture_with_runner(format!("http://{address}")).await;
+        let (url, server) = serve_locally(app).await;
+        let (_root, service, _chat, run, _workspace) = fixture_with_runner(url).await;
         let deadline = now() - 1;
         service.store.transaction({
             let run = run.clone();
@@ -5000,12 +4796,9 @@ async fn intact_provider_failure_is_paid_after_restart_without_controller_charge
             }
         }
     }));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (url, server) = serve_locally(app).await;
     for count in [0, 3] {
-        let (_root, service, _chat, run, _workspace) =
-            fixture_with_runner(format!("http://{address}")).await;
+        let (_root, service, _chat, run, _workspace) = fixture_with_runner(url.clone()).await;
         service
             .store
             .change_run(
@@ -5053,42 +4846,26 @@ async fn intact_provider_failure_is_paid_after_restart_without_controller_charge
             )
             .await
             .unwrap();
-        let before = RunCheckpoint::load(&service.store, &run)
-            .await
-            .unwrap()
-            .unwrap();
+        let before = required_checkpoint(&service.store, &run).await;
         assert!(before.terminal_code.is_none());
         assert!(before.output_interrupted.is_none());
         assert!(before.provider_retry_reservation.is_none());
-        assert!(
-            !recover(&service, &service.store.run(&run).await.unwrap())
-                .await
-                .unwrap()
-        );
+        assert!(!recover_latest(&service, &run).await);
         let waiting = service.store.run_state(&run).await.unwrap();
         assert_eq!(waiting.status, RunStatus::Queued, "count={count}");
         let retry = waiting.retry.unwrap();
         assert_eq!(retry.attempt, 1);
         assert!(retry.next_attempt_at.is_some_and(|at| at > now()));
-        let paid = RunCheckpoint::load(&service.store, &run)
-            .await
-            .unwrap()
-            .unwrap();
+        let paid = required_checkpoint(&service.store, &run).await;
         assert!(paid.has_provider_retry_reservation());
         assert_eq!(paid.controller_recoveries(), count);
-        assert!(
-            recover(&service, &service.store.run(&run).await.unwrap())
-                .await
-                .unwrap()
-        );
+        assert!(recover_latest(&service, &run).await);
         let again = service.store.run_state(&run).await.unwrap().retry.unwrap();
         assert_eq!(again.attempt, 1);
         assert_eq!(again.next_attempt_at, retry.next_attempt_at);
         assert_eq!(
-            RunCheckpoint::load(&service.store, &run)
+            required_checkpoint(&service.store, &run)
                 .await
-                .unwrap()
-                .unwrap()
                 .controller_recoveries(),
             count
         );
@@ -5198,7 +4975,6 @@ async fn managed_completed_recovery_requires_healthy_finalization_and_cancellati
                     let expected = if cancel { RunStatus::Cancelled }
                         else if code == Some(0) { RunStatus::Succeeded } else { RunStatus::Failed };
                     assert_eq!(current.status, expected, "{backend} {code:?}");
-                    assert_eq!(saved.controller_recoveries(), 3);
                     Ok(())
                 }).await.unwrap();
             }
@@ -5422,9 +5198,7 @@ async fn restarted_native_replacement_preserves_paid_retry_and_restores_provisio
                 }
             }
         }));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (url, server) = serve_locally(app).await;
         let (_root, service, _, run, _) = fixture_with_runner(url).await;
         let id = run.clone();
         let deadline = now() + 60_000;
@@ -5457,14 +5231,9 @@ async fn restarted_native_replacement_preserves_paid_retry_and_restores_provisio
             }
             saved.store_in(db, &id)
         }).await.unwrap();
-        recover(&service, &service.store.run(&run).await.unwrap())
-            .await
-            .unwrap();
+        recover_latest(&service, &run).await;
         let state = service.store.run_state(&run).await.unwrap();
-        let saved = RunCheckpoint::load(&service.store, &run)
-            .await
-            .unwrap()
-            .unwrap();
+        let saved = required_checkpoint(&service.store, &run).await;
         assert_eq!(
             saved.native_resume,
             Some(NativeResume::Preparing { deadline })
@@ -5528,11 +5297,8 @@ async fn restarted_replacement_settles_a_quota_refusal_published_during_fencing(
             }
         }
     }));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let (_root, service, _chat, run, _workspace) =
-        fixture_with_runner(format!("http://{address}")).await;
+    let (url, server) = serve_locally(app).await;
+    let (_root, service, _chat, run, _workspace) = fixture_with_runner(url).await;
     service
         .store
         .change_run(
@@ -5558,10 +5324,7 @@ async fn restarted_replacement_settles_a_quota_refusal_published_during_fencing(
     let current = service.store.run(&run).await.unwrap();
     assert!(!recover(&service, &current).await.unwrap());
     assert!(fenced.load(Ordering::SeqCst));
-    let saved = RunCheckpoint::load(&service.store, &run)
-        .await
-        .unwrap()
-        .unwrap();
+    let saved = required_checkpoint(&service.store, &run).await;
     assert!(!saved.native_resume_uncertain());
     assert_eq!(saved.launched_turn.as_deref(), Some("previous-input"));
     service
@@ -5602,11 +5365,8 @@ async fn fencing_rejects_replacement_before_and_during_delete() {
             }
         }
     }));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let (_root, service, _chat, run, _workspace) =
-        fixture_with_runner(format!("http://{address}")).await;
+    let (url, server) = serve_locally(app).await;
+    let (_root, service, _chat, run, _workspace) = fixture_with_runner(url).await;
     let original = RunCheckpoint::from_value(json!({
         "prepared": { "backend": "native", "isolated": true }, "runnerId": "old-attempt",
         "completed": true, "terminalCode": 0, "remainingMs": null,
@@ -5643,10 +5403,7 @@ async fn fencing_rejects_replacement_before_and_during_delete() {
     replacement.store(&service.store, &run).await.unwrap();
     release.add_permits(1);
     assert!(task.await.unwrap().is_err());
-    let current = RunCheckpoint::load(&service.store, &run)
-        .await
-        .unwrap()
-        .unwrap();
+    let current = required_checkpoint(&service.store, &run).await;
     assert_eq!(current.runner_id(), Some("new-attempt"));
     assert_eq!(current.process(), replacement.process());
     assert_eq!(deletes.load(Ordering::SeqCst), 1);
@@ -5677,13 +5434,8 @@ async fn restart_reconciliation_cannot_fence_a_replacement_and_honors_concurrent
                 axum::Json(json!({ "StatusCode": 0 })).into_response()
             }
         }));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-        let (_root, service, _chat, run, _workspace) =
-            fixture_with_runner(format!("http://{address}")).await;
+        let (url, server) = serve_locally(app).await;
+        let (_root, service, _chat, run, _workspace) = fixture_with_runner(url).await;
         let saved = RunCheckpoint::from_value(json!({
             "prepared": { "backend": "native", "isolated": true },
             "runnerId": "old-attempt", "completed": true, "controllerRecoveries": 3,
@@ -5712,10 +5464,7 @@ async fn restart_reconciliation_cannot_fence_a_replacement_and_honors_concurrent
         release.notify_one();
         assert!(!recovering.await.unwrap().unwrap());
         if replace {
-            let current = RunCheckpoint::load(&service.store, &run)
-                .await
-                .unwrap()
-                .unwrap();
+            let current = required_checkpoint(&service.store, &run).await;
             assert_eq!(current.runner_id(), Some("new-attempt"));
             assert_eq!(current.terminal_code(), None);
             assert_eq!(deletes.load(Ordering::SeqCst), 0);
@@ -5747,24 +5496,15 @@ async fn a_new_turn_cannot_reuse_the_previous_attempts_healthy_exit() {
             axum::Json(json!({ "StatusCode": 0 })).into_response()
         }
     }));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-    let (_root, service, _chat, run, _workspace) =
-        fixture_with_runner(format!("http://{address}")).await;
+    let (url, server) = serve_locally(app).await;
+    let (_root, service, _chat, run, _workspace) = fixture_with_runner(url).await;
     let saved = RunCheckpoint::from_value(json!({
         "prepared": { "backend": "native", "isolated": true },
         "runnerId": "old-attempt", "completed": false, "terminalCode": null,
     }))
     .unwrap();
     saved.store(&service.store, &run).await.unwrap();
-    assert!(
-        recover(&service, &service.store.run(&run).await.unwrap())
-            .await
-            .unwrap()
-    );
+    assert!(recover_latest(&service, &run).await);
     assert_eq!(waits.load(Ordering::SeqCst), 0);
     assert_eq!(
         service.store.run_state(&run).await.unwrap().status,
@@ -6207,9 +5947,7 @@ async fn check_cleanup_observation(restart_before_publication: bool, shutdown_du
                 }
             }),
         );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (url, server) = serve_locally(app).await;
     let (_root, service, _chat, run, _workspace) = fixture_with_runner(url).await;
     assert!(evidence.set((service.clone(), run.clone())).is_ok());
     let mut saved = RunCheckpoint::from_value(json!({
@@ -6249,10 +5987,7 @@ async fn check_cleanup_observation(restart_before_publication: bool, shutdown_du
     assert!(probed.load(Ordering::Acquire));
     if shutdown_during_probe {
         assert_eq!(recovered.unwrap_err().message, "Worker is restarting.");
-        let saved = RunCheckpoint::load(&service.store, &run)
-            .await
-            .unwrap()
-            .unwrap();
+        let saved = required_checkpoint(&service.store, &run).await;
         assert!(saved.cleanup_observation_pending());
         assert_eq!(
             saved.finalization_error(),
@@ -6269,10 +6004,7 @@ async fn check_cleanup_observation(restart_before_publication: bool, shutdown_du
     }
     assert!(!recovered.unwrap());
     assert_eq!(service.store.run(&run).await.unwrap()["status"], "failed");
-    let saved = RunCheckpoint::load(&service.store, &run)
-        .await
-        .unwrap()
-        .unwrap();
+    let saved = required_checkpoint(&service.store, &run).await;
     assert!(!saved.cleanup_observation_pending());
     assert!(
         saved
@@ -6442,16 +6174,42 @@ async fn completed_turn_with_late_controller_failure_settles_without_relaunch() 
         .await
         .unwrap();
     }
-    let saved = RunCheckpoint::load(&service.store, &run_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let saved = required_checkpoint(&service.store, &run_id).await;
     assert_eq!(saved.last_error(), "Workspace sealing failed");
     let run = service.store.run(&run_id).await.unwrap();
     assert!(!recover(&service, &run).await.unwrap());
     assert_eq!(
         service.store.run(&run_id).await.unwrap()["status"],
         "succeeded"
+    );
+}
+
+async fn assert_conversation_purged(
+    service: &Service,
+    chat_id: &str,
+    run_id: &str,
+    workspace: &std::path::Path,
+) {
+    assert!(
+        service
+            .store
+            .conversation_boundary(chat_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(service.store.run(run_id).await.unwrap_err().status, 404);
+    assert!(
+        service
+            .store
+            .checkpoint_boundary(run_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        !workspace.exists(),
+        "The purged run directory must stay absent"
     );
 }
 
@@ -6531,27 +6289,7 @@ async fn deletion_during_account_preparation_leaves_no_orphan_files() {
             .is_none()
     );
     service.cleanup_conversations().await.unwrap();
-    assert!(
-        service
-            .store
-            .conversation_boundary(&chat_id)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert_eq!(service.store.run(&run_id).await.unwrap_err().status, 404);
-    assert!(
-        service
-            .store
-            .checkpoint_boundary(&run_id)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        !workspace.exists(),
-        "Account preparation must not recreate a purged run directory"
-    );
+    assert_conversation_purged(&service, &chat_id, &run_id, &workspace).await;
 }
 
 #[tokio::test]
@@ -6674,24 +6412,7 @@ async fn deletion_committed_before_registration_prevents_stale_admission() {
     service.worker.cancel(&service, &run_id).await.unwrap();
     assert!(service.worker.active.lock().await.is_empty());
     service.cleanup_conversations().await.unwrap();
-    assert!(
-        service
-            .store
-            .conversation_boundary(&chat_id)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert_eq!(service.store.run(&run_id).await.unwrap_err().status, 404);
-    assert!(
-        service
-            .store
-            .checkpoint_boundary(&run_id)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert!(!workspace.exists());
+    assert_conversation_purged(&service, &chat_id, &run_id, &workspace).await;
     assert!(
         !service
             .worker
@@ -6773,6 +6494,50 @@ async fn an_admission_prepared_before_merge_cannot_register_after_resume() {
     );
 }
 
+fn restart_native_dispatch(
+    db: &mut Db<'_>,
+    id: &str,
+    provider: &str,
+    deadline: i64,
+    held: bool,
+) -> Result<()> {
+    db.update_run_boundary_fixture(
+        id,
+        &json!({ "snapshot": { "agent": { "provider": provider } } }),
+    )?;
+    db.change_run(
+        id,
+        crate::runs::RunChanges {
+            status: Some(RunStatus::Running),
+            resume_available: Some(true),
+            session_id: Some(Some("saved-session".into())),
+            boundary: Some(json!({
+                "chatExecution": { "messageId": "input", "recovery": true },
+            })),
+            ..Default::default()
+        },
+    )?;
+
+    let mut saved = RunCheckpoint::from_value(json!({
+        "prepared": { "backend": "native", "isolated": true },
+        "runnerId": "attempt",
+        "launched": true,
+        "launchedTurn": "input",
+        "nativeResume": { "state": "dispatched", "deadline": deadline },
+        "nativeRecoveryTurn": "wire-turn",
+        "remainingMs": null,
+    }))?;
+    if held {
+        saved.held_environment = Some(super::super::checkpoint::HeldEnvironment {
+            attempt: "attempt".into(),
+            generation: "generation".into(),
+            expires_at: deadline,
+        });
+    }
+    saved.store_in(db, id)?;
+    super::super::restore_after_restart(db)
+}
+
 #[tokio::test]
 async fn restarted_native_dispatch_reaches_history_reconciliation_after_fencing() {
     for provider in ["codex", "claude"] {
@@ -6781,34 +6546,8 @@ async fn restarted_native_dispatch_reaches_history_reconciliation_after_fencing(
         service
             .store
             .transaction(move |db| {
-                db.update_run_boundary_fixture(
-                    &id,
-                    &json!({ "snapshot": { "agent": { "provider": provider } } }),
-                )?;
                 let deadline = now() + 120_000;
-                db.change_run(
-                    &id,
-                    crate::runs::RunChanges {
-                        status: Some(RunStatus::Running),
-                        resume_available: Some(true),
-                        session_id: Some(Some("saved-session".into())),
-                        boundary: Some(json!({
-                            "chatExecution": { "messageId": "input", "recovery": true },
-                        })),
-                        ..Default::default()
-                    },
-                )?;
-                let saved = RunCheckpoint::from_value(json!({
-                    "prepared": { "backend": "native", "isolated": true },
-                    "runnerId": "attempt", "launched": true, "launchedTurn": "input",
-                    "nativeResume": { "state": "dispatched", "deadline": deadline },
-                    "nativeRecoveryTurn": "wire-turn", "remainingMs": null,
-                    "heldEnvironment": {
-                        "attempt": "attempt", "generation": "generation", "expiresAt": deadline,
-                    },
-                }))?;
-                saved.store_in(db, &id)?;
-                super::super::restore_after_restart(db)?;
+                restart_native_dispatch(db, &id, provider, deadline, true)?;
                 assert!(db.run_state(&id)?.unwrap().recovery_pending);
                 let saved = RunCheckpoint::load_in(db, &id)?.unwrap();
                 assert!(saved.held_environment.is_none());
@@ -7053,31 +6792,8 @@ async fn an_expired_native_dispatch_stays_uncertain() {
         service
             .store
             .transaction(move |db| {
-                db.update_run_boundary_fixture(
-                    &id,
-                    &json!({ "snapshot": { "agent": { "provider": provider } } }),
-                )?;
-                db.change_run(
-                    &id,
-                    crate::runs::RunChanges {
-                        status: Some(RunStatus::Running),
-                        resume_available: Some(true),
-                        session_id: Some(Some("saved-session".into())),
-                        boundary: Some(json!({
-                            "chatExecution": { "messageId": "input", "recovery": true },
-                        })),
-                        ..Default::default()
-                    },
-                )?;
                 let deadline = now() + if queued { 120_000 } else { -1 };
-                let saved = RunCheckpoint::from_value(json!({
-                    "prepared": { "backend": "native", "isolated": true },
-                    "runnerId": "attempt", "launched": true, "launchedTurn": "input",
-                    "nativeResume": { "state": "dispatched", "deadline": deadline },
-                    "nativeRecoveryTurn": "wire-turn", "remainingMs": null,
-                }))?;
-                saved.store_in(db, &id)?;
-                super::super::restore_after_restart(db)?;
+                restart_native_dispatch(db, &id, provider, deadline, false)?;
                 let saved = RunCheckpoint::load_in(db, &id)?.unwrap();
                 assert_eq!(finish_recovery(db, &id, Some(&saved))?, queued);
                 if queued {

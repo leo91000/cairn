@@ -31,7 +31,6 @@ const harness = {
     })
   },
   route: () => state.transportRoute,
-  start: () => installationTransport.start(),
   stopNegotiation: () => installationTransport.stop(),
   stop() {
     live?.close()
@@ -73,5 +72,7 @@ const harness = {
     })
   },
 }
+
+export type Harness = typeof harness
 
 Object.assign(window, { ci4: harness })

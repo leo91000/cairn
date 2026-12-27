@@ -1,5 +1,7 @@
 package build.cairn.app.ui
 
+import build.cairn.app.data.jsNumberString
+import build.cairn.contracts.DiagramSpec.Limits as DiagramLimits
 import java.math.BigDecimal
 import java.math.BigInteger
 import java.math.RoundingMode
@@ -127,8 +129,6 @@ internal val COLOR =
         "(?:#[0-9A-Fa-f]{3,8}|(?:[Rr][Gg][Bb][Aa]?|[Hh][Ss][Ll][Aa]?)\\([0-9$SPACE_CHARS.,%/-]+\\)|[A-Za-z]{3,20})"
     )
 private val IMPORTANT = Regex("![Ii][Mm][Pp][Oo][Rr][Tt][Aa][Nn][Tt]")
-
-internal fun isDiagramColor(value: String) = COLOR.matches(value)
 
 internal fun parseStyle(value: String): DiagramStyle? {
     var style = DiagramStyle()
@@ -338,8 +338,6 @@ internal class GraphBuilder {
         )
             throw DiagramError("Links between a group and its own descendants are not supported.")
 
-        val known = nodes.map { it.id }.toSet() + clusters.keys
-        val edges = edges.filter { known.contains(it.from) && known.contains(it.to) }
         return GraphDiagram(
             title?.takeIf { it.isNotEmpty() },
             dir,
@@ -385,11 +383,10 @@ internal class GraphBuilder {
             keyword == "interpolate"
     }
 
-    /** `Number(index)` when it is an integer, as the key a link index looks up. */
     private fun integerKey(index: String): String? {
         val value = jsNumber(index)
-        if (!value.isFinite() || value != floor(value)) return null
-        return if (abs(value) < 1e15) value.toLong().toString() else "big:$value"
+        if (value < 0 || value >= DiagramLimits.EDGES || value != floor(value)) return null
+        return value.toInt().toString()
     }
 }
 
@@ -436,7 +433,6 @@ internal fun jsRound(value: Double): Double {
 private val DECIMAL_LITERAL = Regex("[+-]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
 private val FLOAT_PREFIX =
     Regex("^[+-]?(?:Infinity|(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?)")
-private val INTEGER_PREFIX = Regex("^[+-]?[0-9]+")
 
 /** `Number(value)`. */
 internal fun jsNumber(value: String): Double {
@@ -452,9 +448,13 @@ internal fun jsNumber(value: String): Double {
             "0B" -> 2
             else -> 0
         }
-    if (radix != 0)
-        return runCatching { BigInteger(text.substring(2), radix).toDouble() }
-            .getOrDefault(Double.NaN)
+    if (radix != 0) {
+        val digits = text.substring(2)
+        if (digits.isEmpty() || digits.any { it.code > 127 || it.digitToIntOrNull(radix) == null })
+            return Double.NaN
+        return BigInteger(digits, radix).toDouble()
+    }
+
     return when {
         text == "Infinity" || text == "+Infinity" -> Double.POSITIVE_INFINITY
         text == "-Infinity" -> Double.NEGATIVE_INFINITY
@@ -472,25 +472,6 @@ internal fun jsParseFloat(value: String): Double {
         "-Infinity" -> Double.NEGATIVE_INFINITY
         else -> prefix.toDouble()
     }
-}
-
-/** `Number.parseInt(value, 10)`. */
-internal fun jsParseInt(value: String): Double =
-    INTEGER_PREFIX.find(value.trimStart(::isJsSpace))?.value?.toDouble() ?: Double.NaN
-
-/** `String(value)` for the finite numbers a diagram prints. */
-internal fun jsNumberString(value: Double): String {
-    if (value.isNaN()) return "NaN"
-    if (value.isInfinite()) return if (value > 0) "Infinity" else "-Infinity"
-    if (value == 0.0) return "0"
-    if (value == floor(value) && abs(value) < 1e21) return BigDecimal(value).toPlainString()
-    val decimal = BigDecimal(value.toString())
-    if (abs(value) >= 1e-6 && abs(value) < 1e21) return decimal.stripTrailingZeros().toPlainString()
-    val digits = decimal.unscaledValue().abs().toString().trimEnd('0').ifEmpty { "0" }
-    val exponent = decimal.precision() - decimal.scale() - 1
-    val mantissa = if (digits.length > 1) "${digits[0]}.${digits.substring(1)}" else digits
-    val sign = if (value < 0) "-" else ""
-    return "$sign${mantissa}e${if (exponent >= 0) "+" else "-"}${abs(exponent)}"
 }
 
 /** `value.toLocaleString('en-US')`: grouped thousands and at most three decimals. */

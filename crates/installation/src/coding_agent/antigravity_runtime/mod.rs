@@ -77,7 +77,6 @@ pub(crate) fn environment(
     // Ambient credentials cannot override a leased account.
     env.retain(|key, _| {
         !key.ends_with("_API_KEY")
-            && !key.starts_with("AGY_")
             && !key.starts_with("GOOGLE_CLOUD_")
             && !key.starts_with("GOOGLE_GEMINI_")
             && key != "GOOGLE_APPLICATION_CREDENTIALS"
@@ -206,21 +205,10 @@ pub(crate) async fn prepare_native_home(
     Ok(())
 }
 
-/// A plain `MAJOR.MINOR.PATCH` release.
-fn release(version: &str) -> Option<[u64; 3]> {
-    let mut parts = version.trim().split('.').map(|part| {
-        (!part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
-            .then(|| part.parse().ok())
-            .flatten()
-    });
-    let release = [parts.next()??, parts.next()??, parts.next()??];
-    parts.next().is_none().then_some(release)
-}
-
 /// A stable release at or after [`MINIMUM`].
-pub(crate) fn supported_version(version: &str) -> bool {
-    release(version)
-        .is_some_and(|version| release(MINIMUM).is_some_and(|minimum| version >= minimum))
+fn supported_version(version: &str) -> Option<[u64; 3]> {
+    let minimum = super::parse_release(MINIMUM)?;
+    super::parse_release(version.trim()).filter(|version| *version >= minimum)
 }
 
 pub(crate) const CLI_UNAVAILABLE: &str = "The Antigravity CLI is not installed on this execution node. On a native node, rerun the native installer to update its supervisor, then restart cairn-native-node.";
@@ -254,9 +242,7 @@ pub(crate) async fn check_version(config: &Config, env: &Environment) -> Result<
     {
         return Err(turn::antigravity_disk_error());
     }
-    let version =
-        release(&output.stdout).filter(|_| output.success && supported_version(&output.stdout));
-    let Some(version) = version else {
+    let Some(version) = supported_version(&output.stdout).filter(|_| output.success) else {
         return Err(Error::coded(
             503,
             CLI_UNAVAILABLE_CODE,
@@ -487,8 +473,7 @@ impl Catalog {
     }
 
     async fn list_in(s: &Service, home: &Path, credentials: &Value) -> Result<Vec<Value>> {
-        let home = home.to_owned();
-        prepare_native_home(&s.config, &home, Some(credentials)).await?;
+        prepare_native_home(&s.config, home, Some(credentials)).await?;
         let settings_dir = home.join(".gemini/antigravity-cli");
         private_dir(&settings_dir).await?;
         let mut settings = json!({});
@@ -500,14 +485,14 @@ impl Catalog {
             &serde_json::to_vec(&settings)?,
         )
         .await?;
-        let env = environment(&s.config, &home, Some(credentials));
+        let env = environment(&s.config, home, Some(credentials));
         check_version(&s.config, &env).await?;
         let output = bounded_output(
             command(
                 &s.config.antigravity_bin,
                 &["models".into()],
                 &env,
-                Some(&home),
+                Some(home),
             ),
             Duration::from_secs(60),
             1_000_000,
@@ -860,11 +845,12 @@ mod tests {
 
     #[test]
     fn only_stable_releases_from_the_minimum_are_supported() {
-        assert!(supported_version("1.5.14\n"));
-        assert!(supported_version("1.6.0"));
-        assert!(!supported_version("1.5.13"));
-        assert!(!supported_version("1.5.14-rc1"));
-        assert!(!supported_version(""));
+        assert_eq!(supported_version("1.5.14\n"), Some([1, 5, 14]));
+        assert_eq!(supported_version("1.6.0"), Some([1, 6, 0]));
+        assert_eq!(supported_version("2.0.0"), Some([2, 0, 0]));
+        assert_eq!(supported_version("1.5.13"), None);
+        assert_eq!(supported_version("1.5.14-rc1"), None);
+        assert_eq!(supported_version(""), None);
     }
 
     #[test]

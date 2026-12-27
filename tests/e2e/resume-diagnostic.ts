@@ -2,7 +2,7 @@ export const RESUME_DIAGNOSTIC_MARKER = 'CAIRN_RESUME_DIAGNOSTIC'
 
 const MAX_RECORDS = 16
 const MAX_REQUEST_COUNT = 10
-const stages = new Set([
+const stages = [
   'handler-entered',
   'guard-no-detail',
   'guard-busy',
@@ -15,8 +15,8 @@ const stages = new Set([
   'pause-attempt',
   'pause-returned',
   'caught',
-])
-const runStatuses = new Set([
+] as const
+const runStatuses = [
   'missing',
   'other',
   'queued',
@@ -26,35 +26,12 @@ const runStatuses = new Set([
   'cancelled',
   'succeeded',
   'idle',
-])
-const providers = new Set(['codex', 'claude', 'opencode', 'other'])
+] as const
+const providers = ['codex', 'claude', 'opencode', 'other'] as const
 
-export type ResumeDiagnosticStage
-  = | 'handler-entered'
-    | 'guard-no-detail'
-    | 'guard-busy'
-    | 'run-state'
-    | 'selection-start'
-    | 'catalog-state'
-    | 'selection-ready'
-    | 'resume-attempt'
-    | 'resume-returned'
-    | 'pause-attempt'
-    | 'pause-returned'
-    | 'caught'
-
-export type ResumeDiagnosticRunStatus
-  = | 'missing'
-    | 'other'
-    | 'queued'
-    | 'running'
-    | 'failed'
-    | 'interrupted'
-    | 'cancelled'
-    | 'succeeded'
-    | 'idle'
-
-export type ResumeDiagnosticProvider = 'codex' | 'claude' | 'opencode' | 'other'
+export type ResumeDiagnosticStage = typeof stages[number]
+export type ResumeDiagnosticRunStatus = typeof runStatuses[number]
+export type ResumeDiagnosticProvider = typeof providers[number]
 
 export interface ResumeDiagnosticRecord {
   stage: ResumeDiagnosticStage
@@ -72,8 +49,8 @@ export interface ResumeDiagnosticReport {
   stages: ResumeDiagnosticRecord[]
 }
 
-function allowlistedString(value: unknown, allowed: Set<string>) {
-  return typeof value === 'string' && allowed.has(value) ? value : undefined
+function allowlistedString<T extends string>(value: unknown, allowed: readonly T[]) {
+  return allowed.find(item => item === value)
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -104,13 +81,13 @@ export function projectResumeDiagnostic(
     const stage = allowlistedString(candidate.stage, stages)
     if (!stage)
       continue
-    const record: ResumeDiagnosticRecord = { stage: stage as ResumeDiagnosticStage }
+    const record: ResumeDiagnosticRecord = { stage }
     const runStatus = allowlistedString(candidate.runStatus, runStatuses)
     if (runStatus)
-      record.runStatus = runStatus as ResumeDiagnosticRunStatus
+      record.runStatus = runStatus
     const provider = allowlistedString(candidate.provider, providers)
     if (provider)
-      record.provider = provider as ResumeDiagnosticProvider
+      record.provider = provider
     if (typeof candidate.resumeAvailable === 'boolean')
       record.resumeAvailable = candidate.resumeAvailable
     if (typeof candidate.catalogPresent === 'boolean')

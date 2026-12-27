@@ -5,7 +5,6 @@
 
 package build.cairn.app.ui
 
-import androidx.browser.customtabs.CustomTabsIntent
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
@@ -29,7 +28,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -71,6 +69,7 @@ internal fun InstanceEditor(
     connections: List<PluginConnection>,
     close: () -> Unit,
     openAgents: () -> Unit,
+    display: PluginAgentDisplay = PluginAgentDisplay(),
     saved: suspend () -> Unit,
 ) {
     val creating = initial.id.isBlank()
@@ -176,11 +175,8 @@ internal fun InstanceEditor(
         refresh(null)
     }
     val scope = rememberCoroutineScope()
-    /** Forgets the sign-in, on the installation too unless a save consumed it. */
-    fun cancelSignIn() {
-        val current = signIn ?: return
-        signIn = null
-        signInError = null
+
+    fun requestCancellation(current: PluginDeviceFlow) {
         if (current.state != "expired")
             vm.viewModelScope.launch {
                 runCatching {
@@ -190,6 +186,14 @@ internal fun InstanceEditor(
                     )
                 }
             }
+    }
+
+    /** Forgets the sign-in, on the installation too unless a save consumed it. */
+    fun cancelSignIn() {
+        val current = signIn ?: return
+        signIn = null
+        signInError = null
+        requestCancellation(current)
     }
     // A sign-in holds the OAuth client and scopes it asked for: choosing another app or other
     // permissions afterwards needs a new sign-in rather than a save the installation refuses.
@@ -270,20 +274,7 @@ internal fun InstanceEditor(
     // Read the draft state directly: saving can consume the sign-in and close the
     // editor before another composition updates a remembered copy.
     DisposableEffect(initial.id) {
-        onDispose {
-            signIn
-                ?.takeIf { it.state != "expired" }
-                ?.let { current ->
-                    vm.viewModelScope.launch {
-                        runCatching {
-                            vm.api.request(
-                                "DELETE",
-                                "/plugins/${segment(current.pluginId)}/$signInKind/${segment(current.id)}",
-                            )
-                        }
-                    }
-                }
-        }
+        onDispose { signIn?.let(::requestCancellation) }
     }
     if (manifest.instanceForm)
         LaunchedEffect(initial.id, asking) {
@@ -616,31 +607,30 @@ internal fun InstanceEditor(
                             values = values + it
                             if (changed.isNotEmpty()) asking = (asking.first + 1) to changed
                         }
-                    PluginFields(
+
+                    @Composable
+                    fun SettingsFields(group: List<PluginSetting>) {
+                        PluginFields(
+                            group,
+                            values,
+                            { key, value -> values = values + (key to value) },
+                            secrets,
+                            { key, value -> secrets = secrets + (key to value) },
+                            saved = initial.secretKeys,
+                            enabled = !state.busy,
+                            options = completion?.options.orEmpty(),
+                            errors = formErrors,
+                            refresh = ::refresh,
+                        )
+                    }
+
+                    SettingsFields(
                         if (current.presets.isNotEmpty()) shown.filter { it.type != "boolean" }
-                        else shown,
-                        values,
-                        { key, value -> values = values + (key to value) },
-                        secrets,
-                        { key, value -> secrets = secrets + (key to value) },
-                        saved = initial.secretKeys,
-                        enabled = !state.busy,
-                        options = completion?.options.orEmpty(),
-                        errors = formErrors,
-                        refresh = ::refresh,
+                        else shown
                     )
                     if (current.presets.isNotEmpty() && switches.isNotEmpty())
                         FineTune(current.matchingPreset(fields, values).isEmpty(), current.id) {
-                            PluginFields(
-                                switches,
-                                values,
-                                { key, value -> values = values + (key to value) },
-                                secrets,
-                                { key, value -> secrets = secrets + (key to value) },
-                                enabled = !state.busy,
-                                errors = formErrors,
-                                refresh = ::refresh,
-                            )
+                            SettingsFields(switches)
                         }
                 }
 
@@ -850,18 +840,12 @@ internal fun InstanceEditor(
                                 }
                             }
                         } else {
-                            val names =
-                                initial.agentIds.map { id ->
-                                    state.agents.find { it.id == id }?.name ?: "Agent supprimé"
-                                }
                             Explained(
                                 "Agents autorisés",
                                 "Les accès se règlent sur la fiche de chaque agent (Secrets & plugins).",
                             ) {
                                 Text(
-                                    if (names.isEmpty())
-                                        "Aucun agent ne peut l’utiliser pour l’instant."
-                                    else "Agents autorisés : ${names.joinToString(", ")}",
+                                    initial.authorizedAgentsSummary(state.agents, display),
                                     Modifier.weight(1f, fill = false),
                                     style = MaterialTheme.typography.bodyMedium,
                                 )
@@ -1008,9 +992,9 @@ private fun StepNumber(number: Int, done: Boolean, current: Boolean) {
  * only help the owner keep their place; nothing is saved. Opening a task's page ticks it.
  */
 @Composable
-private fun SetupChecklist(tasks: List<SetupTask>, callbackUrl: String) {
+internal fun SetupChecklist(tasks: List<SetupTask>, callbackUrl: String) {
     val done = remember(tasks) { mutableStateListOf(*Array(tasks.size) { false }) }
-    val context = LocalContext.current
+    val openLink = rememberExternalLinkOpener()
     Column(
         Modifier.testTag("plugin-setup-checklist"),
         verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -1065,12 +1049,7 @@ private fun SetupChecklist(tasks: List<SetupTask>, callbackUrl: String) {
                             ?.let { uri ->
                                 OutlinedButton(
                                     onClick = {
-                                        done[index] = true
-                                        runCatching {
-                                            CustomTabsIntent.Builder()
-                                                .build()
-                                                .launchUrl(context, uri)
-                                        }
+                                        if (openLink(uri.toString())) done[index] = true
                                     }
                                 ) {
                                     Text(task.link?.ifBlank { null } ?: "Ouvrir")

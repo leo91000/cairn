@@ -120,46 +120,66 @@ impl Change {
             .await
     }
 
-    async fn publish_admission(&self, attempt: &str) {
-        placement::materialize(&self.owner.service, attempt)
-            .await
-            .unwrap();
-        let (run, attempt) = (self.run.clone(), attempt.to_owned());
+    async fn confirm_move(&self) -> Value {
+        let (status, moved) = self
+            .move_to(json!({
+                "nodeId": self.destination,
+                "discardWorkingFiles": true,
+            }))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{moved}");
+        moved
+    }
+
+    async fn confirm_agent_move(&self) {
+        let moved = agent_move(
+            &self.owner,
+            &self.run,
+            json!({
+                "nodeId": self.destination,
+                "discardWorkingFiles": true,
+            }),
+        )
+        .await;
+        assert_ne!(moved["isError"], true, "{moved}");
+    }
+
+    async fn checkpoint(&self) -> Value {
         self.owner
             .service
             .store
-            .transaction(move |db| {
-                let current = db.run(&run)?.unwrap();
-                let held = db.attempt(&attempt)?.unwrap();
-                let mut checkpoint = db.checkpoint_boundary(&run)?.unwrap_or_else(|| json!({}));
-                checkpoint["runnerId"] = attempt.clone().into();
-                checkpoint["nodeId"] = held.node_id.into();
-                db.save_checkpoint_boundary(&run, &checkpoint)?;
-                db.change_run(
-                    &run,
-                    cairn_installation::runs::RunChanges {
-                        status: Some(RunStatus::Running),
-                        cancel_requested_at: Some(None),
-                        ..Default::default()
-                    },
-                )?;
-                placement::publish_admission(
-                    db,
-                    &run,
-                    &attempt,
-                    &current["environmentAdmissionRevision"],
-                )?;
-                db.change_run(
-                    &run,
-                    cairn_installation::runs::RunChanges {
-                        status: RunStatus::of(&current),
-                        ..Default::default()
-                    },
-                )?;
-                Ok(())
-            })
+            .checkpoint_boundary(&self.run)
             .await
-            .unwrap();
+            .unwrap()
+            .unwrap()
+    }
+
+    async fn mark_active(&self) -> CancellationToken {
+        let token = CancellationToken::new();
+        self.owner
+            .service
+            .worker
+            .active
+            .lock()
+            .await
+            .insert(self.run.clone(), token.clone());
+        token
+    }
+
+    async fn release_slot_and_detach(&self) {
+        let service = &self.owner.service;
+        service.worker.active.lock().await.remove(&self.run);
+        service.detach_stopped_environments().await.unwrap();
+    }
+
+    async fn publish_admission(&self, attempt: &str) {
+        publish_admission_fixture(
+            &self.owner.service,
+            &self.run,
+            attempt,
+            AdmissionStatus::RestorePrevious,
+        )
+        .await;
     }
 
     async fn retirements(&self) -> Vec<Value> {
@@ -271,10 +291,7 @@ async fn confirmed_node_change_expires_the_environment_and_imposes_its_destinati
     assert!(change.owner.run(&change.run).await["environmentExpired"] != true);
     assert!(change.retirements().await.is_empty());
 
-    let (status, moved) = change
-        .move_to(json!({ "nodeId": change.destination, "discardWorkingFiles": true }))
-        .await;
-    assert_eq!(status, StatusCode::OK, "{moved}");
+    let moved = change.confirm_move().await;
     assert_eq!(moved["status"], "moved");
     assert_eq!(moved["nodeId"], change.destination);
 
@@ -291,22 +308,10 @@ async fn confirmed_node_change_expires_the_environment_and_imposes_its_destinati
     );
     assert_eq!(expired["targetNodeId"], change.destination);
     assert_eq!(expired["status"], RunStatus::Succeeded);
-    let checkpoint = change
-        .owner
-        .service
-        .store
-        .checkpoint_boundary(&change.run)
-        .await
-        .unwrap()
-        .unwrap();
+    let checkpoint = change.checkpoint().await;
     assert!(checkpoint["nodeId"].is_null(), "{checkpoint}");
     assert!(checkpoint["prepared"].is_null(), "{checkpoint}");
-    let chat = change
-        .owner
-        .service
-        .chat_detail(&change.chat)
-        .await
-        .unwrap();
+    let chat = change.detail().await;
     assert_eq!(chat["environmentExpired"], true);
     assert_eq!(chat["environmentExpirationCause"], "node-change");
     let questions = change
@@ -393,10 +398,7 @@ async fn imposed_destination_waits_while_authorized_then_falls_back_to_automatic
     let mut full = schedulable_node(&change.destination, &limits(4, 8192, 65536));
     full["pressure"] = "memory".into();
     change.owner.put_node_fixture(full).await;
-    let (status, moved) = change
-        .move_to(json!({ "nodeId": change.destination, "discardWorkingFiles": true }))
-        .await;
-    assert_eq!(status, StatusCode::OK, "{moved}");
+    change.confirm_move().await;
 
     change.owner.service.retire_environments().await.unwrap();
     // A full destination keeps the new environment waiting for it.
@@ -438,10 +440,7 @@ async fn retirement_fences_before_readmission_and_forgets_a_revoked_nodes_disk()
             "released": false, "leaseRequired": true,
         }))
         .await;
-    let (status, moved) = change
-        .move_to(json!({ "nodeId": change.destination, "discardWorkingFiles": true }))
-        .await;
-    assert_eq!(status, StatusCode::OK, "{moved}");
+    change.confirm_move().await;
     // Messages are accepted immediately: expiration has no blocking cleanup state.
     let (status, sent) = change
         .owner
@@ -461,12 +460,7 @@ async fn retirement_fences_before_readmission_and_forgets_a_revoked_nodes_disk()
     assert!(retirements[0]["error"].is_string(), "{}", retirements[0]);
     assert!(retirements[0]["retryAfter"].is_number());
     assert_eq!(
-        change
-            .owner
-            .service
-            .chat_detail(&change.chat)
-            .await
-            .unwrap()["environmentError"],
+        change.detail().await["environmentError"],
         retirements[0]["error"]
     );
 
@@ -510,33 +504,14 @@ async fn retirement_fences_before_readmission_and_forgets_a_revoked_nodes_disk()
             .await
             .is_none()
     );
-    assert!(
-        change
-            .owner
-            .service
-            .chat_detail(&change.chat)
-            .await
-            .unwrap()["environmentError"]
-            .is_null()
-    );
+    assert!(change.detail().await["environmentError"].is_null());
 }
 
 #[tokio::test]
 async fn live_environment_detaches_immediately_and_admission_waits_until_it_stops() {
     let change = Change::new(RunStatus::Running).await;
-    let token = CancellationToken::new();
-    change
-        .owner
-        .service
-        .worker
-        .active
-        .lock()
-        .await
-        .insert(change.run.clone(), token.clone());
-    let (status, moved) = change
-        .move_to(json!({ "nodeId": change.destination, "discardWorkingFiles": true }))
-        .await;
-    assert_eq!(status, StatusCode::OK, "{moved}");
+    let token = change.mark_active().await;
+    change.confirm_move().await;
     assert!(token.is_cancelled(), "the current turn is interrupted");
     let pending = change.owner.run(&change.run).await;
     assert!(pending["cancelRequestedAt"].is_number());
@@ -565,20 +540,7 @@ async fn live_environment_detaches_immediately_and_admission_waits_until_it_stop
         )
         .await
         .unwrap();
-    change
-        .owner
-        .service
-        .worker
-        .active
-        .lock()
-        .await
-        .remove(&change.run);
-    change
-        .owner
-        .service
-        .detach_stopped_environments()
-        .await
-        .unwrap();
+    change.release_slot_and_detach().await;
     let detached = change.owner.run(&change.run).await;
     assert!(detached["nodeId"].is_null(), "{detached}");
     assert_eq!(detached["targetNodeId"], change.destination);
@@ -602,13 +564,7 @@ async fn an_agent_changing_its_own_node_continues_there_in_a_fresh_environment()
     );
     assert!(change.owner.run(&change.run).await["environmentExpired"] != true);
 
-    let moved = agent_move(
-        &change.owner,
-        &change.run,
-        json!({ "nodeId": change.destination, "discardWorkingFiles": true }),
-    )
-    .await;
-    assert_ne!(moved["isError"], true, "{moved}");
+    change.confirm_agent_move().await;
     let continued = change.owner.run(&change.run).await;
     assert_eq!(continued["status"], RunStatus::Queued);
     assert_eq!(continued["environmentExpired"], true, "{continued}");
@@ -618,14 +574,7 @@ async fn an_agent_changing_its_own_node_continues_there_in_a_fresh_environment()
     assert!(continued["cancelRequestedAt"].is_null());
     assert!(continued["chatExecution"]["context"].is_string());
     assert_eq!(continued["chatExecution"]["text"], "Keep working");
-    let checkpoint = change
-        .owner
-        .service
-        .store
-        .checkpoint_boundary(&change.run)
-        .await
-        .unwrap()
-        .unwrap();
+    let checkpoint = change.checkpoint().await;
     assert_eq!(checkpoint["turnPending"], true);
     assert_eq!(checkpoint["launched"], false);
     assert!(checkpoint["prepared"].is_null());
@@ -642,15 +591,7 @@ async fn an_agent_changing_its_own_node_continues_there_in_a_fresh_environment()
             .any(|event| event.contains("The conversation continues in a fresh environment")),
         "{events:?}"
     );
-    assert!(
-        change
-            .owner
-            .service
-            .chat_detail(&change.chat)
-            .await
-            .unwrap()["environmentExpired"]
-            != true
-    );
+    assert!(change.detail().await["environmentExpired"] != true);
     let (status, selected) = change.move_to(json!({ "nodeId": change.source })).await;
     assert_eq!(status, StatusCode::OK, "{selected}");
     assert_eq!(change.retirements().await.len(), 1);
@@ -664,37 +605,10 @@ async fn an_agent_changing_its_own_node_continues_there_in_a_fresh_environment()
 async fn a_live_self_move_requeues_the_same_conversation_turn_after_detachment() {
     let change = Change::new(RunStatus::Running).await;
     let original = change.owner.run(&change.run).await;
-    let token = CancellationToken::new();
-    change
-        .owner
-        .service
-        .worker
-        .active
-        .lock()
-        .await
-        .insert(change.run.clone(), token);
-    let moved = agent_move(
-        &change.owner,
-        &change.run,
-        json!({ "nodeId": change.destination, "discardWorkingFiles": true }),
-    )
-    .await;
-    assert_ne!(moved["isError"], true, "{moved}");
+    change.mark_active().await;
+    change.confirm_agent_move().await;
     assert!(change.admission_blocked().await);
-    change
-        .owner
-        .service
-        .worker
-        .active
-        .lock()
-        .await
-        .remove(&change.run);
-    change
-        .owner
-        .service
-        .detach_stopped_environments()
-        .await
-        .unwrap();
+    change.release_slot_and_detach().await;
 
     let resumed = change.owner.run(&change.run).await;
     assert_eq!(resumed["status"], RunStatus::Queued);
@@ -822,10 +736,7 @@ async fn unavailable_or_unauthorized_nodes_keep_their_environment_waiting() {
 #[tokio::test]
 async fn choosing_again_before_admission_replaces_the_destination_without_discard_confirmation() {
     let change = Change::new(RunStatus::Succeeded).await;
-    let (status, moved) = change
-        .move_to(json!({ "nodeId": change.destination, "discardWorkingFiles": true }))
-        .await;
-    assert_eq!(status, StatusCode::OK, "{moved}");
+    change.confirm_move().await;
     let expired_at = change.owner.run(&change.run).await["environmentExpiredAt"].clone();
     let (status, chosen) = change.move_to(json!({ "nodeId": change.source })).await;
     assert_eq!(status, StatusCode::OK, "{chosen}");
@@ -849,10 +760,7 @@ async fn choosing_again_before_admission_replaces_the_destination_without_discar
 #[tokio::test]
 async fn a_retired_disk_blocks_only_readmission_to_its_own_node_until_deleted() {
     let change = Change::new(RunStatus::Succeeded).await;
-    let (status, moved) = change
-        .move_to(json!({ "nodeId": change.destination, "discardWorkingFiles": true }))
-        .await;
-    assert_eq!(status, StatusCode::OK, "{moved}");
+    change.confirm_move().await;
     // The attempt is stopped; the source disk is on an unreachable node.
     change.owner.service.retire_environments().await.unwrap();
     assert!(!change.admission_blocked().await);
@@ -909,10 +817,7 @@ async fn an_idle_conversation_keeps_its_wakeup_when_changing_node() {
     let wakeup = change
         .due_wakeup("Wait for the scheduled continuation")
         .await;
-    let (status, moved) = change
-        .move_to(json!({ "nodeId": change.destination, "discardWorkingFiles": true }))
-        .await;
-    assert_eq!(status, StatusCode::OK, "{moved}");
+    change.confirm_move().await;
     let waiting = change.detail().await;
     assert_eq!(waiting["execution"]["status"], RunStatus::Succeeded);
     assert_eq!(waiting["wakeup"], wakeup);
@@ -942,44 +847,14 @@ async fn an_idle_conversation_keeps_its_wakeup_when_changing_node() {
 async fn explicit_stop_wins_over_a_pending_move() {
     for self_move in [false, true] {
         let change = Change::new(RunStatus::Running).await;
-        let token = CancellationToken::new();
-        change
-            .owner
-            .service
-            .worker
-            .active
-            .lock()
-            .await
-            .insert(change.run.clone(), token);
+        change.mark_active().await;
         if self_move {
-            let moved = agent_move(
-                &change.owner,
-                &change.run,
-                json!({ "nodeId": change.destination, "discardWorkingFiles": true }),
-            )
-            .await;
-            assert_ne!(moved["isError"], true, "{moved}");
+            change.confirm_agent_move().await;
         } else {
-            let (status, moved) = change
-                .move_to(json!({ "nodeId": change.destination, "discardWorkingFiles": true }))
-                .await;
-            assert_eq!(status, StatusCode::OK, "{moved}");
+            change.confirm_move().await;
         }
         change.stop().await;
-        change
-            .owner
-            .service
-            .worker
-            .active
-            .lock()
-            .await
-            .remove(&change.run);
-        change
-            .owner
-            .service
-            .detach_stopped_environments()
-            .await
-            .unwrap();
+        change.release_slot_and_detach().await;
         let stopped = change.owner.run(&change.run).await;
         assert_eq!(stopped["status"], RunStatus::Cancelled);
         assert_eq!(stopped["environmentExpired"], true);
@@ -993,18 +868,8 @@ async fn expiration_keeps_a_live_conversations_wait_unless_explicitly_stopped() 
     for stopped in [false, true] {
         let change = Change::new(RunStatus::Running).await;
         let wakeup = change.due_wakeup("Continue the original work").await;
-        change
-            .owner
-            .service
-            .worker
-            .active
-            .lock()
-            .await
-            .insert(change.run.clone(), CancellationToken::new());
-        let (status, moved) = change
-            .move_to(json!({ "nodeId": change.destination, "discardWorkingFiles": true }))
-            .await;
-        assert_eq!(status, StatusCode::OK, "{moved}");
+        change.mark_active().await;
+        change.confirm_move().await;
         if stopped {
             change.stop().await;
         }
@@ -1019,20 +884,7 @@ async fn expiration_keeps_a_live_conversations_wait_unless_explicitly_stopped() 
             )
             .await
             .unwrap();
-        change
-            .owner
-            .service
-            .worker
-            .active
-            .lock()
-            .await
-            .remove(&change.run);
-        change
-            .owner
-            .service
-            .detach_stopped_environments()
-            .await
-            .unwrap();
+        change.release_slot_and_detach().await;
         let detached = change.detail().await;
         assert_eq!(detached["environmentExpired"], true);
         assert_eq!(detached["execution"]["status"], RunStatus::Cancelled);
@@ -1108,18 +960,9 @@ async fn queued_messages_and_self_moves_can_reselect_before_first_admission_with
         })
         .await;
         if self_move {
-            let moved = agent_move(
-                &change.owner,
-                &change.run,
-                json!({ "nodeId": change.destination, "discardWorkingFiles": true }),
-            )
-            .await;
-            assert_ne!(moved["isError"], true, "{moved}");
+            change.confirm_agent_move().await;
         } else {
-            let (status, moved) = change
-                .move_to(json!({ "nodeId": change.destination, "discardWorkingFiles": true }))
-                .await;
-            assert_eq!(status, StatusCode::OK, "{moved}");
+            change.confirm_move().await;
             let (status, sent) = change
                 .owner
                 .send(
@@ -1129,12 +972,7 @@ async fn queued_messages_and_self_moves_can_reselect_before_first_admission_with
                 )
                 .await;
             assert_eq!(status, StatusCode::OK, "{sent}");
-            change
-                .owner
-                .service
-                .chat_tick(&HashSet::new())
-                .await
-                .unwrap();
+            change.tick().await;
         }
         let queued = change.owner.run(&change.run).await;
         assert_eq!(
@@ -1160,10 +998,7 @@ async fn queued_messages_and_self_moves_can_reselect_before_first_admission_with
 #[tokio::test]
 async fn revocation_sees_a_fresh_admission_before_its_checkpoint_is_persisted() {
     let change = Change::new(RunStatus::Succeeded).await;
-    let (status, moved) = change
-        .move_to(json!({ "nodeId": change.destination, "discardWorkingFiles": true }))
-        .await;
-    assert_eq!(status, StatusCode::OK, "{moved}");
+    change.confirm_move().await;
     change.owner.service.retire_environments().await.unwrap();
     let run = change.owner.run(&change.run).await;
     let attempt = id();
@@ -1174,27 +1009,12 @@ async fn revocation_sees_a_fresh_admission_before_its_checkpoint_is_persisted() 
     assert!(admitted["nodeId"].is_null());
     assert_eq!(admitted["environmentExpired"], true);
     assert_eq!(admitted["targetNodeId"], change.destination);
-    let checkpoint = change
-        .owner
-        .service
-        .store
-        .checkpoint_boundary(&change.run)
-        .await
-        .unwrap()
-        .unwrap();
+    let checkpoint = change.checkpoint().await;
     assert!(
         checkpoint["nodeId"].is_null(),
         "the worker has not bound its checkpoint yet"
     );
-    let token = CancellationToken::new();
-    change
-        .owner
-        .service
-        .worker
-        .active
-        .lock()
-        .await
-        .insert(change.run.clone(), token.clone());
+    let token = change.mark_active().await;
     let (status, revoked) = change
         .owner
         .send(
@@ -1209,20 +1029,7 @@ async fn revocation_sees_a_fresh_admission_before_its_checkpoint_is_persisted() 
     assert_eq!(expired["environmentExpired"], true);
     assert_eq!(expired["environmentExpirationCause"], "node-revocation");
     assert!(expired["nodeId"].is_null());
-    change
-        .owner
-        .service
-        .worker
-        .active
-        .lock()
-        .await
-        .remove(&change.run);
-    change
-        .owner
-        .service
-        .detach_stopped_environments()
-        .await
-        .unwrap();
+    change.release_slot_and_detach().await;
     placement::release(&change.owner.service, &attempt)
         .await
         .unwrap();
@@ -1232,18 +1039,8 @@ async fn revocation_sees_a_fresh_admission_before_its_checkpoint_is_persisted() 
 async fn a_pending_expiration_holds_a_due_conversation_wakeup_until_detachment() {
     let change = Change::new(RunStatus::Succeeded).await;
     let wakeup = change.due_wakeup("Continue after the condition").await;
-    change
-        .owner
-        .service
-        .worker
-        .active
-        .lock()
-        .await
-        .insert(change.run.clone(), CancellationToken::new());
-    let (status, moved) = change
-        .move_to(json!({ "nodeId": change.destination, "discardWorkingFiles": true }))
-        .await;
-    assert_eq!(status, StatusCode::OK, "{moved}");
+    change.mark_active().await;
+    change.confirm_move().await;
     change
         .owner
         .service
@@ -1286,14 +1083,7 @@ async fn a_pending_expiration_holds_a_due_conversation_wakeup_until_detachment()
 async fn a_stop_accepted_before_expiration_is_preserved_for_moves_and_revocation() {
     for revoke in [false, true] {
         let change = Change::new(RunStatus::Running).await;
-        change
-            .owner
-            .service
-            .worker
-            .active
-            .lock()
-            .await
-            .insert(change.run.clone(), CancellationToken::new());
+        change.mark_active().await;
         change.stop().await;
         let stopped_at = change.owner.run(&change.run).await["cancelRequestedAt"].clone();
         assert!(stopped_at.is_number());
@@ -1312,20 +1102,7 @@ async fn a_stop_accepted_before_expiration_is_preserved_for_moves_and_revocation
                 .await
         };
         assert_eq!(status, StatusCode::OK, "{expired}");
-        change
-            .owner
-            .service
-            .worker
-            .active
-            .lock()
-            .await
-            .remove(&change.run);
-        change
-            .owner
-            .service
-            .detach_stopped_environments()
-            .await
-            .unwrap();
+        change.release_slot_and_detach().await;
         let current = change.owner.run(&change.run).await;
         assert_eq!(current["status"], RunStatus::Cancelled);
         assert_eq!(current["environmentExpired"], true);
@@ -1348,10 +1125,7 @@ async fn a_stale_capacity_check_cannot_erase_a_replacement_destination() {
             json!([change.source, change.destination, replacement]),
         )
         .await;
-    let (status, moved) = change
-        .move_to(json!({ "nodeId": change.destination, "discardWorkingFiles": true }))
-        .await;
-    assert_eq!(status, StatusCode::OK, "{moved}");
+    change.confirm_move().await;
     let stale = change.owner.run(&change.run).await;
     change
         .owner
@@ -1382,12 +1156,7 @@ async fn stale_disk_cleanup_reuses_retirement_and_refuses_a_current_environment(
     .unwrap_err();
     assert!(error.message.contains("still owns"), "{}", error.message);
     assert!(change.retirements().await.is_empty());
-    let (status, moved) = change
-        .move_to(json!({
-            "nodeId": change.destination, "discardWorkingFiles": true,
-        }))
-        .await;
-    assert_eq!(status, StatusCode::OK, "{moved}");
+    change.confirm_move().await;
     let retirement = change.retirements().await[0]["id"].clone();
     assert!(
         cairn_installation::conversation_deletion::discard_stale_disk(
@@ -1443,10 +1212,7 @@ async fn failed_manager_erasure_allows_destination_admission_and_preserves_its_n
     tokio::fs::write(manager.join("old.txt"), b"old environment")
         .await
         .unwrap();
-    let (status, moved) = change
-        .move_to(json!({ "nodeId":change.destination, "discardWorkingFiles":true }))
-        .await;
-    assert_eq!(status, StatusCode::OK, "{moved}");
+    change.confirm_move().await;
     change
         .owner
         .service
@@ -1576,17 +1342,7 @@ async fn revocation_expires_a_deleted_conversation_without_resuming_it() {
         .await
         .unwrap();
     change.owner.service.retire_environments().await.unwrap();
-    assert!(
-        change
-            .owner
-            .service
-            .store
-            .checkpoint_boundary(&change.run)
-            .await
-            .unwrap()
-            .unwrap()["prepared"]
-            .is_null()
-    );
+    assert!(change.checkpoint().await["prepared"].is_null());
     assert!(change.owner.run(&change.run).await["sessionId"].is_null());
 }
 
@@ -1600,13 +1356,13 @@ async fn interrupted_retirement_retries_old_manager_plans_without_touching_the_r
     let released = id();
     change
         .owner
-        .service
-        .store
         .put_attempt_fixture(json!({
-            "id": released, "runId": change.run, "nodeId": change.destination, "released":true
+            "id": released,
+            "runId": change.run,
+            "nodeId": change.destination,
+            "released": true,
         }))
-        .await
-        .unwrap();
+        .await;
     let released_plan = plans.join(format!("{released}.json"));
     tokio::fs::write(&released_plan, b"older released credentials")
         .await
@@ -1617,10 +1373,7 @@ async fn interrupted_retirement_retries_old_manager_plans_without_touching_the_r
     tokio::fs::write(&replacement, replacement_body.as_bytes())
         .await
         .unwrap();
-    let (status, moved) = change
-        .move_to(json!({ "nodeId": change.destination, "discardWorkingFiles": true }))
-        .await;
-    assert_eq!(status, StatusCode::OK, "{moved}");
+    change.confirm_move().await;
     let mut source = change
         .owner
         .service
@@ -1628,13 +1381,7 @@ async fn interrupted_retirement_retries_old_manager_plans_without_touching_the_r
         .await
         .unwrap();
     source["revoked"] = true.into();
-    change
-        .owner
-        .service
-        .store
-        .put_node_fixture(source)
-        .await
-        .unwrap();
+    change.owner.put_node_fixture(source).await;
     change.owner.service.retire_environments().await.unwrap();
     let pending = change.retirements().await;
     assert_eq!(pending.len(), 1);

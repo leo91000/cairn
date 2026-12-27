@@ -5,7 +5,7 @@ use crate::{
     error::{Error, Result, required},
     mcp_client::Client,
     mcps::{
-        Mcps, PROBE_DEADLINE, callback_url, cancel_pending,
+        Mcps, PROBE_DEADLINE, callback_url,
         record::{ConnectionState, McpServer, OAuthDiscovery, PendingAuthorization},
     },
     network,
@@ -1145,7 +1145,7 @@ impl Mcps {
         }
         let connection_id = id.to_owned();
         s.store
-            .write(move |db| cancel_pending(db, &connection_id))
+            .write(move |db| db.cancel_mcp_oauth(&connection_id))
             .await?;
         let manual_client = !server.client_id.is_empty();
         self.update_secrets(s, id, |secrets| secrets.clear_authorization(manual_client))

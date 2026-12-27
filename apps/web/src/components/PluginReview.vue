@@ -54,17 +54,25 @@ const busy = ref(false)
 const error = ref('')
 const removing = ref(false)
 
-async function act(operation: 'approve' | 'activate') {
+async function act(operation: 'approve' | 'activate' | 'uninstall') {
   const held = document.activeElement
   busy.value = true
   error.value = ''
   try {
-    const input = { pluginId: props.entry.id, version: selected.value }
-    if (operation === 'approve')
-      await approvePluginPackage(pluginRequest, { ...input, digest: version.value!.digest! })
-    else
-      await activatePluginPackage(pluginRequest, input)
-    notify(`${manifest.value?.name} ${selected.value} is active`)
+    if (operation === 'uninstall') {
+      await api(`/plugins/packages/${props.entry.id}`, { method: 'DELETE' })
+      notify(`${props.entry.manifest?.name ?? props.entry.id} uninstalled`)
+    }
+    else {
+      const input = { pluginId: props.entry.id, version: selected.value }
+      const name = manifest.value?.name
+      if (operation === 'approve')
+        await approvePluginPackage(pluginRequest, { ...input, digest: version.value!.digest! })
+      else
+        await activatePluginPackage(pluginRequest, input)
+      notify(`${name} ${input.version} is active`)
+    }
+
     emit('changed')
     emit('close')
   }
@@ -84,26 +92,6 @@ async function askConfirmation() {
   removing.value = true
   await nextTick()
   confirmation.value?.$el.focus()
-}
-
-async function uninstall() {
-  const held = document.activeElement
-  busy.value = true
-  error.value = ''
-  try {
-    await api(`/plugins/packages/${props.entry.id}`, { method: 'DELETE' })
-    notify(`${props.entry.manifest?.name ?? props.entry.id} uninstalled`)
-    emit('changed')
-    emit('close')
-  }
-  catch (e) {
-    error.value = (e as Error).message
-  }
-  finally {
-    busy.value = false
-    await nextTick()
-    keepFocusOn(held, null)
-  }
 }
 </script>
 
@@ -125,7 +113,7 @@ async function uninstall() {
         </div>
       </div>
 
-      <fieldset v-if="valid.length > 1" class="grid gap-2">
+      <fieldset v-if="valid.length > 1" class="grid gap-2" :disabled="busy">
         <legend class="mb-2 text-xs font-semibold">
           Versions
         </legend>
@@ -210,7 +198,7 @@ async function uninstall() {
           ref="confirmation"
           variant="danger"
           :disabled="busy"
-          @click="uninstall"
+          @click="act('uninstall')"
         >
           Confirm uninstall
         </UiButton>

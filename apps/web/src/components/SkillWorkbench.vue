@@ -7,10 +7,10 @@ import {
   nextTick,
   onMounted,
   ref,
+  shallowReactive,
   watch,
 } from 'vue'
 import { editSkillFiles } from '../../../../packages/contracts/generated/editSkillFiles'
-import { exportSkillArchive } from '../../../../packages/contracts/generated/exportSkillArchive'
 import { readSkillBundle } from '../../../../packages/contracts/generated/readSkillBundle'
 import { readSkillFile } from '../../../../packages/contracts/generated/readSkillFile'
 import { analytics } from '../analytics'
@@ -31,9 +31,7 @@ import {
   Eye,
   FileBox,
   FilePlus,
-  FolderGit2,
   FolderPlus,
-  Globe,
   Import,
   LoaderCircle,
   Lock,
@@ -52,7 +50,6 @@ import {
   defaultSkillLimits,
   deletedFiles,
   dirname,
-  downloadArchive,
   draftFromBundle,
   draftState,
   formatBytes,
@@ -71,11 +68,13 @@ import {
   skillChanges,
   skillFileKind,
   skillManifest,
+  skillPathsOverlap,
   stageChanges,
   syncManifestName,
   utf8Bytes,
   validateSkillPath,
 } from '../skill-bundle'
+import { downloadSkillArchive, skillScopes } from '../skill-ui'
 import { iconButton } from '../ui'
 import Icon from './Icon.vue'
 import Markdown from './Markdown.vue'
@@ -104,11 +103,12 @@ const view = ref<'write' | 'preview'>('write')
 const pane = ref<'file' | 'source'>('file')
 const mobilePane = ref<'tree' | 'editor'>('editor')
 const loading = ref(false)
-const fileLoading = ref('')
+const pendingReads = shallowReactive(new Map<DraftFile, number>())
+const fileError = ref('')
 const saving = ref('')
 const sourceWorking = ref(false)
 const addingFiles = ref(0)
-const editingLocked = computed(() => readonly.value || !!saving.value || sourceWorking.value || !!addingFiles.value)
+const editingLocked = computed(() => readonly.value || (loading.value && !!bundle.value) || !!saving.value || sourceWorking.value || !!addingFiles.value)
 const downloading = ref(false)
 const error = ref('')
 const conflict = ref(false)
@@ -139,7 +139,7 @@ const scripts = computed(() => draft.value.filter(file => file.executable).lengt
 const problems = computed(() => limitProblems(draft.value, limits.value, original.value))
 const selected = computed(() => draft.value.find(file => file.path === selectedPath.value))
 const kind = computed(() => selected.value ? skillFileKind(selected.value) : null)
-const editable = computed(() => !editingLocked.value && !!selected.value?.text)
+const editable = computed(() => !editingLocked.value && !!selected.value?.text && selected.value.content !== undefined)
 const previewable = computed(() => !!selected.value && (kind.value === 'manifest' || isMarkdown(selected.value.path) || (kind.value === 'image' && selected.value.text)))
 const gutterText = computed(() => Array.from({ length: (selected.value?.content ?? '').split('\n').length }, (_, index) => index + 1).join('\n'))
 const scopeLabel = computed(() => scope.value === 'global' ? 'Global' : state.projects.find(project => project.id === scope.value)?.name ?? 'Project')
@@ -151,22 +151,6 @@ const dirty = computed(() => {
   const manifest = draft.value.find(file => file.path === skillManifest)
   return !!name.value || draft.value.length !== 1 || manifest?.content !== newSkillManifest()
 })
-const scopes = computed(() => [
-  {
-    value: 'global',
-    label: 'Global',
-    description: 'Available to every project',
-    group: 'Workspace',
-    icon: Globe,
-  },
-  ...state.projects.map(project => ({
-    value: project.id,
-    label: project.name,
-    description: project.path,
-    group: 'Projects',
-    icon: FolderGit2,
-  })),
-])
 const imageSource = computed(() => {
   const file = selected.value
   const type = file && imageType(file.path)
@@ -278,7 +262,9 @@ async function ensureContent(path: string | null) {
   const origin = file.origin
   const revision = bundle.value.revision
   const destination = base.value
-  fileLoading.value = origin
+  if (file === selected.value)
+    fileError.value = ''
+  pendingReads.set(file, (pendingReads.get(file) ?? 0) + 1)
   try {
     const result = await readSkillFile(api, { scope: scope.value, name: name.value, path: origin })
     if (bundle.value?.revision !== revision || base.value !== destination)
@@ -295,12 +281,19 @@ async function ensureContent(path: string | null) {
     }
   }
   catch (e) {
-    if (bundle.value?.revision === revision && base.value === destination)
+    if (bundle.value?.revision !== revision || base.value !== destination)
+      return
+    if (file === selected.value && file.text)
+      fileError.value = (e as Error).message
+    else
       error.value = (e as Error).message
   }
   finally {
-    if (fileLoading.value === origin && bundle.value?.revision === revision && base.value === destination)
-      fileLoading.value = ''
+    const remaining = pendingReads.get(file)! - 1
+    if (remaining)
+      pendingReads.set(file, remaining)
+    else
+      pendingReads.delete(file)
   }
 }
 
@@ -322,7 +315,7 @@ function select(path: string | null, openEditor = true) {
 
 function editText(value: string) {
   const file = selected.value
-  if (!file || editingLocked.value)
+  if (!file || !editable.value)
     return
   file.content = value
   file.data = undefined
@@ -336,7 +329,7 @@ function syncGutter(event: Event) {
 }
 
 function occupied(path: string, ignore: string[] = []) {
-  return draft.value.find(file => !ignore.includes(file.path) && (file.path === path || isInside(file.path, path) || isInside(path, file.path)))
+  return draft.value.find(file => !ignore.includes(file.path) && skillPathsOverlap(file.path, path))
 }
 
 function pathProblem(path: string, ignore: string[] = []) {
@@ -357,8 +350,7 @@ async function addFiles(picked: PickedFile[], folder: string) {
     error.value = ''
     const skipped: string[] = []
     const oversized: string[] = []
-    let added = 0
-    let replaced = 0
+    const unreadable: string[] = []
     let last = ''
     for (const entry of picked) {
       const path = joinPath(folder, normalizePath(entry.path))
@@ -378,7 +370,12 @@ async function addFiles(picked: PickedFile[], folder: string) {
         continue
       }
 
-      const read = await readPickedFile(entry.file)
+      const read = await readPickedFile(entry.file).catch(() => undefined)
+      if (!read) {
+        unreadable.push(entry.path)
+        continue
+      }
+
       if (path === skillManifest && !read.text) {
         skipped.push(entry.path)
         continue
@@ -393,7 +390,6 @@ async function addFiles(picked: PickedFile[], folder: string) {
           modified: true,
           executable: existing.executable || read.executable,
         })
-        replaced += 1
       }
       else {
         draft.value.push({
@@ -407,24 +403,23 @@ async function addFiles(picked: PickedFile[], folder: string) {
           data: read.data,
           modified: true,
         })
-        added += 1
       }
 
       last = path
     }
 
-    const parts = []
-    if (added)
-      parts.push(`Added ${plural(added, 'file')}`)
-    if (replaced)
-      parts.push(`replaced ${plural(replaced, 'file')}`)
-    if (parts.length)
-      notice.value = `${parts.join(', ')}. Save to keep ${added + replaced === 1 ? 'it' : 'them'}.`
+    const uploadErrors = []
+    if (unreadable.length)
+      uploadErrors.push(`Could not read ${unreadable.join(', ')}.`)
     if (oversized.length)
-      error.value = `${oversized.join(', ')} ${oversized.length === 1 ? 'is' : 'are'} larger than ${formatBytes(limits.value.fileBytes)}, the limit for one file.`
-    else if (skipped.length)
-      error.value = `Skipped ${skipped.join(', ')}: hidden files, invalid paths and paths taken by a folder are not added.`
+      uploadErrors.push(`${oversized.join(', ')} ${oversized.length === 1 ? 'is' : 'are'} larger than ${formatBytes(limits.value.fileBytes)}, the limit for one file.`)
+    if (skipped.length)
+      uploadErrors.push(`Skipped ${skipped.join(', ')}: hidden files, invalid paths and paths taken by a folder are not added.`)
+    if (uploadErrors.length)
+      error.value = uploadErrors.join(' ')
+
     if (last) {
+      notice.value = ''
       tree.value?.reveal(last)
       select(last)
     }
@@ -461,9 +456,22 @@ function newFile(parent = selected.value ? dirname(selected.value.path) : '', fo
   }
 }
 
+const interpreters = new Map([
+  ['.sh', 'bash'],
+  ['.bash', 'bash'],
+  ['.zsh', 'zsh'],
+  ['.py', 'python3'],
+  ['.rb', 'ruby'],
+  ['.pl', 'perl'],
+])
+
+function scriptInterpreter(path: string) {
+  return interpreters.get(path.slice(path.lastIndexOf('.')))
+}
+
 watch(() => creatingFile.value?.path, (path) => {
   if (creatingFile.value && !creatingFile.value.touched && !creatingFile.value.folder)
-    creatingFile.value.executable = /\.(?:sh|bash|zsh|py|rb|pl)$/.test(path ?? '')
+    creatingFile.value.executable = !!scriptInterpreter(path ?? '')
 })
 
 function createFile() {
@@ -475,8 +483,7 @@ function createFile() {
   if (form.error)
     return
 
-  const interpreter = /\.py$/.test(path) ? 'python3' : /\.rb$/.test(path) ? 'ruby' : /\.pl$/.test(path) ? 'perl' : 'bash'
-  const content = form.executable ? `#!/usr/bin/env ${interpreter}\n\n` : ''
+  const content = form.executable ? `#!/usr/bin/env ${scriptInterpreter(path) ?? 'bash'}\n\n` : ''
   draft.value.push({
     path,
     origin: null,
@@ -607,14 +614,7 @@ async function exportArchive() {
   downloading.value = true
   error.value = ''
   try {
-    const archive = await downloadArchive(async (offset, revision) => exportSkillArchive(api, {
-      scope: scope.value,
-      name: name.value,
-      offset,
-      revision,
-    }))
-    saveBytes(archive.bytes, archive.filename, 'application/zip')
-    notify(`Downloaded ${archive.filename}`)
+    await downloadSkillArchive(scope.value, name.value)
   }
   catch (e) {
     error.value = e instanceof ApiError && e.status === 409 ? 'The skill changed during the download. Try again.' : (e as Error).message
@@ -689,15 +689,10 @@ async function save() {
 }
 
 function discard() {
-  if (editingLocked.value)
+  if (editingLocked.value || !bundle.value)
     return
   error.value = ''
   notice.value = ''
-  if (!bundle.value) {
-    name.value = ''
-    startNew()
-    return
-  }
 
   const contents = [...baselines.entries()].map(([path, content]) => ({ path, content } as DraftFile))
   applyBundle(bundle.value, contents)
@@ -878,7 +873,7 @@ onMounted(async () => {
         <VirtualSelect
           v-model="scope"
           label="Scope"
-          :options="scopes"
+          :options="skillScopes"
           :disabled="editingLocked"
         />
       </div>
@@ -1026,7 +1021,7 @@ onMounted(async () => {
               :revision="bundle.revision"
               :source="bundle.source"
               :unsaved="changes"
-              :readonly="readonly || !!saving || !!addingFiles"
+              :readonly="readonly || loading || !!saving || !!addingFiles"
               @working="sourceWorking = $event"
               @replaced="replaced"
               @detached="detached"
@@ -1089,8 +1084,17 @@ onMounted(async () => {
               </button>
             </div>
 
-            <div v-if="fileLoading && fileLoading === selected.origin" class="grid flex-1 place-items-center text-sm text-muted">
+            <div v-if="pendingReads.has(selected) && selected.content === undefined && selected.data === undefined" class="grid flex-1 place-items-center text-sm text-muted">
               <span class="flex items-center gap-2"><Icon :name="LoaderCircle" :size="16" class="animate-spin" />Loading {{ basename(selected.path) }}…</span>
+            </div>
+
+            <div v-else-if="selected.text && selected.content === undefined" class="grid flex-1 place-content-center-safe justify-items-center gap-4 overflow-auto p-6 text-center">
+              <p role="alert" class="m-0! text-sm text-ink">
+                {{ basename(selected.path) }} could not be read as text. {{ fileError }}
+              </p>
+              <UiButton v-if="selected.data === undefined" size="small" @click="ensureContent(selected.path)">
+                Try again
+              </UiButton>
             </div>
 
             <div v-else-if="kind === 'image' && (!selected.text || view === 'preview')" class="flex min-h-0 flex-1 flex-col items-center justify-center gap-4 overflow-auto p-8 phone:p-4">

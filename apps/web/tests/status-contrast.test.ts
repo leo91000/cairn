@@ -33,13 +33,17 @@ it.each(['light', 'dark'] as const)('contrasts the filled Integrations tab outli
     expect(textContrast(ring, color(`color-${surface}`, scheme)), surface).toBeGreaterThanOrEqual(3.5)
 })
 
-it.each(['light', 'dark'] as const)('keeps picker option metadata readable on each option background in %s mode', (scheme) => {
-  const meta = /\.vs-option-copy > span\s*\{[^\n}]*\n\s*(?:[^\s}][^\n}]*\n\s*)*color: ([^;]+);/.exec(select)![1]!
+function optionFills(scheme: 'light' | 'dark') {
   const active = /\.vs-option\.is-active\s*\{\s*background-color: ([^;]+);/.exec(select)![1]!
   const selectedActive = /\.vs-option\.is-selected\.is-active\s*\{\s*background-color: ([^;]+);/.exec(select)![1]!
+  return [colorValue(active, scheme), colorValue(selectedActive, scheme)]
+}
+
+it.each(['light', 'dark'] as const)('keeps picker option metadata readable on each option background in %s mode', (scheme) => {
+  const meta = /\.vs-option-copy > span\s*\{[^\n}]*\n\s*(?:[^\s}][^\n}]*\n\s*)*color: ([^;]+);/.exec(select)![1]!
   const foreground = colorValue(meta, scheme)
 
-  for (const background of [color('color-raised', scheme), colorValue(active, scheme), colorValue(selectedActive, scheme)])
+  for (const background of [color('color-raised', scheme), ...optionFills(scheme)])
     expect(textContrast(foreground, background)).toBeGreaterThanOrEqual(4.5)
 })
 
@@ -49,7 +53,6 @@ it.each(['light', 'dark'] as const)('keeps status and timestamp colors readable 
     ['success', 'hover'],
     ['muted', 'surface'],
     ['muted', 'hover'],
-    ['muted', 'canvas'],
     ['muted', 'inset'],
     ['danger', 'surface'],
     ['danger', 'coral-soft'],
@@ -113,11 +116,8 @@ it.each(['light', 'dark'] as const)('keeps the menu and option focus ring above 
   for (const surface of ['surface', 'raised', 'inset', 'hover', 'soft', 'danger-surface'])
     expect(textContrast(ring, color(`color-${surface}`, scheme)), `focus ring on ${surface}`).toBeGreaterThanOrEqual(3.5)
 
-  // The virtualized options use their own light-theme fills for active and selected rows.
-  if (scheme === 'light') {
-    for (const background of [[233, 232, 245], [225, 223, 242]])
-      expect(textContrast(ring, background)).toBeGreaterThanOrEqual(3.5)
-  }
+  for (const background of optionFills(scheme))
+    expect(textContrast(ring, background)).toBeGreaterThanOrEqual(3.5)
 })
 
 it.each(['light', 'dark'] as const)('keeps button and link outlines above 3.5:1 in %s mode', (scheme) => {

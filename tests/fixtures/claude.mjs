@@ -124,9 +124,7 @@ else {
     claude_code_version: version,
   })
   let question
-  let planRequests
-  let planCorrelation
-  let planReceiptChildren = false
+  let pendingPlan
   let pendingProposalSteer
   let serial = 0
   const sides = new Map()
@@ -179,6 +177,44 @@ else {
       ...correlation,
     })
   }
+
+  const spendLimit = 'You\'ve hit your individual spend limit · run /usage-credits to ask your admin for a higher limit · your weekly limit resets 3pm (UTC)'
+  const reportSpendLimit = () => out({
+    type: 'result',
+    subtype: 'error_during_execution',
+    is_error: true,
+    result: spendLimit,
+  })
+
+  const rejectAllowance = (id) => {
+    const message = 'Your usage allowance is used up for now.'
+    out({ type: 'assistant', error: 'rate_limit', message: { id, content: [{ type: 'text', text: message }] } })
+    out({
+      type: 'result',
+      subtype: 'success',
+      is_error: true,
+      result: message,
+    })
+  }
+
+  const completeTaskNotification = (text) => {
+    const origin = { kind: 'task-notification' }
+    out({
+      type: 'user',
+      uuid: 'notification',
+      origin,
+      message: { role: 'user', content: [] },
+    })
+    complete(text, false, { origin })
+  }
+
+  const toolResult = (parent, agent, toolId, text, outcome) => out({
+    type: 'user',
+    parent_tool_use_id: parent,
+    ...agent ? { agent_id: agent } : {},
+    message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: toolId, content: [{ type: 'text', text }] }] },
+    ...outcome ? { tool_use_result: outcome } : {},
+  })
 
   const completeProposalAfterSteer = () => {
     if (!pendingProposalSteer?.controlAnswered || !pendingProposalSteer.steeringUuid || pendingProposalSteer.completed)
@@ -393,11 +429,14 @@ else {
         return
       }
 
-      if (planRequests?.has(requestId)) {
+      if (pendingPlan?.requests.has(requestId)) {
         appendFileSync(path.join(home, 'plan-responses.jsonl'), `${JSON.stringify({ id: requestId, ...value.response.response })}\n`)
-        planRequests.delete(requestId)
-        if (planRequests.size === 0) {
-          const response = JSON.parse(readFileSync(path.join(home, 'plan-responses.jsonl'), 'utf8').trim().split('\n').find(line => line.includes('"exit-plan"')))
+        if (requestId === 'exit-plan')
+          pendingPlan.exitMessage = value.response.response?.message
+        pendingPlan.requests.delete(requestId)
+        if (pendingPlan.requests.size === 0) {
+          const { exitMessage, receiptChildren, correlation } = pendingPlan
+          pendingPlan = undefined
           out({
             type: 'user',
             message: {
@@ -405,12 +444,12 @@ else {
               content: [{
                 type: 'tool_result',
                 tool_use_id: 'exit-plan-tool',
-                content: response.message,
+                content: exitMessage,
                 is_error: true,
               }],
             },
           })
-          if (planReceiptChildren) {
+          if (receiptChildren) {
             // A valid plan-only completion has no ordinary assistant summary.
             out({
               type: 'result',
@@ -418,11 +457,11 @@ else {
               is_error: false,
               result: '',
               session_id: session,
-              ...planCorrelation,
+              ...correlation,
             })
           }
           else {
-            complete('Plan ready for review', false, planCorrelation)
+            complete('Plan ready for review', false, correlation)
           }
         }
 
@@ -997,8 +1036,8 @@ else {
         ['exit-plan', 'ExitPlanMode', proposal],
         ['exit-without-plan', 'ExitPlanMode', {}],
       ]
-      planReceiptChildren = prompt.includes('fixture:receipt-child')
-      if (planReceiptChildren) {
+      const receiptChildren = prompt.includes('fixture:receipt-child')
+      if (receiptChildren) {
         out({
           type: 'assistant',
           parent_tool_use_id: 'child-agent',
@@ -1027,8 +1066,7 @@ else {
         })
       }
 
-      planRequests = new Set(requests.map(([id]) => id))
-      planCorrelation = correlation
+      pendingPlan = { requests: new Set(requests.map(([id]) => id)), receiptChildren, correlation }
       out({
         type: 'assistant',
         message: {
@@ -1167,12 +1205,7 @@ else {
           return
         }
 
-        out({
-          type: 'result',
-          subtype: 'error_during_execution',
-          is_error: true,
-          result: 'You\'ve hit your individual spend limit · run /usage-credits to ask your admin for a higher limit · your weekly limit resets 3pm (UTC)',
-        })
+        reportSpendLimit()
       }
 
       exhaustAccount()
@@ -1186,12 +1219,7 @@ else {
       appendFileSync(turns, `${goalTurn}\n`)
       out(value)
       if (limited) {
-        out({
-          type: 'result',
-          subtype: 'error_during_execution',
-          is_error: true,
-          result: 'You\'ve hit your individual spend limit · run /usage-credits to ask your admin for a higher limit · your weekly limit resets 3pm (UTC)',
-        })
+        reportSpendLimit()
         return
       }
 
@@ -1211,16 +1239,10 @@ else {
         }
       }
 
-      const message = 'You\'ve hit your individual spend limit · run /usage-credits to ask your admin for a higher limit · your weekly limit resets 3pm (UTC)'
       out(value)
       out({ type: 'assistant', message: { id: 'saved-work', content: [{ type: 'text', text: 'Le paramètre details est placé avant action. Les modifications sont conservées ; je poursuis les vérifications.' }] } })
-      out({ type: 'assistant', message: { id: 'quota-message', content: [{ type: 'text', text: message }] } })
-      out({
-        type: 'result',
-        subtype: 'error_during_execution',
-        is_error: true,
-        result: message,
-      })
+      out({ type: 'assistant', message: { id: 'quota-message', content: [{ type: 'text', text: spendLimit }] } })
+      reportSpendLimit()
       return
     }
 
@@ -1301,10 +1323,9 @@ else {
         return
       }
 
-      const paced = prompt === 'fixture:preview-paced'
       const steady = prompt === 'fixture:preview-steady'
-      const fragment = prompt === 'fixture:preview-large' ? 'x'.repeat(240) : '🌱'
-      const count = paced ? 4 : steady ? 24 : 24000 / Buffer.byteLength(fragment)
+      const fragment = '🌱'
+      const count = steady ? 24 : 24000 / Buffer.byteLength(fragment)
       let sent = 0
       const publish = () => {
         do {
@@ -1329,8 +1350,8 @@ else {
             })
           }
 
-          if ((paced || steady) && sent < count) {
-            setTimeout(publish, paced ? 350 : 50)
+          if (steady && sent < count) {
+            setTimeout(publish, 50)
             return
           }
         } while (sent < count)
@@ -1481,15 +1502,7 @@ else {
         // TaskStop does not replay a task-notification user message for these tasks.
         complete('Stopped all background work', false, correlation)
         if (failedStop || unrelatedTool) {
-          setTimeout(() => {
-            out({
-              type: 'user',
-              uuid: 'notification',
-              origin: { kind: 'task-notification' },
-              message: { role: 'user', content: [] },
-            })
-            complete('Background followup handled', false, { origin: { kind: 'task-notification' } })
-          }, 200)
+          setTimeout(completeTaskNotification, 200, 'Background followup handled')
         }
       }, 100)
       return
@@ -1535,15 +1548,7 @@ else {
             status: 'completed',
           })
           // Let the agent consume the notification before declaring the run done.
-          setTimeout(() => {
-            out({
-              type: 'user',
-              uuid: 'notification',
-              origin: { kind: 'task-notification' },
-              message: { role: 'user', content: [] },
-            })
-            complete('Build checked and task finished', false, { origin: { kind: 'task-notification' } })
-          }, 200)
+          setTimeout(completeTaskNotification, 200, 'Build checked and task finished')
         }, buildMs)
       }
 
@@ -1769,14 +1774,7 @@ else {
               isUsingOverage: false,
             },
           })
-          const message = 'Your usage allowance is used up for now.'
-          out({ type: 'assistant', error: 'rate_limit', message: { id: 'refused-again', content: [{ type: 'text', text: message }] } })
-          out({
-            type: 'result',
-            subtype: 'success',
-            is_error: true,
-            result: message,
-          })
+          rejectAllowance('refused-again')
           return
         }
 
@@ -1807,14 +1805,7 @@ else {
         return
       }
 
-      const message = 'Your usage allowance is used up for now.'
-      out({ type: 'assistant', error: 'rate_limit', message: { id: 'limit-message', content: [{ type: 'text', text: message }] } })
-      out({
-        type: 'result',
-        subtype: 'success',
-        is_error: true,
-        result: message,
-      })
+      rejectAllowance('limit-message')
       return
     }
 
@@ -1835,11 +1826,7 @@ else {
           }],
         },
       })
-      out({
-        type: 'user',
-        parent_tool_use_id: null,
-        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'workflow-call', content: [{ type: 'text', text: 'Workflow started.' }] }] },
-      })
+      toolResult(null, null, 'workflow-call', 'Workflow started.')
       out({
         type: 'assistant',
         parent_tool_use_id: null,
@@ -1958,11 +1945,7 @@ else {
         summary: 'Picked up again.',
         output_file: '',
       })
-      out({
-        type: 'user',
-        parent_tool_use_id: null,
-        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'send-later', content: [{ type: 'text', text: 'Message delivered.' }] }] },
-      })
+      toolResult(null, null, 'send-later', 'Message delivered.')
       complete('Resumed in a later turn', false, correlation)
       return
     }
@@ -2025,16 +2008,11 @@ else {
         is_backgrounded: true,
         task_type: 'local_agent',
       })
-      const firstResult = () => out({
-        type: 'user',
-        parent_tool_use_id: null,
-        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'agent-a', content: [{ type: 'text', text: 'A done.' }] }] },
-        tool_use_result: {
-          status: 'completed',
-          agentId: 'task-a',
-          totalTokens: 10,
-          content: [{ type: 'text', text: 'A done.' }],
-        },
+      const firstResult = () => toolResult(null, null, 'agent-a', 'A done.', {
+        status: 'completed',
+        agentId: 'task-a',
+        totalTokens: 10,
+        content: [{ type: 'text', text: 'A done.' }],
       })
       // The call may return while the new run works, or only once it reported too.
       const late = prompt.includes('after-report')
@@ -2053,11 +2031,7 @@ else {
       })
       if (late)
         firstResult()
-      out({
-        type: 'user',
-        parent_tool_use_id: null,
-        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'send-a', content: [{ type: 'text', text: 'Message delivered.' }] }] },
-      })
+      toolResult(null, null, 'send-a', 'Message delivered.')
       complete('Both checks done', false, correlation)
       return
     }
@@ -2084,13 +2058,6 @@ else {
         parent_tool_use_id: parent,
         agent_id: agent,
         message: { id, content: [{ type: 'text', text }] },
-      })
-      const result = (parent, agent, toolId, text, outcome) => out({
-        type: 'user',
-        parent_tool_use_id: parent,
-        ...agent ? { agent_id: agent } : {},
-        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: toolId, content: [{ type: 'text', text }] }] },
-        ...outcome ? { tool_use_result: outcome } : {},
       })
 
       agentCall('agent-review', 'Review the change', null)
@@ -2131,7 +2098,7 @@ else {
         summary: 'Tests pass.',
         output_file: '',
       })
-      result('agent-review', 'task-review', 'agent-nested', 'Tests pass.', { status: 'completed', agentId: 'task-nested', content: [{ type: 'text', text: 'Tests pass.' }] })
+      toolResult('agent-review', 'task-review', 'agent-nested', 'Tests pass.', { status: 'completed', agentId: 'task-nested', content: [{ type: 'text', text: 'Tests pass.' }] })
       said('agent-review', 'task-review', 'review-1', 'Looks good.')
       out({
         type: 'system',
@@ -2143,8 +2110,8 @@ else {
         summary: 'Looks good.',
         output_file: '',
       })
-      // A repeated start of the run that reported, before its tool result, does not resume it.
-      out({
+
+      const firstStart = {
         type: 'system',
         subtype: 'task_started',
         task_id: 'task-review',
@@ -2152,10 +2119,13 @@ else {
         tool_use_id: 'agent-review',
         description: 'Review the change',
         task_type: 'local_agent',
-      })
-      result(null, null, 'agent-review', 'Looks good.', { status: 'completed', agentId: 'task-review', content: [{ type: 'text', text: 'Looks good.' }] })
-      // Frames of the first run may still arrive after it reported back.
-      out({
+      }
+
+      // A repeated start of the run that reported, before its tool result, does not resume it.
+      out(firstStart)
+      toolResult(null, null, 'agent-review', 'Looks good.', { status: 'completed', agentId: 'task-review', content: [{ type: 'text', text: 'Looks good.' }] })
+
+      const lateProgress = {
         type: 'system',
         subtype: 'task_progress',
         task_id: 'task-review',
@@ -2163,16 +2133,11 @@ else {
         tool_use_id: 'agent-review',
         description: 'Late progress of the first run',
         usage: { total_tokens: 1, tool_uses: 0, duration_ms: 1 },
-      })
-      out({
-        type: 'system',
-        subtype: 'task_started',
-        task_id: 'task-review',
-        run_id: 'run-1',
-        tool_use_id: 'agent-review',
-        description: 'Review the change',
-        task_type: 'local_agent',
-      })
+      }
+
+      // Frames of the first run may still arrive after it reported back.
+      out(lateProgress)
+      out(firstStart)
 
       // The agent resumes the reviewer through another call. Its new run names that call, and
       // its messages only its agent ID.
@@ -2199,15 +2164,7 @@ else {
         is_backgrounded: true,
         task_type: 'local_agent',
       })
-      out({
-        type: 'system',
-        subtype: 'task_progress',
-        task_id: 'task-review',
-        run_id: 'run-1',
-        tool_use_id: 'agent-review',
-        description: 'Late progress of the first run',
-        usage: { total_tokens: 1, tool_uses: 0, duration_ms: 1 },
-      })
+      out(lateProgress)
       said(null, 'task-review', 'review-2', 'Docs are fine too.')
       // Without an agent ID (before 2.1.292), its messages may name the call that resumed it.
       said('send-review', undefined, 'review-3', 'Changelog too.')
@@ -2222,7 +2179,7 @@ else {
         output_file: '',
         usage: { total_tokens: 700, tool_uses: 2, duration_ms: 400 },
       })
-      result(null, null, 'send-review', 'Message delivered.')
+      toolResult(null, null, 'send-review', 'Message delivered.')
       complete('Review resumed and finished', false, correlation)
       return
     }
@@ -2278,17 +2235,12 @@ else {
         is_backgrounded: true,
         task_type: 'local_agent',
       })
-      out({
-        type: 'user',
-        parent_tool_use_id: null,
-        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'agent-list', content: [{ type: 'text', text: 'Async agent launched successfully.' }] }] },
-        tool_use_result: {
-          isAsync: true,
-          status: 'async_launched',
-          agentId: 'task-agent-list',
-          description: 'List files',
-          prompt: 'List files in the workspace.',
-        },
+      toolResult(null, null, 'agent-list', 'Async agent launched successfully.', {
+        isAsync: true,
+        status: 'async_launched',
+        agentId: 'task-agent-list',
+        description: 'List files',
+        prompt: 'List files in the workspace.',
       })
       task('task_progress', 'agent-count', { description: 'Running wc -l', usage: { total_tokens: 1200, tool_uses: 1, duration_ms: 900 }, last_tool_name: 'Bash' })
       child('agent-count', {
@@ -2313,33 +2265,20 @@ else {
       childResult('agent-list', 'list-bash', 'one.txt\ntwo.txt')
       child('agent-count', { id: 'count-2', content: [{ type: 'text', text: 'Total: 3 lines.' }] })
       task('task_notification', 'agent-count', { status: prompt.includes('fixture:subagents-stopped') ? 'stopped' : 'completed', summary: 'Total: 3 lines.', usage: { total_tokens: 1500, tool_uses: 1, duration_ms: 1100 } })
-      out({
-        type: 'user',
-        parent_tool_use_id: null,
-        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'agent-count', content: [{ type: 'text', text: '[Subagent hand-back] Total: 3 lines.' }] }] },
-        tool_use_result: {
-          status: 'completed',
-          agentId: 'task-agent-count',
-          content: [{ type: 'text', text: 'Total: 3 lines.' }],
-          totalDurationMs: 1150,
-          totalTokens: 1510,
-          totalToolUseCount: 1,
-        },
+      toolResult(null, null, 'agent-count', '[Subagent hand-back] Total: 3 lines.', {
+        status: 'completed',
+        agentId: 'task-agent-count',
+        content: [{ type: 'text', text: 'Total: 3 lines.' }],
+        totalDurationMs: 1150,
+        totalTokens: 1510,
+        totalToolUseCount: 1,
       })
       complete('Counted while the listing continues', false, correlation)
       setTimeout(() => {
         child('agent-list', { id: 'list-2', content: [{ type: 'text', text: 'Files: one.txt, two.txt' }] })
         out({ type: 'system', subtype: 'background_tasks_changed', tasks: [] })
         task('task_notification', 'agent-list', { status: 'completed', summary: 'Files: one.txt, two.txt', usage: { total_tokens: 900, tool_uses: 1, duration_ms: 700 } })
-        setTimeout(() => {
-          out({
-            type: 'user',
-            uuid: 'notification',
-            origin: { kind: 'task-notification' },
-            message: { role: 'user', content: [] },
-          })
-          complete('Both subagents reported back', false, { origin: { kind: 'task-notification' } })
-        }, 100)
+        setTimeout(completeTaskNotification, 100, 'Both subagents reported back')
       }, 300)
       return
     }

@@ -1,4 +1,5 @@
 import type { Page } from '@playwright/test'
+import type { ProbeMcpOutput } from '../../packages/contracts/generated/typescript/ProbeMcpOutput'
 import type { Workspace } from './fixtures'
 import { mcpProvider } from '../fixtures/mcp-provider'
 import { renderedTextContrast } from '../fixtures/text-contrast'
@@ -19,6 +20,39 @@ import {
   openSettings,
 } from './navigation'
 
+function createExampleMcp(workspace: Workspace, name: string) {
+  return workspace.api('/api/mcps', 'POST', {
+    name,
+    transport: 'http',
+    url: 'https://example.com/mcp',
+    auth: 'none',
+  })
+}
+
+async function openAddMcp(page: Page) {
+  await authenticateWorkspace(page, '/mcps')
+  await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
+  return page.getByRole('dialog')
+}
+
+async function mockProbe(page: Page, overrides: Partial<ProbeMcpOutput> = {}, release?: Promise<void>) {
+  const json: Omit<ProbeMcpOutput, 'skipped'> = {
+    auth: 'bearer',
+    error: '',
+    name: '',
+    privateNetwork: false,
+    reachable: true,
+    toolCount: null,
+    ...overrides,
+  }
+
+  await page.route('**/mcps/probe', async (route) => {
+    if (release)
+      await release
+    await route.fulfill({ json })
+  })
+}
+
 function connectionState(page: Page) {
   return page.getByTestId('mcp-state')
 }
@@ -32,8 +66,7 @@ test('retrying the list clears both connection and agent load failures', async (
     ? route.fulfill({ status: 500, json: { error: 'List unavailable' } })
     : route.continue())
 
-  await page.goto(workspacePath('/mcps'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/mcps')
   const failure = page.getByRole('alert').filter({ hasText: 'List unavailable' })
   const retry = failure.getByRole('button', { name: 'Try again' })
   await expect(retry).toBeVisible()
@@ -45,14 +78,8 @@ test('retrying the list clears both connection and agent load failures', async (
 
 test('New conversation returns focus to an unsaved MCP field or opens the composer', async ({ page, workspace }) => {
   await page.setViewportSize({ width: 920, height: 844 })
-  const connection = await workspace.api('/api/mcps', 'POST', {
-    name: 'Original keyboard MCP',
-    transport: 'http',
-    url: 'https://example.com/mcp',
-    auth: 'none',
-  })
-  await page.goto(workspacePath(`/mcps/${connection.id}?section=server`))
-  await authenticateWorkspace(page)
+  const connection = await createExampleMcp(workspace, 'Original keyboard MCP')
+  await authenticateWorkspace(page, `/mcps/${connection.id}?section=server`)
   const name = page.getByLabel('Name', { exact: true })
   await name.fill('Unsaved keyboard MCP')
   await expectNewConversationFocusHandoff(page, name)
@@ -60,12 +87,7 @@ test('New conversation returns focus to an unsaved MCP field or opens the compos
 
 test('cancelling keyboard palette navigation returns to the edited MCP field', async ({ page, workspace }) => {
   await page.setViewportSize({ width: 920, height: 844 })
-  const connection = await workspace.api('/api/mcps', 'POST', {
-    name: 'Original keyboard MCP',
-    transport: 'http',
-    url: 'https://example.com/mcp',
-    auth: 'none',
-  })
+  const connection = await createExampleMcp(workspace, 'Original keyboard MCP')
   const editor = `${workspace.url}${workspacePath(`/mcps/${connection.id}?section=server`)}`
   await page.goto(editor)
   await authenticateWorkspace(page)
@@ -97,14 +119,8 @@ test('cancelling keyboard palette navigation returns to the edited MCP field', a
 
 test('compact MCP Overview controls precede the section list in Tab order', async ({ page, workspace }) => {
   await page.setViewportSize({ width: 920, height: 844 })
-  const connection = await workspace.api('/api/mcps', 'POST', {
-    name: 'Compact overview MCP',
-    transport: 'http',
-    url: 'https://example.com/mcp',
-    auth: 'none',
-  })
-  await page.goto(workspacePath(`/mcps/${connection.id}`))
-  await authenticateWorkspace(page)
+  const connection = await createExampleMcp(workspace, 'Compact overview MCP')
+  await authenticateWorkspace(page, `/mcps/${connection.id}`)
 
   const overview = page.getByRole('region', { name: 'Overview', exact: true })
   const sections = page.getByRole('navigation', { name: 'MCP sections' })
@@ -126,14 +142,8 @@ test('compact MCP Overview controls precede the section list in Tab order', asyn
 })
 
 test('MCP Overview section headings meet AA contrast in both themes', async ({ page, workspace }) => {
-  const connection = await workspace.api('/api/mcps', 'POST', {
-    name: 'MCP section contrast',
-    transport: 'http',
-    url: 'https://example.com/mcp',
-    auth: 'none',
-  })
-  await page.goto(workspacePath(`/mcps/${connection.id}`))
-  await authenticateWorkspace(page)
+  const connection = await createExampleMcp(workspace, 'MCP section contrast')
+  await authenticateWorkspace(page, `/mcps/${connection.id}`)
   const sections = page.getByRole('navigation', { name: 'MCP sections' })
 
   for (const colorScheme of ['light', 'dark'] as const) {
@@ -163,8 +173,7 @@ test('compact MCP health, last-checked labels and tool identifiers meet AA contr
     })
 
     await page.setViewportSize({ width: 1100, height: 844 })
-    await page.goto(workspacePath('/mcps'))
-    await authenticateWorkspace(page)
+    await authenticateWorkspace(page, '/mcps')
     const row = page.locator('.mcp-row').filter({ has: page.getByRole('link', { name: connection.name, exact: true }) })
     const labels = [
       row.getByText('Connected', { exact: true }).filter({ visible: true }),
@@ -202,14 +211,8 @@ test('compact MCP health, last-checked labels and tool identifiers meet AA contr
 
 test('Overview returns keyboard focus to the compact MCP section control', async ({ page, workspace }) => {
   await page.setViewportSize({ width: 920, height: 440 })
-  const connection = await workspace.api('/api/mcps', 'POST', {
-    name: 'Keyboard focus MCP',
-    transport: 'http',
-    url: 'https://example.com/mcp',
-    auth: 'none',
-  })
-  await page.goto(workspacePath(`/mcps/${connection.id}`))
-  await authenticateWorkspace(page)
+  const connection = await createExampleMcp(workspace, 'Keyboard focus MCP')
+  await authenticateWorkspace(page, `/mcps/${connection.id}`)
 
   const control = page.getByRole('navigation', { name: 'MCP sections' }).getByRole('button', { name: /^Network/ })
   await control.press('Enter')
@@ -221,12 +224,7 @@ test('Overview returns keyboard focus to the compact MCP section control', async
 
 test('browser Back from compact MCP Server restores its control and keeps the draft', async ({ page, workspace }) => {
   await page.setViewportSize({ width: 920, height: 844 })
-  const connection = await workspace.api('/api/mcps', 'POST', {
-    name: 'Browser Back MCP',
-    transport: 'http',
-    url: 'https://example.com/mcp',
-    auth: 'none',
-  })
+  const connection = await createExampleMcp(workspace, 'Browser Back MCP')
   const overview = workspacePath(`/mcps/${connection.id}`)
   await page.goto(overview)
   await authenticateWorkspace(page)
@@ -249,14 +247,8 @@ test('browser Back from compact MCP Server restores its control and keeps the dr
 
 test('MCP section navigation keeps keyboard focus when resizing', async ({ page, workspace }) => {
   await page.setViewportSize({ width: 1440, height: 800 })
-  const connection = await workspace.api('/api/mcps', 'POST', {
-    name: 'Resize focus MCP',
-    transport: 'http',
-    url: 'https://example.com/mcp',
-    auth: 'none',
-  })
-  await page.goto(workspacePath(`/mcps/${connection.id}`))
-  await authenticateWorkspace(page)
+  const connection = await createExampleMcp(workspace, 'Resize focus MCP')
+  await authenticateWorkspace(page, `/mcps/${connection.id}`)
 
   const toolsCard = page.getByRole('region', { name: 'Overview', exact: true }).getByRole('button', { name: /tools enabled/ })
   await toolsCard.focus()
@@ -316,14 +308,8 @@ async function holdAgents(page: Page) {
 
 async function revealNetworkAfterResize(page: Page, workspace: Workspace) {
   await page.setViewportSize({ width: 1440, height: 844 })
-  const connection = await workspace.api('/api/mcps', 'POST', {
-    name: 'Network focus MCP',
-    transport: 'http',
-    url: 'https://example.com/mcp',
-    auth: 'none',
-  })
-  await page.goto(workspacePath(`/mcps/${connection.id}`))
-  await authenticateWorkspace(page)
+  const connection = await createExampleMcp(workspace, 'Network focus MCP')
+  await authenticateWorkspace(page, `/mcps/${connection.id}`)
 
   const control = page.getByRole('navigation', { name: 'MCP sections' }).getByRole('button', { name: /^Network/ })
   const agentsWithAccess = page.getByRole('region', { name: 'Overview', exact: true }).getByRole('button', { name: /^Agents with access/ })
@@ -356,14 +342,8 @@ test('MCP Overview keeps a focused section control above the unsaved changes bar
   const releaseAgents = await holdAgents(page)
   try {
     await page.setViewportSize({ width: 1440, height: 844 })
-    const connection = await workspace.api('/api/mcps', 'POST', {
-      name: 'Unsaved Network MCP',
-      transport: 'http',
-      url: 'https://example.com/mcp',
-      auth: 'none',
-    })
-    await page.goto(workspacePath(`/mcps/${connection.id}?section=server`))
-    await authenticateWorkspace(page)
+    const connection = await createExampleMcp(workspace, 'Unsaved Network MCP')
+    await authenticateWorkspace(page, `/mcps/${connection.id}?section=server`)
     await page.getByRole('textbox', { name: 'Name', exact: true }).fill('Edited Network MCP')
     const sections = page.getByRole('navigation', { name: 'MCP sections' })
     await sections.getByRole('button', { name: 'Overview', exact: true }).click()
@@ -448,10 +428,7 @@ test('canonical installation navigation starts direct authorization only in its 
 test('failed saves keep feedback visible above a scrolled MCP form', async ({ page }) => {
   await useRelayForHttpMocks(page)
   await page.setViewportSize({ width: 390, height: 440 })
-  await page.goto(workspacePath('/mcps'))
-  await authenticateWorkspace(page)
-  await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
-  const dialog = page.getByRole('dialog')
+  const dialog = await openAddMcp(page)
   await dialog.getByLabel('Server URL, command or JSON config', { exact: true }).fill('printf')
   await dialog.getByLabel('Name', { exact: true }).fill('Preserved MCP')
   for (let index = 1; index <= 8; index++) {
@@ -485,8 +462,7 @@ test('the MCP save bar leaves a pressed editor button in place until release', a
     auth: 'none',
   })
   await page.setViewportSize({ width: 390, height: 440 })
-  await page.goto(workspacePath(`/mcps/${connection.id}`))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, `/mcps/${connection.id}`)
   await page.getByRole('button', { name: /^Server/ }).click()
   await page.getByLabel('Command', { exact: true }).fill('echo')
   const save = page.getByRole('region', { name: 'Unsaved changes' })
@@ -517,8 +493,7 @@ test('the MCP save bar leaves a pressed editor button in place until release', a
 
 test('workspace consent shows the signed-in account and defaults to the current installation', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
-  await page.goto(workspacePath('/mcps'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/mcps')
   await expect(page.getByRole('heading', { name: 'MCP servers', exact: true })).toBeVisible()
   await page.route(/\/mcp\/oauth\/preview$/, route => route.fulfill({
     json: {
@@ -542,8 +517,7 @@ test('workspace consent shows the signed-in account and defaults to the current 
 
 test('an assistant cannot reword the question about it, and a refusal that fails keeps the keyboard', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
-  await page.goto(workspacePath('/mcps'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/mcps')
   await page.route('**/mcp/oauth/preview', route => route.fulfill({
     json: {
       client: { client_id: 'client', client_name: 'Desk” into nothing\u2033\u202E?', redirect_uri: 'https://desk.example/cb' },
@@ -568,8 +542,7 @@ test('an assistant cannot reword the question about it, and a refusal that fails
 
 test('a failed MCP OAuth callback explains the failure and returns to the MCP servers', async ({ page }) => {
   await useRelayForHttpMocks(page)
-  await page.goto(workspacePath('/mcps'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/mcps')
   await expect(page.getByRole('heading', { name: 'MCP servers', exact: true })).toBeVisible()
   await page.route(/\/mcps\/oauth\/callback$/, route => route.fulfill({ status: 400, json: { error: 'Authorization expired' } }))
   await page.goto(workspacePath('/mcps/callback?code=stale&state=stale'))
@@ -584,10 +557,7 @@ test('offers manual settings when reconnect stops before the OAuth callback', as
   let refuse = false
   const provider = await mcpProvider({ clientMetadata: true, refuseWithoutCallback: () => refuse })
   try {
-    await page.goto(workspacePath('/mcps'))
-    await authenticateWorkspace(page)
-    await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
-    const dialog = page.getByRole('dialog')
+    const dialog = await openAddMcp(page)
     await dialog.getByLabel('Server URL, command or JSON config', { exact: true }).fill(`${provider.origin}/mcp`)
     await dialog.getByRole('switch', { name: 'Allow private network', exact: true }).click()
     await expect(dialog.getByTestId('mcp-detection')).toContainText('asks for OAuth sign-in')
@@ -729,8 +699,7 @@ for (const pending of ['authorization', 'offer'] as const) {
         })
       }
 
-      await page.goto(workspacePath('/mcps'))
-      await authenticateWorkspace(page)
+      await authenticateWorkspace(page, '/mcps')
       if (pending === 'offer')
         await page.waitForFunction(() => document.documentElement.dataset.offerReady === 'true')
       else
@@ -795,8 +764,7 @@ test('adds, signs in, narrows tools and shows agent access for MCP connections o
   const errors: string[] = []
   page.on('pageerror', error => errors.push(error.message))
   try {
-    await page.goto(workspacePath('/mcps'))
-    await authenticateWorkspace(page)
+    await authenticateWorkspace(page, '/mcps')
     await expect(page.getByRole('heading', { name: 'MCP servers', exact: true })).toBeVisible()
     await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
     const dialog = page.getByRole('dialog')
@@ -1040,10 +1008,7 @@ test('a slow catalogue still returns partial OAuth detection through the real re
     beforeToolsList: () => release.promise,
   })
   try {
-    await page.goto(workspacePath('/mcps'))
-    await authenticateWorkspace(page)
-    await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
-    const dialog = page.getByRole('dialog')
+    const dialog = await openAddMcp(page)
     await dialog.getByLabel('Server URL, command or JSON config', { exact: true }).fill(`${provider.origin}/mcp`)
     const waiting = page.waitForResponse(response => response.url().endsWith('/mcps/probe')
       && response.request().postDataJSON().allowPrivateNetwork === true, { timeout: 29000 })
@@ -1065,10 +1030,7 @@ test('a slow catalogue still returns partial OAuth detection through the real re
 })
 
 test('imports the servers of a pasted client configuration', async ({ page, workspace }) => {
-  await page.goto(workspacePath('/mcps'))
-  await authenticateWorkspace(page)
-  await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
-  const dialog = page.getByRole('dialog')
+  const dialog = await openAddMcp(page)
   await dialog.getByLabel('Server URL, command or JSON config', { exact: true }).fill(JSON.stringify({
     mcpServers: {
       'bad-ftp': { url: 'ftp://example.com/mcp' },
@@ -1121,10 +1083,7 @@ test('importing a command with an empty argument is distinct from a command with
     command: 'printf',
   })
   await page.route(/\/mcps\/[^/]+\/test-at-revision$/, route => route.fulfill({ json: { state: 'connected', tools: [] } }))
-  await page.goto(workspacePath('/mcps'))
-  await authenticateWorkspace(page)
-  await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
-  const dialog = page.getByRole('dialog')
+  const dialog = await openAddMcp(page)
   await dialog.getByLabel('Server URL, command or JSON config', { exact: true }).fill(JSON.stringify({
     mcpServers: {
       'no-arguments': { command: 'printf' },
@@ -1143,10 +1102,7 @@ test('importing a command with an empty argument is distinct from a command with
 })
 
 test('a Basic authorization template cannot be imported as Bearer', async ({ page }) => {
-  await page.goto(workspacePath('/mcps'))
-  await authenticateWorkspace(page)
-  await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
-  const dialog = page.getByRole('dialog')
+  const dialog = await openAddMcp(page)
   await dialog.getByLabel('Server URL, command or JSON config', { exact: true }).fill(JSON.stringify({
     // eslint-disable-next-line no-template-curly-in-string -- A literal placeholder in pasted JSON.
     mcpServers: { 'basic-template': { url: 'https://remote.example.test/mcp', headers: { Authorization: 'Basic ${AUTH_B64}' } } },
@@ -1158,20 +1114,8 @@ test('a Basic authorization template cannot be imported as Bearer', async ({ pag
 
 test('replacing a pasted URL clears the previous API token', async ({ page }) => {
   await useRelayForHttpMocks(page)
-  await page.route('**/mcps/probe', route => route.fulfill({
-    json: {
-      auth: 'bearer',
-      error: '',
-      name: '',
-      privateNetwork: false,
-      reachable: true,
-      toolCount: null,
-    },
-  }))
-  await page.goto(workspacePath('/mcps'))
-  await authenticateWorkspace(page)
-  await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
-  const dialog = page.getByRole('dialog')
+  await mockProbe(page)
+  const dialog = await openAddMcp(page)
   const paste = dialog.getByLabel('Server URL, command or JSON config', { exact: true })
   const token = dialog.getByLabel('API token', { exact: true })
   const add = dialog.getByRole('button', { name: 'Add and test', exact: true })
@@ -1198,8 +1142,7 @@ test('a public bearer connection does not require access to a private OAuth prov
     },
   }))
   await page.route(/\/mcps\/[^/]+\/test-at-revision$/, route => route.fulfill({ json: { state: 'connected', tools: [] } }))
-  await page.goto(workspacePath('/mcps'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/mcps')
   const open = page.getByRole('button', { name: 'Add MCP', exact: true })
   const dialog = page.getByRole('dialog')
   const paste = dialog.getByLabel('Server URL, command or JSON config', { exact: true })
@@ -1240,26 +1183,16 @@ test('a public bearer connection does not require access to a private OAuth prov
 
 test('an import can stay anonymous after verifying an empty public tools catalogue', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
-  await page.route('**/mcps/probe', route => route.fulfill({
-    json: {
-      auth: 'oauth',
-      error: '',
-      name: 'Public catalogue',
-      privateNetwork: false,
-      reachable: true,
-      toolCount: 0,
-    },
-  }))
+  await mockProbe(page, { auth: 'oauth', name: 'Public catalogue', toolCount: 0 })
   await page.route(/\/mcps\/[^/]+\/test-at-revision$/, route => route.fulfill({ json: { state: 'connected', tools: [] } }))
-  await page.goto(workspacePath('/mcps'))
-  await authenticateWorkspace(page)
-  await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
-  const dialog = page.getByRole('dialog')
+  const dialog = await openAddMcp(page)
   const url = 'https://public-oauth.example.test/mcp'
   await dialog.getByLabel('Server URL, command or JSON config', { exact: true }).fill(JSON.stringify({ mcpServers: { imported: { url } } }))
   await expect(dialog.getByText('Sign in after')).toBeVisible()
+  await expect(dialog).toContainText('Sign in to OAuth servers after adding them.')
   await dialog.getByRole('switch', { name: 'Use Imported without signing in' }).check()
   await expect(dialog.getByText('Sign in after')).toHaveCount(0)
+  await expect(dialog).toContainText('Each server is tested right after it is added.')
   await dialog.getByRole('button', { name: 'Add MCP', exact: true }).click()
   await expect(dialog).toBeHidden()
   const saved = await workspace.api('/api/mcps') as { url: string }[]
@@ -1283,10 +1216,7 @@ test('an anonymous import still needs consent for a private MCP address', async 
     })
   })
   await page.route(/\/mcps\/[^/]+\/test-at-revision$/, route => route.fulfill({ json: { state: 'connected', tools: [] } }))
-  await page.goto(workspacePath('/mcps'))
-  await authenticateWorkspace(page)
-  await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
-  const dialog = page.getByRole('dialog')
+  const dialog = await openAddMcp(page)
   const url = 'https://private-catalogue.example.test/mcp'
   await dialog.getByLabel('Server URL, command or JSON config', { exact: true }).fill(JSON.stringify({ mcpServers: { imported: { url } } }))
 
@@ -1334,10 +1264,7 @@ test('batch probes leave relay capacity available and report unavailable checks'
     })
   })
   try {
-    await page.goto(workspacePath('/mcps'))
-    await authenticateWorkspace(page)
-    await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
-    const dialog = page.getByRole('dialog')
+    const dialog = await openAddMcp(page)
     const mcpServers = Object.fromEntries(Array.from({ length: 33 }, (_, index) => [
       `fixture-${index}`,
       { url: `https://batch-probe.example.test/mcp/${index}` },
@@ -1368,10 +1295,7 @@ test('a registered OAuth client bypasses private automatic registration', async 
       toolCount: null,
     },
   }))
-  await page.goto(workspacePath('/mcps'))
-  await authenticateWorkspace(page)
-  await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
-  const dialog = page.getByRole('dialog')
+  const dialog = await openAddMcp(page)
   const add = dialog.getByRole('button', { name: 'Add and sign in', exact: true })
   const paste = dialog.getByLabel('Server URL, command or JSON config', { exact: true })
   const url = 'https://private-registration.example.test/mcp'
@@ -1416,10 +1340,7 @@ test('a different path on the same host requires its own private-network consent
       },
     })
   })
-  await page.goto(workspacePath('/mcps'))
-  await authenticateWorkspace(page)
-  await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
-  const dialog = page.getByRole('dialog')
+  const dialog = await openAddMcp(page)
   const paste = dialog.getByLabel('Server URL, command or JSON config', { exact: true })
   const consent = dialog.getByRole('switch', { name: 'Allow private network' })
   const first = 'http://127.0.0.1:9001/first'
@@ -1440,19 +1361,7 @@ test('a late probe can require credentials before an unsent import row is added'
   const releaseProbe = Promise.withResolvers<void>()
   const firstTesting = Promise.withResolvers<void>()
   const releaseTest = Promise.withResolvers<void>()
-  await page.route('**/mcps/probe', async (route) => {
-    await releaseProbe.promise
-    await route.fulfill({
-      json: {
-        auth: 'bearer',
-        error: '',
-        name: '',
-        privateNetwork: false,
-        reachable: true,
-        toolCount: null,
-      },
-    })
-  })
+  await mockProbe(page, {}, releaseProbe.promise)
   await page.route('**/test-at-revision', async (route) => {
     firstTesting.resolve()
     await releaseTest.promise
@@ -1460,10 +1369,7 @@ test('a late probe can require credentials before an unsent import row is added'
     await route.fulfill({ json: { ...connection, state: 'connected', tools: [] } })
   })
   try {
-    await page.goto(workspacePath('/mcps'))
-    await authenticateWorkspace(page)
-    await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
-    const dialog = page.getByRole('dialog')
+    const dialog = await openAddMcp(page)
     const endpoint = 'https://late-token-import.example.test/mcp'
     const probing = page.waitForRequest(request => request.url().endsWith('/mcps/probe'))
     await dialog.getByLabel('Server URL, command or JSON config', { exact: true }).fill(JSON.stringify({
@@ -1494,26 +1400,13 @@ test('a late probe can require credentials before an unsent import row is added'
 
 test('a late probe keeps an uncertain batch creation on the original settings', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
-  await page.goto(workspacePath('/mcps'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/mcps')
   await page.clock.install()
   const releaseProbe = Promise.withResolvers<void>()
   const releaseCreate = Promise.withResolvers<void>()
   const secondAttempts: unknown[] = []
   let listUnavailable = false
-  await page.route('**/mcps/probe', async (route) => {
-    await releaseProbe.promise
-    await route.fulfill({
-      json: {
-        auth: 'bearer',
-        error: '',
-        name: '',
-        privateNetwork: false,
-        reachable: true,
-        toolCount: null,
-      },
-    })
-  })
+  await mockProbe(page, {}, releaseProbe.promise)
   await page.route(/\/mcps$/, async (route) => {
     const request = route.request()
     if (request.method() === 'GET' && listUnavailable)
@@ -1588,10 +1481,7 @@ test('editing a partial import keeps acknowledged servers out of the retry', asy
     await route.continue()
   })
   await page.route(/\/mcps\/[^/]+\/test-at-revision$/, route => route.fulfill({ json: { state: 'connected', tools: [] } }))
-  await page.goto(workspacePath('/mcps'))
-  await authenticateWorkspace(page)
-  await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
-  const dialog = page.getByRole('dialog')
+  const dialog = await openAddMcp(page)
   const paste = dialog.getByLabel('Server URL, command or JSON config', { exact: true })
   const first = { command: 'printf', args: ['committed'] }
   await paste.fill(JSON.stringify({
@@ -1622,19 +1512,7 @@ test('a late probe preserves the settings for retrying an ambiguous creation', a
   let createdId: string
   const releaseProbe = Promise.withResolvers<void>()
   const url = 'https://retry-fixture.example.test/mcp'
-  await page.route('**/mcps/probe', async (route) => {
-    await releaseProbe.promise
-    await route.fulfill({
-      json: {
-        auth: 'oauth',
-        error: '',
-        name: 'Late name',
-        privateNetwork: false,
-        reachable: true,
-        toolCount: null,
-      },
-    })
-  })
+  await mockProbe(page, { auth: 'oauth', name: 'Late name' }, releaseProbe.promise)
   await page.route(/\/mcps$/, async (route) => {
     if (route.request().method() !== 'POST')
       return route.continue()
@@ -1653,8 +1531,7 @@ test('a late probe preserves the settings for retrying an ambiguous creation', a
     tests++
     return route.fulfill({ json: { state: 'connected', tools: [] } })
   })
-  await page.goto(workspacePath('/mcps'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/mcps')
   await page.clock.install()
   try {
     await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
@@ -1691,16 +1568,7 @@ test('switching away from an uncertain single create requires checking the list 
   let posts = 0
   let listUnavailable = false
   let createdId = ''
-  await page.route('**/mcps/probe', route => route.fulfill({
-    json: {
-      auth: 'oauth',
-      error: '',
-      name: 'Detected OAuth',
-      privateNetwork: false,
-      reachable: true,
-      toolCount: 1,
-    },
-  }))
+  await mockProbe(page, { auth: 'oauth', name: 'Detected OAuth', toolCount: 1 })
   await page.route(/\/api\/mcps$/, async (route) => {
     if (route.request().method() === 'GET' && listUnavailable) {
       return route.fulfill({ status: 502, json: { error: 'List unavailable' } })
@@ -1716,10 +1584,7 @@ test('switching away from an uncertain single create requires checking the list 
     createdId = (await response.json()).id
     return route.fulfill({ status: 502, json: { error: 'Creation response unavailable' } })
   })
-  await page.goto(workspacePath('/mcps'))
-  await authenticateWorkspace(page)
-  await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
-  const dialog = page.getByRole('dialog')
+  const dialog = await openAddMcp(page)
   const paste = dialog.getByLabel('Server URL, command or JSON config', { exact: true })
   const first = 'https://interrupted.example.test/first'
   await paste.fill(first)
@@ -1768,10 +1633,7 @@ test('a rejected uncertain create can be discarded after checking the list', asy
     return route.fulfill({ status: 502, json: { error: 'Creation response unavailable' } })
   })
   await page.route(/\/mcps\/[^/]+\/test-at-revision$/, route => route.fulfill({ json: { state: 'connected', tools: [] } }))
-  await page.goto(workspacePath('/mcps'))
-  await authenticateWorkspace(page)
-  await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
-  const dialog = page.getByRole('dialog')
+  const dialog = await openAddMcp(page)
   const paste = dialog.getByLabel('Server URL, command or JSON config', { exact: true })
   const add = dialog.getByRole('button', { name: 'Add and test', exact: true })
   await paste.fill('PATH=fixture printf discarded-request')
@@ -1791,26 +1653,18 @@ test('a rejected uncertain create can be discarded after checking the list', asy
 test('a definite create rejection lets the private-network probe update the form', async ({ page }) => {
   await useRelayForHttpMocks(page)
   const releaseProbe = Promise.withResolvers<void>()
-  await page.route('**/mcps/probe', async (route) => {
-    await releaseProbe.promise
-    await route.fulfill({
-      json: {
-        auth: 'none',
-        error: 'Private network access is disabled.',
-        name: '',
-        privateNetwork: true,
-        reachable: false,
-        toolCount: null,
-      },
-    })
-  })
+  await mockProbe(page, {
+    auth: 'none',
+    error: 'Private network access is disabled.',
+    privateNetwork: true,
+    reachable: false,
+  }, releaseProbe.promise)
   await page.route(/\/api\/mcps$/, (route) => {
     if (route.request().method() !== 'POST')
       return route.continue()
     return route.fulfill({ status: 400, json: { error: 'Invalid connection settings' } })
   })
-  await page.goto(workspacePath('/mcps'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/mcps')
   await page.clock.install()
   try {
     await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
@@ -1834,16 +1688,7 @@ test('a stale list after closing Add MCP still reuses the original OAuth request
   await useRelayForHttpMocks(page)
   const attempts: { creationId: string, auth: string, name: string }[] = []
   const url = 'https://recover-oauth.example.test/mcp'
-  await page.route('**/mcps/probe', route => route.fulfill({
-    json: {
-      auth: 'oauth',
-      error: '',
-      name: 'Previously detected OAuth',
-      privateNetwork: false,
-      reachable: true,
-      toolCount: 1,
-    },
-  }))
+  await mockProbe(page, { auth: 'oauth', name: 'Previously detected OAuth', toolCount: 1 })
   await page.route(/\/api\/mcps$/, async (route) => {
     if (route.request().method() === 'GET' && attempts.length === 1)
       return route.fulfill({ json: { mcps: [] } })
@@ -1859,8 +1704,7 @@ test('a stale list after closing Add MCP still reuses the original OAuth request
     await route.continue()
   })
 
-  await page.goto(workspacePath('/mcps'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/mcps')
   const open = page.getByRole('button', { name: 'Add MCP', exact: true })
   const dialog = page.getByRole('dialog')
   const paste = dialog.getByLabel('Server URL, command or JSON config', { exact: true })
@@ -1893,11 +1737,10 @@ test('distinct entries in a pasted configuration keep separate creation identiti
 
     return route.continue()
   })
-  await page.route(/\/mcps\/[^/]+\/test-at-revision$/, route => route.fulfill({ json: { state: 'connected', tools: [] } }))
-  await page.goto(workspacePath('/mcps'))
-  await authenticateWorkspace(page)
-  await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
-  const dialog = page.getByRole('dialog')
+  await page.route(/\/mcps\/[^/]+\/test-at-revision$/, route => secondAttempt
+    ? route.fulfill({ json: { state: 'connected', tools: [] } })
+    : route.fulfill({ status: 400, json: { error: 'First test unavailable' } }))
+  const dialog = await openAddMcp(page)
   const endpoint = { command: 'printf', args: ['shared-fixture'] }
   await dialog.getByLabel('Server URL, command or JSON config', { exact: true }).fill(JSON.stringify({
     mcpServers: {
@@ -1907,6 +1750,7 @@ test('distinct entries in a pasted configuration keep separate creation identiti
   }))
   await dialog.getByRole('button', { name: 'Add 2 MCP servers', exact: true }).click()
   await expect(dialog.getByText('Second stanza unavailable')).toBeVisible()
+  await expect(dialog.getByText('Shared First: First test unavailable')).toBeVisible()
   await expect(dialog.getByLabel('Add Shared First')).toBeDisabled()
   await expect(dialog.getByLabel('Add Shared Second')).toBeChecked()
   await dialog.getByRole('button', { name: 'Add MCP', exact: true }).click()
@@ -1940,10 +1784,7 @@ test('an unsent import entry added elsewhere is excluded from the retry', async 
     return route.continue()
   })
   await page.route('**/test-at-revision', route => route.fulfill({ json: { state: 'connected', tools: [] } }))
-  await page.goto(workspacePath('/mcps'))
-  await authenticateWorkspace(page)
-  await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
-  const dialog = page.getByRole('dialog')
+  const dialog = await openAddMcp(page)
   await dialog.getByLabel('Server URL, command or JSON config', { exact: true }).fill(JSON.stringify({
     mcpServers: {
       first: { command: 'node', args: ['first.js'] },
@@ -1974,8 +1815,7 @@ test('an unexplained create 400 keeps recovery', async ({ page, workspace }) => 
     return route.fulfill({ status: 400, json: {} })
   })
 
-  await page.goto(workspacePath('/mcps'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/mcps')
   const open = page.getByRole('button', { name: 'Add MCP', exact: true })
   const dialog = page.getByRole('dialog')
   await open.click()
@@ -2010,8 +1850,7 @@ test('the OAuth client-metadata refusal leads to the registered client settings'
     Object.assign(item, { state: 'needs-auth', error: reason })
     return route.fulfill({ response, json: data })
   })
-  await page.goto(workspacePath('/mcps'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/mcps')
   const row = page.locator('[data-health="sign-in"]').filter({ hasText: name })
   await expect(row).toContainText(reason)
   await row.getByRole('button', { name: 'OAuth settings', exact: true }).click()
@@ -2050,8 +1889,7 @@ for (const setup of [
       Object.assign(item, { state: 'error', error: setup.reason })
       return route.fulfill({ response, json: data })
     })
-    await page.goto(workspacePath('/mcps'))
-    await authenticateWorkspace(page)
+    await authenticateWorkspace(page, '/mcps')
     const row = page.locator('[data-health="error"]').filter({ hasText: name })
     await expect(row).toContainText(setup.reason)
     await row.getByRole('button', { name: 'OAuth settings', exact: true }).click()
@@ -2080,10 +1918,7 @@ test('probe errors keep verified sign-in distinct from an undetected one', async
       },
     })
   })
-  await page.goto(workspacePath('/mcps'))
-  await authenticateWorkspace(page)
-  await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
-  const dialog = page.getByRole('dialog')
+  const dialog = await openAddMcp(page)
   const paste = dialog.getByLabel('Server URL, command or JSON config', { exact: true })
   await paste.fill('{"mcpServers":{"query":{"url":"https://query.example.test/mcp?hint=fixture"}}}')
   await expect(dialog.getByText('Test after adding', { exact: true })).toBeVisible()
@@ -2130,8 +1965,7 @@ test('an active effect filter remains clearable when a retest removes annotation
       },
     })
   })
-  await page.goto(workspacePath(`/mcps/${created.id}?section=tools`))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, `/mcps/${created.id}?section=tools`)
   const effect = page.getByLabel('Effect', { exact: true })
   await effect.selectOption('destructive')
   await expect(page.getByRole('checkbox', { name: /Reset/ })).toBeVisible()
@@ -2155,8 +1989,7 @@ test('a filtered family control describes and changes the matching tools', async
     annotations: { readOnlyHint: action === 'read', destructiveHint: action === 'delete' },
   })))
   await page.route(/\/api\/mcps$/, route => route.fulfill({ json: { mcps: [{ ...created, tools }] } }))
-  await page.goto(workspacePath(`/mcps/${created.id}?section=tools`))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, `/mcps/${created.id}?section=tools`)
   await page.getByRole('radio', { name: /Only the tools I pick/ }).click()
   const effect = page.getByLabel('Effect', { exact: true })
   await effect.selectOption('read')
@@ -2185,8 +2018,7 @@ test('a large catalogue requires the explicit tool policy before editing individ
     }))
     await route.fulfill({ response, json: { mcps } })
   })
-  await page.goto(workspacePath(`/mcps/${created.id}?section=tools`))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, `/mcps/${created.id}?section=tools`)
   const tool = page.locator('.mcp-tool').filter({ has: page.getByText('tool_0', { exact: true }) }).getByRole('checkbox')
   await expect(tool).toBeChecked()
   await expect(tool).toBeDisabled()
@@ -2222,8 +2054,7 @@ test('successful removals close their confirmations even if the list refresh fai
     mutations++
     await route.fulfill({ response })
   })
-  await page.goto(workspacePath(`/mcps/${created.id}?section=server`))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, `/mcps/${created.id}?section=server`)
   await page.getByLabel('Name', { exact: true }).fill(editedName)
   const menu = page.getByRole('button', { name: `Actions for ${name}` })
   const dialog = page.getByRole('dialog')
@@ -2265,8 +2096,7 @@ test('a stale list after credential removal does not rebase a draft to an interv
     enabledTools: null,
   }
   const created = await workspace.api('/api/mcps', 'POST', settings)
-  await page.goto(workspacePath(`/mcps/${created.id}?section=server`))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, `/mcps/${created.id}?section=server`)
   await page.getByLabel('Name', { exact: true }).fill('Pending local name')
   const external = await workspace.api(`/api/mcps/${created.id}`, 'PUT', {
     id: created.id,
@@ -2315,8 +2145,7 @@ test('removing credentials preserves pending values and still detects concurrent
 
   const save = page.getByRole('region', { name: 'Unsaved changes' }).getByRole('button', { name: 'Save', exact: true })
   const stored = async () => (await workspace.api('/api/mcps')).find((item: { id: string }) => item.id === created.id)
-  await page.goto(workspacePath(`/mcps/${created.id}?section=server`))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, `/mcps/${created.id}?section=server`)
   const name = page.getByLabel('Name', { exact: true })
   const available = page.getByRole('switch', { name: 'Available to agents' })
   await available.uncheck()
@@ -2378,10 +2207,7 @@ test('removing credentials preserves pending values and still detects concurrent
 })
 
 test('only the exact pasted command keeps the values typed for it', async ({ page }) => {
-  await page.goto(workspacePath('/mcps'))
-  await authenticateWorkspace(page)
-  await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
-  const dialog = page.getByRole('dialog')
+  const dialog = await openAddMcp(page)
   const paste = dialog.getByLabel('Server URL, command or JSON config', { exact: true })
   const value = dialog.getByLabel('Variable 1 value')
   const add = dialog.getByRole('button', { name: 'Add and test' })
@@ -2442,10 +2268,7 @@ test('only the exact pasted command keeps the values typed for it', async ({ pag
 })
 
 test('editing a lookup variable in the form asks for the other values again', async ({ page }) => {
-  await page.goto(workspacePath('/mcps'))
-  await authenticateWorkspace(page)
-  await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
-  const dialog = page.getByRole('dialog')
+  const dialog = await openAddMcp(page)
   const paste = dialog.getByLabel('Server URL, command or JSON config', { exact: true })
   const value = dialog.getByLabel('Variable 1 value')
   const add = dialog.getByRole('button', { name: 'Add and test' })
@@ -2474,10 +2297,7 @@ test('editing a lookup variable in the form asks for the other values again', as
 
 for (const kind of ['command', 'configuration'] as const) {
   test(`changing a private lookup asks for its password again in a ${kind}`, async ({ page }) => {
-    await page.goto(workspacePath('/mcps'))
-    await authenticateWorkspace(page)
-    await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
-    const dialog = page.getByRole('dialog')
+    const dialog = await openAddMcp(page)
     const source = kind === 'command'
       ? 'UV_INDEX=<INDEX> UV_INDEX_PRIVATE_PASSWORD=<PASSWORD> uvx vendor-mcp'
       : JSON.stringify({
@@ -2509,10 +2329,7 @@ for (const kind of ['command', 'configuration'] as const) {
 }
 
 test('another command keeps the names of hand-added variables and asks for their values', async ({ page }) => {
-  await page.goto(workspacePath('/mcps'))
-  await authenticateWorkspace(page)
-  await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
-  const dialog = page.getByRole('dialog')
+  const dialog = await openAddMcp(page)
   const paste = dialog.getByLabel('Server URL, command or JSON config', { exact: true })
   const value = dialog.getByLabel('Variable 1 value')
   const add = dialog.getByRole('button', { name: 'Add and test' })
@@ -2541,15 +2358,13 @@ test('another command keeps the names of hand-added variables and asks for their
 
 test('pasted endpoints and commands mark unresolved values before probing or adding', async ({ page }) => {
   await useRelayForHttpMocks(page)
+  await page.clock.install()
   const probes: string[] = []
   await page.route('**/mcps/probe', async (route) => {
     probes.push(route.request().postDataJSON().url)
     await route.fulfill({ status: 400, json: { error: 'Unresolved URL' } })
   })
-  await page.goto(workspacePath('/mcps'))
-  await authenticateWorkspace(page)
-  await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
-  const dialog = page.getByRole('dialog')
+  const dialog = await openAddMcp(page)
   const placeholder = `\${input:mcpToken}`
   const paste = dialog.getByLabel('Server URL, command or JSON config', { exact: true })
   await paste.fill(JSON.stringify({
@@ -2566,6 +2381,7 @@ test('pasted endpoints and commands mark unresolved values before probing or add
   await expect(dialog.getByText('Replace the placeholders in the URL or command.')).toBeVisible()
   await expect(dialog.getByRole('button', { name: 'Add and test', exact: true })).toBeDisabled()
   await paste.fill(`https://unresolved.example.test/${placeholder}`)
+  await page.clock.runFor(500) // Allow the 450 ms probe timer to fire.
   await expect(dialog.getByRole('button', { name: 'Add and test', exact: true })).toBeDisabled()
   expect(probes).toEqual([])
 })
@@ -2582,8 +2398,7 @@ test('an off connection can cancel pending OAuth sign-in', async ({ page, worksp
       enabled: false,
     })
     await workspace.api(`/api/mcps/${created.id}/connect`, 'POST', { native: false })
-    await page.goto(workspacePath(`/mcps/${created.id}`))
-    await authenticateWorkspace(page)
+    await authenticateWorkspace(page, `/mcps/${created.id}`)
     await expect(connectionState(page)).toHaveText('Off')
     const cancelled = page.waitForResponse(response => response.url().endsWith('/cancel'))
     await page.getByRole('button', { name: 'Cancel sign-in', exact: true }).click()
@@ -2602,8 +2417,7 @@ test('an OAuth callback returns to the connection named by its state', async ({ 
     const second = await workspace.api('/api/mcps', 'POST', { ...input, name: 'Second sign-in' })
     const consent = await workspace.api(`/api/mcps/${first.id}/connect`, 'POST', { native: false })
     await workspace.api(`/api/mcps/${second.id}/connect`, 'POST', { native: false })
-    await page.goto(workspacePath('/mcps'))
-    await authenticateWorkspace(page)
+    await authenticateWorkspace(page, '/mcps')
     await page.evaluate(id => sessionStorage.setItem('cairn.mcp.oauth-return', id), second.id)
     const state = new URL(consent.url).searchParams.get('state')!
     await page.goto(workspacePath(`/mcps/callback?error=access_denied&state=${encodeURIComponent(state)}`))
@@ -2624,8 +2438,7 @@ test('discarding a draft continues the original browser Back navigation', async 
     command: 'node',
     args: ['history.js'],
   })
-  await page.goto(workspacePath('/connections'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/connections')
   await page.getByRole('navigation', { name: 'Connections' }).getByRole('link', { name: 'MCP servers', exact: true }).click()
   await page.getByRole('link', { name, exact: true }).click()
   await page.getByRole('switch', { name: 'Available to agents' }).click()
@@ -2640,8 +2453,7 @@ test('a browser history jump between connections asks before discarding edits', 
   const command = { transport: 'stdio', command: 'node', args: ['history.js'] }
   const first = await workspace.api('/api/mcps', 'POST', { ...command, name: 'Earlier connection' })
   await workspace.api('/api/mcps', 'POST', { ...command, name: 'Edited connection' })
-  await page.goto(workspacePath(`/mcps/${first.id}`))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, `/mcps/${first.id}`)
   await expect(page.getByRole('heading', { name: 'Earlier connection', exact: true })).toBeVisible()
   await page.getByRole('link', { name: 'Back to MCP servers' }).click()
   await page.getByRole('link', { name: 'Edited connection', exact: true }).click()
@@ -2669,8 +2481,7 @@ test('a late test result cannot restore a deleted connection when refreshing fai
     await release.promise
     await route.fulfill({ json: { ...created, state: 'connected', checkedAt: Date.now() } })
   }, { times: 1 })
-  await page.goto(workspacePath('/mcps'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/mcps')
   const link = page.getByRole('link', { name, exact: true })
   const row = page.locator('.mcp-row').filter({ has: link })
   try {
@@ -2695,8 +2506,7 @@ test('a late deletion does not change the destination chosen with Back', async (
   await useRelayForHttpMocks(page)
   const name = 'Delayed deletion'
   const created = await workspace.api('/api/mcps', 'POST', { name, transport: 'stdio', command: 'printf' })
-  await page.goto(workspacePath('/connections'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/connections')
   await page.getByRole('navigation', { name: 'Connections' }).getByRole('link', { name: 'MCP servers', exact: true }).click()
   await page.getByRole('link', { name, exact: true }).click()
 
@@ -2761,8 +2571,7 @@ test('a saved OAuth addition does not start sign-in after the user goes Back', a
     return route.fulfill({ status: 400, json: { error: 'Unexpected sign-in' } })
   })
 
-  await page.goto(workspacePath('/connections'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/connections')
   await page.getByRole('navigation', { name: 'Connections' }).getByRole('link', { name: 'MCP servers', exact: true }).click()
   await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
   const dialog = page.getByRole('dialog')
@@ -2801,8 +2610,7 @@ test('a late sign-in does not redirect a new instance of the MCP list', async ({
   }, { times: 1 })
   await page.route(provider, route => route.fulfill({ body: 'OAuth provider' }))
 
-  await page.goto(workspacePath('/mcps'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/mcps')
   try {
     await page.getByRole('button', { name: `Sign in to ${name}`, exact: true }).click()
     await received.promise
@@ -2843,8 +2651,7 @@ test('a late OAuth response preserves the health of the replacement settings', a
     await route.fulfill({ json: { url: `${workspace.url}/outdated-provider` } })
   }, { times: 1 })
 
-  await page.goto(workspacePath('/mcps'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/mcps')
   try {
     await page.getByRole('button', { name: `Sign in to ${name}`, exact: true }).click()
     await received.promise
@@ -2892,10 +2699,7 @@ test('a created connection page can render before the list recovers', async ({ p
       tools: [],
     },
   }))
-  await page.goto(workspacePath('/mcps'))
-  await authenticateWorkspace(page)
-  await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
-  const dialog = page.getByRole('dialog')
+  const dialog = await openAddMcp(page)
   await dialog.getByLabel('Server URL, command or JSON config', { exact: true }).fill('printf detail-fixture')
   await dialog.getByLabel('Name', { exact: true }).fill('Created during list outage')
   await dialog.getByRole('button', { name: 'Add and test', exact: true }).click()
@@ -2915,8 +2719,7 @@ test('a lower-revision list does not change the displayed settings or the discar
   await page.route(/\/api\/mcps$/, (route) => {
     return route.fulfill({ json: { mcps: [{ ...created, state: 'connected' }] } })
   })
-  await page.goto(workspacePath(`/mcps/${created.id}`))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, `/mcps/${created.id}`)
   const status = page.getByTestId('mcp-state')
   await expect(status).toHaveText('Connected')
   const footer = page.getByRole('region', { name: 'Unsaved changes' })
@@ -2954,8 +2757,7 @@ test('sign-in from a saved connection still works when the list is a revision be
   await page.route(/\/api\/mcps$/, route => route.fulfill({ json: { mcps: [created] } }))
   await page.route(`**/mcps/${created.id}/connect`, route => route.fulfill({ json: { url: provider } }))
   await page.route(provider, route => route.fulfill({ body: 'OAuth provider' }))
-  await page.goto(workspacePath(`/mcps/${created.id}?section=server`))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, `/mcps/${created.id}?section=server`)
   await page.getByLabel('Name', { exact: true }).fill('Updated OAuth connection')
   const footer = page.getByRole('region', { name: 'Unsaved changes' })
   await footer.getByRole('button', { name: 'Save', exact: true }).click()
@@ -2978,8 +2780,7 @@ test('a replacement token follows its endpoint and automatic tests follow the sa
     token: 'stored-fixture-token',
     allowPrivateNetwork: true,
   })
-  await page.goto(workspacePath(`/mcps/${created.id}?section=sign-in`))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, `/mcps/${created.id}?section=sign-in`)
   const nav = page.getByRole('navigation', { name: 'MCP sections' })
   const token = page.getByLabel('API token', { exact: true })
   await token.fill('first-endpoint-fixture-token')
@@ -3032,16 +2833,7 @@ test('a replacement token follows its endpoint and automatic tests follow the sa
 
 test('automatic sign-in stops if the new connection was replaced before it starts', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
-  await page.route('**/mcps/probe', route => route.fulfill({
-    json: {
-      auth: 'oauth',
-      error: '',
-      name: 'New OAuth connection',
-      privateNetwork: false,
-      reachable: true,
-      toolCount: null,
-    },
-  }))
+  await mockProbe(page, { auth: 'oauth', name: 'New OAuth connection' })
   await page.route(/\/api\/mcps\/[^/]+\/connect$/, async (route) => {
     const id = new URL(route.request().url()).pathname.split('/').at(-2)!
     const created = (await workspace.api('/api/mcps')).find((item: { id: string }) => item.id === id)
@@ -3065,10 +2857,7 @@ test('automatic sign-in stops if the new connection was replaced before it start
     })
     await route.continue()
   })
-  await page.goto(workspacePath('/mcps'))
-  await authenticateWorkspace(page)
-  await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
-  const dialog = page.getByRole('dialog')
+  const dialog = await openAddMcp(page)
   await dialog.getByLabel('Server URL, command or JSON config', { exact: true }).fill('https://new-sign-in.example.test/mcp')
   const response = page.waitForResponse(response => response.url().endsWith('/connect'))
   await dialog.getByRole('button', { name: 'Add and sign in', exact: true }).click()

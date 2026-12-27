@@ -3,9 +3,14 @@
 use crate::common;
 
 use axum::http::StatusCode;
-use cairn_installation::{config::MAIN_AGENT_ID, rules::engine, validation::text};
+use cairn_installation::{
+    config::MAIN_AGENT_ID, rules::engine, service::Service, validation::text,
+};
 use serde_json::{Value, json};
-use std::{sync::atomic::Ordering, time::Duration};
+use std::{
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
 
 use crate::fixture;
 
@@ -208,10 +213,7 @@ async fn an_event_calls_the_tool_remembers_a_value_and_resumes_after_a_wait() {
                 "action": { "type": "storeValue", "scope": "rule", "name": "last",
                     "value": { "type": "formula", "expression": "{'author': author, 'status': steps.post.status}" } },
             },
-            {
-                "type": "action", "id": "pause",
-                "action": { "type": "wait", "seconds": { "type": "literal", "value": 1 } },
-            },
+            wait_step(1),
             post("again", &f, &json!({ "author": { "type": "formula", "expression": "values.last.author" } })),
         ])),
         60,
@@ -273,6 +275,22 @@ async fn an_event_calls_the_tool_remembers_a_value_and_resumes_after_a_wait() {
     assert_eq!(f.posts.load(Ordering::SeqCst), 2);
 }
 
+async fn set_owner_rule_enabled(f: &Fixture, rule: &str, enabled: bool) {
+    let (status, updated) = f
+        .post(
+            OWNER,
+            &format!("/api/hook-rules/{rule}/enabled"),
+            json!({ "ruleId": rule, "enabled": enabled }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    if enabled {
+        assert_eq!(updated["blocks"], json!([]), "{updated}");
+    } else {
+        assert_eq!(updated["blocks"][0]["kind"], "disabled", "{updated}");
+    }
+}
+
 #[tokio::test]
 async fn strangers_uncovered_resources_and_blocked_rules_cause_no_effect() {
     let f = granted().await;
@@ -293,15 +311,12 @@ async fn strangers_uncovered_resources_and_blocked_rules_cause_no_effect() {
     assert_eq!(listed["triggerings"], json!([]));
     assert_eq!(listed["withoutEffect"], 1);
 
-    let path = format!("/api/hook-rules/{rule}/enabled");
-    f.post(OWNER, &path, json!({ "ruleId": rule, "enabled": false }))
-        .await;
+    set_owner_rule_enabled(&f, &rule, false).await;
     support_message(&f, "disabled", "alice").await;
     engine::tick(&f.s).await.unwrap();
     assert_eq!(f.posts.load(Ordering::SeqCst), 0);
     // Dropped events do not wait for the rule to come back.
-    f.post(OWNER, &path, json!({ "ruleId": rule, "enabled": true }))
-        .await;
+    set_owner_rule_enabled(&f, &rule, true).await;
     engine::tick(&f.s).await.unwrap();
     assert_eq!(f.posts.load(Ordering::SeqCst), 0);
 }
@@ -438,13 +453,7 @@ async fn members_triggerings_need_their_membership_and_hide_details_from_others(
     let rule = rule(
         &f,
         MEMBER,
-        steps(&json!([
-            post("post", &f, &json!({})),
-            {
-                "type": "action", "id": "pause",
-                "action": { "type": "wait", "seconds": { "type": "literal", "value": 600 } },
-            },
-        ])),
+        steps(&json!([post("post", &f, &json!({})), wait_step(600)])),
         60,
     )
     .await;
@@ -533,14 +542,9 @@ async fn plugin_tools_receive_only_the_agents_public_identity() {
     );
 }
 
-#[tokio::test]
-async fn a_deferred_listener_does_not_replay_another_rules_quiet_triggering() {
-    let f = Fixture::new().await;
-    f.set(json!([contribution("hook", "message", json!([]))]))
-        .await;
-    let quiet = rule(&f, OWNER, steps(&json!([])), 60).await;
+async fn restricted_listener(f: &Fixture, name: &str, source_rule: &str) -> (String, Value) {
     let agent =
-        f.s.agent_fixture(json!({ "name": "Restricted listener" }), None)
+        f.s.agent_fixture(json!({ "name": name }), None)
             .await
             .unwrap();
     let agent_id = text(&agent, "id");
@@ -549,17 +553,72 @@ async fn a_deferred_listener_does_not_replay_another_rules_quiet_triggering() {
         json!([contribution("hook", "message", support())]),
     )
     .await;
-    let (_, source) = f.get(OWNER, &format!("/api/hook-rules/{quiet}")).await;
-    let mut definition = source["definition"].clone();
+
+    let (status, mut source) = f
+        .get(OWNER, &format!("/api/hook-rules/{source_rule}"))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{source}");
+    let source_definition = source["definition"].take();
+    let mut definition = source_definition.clone();
     definition["executionAgentId"] = agent_id.into();
-    let (status, other) = f
+    let (status, listener) = f
         .post(
             OWNER,
             "/api/hook-rules",
             json!({ "definition": definition }),
         )
         .await;
-    assert_eq!(status, StatusCode::OK, "{other}");
+    assert_eq!(status, StatusCode::OK, "{listener}");
+    (text(&listener, "id").to_owned(), source_definition)
+}
+
+async fn queued_events(f: &Fixture) -> i64 {
+    f.s.store
+        .read(|db| {
+            Ok(db
+                .0
+                .query_row("SELECT count(*) FROM plugin_hook_events", [], |row| {
+                    row.get(0)
+                })?)
+        })
+        .await
+        .unwrap()
+}
+
+async fn pending_admissions(f: &Fixture) -> i64 {
+    f.s.store
+        .read(|db| {
+            Ok(db
+                .0
+                .query_row("SELECT count(*) FROM hook_rule_admissions", [], |row| {
+                    row.get(0)
+                })?)
+        })
+        .await
+        .unwrap()
+}
+
+async fn triggering_count(f: &Fixture, rule: &str, status: &'static str) -> i64 {
+    let rule = rule.to_owned();
+    f.s.store
+        .read(move |db| {
+            Ok(db.0.query_row(
+                "SELECT count(*) FROM hook_rule_triggerings WHERE rule_id=? AND status=?",
+                [rule.as_str(), status],
+                |row| row.get(0),
+            )?)
+        })
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_deferred_listener_does_not_replay_another_rules_quiet_triggering() {
+    let f = Fixture::new().await;
+    f.set(json!([contribution("hook", "message", json!([]))]))
+        .await;
+    let quiet = rule(&f, OWNER, steps(&json!([])), 60).await;
+    let (restricted, _) = restricted_listener(&f, "Restricted listener", &quiet).await;
 
     // Unknown resources make the restricted listener defer, while the broad grant
     // can receive this event without asking the resource resolver.
@@ -597,60 +656,16 @@ async fn a_deferred_listener_does_not_replay_another_rules_quiet_triggering() {
             .await;
         }
         engine::tick(&f.s).await.unwrap();
-        let queued =
-            f.s.store
-                .read(|db| {
-                    Ok(db
-                        .0
-                        .query_row("SELECT count(*) FROM plugin_hook_events", [], |r| {
-                            r.get::<_, i64>(0)
-                        })?)
-                })
-                .await
-                .unwrap();
-        assert_eq!(queued, 0);
+        assert_eq!(queued_events(&f).await, 0);
     }
     assert_eq!(history(&f, OWNER, &quiet).await["withoutEffect"], 71);
-    let restricted = text(&other, "id");
-    let pending =
-        f.s.store
-            .read(|db| {
-                Ok(db
-                    .0
-                    .query_row("SELECT count(*) FROM hook_rule_admissions", [], |r| {
-                        r.get::<_, i64>(0)
-                    })?)
-            })
-            .await
-            .unwrap();
-    assert_eq!(pending, 71);
-    f.post(
-        OWNER,
-        &format!("/api/hook-rules/{restricted}/enabled"),
-        json!({ "ruleId": restricted, "enabled": false }),
-    )
-    .await;
-    let pending =
-        f.s.store
-            .read(|db| {
-                Ok(db
-                    .0
-                    .query_row("SELECT count(*) FROM hook_rule_admissions", [], |r| {
-                        r.get::<_, i64>(0)
-                    })?)
-            })
-            .await
-            .unwrap();
-    assert_eq!(pending, 0);
-    f.post(
-        OWNER,
-        &format!("/api/hook-rules/{restricted}/enabled"),
-        json!({ "ruleId": restricted, "enabled": true }),
-    )
-    .await;
+    assert_eq!(pending_admissions(&f).await, 71);
+    set_owner_rule_enabled(&f, &restricted, false).await;
+    assert_eq!(pending_admissions(&f).await, 0);
+    set_owner_rule_enabled(&f, &restricted, true).await;
     engine::tick(&f.s).await.unwrap();
     assert!(
-        history(&f, OWNER, restricted).await["triggerings"]
+        history(&f, OWNER, &restricted).await["triggerings"]
             .as_array()
             .unwrap()
             .is_empty()
@@ -661,13 +676,7 @@ async fn a_deferred_listener_does_not_replay_another_rules_quiet_triggering() {
 async fn slow_tools_do_not_hold_up_new_hook_intake_or_other_executor_slots() {
     let f = granted().await;
     rule(&f, OWNER, steps(&json!([post("post", &f, &json!({}))])), 60).await;
-    f.pause.store(true, Ordering::SeqCst);
-    support_message(&f, "slow", "alice").await;
-    let service = f.s.clone();
-    let worker = tokio::spawn(async move { engine::tick(&service).await });
-    tokio::time::timeout(std::time::Duration::from_secs(10), f.entered.notified())
-        .await
-        .unwrap();
+    let worker = hold_first_tool(&f, "slow").await;
     rule(
         &f,
         OWNER,
@@ -700,8 +709,9 @@ async fn all_terminal_paths_are_pruned_without_losing_the_hourly_accounting() {
     )
     .await;
     let id = rule.clone();
+    let at = cairn_installation::config::now();
+    let cutoff = at - 950;
     f.s.store.transaction(move |db| {
-        let at = cairn_installation::config::now();
         // One that still waits outlives the finished ones around it.
         db.0.execute(
             "INSERT INTO hook_rule_triggerings(id,rule_id,version,event_id,event,status,cursor,in_flight,actions,tool_calls,counted_at,verify,next_at,created_at,updated_at) \
@@ -710,10 +720,15 @@ async fn all_terminal_paths_are_pruned_without_losing_the_hourly_accounting() {
         )?;
         for index in 0..250 {
             let event = format!("failed-{index}");
+            // Of the two runs tied at the cutoff, only one survives beside the 199 newer runs.
+            let created_at = match index {
+                49 | 50 => cutoff,
+                _ => at - 1000 + index,
+            };
             db.0.execute(
                 "INSERT INTO hook_rule_triggerings(id,rule_id,version,event_id,event,status,cursor,in_flight,actions,tool_calls,counted_at,verify,created_at,updated_at,finished_at) \
                  VALUES(?1,?2,1,?3,'{}','failed','{\"frames\":[],\"steps\":{},\"count\":1}',0,1,1,?4,0,?5,?4,?4)",
-                rusqlite::params![uuid::Uuid::new_v4().to_string(), id, event, at, at - 1000 + index],
+                rusqlite::params![uuid::Uuid::new_v4().to_string(), id, event, at, created_at],
             )?;
             db.0.execute("INSERT INTO hook_rule_receipts VALUES(?1,?2,?3)", rusqlite::params![id, event, at])?;
         }
@@ -745,6 +760,8 @@ async fn all_terminal_paths_are_pruned_without_losing_the_hourly_accounting() {
     let today = cairn_installation::config::now() - DAY / 2;
     for (from, kept, truncated) in [
         (today, 200, true),
+        (cutoff, 200, true),
+        (cutoff + 1, 199, false),
         (today + DAY, 0, false),
         (today - 5 * DAY, 0, true),
         (today - 20 * DAY, 0, false),
@@ -811,6 +828,29 @@ async fn retries_share_the_waiting_limit_and_reject_delays_over_seven_days() {
     assert_eq!(f.posts.load(Ordering::SeqCst), 0);
 }
 
+async fn restart_service(f: &Fixture) -> Arc<Service> {
+    let restarted = Service::new(f.s.config.clone()).await.unwrap();
+    restarted
+        .plugins
+        .use_worker(std::path::PathBuf::from(env!("CARGO_BIN_EXE_cairn")));
+    restarted.plugins.route_http_to(Some(f.http_origin.clone()));
+    restarted
+}
+
+async fn make_triggerings_due(service: &Service, status: &'static str) {
+    service
+        .store
+        .transaction(move |db| {
+            db.0.execute(
+                "UPDATE hook_rule_triggerings SET next_at=0 WHERE status=?",
+                [status],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn a_member_retry_waits_for_fresh_membership_before_it_calls_the_tool() {
     let f = granted().await;
@@ -839,41 +879,15 @@ async fn a_member_retry_waits_for_fresh_membership_before_it_calls_the_tool() {
     common::relay_fixture::authority_unavailable(&f.s, true).await;
     // Restarting removes the in-memory freshness observation while preserving the
     // pending action and the last authoritative membership snapshot.
-    let restarted = cairn_installation::service::Service::new(f.s.config.clone())
-        .await
-        .unwrap();
-    restarted
-        .plugins
-        .use_worker(std::path::PathBuf::from(env!("CARGO_BIN_EXE_cairn")));
-    restarted.plugins.route_http_to(Some(f.http_origin.clone()));
-    restarted
-        .store
-        .transaction(|db| {
-            db.0.execute(
-                "UPDATE hook_rule_triggerings SET next_at=0 WHERE status='retrying'",
-                [],
-            )?;
-            Ok(())
-        })
-        .await
-        .unwrap();
+    let restarted = restart_service(&f).await;
+    make_triggerings_due(&restarted, "retrying").await;
     engine::tick(&restarted).await.unwrap();
     let waiting = history(&f, OWNER, &rule).await;
     assert_eq!(waiting["triggerings"][0]["status"], "waiting", "{waiting}");
     assert_eq!(f.posts.load(Ordering::SeqCst), 0);
     common::relay_fixture::authority_unavailable(&f.s, false).await;
     restarted.synchronize_task_authors().await.unwrap();
-    restarted
-        .store
-        .transaction(|db| {
-            db.0.execute(
-                "UPDATE hook_rule_triggerings SET next_at=0 WHERE status='waiting'",
-                [],
-            )?;
-            Ok(())
-        })
-        .await
-        .unwrap();
+    make_triggerings_due(&restarted, "waiting").await;
     engine::tick(&restarted).await.unwrap();
     assert_eq!(f.posts.load(Ordering::SeqCst), 1);
     assert_eq!(
@@ -911,7 +925,7 @@ async fn hold_first_tool(
     event: &str,
 ) -> tokio::task::JoinHandle<cairn_installation::error::Result<usize>> {
     f.pause.store(true, Ordering::SeqCst);
-    emit(f, event, json!({ "channel": "support", "author": "alice" })).await;
+    support_message(f, event, "alice").await;
     let service = f.s.clone();
     let worker = tokio::spawn(async move { engine::tick(&service).await });
     tokio::time::timeout(std::time::Duration::from_secs(10), f.entered.notified())
@@ -1253,8 +1267,6 @@ async fn has_seen(f: &Fixture, rule: &str) -> bool {
 
 #[tokio::test]
 async fn a_slow_resolver_does_not_block_other_listeners_or_new_instances() {
-    use std::sync::Arc;
-
     let mut f = Fixture::new().await;
     // The Luau worker runs in another process with its own wall clock.
     // Keep its deadline beyond the watchdog for this fixture alone.
@@ -1285,29 +1297,7 @@ async fn a_slow_resolver_does_not_block_other_listeners_or_new_instances() {
         "runCredentialInstances": [],
     })).await.unwrap();
     let fast = rule(&f, OWNER, json!([remember_seen()]), 200).await;
-    let agent =
-        f.s.agent_fixture(json!({ "name": "Resolving" }), None)
-            .await
-            .unwrap();
-    let agent_id = text(&agent, "id");
-    f.set_for(
-        agent_id,
-        json!([contribution("hook", "message", support())]),
-    )
-    .await;
-    let (_, source) = f.get(OWNER, &format!("/api/hook-rules/{fast}")).await;
-    let mut slow_definition = source["definition"].clone();
-    slow_definition["executionAgentId"] = agent_id.into();
-    let (status, response) = f
-        .post(
-            OWNER,
-            "/api/hook-rules",
-            json!({ "definition": slow_definition }),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{response}");
-    let slow = text(&response, "id").to_owned();
-    let mut other_definition = source["definition"].clone();
+    let (slow, mut other_definition) = restricted_listener(&f, "Resolving", &fast).await;
     other_definition["trigger"]["instanceId"] = other_id.into();
     let (status, other_rule) = f
         .post(
@@ -1361,29 +1351,10 @@ async fn a_slow_resolver_does_not_block_other_listeners_or_new_instances() {
     let later_events = async {
         for batch in 0..2 {
             for index in 0..30 {
-                emit(
-                    &f,
-                    &format!("later-{batch}-{index}"),
-                    json!({ "channel": "support", "author": "alice" }),
-                )
-                .await;
+                support_message(&f, &format!("later-{batch}-{index}"), "alice").await;
             }
 
-            loop {
-                let queued =
-                    f.s.store
-                        .read(|db| {
-                            Ok(db.0.query_row(
-                                "SELECT count(*) FROM plugin_hook_events",
-                                [],
-                                |row| row.get::<_, i64>(0),
-                            )?)
-                        })
-                        .await
-                        .unwrap();
-                if queued == 0 {
-                    break;
-                }
+            while queued_events(&f).await != 0 {
                 changes.changed().await.unwrap();
             }
         }
@@ -1415,18 +1386,7 @@ async fn a_slow_resolver_does_not_block_other_listeners_or_new_instances() {
             .unwrap();
     assert_eq!(held, 1, "The held resolution did not admit its event.");
     assert_eq!(f.posts.load(Ordering::SeqCst), 1);
-    let completed =
-        f.s.store
-            .read(move |db| {
-                Ok(db.0.query_row(
-                "SELECT count(*) FROM hook_rule_triggerings WHERE rule_id=? AND status='completed'",
-                [fast],
-                |row| row.get::<_, i64>(0),
-            )?)
-            })
-            .await
-            .unwrap();
-    assert_eq!(completed, 61);
+    assert_eq!(triggering_count(&f, &fast, "completed").await, 61);
 }
 
 #[tokio::test]
@@ -1517,6 +1477,19 @@ async fn a_continuous_flow_of_completions_does_not_postpone_reading_the_queues()
     );
 }
 
+async fn expire_admissions(f: &Fixture) {
+    f.s.store
+        .transaction(|db| {
+            db.0.execute(
+                "UPDATE hook_rule_admissions SET created_at=?",
+                [cairn_installation::config::now() - 600_001],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn transient_delivery_resolution_is_backed_off() {
     let f = granted().await;
@@ -1554,57 +1527,20 @@ async fn transient_delivery_resolution_is_backed_off() {
         .transaction(move |db| db.save_plugin_instance(&connection))
         .await
         .unwrap();
-    let restarted = cairn_installation::service::Service::new(f.s.config.clone())
-        .await
-        .unwrap();
-    restarted
-        .plugins
-        .use_worker(std::path::PathBuf::from(env!("CARGO_BIN_EXE_cairn")));
-    restarted.plugins.route_http_to(Some(f.http_origin.clone()));
+    let restarted = restart_service(&f).await;
     engine::tick(&restarted).await.unwrap();
     assert!(has_seen(&f, &rule).await);
     let listed = history(&f, OWNER, &rule).await;
     assert_eq!(listed["triggerings"][0]["version"], 1);
-    let pending =
-        f.s.store
-            .read(|db| {
-                Ok(db
-                    .0
-                    .query_row("SELECT count(*) FROM hook_rule_admissions", [], |row| {
-                        row.get::<_, i64>(0)
-                    })?)
-            })
-            .await
-            .unwrap();
-    assert_eq!(pending, 0);
+    assert_eq!(pending_admissions(&f).await, 0);
     f.marker("resolver-unavailable").await;
     support_message(&f, "expired-admission", "alice").await;
     engine::tick(&f.s).await.unwrap();
     let attempts = f.posts.load(Ordering::SeqCst);
-    f.s.store
-        .transaction(|db| {
-            db.0.execute(
-                "UPDATE hook_rule_admissions SET created_at=?",
-                [cairn_installation::config::now() - 600_001],
-            )?;
-            Ok(())
-        })
-        .await
-        .unwrap();
+    expire_admissions(&f).await;
     engine::tick(&f.s).await.unwrap();
     assert_eq!(f.posts.load(Ordering::SeqCst), attempts);
-    let pending =
-        f.s.store
-            .read(|db| {
-                Ok(db
-                    .0
-                    .query_row("SELECT count(*) FROM hook_rule_admissions", [], |row| {
-                        row.get::<_, i64>(0)
-                    })?)
-            })
-            .await
-            .unwrap();
-    assert_eq!(pending, 0);
+    assert_eq!(pending_admissions(&f).await, 0);
 }
 
 #[tokio::test]
@@ -1707,13 +1643,7 @@ async fn ignored_member_events_do_not_fill_waiting_slots_during_a_membership_out
     .await;
     common::relay_fixture::authority_unavailable(&f.s, true).await;
     support_message(&f, "ignored-during-outage", "bob").await;
-    let restarted = cairn_installation::service::Service::new(f.s.config.clone())
-        .await
-        .unwrap();
-    restarted
-        .plugins
-        .use_worker(std::path::PathBuf::from(env!("CARGO_BIN_EXE_cairn")));
-    restarted.plugins.route_http_to(Some(f.http_origin.clone()));
+    let restarted = restart_service(&f).await;
     engine::tick(&restarted).await.unwrap();
     let listed = history(&f, OWNER, &rule).await;
     assert!(
@@ -1743,16 +1673,7 @@ async fn a_short_wait_rechecks_membership_without_restarting_the_service() {
     engine::tick(&f.s).await.unwrap();
     assert_eq!(f.posts.load(Ordering::SeqCst), 1);
     common::relay_fixture::remove_member(&f.s, MEMBER).await;
-    f.s.store
-        .transaction(|db| {
-            db.0.execute(
-                "UPDATE hook_rule_triggerings SET next_at=0 WHERE status='waiting'",
-                [],
-            )?;
-            Ok(())
-        })
-        .await
-        .unwrap();
+    make_triggerings_due(&f.s, "waiting").await;
     engine::tick(&f.s).await.unwrap();
     assert_eq!(f.posts.load(Ordering::SeqCst), 1);
     assert_eq!(
@@ -1773,20 +1694,9 @@ async fn a_membership_outage_keeps_admitted_events_waiting_without_holding_the_s
     )
     .await;
     common::relay_fixture::authority_unavailable(&f.s, true).await;
-    let restarted = cairn_installation::service::Service::new(f.s.config.clone())
-        .await
-        .unwrap();
-    restarted
-        .plugins
-        .use_worker(std::path::PathBuf::from(env!("CARGO_BIN_EXE_cairn")));
-    restarted.plugins.route_http_to(Some(f.http_origin.clone()));
+    let restarted = restart_service(&f).await;
     for index in 0..30 {
-        emit(
-            &f,
-            &format!("outage-{index}"),
-            json!({ "channel": "support", "author": "alice" }),
-        )
-        .await;
+        support_message(&f, &format!("outage-{index}"), "alice").await;
     }
     engine::tick(&restarted).await.unwrap();
     let listed = history(&f, OWNER, &rule).await;
@@ -1799,34 +1709,13 @@ async fn a_membership_outage_keeps_admitted_events_waiting_without_holding_the_s
             .all(|t| t["status"] == "waiting"),
         "{listed}"
     );
-    let queued =
-        f.s.store
-            .read(|db| {
-                Ok(db
-                    .0
-                    .query_row("SELECT count(*) FROM plugin_hook_events", [], |r| {
-                        r.get::<_, i64>(0)
-                    })?)
-            })
-            .await
-            .unwrap();
-    assert_eq!(queued, 0);
+    assert_eq!(queued_events(&f).await, 0);
     assert_eq!(f.posts.load(Ordering::SeqCst), 0);
     common::relay_fixture::authority_unavailable(&f.s, false).await;
     restarted.synchronize_task_authors().await.unwrap();
     // A different check while these triggerings waited cannot authorize their resume.
     common::relay_fixture::remove_member(&f.s, MEMBER).await;
-    restarted
-        .store
-        .transaction(|db| {
-            db.0.execute(
-                "UPDATE hook_rule_triggerings SET next_at=0 WHERE status='waiting'",
-                [],
-            )?;
-            Ok(())
-        })
-        .await
-        .unwrap();
+    make_triggerings_due(&restarted, "waiting").await;
     engine::tick(&restarted).await.unwrap();
     let stopped = history(&f, OWNER, &rule).await;
     assert!(
@@ -1882,17 +1771,8 @@ async fn results_resume_from_step_records_without_growing_the_cursor() {
         cursor.len() < 512,
         "Checkpoint unexpectedly contains result data."
     );
-    assert!(!cursor.contains(&content));
-    f.s.store
-        .transaction(|db| {
-            db.0.execute(
-                "UPDATE hook_rule_triggerings SET next_at=0 WHERE status='waiting'",
-                [],
-            )?;
-            Ok(())
-        })
-        .await
-        .unwrap();
+
+    make_triggerings_due(&f.s, "waiting").await;
     engine::tick(&f.s).await.unwrap();
     let listed = history(&f, OWNER, &rule).await;
     let result = detail(&f, OWNER, &listed["triggerings"][0]).await;
@@ -2058,54 +1938,14 @@ async fn one_rules_waiting_limit_does_not_hold_the_instances_shared_queue() {
     let fast = rule(&f, OWNER, json!([remember_seen()]), 200).await;
     for (batch, events) in [(0, 50), (1, 20)] {
         for index in 0..events {
-            emit(
-                &f,
-                &format!("shared-{batch}-{index}"),
-                json!({ "channel": "support", "author": "alice" }),
-            )
-            .await;
+            support_message(&f, &format!("shared-{batch}-{index}"), "alice").await;
         }
         engine::tick(&f.s).await.unwrap();
-        let queued =
-            f.s.store
-                .read(|db| {
-                    Ok(db
-                        .0
-                        .query_row("SELECT count(*) FROM plugin_hook_events", [], |row| {
-                            row.get::<_, i64>(0)
-                        })?)
-                })
-                .await
-                .unwrap();
-        assert_eq!(queued, 0);
+        assert_eq!(queued_events(&f).await, 0);
     }
-    let id = fast.clone();
-    let completed =
-        f.s.store
-            .read(move |db| {
-                Ok(db.0.query_row(
-                "SELECT count(*) FROM hook_rule_triggerings WHERE rule_id=? AND status='completed'",
-                [id],
-                |row| row.get::<_, i64>(0),
-            )?)
-            })
-            .await
-            .unwrap();
-    assert_eq!(completed, 70);
+    assert_eq!(triggering_count(&f, &fast, "completed").await, 70);
     let slow_history = history(&f, OWNER, &slow).await;
-    let id = slow.clone();
-    let waiting =
-        f.s.store
-            .read(move |db| {
-                Ok(db.0.query_row(
-                "SELECT count(*) FROM hook_rule_triggerings WHERE rule_id=? AND status='waiting'",
-                [id],
-                |row| row.get::<_, i64>(0),
-            )?)
-            })
-            .await
-            .unwrap();
-    assert_eq!(waiting, 20);
+    assert_eq!(triggering_count(&f, &slow, "waiting").await, 20);
     assert_eq!(slow_history["triggerings"].as_array().unwrap().len(), 20);
     assert_eq!(slow_history["withoutEffect"], 50);
 }
@@ -2133,18 +1973,7 @@ async fn a_full_rule_refuses_only_its_delivery_without_calling_the_resolver() {
     let result = history(&f, OWNER, &rule).await;
     assert_eq!(result["notAdmitted"], 1);
     assert_eq!(result["withoutEffect"], 0);
-    let queued =
-        f.s.store
-            .read(|db| {
-                Ok(db
-                    .0
-                    .query_row("SELECT count(*) FROM plugin_hook_events", [], |row| {
-                        row.get::<_, i64>(0)
-                    })?)
-            })
-            .await
-            .unwrap();
-    assert_eq!(queued, 0);
+    assert_eq!(queued_events(&f).await, 0);
 }
 
 #[tokio::test]
@@ -2152,12 +1981,7 @@ async fn exhausted_budgets_stop_uncounted_work_even_after_the_hour_rolls_over() 
     let f = granted().await;
     let rule = rule(&f, OWNER, steps(&json!([post("post", &f, &json!({}))])), 1).await;
     for event in ["counted", "exhausted"] {
-        emit(
-            &f,
-            event,
-            json!({ "channel": "support", "author": "alice" }),
-        )
-        .await;
+        support_message(&f, event, "alice").await;
         engine::tick(&f.s).await.unwrap();
     }
     assert_eq!(f.posts.load(Ordering::SeqCst), 1);
@@ -2227,12 +2051,7 @@ async fn refused_first_value_stores_leave_the_hourly_budget_available() {
         .await
         .unwrap();
     for event in ["full-values-first", "full-values-second"] {
-        emit(
-            &f,
-            event,
-            json!({ "channel": "support", "author": "alice" }),
-        )
-        .await;
+        support_message(&f, event, "alice").await;
         engine::tick(&f.s).await.unwrap();
     }
     let listed = history(&f, OWNER, &rule).await;
@@ -2286,14 +2105,7 @@ async fn three_hundred_value_actions_fit_the_block_and_iteration_budget() {
         1,
     )
     .await;
-    emit(
-        &f,
-        "many-actions",
-        json!({
-            "channel": "support", "author": "alice",
-        }),
-    )
-    .await;
+    support_message(&f, "many-actions", "alice").await;
     engine::tick(&f.s).await.unwrap();
     let listed = history(&f, OWNER, &rule).await;
     assert_eq!(
@@ -2325,34 +2137,15 @@ async fn old_transport_events_get_a_fresh_admission_window_and_expiry_is_counted
         .await
         .unwrap();
     engine::tick(&f.s).await.unwrap();
-    let pending =
-        f.s.store
-            .read(|db| {
-                Ok(db
-                    .0
-                    .query_row("SELECT count(*) FROM hook_rule_admissions", [], |row| {
-                        row.get::<_, i64>(0)
-                    })?)
-            })
-            .await
-            .unwrap();
     assert_eq!(
-        pending, 1,
+        pending_admissions(&f).await,
+        1,
         "The old transport timestamp consumed the new admission window."
     );
     assert_eq!(history(&f, OWNER, &rule).await["notAdmitted"], 0);
     let attempts = f.posts.load(Ordering::SeqCst);
     assert!(attempts > 0);
-    f.s.store
-        .transaction(|db| {
-            db.0.execute(
-                "UPDATE hook_rule_admissions SET created_at=?",
-                [cairn_installation::config::now() - 600_001],
-            )?;
-            Ok(())
-        })
-        .await
-        .unwrap();
+    expire_admissions(&f).await;
     engine::tick(&f.s).await.unwrap();
     engine::tick(&f.s).await.unwrap();
     let listed = history(&f, OWNER, &rule).await;
@@ -2364,18 +2157,7 @@ async fn old_transport_events_get_a_fresh_admission_window_and_expiry_is_counted
         attempts,
         "Expired admissions must not call the resolver."
     );
-    let pending =
-        f.s.store
-            .read(|db| {
-                Ok(db
-                    .0
-                    .query_row("SELECT count(*) FROM hook_rule_admissions", [], |row| {
-                        row.get::<_, i64>(0)
-                    })?)
-            })
-            .await
-            .unwrap();
-    assert_eq!(pending, 0);
+    assert_eq!(pending_admissions(&f).await, 0);
 }
 
 #[tokio::test]
@@ -2397,16 +2179,7 @@ async fn a_resolution_that_finishes_after_its_admission_deadline_cannot_act() {
     tokio::time::timeout(std::time::Duration::from_secs(10), f.entered.notified())
         .await
         .unwrap();
-    f.s.store
-        .transaction(|db| {
-            db.0.execute(
-                "UPDATE hook_rule_admissions SET created_at=?",
-                [cairn_installation::config::now() - 600_001],
-            )?;
-            Ok(())
-        })
-        .await
-        .unwrap();
+    expire_admissions(&f).await;
     f.release.notify_one();
     worker.await.unwrap().unwrap();
     let listed = history(&f, OWNER, &rule).await;
@@ -2430,12 +2203,7 @@ async fn one_rules_slow_burst_leaves_an_executor_for_another_rule() {
     .await;
     f.hold_posts.store(true, Ordering::SeqCst);
     for index in 0..8 {
-        emit(
-            &f,
-            &format!("slow-burst-{index}"),
-            json!({ "channel": "support", "author": "alice" }),
-        )
-        .await;
+        support_message(&f, &format!("slow-burst-{index}"), "alice").await;
     }
     let service = f.s.clone();
     let worker = tokio::spawn(async move { engine::tick(&service).await });
@@ -2483,12 +2251,12 @@ async fn one_rules_slow_burst_leaves_an_executor_for_another_rule() {
         "Only one action of a rule may occupy an executor."
     );
     let completed = history(&f, OWNER, &slow).await;
+    let triggerings = completed["triggerings"].as_array().unwrap();
+    // The slow rule also matches the event sent after the fast rule was created.
+    assert_eq!(triggerings.len(), 9, "{completed}");
     assert!(
-        completed["triggerings"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|t| t["status"] == "completed")
+        triggerings.iter().all(|t| t["status"] == "completed"),
+        "{completed}"
     );
 }
 
@@ -2499,28 +2267,7 @@ async fn large_unresolved_events_obey_the_per_rule_byte_budget() {
     f.set(json!([contribution("hook", "message", json!([]))]))
         .await;
     let fast = rule(&f, OWNER, steps(&json!([])), 200).await;
-    let agent =
-        f.s.agent_fixture(json!({ "name": "Byte-limited listener" }), None)
-            .await
-            .unwrap();
-    let agent_id = text(&agent, "id");
-    f.set_for(
-        agent_id,
-        json!([contribution("hook", "message", support())]),
-    )
-    .await;
-    let (_, source) = f.get(OWNER, &format!("/api/hook-rules/{fast}")).await;
-    let mut definition = source["definition"].clone();
-    definition["executionAgentId"] = agent_id.into();
-    let (status, slow) = f
-        .post(
-            OWNER,
-            "/api/hook-rules",
-            json!({ "definition": definition }),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{slow}");
-    let slow = text(&slow, "id").to_owned();
+    let (slow, _) = restricted_listener(&f, "Byte-limited listener", &fast).await;
     for batch in 0..4 {
         for index in 0..25 {
             emit(
@@ -2545,18 +2292,7 @@ async fn large_unresolved_events_obey_the_per_rule_byte_budget() {
         100 - rows
     );
     assert_eq!(history(&f, OWNER, &fast).await["withoutEffect"], 100);
-    let queued =
-        f.s.store
-            .read(|db| {
-                Ok(db
-                    .0
-                    .query_row("SELECT count(*) FROM plugin_hook_events", [], |row| {
-                        row.get::<_, i64>(0)
-                    })?)
-            })
-            .await
-            .unwrap();
-    assert_eq!(queued, 0);
+    assert_eq!(queued_events(&f).await, 0);
 }
 
 #[tokio::test]

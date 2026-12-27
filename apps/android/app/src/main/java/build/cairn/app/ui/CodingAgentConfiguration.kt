@@ -107,14 +107,14 @@ internal fun CodingAgentConfigurationEditor(
     var checkJob by remember { mutableStateOf<Job?>(null) }
     val pending =
         rememberSaveable(saver = nativeSettingDraftSaver()) { mutableStateMapOf<String, String>() }
-    val fieldErrors =
+    val invalidIntegers =
         rememberSaveable(saver = nativeSettingDraftSaver()) { mutableStateMapOf<String, String>() }
     var inheritedResets by rememberSaveable { mutableStateOf(emptyList<String>()) }
     val scope = rememberCoroutineScope()
     val dirty =
         document != baseline ||
             pending.isNotEmpty() ||
-            fieldErrors.isNotEmpty() ||
+            invalidIntegers.isNotEmpty() ||
             inheritedResets.isNotEmpty()
 
     fun accept(result: CodingAgentConfiguration) {
@@ -146,7 +146,7 @@ internal fun CodingAgentConfigurationEditor(
                 baseline = result.document
                 validation = null
                 pending.clear()
-                fieldErrors.clear()
+                invalidIntegers.clear()
                 fieldRevision++
                 inheritedResets = emptyList()
             } catch (e: CancellationException) {
@@ -193,7 +193,7 @@ internal fun CodingAgentConfigurationEditor(
                     validation = null
                     pending.clear()
                     if (reset) {
-                        fieldErrors.clear()
+                        invalidIntegers.clear()
                         fieldRevision++
                     }
                     inheritedResets = inheritedResets.filterNot {
@@ -220,7 +220,7 @@ internal fun CodingAgentConfigurationEditor(
                         checkJob?.cancel()
                         generation++
                         checking = false
-                        fieldErrors[field.path] = "${field.label} : saisissez un entier positif."
+                        invalidIntegers[field.path] = entered
                         pending.remove(field.path)
                         return
                     }
@@ -229,7 +229,7 @@ internal fun CodingAgentConfigurationEditor(
                 field.kind == "boolean" -> JsonPrimitive(entered == "true")
                 else -> JsonPrimitive(entered)
             }
-        fieldErrors.remove(field.path)
+        invalidIntegers.remove(field.path)
         check(listOf(CodingAgentSettingChange(field.path, value.toString())))
     }
 
@@ -304,10 +304,13 @@ internal fun CodingAgentConfigurationEditor(
                             else "Réinitialiser les personnalisations"
                         )
                     }
-                    for (message in fieldErrors.values) Text(
-                        message,
-                        color = MaterialTheme.colorScheme.error,
-                    )
+                    for (path in invalidIntegers.keys) {
+                        val field = configuration.settings.find { it.path == path }
+                        Text(
+                            "${field?.inFrench()?.label ?: path} : saisissez un entier positif.",
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
                     if (mode == "text") {
                         Explained(
                             configuration.filename,
@@ -329,7 +332,7 @@ internal fun CodingAgentConfigurationEditor(
                             onValueChange = {
                                 document = it
                                 pending.clear()
-                                fieldErrors.clear()
+                                invalidIntegers.clear()
                                 check(debounce = true)
                             },
                             modifier =
@@ -374,6 +377,7 @@ internal fun CodingAgentConfigurationEditor(
                                     key(field.path, fieldRevision) {
                                         NativeConfigurationField(
                                             field,
+                                            invalidIntegers[field.path],
                                             !saving,
                                             { change(field, it) },
                                             explained = found,
@@ -471,7 +475,7 @@ internal fun CodingAgentConfigurationEditor(
                         !saving &&
                         !checking &&
                         validation == null &&
-                        fieldErrors.isEmpty(),
+                        invalidIntegers.isEmpty(),
                 modifier = Modifier.weight(1f),
             ) {
                 Text(if (saving) "Enregistrement…" else "Enregistrer")
@@ -496,6 +500,7 @@ private fun CodingAgentSetting.named(words: String) =
 @Composable
 private fun NativeConfigurationField(
     field: CodingAgentSetting,
+    invalidInteger: String?,
     enabled: Boolean,
     change: (String) -> Unit,
     explained: Boolean = false,
@@ -504,7 +509,10 @@ private fun NativeConfigurationField(
         field.value?.let {
             runCatching { Json.parseToJsonElement(it).jsonPrimitive.content }.getOrDefault("")
         } ?: ""
-    var entered by rememberSaveable(field.path, selected) { mutableStateOf(selected) }
+    var entered by
+        rememberSaveable(field.path, selected) {
+            mutableStateOf(invalidInteger ?: selected)
+        }
     val help = field.description.takeIf { it.isNotBlank() && !explained }
     if (field.kind == "select" || field.kind == "boolean") {
         val choices =

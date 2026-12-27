@@ -624,11 +624,14 @@ fn conversation(
     Ok(chat)
 }
 
-/// Checks whether the event's author may control this conversation before a plugin
-/// accumulates partial answers. Final answer/cancel effects recheck independently.
-pub async fn check(s: &Service, context: &Context, args: &Value) -> Result<Value> {
+async fn conversation_resolver(
+    s: &Service,
+    context: &Context,
+    args: &Value,
+    denial: &'static str,
+) -> Result<impl Fn(&Db<'_>) -> Result<String> + Clone + Send + 'static> {
     if !personal(&context.event) {
-        return Err(Error::forbidden("Only a person can control the agent."));
+        return Err(Error::forbidden(denial));
     }
     ensure_owner(s, &context.connection).await?;
     let (expected, event, input) = (
@@ -636,34 +639,27 @@ pub async fn check(s: &Service, context: &Context, args: &Value) -> Result<Value
         context.event.clone(),
         args.clone(),
     );
-    s.store
-        .read(move |db| {
-            let (connection, author) = admit(db, &expected, &event)?;
-            let chat = conversation(db, &connection, &author, &input)?;
-            Ok(json!({ "conversation": chat }))
-        })
-        .await
+    Ok(move |db: &Db<'_>| {
+        let (connection, author) = admit(db, &expected, &event)?;
+        conversation(db, &connection, &author, &input)
+    })
+}
+
+/// Checks whether the event's author may control this conversation before a plugin
+/// accumulates partial answers. Final answer/cancel effects recheck independently.
+pub async fn check(s: &Service, context: &Context, args: &Value) -> Result<Value> {
+    let resolve =
+        conversation_resolver(s, context, args, "Only a person can control the agent.").await?;
+    let chat = s.store.read(move |db| resolve(db)).await?;
+    Ok(json!({ "conversation": chat }))
 }
 
 /// `conversations.answer`: answers a pending agent question for a person who is allowed
 /// on this connection, in a conversation this connection started.
 pub async fn answer(s: &Service, context: &Context, args: &Value) -> Result<Value> {
-    if !personal(&context.event) {
-        return Err(Error::forbidden("Only a person can answer the agent."));
-    }
-    ensure_owner(s, &context.connection).await?;
-    let (expected, event, input) = (
-        context.connection.clone(),
-        context.event.clone(),
-        args.clone(),
-    );
-    let chat = s
-        .store
-        .read(move |db| {
-            let (connection, author) = admit(db, &expected, &event)?;
-            conversation(db, &connection, &author, &input)
-        })
-        .await?;
+    let resolve =
+        conversation_resolver(s, context, args, "Only a person can answer the agent.").await?;
+    let chat = s.store.read(move |db| resolve(db)).await?;
     let question = text(args, "question");
     let mut answers = serde_json::Map::new();
     for (field, value) in args["answers"].as_object().into_iter().flatten() {
@@ -690,19 +686,8 @@ pub async fn answer(s: &Service, context: &Context, args: &Value) -> Result<Valu
 /// `conversations.cancel`: stops the agent's current work, like Stop in Cairn. The next
 /// message from the platform resumes the conversation.
 pub async fn cancel(s: &Service, context: &Context, args: &Value) -> Result<Value> {
-    if !personal(&context.event) {
-        return Err(Error::forbidden("Only a person can stop the agent."));
-    }
-    ensure_owner(s, &context.connection).await?;
-    let (expected, event, input) = (
-        context.connection.clone(),
-        context.event.clone(),
-        args.clone(),
-    );
-    let resolve = move |db: &Db<'_>| {
-        let (connection, author) = admit(db, &expected, &event)?;
-        conversation(db, &connection, &author, &input)
-    };
+    let resolve =
+        conversation_resolver(s, context, args, "Only a person can stop the agent.").await?;
     let read = resolve.clone();
     let chat = s.store.read(move |db| read(db)).await?;
     let target = chat.clone();
@@ -753,15 +738,13 @@ fn turn(db: &Db<'_>, connection: &Connection, delivery: &Delivery) -> Result<Tur
         return Err(Error::forbidden("Conversation is no longer active."));
     }
     let run_id = delivery.chat_id.clone();
-    let run = db.run(&run_id)?;
-    if run.is_none() {
+    let Some(run) = db.run(&run_id)? else {
         return Ok(Turn::Waiting);
-    }
+    };
     let mut pending_wakeup = None;
     if let Some(wakeup) = chat["wakeup"]["id"].as_str()
         && let Some(conversation) = db.conversation(&delivery.chat_id)?
-        && let Some(run) = &run
-        && crate::chats::continuation::takeover_pending(db, &conversation, run)?
+        && crate::chats::continuation::takeover_pending(db, &conversation, &run)?
     {
         pending_wakeup = Some(wakeup);
     }
@@ -771,18 +754,17 @@ fn turn(db: &Db<'_>, connection: &Connection, delivery: &Delivery) -> Result<Tur
         rusqlite::params![run_id, delivery.id.as_str()], |row| Ok((row.get(0)?, row.get(1)?)),
     ).optional()?;
     let Some((delivered, delivered_turn)) = delivered else {
-        if let Some(run) = &run
-            && let Some(chat) = db.conversation(&delivery.chat_id)?
+        if let Some(chat) = db.conversation(&delivery.chat_id)?
             && db
                 .conversation_message(&chat.id, &delivery.id)?
                 .is_some_and(|message| message.status == cairn_contracts::MessageStatus::Queued)
-            && (RunCheckpoint::wait_launch_claimed_in(db, run)?
-                || crate::chats::continuation::preserves_queue(db, &chat, run)?)
+            && (RunCheckpoint::wait_launch_claimed_in(db, &run)?
+                || crate::chats::continuation::preserves_queue(db, &chat, &run)?)
         {
             return Ok(Turn::Waiting);
         }
         // Queued requests can fail before their message reaches the agent.
-        return Ok(match run.as_ref().and_then(|run| run["status"].as_str()) {
+        return Ok(match run["status"].as_str() {
             Some("failed" | "interrupted") => Turn::Stopped { failed: true },
             Some("cancelled") => Turn::Stopped { failed: false },
             _ => Turn::Waiting,
@@ -870,22 +852,15 @@ fn turn(db: &Db<'_>, connection: &Connection, delivery: &Delivery) -> Result<Tur
     // retry, another account or a recovered controller continues it, and a later turn answers.
     // A scheduled retry says so until the run stops; otherwise the run still works on this
     // message.
-    let current = run
-        .as_ref()
-        .is_some_and(|run| run["chatExecution"]["messageId"] == message.as_str());
+    let current = run["chatExecution"]["messageId"] == message.as_str();
     let pending_resume = current && pending_wakeup.is_some();
-    let active = run
-        .as_ref()
-        .and_then(crate::run_status::RunStatus::of)
-        .is_some_and(crate::run_status::RunStatus::is_active);
+    let active =
+        crate::run_status::RunStatus::of(&run).is_some_and(crate::run_status::RunStatus::is_active);
     // Waiting for an account can last hours: once it lasts, the failure answers the person
     // meanwhile. A quick switch to another account, recovery and capacity waits continue the
     // message; a wait for the person to reconnect an account answers at once. These are the
     // waits clients show as account waits.
-    let reason = run
-        .as_ref()
-        .map(|run| text(run, "accountWaitReason"))
-        .unwrap_or_default();
+    let reason = text(&run, "accountWaitReason");
     let account_wait = reason.starts_with("Usage exhausted.")
         || (reason.starts_with("Waiting for a ")
             && reason.contains(" account with available usage."));
@@ -897,9 +872,7 @@ fn turn(db: &Db<'_>, connection: &Connection, delivery: &Delivery) -> Result<Tur
     } else {
         None
     };
-    let waiting_for_account = run
-        .as_ref()
-        .is_some_and(|run| !run["accountRequired"].is_null())
+    let waiting_for_account = !run["accountRequired"].is_null()
         || (account_wait && since.is_some_and(|since| now() - since >= ACCOUNT_WAIT_REPLY_MS));
     let turn_end = |kind: &str| matches!(kind, "turn.completed" | "turn.failed");
     let stopped = |kind: &str| match kind {
@@ -969,7 +942,7 @@ fn turn(db: &Db<'_>, connection: &Connection, delivery: &Delivery) -> Result<Tur
     if pending_resume {
         return Ok(Turn::Waiting);
     }
-    match run.as_ref().and_then(|run| run["status"].as_str()) {
+    match run["status"].as_str() {
         Some("failed" | "interrupted") => Ok(Turn::Stopped { failed: true }),
         Some("cancelled") => Ok(Turn::Stopped { failed: false }),
         _ => Ok(Turn::Working {
@@ -1129,7 +1102,6 @@ pub async fn questions(
                     .into_iter()
                     .filter(|question| {
                         question.status == cairn_contracts::QuestionStatus::Pending
-                            && question.chat_id == run
                             && resumed_at.is_none_or(|at| {
                                 question.created_at.is_some_and(|created| created >= at)
                             })

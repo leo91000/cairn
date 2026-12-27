@@ -1,5 +1,6 @@
+import type { Page } from '@playwright/test'
+import type { Workspace } from './fixtures'
 import {
-  signIn as authenticateWorkspace,
   createAgent,
   expect,
   expectSingleScroll,
@@ -7,25 +8,40 @@ import {
   initializeRepository,
   isolatedWorkspaceTest,
   openAgentSection,
+  signIn,
   test,
   useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
 import { expectHelp } from './help'
 
-test('selects live models and supported reasoning for agents and queued chat turns', async ({ page, workspace }, testInfo) => {
-  test.setTimeout(60000)
+async function openAgentModelEditor(page: Page, workspace: Workspace, name: string) {
   initializeRepository(workspace.projectPath)
-  await page.goto(workspacePath('/'))
-  await authenticateWorkspace(page)
+  await signIn(page, '/')
   await expect(page.locator('.shell')).toBeVisible()
   await page.goto(workspacePath('/agents'))
   await page.getByRole('link', { name: 'New agent', exact: true }).click()
-  await page.getByLabel('Name', { exact: true }).fill('Model explorer')
+  await page.getByLabel('Name', { exact: true }).fill(name)
   await grantFullAccess(page)
   await openAgentSection(page, 'Model')
   const picker = page.getByRole('button', { name: /^Agent, model, reasoning and speed/ })
   const menu = page.getByRole('dialog', { name: 'Agent & model' })
+  return { picker, menu }
+}
+
+async function sendRunningTurn(page: Page, workspace: Workspace, prompt: string) {
+  await page.getByRole('textbox', { name: 'Message', exact: true }).fill(prompt)
+  await page.getByRole('button', { name: 'Send', exact: true }).click()
+  await expect(page).toHaveURL(/\/chats\/[a-z]+-[a-z]+-[a-f0-9]{8}$/)
+  const chatKey = new URL(page.url()).pathname.split('/').at(-1)!
+  const chatId = (await workspace.api(`/api/chats/${chatKey}`)).id
+  await expect.poll(() => workspace.service.chats.detail(chatId).execution?.status, { timeout: 30000 }).toBe('running')
+  return chatId
+}
+
+test('selects live models and supported reasoning for agents and queued chat turns', async ({ page, workspace }, testInfo) => {
+  test.setTimeout(60000)
+  const { picker, menu } = await openAgentModelEditor(page, workspace, 'Model explorer')
   const reasoning = menu.getByRole('radiogroup', { name: 'Reasoning' })
   const effort = (name: string) => reasoning.getByRole('radio', { name, exact: true })
   // An untouched draft follows installation/model defaults without pinning an effort.
@@ -58,12 +74,7 @@ test('selects live models and supported reasoning for agents and queued chat tur
   await menu.getByRole('radio', { name: 'Quick coder', exact: true }).click()
   await effort('High').click()
   await page.keyboard.press('Escape')
-  await page.getByRole('textbox', { name: 'Message', exact: true }).fill('Review the layout. fixture:chat-hang')
-  await page.getByRole('button', { name: 'Send', exact: true }).click()
-  await expect(page).toHaveURL(/\/chats\/[a-z]+-[a-z]+-[a-f0-9]{8}$/)
-  const chatKey = new URL(page.url()).pathname.split('/').at(-1)!
-  const chatId = (await workspace.api(`/api/chats/${chatKey}`)).id
-  await expect.poll(() => workspace.service.chats.detail(chatId).execution?.status, { timeout: 30000 }).toBe('running')
+  const chatId = await sendRunningTurn(page, workspace, 'Review the layout. fixture:chat-hang')
   expect(workspace.service.chats.detail(chatId).execution?.snapshot.agent).toMatchObject({ model: 'fixture-fast', reasoning: 'high' })
   await picker.click()
   await menu.getByRole('radio', { name: 'Deep thinker', exact: true }).click()
@@ -100,16 +111,7 @@ test('selects live models and supported reasoning for agents and queued chat tur
 
 test('keeps the Codex speed across models, for agents and queued chat turns', async ({ page, workspace }, testInfo) => {
   test.setTimeout(60000)
-  initializeRepository(workspace.projectPath)
-  await page.goto(workspacePath('/'))
-  await authenticateWorkspace(page)
-  await page.goto(workspacePath('/agents'))
-  await page.getByRole('link', { name: 'New agent', exact: true }).click()
-  await page.getByLabel('Name', { exact: true }).fill('Speed explorer')
-  await grantFullAccess(page)
-  await openAgentSection(page, 'Model')
-  const picker = page.getByRole('button', { name: /^Agent, model, reasoning and speed/ })
-  const menu = page.getByRole('dialog', { name: 'Agent & model' })
+  const { picker, menu } = await openAgentModelEditor(page, workspace, 'Speed explorer')
   const speeds = menu.getByRole('radiogroup', { name: 'Speed' })
   const speed = (name: string) => speeds.getByRole('radio', { name, exact: true })
   await picker.click()
@@ -139,12 +141,7 @@ test('keeps the Codex speed across models, for agents and queued chat turns', as
   await picker.click()
   await speed('Standard').click()
   await page.keyboard.press('Escape')
-  await page.getByRole('textbox', { name: 'Message', exact: true }).fill('Review the speed. fixture:chat-hang')
-  await page.getByRole('button', { name: 'Send', exact: true }).click()
-  await expect(page).toHaveURL(/\/chats\/[a-z]+-[a-z]+-[a-f0-9]{8}$/)
-  const chatKey = new URL(page.url()).pathname.split('/').at(-1)!
-  const chatId = (await workspace.api(`/api/chats/${chatKey}`)).id
-  await expect.poll(() => workspace.service.chats.detail(chatId).execution?.status, { timeout: 30000 }).toBe('running')
+  const chatId = await sendRunningTurn(page, workspace, 'Review the speed. fixture:chat-hang')
   expect(workspace.service.chats.detail(chatId).execution?.snapshot.agent).toMatchObject({ model: 'fixture-deep', speed: 'standard' })
 
   // A queued message keeps its own speed, shown in the queue and restored when edited.
@@ -202,8 +199,7 @@ isolatedWorkspaceTest('points coding agents without an account to Connections in
     return providers.filter((provider, index) => provider !== 'codex' && catalogs[index].connected === false).map(provider => labels[provider])
   }
 
-  await page.goto(workspacePath('/chats'))
-  await authenticateWorkspace(page)
+  await signIn(page, '/chats')
   const picker = page.getByRole('button', { name: /^Agent, model, reasoning and speed/ })
   const menu = page.getByRole('dialog', { name: 'Agent & model' })
 
@@ -488,8 +484,7 @@ test('searches connected agents and keeps model settings outside the filtered li
       ],
     },
   }))
-  await page.goto(workspacePath('/agents/new'))
-  await authenticateWorkspace(page)
+  await signIn(page, '/agents/new')
   await openAgentSection(page, 'Model')
   const picker = page.getByRole('button', { name: /^Agent, model, reasoning and speed/ })
   await picker.click()

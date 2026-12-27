@@ -5,7 +5,7 @@ use axum::http::{Method, Uri};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
-fn identifier(id: &str) -> bool {
+pub(super) fn canonical(id: &str) -> bool {
     id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
@@ -17,7 +17,7 @@ pub(super) fn resolve(store: &Path, name: &str) -> Result<PathBuf> {
         let entry = entry?;
         let id = entry.file_name();
         let id = id.to_string_lossy();
-        if !identifier(&id) {
+        if !canonical(&id) {
             continue;
         }
         if id == name {
@@ -108,10 +108,6 @@ pub(super) fn pin_uri(uri: &mut Uri, method: &Method, store: &Path) -> Result<()
     Ok(())
 }
 
-pub(super) fn canonical(name: &str) -> bool {
-    identifier(name)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -171,31 +167,16 @@ mod tests {
             }
         }
         let uri: Uri = format!("/containers/{id}/start").parse().unwrap();
-        std::fs::write(
-            root.path()
-                .join("containers")
-                .join(&id)
-                .join("hostconfig.json"),
-            br#"{"Privileged":true}"#,
-        )
-        .unwrap();
+        let hostconfig = root
+            .path()
+            .join("containers")
+            .join(&id)
+            .join("hostconfig.json");
+        std::fs::write(&hostconfig, br#"{"Privileged":true}"#).unwrap();
         assert!(authorize(root.path(), &uri).is_err());
-        std::fs::remove_file(
-            root.path()
-                .join("containers")
-                .join(&id)
-                .join("hostconfig.json"),
-        )
-        .unwrap();
+        std::fs::remove_file(&hostconfig).unwrap();
         assert!(authorize(root.path(), &uri).is_err());
-        std::fs::write(
-            root.path()
-                .join("containers")
-                .join(&id)
-                .join("hostconfig.json"),
-            b"{",
-        )
-        .unwrap();
+        std::fs::write(&hostconfig, b"{").unwrap();
         assert!(authorize(root.path(), &uri).is_err());
     }
 

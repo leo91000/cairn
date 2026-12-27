@@ -316,13 +316,14 @@ async fn write(input: &mut tokio::process::ChildStdin, frame: &Frame) -> Result<
     Ok(())
 }
 
-async fn read(output: &mut BufReader<tokio::process::ChildStdout>) -> Result<Frame> {
+async fn read(output: impl tokio::io::AsyncBufRead + Unpin) -> Result<Frame> {
     let mut bytes = Vec::new();
-    (&mut *output)
+    output
         .take(MAX_FRAME as u64 + 1)
         .read_until(b'\n', &mut bytes)
         .await?;
-    if bytes.len() > MAX_FRAME || bytes.last() != Some(&b'\n') {
+    // The extra byte allowed by take is reserved for the delimiter.
+    if bytes.pop() != Some(b'\n') {
         return Err(Error::bad_gateway(
             "Code worker stopped or exceeded its resource limits.",
         ));
@@ -443,6 +444,21 @@ pub(crate) async fn call(
         }));
     }
     Ok(serde_json::to_value(result)?)
+}
+
+#[tokio::test]
+async fn worker_frame_limit_excludes_the_line_delimiter() {
+    let mut bytes = br#"{"type":"call","name":"example","args":{}}"#.to_vec();
+    bytes.resize(MAX_FRAME, b' ');
+    bytes.push(b'\n');
+    assert!(matches!(
+        read(bytes.as_slice()).await,
+        Ok(Frame::Call { .. })
+    ));
+
+    bytes[MAX_FRAME] = b' ';
+    bytes.push(b'\n');
+    assert!(read(bytes.as_slice()).await.is_err());
 }
 
 #[test]

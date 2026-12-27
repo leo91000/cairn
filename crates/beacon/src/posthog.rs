@@ -260,9 +260,7 @@ async fn run_worker(
                 }
             }
             _ = interval.tick() => {
-                if !batch.is_empty() {
-                    send_batch(&client, &endpoint, &api_key, &mut batch).await;
-                }
+                send_batch(&client, &endpoint, &api_key, &mut batch).await;
             }
         }
     }
@@ -293,18 +291,13 @@ async fn send_batch(
     }
 }
 
-fn allowed_proxy_path(path: &str) -> Option<&'static str> {
-    match path.trim_start_matches('/') {
-        "i/v0/e" => Some("i/v0/e"),
-        "i/v0/e/" => Some("i/v0/e/"),
-        "e" => Some("e"),
-        "e/" => Some("e/"),
-        "batch" => Some("batch"),
-        "batch/" => Some("batch/"),
-        "capture" => Some("capture"),
-        "capture/" => Some("capture/"),
-        _ => None,
-    }
+fn allowed_proxy_path(path: &str) -> Option<&str> {
+    let path = path.trim_start_matches('/');
+    matches!(
+        path,
+        "i/v0/e" | "i/v0/e/" | "e" | "e/" | "batch" | "batch/" | "capture" | "capture/"
+    )
+    .then_some(path)
 }
 
 fn sanitize_proxy_query(raw: Option<&str>) -> String {
@@ -366,17 +359,17 @@ pub(super) async fn proxy(
         format!("{}/{target_path}?{query}", inner.host)
     };
 
-    let mut request = inner.client.post(&target);
-
-    if let Some(content_type) = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .filter(|value| !value.is_empty() && value.len() <= 128)
-    {
-        request = request.header(header::CONTENT_TYPE, content_type);
-    } else {
-        request = request.header(header::CONTENT_TYPE, "application/json");
-    }
+    let bounded_header = |name: header::HeaderName, max: usize| {
+        headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .filter(|value| !value.is_empty() && value.len() <= max)
+    };
+    let content_type = bounded_header(header::CONTENT_TYPE, 128).unwrap_or("application/json");
+    let mut request = inner
+        .client
+        .post(&target)
+        .header(header::CONTENT_TYPE, content_type);
 
     if let Some(encoding) = headers
         .get(header::CONTENT_ENCODING)
@@ -386,19 +379,11 @@ pub(super) async fn proxy(
         request = request.header(header::CONTENT_ENCODING, encoding);
     }
 
-    if let Some(accept) = headers
-        .get(header::ACCEPT)
-        .and_then(|value| value.to_str().ok())
-        .filter(|value| !value.is_empty() && value.len() <= 128)
-    {
+    if let Some(accept) = bounded_header(header::ACCEPT, 128) {
         request = request.header(header::ACCEPT, accept);
     }
 
-    if let Some(user_agent) = headers
-        .get(header::USER_AGENT)
-        .and_then(|value| value.to_str().ok())
-        .filter(|value| !value.is_empty() && value.len() <= 512)
-    {
+    if let Some(user_agent) = bounded_header(header::USER_AGENT, 512) {
         request = request.header(header::USER_AGENT, user_agent);
     }
 
@@ -411,8 +396,7 @@ pub(super) async fn proxy(
         ));
     };
 
-    let status =
-        StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let status = upstream.status();
     let content_type = upstream
         .headers()
         .get(header::CONTENT_TYPE)

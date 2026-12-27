@@ -3,7 +3,7 @@
 //! immediate runs ("Run now").
 use super::*;
 use crate::rules::{
-    Actor, Author, Viewer,
+    Actor, Author, Viewer, current,
     storage::{RuleRow, ScheduleRow},
 };
 use cairn_contracts::{HookRuleDefinition, HookRuleInput, HookRuleTrigger, HookRuleTriggering};
@@ -50,11 +50,10 @@ fn rfc3339(ms: i64) -> Result<String> {
         .ok_or_else(|| Error::bad("Invalid Clock date."))
 }
 
-pub(crate) fn next_for_clock(
+fn next_for_clock(
     trigger: &HookRuleTrigger,
     at: i64,
-    existing: Option<&ScheduleRow>,
-    trigger_changed: bool,
+    schedule: &ScheduleRow,
 ) -> Result<Option<i64>> {
     match trigger {
         HookRuleTrigger::Clock {
@@ -62,8 +61,8 @@ pub(crate) fn next_for_clock(
             at: None,
             timezone,
         } => {
-            if !trigger_changed && let Some(next) = existing.and_then(|row| row.next_run) {
-                return Ok(Some(next));
+            if schedule.next_run.is_some() {
+                return Ok(schedule.next_run);
             }
             Ok(crate::service::next_occurrences(pattern, timezone, at, 1)?
                 .into_iter()
@@ -73,17 +72,8 @@ pub(crate) fn next_for_clock(
             cron: None,
             at: Some(target),
             ..
-        } => {
-            if trigger_changed {
-                return Ok((*target > at).then_some(*target));
-            }
-            if existing.is_some_and(|row| row.fired_at.is_some()) {
-                return Ok(None);
-            }
-            if let Some(next) = existing.and_then(|row| row.next_run) {
-                return Ok(Some(next));
-            }
-            Ok((*target > at).then_some(*target))
+        } if schedule.fired_at.is_none() => {
+            Ok(schedule.next_run.or((*target > at).then_some(*target)))
         }
         _ => Ok(None),
     }
@@ -95,10 +85,9 @@ pub(crate) fn sync_schedule(
     row: &RuleRow,
     definition: &HookRuleDefinition,
     trigger_changed: bool,
-) -> Result<Option<i64>> {
+) -> Result<()> {
     if !matches!(definition.trigger, HookRuleTrigger::Clock { .. }) {
-        db.delete_hook_rule_schedule(&row.id)?;
-        return Ok(None);
+        return db.delete_hook_rule_schedule(&row.id);
     }
     let existing = db.hook_rule_schedule(&row.id)?;
     let mut schedule = existing.unwrap_or_else(|| ScheduleRow {
@@ -108,27 +97,21 @@ pub(crate) fn sync_schedule(
         fired_at: None,
     });
     if trigger_changed {
+        schedule.next_run = None;
         schedule.last_scheduled_for = None;
         schedule.fired_at = None;
     }
-    if row.disabled_at.is_some()
+
+    schedule.next_run = if row.disabled_at.is_some()
         || row.emergency_paused_at.is_some()
         || row.membership_ended_at.is_some()
         || row.budget_exhausted_at.is_some()
     {
-        schedule.next_run = None;
-        db.save_hook_rule_schedule(&schedule)?;
-        return Ok(None);
-    }
-
-    schedule.next_run = next_for_clock(
-        &definition.trigger,
-        row.updated_at,
-        Some(&schedule),
-        trigger_changed,
-    )?;
-    db.save_hook_rule_schedule(&schedule)?;
-    Ok(schedule.next_run)
+        None
+    } else {
+        next_for_clock(&definition.trigger, row.updated_at, &schedule)?
+    };
+    db.save_hook_rule_schedule(&schedule)
 }
 
 /// Clears `next_run` when a rule stops being eligible (membership ended or budget exhausted).
@@ -312,37 +295,33 @@ async fn admit_due(s: &Service, due: Vec<(String, i64)>) -> Result<()> {
                         clear_next_run(db, &rule_id)?;
                         return Ok(());
                     }
-                    if blocked(db, &row, &version)?.is_some() {
-                        // Rights are temporarily lost: advance past the missed slot so the
-                        // rule does not spin on every tick until its rights return.
-                        advance_schedule(
+                    if blocked(db, &row, &version)?.is_none() {
+                        let event_id = scheduled_event_id(&rule_id, scheduled);
+                        let record = clock_event(
+                            &event_id,
+                            Some(scheduled),
+                            emitted_at,
+                            timezone,
+                            false,
+                            0,
+                        )?;
+                        insert_triggering(
                             db,
-                            schedule,
-                            &version.definition.trigger,
-                            scheduled,
+                            &rule_id,
+                            version.version,
+                            &event_id,
+                            &record,
                             emitted_at,
                         )?;
-                        return Ok(());
                     }
-                    let event_id = scheduled_event_id(&rule_id, scheduled);
-                    let record =
-                        clock_event(&event_id, Some(scheduled), emitted_at, timezone, false, 0)?;
-                    insert_triggering(
-                        db,
-                        &rule_id,
-                        version.version,
-                        &event_id,
-                        &record,
-                        emitted_at,
-                    )?;
+                    // Advance even while rights are lost so the rule does not spin on every tick.
                     advance_schedule(
                         db,
                         schedule,
                         &version.definition.trigger,
                         scheduled,
                         emitted_at,
-                    )?;
-                    Ok(())
+                    )
                 }
             })
             .await;
@@ -396,7 +375,7 @@ pub(crate) async fn run_now(
                     let depth = crate::installation_mcp::authorize_in(db, bearer)
                         .ok()
                         .and_then(|run| run["chatId"].as_str().map(str::to_owned))
-                        .map(|run_id| conversations::source_depth(db, Some(&run_id)))
+                        .map(|run_id| conversations::source_depth(db, &run_id))
                         .transpose()?
                         .unwrap_or(0);
                     (
@@ -409,11 +388,7 @@ pub(crate) async fn run_now(
                 }
                 None => (viewer, 0),
             };
-            let row = required(db.hook_rule(&rule_id)?, "Rule not found")?;
-            let version = required(
-                db.hook_rule_version(&rule_id, row.version)?,
-                "Rule version not found",
-            )?;
+            let (row, version) = current(db, &rule_id)?;
             let HookRuleTrigger::Clock { timezone, .. } = &version.definition.trigger else {
                 return Err(Error::bad("Only clock rules can be started with Run now."));
             };

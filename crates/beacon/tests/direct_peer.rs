@@ -78,16 +78,27 @@ async fn configured_connector(
         relay.stop.clone(),
         config,
     ));
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if relay.get("/chats").response_status().await == StatusCode::OK {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap();
+    relay.wait_for_chats().await.unwrap();
+}
+
+async fn owner_grant(
+    relay: &RelayedInstallation,
+    installation: &str,
+    fingerprint: &str,
+) -> DirectAuthorization {
+    let response = relay
+        .owner_request(
+            Method::POST,
+            &format!("/api/installations/{installation}/direct/authorize"),
+        )
+        .json(&json!({
+            "fingerprint": fingerprint,
+            "version": 4,
+        }))
+        .expect_status(StatusCode::OK)
+        .await;
+    let body: serde_json::Value = response.json().await.unwrap();
+    serde_json::from_value(body["grant"].clone()).unwrap()
 }
 
 async fn signal_as(
@@ -319,15 +330,6 @@ async fn client_with_runtime(
         );
     }
     (peer, channel, grant)
-}
-
-#[tokio::test]
-async fn authorized_client_opens_a_real_installation_data_channel() {
-    let mut relay = RelayedInstallation::new(axum::Router::new()).await;
-    production_connector(&mut relay).await;
-    let (peer, _channel, _grant) = client(&relay).await;
-    peer.close().await.unwrap();
-    relay.close().await;
 }
 
 async fn renew_delayed_peer(
@@ -821,15 +823,7 @@ async fn excessive_fragment_declaration_closes_only_direct_and_relay_remains_usa
     let mut relay = RelayedInstallation::new(axum::Router::new()).await;
     production_connector(&mut relay).await;
     let (peer, channel, _) = client(&relay).await;
-    let mut packet = vec![1];
-    packet.extend(1_u32.to_be_bytes());
-    packet.extend((cairn_protocol::MAX_FRAME as u32 + 1).to_be_bytes());
-    packet.extend(0_u32.to_be_bytes());
-    packet.push(b'{');
-    channel
-        .send(bytes::BytesMut::from(packet.as_slice()))
-        .await
-        .unwrap();
+    partial_transfer(channel.as_ref(), 1, cairn_protocol::MAX_FRAME + 1).await;
     closed(channel.as_ref()).await;
     relay.get("/chats").expect_status(StatusCode::OK).await;
     let (fresh, fresh_channel, _) = client(&relay).await;
@@ -925,41 +919,12 @@ async fn a_new_beacon_key_closes_real_peers_and_a_fresh_peer_still_works() {
     relay.app.relay.shutdown();
     relay.app.server.abort();
     let _ = (&mut relay.app.server).await;
-    let port = reqwest::Url::parse(&relay.app.url).unwrap().port().unwrap();
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
-        .await
-        .unwrap();
-    relay.app.relay = cairn_beacon::Relay::default();
-    let (router, _) = cairn_beacon::router(cairn_beacon::BeaconConfig {
-        relay: relay.app.relay.clone(),
-        ..cairn_beacon::BeaconConfig::new(
-            relay.app.pool.clone(),
-            relay.app.mail.clone(),
-            cairn_beacon::InstallationHosts::new(&relay.app.url, false).unwrap(),
-        )
-    })
-    .await
-    .unwrap();
-    relay.app.server = tokio::spawn(async move {
-        // Recovery can outlast the revocation deadline: established peers remain
-        // authorized until the installation receives the recreated Beacon's key.
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        axum::serve(
-            listener,
-            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-        )
-        .await
-        .unwrap();
-    });
+    // Recovery can outlast the revocation deadline. Established peers remain
+    // authorized until the installation receives the recreated Beacon's key.
+    relay.app.rebind_beacon(Duration::from_secs(3)).await;
     // A relayed response through the new Beacon proves the installation has
     // received its DirectKey, which precedes tunnel registration on the wire.
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while relay.get("/chats").response_status().await != StatusCode::OK {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap();
+    relay.wait_for_chats().await.unwrap();
     closed(old_channel.as_ref()).await;
     assert!(grant.claims.expires_at > cairn_protocol::direct::unix_time());
     let (fresh_peer, fresh_channel, _) = client(&relay).await;
@@ -997,13 +962,7 @@ async fn installation_stream_and_request_limits_span_real_peers_and_release_on_c
     let cookies = common::stream_accounts_with_members(&relay, 3).await;
     let mut peers = Vec::new();
     for (account, cookie) in cookies.into_iter().enumerate() {
-        let session = relay
-            .app
-            .client
-            .get(format!("{}/api/account/session", relay.app.url))
-            .header("cookie", &cookie)
-            .response_json()
-            .await;
+        let session = relay.app.cookie_session(&cookie).await;
         let (peer, channel, _) = client_with_fingerprint(&relay, &cookie, &session, false).await;
         for index in 0..if account < 3 { 8 } else { 0 } {
             send_frame(
@@ -1143,18 +1102,7 @@ async fn signal_lag_keeps_the_peer_running_and_new_connections_work() {
     );
     let fingerprint = format!("sha-256 {}", vec!["AB"; 32].join(":"));
     let id = relay.session["installations"][0]["id"].as_str().unwrap();
-    let grant: serde_json::Value = relay
-        .owner_request(
-            Method::POST,
-            &format!("/api/installations/{id}/direct/authorize"),
-        )
-        .json(&json!({
-            "fingerprint": fingerprint,
-            "version": 4,
-        }))
-        .response_json()
-        .await;
-    let grant: DirectAuthorization = serde_json::from_value(grant["grant"].clone()).unwrap();
+    let grant = owner_grant(&relay, id, &fingerprint).await;
     for _ in 0..70 {
         signal_as(
             &relay,
@@ -1314,13 +1262,7 @@ async fn a_member_trickling_every_twenty_nine_seconds_cannot_starve_small_reques
     diagnostics.mark("accounts_ready", 0, "fixture");
     let member_cookie = &cookies[1];
     diagnostics.mark("session_fetch_begin", 0, "member");
-    let member_session = relay
-        .app
-        .client
-        .get(format!("{}/api/account/session", relay.app.url))
-        .header("cookie", member_cookie)
-        .response_json()
-        .await;
+    let member_session = relay.app.cookie_session(member_cookie).await;
     diagnostics.mark("session_ready", 0, "member");
     diagnostics.mark("channel_connect_begin", 0, "member");
     let (member, member_channel, _) =
@@ -1328,13 +1270,7 @@ async fn a_member_trickling_every_twenty_nine_seconds_cannot_starve_small_reques
     diagnostics.mark("channel_ready", 0, "member");
     let waiting_cookie = &cookies[2];
     diagnostics.mark("session_fetch_begin", 0, "waiting");
-    let waiting_session = relay
-        .app
-        .client
-        .get(format!("{}/api/account/session", relay.app.url))
-        .header("cookie", waiting_cookie)
-        .response_json()
-        .await;
+    let waiting_session = relay.app.cookie_session(waiting_cookie).await;
     diagnostics.mark("session_ready", 0, "waiting");
     diagnostics.mark("channel_connect_begin", 0, "waiting");
     let (waiting, waiting_channel, _) =
@@ -1470,23 +1406,11 @@ async fn a_member_holding_reassembly_capacity_does_not_disconnect_the_owner() {
     production_connector(&mut relay).await;
     let cookies = common::stream_accounts_with_members(&relay, 2).await;
     let member_cookie = &cookies[1];
-    let member_session = relay
-        .app
-        .client
-        .get(format!("{}/api/account/session", relay.app.url))
-        .header("cookie", member_cookie)
-        .response_json()
-        .await;
+    let member_session = relay.app.cookie_session(member_cookie).await;
     let (member, member_channel, _) =
         client_with_fingerprint(&relay, member_cookie, &member_session, false).await;
     let waiting_cookie = &cookies[2];
-    let waiting_session = relay
-        .app
-        .client
-        .get(format!("{}/api/account/session", relay.app.url))
-        .header("cookie", waiting_cookie)
-        .response_json()
-        .await;
+    let waiting_session = relay.app.cookie_session(waiting_cookie).await;
     let (waiting, waiting_channel, _) =
         client_with_fingerprint(&relay, waiting_cookie, &waiting_session, false).await;
     let (owner, owner_channel, _) = client(&relay).await;
@@ -1582,29 +1506,33 @@ async fn a_member_holding_reassembly_capacity_does_not_disconnect_the_owner() {
     relay.close().await;
 }
 
-#[tokio::test]
-async fn concurrent_large_uploads_share_account_capacity_without_closing_either_peer() {
-    use cairn_protocol::data_channel::EncodedFrame;
-    let router = axum::Router::new()
+fn upload_router() -> axum::Router {
+    axum::Router::new()
         .route(
             "/api/fixture/upload",
             axum::routing::post(|bytes: axum::body::Bytes| async move { bytes.len().to_string() }),
         )
         .layer(axum::extract::DefaultBodyLimit::max(
             cairn_protocol::MAX_BODY,
-        ));
-    let mut relay = RelayedInstallation::new(router).await;
+        ))
+}
+
+fn upload(id: &str) -> Frame {
+    let Frame::Request(mut input) = request(id, "/api/fixture/upload") else {
+        unreachable!()
+    };
+    input.method = "POST".into();
+    input.body = vec![0xAB; 4 * 1024 * 1024];
+    Frame::Request(input)
+}
+
+#[tokio::test]
+async fn concurrent_large_uploads_share_account_capacity_without_closing_either_peer() {
+    use cairn_protocol::data_channel::EncodedFrame;
+    let mut relay = RelayedInstallation::new(upload_router()).await;
     production_connector(&mut relay).await;
     let (first, first_channel, _) = client(&relay).await;
     let (second, second_channel, _) = client(&relay).await;
-    let upload = |id| {
-        let Frame::Request(mut input) = request(id, "/api/fixture/upload") else {
-            unreachable!()
-        };
-        input.method = "POST".into();
-        input.body = vec![0xAB; 4 * 1024 * 1024];
-        Frame::Request(input)
-    };
     let first_frame = EncodedFrame::new(1, &upload("first-upload")).unwrap();
     let mut packets = first_frame.packets();
     first_channel
@@ -1679,25 +1607,9 @@ async fn concurrent_large_uploads_share_account_capacity_without_closing_either_
 #[tokio::test]
 async fn interleaved_uploads_on_one_peer_reject_only_the_excess_transfer() {
     use cairn_protocol::data_channel::EncodedFrame;
-    let router = axum::Router::new()
-        .route(
-            "/api/fixture/upload",
-            axum::routing::post(|bytes: axum::body::Bytes| async move { bytes.len().to_string() }),
-        )
-        .layer(axum::extract::DefaultBodyLimit::max(
-            cairn_protocol::MAX_BODY,
-        ));
-    let mut relay = RelayedInstallation::new(router).await;
+    let mut relay = RelayedInstallation::new(upload_router()).await;
     production_connector(&mut relay).await;
     let (peer, channel, _) = client(&relay).await;
-    let upload = |id| {
-        let Frame::Request(mut input) = request(id, "/api/fixture/upload") else {
-            unreachable!()
-        };
-        input.method = "POST".into();
-        input.body = vec![0xAB; 4 * 1024 * 1024];
-        Frame::Request(input)
-    };
     let first = EncodedFrame::new(1, &upload("first-upload")).unwrap();
     let mut first_packets = first.packets();
     channel
@@ -1889,7 +1801,9 @@ async fn reservations_expire_even_when_the_peer_stops_reading_rejections() {
     );
     assert!(!relay.installation.shutdown.is_cancelled());
     flood.abort();
-    let _ = flood.await;
+    if let Err(error) = flood.await {
+        assert!(error.is_cancelled(), "flood task failed: {error}");
+    }
     holder.close().await.unwrap();
     waiter.close().await.unwrap();
     relay.close().await;
@@ -2033,18 +1947,7 @@ async fn observed_certificate_is_compared_with_the_grant_without_an_sdp_check() 
     let observed = include_bytes!("fixtures/direct-certificate.der");
     let fingerprint = "sha-256 2E:13:F5:6D:43:F6:75:E6:CA:09:EC:E3:F2:49:8E:47:F0:22:FE:83:FA:95:72:80:33:86:64:D1:6D:25:AF:A2";
     let id = relay.session["installations"][0]["id"].as_str().unwrap();
-    let grant: serde_json::Value = relay
-        .owner_request(
-            Method::POST,
-            &format!("/api/installations/{id}/direct/authorize"),
-        )
-        .json(&json!({
-            "fingerprint": fingerprint,
-            "version": 4,
-        }))
-        .response_json()
-        .await;
-    let grant: DirectAuthorization = serde_json::from_value(grant["grant"].clone()).unwrap();
+    let grant = owner_grant(&relay, id, fingerprint).await;
     let mut substituted = observed.to_vec();
     substituted[0] ^= 1;
     assert!(
@@ -2176,18 +2079,7 @@ async fn panicking_peer_task_child() {
     // job. No production fault flag, alternate peer or SDP-induced SDK panic.
     let fingerprint = format!("sha-256 {}", vec!["AB"; 32].join(":"));
     let installation = relay.session["installations"][0]["id"].as_str().unwrap();
-    let value: serde_json::Value = relay
-        .owner_request(
-            Method::POST,
-            &format!("/api/installations/{installation}/direct/authorize"),
-        )
-        .json(&json!({
-            "fingerprint": fingerprint,
-            "version": 4,
-        }))
-        .response_json()
-        .await;
-    let grant: DirectAuthorization = serde_json::from_value(value["grant"].clone()).unwrap();
+    let grant = owner_grant(&relay, installation, &fingerprint).await;
     // The lease token observes the same authorization cleanup as a live channel.
     let lease = relay
         .direct
@@ -2264,19 +2156,7 @@ async fn public_alias_is_withheld_without_remote_candidates_and_does_not_escape_
         .find_map(|line| line.strip_prefix("a=fingerprint:"))
         .unwrap();
     let installation = relay.session["installations"][0]["id"].as_str().unwrap();
-    let authorization: serde_json::Value = relay
-        .owner_request(
-            Method::POST,
-            &format!("/api/installations/{installation}/direct/authorize"),
-        )
-        .json(&json!({
-            "fingerprint": fingerprint,
-            "version": 4,
-        }))
-        .response_json()
-        .await;
-    let grant: DirectAuthorization =
-        serde_json::from_value(authorization["grant"].clone()).unwrap();
+    let grant = owner_grant(&relay, installation, fingerprint).await;
     signal_as(
         &relay,
         &relay.cookie,

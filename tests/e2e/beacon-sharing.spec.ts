@@ -1,19 +1,10 @@
-import type { Page } from '@playwright/test'
-import type { ChildProcess } from 'node:child_process'
-import { spawn } from 'node:child_process'
+import type { BrowserContext } from '@playwright/test'
 import { randomUUID } from 'node:crypto'
-import { once } from 'node:events'
-import {
-  mkdir,
-  mkdtemp,
-  rm,
-  writeFile,
-} from 'node:fs/promises'
-import { createServer } from 'node:http'
-import { tmpdir } from 'node:os'
+import { mkdir, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import process from 'node:process'
 import { expect, test } from '@playwright/test'
+import { beaconJourneyFixture } from './beacon-journey-fixture'
 import { executeBeaconSql, expireAccountProof } from './beacon-relay-fixture'
 import { closeChatDetails, openChatDetails } from './fixtures'
 import { expectHelp } from './help'
@@ -23,72 +14,33 @@ import { scheduleDefinition } from './schedule-fixture'
 
 test('owner shares an installation and member works without management controls', async ({ page, browser }) => {
   test.setTimeout(120000)
-  const root = await mkdtemp(join(tmpdir(), 'cairn-sharing-'))
-  const children: ChildProcess[] = []
-  const diagnostics: string[] = []
-  const messages: Array<{ to: string[], text: string }> = []
-  const mail = createServer(async (request, response) => {
-    let body = ''
-    for await (const chunk of request)
-      body += chunk
-    const message = JSON.parse(body)
-    messages.push(message)
-    response.writeHead(200, { 'content-type': 'application/json' }).end('{}')
-  })
-  mail.listen(0, '127.0.0.1')
-  await once(mail, 'listening')
   // Each account journey keeps its real limiter without consuming another
   // journey's delivery budget when projects run concurrently.
   const database = new URL(process.env.CAIRN_BEACON_TEST_DATABASE_URL!)
   const schema = `sharing_${randomUUID().replaceAll('-', '')}`
-  executeBeaconSql(database, `CREATE SCHEMA ${schema}`)
   const isolatedDatabase = new URL(database)
   isolatedDatabase.searchParams.set('options', `-c search_path=${schema}`)
   const url = 'http://localhost:4397'
-  let seed: NativeFixture | undefined
   const ownerEmail = `owner-${Date.now()}@example.test`
   const memberEmail = `member-${Date.now()}@example.test`
-  const memberContext = await browser.newContext()
-  const member = await memberContext.newPage()
-  const forbidden: string[] = []
-  member.on('response', (response) => {
-    if (response.status() === 403 && response.url().includes('/api/installations/'))
-      forbidden.push(response.url())
-  })
-
-  function start(binary: string, env: NodeJS.ProcessEnv) {
-    const child = spawn(binary, [], { env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] })
-    child.stdout!.on('data', chunk => diagnostics.push(String(chunk)))
-    child.stderr!.on('data', chunk => diagnostics.push(String(chunk)))
-    children.push(child)
-    return child
-  }
-
-  async function signIn(target: Page, email: string) {
-    await target.goto(url)
-    await target.getByLabel('Email address').fill(email)
-    await target.getByRole('button', { name: 'Send code', exact: true }).click()
-    await expect.poll(() => messages.findLast(message => message.to.includes(email) && /\b\d{8}\b/.test(message.text))?.text).toBeTruthy()
-    const message = messages.findLast(message => message.to.includes(email) && /\b\d{8}\b/.test(message.text))!
-    await target.getByLabel('Email code').fill(message.text.match(/\b\d{8}\b/)![0])
-    await target.getByRole('button', { name: 'Sign in', exact: true }).click()
-  }
-
-  const beacon = start('target/debug/cairn-beacon', {
-    CAIRN_BEACON_DATABASE_URL: isolatedDatabase.toString(),
-    CAIRN_BEACON_ORIGIN: url,
-    CAIRN_BEACON_LISTEN: '127.0.0.1:4397',
-    CAIRN_BEACON_EMAIL_ENDPOINT: `http://127.0.0.1:${(mail.address() as { port: number }).port}/emails`,
-    CAIRN_BEACON_EMAIL_KEY: 'fixture-only',
-    CAIRN_BEACON_EMAIL_FROM: 'cairn@example.test',
-  })
+  let seed: NativeFixture | undefined
+  let memberContext: BrowserContext | undefined
+  let schemaCreated = false
+  const fixture = await beaconJourneyFixture(url, 'cairn-sharing-')
+  const { root, messages } = fixture
   try {
-    await expect.poll(() => {
-      if (beacon.exitCode !== null)
-        throw new Error(diagnostics.join('') || `Beacon exited: ${beacon.exitCode}`)
-      return fetch(`${url}/health`).then(response => response.ok).catch(() => false)
-    }, { timeout: 30000 }).toBe(true)
-    await signIn(page, ownerEmail)
+    executeBeaconSql(database, `CREATE SCHEMA ${schema}`)
+    schemaCreated = true
+    memberContext = await browser.newContext()
+    const member = await memberContext.newPage()
+    const forbidden: string[] = []
+    member.on('response', (response) => {
+      if (response.status() === 403 && response.url().includes('/api/installations/'))
+        forbidden.push(response.url())
+    })
+
+    await fixture.startBeacon({ CAIRN_BEACON_DATABASE_URL: isolatedDatabase.toString() })
+    await fixture.signIn(page, ownerEmail)
     await expect(page.getByRole('heading', { name: 'No installations yet' })).toBeVisible()
     await page.getByRole('button', { name: 'Add an installation', exact: true }).click()
     const code = await page.getByLabel('Installation claim code').inputValue()
@@ -104,7 +56,7 @@ test('owner shares an installation and member works without management controls'
       workerEnabled: false,
       logger: false,
     })
-    const installation = start('target/debug/cairn', {
+    await fixture.startInstallation(page, {
       DATA_DIR: join(root, 'data'),
       AGENT_HOME: join(root, 'home'),
       WORKSPACE_ROOTS: root,
@@ -115,14 +67,7 @@ test('owner shares an installation and member works without management controls'
       CAIRN_BEACON_ORIGIN: url,
       CAIRN_INSTALLATION_CLAIM_CODE: code,
       CAIRN_INSTALLATION_NAME: 'Shared home',
-    })
-    await expect.poll(async () => {
-      if (installation.exitCode !== null)
-        throw new Error(diagnostics.join('') || `Installation exited: ${installation.exitCode}`)
-      return (await (await page.request.get(`${url}/api/account/session`)).json()).installations.length
-    }, { timeout: 30000 }).toBe(1).catch((cause) => {
-      throw new Error(`${cause.message}\n${diagnostics.join('')}`)
-    })
+    }, 1)
     await page.getByRole('button', { name: 'Refresh installations', exact: true }).click()
     await expect(page).toHaveURL(/\/installations\/[^/]+\/$/)
     await openSettings(page, 'Installation')
@@ -145,7 +90,7 @@ test('owner shares an installation and member works without management controls'
     await page.getByRole('button', { name: 'Send invitation', exact: true }).click()
     await expect(page.getByRole('region', { name: 'People', exact: true }).getByText(memberEmail, { exact: true })).toBeVisible()
     await expect.poll(() => messages.some(message => message.to.includes(memberEmail) && message.text.includes('Shared home'))).toBe(true)
-    await signIn(member, memberEmail)
+    await fixture.signIn(member, memberEmail)
     await expect(member.getByRole('region', { name: 'Pending invitations' }).getByText('Shared home', { exact: true })).toBeVisible()
     await member.getByRole('button', { name: 'Accept invitation', exact: true }).click()
     await expect(member).toHaveURL(/\/installations\/[^/]+\/$/)
@@ -461,16 +406,17 @@ test('owner shares an installation and member works without management controls'
     await expect(page.getByRole('menuitem', { name: 'Delete', exact: true })).toBeVisible()
   }
   finally {
-    await memberContext.close()
-    await Promise.all(children.map(async (child) => {
-      if (child.exitCode !== null || child.signalCode !== null)
-        return
-      const exited = once(child, 'exit')
-      child.kill('SIGTERM')
-      await exited
-    }))
-    await new Promise<void>(resolve => mail.close(() => resolve()))
-    await rm(root, { recursive: true, force: true })
-    executeBeaconSql(database, `DROP SCHEMA ${schema} CASCADE`)
+    try {
+      await memberContext?.close()
+    }
+    finally {
+      try {
+        await fixture.close()
+      }
+      finally {
+        if (schemaCreated)
+          executeBeaconSql(database, `DROP SCHEMA ${schema} CASCADE`)
+      }
+    }
   }
 })

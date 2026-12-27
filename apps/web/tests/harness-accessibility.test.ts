@@ -1,6 +1,4 @@
 import type { Component } from 'vue'
-import vue from '@vitejs/plugin-vue'
-import { createServer } from 'vite'
 import {
   afterAll,
   beforeAll,
@@ -10,14 +8,9 @@ import {
 import { createSSRApp, h } from 'vue'
 import { renderToString } from 'vue/server-renderer'
 import { providers } from '../../../packages/contracts/accounts'
+import { createSsrServer } from './ssr-fixture'
 
-const server = await createServer({
-  configFile: false,
-  plugins: [vue()],
-  optimizeDeps: { noDiscovery: true },
-  server: { middlewareMode: true, watch: null },
-  appType: 'custom',
-})
+const server = await createSsrServer()
 let avatar: Component
 let mark: Component
 beforeAll(async () => {

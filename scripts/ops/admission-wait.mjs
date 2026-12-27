@@ -198,7 +198,7 @@ export function observeAdmissionWaits(sample, previous, retainedEpisode, createE
 
     const old = prior.get(run.id)
     const sameEpisode = old?.scope === currentScope
-    let retained = old && (old.ended || old.transition || !sameEpisode) ? { fresh: true } : null
+    let retained = old && (old.transition || !sameEpisode) ? { fresh: true } : null
     if (retained === null && retainedEpisode !== undefined) {
       try {
         retained = typeof retainedEpisode === 'function' ? retainedEpisode(run.id, currentScope) : { unknown: true }
@@ -236,7 +236,7 @@ export function observeAdmissionWaits(sample, previous, retainedEpisode, createE
       continue
     }
 
-    const fresh = retained?.fresh === true || (sameEpisode && old.transition)
+    const fresh = retained?.fresh === true
     const positiveTransition = fresh || (!sameEpisode && !history.limited)
     let firstObservedAt = fresh ? null : recovered?.firstObservedAt ?? (sameEpisode ? old.firstObservedAt : null)
     if (firstObservedAt === null && positiveTransition && capacity)
@@ -296,8 +296,7 @@ export function observeAdmissionWaits(sample, previous, retainedEpisode, createE
   }
 
   for (const [runId, old] of prior) {
-    const observation = observations.get(runId)
-    if (next.has(runId) || observation?.status === 'good')
+    if (next.has(runId))
       continue
     if (!seen.has(runId) && complete) {
       observations.set(runId, { id: `admission-wait:${runId}`, runId, status: 'good' })

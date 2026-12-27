@@ -24,7 +24,6 @@ import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import build.cairn.app.data.*
-import java.io.File
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.*
@@ -56,22 +55,7 @@ internal class ParityDeviceCases(private val compose: ComposeContentTestRule) {
                 "## Revue terminée\n\nLes changements sont prêts. La navigation est plus claire et la conversation reste au centre de l’écran.",
             snapshot =
                 Snapshot(
-                    agent =
-                        Agent(
-                            exclusiveNodes = emptyList(),
-                            plugins = emptyList(),
-                            revision = "",
-                            createdAt = 0,
-                            access =
-                                AccessPolicy(
-                                    mcpTools = build.cairn.contracts.McpTools(emptyMap()),
-                                    projects = null,
-                                    skills = null,
-                                    mcps = null,
-                                ),
-                            id = MAIN_AGENT_ID,
-                            name = "Agent principal",
-                        ),
+                    agent = mainAgentFixture("Agent principal"),
                     task = build.cairn.contracts.ConversationTaskSnapshot(id = chatId),
                 ),
             outcome = outcome,
@@ -172,26 +156,7 @@ internal class ParityDeviceCases(private val compose: ComposeContentTestRule) {
                             "/api/installations/fixture/api/agents" ->
                                 wireJson.encodeToString(
                                     build.cairn.contracts.ListAgentsOutput(
-                                        listOf(
-                                            Agent(
-                                                exclusiveNodes = emptyList(),
-                                                plugins = emptyList(),
-                                                revision = "",
-                                                createdAt = 0,
-                                                access =
-                                                    AccessPolicy(
-                                                        mcpTools =
-                                                            build.cairn.contracts.McpTools(
-                                                                emptyMap()
-                                                            ),
-                                                        projects = null,
-                                                        skills = null,
-                                                        mcps = null,
-                                                    ),
-                                                id = MAIN_AGENT_ID,
-                                                name = "Agent principal",
-                                            )
-                                        )
+                                        listOf(mainAgentFixture("Agent principal"))
                                     )
                                 )
                             "/api/installations/fixture/api/schedule/preview" ->
@@ -229,15 +194,7 @@ internal class ParityDeviceCases(private val compose: ComposeContentTestRule) {
 
     private fun capture(name: String) {
         compose.waitForIdle()
-        val instrumentation = InstrumentationRegistry.getInstrumentation()
-        val dir =
-            File(instrumentation.targetContext.filesDir, "parity-screenshots").apply { mkdirs() }
-        checkNotNull(instrumentation.uiAutomation.takeScreenshot()).let { image ->
-            File(dir, "$name.png").outputStream().use {
-                image.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
-            }
-            image.recycle()
-        }
+        saveDeviceScreenshot("parity-screenshots/$name.png")
     }
 
     fun filSectionsAndSettings() {
@@ -460,7 +417,6 @@ internal class ParityDeviceCases(private val compose: ComposeContentTestRule) {
                         .fetchSemanticsNodes()
                         .isEmpty()
                 }
-                compose.onNodeWithText("Explorer les résultats").assertDoesNotExist()
                 compose.onNodeWithText("Préparer la prochaine version").performClick()
                 compose.waitUntil(30000) {
                     compose

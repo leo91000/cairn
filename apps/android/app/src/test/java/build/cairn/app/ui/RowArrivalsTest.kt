@@ -240,8 +240,7 @@ class RowArrivalsTest {
         assertNull(arrivals.startedAt("message:first", duration))
     }
 
-    @Test
-    fun anArrivingRowRisesIntoPlaceAndComesToRest() {
+    private fun mountArrivingRow() {
         compose.mainClock.autoAdvance = false
         val arrivals = RowArrivals(clock = { compose.mainClock.currentTime })
         arrivals.update(listOf("message:a"), still = false)
@@ -252,6 +251,11 @@ class RowArrivalsTest {
             Box(Modifier.arrival("message:b", arrivals).size(40.dp).testTag("row"))
         }
         compose.mainClock.advanceTimeByFrame()
+    }
+
+    @Test
+    fun anArrivingRowRisesIntoPlaceAndComesToRest() {
+        mountArrivingRow()
         val rising = top()
         assertTrue("an arriving row starts below its place: $rising", rising > 5.dp)
 
@@ -269,16 +273,7 @@ class RowArrivalsTest {
             0f,
         )
         try {
-            compose.mainClock.autoAdvance = false
-            val arrivals = RowArrivals(clock = { compose.mainClock.currentTime })
-            arrivals.update(listOf("message:a"), still = false)
-            compose.mainClock.advanceTimeBy(OPENING_GRACE_MS)
-            arrivals.update(listOf("message:a", "message:b"), still = false)
-
-            compose.setContent {
-                Box(Modifier.arrival("message:b", arrivals).size(40.dp).testTag("row"))
-            }
-            compose.mainClock.advanceTimeByFrame()
+            mountArrivingRow()
             assertEquals(0.dp, top())
         } finally {
             Settings.Global.putFloat(

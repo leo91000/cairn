@@ -183,7 +183,6 @@ impl DirectTrafficHandler for DirectTraffic {
     }
 }
 
-/// A direct client that decodes gzip event streams asks for them explicitly.
 fn wants_gzip_stream(headers: &[(String, String)]) -> bool {
     headers.iter().any(|(name, value)| {
         name.eq_ignore_ascii_case("x-cairn-stream-encoding") && value == "gzip"

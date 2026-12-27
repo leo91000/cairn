@@ -33,6 +33,35 @@ pub(super) fn git(directory: &Path, args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap().trim().to_owned()
 }
 
+/// Source-like files, half incompressible, 1 to 11 KiB, 20 per directory.
+pub(super) fn seed_repository(origin: &Path, source: &Path, files: usize, subdirectory: &str) {
+    use rand::{Rng, RngCore, SeedableRng};
+
+    std::fs::create_dir(origin).unwrap();
+    git(origin, &["init", "-q", "-b", "main"]);
+    let mut random = rand::rngs::StdRng::seed_from_u64(42);
+    for index in 0..files {
+        let directory = origin.join(format!(
+            "package-{}/{subdirectory}-{}",
+            index / 400,
+            index / 20
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let mut bytes = vec![b'x'; random.random_range(1024..11 * 1024)];
+        let half = bytes.len() / 2;
+        random.fill_bytes(&mut bytes[..half]);
+        std::fs::write(directory.join(format!("file-{index}")), bytes).unwrap();
+    }
+    git(origin, &["add", "."]);
+    git(origin, &["commit", "-qm", "seed"]);
+    std::fs::create_dir(source).unwrap();
+    git(source, &["init", "-q"]);
+    git(
+        source,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+}
+
 /// A manager serving one enrolled node over loopback HTTP.
 pub(super) struct Fixture {
     pub root: tempfile::TempDir,
@@ -69,9 +98,7 @@ impl Fixture {
     pub async fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
         let config = crate::common::config(root.path());
-        let codex = config.home.join(".codex");
-        std::fs::create_dir_all(&codex).unwrap();
-        std::fs::write(codex.join("cairn-managed-auth"), "1").unwrap();
+        crate::common::managed_codex_home(&config.home);
         let service = Service::new(config).await.unwrap();
 
         let (node, agent, token) = (id(), id(), crate::auth::token());
@@ -93,11 +120,8 @@ impl Fixture {
             .unwrap();
 
         let app = crate::http::router(service.clone()).await.unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let master = format!("http://{}/", listener.local_addr().unwrap())
-            .parse()
-            .unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (origin, server) = crate::common::serve_locally(app).await;
+        let master = origin.parse().unwrap();
         Self {
             root,
             service,
@@ -110,32 +134,11 @@ impl Fixture {
         }
     }
 
-    /// Source-like files, half incompressible, 1 to 11 KiB, 20 per directory.
     pub fn project(&self, files: usize) -> Project {
-        use rand::{Rng, RngCore, SeedableRng};
-
         let project = id();
         let origin = self.root.path().join(format!("origin-{project}"));
         let source = self.root.path().join(format!("source-{project}"));
-        std::fs::create_dir(&origin).unwrap();
-        git(&origin, &["init", "-q", "-b", "main"]);
-        let mut random = rand::rngs::StdRng::seed_from_u64(42);
-        for index in 0..files {
-            let directory = origin.join(format!("package-{}/part-{}", index / 400, index / 20));
-            std::fs::create_dir_all(&directory).unwrap();
-            let mut bytes = vec![b'x'; random.random_range(1024..11 * 1024)];
-            let half = bytes.len() / 2;
-            random.fill_bytes(&mut bytes[..half]);
-            std::fs::write(directory.join(format!("file-{index}")), bytes).unwrap();
-        }
-        git(&origin, &["add", "."]);
-        git(&origin, &["commit", "-qm", "seed"]);
-        std::fs::create_dir(&source).unwrap();
-        git(&source, &["init", "-q"]);
-        git(
-            &source,
-            &["remote", "add", "origin", origin.to_str().unwrap()],
-        );
+        seed_repository(&origin, &source, files, "part");
         Project {
             value: json!({
                 "id": project,
@@ -450,6 +453,7 @@ async fn measure_plan_retrieval() {
     let samples: usize = std::env::var("CAIRN_PLAN_SAMPLES")
         .ok()
         .map_or(30, |value| value.parse().unwrap());
+    assert!(samples > 0, "CAIRN_PLAN_SAMPLES must be positive");
     let files: usize = std::env::var("CAIRN_PLAN_FILES")
         .ok()
         .map_or(4_700, |value| value.parse().unwrap());

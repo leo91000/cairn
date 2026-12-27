@@ -1,5 +1,7 @@
 package build.cairn.app.ui
 
+import build.cairn.app.data.jsNumberString
+import build.cairn.contracts.DiagramSpec.Limits as DiagramLimits
 import java.io.File
 import kotlinx.serialization.json.*
 import org.junit.Assert.*
@@ -44,15 +46,7 @@ class DiagramCorpusTest {
                             ((it.stroke == DiagramPaint.Tone("cluster-line") && it.width == 1.25) ||
                                 (it.opacity != null && it.fill != null))
                     }
-                    .map { item ->
-                        val vertices = points(item)
-                        doubleArrayOf(
-                            vertices.minOf { it.first },
-                            vertices.maxOf { it.first },
-                            vertices.minOf { it.second },
-                            vertices.maxOf { it.second },
-                        )
-                    }
+                    .map(::bounds)
                     .sortedBy { it[2] }
             assertEquals(diagram.items.filterIsInstance<SequenceBlock>().size, frames.size)
             for ((outer, inner) in frames.zipWithNext()) {
@@ -69,17 +63,6 @@ class DiagramCorpusTest {
 
     @Test
     fun `preserves group membership across ranks`() {
-        fun bounds(item: PathItem): DoubleArray {
-            val vertices = points(item)
-            return doubleArrayOf(
-                vertices.minOf { it.first },
-                vertices.maxOf { it.first },
-                vertices.minOf { it.second },
-                vertices.maxOf { it.second },
-            )
-        }
-        fun disjoint(a: DoubleArray, b: DoubleArray) =
-            a[1] <= b[0] || b[1] <= a[0] || a[3] <= b[2] || b[3] <= a[2]
         val membershipCases =
             cases("parse").filter {
                 it.getValue("name").jsonPrimitive.content.startsWith("group-membership-")
@@ -154,6 +137,15 @@ class DiagramCorpusTest {
             canonical(diagramJson(parseDiagram(expanded))),
             canonical(diagramJson(parseDiagram(compact))),
         )
+    }
+
+    @Test
+    fun `counts implicit block endings toward the sequence step limit`() {
+        val source =
+            "sequenceDiagram\nparticipant A\nend\n" + "loop\n".repeat(DiagramLimits.ITEMS / 2)
+        val diagram = parseDiagram(source) as SequenceDiagram
+        assertEquals(DiagramLimits.ITEMS, diagram.items.size)
+        assertThrows(DiagramError::class.java) { parseDiagram("${source}A->>A: extra") }
     }
 
     @Test
@@ -262,20 +254,11 @@ class DiagramCorpusTest {
                     assertTrue("$name: $x,$y", x >= -1 && y >= -1)
                     assertTrue("$name: $x,$y", x <= scene.width + 1 && y <= scene.height + 1)
                 }
-                if (item.shadow)
-                    boxes.add(
-                        doubleArrayOf(
-                            points.minOf { it.first },
-                            points.maxOf { it.first },
-                            points.minOf { it.second },
-                            points.maxOf { it.second },
-                        )
-                    )
+                if (item.shadow) boxes.add(bounds(points))
             }
             for ((index, a) in boxes.withIndex()) {
                 for (b in boxes.drop(index + 1)) {
-                    val separate = a[1] <= b[0] || b[1] <= a[0] || a[3] <= b[2] || b[3] <= a[2]
-                    assertTrue(name, separate)
+                    assertTrue(name, disjoint(a, b))
                 }
             }
         }
@@ -378,7 +361,7 @@ class DiagramCorpusTest {
                     }
             assertEquals(2, boxes.size)
             val (a, b) = boxes
-            assertTrue(direction, a[1] <= b[0] || b[1] <= a[0] || a[3] <= b[2] || b[3] <= a[2])
+            assertTrue(direction, disjoint(a, b))
         }
     }
 
@@ -407,10 +390,41 @@ class DiagramCorpusTest {
     }
 
     @Test
+    fun `keeps property names inside quoted flowchart labels as text`() {
+        val source =
+            """
+            flowchart TD
+            A@{ label: "shape: diamond" }
+            B@{ label: 'start, shape: diamond', shape: circle }
+            """
+                .trimIndent()
+        val graph = parseDiagram(source) as GraphDiagram
+        assertEquals(listOf(NodeShape.RECT, NodeShape.CIRCLE), graph.nodes.map { it.shape })
+        assertEquals(
+            listOf("shape: diamond", "start, shape: diamond"),
+            graph.nodes.map { it.label },
+        )
+    }
+
+    @Test
+    fun `uses JavaScript numeric indices for link styles`() {
+        val source =
+            """
+            flowchart TD
+            A --> B --> C
+            linkStyle -0,0b1 stroke:blue
+            linkStyle 0x+1,0o-0,1.5,1e30 stroke:red
+            """
+                .trimIndent()
+        val graph = parseDiagram(source) as GraphDiagram
+        assertEquals(listOf("blue", "blue"), graph.edges.map { it.style?.stroke })
+    }
+
+    @Test
     fun `style properties do not absorb subsequent graph statements`() {
         val graph =
             parseDiagram(
-                "flowchart TD\nclassDef default fill:red;stroke:navy; A-->B\nstyle A fill:blue; B-->C"
+                "flowchart TD\nclassDef default fill:red;stroke:navy; A-->B\nstyle A fill:blue; B:::red --> C"
             )
                 as GraphDiagram
         assertEquals(listOf("A", "B", "C"), graph.nodes.map { it.id })
@@ -467,6 +481,18 @@ class DiagramCorpusTest {
     }
 
     @Test
+    fun `ignores numeric pie accessibility metadata but keeps quoted slices`() {
+        val pie =
+            parsePie(
+                "pie\naccTitle: 2026\naccDescr: Finished: 2026\n\"accTitle\": 3\n\"accDescr\": 2"
+            )
+        assertEquals(
+            listOf("accTitle" to 3.0, "accDescr" to 2.0),
+            pie.slices.map { it.label to it.value },
+        )
+    }
+
+    @Test
     fun `keeps zero pie categories and matching series colors`() {
         for (showData in listOf(false, true)) {
             val source =
@@ -495,6 +521,14 @@ class DiagramCorpusTest {
                 series.filter { it !in wedges }.map { it.fill },
             )
         }
+    }
+
+    @Test
+    fun `prints the shortest round-trip value for the smallest pie slice`() {
+        val scene = layoutDiagram(parseDiagram("pie showData\n\"A\":5e-324"), measure)
+        val labels = scene.items.filterIsInstance<TextItem>().flatMap { it.lines }
+        assertTrue("5e-324" in labels)
+        assertTrue("100% · 5e-324" in labels)
     }
 
     @Test
@@ -538,6 +572,24 @@ class DiagramCorpusTest {
         assertEquals(4, endpoints.size)
         assertEquals(2, endpoints.count { it.parent == null })
         assertEquals(2, endpoints.count { it.parent == "root" })
+    }
+
+    @Test
+    fun `keeps wide sequence badges between both arrowheads in either direction`() {
+        for (message in listOf("A<<->>B", "B<<-->>A")) {
+            val source =
+                "sequenceDiagram\nparticipant A\nparticipant B\nautonumber 1234567890123\n$message"
+            val scene = layoutDiagram(parseDiagram(source), measure)
+            val paths = scene.items.filterIsInstance<PathItem>()
+            val filled = paths.filter { it.fill == DiagramPaint.Tone("edge") }
+            val badge = points(filled.single { it.stroke == null })
+            val heads =
+                filled.filter { it.stroke != null }.map(::points).sortedBy { it.first().first }
+
+            assertEquals(2, heads.size)
+            assertTrue(heads.first().maxOf { it.first } < badge.minOf { it.first })
+            assertTrue(heads.last().minOf { it.first } > badge.maxOf { it.first })
+        }
     }
 
     @Test
@@ -614,11 +666,7 @@ class DiagramCorpusTest {
                 else "flowchart $direction\n$node -->|retry| A"
             val scene = layoutDiagram(parseDiagram(source), measure)
             val outline = scene.items.filterIsInstance<PathItem>().first { it.shadow }
-            val vertices = points(outline)
-            val left = vertices.minOf { it.first }
-            val right = vertices.maxOf { it.first }
-            val top = vertices.minOf { it.second }
-            val bottom = vertices.maxOf { it.second }
+            val (left, right, top, bottom) = bounds(outline)
             val curve =
                 scene.items.filterIsInstance<PathItem>().first {
                     it.fill == null && it.stroke == DiagramPaint.Tone("edge")
@@ -760,6 +808,19 @@ class DiagramCorpusTest {
         assertEquals(-2.0, jsRound(-2.5), 0.0)
     }
 
+    private fun bounds(item: PathItem) = bounds(points(item))
+
+    private fun bounds(vertices: List<Pair<Double, Double>>) =
+        doubleArrayOf(
+            vertices.minOf { it.first },
+            vertices.maxOf { it.first },
+            vertices.minOf { it.second },
+            vertices.maxOf { it.second },
+        )
+
+    private fun disjoint(a: DoubleArray, b: DoubleArray) =
+        a[1] <= b[0] || b[1] <= a[0] || a[3] <= b[2] || b[3] <= a[2]
+
     private fun points(item: PathItem): List<Pair<Double, Double>> =
         item.d.flatMap {
             when (it) {
@@ -783,7 +844,6 @@ class DiagramCorpusTest {
                 )
                     JsonPrimitive(element.double)
                 else element
-            JsonNull -> element
         }
 
     private fun styleJson(style: DiagramStyle?) = style?.let {

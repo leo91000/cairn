@@ -639,24 +639,6 @@ pub(crate) async fn refresh_all(s: &Service) -> Result<()> {
     Ok(())
 }
 
-pub(crate) async fn reserve(
-    s: &Service,
-    bearer: &str,
-    run: &Value,
-    attempt: &str,
-    request_id: &str,
-    payload: &str,
-) -> Result<()> {
-    reserve_many(
-        s,
-        bearer,
-        run,
-        attempt,
-        vec![(request_id.to_owned(), payload.to_owned())],
-    )
-    .await
-}
-
 /// Atomically reserves all slots needed by a compound operation. A failed
 /// reservation leaves its caller free to retry without a partial admission.
 pub(super) async fn reserve_many(

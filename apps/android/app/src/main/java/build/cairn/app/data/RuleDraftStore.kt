@@ -6,7 +6,6 @@ import android.util.AtomicFile
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.Saver
 import build.cairn.app.system.DeviceCipher
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.security.MessageDigest
@@ -148,16 +147,9 @@ class RuleDraftStore(
             try {
                 val bytes = disk {
                     AtomicFile(File(root, key)).openRead().use { input ->
-                        val result = ByteArrayOutputStream()
-                        val buffer = ByteArray(8192)
-                        while (true) {
-                            val count = input.read(buffer)
-                            if (count < 0) break
-                            if (result.size() + count > maxBytes)
-                                throw IOException("Draft snapshot is too large.")
-                            result.write(buffer, 0, count)
+                        input.readBoundedBytes(maxBytes) {
+                            IOException("Draft snapshot is too large.")
                         }
-                        result.toByteArray()
                     }
                 }
                 val body =

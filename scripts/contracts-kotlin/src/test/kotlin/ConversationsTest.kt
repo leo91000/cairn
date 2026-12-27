@@ -1,5 +1,4 @@
 import build.cairn.contracts.*
-import java.io.File
 import kotlin.test.*
 import kotlinx.serialization.json.*
 
@@ -8,13 +7,7 @@ class ConversationsTest {
 
     @Test
     fun conversationLifecycleMessagesAndExecutionDecodeLikeRust() {
-        val root = File(System.getProperty("cairn.contractWire")).parentFile
-        val corpus =
-            json
-                .parseToJsonElement(
-                    File(root, "../../../tests/fixtures/conversation-contracts.json").readText()
-                )
-                .jsonObject
+        val corpus = json.contractFixture("conversation-contracts.json")
         corpus.getValue("uploads").jsonArray.forEach {
             val upload = json.decodeFromJsonElement<UploadChatAttachmentInput>(it)
             assertEquals(it, json.encodeToJsonElement(upload))
@@ -55,7 +48,6 @@ class ConversationsTest {
                 ?.let { reservation ->
                     val expected = json.decodeFromJsonElement<ExclusiveReservation>(reservation)
                     assertEquals(expected, chat.suspendedByExclusive)
-                    assertEquals(expected.reason, chat.suspendedByExclusive?.reason)
                 }
         }
         corpus.getValue("invalidViews").jsonArray.forEach { value ->
