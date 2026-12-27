@@ -81,6 +81,7 @@ import build.cairn.app.system.OpenConversation
 import build.cairn.app.system.chatNoticeTitle
 import build.cairn.app.system.clearChatNotifications
 import build.cairn.app.system.followable
+import build.cairn.contracts.ChatFallback
 import build.cairn.contracts.ChatInput
 import build.cairn.contracts.ChatMessageReference
 import build.cairn.contracts.EditChatMessage
@@ -1054,6 +1055,19 @@ internal fun ChatPage(
     fun beginWriting() {
         if (compact && !writing) Analytics.track("conversation_composer_expanded")
         writing = true
+    }
+    /** The next message goes back to the model the conversation left; writing it comes next. */
+    fun returnToFirstModel(first: ChatFallback) {
+        chooseProvider(first.provider)
+        composer.model = first.model
+        composer.reasoning = first.reasoning
+        composer.speed = firstModelSpeed(first)
+        Analytics.track(
+            "conversation_fallback_left",
+            mapOf("coding_agent" to first.provider),
+        )
+        beginWriting()
+        composerFocus.requestFocus()
     }
     fun closeComposer() {
         writing = false
@@ -2260,6 +2274,36 @@ internal fun ChatPage(
                         if (goal != null && goalState != null)
                             GoalBar(goal, goalState, state.busy, !readOnly) { updateGoal(it) }
                         requestPlan?.let { PlanBar(it) }
+                        val fallback = chat?.fallback
+                        if (
+                            fallback != null &&
+                                quota == null &&
+                                retryNotice(chat.execution) == null &&
+                                chatWaitNotice(chat.execution) == null
+                        ) {
+                            val current =
+                                ChosenModel(currentProvider, conversationAssistant?.model.orEmpty())
+                            ChatFallbackBanner(
+                                chatFallbackNotice(
+                                    fallback,
+                                    current,
+                                    state.modelCatalog(fallback.provider).models,
+                                ),
+                                returning =
+                                    returnsToFirstModel(
+                                        fallback,
+                                        current,
+                                        ChosenModel(chosenProvider, composer.model),
+                                    ),
+                                enabled = composerEnabled && composer.editing == null,
+                                goBack =
+                                    if (readOnly) null
+                                    else
+                                        ({
+                                            returnToFirstModel(fallback)
+                                        }),
+                            )
+                        }
                         openedSubagent?.let { selected ->
                             SubagentSheet(
                                 subagentTeams,

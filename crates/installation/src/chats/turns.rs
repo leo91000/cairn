@@ -869,6 +869,7 @@ pub(super) fn continue_run(
             "chatMessageChanged": same_frozen_message.then_some(&run["chatMessageChanged"]),
             "environmentExpired": expired,
             "retiredWait": null,
+            super::fallback::BOUNDARY: super::fallback::carried(run, agent),
             // The next turn's adapter announces again whether it can answer side questions.
             "sideQuestions": null,
             "sideQuestionsCompacting": null,

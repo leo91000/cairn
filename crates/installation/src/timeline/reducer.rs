@@ -1092,7 +1092,9 @@ impl<C: Cards> Reducer<'_, C> {
                     });
                     NoticeCode::AccountSelected
                 } else {
-                    let stopped = event.status(&["cancelled", "interrupted"]);
+                    // A turn stopped to start again on another coding agent goes on.
+                    let stopped = event.status(&["cancelled", "interrupted"])
+                        && data[crate::chats::continuation::SWITCHED_TURN].is_null();
                     if stopped {
                         notice.state = TimelineState::Stopped;
                         notice.prominent = true;

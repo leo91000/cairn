@@ -66,6 +66,9 @@ impl JobsController {
                 "misalignment": null,
             }));
         }
+        if index == 0 && self.root.join("fail-claude-quota").exists() {
+            return Some(json!({ "message": "Claude AI usage limit reached" }));
+        }
         if self.root.join("fail-provider-quota").exists() {
             return Some(json!({ "message": QUOTA_FAILURE }));
         }
@@ -368,7 +371,7 @@ async fn serve_jobs_controller(
                 return Json(json!({})).into_response();
             }
             assert!(
-                state.codex_failure(),
+                state.codex_failure() || state.root.join("fail-claude-quota").exists(),
                 "Managed job continuation replaced its environment",
             );
             assert!(
@@ -897,6 +900,111 @@ async fn verify_codex_credit_switch(manual: bool) {
     assert_ne!(turns[0].0["id"], turns[1].0["id"]);
     assert_eq!(turns[1].0["chat"]["sessionId"], running["sessionId"]);
     assert_eq!(turns[1].0["runId"], run);
+    assert_eq!(turns[1].0["resumeWorkspace"], true);
+    drop(turns);
+    fixture.stop(false).await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_codex_turn_without_usage_left_continues_on_the_fallback() {
+    verify_fallback_during_a_turn(Provider::Codex, Provider::Claude, "fail-codex-credits").await;
+}
+
+#[tokio::test]
+async fn a_claude_turn_without_usage_left_continues_on_the_fallback() {
+    verify_fallback_during_a_turn(Provider::Claude, Provider::Codex, "fail-claude-quota").await;
+}
+
+async fn verify_fallback_during_a_turn(first: Provider, second: Provider, failure: &str) {
+    let (mut fixture, state, server) = jobs_fixture(None).await;
+    tokio::fs::write(state.root.join("usage.json"), "{}")
+        .await
+        .unwrap();
+    let service = fixture.service.clone();
+    claude_account(&service, 1).await;
+    let agent = service
+        .agent_fixture(
+            json!({
+                "name": "Covered agent",
+                "provider": first.as_str(),
+                "access": { "sandbox": "yolo", "backend": "firecracker" },
+                "fallback": { "provider": second.as_str() },
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let chat = service
+        .chat_create(json!({ "agentId": agent["id"] }))
+        .await
+        .unwrap();
+    let chat = text(&chat, "id");
+    service
+        .chat_send(chat, message("Finish this whatever happens"))
+        .await
+        .unwrap();
+    fixture.start().await;
+    let run = fixture.chat_run(chat).await;
+    let running = fixture
+        .until(&run, |run| run["sessionId"] == "fixture-session")
+        .await;
+    assert_eq!(running["snapshot"]["agent"]["provider"], first.as_str());
+
+    tokio::fs::write(state.root.join(failure), "")
+        .await
+        .unwrap();
+    tokio::fs::write(state.root.join("finish-provider"), "")
+        .await
+        .unwrap();
+    let completed = fixture.until_finished(&run).await;
+    assert_eq!(
+        completed["status"],
+        RunStatus::Succeeded,
+        "{}",
+        completed["error"]
+    );
+    assert_eq!(completed["snapshot"]["agent"]["provider"], second.as_str());
+    assert_eq!(
+        completed["chatExecution"]["messageId"],
+        running["chatExecution"]["messageId"]
+    );
+
+    let detail = service.chat_detail(chat).await.unwrap();
+    assert_eq!(detail["fallback"]["provider"], first.as_str());
+    assert_eq!(detail["fallback"]["reason"], "usage");
+    assert_eq!(detail["messages"].as_array().unwrap().len(), 1);
+
+    let events = fixture.events(&run, 500).await;
+    let status = |text: &str| {
+        events
+            .iter()
+            .filter(|event| event["type"] == "status" && event["text"] == text)
+            .collect::<Vec<_>>()
+    };
+    let switched = format!(
+        "{}: usage limit reached. Switching to the agent's fallback, {}.",
+        first.label(),
+        second.label()
+    );
+    assert_eq!(status(&switched).len(), 1, "{events:#?}");
+    // Codex parks the turn before it moves. Claude Code ends it in its live environment:
+    // rules, plugins and delegating tasks read this stop as the same turn going on.
+    let stopped = status("cancelled");
+    assert_eq!(
+        stopped.len(),
+        usize::from(first == Provider::Claude),
+        "{events:#?}"
+    );
+    assert!(stopped.iter().all(|event| {
+        event["payload"]["switchedTurnId"] == running["chatExecution"]["messageId"]
+    }));
+    assert!(status("failed").is_empty(), "{events:#?}");
+
+    let turns = state.turns.lock().await;
+    assert_eq!(turns.len(), 2);
+    assert_eq!(turns[1].0["chat"]["provider"], second.as_str());
+    assert!(turns[1].0["chat"]["sessionId"].is_null());
     assert_eq!(turns[1].0["resumeWorkspace"], true);
     drop(turns);
     fixture.stop(false).await;

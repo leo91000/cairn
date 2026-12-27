@@ -333,6 +333,7 @@ fn main() {
         ChatRequester,
         ConversationRequester,
         CodingAgentSwitch,
+        ChatFallback,
         ContextUsage,
         ExecutionNode,
         NodeConfiguration,
@@ -939,6 +940,7 @@ fn main() {
                 | "ChatAttachment"
                 | "ChatCompaction"
                 | "CodingAgentSwitch"
+                | "ChatFallback"
                 | "ChatRequester"
                 | "ChatRuleOrigin"
                 | "ConversationRequester"

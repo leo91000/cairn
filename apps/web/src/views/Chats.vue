@@ -68,6 +68,7 @@ import {
   returnedMessages,
   scheduledWakeup,
 } from '../chat-delivery'
+import { chatFallbackNotice, firstModelSelection, returnsToFirstModel } from '../chat-fallback'
 import {
   chatListCarried,
   chatPlanEnabled,
@@ -150,6 +151,7 @@ import {
   Play,
   Plug,
   Plus,
+  Repeat,
   Settings,
   Share2,
   Shield,
@@ -948,6 +950,28 @@ watch(streamPath, () => {
   // History navigation can reuse the focused field across conversations.
   writing.value = document.activeElement === composerForm.value?.querySelector('textarea')
 })
+
+const chatFallback = computed(() => detail.value?.fallback)
+const runningModel = computed(() => ({ provider: currentProvider.value, model: detail.value?.execution?.snapshot?.agent.model ?? '' }))
+const fallbackNotice = computed(() => chatFallback.value
+  && chatFallbackNotice(chatFallback.value, runningModel.value, modelCatalogs[chatFallback.value.provider].catalog.models))
+const returning = computed(() => !!chatFallback.value
+  && returnsToFirstModel(chatFallback.value, runningModel.value, { provider: chosenProvider.value, model: model.value }))
+
+function returnToFirstModel() {
+  if (!chatFallback.value)
+    return
+  const first = firstModelSelection(chatFallback.value)
+  resumeReasoningIntent.value = { kind: 'untouched' }
+  provider.value = first.provider
+  model.value = first.model
+  reasoning.value = first.reasoning
+  speed.value = first.speed
+  analytics.track('conversation_fallback_left', { coding_agent: first.provider })
+  // The button leaves with the choice: the message to send is next.
+  writing.value = true
+  textarea.value?.focus()
+}
 
 function beginWriting() {
   if (compactComposer.value)
@@ -2750,6 +2774,30 @@ function key(event: KeyboardEvent) {
               <RouterLink v-if="waitNotice.account && state.installationRole === 'owner'" to="/connections" class="mt-1 inline-flex font-semibold text-accent underline">
                 Open Connections
               </RouterLink>
+            </UiNotice>
+            <UiNotice
+              v-if="fallbackNotice && !quota && !recovery && !waitNotice"
+              role="note"
+              class="mb-3"
+              tone="info"
+              :icon="Repeat"
+              :title="fallbackNotice.title"
+              data-testid="chat-fallback"
+            >
+              <p role="status">
+                {{ returning ? `Your next message returns to ${fallbackNotice.first}.` : fallbackNotice.reason }}
+              </p>
+              <template v-if="!readOnly && !returning" #action>
+                <UiButton
+                  size="small"
+                  class="self-center"
+                  :disabled="busy || !!editing"
+                  :aria-label="`Return to ${fallbackNotice.first}`"
+                  @click="returnToFirstModel"
+                >
+                  Return<span class="hidden tablet:inline">&nbsp;to {{ fallbackNotice.first }}</span>
+                </UiButton>
+              </template>
             </UiNotice>
             <details v-if="unconfirmed.length" class="mb-3 max-h-[35dvh] overflow-y-auto rounded-card border border-line bg-surface p-3 text-xs">
               <summary class="cursor-pointer font-semibold">

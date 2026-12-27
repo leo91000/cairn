@@ -1478,6 +1478,27 @@ impl RunCheckpoint {
         self.native_dispatch_unconfirmed() && !self.completed()
     }
 
+    /// The provider itself reported the end of this turn: nothing it accepted still runs.
+    pub(crate) fn ended_by_provider(&self) -> bool {
+        self.provider_failed() && !self.completed() && self.native_history.is_none()
+    }
+
+    /// Forgets the dispatch of a turn its provider ended, once its environment is fenced.
+    pub(crate) fn retire_ended_turn(&mut self) -> bool {
+        if !self.ended_by_provider() || self.native_resume.is_none() {
+            return false;
+        }
+        self.native_resume = None;
+        self.native_resume_quota_required = None;
+        self.native_recovery_turn = None;
+        true
+    }
+
+    /// Whether stopping now would leave an Antigravity input nobody may send again.
+    pub(crate) fn stop_refuses_antigravity_replay(&self, turn: &str) -> bool {
+        self.clone().fence_unobserved_antigravity_stop(Some(turn))
+    }
+
     pub(crate) fn native_replay_refused_in(db: &Db<'_>, run_id: &str) -> Result<bool> {
         Ok(Self::load_in(db, run_id)?.is_some_and(|saved| saved.native_replay_refused()))
     }

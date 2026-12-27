@@ -473,6 +473,17 @@ impl Worker {
             .await
         {
             Ok(account) => account,
+            Err(error) if error.is_conflict() => {
+                use crate::chats::fallback::{Cause, Outcome, start};
+                let error = match start(s, &run_id, Cause::Waiting).await? {
+                    Outcome::Started => return Ok(()),
+                    Outcome::Unavailable(reason) => {
+                        Error::conflict(format!("{} {reason}", error.message))
+                    }
+                    Outcome::Unchanged => error,
+                };
+                return report_account_wait(s, state, provider, &error).await;
+            }
             Err(error) => return report_account_wait(s, state, provider, &error).await,
         };
         let cancel = CancellationToken::new();

@@ -350,6 +350,7 @@ private fun AgentPage(
             model = settings.model,
             reasoning = settings.reasoning,
             speed = settings.speed,
+            fallback = settings.fallback,
             instructions = settings.instructions,
             timeoutMinutes = settings.timeoutMinutes,
             followupMode = settings.followupMode,
@@ -571,6 +572,7 @@ private fun AgentPage(
                     "coding_agent" to saved.provider,
                     "followup_mode" to (saved.followupMode ?: "autonomous"),
                     "agent_administration" to (saved.access.agentAdministration == true),
+                    "fallback_agent" to (saved.chosenFallback?.provider ?: "none"),
                 ),
             )
         }

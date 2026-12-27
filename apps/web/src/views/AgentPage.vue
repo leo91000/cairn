@@ -49,6 +49,8 @@ import {
   draftOf,
   effectiveExclusive,
   errorSection,
+  fallbackOf,
+  fallbackProblem,
   issues as findIssues,
   machineProblem,
   mainLockedSections,
@@ -87,6 +89,7 @@ import AccessChip from '../components/AccessChip.vue'
 import AgentAccess from '../components/AgentAccess.vue'
 import AgentActivity from '../components/AgentActivity.vue'
 import AgentAvatar from '../components/AgentAvatar.vue'
+import AgentFallbackChoice from '../components/AgentFallbackChoice.vue'
 import AgentMcpSection from '../components/AgentMcpSection.vue'
 import AgentNodesSection from '../components/AgentNodesSection.vue'
 import AgentPeopleSection from '../components/AgentPeopleSection.vue'
@@ -368,9 +371,19 @@ const disabledMcps = computed(() => state.mcps.filter(connection => !connection.
 
 const NAMES = 4
 const catalogModel = computed(() => findCatalogModel(modelCatalogs[draft.value.provider]?.catalog.models ?? [], draft.value.provider, draft.value.model))
+const fallbackText = computed(() => {
+  const fallback = fallbackOf(draft.value)
+  if (!fallback)
+    return ''
+  const name = fallback.provider === draft.value.provider
+    ? findCatalogModel(modelCatalogs[fallback.provider].catalog.models, fallback.provider, fallback.model)?.displayName || fallback.model
+    : codingAgents[fallback.provider].label
+  return name && `then ${name}`
+})
 const modelText = computed(() => [
   catalogModel.value?.displayName || draft.value.model || `${provider.value.label}, default model`,
   draft.value.reasoning && `${effortLabel(draft.value.reasoning).toLowerCase()} effort`,
+  fallbackText.value,
 ].filter(Boolean).join(', '))
 const exclusiveText = computed(() => nodesError.value
   ? 'Not loaded: machines could not be loaded.'
@@ -772,6 +785,9 @@ function validate() {
   const limit = draft.value.timeoutMinutes
   if (limit !== 0 && !(Number.isInteger(limit) && limit >= 1 && limit <= 720))
     errors.advanced = 'Enter a time limit between 1 and 720 minutes, or choose no time limit.'
+  const fallback = fallbackProblem(draft.value)
+  if (fallback)
+    errors.model = fallback
   fieldErrors.value = errors
   return !Object.keys(errors).length
 }
@@ -1100,7 +1116,12 @@ async function commit(reapprove: string[], reviewed = review.value?.reviewed ?? 
   try {
     await refresh()
     completed = true
-    analytics.track(isNew.value ? 'agent_created' : 'agent_updated', { coding_agent: result.provider, agent_administration: !!result.access.agentAdministration, followup_mode: result.followupMode ?? 'autonomous' })
+    analytics.track(isNew.value ? 'agent_created' : 'agent_updated', {
+      coding_agent: result.provider,
+      agent_administration: !!result.access.agentAdministration,
+      followup_mode: result.followupMode ?? 'autonomous',
+      fallback_agent: result.fallback?.provider ?? 'none',
+    })
     notify(isNew.value ? 'Agent created' : 'Agent saved')
   }
   catch (e) {
@@ -1703,6 +1724,13 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
                 :default-model="agent?.codingAgentDefaults?.[draft.provider]?.model || ''"
                 :default-reasoning="agent?.codingAgentDefaults?.[draft.provider]?.reasoning || ''"
                 :default-speed="agent?.codingAgentDefaults?.[draft.provider]?.speed || ''"
+              />
+              <AgentFallbackChoice
+                v-model="draft"
+                :saved="saved"
+                :agent="agent ?? undefined"
+                :disabled="busy"
+                :reported="!!fieldErrors.model"
               />
               <RouterLink v-if="!isNew && !dirty" :to="`/agents/${id}/configuration/${draft.provider}`" class="flex min-h-12 items-center justify-between gap-3 rounded-xl border border-line bg-surface px-4 py-3 text-sm font-semibold hover:bg-soft">
                 Native configuration <Icon :name="ChevronRight" :size="16" />

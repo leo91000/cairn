@@ -350,6 +350,35 @@ pub struct CodingAgentSwitch {
     pub error: Option<String>,
 }
 
+wire_enum! {
+    /// Why a conversation left its model for its agent's fallback: its accounts reached
+    /// their usage limit, none is signed in and active, or none offers the model.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+    pub enum ChatFallbackReason {
+        Usage => "usage",
+        Account => "account",
+        Model => "model",
+    }
+}
+
+/// The model a conversation used before Cairn moved it to its agent's fallback.
+/// Choose it for the next message to go back.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatFallback {
+    #[schemars(with = "String", pattern("^(codex|claude|opencode|antigravity)$"))]
+    pub provider: AgentProvider,
+    pub model: String,
+    pub reasoning: String,
+    pub speed: String,
+    #[schemars(with = "String", pattern("^(usage|account|model)$"))]
+    pub reason: ChatFallbackReason,
+    #[serde(deserialize_with = "wire_integer")]
+    #[schemars(range(min = 0_i64, max = 9007199254740991_i64))]
+    #[ts(type = "number")]
+    pub at: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatRuleOrigin {
@@ -374,6 +403,10 @@ pub struct Chat {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub next_selection: Option<crate::CodingAgentPreferences>,
+    /// Present while the conversation runs on its agent's fallback model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub fallback: Option<ChatFallback>,
     /// A Stop holds the answers still queued: unlike others, they start nothing while paused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]

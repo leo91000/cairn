@@ -14,7 +14,7 @@ use cairn_contracts::EventKind;
 use serde_json::{Value, json};
 use std::{collections::HashSet, sync::Arc};
 
-const RECEIPT_TTL_MS: i64 = 7 * 86_400_000;
+pub(super) const RECEIPT_TTL_MS: i64 = 7 * 86_400_000;
 
 pub(crate) fn progress(
     db: &Db<'_>,
@@ -452,6 +452,17 @@ async fn advance(
                 return Ok(());
             };
             let (chat, run) = pending_turn(db, &id, &current.turn_id)?;
+            let fallback = super::fallback::automatic(&pending)
+                .then(|| super::fallback::applied(&run))
+                .flatten();
+            // The provider ended this turn before the switch was accepted, and its
+            // environment is fenced: its input is no longer uncertain.
+            if fallback.is_some()
+                && let Some(mut saved) = RunCheckpoint::load_in(db, &id)?
+                && saved.retire_ended_turn()
+            {
+                saved.store_in(db, &id)?;
+            }
             if RunCheckpoint::antigravity_replay_refused_in(db, &run)?
                 || RunCheckpoint::wait_launch_claimed_in(db, &run)?
                 || RunCheckpoint::native_replay_refused_in(db, &id)?
@@ -460,13 +471,23 @@ async fn advance(
             }
             let target = Provider::parse(&pending.provider)?;
             let mut snapshot = run.clone();
-            snapshot["snapshot"]["agent"] =
-                selection(&run["snapshot"]["agent"], target, &pending.model);
+            let agent = &run["snapshot"]["agent"];
+            let (agent, message) = match &fallback {
+                Some(applied) => (
+                    super::fallback::selection(agent, &applied.to)?,
+                    serde_json::to_value(&applied.to)?,
+                ),
+                None => (
+                    selection(agent, target, &pending.model),
+                    json!({ "model": pending.model }),
+                ),
+            };
+            snapshot["snapshot"]["agent"] = agent;
             crate::coding_agent_configuration::freeze_message(
                 db,
                 &mut snapshot,
                 Some(&run),
-                &json!({ "model": pending.model }),
+                &message,
             )?;
             target
                 .adapter()
@@ -481,6 +502,10 @@ async fn advance(
                 ));
             }
             let run_id = text(&run, "chatId");
+            let same_provider = Provider::of_run(&run).is_ok_and(|provider| provider == target);
+            // Another model of the same coding agent resumes its session, which already
+            // holds the history.
+            let resumes = fallback.is_some() && same_provider && run["sessionId"].is_string();
             let mut checkpoint = RunCheckpoint::load_in(db, run_id)?.unwrap_or_default();
             checkpoint.retry_cause = Some(None);
             checkpoint.last_error = Some(None);
@@ -492,7 +517,7 @@ async fn advance(
                 recovery: true,
                 // continue_run builds the handoff for a provider change. A persisted
                 // same-provider request can keep its session and still needs history.
-                context: if Provider::of_run(&run).is_ok_and(|provider| provider != target) {
+                context: if !same_provider || resumes {
                     None
                 } else {
                     Some(handoff_context(db, run_id)?)
@@ -520,6 +545,11 @@ async fn advance(
                     account_id: Some(None),
                     account_name: Some(None),
                     retry: Some(None),
+                    boundary: fallback.map(|mut applied| {
+                        applied.active = true;
+                        applied.to.model = text(&snapshot["snapshot"]["agent"], "model").to_owned();
+                        json!({ super::fallback::BOUNDARY: applied })
+                    }),
                     ..Default::default()
                 },
             )?;

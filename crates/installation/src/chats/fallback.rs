@@ -1,0 +1,287 @@
+//! Automatic continuation of a turn on its agent's fallback model (ADR-0111).
+//!
+//! The switch itself is the one a person can ask for when a quota blocks a turn: it is
+//! accepted durably, fences the previous execution and relaunches the same turn.
+use super::{
+    coding_agent::RECEIPT_TTL_MS, engine_switch::EngineSwitch, is_compaction, planning,
+    turns::set_speed,
+};
+use crate::{
+    accounts::Unavailable,
+    config::now,
+    error::{Error, Result},
+    provider::Provider,
+    service::Service,
+    store::Db,
+    validation::text,
+    worker::checkpoint::RunCheckpoint,
+};
+use cairn_contracts::{AgentFallback, ChatFallback, ChatFallbackReason, EventKind};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+/// Where the run keeps its last automatic switch.
+pub(super) const BOUNDARY: &str = "codingAgentFallback";
+
+const REQUEST: &str = "fallback:";
+
+/// What moved a conversation, from acceptance until it leaves the fallback.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Applied {
+    pub(super) from: ChatFallback,
+    pub(super) to: AgentFallback,
+    /// Whether the turn was relaunched on the fallback.
+    pub(super) active: bool,
+}
+
+/// Why a turn may continue elsewhere.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Cause {
+    /// No account can take the turn, which waits.
+    Waiting,
+    /// The provider ended the turn because its account reached its limit.
+    Ended,
+}
+
+pub(crate) enum Outcome {
+    /// The turn has no fallback to continue on, or its own accounts can still run it.
+    Unchanged,
+    /// The switch is accepted. The current execution stops and the turn starts again.
+    Started,
+    /// The fallback cannot run now either, for the reason to show.
+    Unavailable(String),
+}
+
+#[derive(PartialEq)]
+struct Candidate {
+    turn_id: String,
+    from: AgentFallback,
+    to: AgentFallback,
+}
+
+pub(super) fn automatic(switch: &EngineSwitch) -> bool {
+    switch.request_id.starts_with(REQUEST)
+}
+
+/// The agent as it runs on `choice`, with the same access.
+pub(crate) fn selection(agent: &Value, choice: &AgentFallback) -> Result<Value> {
+    let mut agent = agent.clone();
+    agent["provider"] = serde_json::to_value(choice.provider)?;
+    agent["model"] = choice.model.as_str().into();
+    agent["reasoning"] = choice.reasoning.as_str().into();
+    set_speed(&mut agent, &choice.speed);
+    Ok(agent)
+}
+
+/// The fallback saved on this conversation's agent.
+fn configured_in(db: &Db<'_>, chat: &str) -> Result<Option<AgentFallback>> {
+    let Some(chat) = db.conversation(chat)? else {
+        return Ok(None);
+    };
+    if chat.lifecycle != cairn_contracts::ConversationLifecycle::Active
+        || chat.cancelled_by_deletion
+    {
+        return Ok(None);
+    }
+    Ok(db
+        .kv_as::<AgentFallback>(&format!("agent-fallback:{}", chat.agent_id))?
+        .filter(|fallback| fallback.provider.is_some()))
+}
+
+pub(crate) async fn configured(s: &Service, chat: &str) -> Result<bool> {
+    let chat = chat.to_owned();
+    s.store
+        .read(move |db| Ok(configured_in(db, &chat)?.is_some()))
+        .await
+}
+
+/// The turn and the models it would leave and join, when nothing forbids running its
+/// message again on another one.
+fn candidate(db: &Db<'_>, id: &str, cause: Cause) -> Result<Option<Candidate>> {
+    let Some(to) = configured_in(db, id)? else {
+        return Ok(None);
+    };
+    let Some(target) = to.provider.map(Provider::from) else {
+        return Ok(None);
+    };
+    let Some(run) = db.run(id)? else {
+        return Ok(None);
+    };
+    let Some(turn_id) = run["chatExecution"]["messageId"]
+        .as_str()
+        .filter(|turn| !turn.is_empty())
+        .map(str::to_owned)
+    else {
+        return Ok(None);
+    };
+    if !matches!(text(&run, "status"), "queued" | "running")
+        || !run["cancelRequestedAt"].is_null()
+        || is_compaction(&run)
+        || super::turn_returned(db, id)?
+        || crate::environment_expiration::pending(db, id)?
+        || super::coding_agent::pending_for_run(db, id)?
+        // One automatic switch per turn: a person who left the fallback meanwhile decided.
+        || db.engine_switch_receipt(id, &format!("{REQUEST}{turn_id}"))?.is_some()
+    {
+        return Ok(None);
+    }
+    if let Some(saved) = RunCheckpoint::load_in(db, id)? {
+        let ended = cause == Cause::Ended && saved.ended_by_provider();
+        if saved.antigravity_replay_refused(Some(&turn_id))
+            || saved.stop_refuses_antigravity_replay(&turn_id)
+            || saved.wait_launch_claimed(&run)
+            || (saved.native_replay_refused() && !ended)
+        {
+            return Ok(None);
+        }
+    }
+    let agent = &run["snapshot"]["agent"];
+    let source = Provider::of_run(&run)?;
+    let from = AgentFallback {
+        provider: Some(source.into()),
+        model: text(agent, "model").into(),
+        reasoning: text(agent, "reasoning").into(),
+        speed: text(agent, "speed").into(),
+    };
+    // With one coding agent, only two named models are certain to differ.
+    if source == target && (from.model.is_empty() || to.model.is_empty() || from.model == to.model)
+    {
+        return Ok(None);
+    }
+    if planning(&run) && !target.adapter().plan_turns() {
+        return Ok(None);
+    }
+    let replacement = selection(agent, &to)?;
+    let live = db.agent_snapshot(text(agent, "id"))?;
+    if target.adapter().validate_agent(&replacement).is_err()
+        || !live.is_some_and(|live| crate::service::covers(&live, &replacement))
+    {
+        return Ok(None);
+    }
+    Ok(Some(Candidate { turn_id, from, to }))
+}
+
+/// Moves the current turn of `id` to its agent's fallback when no account can run its model.
+/// Full slots, unknown usage and momentary refusals never move it.
+pub(crate) async fn start(s: &Service, id: &str, cause: Cause) -> Result<Outcome> {
+    let key = id.to_owned();
+    let Some(selected) = s.store.read(move |db| candidate(db, &key, cause)).await? else {
+        return Ok(Outcome::Unchanged);
+    };
+    let Some(unavailable) = unavailable(s, &selected.from).await? else {
+        return Ok(Outcome::Unchanged);
+    };
+    let provider = target(&selected.to)?;
+    if let Some(second) = self::unavailable(s, &selected.to).await? {
+        return Ok(Outcome::Unavailable(format!(
+            "The fallback, {}, is not available either: {}.",
+            provider.label(),
+            second.explanation(),
+        )));
+    }
+    let source = target(&selected.from)?;
+    let applied = Applied {
+        from: ChatFallback {
+            provider: source.into(),
+            model: selected.from.model.clone(),
+            reasoning: selected.from.reasoning.clone(),
+            speed: selected.from.speed.clone(),
+            reason: match unavailable {
+                Unavailable::Usage => ChatFallbackReason::Usage,
+                Unavailable::Account => ChatFallbackReason::Account,
+                Unavailable::Model => ChatFallbackReason::Model,
+            },
+            at: now(),
+        },
+        to: selected.to.clone(),
+        active: false,
+    };
+    let message = format!(
+        "{}: {}. Switching to the agent's fallback, {}.",
+        source.label(),
+        unavailable.explanation(),
+        provider.label(),
+    );
+    let chat_id = id.to_owned();
+    // As for a person's switch: hold the execution's token until the choice is durable.
+    let active = s.worker.active.lock().await;
+    let started = s
+        .store
+        .transaction(move |db| {
+            if candidate(db, &chat_id, cause)?.as_ref() != Some(&selected) {
+                return Ok(false);
+            }
+            db.save_engine_switch(&EngineSwitch {
+                chat_id: chat_id.clone(),
+                request_id: format!("{REQUEST}{}", selected.turn_id),
+                turn_id: selected.turn_id.clone(),
+                provider: provider.as_str().to_owned(),
+                model: selected.to.model.clone(),
+                pending: true,
+                error: None,
+                retry_at: None,
+                receipt_expires_at: now() + RECEIPT_TTL_MS,
+                current_expires_at: None,
+            })?;
+            db.change_run(
+                &chat_id,
+                crate::runs::RunChanges {
+                    cancel_requested_at: Some(Some(now())),
+                    boundary: Some(json!({ BOUNDARY: applied })),
+                    ..Default::default()
+                },
+            )?;
+            db.event(&chat_id, &EventKind::Status, &message, None)?;
+            Ok(true)
+        })
+        .await?;
+    if !started {
+        return Ok(Outcome::Unchanged);
+    }
+    if let Some(cancel) = active.get(id) {
+        cancel.cancel();
+    }
+    drop(active);
+    s.worker.notify();
+    Ok(Outcome::Started)
+}
+
+fn target(choice: &AgentFallback) -> Result<Provider> {
+    choice
+        .provider
+        .map(Provider::from)
+        .ok_or_else(|| Error::bad("Choose a coding agent for the fallback."))
+}
+
+async fn unavailable(s: &Service, choice: &AgentFallback) -> Result<Option<Unavailable>> {
+    s.accounts
+        .unavailable(s, target(choice)?, &choice.model)
+        .await
+}
+
+pub(super) fn applied(run: &Value) -> Option<Applied> {
+    serde_json::from_value(run[BOUNDARY].clone()).ok()
+}
+
+/// Whether `agent` still runs on the fallback `applied` moved the conversation to.
+fn stays(applied: &Applied, agent: &Value) -> bool {
+    let provider = Provider::of_agent(agent).ok().map(Into::into);
+    provider == applied.to.provider
+        && (provider != Some(applied.from.provider) || text(agent, "model") == applied.to.model)
+}
+
+/// The boundary of the next turn: the conversation forgets the fallback once it leaves it.
+pub(super) fn carried(run: &Value, next: &Value) -> Value {
+    applied(run)
+        .filter(|applied| applied.active && stays(applied, next))
+        .and_then(|applied| serde_json::to_value(applied).ok())
+        .unwrap_or(Value::Null)
+}
+
+/// The model to go back to, while the conversation runs on its agent's fallback.
+pub(super) fn view(run: &Value) -> Option<ChatFallback> {
+    applied(run)
+        .filter(|applied| applied.active && stays(applied, &run["snapshot"]["agent"]))
+        .map(|applied| applied.from)
+}

@@ -119,6 +119,7 @@ for current behavior.
 | 0108 | [Run native nodes on Windows, as administrator only](0108-native-windows-nodes.md) |
 | 0109 | [Manage agents from installation conversations](0109-installation-agent-management.md) |
 | 0110 | [Keep the latest events of a source to try rules](0110-recent-events-to-try-rules.md) |
+| 0111 | [Continue on an agent's fallback model](0111-fallback-model-of-an-agent.md) |
 
 ## Renumbered collisions
 

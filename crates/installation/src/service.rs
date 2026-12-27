@@ -351,6 +351,8 @@ impl Service {
                 return Err(Error::forbidden("An agent cannot increase follow-up autonomy."));
             }
             agent.settings.followup_mode = mode.map(str::to_owned);
+            keep_fallback(&mut agent.settings, current.as_ref());
+            validate_fallback(&agent)?;
 
             let previous = current.as_ref().and_then(|profile| profile.settings.access.agent_administration);
             let requested = agent.settings.access.agent_administration.or(previous).filter(|enabled| *enabled);
@@ -489,7 +491,8 @@ impl Service {
         input.settings.followup_mode = input
             .settings
             .followup_mode
-            .or(agent.settings.followup_mode);
+            .or(agent.settings.followup_mode.clone());
+        keep_fallback(&mut input.settings, Some(&agent));
         input.settings.access.agent_administration = input
             .settings
             .access
@@ -498,6 +501,7 @@ impl Service {
             .filter(|enabled| *enabled);
         agent.settings = input.settings;
         validate_profile(&agent)?;
+        validate_fallback(&agent)?;
         self.require_access_targets(&agent.settings.access).await?;
         let validation_agent = agent.clone();
         self.store
@@ -905,6 +909,50 @@ fn validate_profile(agent: &cairn_contracts::Agent) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Omission keeps the saved fallback, unless the new settings can no longer use it: an
+/// editor that does not know the field could not repair it.
+fn keep_fallback(
+    settings: &mut cairn_contracts::AgentSettings,
+    current: Option<&cairn_contracts::Agent>,
+) {
+    let Some(requested) = settings.fallback.take() else {
+        settings.fallback = current
+            .and_then(|agent| agent.settings.fallback.clone())
+            .filter(|saved| check_fallback(settings, saved).is_ok());
+        return;
+    };
+    settings.fallback = requested.provider.is_some().then_some(requested);
+}
+
+fn check_fallback(
+    settings: &cairn_contracts::AgentSettings,
+    fallback: &cairn_contracts::AgentFallback,
+) -> Result<()> {
+    let mut candidate = settings.clone();
+    candidate.fallback = Some(fallback.clone());
+    candidate.validate().map_err(Error::bad)?;
+    let Some(provider) = fallback.provider else {
+        return Ok(());
+    };
+    crate::models::validate_speed(&fallback.speed)?;
+    if provider != cairn_contracts::AgentProvider::Codex && !fallback.speed.is_empty() {
+        return Err(Error::bad(
+            "Speed applies only to Codex. Remove it from the fallback model.",
+        ));
+    }
+    let agent = crate::chats::fallback::selection(&serde_json::to_value(settings)?, fallback)?;
+    crate::provider::Provider::from(provider)
+        .adapter()
+        .validate_agent(&agent)
+}
+
+fn validate_fallback(agent: &cairn_contracts::Agent) -> Result<()> {
+    match &agent.settings.fallback {
+        Some(fallback) => check_fallback(&agent.settings, fallback),
+        None => Ok(()),
+    }
 }
 
 pub fn policy(agent: &Value) -> Value {

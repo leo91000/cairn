@@ -26,6 +26,14 @@ When no account can take a run, it stays queued with a visible reason. Runs reco
 
 If a run hits a subscription usage limit and its session was saved, the worker releases the exhausted account and resumes the same conversation on the next available account. This works for both coding agents: a Claude Code session belongs to its run, not its account. The resumption keeps the working directories, changes, agent policy, MCP scope and original timeout, and tells the resumed agent to verify external effects before repeating an action. It cannot guarantee that a model never repeats a side effect. Ordinary command failures, authentication errors and temporary HTTP throttling do not trigger account switching. Once every account is exhausted, the run waits for capacity within its original timeout, stays cancellable and retains its project lock. After a worker restart, active runs resume on a freshly selected account with their retained conversation; see [restart recovery](RESTART-RECOVERY.md).
 
+## Fallback model
+
+An agent can name a second coding agent and model in its **Model** settings. A turn continues on it when no account can run the first one: their usage limit is reached, none is signed in and active, or none offers the model. The turn moves before it starts, or partway through when its usage runs out. It keeps its conversation, files and access, starts a new native session with the visible history, and moves at most once. A busy account, unknown usage or a passing refusal does not move it.
+
+The conversation stays on the fallback until someone chooses another model, and `fallback` on the conversation names the first model and the reason (`usage`, `account` or `model`). New conversations start on the first model, and an account to reconnect stays marked in Connections. When the fallback cannot run either, the turn waits for the first model and gives both reasons.
+
+`fallback` is part of the agent settings in HTTP, public MCP and `cairn_installation`. Leave it out to keep the saved one; send `{"provider": null}` to remove it. Two models of the same coding agent must both be named. See [the decision and the turns that still wait](adr/0111-fallback-model-of-an-agent.md).
+
 ## Credentials
 
 Only the manager holds refresh credentials. A run reaches its account through a private, run-scoped Unix socket (relayed over vsock into microVMs) that serves access-only credentials, one JSON line per request. Concurrent refreshes of one account share one rotation, and credentials are saved before the account lock is released. Runs cannot write credentials back. Account metadata and usage APIs never return tokens, and account tokens are redacted from run output.

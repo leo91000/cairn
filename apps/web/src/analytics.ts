@@ -67,6 +67,7 @@ export type AnalyticsEventName
     | 'conversation_first_response_received'
     | 'conversation_run_finished'
     | 'conversation_composer_expanded'
+    | 'conversation_fallback_left'
     | 'conversation_panel_opened'
     | 'conversation_drawer_opened'
     | 'workspace_sidebar_toggled'

@@ -423,6 +423,14 @@ internal fun AgentIssues(issues: List<AgentIssue>, open: (AgentSection) -> Unit)
         }
 }
 
+/** The second model in few words; one coding agent on both sides is told by its model. */
+internal fun fallbackSummary(agent: Agent): String? {
+    val fallback = agent.chosenFallback ?: return null
+    val provider = fallback.provider ?: return null
+    val name = if (provider == agent.provider) fallback.model else providerLabel(provider)
+    return name.ifBlank { null }?.let { "puis $it" }
+}
+
 @Composable
 private fun AgentSettings(
     draft: AgentDraft,
@@ -459,6 +467,7 @@ private fun AgentSettings(
                     agent.model.ifBlank { "modèle par défaut" },
                     effortLabel(agent.reasoning).lowercase(),
                     speedNote(agent.speed, agent.model, codexModels),
+                    fallbackSummary(agent),
                 )
                 .joinToString(" · "),
             error = AgentSection.Engine in errors,

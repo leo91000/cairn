@@ -106,6 +106,28 @@ impl Default for AccessPolicy {
     }
 }
 
+/// The second choice of an agent: a coding agent with its own model and settings.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AgentFallback {
+    /// Null when the agent has no fallback.
+    #[schemars(
+        with = "Option<String>",
+        pattern("^(codex|claude|opencode|antigravity)$")
+    )]
+    pub provider: Option<AgentProvider>,
+    /// Empty for the coding agent's own default.
+    #[serde(default)]
+    #[schemars(length(max = 100))]
+    pub model: String,
+    #[serde(default)]
+    #[schemars(length(max = 40), pattern("^(?:[a-z][a-z0-9_-]*)?$"))]
+    pub reasoning: String,
+    #[serde(default)]
+    #[schemars(length(max = 40), pattern("^(?:[a-z][a-z0-9_-]*)?$"))]
+    pub speed: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AgentSettings {
@@ -138,6 +160,12 @@ pub struct AgentSettings {
     #[schemars(with = "String", pattern("^(autonomous|ask|disabled)$"))]
     #[ts(optional, type = "\"autonomous\" | \"ask\" | \"disabled\"")]
     pub followup_mode: Option<String>,
+    /// The model this agent continues on when its accounts cannot run a turn.
+    /// Omit on replacement to keep the previous choice while it stays usable; a null provider
+    /// removes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub fallback: Option<AgentFallback>,
     pub access: AccessPolicy,
     #[schemars(with = "Vec<Uuid>", length(max = 100))]
     pub exclusive_nodes: Vec<String>,
@@ -180,6 +208,30 @@ impl AgentSettings {
         ] {
             if !valid_effort_or_speed(value) {
                 return Err(message);
+            }
+        }
+        if let Some(fallback) = &self.fallback
+            && let Some(provider) = fallback.provider
+        {
+            if fallback.model.chars().count() > 100 {
+                return Err("Agent text exceeds its maximum length.");
+            }
+            if !valid_effort_or_speed(&fallback.reasoning) {
+                return Err("Enter a valid reasoning effort for the fallback model.");
+            }
+            if !valid_effort_or_speed(&fallback.speed) {
+                return Err("Enter a valid speed for the fallback model.");
+            }
+            // The first model's accounts decide when to leave it: an unnamed model could
+            // be the fallback itself.
+            if provider == self.provider
+                && (self.model.is_empty()
+                    || fallback.model.is_empty()
+                    || self.model == fallback.model)
+            {
+                return Err(
+                    "Name two different models to use the same coding agent as a fallback.",
+                );
             }
         }
         if !matches!(

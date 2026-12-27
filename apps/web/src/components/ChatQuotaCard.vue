@@ -52,6 +52,9 @@ const guidance = computed(() => {
           <p v-if="guidance" class="mt-1! mb-0! text-xs text-muted">
             {{ guidance }}
           </p>
+          <p v-if="quota.fallback && !switching" class="mt-1! mb-0! text-xs text-muted">
+            {{ quota.fallback }}
+          </p>
           <p v-if="quota.reset && !switching" class="mt-1! mb-0! text-xs text-muted">
             Reset announced: {{ quota.reset }}
           </p>

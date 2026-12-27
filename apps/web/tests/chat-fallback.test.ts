@@ -1,0 +1,63 @@
+import type { ChatFallback } from '../../../packages/contracts/generated/typescript/ChatFallback'
+import type { CodingAgentModel } from '../../../packages/contracts/models'
+import { describe, expect, it } from 'vitest'
+import { chatFallbackNotice, firstModelSelection, returnsToFirstModel } from '../src/chat-fallback'
+
+function from(change: Partial<ChatFallback> = {}): ChatFallback {
+  return {
+    provider: 'codex',
+    model: 'gpt-6-sol',
+    reasoning: 'high',
+    speed: '',
+    reason: 'usage',
+    at: 1,
+    ...change,
+  }
+}
+
+const models = [
+  { model: 'gpt-6-sol', displayName: 'GPT-6 Sol' },
+  { model: 'gpt-6-luna', displayName: 'GPT-6 Luna' },
+] as CodingAgentModel[]
+const claude = { provider: 'claude', model: 'opus' } as const
+const luna = { provider: 'codex', model: 'gpt-6-luna' } as const
+
+describe('a conversation on its agent’s fallback', () => {
+  it('names the coding agent at work and why the first one stopped', () => {
+    expect(chatFallbackNotice(from(), claude, models)).toEqual({
+      title: 'Continuing on Claude Code',
+      reason: 'Codex reached its usage limit.',
+      first: 'Codex',
+    })
+    expect(chatFallbackNotice(from({ reason: 'account' }), claude, models).reason).toBe('No Codex account is signed in and active.')
+    expect(chatFallbackNotice(from({ reason: 'model' }), claude, models).reason).toBe('No Codex account offers GPT-6 Sol.')
+    expect(chatFallbackNotice(from({ reason: 'model', model: '' }), claude).reason).toBe('No Codex account offers its model.')
+  })
+
+  it('tells two models of one coding agent apart by name', () => {
+    expect(chatFallbackNotice(from(), luna, models)).toEqual({
+      title: 'Continuing on GPT-6 Luna',
+      reason: 'GPT-6 Sol reached its usage limit.',
+      first: 'GPT-6 Sol',
+    })
+  })
+
+  it('selects the first model as it ran', () => {
+    expect(firstModelSelection(from())).toEqual({
+      provider: 'codex',
+      model: 'gpt-6-sol',
+      reasoning: 'high',
+      speed: 'standard',
+    })
+    expect(firstModelSelection(from({ speed: 'fast' })).speed).toBe('fast')
+    expect(firstModelSelection(from({ provider: 'claude', model: 'opus' })).speed).toBe('')
+  })
+
+  it('knows when the next message already goes back', () => {
+    expect(returnsToFirstModel(from(), claude, { provider: 'claude', model: '' })).toBe(false)
+    expect(returnsToFirstModel(from(), claude, { provider: 'codex', model: 'gpt-6-sol' })).toBe(true)
+    expect(returnsToFirstModel(from(), claude, luna)).toBe(false)
+    expect(returnsToFirstModel(from(), luna, { provider: 'codex', model: '' })).toBe(false)
+    expect(returnsToFirstModel(from(), luna, { provider: 'codex', model: 'gpt-6-sol' })).toBe(true)
+  })
+})

@@ -560,6 +560,11 @@ fn advance(db: &Db<'_>, chat: &str, at: i64) -> Result<Option<Advanced>> {
                 watch.failed = None;
                 watch.error = None;
             }
+            // Stopped to start again on another coding agent: the same turn goes on.
+            "status" if payload[crate::chats::continuation::SWITCHED_TURN].is_string() => {
+                watch.failed = None;
+                watch.error = None;
+            }
             "turn.failed" if watch.open && payload["afterStop"] != true => {
                 watch.failed = Some(id);
                 watch.error =
@@ -601,7 +606,9 @@ fn advance(db: &Db<'_>, chat: &str, at: i64) -> Result<Option<Advanced>> {
     // succeeded still reports its turn's end.
     let state = db.run(chat)?.unwrap_or(Json::Null);
     let status = RunStatus::of(&state);
-    let working = status.is_some_and(RunStatus::is_active) || state["recoveryPending"] == true;
+    let working = status.is_some_and(RunStatus::is_active)
+        || state["recoveryPending"] == true
+        || crate::chats::coding_agent::pending_for_run(db, chat)?;
     if complete && watch.open && !working {
         let outcome = match status {
             Some(RunStatus::Cancelled) => Some("cancelled"),

@@ -1594,6 +1594,16 @@ impl Execution<'_> {
         if saved.confirmed_codex_quota() {
             return Err(Error::conflict(saved.last_error()));
         }
+        // Without a session, or in a live environment, an exhausted account ends the turn.
+        if self.may_switch_account(&exit)
+            && !saved.wait_launch_claimed(self.run)
+            && (session.is_none() || has_live_environment(&saved, self.retained, &workspace.env))
+            && self.fall_back().await?
+        {
+            self.finish(workspace, &exit, &saved, session.is_some())
+                .await?;
+            return Ok(Attempt::Finished);
+        }
         if let Some(session) = session.as_ref()
             && self.may_switch_account(&exit)
         {

@@ -10,6 +10,8 @@ data class AgentSettings(
     val description: String = "",
     val exclusiveNodes: List<String>,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val fallback: AgentFallback? = null,
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val followupMode: String? = null,
     val instructions: String = "",
     val model: String = "",

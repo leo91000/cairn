@@ -793,6 +793,42 @@ abstract class AgentPageCases {
     }
 
     @Test
+    fun aFallbackModelIsChosenAndRemoved() {
+        fun fallback(fixture: Fixture) =
+            fixture.saved.last().second["settings"]!!.jsonObject["fallback"]!!.jsonObject
+
+        journey(release.id) { fixture ->
+            open(AgentSection.Engine)
+            val switch = hasContentDescription("Modèle de secours") and isToggleable()
+            compose.onNodeWithTag("fallback-model-picker").assertDoesNotExist()
+            compose.onNode(switch).performScrollTo().assertIsOff().performClick().assertIsOn()
+            // Another coding agent is proposed: the first one's limits do not reach it.
+            compose
+                .onNodeWithTag("fallback-model-picker")
+                .assertContentDescriptionContains("Claude Code", substring = true)
+            back()
+            compose.onNodeWithTag("agent-section-Engine").performScrollTo()
+            waitForText("puis Claude Code", substring = true)
+            compose.onNodeWithText("Enregistrer").performClick()
+            confirmReview()
+            compose.waitUntil(15000) { fixture.saved.size == 1 }
+            assertEquals("claude", fallback(fixture)["provider"]!!.jsonPrimitive.content)
+
+            compose.waitUntil(15000) {
+                compose.onAllNodesWithText("Enregistrer").fetchSemanticsNodes().isEmpty()
+            }
+            open(AgentSection.Engine)
+            compose.onNode(switch).performScrollTo().assertIsOn().performClick().assertIsOff()
+            compose.onNodeWithTag("fallback-model-picker").assertDoesNotExist()
+            back()
+            compose.onNodeWithText("Enregistrer").performClick()
+            confirmReview()
+            compose.waitUntil(15000) { fixture.saved.size == 2 }
+            assertEquals(JsonNull, fallback(fixture)["provider"])
+        }
+    }
+
+    @Test
     fun aNewAgentCannotKeepAnUnavailableCodingAgent() {
         journey("", prepare = { it.modelConnections["codex"] = false }) { fixture ->
             open(AgentSection.Identity)

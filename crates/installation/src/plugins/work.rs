@@ -741,6 +741,8 @@ fn turn(db: &Db<'_>, connection: &Connection, delivery: &Delivery) -> Result<Tur
     let Some(run) = db.run(&run_id)? else {
         return Ok(Turn::Waiting);
     };
+    // The stopped turn starts again on another coding agent.
+    let switching = crate::chats::coding_agent::pending_for_run(db, &run_id)?;
     let mut pending_wakeup = None;
     if let Some(wakeup) = chat["wakeup"]["id"].as_str()
         && let Some(conversation) = db.conversation(&delivery.chat_id)?
@@ -765,18 +767,21 @@ fn turn(db: &Db<'_>, connection: &Connection, delivery: &Delivery) -> Result<Tur
         }
         // Queued requests can fail before their message reaches the agent.
         return Ok(match run["status"].as_str() {
-            Some("failed" | "interrupted") => Turn::Stopped { failed: true },
-            Some("cancelled") => Turn::Stopped { failed: false },
+            Some("failed" | "interrupted") if !switching => Turn::Stopped { failed: true },
+            Some("cancelled") if !switching => Turn::Stopped { failed: false },
             _ => Turn::Waiting,
         });
     };
     // A stopped attempt does not end this delivery if the matching wakeup is pending
     // or actually launched. A later unrelated turn cannot suppress an ordinary Stop.
     let mut statement = db.0.prepare_cached(
-        "SELECT e.id, CASE WHEN e.type<>'status' THEN e.type WHEN e.text='cancelled' THEN 'cancelled' ELSE 'stopped' END,
+        "SELECT e.id, CASE WHEN e.type<>'status' THEN e.type
+                WHEN json_type(e.payload,'$.switchedTurnId') IS 'text' THEN 'retry.scheduled'
+                WHEN e.text='cancelled' THEN 'cancelled' ELSE 'stopped' END,
             CASE WHEN e.type='chat.wakeup' THEN json_extract(e.payload,'$.id') END,
             CASE WHEN e.type='chat.wakeup' THEN json_extract(e.payload,'$.messageId') END,
-            CASE WHEN e.type='status' AND e.text='cancelled' THEN stopped_turn_events.turn_id END,
+            CASE WHEN e.type='status' AND e.text='cancelled'
+                AND json_type(e.payload,'$.switchedTurnId') IS NOT 'text' THEN stopped_turn_events.turn_id END,
             CASE WHEN e.type='chat.user' THEN json_extract(e.payload,'$.turnMessageId') END
          FROM events e LEFT JOIN stopped_turn_events ON stopped_turn_events.event_id=e.id
          WHERE e.chat_id=?1 AND e.id>?2
@@ -854,8 +859,9 @@ fn turn(db: &Db<'_>, connection: &Connection, delivery: &Delivery) -> Result<Tur
     // message.
     let current = run["chatExecution"]["messageId"] == message.as_str();
     let pending_resume = current && pending_wakeup.is_some();
-    let active =
-        crate::run_status::RunStatus::of(&run).is_some_and(crate::run_status::RunStatus::is_active);
+    let active = switching
+        || crate::run_status::RunStatus::of(&run)
+            .is_some_and(crate::run_status::RunStatus::is_active);
     // Waiting for an account can last hours: once it lasts, the failure answers the person
     // meanwhile. A quick switch to another account, recovery and capacity waits continue the
     // message; a wait for the person to reconnect an account answers at once. These are the
@@ -872,8 +878,9 @@ fn turn(db: &Db<'_>, connection: &Connection, delivery: &Delivery) -> Result<Tur
     } else {
         None
     };
-    let waiting_for_account = !run["accountRequired"].is_null()
-        || (account_wait && since.is_some_and(|since| now() - since >= ACCOUNT_WAIT_REPLY_MS));
+    let waiting_for_account = !switching
+        && (!run["accountRequired"].is_null()
+            || (account_wait && since.is_some_and(|since| now() - since >= ACCOUNT_WAIT_REPLY_MS)));
     let turn_end = |kind: &str| matches!(kind, "turn.completed" | "turn.failed");
     let stopped = |kind: &str| match kind {
         "cancelled" => Some("cancelled"),
@@ -943,8 +950,8 @@ fn turn(db: &Db<'_>, connection: &Connection, delivery: &Delivery) -> Result<Tur
         return Ok(Turn::Waiting);
     }
     match run["status"].as_str() {
-        Some("failed" | "interrupted") => Ok(Turn::Stopped { failed: true }),
-        Some("cancelled") => Ok(Turn::Stopped { failed: false }),
+        Some("failed" | "interrupted") if !switching => Ok(Turn::Stopped { failed: true }),
+        Some("cancelled") if !switching => Ok(Turn::Stopped { failed: false }),
         _ => Ok(Turn::Working {
             delivered: resumed_at,
             run: run_id,

@@ -11,6 +11,7 @@ import {
   expectSingleScroll,
   grantFullAccess,
   openAgentSection,
+  saveAgent,
   signIn,
   test,
   useRelayForHttpMocks,
@@ -286,6 +287,77 @@ test('the quota card continues the pending request with Codex once, preserving f
   await page.reload()
   await expect(codexPicker).toBeVisible()
   await expect(card).toHaveCount(0)
+})
+
+test('an agent’s fallback takes over an exhausted model, and the conversation can go back', async ({ page, workspace }, testInfo) => {
+  test.setTimeout(120000)
+  await connectClaude(workspace, 'Exhausted first model', 'fixture-code:switch-running@example.test')
+  await seedCodexAccount(workspace, 'Fallback account', limits(10, 20))
+  await workspace.api('/api/accounts/refresh', 'POST')
+  const agent = workspace.service.agent({ name: 'Two models', provider: 'claude' })
+
+  await signIn(page, `/agents/${agent.id}`)
+  await openAgentSection(page, 'Model')
+  const section = page.getByRole('region', { name: 'Model', exact: true })
+  const toggle = section.getByRole('switch', { name: 'Fallback model', exact: true })
+  const picker = section.getByRole('button', { name: /^Fallback agent, model, reasoning and speed/ })
+  await expect(toggle).not.toBeChecked()
+  await expect(picker).toHaveCount(0)
+  await expectHelp(section, 'Fallback model', 'New conversations start on the first model.')
+  await toggle.click()
+  await expect(picker).toHaveAccessibleName(/: Codex/)
+  await expect(picker).toBeEnabled()
+  for (const [width, theme] of [[1440, 'light'], [390, 'dark']] as const) {
+    await page.setViewportSize({ width, height: 900 })
+    await page.emulateMedia({ colorScheme: theme })
+    await picker.scrollIntoViewIfNeeded()
+    await expectSingleScroll(page)
+    await page.screenshot({ path: testInfo.outputPath(`fallback-setting-${width}-${theme}.png`), animations: 'disabled' })
+  }
+
+  await saveAgent(page)
+  expect((await workspace.api(`/api/agents/${agent.id}`)).fallback).toMatchObject({ provider: 'codex' })
+
+  const chat = await workspace.api('/api/chats', 'POST', { agentId: agent.id })
+  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: crypto.randomUUID(), text: 'Inspect the workspace. fixture:spend-limit' })
+  const provider = async () => {
+    const { execution } = await workspace.api(`/api/chats/${chat.id}`)
+    return execution?.status === 'succeeded' && execution.snapshot.agent.provider
+  }
+
+  await expect.poll(provider, { timeout: 30000 }).toBe('codex')
+
+  await page.goto(workspacePath(`/chats/${chat.id}`))
+  const notice = page.getByTestId('chat-fallback')
+  await expect(notice.getByText('Continuing on Codex', { exact: true })).toBeVisible()
+  await expect(notice.getByRole('status')).toHaveText('Claude Code reached its usage limit.')
+  await expect(page.getByRole('status', { name: 'Coding agent quota reached' })).toHaveCount(0)
+  for (const [width, theme] of [[1440, 'light'], [390, 'dark']] as const) {
+    await page.setViewportSize({ width, height: 900 })
+    await page.emulateMedia({ colorScheme: theme })
+    await expectSingleScroll(page)
+    await page.screenshot({ path: testInfo.outputPath(`fallback-chat-${width}-${theme}.png`), animations: 'disabled' })
+  }
+
+  await notice.getByRole('button', { name: 'Return to Claude Code', exact: true }).click()
+  await expect(notice.getByRole('status')).toHaveText('Your next message returns to Claude Code.')
+  await expect(notice.getByRole('button')).toHaveCount(0)
+  const composer = page.getByRole('textbox', { name: 'Message', exact: true })
+  await expect(composer).toBeFocused()
+  await composer.fill('Go on with the first model.')
+  await page.getByRole('button', { name: 'Send', exact: true }).click()
+  await expect.poll(() => workspace.service.store.chatMessages(chat.id)
+    .find((message: { text: string }) => message.text === 'Go on with the first model.')
+    ?.provider, { timeout: 15000 }).toBe('claude')
+
+  // Removing the fallback is said to the server, which keeps one that is only left out.
+  await page.goto(workspacePath(`/agents/${agent.id}`))
+  await openAgentSection(page, 'Model')
+  await expect(toggle).toBeChecked()
+  await toggle.click()
+  await expect(picker).toHaveCount(0)
+  await saveAgent(page)
+  expect((await workspace.api(`/api/agents/${agent.id}`)).fallback).toBeUndefined()
 })
 
 for (const state of ['queued', 'failed'] as const) {

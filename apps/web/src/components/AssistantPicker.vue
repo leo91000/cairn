@@ -64,6 +64,8 @@ const props = withDefaults(defineProps<{
   disabled?: boolean
   switching?: boolean
   variant?: 'pill' | 'field'
+  /** What the choice is for, when it is not the agent's first model. */
+  purpose?: 'fallback'
 }>(), {
   defaultModel: '',
   defaultReasoning: '',
@@ -604,7 +606,7 @@ onBeforeUnmount(() => removeEventListener('resize', place))
     :disabled="disabled"
     aria-haspopup="dialog"
     :aria-expanded="open"
-    :aria-label="`Agent, model, reasoning and speed: ${summary}`"
+    :aria-label="`${purpose === 'fallback' ? 'Fallback agent' : 'Agent'}, model, reasoning and speed: ${summary}`"
     :title="summary"
     @click="show"
   >
@@ -652,7 +654,7 @@ onBeforeUnmount(() => removeEventListener('resize', place))
               Agent &amp; model
             </h2>
             <p class="text-2xs text-muted">
-              {{ variant === 'pill' ? 'Applies to the next message' : 'Default for this agent’s runs' }}
+              {{ variant === 'pill' ? 'Applies to the next message' : purpose === 'fallback' ? 'Used when the first model is unavailable' : 'Default for this agent’s runs' }}
             </p>
           </div>
           <button

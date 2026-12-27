@@ -980,6 +980,52 @@ async fn installation_followups_preserve_legacy_edits_and_reject_increased_auton
 }
 
 #[tokio::test]
+async fn installation_agents_choose_keep_and_remove_a_fallback() {
+    let root = TempDir::new().unwrap();
+    let (s, client) = main_client(&root).await;
+    let saved = s
+        .agent_fixture(json!({ "name": "Monitor", "provider": "codex" }), None)
+        .await
+        .unwrap();
+    let id = &saved["id"];
+    let chosen = client
+        .call(
+            "replace_agent",
+            replacement(
+                &s,
+                json!({ "id": id, "agent": { "fallback": { "provider": "claude", "model": "opus" } } }),
+            )
+            .await,
+        )
+        .await;
+    assert_eq!(result(&chosen)["fallback"]["provider"], "claude");
+
+    let mut omitted = replacement(
+        &s,
+        json!({ "id": id, "agent": { "description": "Legacy edit" } }),
+    )
+    .await;
+    omitted["settings"]
+        .as_object_mut()
+        .unwrap()
+        .remove("fallback");
+    let kept = client.call("replace_agent", omitted).await;
+    assert_eq!(result(&kept)["fallback"]["model"], "opus");
+
+    let removed = client
+        .call(
+            "replace_agent",
+            replacement(
+                &s,
+                json!({ "id": id, "agent": { "fallback": { "provider": null } } }),
+            )
+            .await,
+        )
+        .await;
+    assert!(result(&removed)["fallback"].is_null(), "{removed}");
+}
+
+#[tokio::test]
 async fn agent_replacements_keep_explicit_settings_and_accept_new_engine_settings() {
     let root = TempDir::new().unwrap();
     let (s, client) = main_client(&root).await;

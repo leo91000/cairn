@@ -332,6 +332,35 @@ abstract class ChatProviderCases {
     }
 
     @Test
+    fun aConversationOnItsFallbackReturnsToTheFirstModel() {
+        val first =
+            build.cairn.contracts.ChatFallback(
+                at = 1,
+                provider = "codex",
+                model = "gpt-6-sol",
+                reasoning = "high",
+                speed = "",
+                reason = "usage",
+            )
+        withOpenCodeConversation(fallback = first) { sent, _, _, _ ->
+            compose.onNodeWithText("Suite sur OpenCode").assertIsDisplayed()
+            compose.onNodeWithText("Codex a atteint sa limite d’utilisation.").assertIsDisplayed()
+            compose.onNodeWithContentDescription("Revenir à Codex").performClick()
+            compose.onNodeWithText("Votre prochain message revient à Codex.").assertIsDisplayed()
+            compose.onNodeWithContentDescription("Revenir à Codex").assertDoesNotExist()
+            compose.onNode(hasSetTextAction()).assertIsFocused().performTextInput("Reprends")
+            clickSend(10000)
+            compose.waitUntil(10000) { sent.isNotEmpty() }
+            fun sent(key: String) = sent[0][key]?.jsonPrimitive?.content
+            assertEquals("codex", sent("provider"))
+            assertEquals("gpt-6-sol", sent("model"))
+            assertEquals("high", sent("reasoning"))
+            // Left empty, the speed would come from the fallback.
+            assertEquals("standard", sent("speed"))
+        }
+    }
+
+    @Test
     fun openCodePrivacyRefusalOffersRetrySettingsAndANewConversation() {
         withOpenCodeConversation("OpenCode Go requires Global regions for this model.") {
             _,
@@ -358,6 +387,7 @@ abstract class ChatProviderCases {
 
     private fun withOpenCodeConversation(
         error: String? = null,
+        fallback: build.cairn.contracts.ChatFallback? = null,
         exercise:
             (
                 List<JsonObject>,
@@ -399,6 +429,7 @@ abstract class ChatProviderCases {
                     id = "6cc6efab-10af-54c7-a91b-dcff664166a1",
                     title = "Contexte conservé",
                     execution = execution,
+                    fallback = fallback,
                     paused = error != null,
                 )
             server.dispatcher =

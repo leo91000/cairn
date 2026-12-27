@@ -2345,6 +2345,26 @@ impl Execution<'_> {
             && !exit.timed_out
     }
 
+    /// Moves a turn its exhausted account ended to the agent's fallback, when it has one
+    /// and no other account can run its model. The turn then stops here.
+    pub(super) async fn fall_back(&self) -> Result<bool> {
+        use crate::chats::fallback::{self, Cause, Outcome};
+        let s = self.s;
+        let Some(account) = self.account.as_ref() else {
+            return Ok(false);
+        };
+        if !fallback::configured(s, &self.id).await? {
+            return Ok(false);
+        }
+        let model = text(&self.run["snapshot"]["agent"], "model");
+        s.accounts.exhausted(s, &account.account_id, model).await?;
+        s.accounts.refresh(s, &account.account_id).await?;
+        Ok(matches!(
+            fallback::start(s, &self.id, Cause::Ended).await?,
+            Outcome::Started
+        ))
+    }
+
     /// Parks the exhausted account and waits for another one to continue the session.
     pub(super) async fn switch_account(&mut self, workspace: &Workspace) -> Result<()> {
         let s = self.s;
@@ -2444,6 +2464,13 @@ impl Execution<'_> {
                         if needs_slot {
                             s.worker.notify();
                         }
+                        // Accepting the switch cancels this execution.
+                        crate::chats::fallback::start(
+                            s,
+                            &self.id,
+                            crate::chats::fallback::Cause::Waiting,
+                        )
+                        .await?;
                     }
                     Err(error) => return Err(error),
                 }

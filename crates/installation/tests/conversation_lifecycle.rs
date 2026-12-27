@@ -17,6 +17,8 @@ use serde_json::{Value, json};
 use std::{collections::HashSet, sync::Arc};
 use tempfile::TempDir;
 
+mod fallback;
+
 const CHATS: &str = "/api/chats";
 
 struct App {

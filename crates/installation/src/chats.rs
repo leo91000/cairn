@@ -41,6 +41,7 @@ use std::collections::HashSet;
 pub use storage::{Conversation, Message, MessageAnswer};
 
 pub mod engine_switch;
+pub(crate) mod fallback;
 #[cfg(test)]
 pub(crate) mod list_measurements;
 #[cfg(test)]
@@ -335,6 +336,7 @@ fn conversation_view_with_run(
         scheduled_times: followups::times(db, &chat.id)?,
         followups: None,
         next_selection: None,
+        fallback: None,
         answers_held: None,
         turn_returned: run
             .map(|run| turn_returned(db, text(run, "chatId")))
@@ -609,6 +611,13 @@ fn detail_messages(db: &Db<'_>, id: &str, undelivered: bool) -> Result<Value> {
     let mut result = serde_json::to_value(conversation_view_with_run(db, chat, run.as_ref())?)?;
     if let Some(selection) = next_selection {
         result["nextSelection"] = serde_json::to_value(selection)?;
+    }
+    if let Some(fallback) = run
+        .as_ref()
+        .filter(|_| is_active(&result))
+        .and_then(fallback::view)
+    {
+        result["fallback"] = serde_json::to_value(fallback)?;
     }
     if !is_active(&result) {
         result["questions"] = json!([]);

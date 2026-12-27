@@ -39,6 +39,8 @@ internal data class ChatQuota(
     val refusalTitle: String? = null,
     val canResumeRefusal: Boolean = false,
     val requiresFollowUp: Boolean = false,
+    /** Why the agent's fallback did not take over either. */
+    val fallback: String? = null,
 )
 
 private const val FRESH_INPUT = " Send a new message to continue."
@@ -129,6 +131,7 @@ internal fun chatQuota(execution: ConversationExecution?, cards: List<TimelineCa
         refusalTitle,
         refusalTitle != null && execution.resumeAvailable,
         requiresFollowUp,
+        if (waiting) fallbackUnavailable(execution.accountWaitReason) else null,
     )
 }
 
@@ -206,6 +209,14 @@ internal fun ChatQuotaCard(
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
+                    if (switching == null)
+                        quota.fallback?.let {
+                            Text(
+                                it,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                     if (switching == null)
                         quota.reset?.let {
                             Text(

@@ -272,6 +272,27 @@ pub(crate) fn different_account() -> Error {
     Error::conflict("Sign-in belongs to a different account. Add it as a new account instead.")
 }
 
+/// Why a coding agent's accounts cannot run a model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Unavailable {
+    /// Every account that offers it reached its usage limit.
+    Usage,
+    /// No account is signed in and active.
+    Account,
+    /// No active account offers it.
+    Model,
+}
+
+impl Unavailable {
+    pub(crate) fn explanation(self) -> &'static str {
+        match self {
+            Self::Usage => "usage limit reached",
+            Self::Account => "no account signed in and active",
+            Self::Model => "no account offers this model",
+        }
+    }
+}
+
 /// Clears exhaustion once usage read after it shows the account recovered; otherwise that
 /// usage becomes what the next reading is compared with. Without any usage to compare, a
 /// coding agent that can run on unknown usage tries the account again after `fresh_for`.
@@ -341,6 +362,14 @@ fn schedulable(account: &Account, driver: &dyn Driver, model: &str) -> bool {
         && (current || !driver.requires_usage())
         && !blocked
         && has_capacity
+}
+
+/// Whether the account is known to have no usage left for `model`.
+fn limited(account: &Account, driver: &dyn Driver, model: &str) -> bool {
+    let usage = account.usage();
+    account.exhausted.is_some()
+        || fresh(account, driver) && usage.blocked(&driver.usage_model(&usage, model))
+        || capacity(account, driver, model).is_some_and(|remaining| remaining <= 0.)
 }
 
 fn running(leases: &[Lease], id: &str) -> usize {
@@ -679,6 +708,46 @@ impl Accounts {
             format!("Waiting for a {label} account with available usage.")
         };
         Ok(Error::conflict(message))
+    }
+
+    /// Why no account can run `model`, unless one can, or might once a slot frees or its
+    /// usage is known. Only a confirmed limit counts as reached.
+    pub(crate) async fn unavailable(
+        &self,
+        s: &Service,
+        provider: Provider,
+        model: &str,
+    ) -> Result<Option<Unavailable>> {
+        self.initialize(s).await?;
+        let driver = provider.driver();
+        if !driver.managed(s).await? {
+            return Ok(None);
+        }
+        let model = provider.run_model(model);
+        driver.warm(s, model).await?;
+        let accounts = self.of(s, provider).await?;
+        let mut active = false;
+        let mut compatible = false;
+        for account in accounts.iter().filter(|account| account.is_active()) {
+            active = true;
+            if !driver.supports(s, &account.id, model, "").await? {
+                continue;
+            }
+            compatible = true;
+            if !limited(account, driver, model) {
+                return Ok(None);
+            }
+        }
+        Ok(if compatible {
+            Some(Unavailable::Usage)
+        } else if !active {
+            Some(Unavailable::Account)
+        } else if provider == Provider::Antigravity {
+            // Model inventories come from each account kind and can be briefly unavailable.
+            None
+        } else {
+            Some(Unavailable::Model)
+        })
     }
 
     /// Whether runs of `provider` wait for the user to connect, reconnect or resume an account.

@@ -938,6 +938,66 @@ async fn cancelling_by_key_stops_the_turn_and_reports_its_end() {
 }
 
 #[tokio::test]
+async fn a_turn_that_moves_to_another_coding_agent_ends_once() {
+    use common::run_fixture::RunFixture;
+
+    let f = granted().await;
+    rule_on(&f, OWNER, plugin(&f), json!([start("start")]), limits()).await;
+    let ended = remember_hook(&f, "ended", "outcome", "outcome", "outcome").await;
+    let chat = start_alice_chat(&f, "first").await;
+    let run = launched(&f, &chat).await;
+    let message = first_message(&f, &chat).await;
+    fixture::running_conversation(&f.s, &chat).await;
+    event(&f, &run, "turn.started", "", None).await;
+    engine::tick(&f.s).await.unwrap();
+
+    let switch = async |pending: bool| {
+        let switch = cairn_installation::chats::engine_switch::EngineSwitch {
+            chat_id: chat.clone(),
+            request_id: "fallback:fixture".into(),
+            turn_id: message.clone(),
+            provider: "claude".into(),
+            model: String::new(),
+            pending,
+            error: None,
+            retry_at: None,
+            receipt_expires_at: i64::MAX,
+            current_expires_at: None,
+        };
+        f.s.store
+            .transaction(move |db| db.save_engine_switch(&switch))
+            .await
+            .unwrap();
+    };
+    let failure = json!({ "error": { "message": "Claude AI usage limit reached" } });
+    event(&f, &run, "turn.failed", "", Some(failure)).await;
+    switch(true).await;
+    f.s.store
+        .change_run_fixture(&run, json!({ "status": "cancelled" }))
+        .await
+        .unwrap();
+    let switched = json!({ "switchedTurnId": message });
+    event(&f, &run, "status", "cancelled", Some(switched)).await;
+    engine::tick(&f.s).await.unwrap();
+    assert!(triggerings(&f, &ended).await.is_empty());
+
+    switch(false).await;
+    f.s.store
+        .change_run_fixture(&run, json!({ "status": "running" }))
+        .await
+        .unwrap();
+    replied(&f, &run, &message, "Done elsewhere").await;
+    event(&f, &run, "turn.completed", "", None).await;
+    f.s.store
+        .change_run_fixture(&run, json!({ "status": "succeeded" }))
+        .await
+        .unwrap();
+    engine::tick(&f.s).await.unwrap();
+    assert_eq!(triggerings(&f, &ended).await.len(), 1);
+    assert_eq!(values(&f, &ended).await["outcome"], "completed");
+}
+
+#[tokio::test]
 async fn cancelling_by_key_stops_a_held_environment_after_the_turn_finished() {
     let f = granted().await;
     let canceller = rule_on(&f, OWNER, plugin(&f), start_or_cancel(), limits()).await;

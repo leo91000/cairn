@@ -986,6 +986,9 @@ internal fun EngineSection(
     ) { model, reasoning ->
         update { it.copy(model = model, reasoning = reasoning) }
     }
+    FallbackChoice(vm, state, agent, saved, openConnections) { choose ->
+        update { withFallback(it, saved, choose(it.chosenFallback)) }
+    }
     Explained(
         "Configuration native",
         "Contexte, fonctionnalités natives et options avancées.",
@@ -999,6 +1002,74 @@ internal fun EngineSection(
         }
     }
     if (!configurationEnabled) Note("Enregistrez l’agent avant d’ouvrir sa configuration native.")
+}
+
+/** The agent's second model: on or off, then which one. */
+@Composable
+private fun FallbackChoice(
+    vm: CairnViewModel,
+    state: Workspace,
+    agent: Agent,
+    saved: Agent?,
+    openConnections: () -> Unit,
+    change: ((AgentFallback?) -> AgentFallback?) -> Unit,
+) {
+    val fallback = agent.chosenFallback
+    SwitchRow(
+        "Modèle de secours",
+        "Prend le relais quand aucun compte ne peut utiliser le premier.",
+        fallback != null,
+        enabled = !state.busy,
+        help =
+            "Utilisé quand aucun compte ne peut utiliser le premier modèle : sa limite d’utilisation est atteinte, ou ses comptes sont déconnectés ou en pause. Une tâche change de modèle avant de commencer, ou en cours de route quand son quota s’épuise.\n\nLa conversation reste ensuite sur ce modèle jusqu’à ce que vous choisissiez de revenir. Les nouvelles conversations commencent sur le premier modèle.",
+    ) { on ->
+        change {
+            if (on)
+                saved?.chosenFallback
+                    ?: AgentFallback(
+                        provider = suggestedFallback(agent.provider, state.modelCatalogs)
+                    )
+            else null
+        }
+    }
+    val provider = fallback?.provider ?: return
+    val defaults = agent.codingAgentDefaults?.get(provider)
+    ModelPicker(
+        state.modelCatalog(provider),
+        fallback.model,
+        fallback.reasoning,
+        defaultModel = defaults?.model.orEmpty(),
+        defaultReasoning = defaults?.reasoning.orEmpty(),
+        defaultSpeed = defaults?.speed.orEmpty(),
+        inherit = agent.revision.isNotEmpty(),
+        enabled = !state.busy,
+        refresh = { vm.refreshModels(provider) },
+        provider = provider,
+        changeProvider = { next ->
+            change {
+                saved?.chosenFallback?.takeIf { it.provider == next }
+                    ?: AgentFallback(provider = next)
+            }
+        },
+        field = true,
+        fallback = true,
+        speed = fallback.speed,
+        changeSpeed = { speed -> change { it?.copy(speed = speed) } },
+        catalogs = state.modelCatalogs,
+        searchCatalog = { vm.refreshModels(it) },
+        savedProvider = saved?.chosenFallback?.provider,
+        requireConnection = provider != saved?.chosenFallback?.provider,
+        refreshCatalog = { vm.refreshModels(it, availabilityOnly = true) },
+        openConnections = openConnections,
+    ) { model, reasoning ->
+        change { it?.copy(model = model, reasoning = reasoning) }
+    }
+}
+
+/** A second coding agent helps most: its accounts do not share the first one's limits. */
+internal fun suggestedFallback(provider: String, catalogs: Map<String, ModelCatalog>): String {
+    val others = codingAgents.filter { it.provider != provider && !it.requiresModel }
+    return (others.find { catalogs[it.provider]?.connected == true } ?: others.first()).provider
 }
 
 @Composable
