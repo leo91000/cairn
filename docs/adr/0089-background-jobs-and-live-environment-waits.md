@@ -10,6 +10,13 @@ monotonic deadline, bounded logs and a helper that adopts and reaps descendants.
 A completion receipt means the command tree stopped; it never means the disk
 was retired. Unknown termination requires the existing outer VM/cgroup fence.
 
+On Linux, once a job's helper has received its command, SIGTERM sent to that
+helper stops the job: the helper terminates and reaps the command tree, then
+sends its receipt. The environment and the running
+turn continue. A helper that is killed cannot send a receipt, so the outcome is
+unknown and the outer fence applies. The helper of a provider turn does not
+handle SIGTERM: losing it always requires the fence.
+
 A change of UID inside a command does not change its owner. On cgroup v2
 the guest controller delegates a fresh subtree to the environment. Native
 administrator mode uses the existing systemd delegation. Each helper tries to
