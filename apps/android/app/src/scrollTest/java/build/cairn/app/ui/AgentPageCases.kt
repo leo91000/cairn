@@ -1094,7 +1094,9 @@ abstract class AgentPageCases {
     fun mainAgentShowsFixedAccessAndKeepsItsEditableGrants() {
         journey(MAIN_AGENT_ID) { fixture ->
             compose
-                .onNodeWithText("L’agent principal a accès à tout, y compris futur.")
+                .onNodeWithText(
+                    "L’agent principal a accès à tous les projets, skills et MCP, y compris futurs."
+                )
                 .assertExists()
             assertEquals(3, compose.onAllNodesWithText("🔒 Fixé").fetchSemanticsNodes().size)
             // GitHub has no section of its own: its accounts are plugin grants.
@@ -1296,7 +1298,7 @@ abstract class AgentPageCases {
             compose.onAllNodesWithText("1Password · comptes de service").assertCountEquals(2)
             compose
                 .onAllNodesWithText(
-                    "Aucun accès par défaut, Main compris. Un secret déjà lu ne peut pas être rappelé."
+                    "L’agent peut lire les secrets du compte. Aucun accès par défaut, Main compris. Un secret déjà lu ne peut pas être rappelé."
                 )
                 .assertCountEquals(2)
             compose.onNodeWithText("Compte désactivé").assertExists()

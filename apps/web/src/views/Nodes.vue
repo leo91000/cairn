@@ -706,9 +706,9 @@ function revoke() {
           />
           <div v-if="enrollmentOs === 'windows'" class="flex items-start gap-1">
             <p class="text-sm text-power">
-              For people you trust only: agents get administrator rights on the computer, without a VM.
+              For people you trust only: agents get administrator rights on the computer, without a VM. Needs Windows 10 (1809), 11 or Server 2019, or later, on x86-64.
             </p>
-            <UiHelp class="-my-0.5" about="Windows" text="Windows only offers Native administrator: agents run directly on the computer. There is no protected mode. Requires Windows 10 (1809 or later), Windows 11 or Windows Server 2019 or later, on x86-64. Cairn’s managed browser and Antigravity are not available there yet." />
+            <UiHelp class="-my-0.5" about="Windows" text="Windows only offers Native administrator: agents run directly on the computer. There is no protected mode. Cairn’s managed browser and Antigravity are not available there yet." />
           </div>
           <VirtualSelect
             v-if="!replacing && enrollmentOs === 'linux'"
@@ -721,9 +721,9 @@ function revoke() {
           />
           <div v-if="enrollmentOs === 'linux' && enrollmentBackend === 'native'" class="flex items-start gap-1">
             <p class="text-sm text-muted">
-              Weaker isolation than a VM. Linux x86-64 with systemd.
+              Weaker isolation than a VM. Needs Linux x86-64 with systemd and a project-quota filesystem.
             </p>
-            <UiHelp class="-my-0.5" about="Native process" text="Shares the host GPU through its installed drivers. Uses weaker isolation than a VM; heavy work can slow your desktop. Requires Linux x86-64 with systemd and a project-quota filesystem." />
+            <UiHelp class="-my-0.5" about="Native process" text="Shares the host GPU through its installed drivers. Uses weaker isolation than a VM; heavy work can slow your desktop." />
           </div>
           <label>Machine name<input
             v-model="name"

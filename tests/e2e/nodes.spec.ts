@@ -10,6 +10,7 @@ import {
   useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
+import { expectHelp } from './help'
 
 function escape(text: string) {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
@@ -858,7 +859,7 @@ test('native enrollment requires explicit people and native agent grants', async
   const enrollment = page.getByRole('dialog', { name: 'Add a machine', exact: true })
   await enrollment.getByRole('combobox', { name: 'Execution backend' }).click()
   await page.getByRole('option', { name: 'Native process · trusted people only', exact: true }).click()
-  await expect(enrollment.getByText('Weaker isolation than a VM. Linux x86-64 with systemd.', { exact: true })).toBeVisible()
+  await expect(enrollment.getByText('Weaker isolation than a VM. Needs Linux x86-64 with systemd and a project-quota filesystem.', { exact: true })).toBeVisible()
   await enrollment.getByLabel('Machine name').fill('Native desktop')
   await enrollment.getByText('Connect directly instead').click()
   await enrollment.getByLabel('Direct manager address', { exact: true }).fill(workspace.url)
@@ -999,7 +1000,7 @@ test('switching a machine to native enrolls it again and retires the previous no
   await expect(switching.getByLabel('Machine name')).toHaveValue('Workstation')
   // The backend is the point of the switch: it is not offered again.
   await expect(switching.getByRole('combobox', { name: 'Execution backend' })).toHaveCount(0)
-  await expect(switching.getByText('Weaker isolation than a VM. Linux x86-64 with systemd.', { exact: true })).toBeVisible()
+  await expect(switching.getByText('Weaker isolation than a VM. Needs Linux x86-64 with systemd and a project-quota filesystem.', { exact: true })).toBeVisible()
   await switching.getByText('Connect directly instead').click()
   await switching.getByLabel('Direct manager address', { exact: true }).fill(workspace.url)
   await switching.getByRole('button', { name: 'Create enrollment code' }).click()
@@ -1088,7 +1089,7 @@ for (const { automatic, expired } of [{ automatic: false, expired: false }, { au
     await (await openChatDetails(page)).action('Execution machine').click()
     await page.getByRole('button', { name: 'Migrate this conversation…', exact: true }).click()
     const confirm = page.getByRole('dialog', { name: 'Migrate this conversation?', exact: true })
-    await expect(confirm).toContainText('fresh engine session')
+    await expectHelp(confirm, 'Migrating this conversation', 'fresh engine session')
     if (expired) {
       await expect(confirm).toContainText('new empty environment')
       await expect(confirm).toContainText('attachments and artifacts')

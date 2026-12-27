@@ -943,7 +943,11 @@ internal fun EngineSection(
         "Configuration native",
         "Contexte, fonctionnalités natives et options avancées.",
     ) {
-        OutlinedButton(onClick = configuration, enabled = configurationEnabled) {
+        OutlinedButton(
+            onClick = configuration,
+            enabled = configurationEnabled,
+            modifier = Modifier.weight(1f, fill = false),
+        ) {
             Text("Configuration native")
         }
     }

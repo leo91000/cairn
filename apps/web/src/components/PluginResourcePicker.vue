@@ -149,7 +149,7 @@ onBeforeUnmount(() => generation++)
     </legend>
     <div class="flex items-center gap-1">
       <p class="text-xs text-muted">
-        {{ selected.length ? 'Only these resources.' : 'All resources.' }}
+        {{ selected.length ? 'Only these resources; other types stay unrestricted.' : 'All resources.' }}
       </p>
       <UiHelp :about="`Resource restrictions of ${contribution}`" :text="restrictionsHelp" />
     </div>

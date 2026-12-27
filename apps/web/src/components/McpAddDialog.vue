@@ -770,7 +770,7 @@ const footerHint = computed(() => {
   if (unresolvedSingle.value)
     return 'Replace the placeholders in the URL or command.'
   if (kind === 'url' && auth.value === 'oauth')
-    return `${name.value || 'The provider'} opens to approve access, then you come back here.`
+    return `${name.value || 'The provider'} opens to approve access, then you come back here. Agents with access to all MCP servers can then use it.`
   if (kind === 'command' && duplicateSingle.value)
     return 'Use a unique name for each environment variable.'
   return parsed.value.kind === 'url' || kind === 'command' ? 'Agents with access to all MCP servers can use it.' : ''
@@ -1288,7 +1288,15 @@ function endpoint(server: McpDraft) {
             <div class="mt-3 grid gap-4">
               <div class="relative">
                 <label>Client ID<input v-model="clientId" :placeholder="slackEndpoint ? 'Registered Slack app Client ID' : 'Automatic when supported'"></label>
-                <UiHelp about="Client ID" :text="slackEndpoint ? 'Use a Slack app with MCP and PKCE enabled.' : 'If the provider refuses the automatic client, enter the client ID it issued.'" corner />
+                <p v-if="slackEndpoint" class="mt-1 text-xs text-muted">
+                  Use a Slack app with MCP and PKCE enabled.
+                </p>
+                <UiHelp
+                  v-else
+                  about="Client ID"
+                  text="If the provider refuses the automatic client, enter the client ID it issued."
+                  corner
+                />
               </div>
               <label>Client secret<input
                 v-model="clientSecret"

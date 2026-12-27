@@ -1168,7 +1168,15 @@ private fun SignInSection(
             "Retirer les identifiants",
             "Les jetons et secrets enregistrés restent chiffrés sur cette installation.",
         ) {
-            McpAction("Retirer les identifiants", false, !busy, CairnIcons.Key, removeCredentials)
+            Box(Modifier.weight(1f, fill = false)) {
+                McpAction(
+                    "Retirer les identifiants",
+                    false,
+                    !busy,
+                    CairnIcons.Key,
+                    removeCredentials,
+                )
+            }
         }
     }
 }

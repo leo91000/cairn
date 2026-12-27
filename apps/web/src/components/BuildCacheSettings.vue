@@ -11,7 +11,7 @@ import UiAlert from './UiAlert.vue'
 import UiButton from './UiButton.vue'
 import UiHelp from './UiHelp.vue'
 
-const serverHelp = 'Use an HTTPS origin without a trailing slash. Provision a project token in each workload. Only writable turns can participate.\n\nEvery reader, including administrators, may run binaries published by these tasks. Enable sharing only if you trust all writers.'
+const serverHelp = 'Use an HTTPS origin without a trailing slash. Only writable turns can participate.\n\nEvery reader, including administrators, may run binaries published by these tasks. Enable sharing only if you trust all writers.'
 const current = ref<BuildCacheSettings>()
 const draft = ref<BuildCacheSettings>()
 const busy = ref(false)
@@ -115,7 +115,10 @@ onMounted(() => request())
             :disabled="busy"
             @input="updateEndpoint"
           ></label>
-          <UiHelp corner about="S3 endpoint" text="Install dedicated credentials on each machine. For Cloudflare R2 paste the HTTPS S3 endpoint without a trailing slash. The region fills in automatically. Leave the endpoint blank for AWS." />
+          <UiHelp corner about="S3 endpoint" text="For Cloudflare R2 paste the HTTPS S3 endpoint without a trailing slash. The region fills in automatically. Leave the endpoint blank for AWS." />
+          <p class="mt-1 text-[13px] leading-relaxed text-muted">
+            Install dedicated credentials on each machine.
+          </p>
         </div>
         <label>S3 region<input
           v-model.trim="draft.region"
@@ -138,7 +141,7 @@ onMounted(() => request())
         </div>
         <template v-if="draft.serverUrl">
           <p class="text-[13px] leading-relaxed text-muted">
-            Share only if you trust all writers: every reader may run their binaries.
+            Provision a project token in each workload. Share only if you trust all writers: every reader may run their binaries.
           </p>
           <label class="check"><input v-model="draft.protectedNative" type="checkbox" :disabled="busy"> Include protected native tasks</label>
           <label class="check"><input v-model="draft.virtualMachines" type="checkbox" :disabled="busy"> Include virtual machines</label>

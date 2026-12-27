@@ -875,7 +875,8 @@ internal fun McpAddSheet(
                 }
             unresolvedSingle -> "Remplacez les paramètres d’exemple de l’adresse ou de la commande."
             signsIn && otherSignInPending -> "Terminez la connexion OAuth en cours."
-            signsIn -> "${name.ifBlank { "Le fournisseur" }} va s’ouvrir pour l’autorisation."
+            signsIn ->
+                "${name.ifBlank { "Le fournisseur" }} va s’ouvrir pour l’autorisation. Les agents qui ont accès à tous les MCP pourront ensuite l’utiliser."
             parsed is McpPaste.Command && duplicateSingle ->
                 "Utilisez un nom différent pour chaque variable d’environnement."
             parsed is McpPaste.Url || parsed is McpPaste.Command ->

@@ -84,9 +84,9 @@ internal fun AddMachinePage(
         }
         if (windows)
             Note(
-                "Réservé aux personnes de confiance : les agents ont les droits administrateur sur l’ordinateur, sans VM.",
+                "Réservé aux personnes de confiance : les agents ont les droits administrateur sur l’ordinateur, sans VM. Windows 10 (1809), 11 ou Server 2019, ou plus récent, en x86-64.",
                 "Windows",
-                "Les agents travaillent directement sur l’ordinateur. Il n’y a pas de mode protégé. Windows 10 (1809 ou plus récent), Windows 11 ou Windows Server 2019 ou plus récent, en x86-64. Le navigateur géré par Cairn et Antigravity n’y sont pas encore disponibles.",
+                "Les agents travaillent directement sur l’ordinateur. Il n’y a pas de mode protégé. Le navigateur géré par Cairn et Antigravity n’y sont pas encore disponibles.",
             )
         if (replacing == null && !windows) {
             SignalSection("Isolation")
@@ -106,9 +106,9 @@ internal fun AddMachinePage(
         }
         if (native && !windows)
             Note(
-                "Isolation plus faible qu’une VM.",
+                "Isolation plus faible qu’une VM. Il faut Linux x86-64 avec systemd et un système de fichiers avec quotas de projet.",
                 "Isolation",
-                "Linux x86-64 avec systemd et un système de fichiers avec quotas de projet. Le GPU reste utilisable par le bureau, mais les travaux intensifs peuvent le ralentir. L’isolation est plus faible qu’une VM.",
+                "Le GPU reste utilisable par le bureau, mais les travaux intensifs peuvent le ralentir.",
             )
         SignalSection(
             "Connexion",

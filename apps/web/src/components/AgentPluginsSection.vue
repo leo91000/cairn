@@ -95,7 +95,7 @@ function groupHelp(entry: PluginEntry) {
 // What access gives stays written.
 function groupAccess(entry: PluginEntry) {
   return entry.id === 'onepassword'
-    ? 'No access by default, including Main. Secrets already read cannot be recalled.'
+    ? 'With access, the agent reads the secrets of the account. No access by default, including Main. Secrets already read cannot be recalled.'
     : entry.manifest?.agentAccess?.description
 }
 </script>

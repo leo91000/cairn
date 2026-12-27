@@ -1235,7 +1235,15 @@ const accountState = computed(() => {
                   <div class="mt-3 grid gap-4">
                     <div class="relative">
                       <label>Client ID<input v-model="draft.clientId" :placeholder="slackEndpoint ? 'Registered Slack app Client ID' : 'Automatic when supported'"></label>
-                      <UiHelp about="Client ID" :text="slackEndpoint ? 'Use a Slack app with MCP and PKCE enabled.' : 'If the provider refuses the automatic client, enter the client ID it issued.'" corner />
+                      <p v-if="slackEndpoint" class="mt-1 text-xs text-muted">
+                        Use a Slack app with MCP and PKCE enabled.
+                      </p>
+                      <UiHelp
+                        v-else
+                        about="Client ID"
+                        text="If the provider refuses the automatic client, enter the client ID it issued."
+                        corner
+                      />
                     </div>
                     <label>Client secret<input
                       v-model="draft.clientSecret"

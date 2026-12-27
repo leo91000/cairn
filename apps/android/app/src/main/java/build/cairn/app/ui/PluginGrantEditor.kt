@@ -298,7 +298,7 @@ fun PluginGrantEditor(
                             // What access gives stays written.
                             val gives =
                                 if (entry.id == "onepassword")
-                                    "Aucun accès par défaut, Main compris. Un secret déjà lu ne peut pas être rappelé."
+                                    "L’agent peut lire les secrets du compte. Aucun accès par défaut, Main compris. Un secret déjà lu ne peut pas être rappelé."
                                 else manifest.agentAccess?.description.orEmpty()
                             if (gives.isNotBlank())
                                 Text(gives, style = MaterialTheme.typography.bodySmall)
@@ -653,8 +653,6 @@ fun PluginGrantEditor(
                                         )
                                     }
                             }
-                            if (entry.id == "onepassword")
-                                Note("Un secret déjà lu ne peut pas être rappelé.")
                         }
                     }
                 }
@@ -781,6 +779,11 @@ private fun ResourceGrantPicker(
     }
     if (selected.isEmpty())
         Text("Toutes les ressources", style = MaterialTheme.typography.bodySmall)
+    else
+        Text(
+            "Seulement ces ressources ; les autres types restent libres.",
+            style = MaterialTheme.typography.bodySmall,
+        )
     Explained(
         about,
         "Sans choix, la contribution s’étend à toutes les ressources. Choisissez une ressource pour restreindre cette contribution.\n\nElle se limite alors aux ressources racines sélectionnées et à leurs descendants. Chaque type restreint doit correspondre ; les autres types restent libres.\n\n$MAX_PLUGIN_RESOURCE_ROOTS_PER_CONTRIBUTION ressources racines au maximum pour cette contribution ; retirez-en une pour en choisir une autre.",

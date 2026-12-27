@@ -291,7 +291,7 @@ private fun LockedNotice() {
             .padding(start = 14.dp),
     ) {
         Text(
-            "L’agent principal a accès à tout, y compris futur.",
+            "L’agent principal a accès à tous les projets, skills et MCP, y compris futurs.",
             Modifier.weight(1f).padding(vertical = 14.dp),
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSecondaryContainer,

@@ -134,8 +134,9 @@ internal fun BuildCachePanel(
                     },
                     enabled = !busy,
                     help =
-                        "Installez les identifiants sur chaque machine. Pour Cloudflare R2, collez l’adresse HTTPS S3 sans barre finale. La région sera remplie automatiquement. Pour AWS, laissez l’adresse vide.",
+                        "Pour Cloudflare R2, collez l’adresse HTTPS S3 sans barre finale. La région sera remplie automatiquement. Pour AWS, laissez l’adresse vide.",
                 )
+                Note("Installez les identifiants sur chaque machine.")
                 Field(
                     "Région S3",
                     value.region,
@@ -151,11 +152,11 @@ internal fun BuildCachePanel(
                     },
                     enabled = !busy,
                     help =
-                        "Utilisez une adresse HTTPS sans barre finale et installez un jeton de projet par environnement. Tous les lecteurs, y compris les administrateurs, peuvent exécuter les binaires publiés par ces tâches. Vérifiez que vous faites confiance à chaque contributeur.",
+                        "Utilisez une adresse HTTPS sans barre finale. Tous les lecteurs, y compris les administrateurs, peuvent exécuter les binaires publiés par ces tâches. Vérifiez que vous faites confiance à chaque contributeur.",
                 )
                 if (value.serverUrl.isNotEmpty()) {
                     Note(
-                        "Les lecteurs exécutent les binaires publiés par ces tâches. Faites confiance à chaque contributeur."
+                        "Installez un jeton de projet par environnement. Les lecteurs exécutent les binaires publiés par ces tâches. Faites confiance à chaque contributeur."
                     )
                     SwitchRow(
                         "Inclure les tâches natives protégées",

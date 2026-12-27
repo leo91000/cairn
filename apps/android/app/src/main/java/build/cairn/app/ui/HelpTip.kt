@@ -68,6 +68,7 @@ internal fun HelpTip(about: String, text: String, modifier: Modifier = Modifier)
             onClick = {
                 open = !open && !closedByPress()
                 pressedAt = null
+                closedAt = null
             },
             Modifier.pointerInput(Unit) {
                 awaitEachGesture {

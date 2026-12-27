@@ -147,6 +147,7 @@ const powers = computed<Power[]>(() => [
     <div class="flex items-center gap-1 px-1 text-xs">
       <p class="font-semibold text-ink">
         Always available
+        <span class="block font-normal text-muted">Deliverables, even by public link, waits, machines and results.</span>
       </p>
       <UiHelp about="Always available" :text="alwaysAvailable" />
     </div>

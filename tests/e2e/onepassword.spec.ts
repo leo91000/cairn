@@ -72,7 +72,7 @@ test('1Password service accounts are plugin instances with private tokens, grant
   await page.goto(workspacePath(`/agents/${MAIN_AGENT_ID}`))
   await openAgentSection(page, 'Secrets & plugins')
   const accounts1Password = page.getByRole('region', { name: '1Password · service accounts' })
-  await expect(accounts1Password.getByText('No access by default, including Main. Secrets already read cannot be recalled.', { exact: true })).toBeVisible()
+  await expect(accounts1Password.getByText('With access, the agent reads the secrets of the account. No access by default, including Main. Secrets already read cannot be recalled.', { exact: true })).toBeVisible()
   await expectHelp(accounts1Password, '1Password · service accounts', 'No access by default, including Main')
 
   // The keyboard reads the end of an explanation longer than the window.
