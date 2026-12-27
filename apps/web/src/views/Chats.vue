@@ -8,6 +8,7 @@ import type {
 import type { ChatGoalAction } from '../../../../packages/contracts/generated/typescript/ChatGoalAction'
 import type { ChatMessageInput } from '../../../../packages/contracts/generated/typescript/ChatMessageInput'
 import type { ResumeExecutionSelection } from '../../../../packages/contracts/generated/typescript/ResumeExecutionSelection'
+import type { SeenMove } from '../chat-fallback'
 import type { LiveWait } from '../chat-wait'
 import type { ConversationAction } from '../components/ConversationPanel.vue'
 import type { CachedHistory } from '../history-cache'
@@ -67,7 +68,15 @@ import {
   resumesOnSend as resumesOnSendFor,
   returnedMessages,
   scheduledWakeup,
+  shownWaitNotice,
 } from '../chat-delivery'
+import {
+  chatFallbackNotice,
+  firstModelSelection,
+  followMove,
+  leftWithFirstModel,
+  returnsToFirstModel,
+} from '../chat-fallback'
 import {
   chatListCarried,
   chatPlanEnabled,
@@ -150,6 +159,7 @@ import {
   Play,
   Plug,
   Plus,
+  Repeat,
   Settings,
   Share2,
   Shield,
@@ -678,6 +688,7 @@ const recovery = useRetryState(() => detail.value?.execution)
 const scheduled = computed(() => scheduledWakeup(detail.value))
 // The scheduled wait shows as a card in the conversation; these notices explain a conversation that cannot start.
 const waitNotice = computed(() => recovery.value ? null : chatWaitNotice(detail.value?.execution))
+const shownNotice = computed(() => shownWaitNotice(detail.value))
 const diskWait = computed(() => waitNotice.value?.diskWait)
 const waitNow = ref(Date.now())
 let waitClock: ReturnType<typeof setInterval> | undefined
@@ -861,7 +872,7 @@ const chosenProvider = computed({
   set: (value: Provider) => { provider.value = value },
 })
 
-function switchedCodingAgent(value: Provider) {
+function switchedCodingAgent(value: Provider | '') {
   resumeReasoningIntent.value = { kind: 'untouched' }
   provider.value = value
   model.value = ''
@@ -948,6 +959,30 @@ watch(streamPath, () => {
   // History navigation can reuse the focused field across conversations.
   writing.value = document.activeElement === composerForm.value?.querySelector('textarea')
 })
+
+const chatFallback = computed(() => detail.value?.fallback)
+const runningModel = computed(() => ({ provider: currentProvider.value, model: detail.value?.execution?.snapshot?.agent.model ?? '' }))
+const fallbackNotice = computed(() => chatFallback.value
+  && chatFallbackNotice(chatFallback.value, runningModel.value, modelCatalogs[chatFallback.value.provider].catalog.models))
+const returning = computed(() => !!chatFallback.value
+  && returnsToFirstModel(chatFallback.value, runningModel.value, { provider: chosenProvider.value, model: model.value }))
+
+function returnToFirstModel() {
+  if (!chatFallback.value)
+    return
+  const first = firstModelSelection(chatFallback.value)
+  resumeReasoningIntent.value = { kind: 'untouched' }
+  provider.value = first.provider
+  model.value = first.model
+  reasoning.value = first.reasoning
+  speed.value = first.speed
+  analytics.track('conversation_fallback_left', { coding_agent: first.provider })
+  // The button leaves with the choice: the message to send is next, in the composer an open
+  // question may hide.
+  beginWriting()
+  questionCard.value?.setAside()
+  void nextTick(() => textarea.value?.focus())
+}
 
 function beginWriting() {
   if (compactComposer.value)
@@ -1233,7 +1268,7 @@ watch(live.snapshot, (value) => {
 function observeTurn() {
   const run = detail.value?.execution
   if (run && live.synced.value && !catchingUp.value && run.chatId === selectedChatId.value)
-    analytics.observeTurn(run)
+    analytics.observeTurn(run, !!detail.value?.codingAgentSwitch)
 }
 
 watch([detail, live.synced, catchingUp, selectedChatId], observeTurn)
@@ -1256,8 +1291,24 @@ let compositionGeneration = 0
 onBeforeUnmount(() => {
   compositionGeneration++
 })
+// Leaves the model of a message to its conversation.
+const noChoices = {
+  provider: '',
+  model: '',
+  reasoning: '',
+  speed: '',
+} as const
+/** What a message leaves with, while its files are still on their way. */
+let sending: {
+  provider: Provider | ''
+  model: string
+  reasoning: string
+  speed: string
+} | undefined
 let submission: {
   key: string
+  // Its key once the conversation has left its model for the fallback.
+  movedKey: string
   message: ChatMessageInput & { provider: Provider | '' }
 } | undefined
 
@@ -1402,10 +1453,13 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
   // navigation might load while creation or attachment uploads are outstanding.
   const requestedPlan = !planApproval && originalPlan
   const asked = askedProvider.value
-  const selectedProvider: Provider | '' = sentProvider.value
-  const selectedModel = model.value
-  const selectedReasoning = reasoning.value
-  const selectedSpeed = speed.value
+  const choices: NonNullable<typeof sending> = {
+    provider: sentProvider.value,
+    model: model.value,
+    reasoning: reasoning.value,
+    speed: speed.value,
+  }
+  sending = choices
   const selectedAttachments = [...attachments.value]
   const editingMessage = editing.value
   // A conversation left by a failed first message is reused only for the same agent and project.
@@ -1424,10 +1478,10 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
     const chat = target ?? await createChat(api, { agentId: targetAgent, projectId: targetProject })
     if (!target) {
       analytics.track('conversation_created', {
-        coding_agent: selectedProvider || undefined,
-        has_model: Boolean(selectedModel),
-        has_reasoning: Boolean(selectedReasoning),
-        has_speed: Boolean(selectedSpeed),
+        coding_agent: choices.provider || undefined,
+        has_model: Boolean(choices.model),
+        has_reasoning: Boolean(choices.reasoning),
+        has_speed: Boolean(choices.speed),
         plan_mode: requestedPlan,
         attachment_count: selectedAttachments.length,
         project_count: targetProject ? 1 : 0,
@@ -1445,31 +1499,34 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
     const content = {
       text,
       mode,
-      provider: selectedProvider,
-      model: selectedModel,
-      reasoning: selectedReasoning,
+      provider: choices.provider,
+      model: choices.model,
+      reasoning: choices.reasoning,
       plan: requestedPlan,
-      speed: selectedSpeed,
+      speed: choices.speed,
       attachmentIds,
       ...(planApproval ? { planApproval } : {}),
       ...(goal ? { goal } : {}),
     }
     // Retain the id after a network failure only for the same target and content. The mode is
     // no part of it: the first try may have started the turn that a second one joins.
-    const submissionKey = JSON.stringify({
+    const keyOf = (changes = {}) => JSON.stringify({
       chatId: chat.id,
       editing: editingMessage,
       ...content,
+      ...changes,
       mode: '',
       provider: '',
     })
+    const submissionKey = keyOf()
     // Another coding agent makes another message. A first try left it to the server when the
     // agent was not read, as this one may: without a choice, it is the same message.
     const firstProvider = submission?.message.provider
-    const repeats = firstProvider === selectedProvider || (!asked && (!firstProvider || !selectedProvider))
+    const repeats = firstProvider === choices.provider || (!asked && (!firstProvider || !choices.provider))
     if (submission?.key !== submissionKey || !repeats) {
       submission = {
         key: submissionKey,
+        movedKey: keyOf(noChoices),
         message: { id: crypto.randomUUID(), ...content },
       }
     }
@@ -1499,7 +1556,7 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
       const message = submission.message
       await sendChatMessage(api, { chatId: chat.id, message })
       analytics.track('conversation_message_sent', {
-        coding_agent: selectedProvider || undefined,
+        coding_agent: choices.provider || undefined,
         mode: direct && mode !== 'steer' ? 'send' : mode,
         plan_mode: requestedPlan,
         attachment_count: selectedAttachments.length,
@@ -2066,6 +2123,31 @@ function edit(message: ChatMessage) {
   questionCard.value?.setAside()
   void nextTick(() => textarea.value?.focus())
 }
+
+// The model chosen for a message is kept for the next ones. Once the conversation has left that
+// model for its fallback, only a new choice goes back.
+let seenMove: SeenMove | null = null
+watch(() => detail.value && { chat: detail.value.id, at: chatFallback.value?.at }, (current) => {
+  if (!current)
+    return
+  const { seen, moved } = followMove(seenMove, current)
+  seenMove = seen
+  if (!moved || !chatFallback.value)
+    return
+  const { provider: first } = chatFallback.value
+  // So does a message still sending its files.
+  if (sending && leftWithFirstModel(chatFallback.value, { provider: sending.provider || first, model: sending.model }))
+    Object.assign(sending, noChoices)
+  // A send whose response was lost follows too: tried again, it stays the same message.
+  if (submission && leftWithFirstModel(chatFallback.value, { provider: submission.message.provider || first, model: submission.message.model }))
+    submission = { key: submission.movedKey, movedKey: submission.movedKey, message: { ...submission.message, ...noChoices } }
+  if (!leftWithFirstModel(chatFallback.value, { provider: chosenProvider.value, model: model.value }))
+    return
+  const unchanged = !!editing.value && editContents() === originalEdit
+  switchedCodingAgent('')
+  if (unchanged)
+    originalEdit = editContents()
+})
 
 // A turn that failed or stopped returns the messages it never delivered to the person who wrote
 // them: they come back to their composer, ahead of any draft, and leave the conversation so no
@@ -2737,19 +2819,43 @@ function key(event: KeyboardEvent) {
               />
             </MotionCollapse>
             <UiNotice
-              v-if="waitNotice && !diskWait && !quota && !recovery"
+              v-if="shownNotice && !diskWait && !quota && !recovery"
               role="status"
               class="mb-3"
-              :tone="waitNotice.account ? 'warning' : 'info'"
-              :icon="waitNotice.account ? KeyRound : Hourglass"
-              :title="waitNotice.account ? `${waitNotice.account} account needed` : undefined"
+              :tone="shownNotice.account ? 'warning' : 'info'"
+              :icon="shownNotice.account ? KeyRound : Hourglass"
+              :title="shownNotice.account ? `${shownNotice.account} account needed` : undefined"
             >
               <p>
-                {{ waitNotice.message }}
+                {{ shownNotice.message }}
               </p>
-              <RouterLink v-if="waitNotice.account && state.installationRole === 'owner'" to="/connections" class="mt-1 inline-flex font-semibold text-accent underline">
+              <RouterLink v-if="shownNotice.account && state.installationRole === 'owner'" to="/connections" class="mt-1 inline-flex font-semibold text-accent underline">
                 Open Connections
               </RouterLink>
+            </UiNotice>
+            <UiNotice
+              v-if="fallbackNotice && !quota && !recovery && !waitNotice"
+              role="note"
+              class="mb-3"
+              tone="info"
+              :icon="Repeat"
+              :title="fallbackNotice.title"
+              data-testid="chat-fallback"
+            >
+              <p role="status">
+                {{ returning ? `Your next message returns to ${fallbackNotice.first}.` : fallbackNotice.reason }}
+              </p>
+              <template v-if="!readOnly && !returning" #action>
+                <UiButton
+                  size="small"
+                  class="self-center"
+                  :disabled="busy || !!editing"
+                  :aria-label="`Return to ${fallbackNotice.first}`"
+                  @click="returnToFirstModel"
+                >
+                  Return<span class="tablet:hidden">&nbsp;to {{ fallbackNotice.first }}</span>
+                </UiButton>
+              </template>
             </UiNotice>
             <details v-if="unconfirmed.length" class="mb-3 max-h-[35dvh] overflow-y-auto rounded-card border border-line bg-surface p-3 text-xs">
               <summary class="cursor-pointer font-semibold">

@@ -2756,6 +2756,128 @@ async fn native_initial_queue_resume_uses_current_input_after_a_legacy_interrupt
 }
 
 #[tokio::test]
+async fn a_turn_moved_to_the_fallback_still_resumes_its_own_message() {
+    with_test_db(|db| {
+        db.save_conversation_boundary(&json!({
+            "id": "chat",
+            "agentId": crate::config::MAIN_AGENT_ID,
+        }))?;
+        let run = db.add_run_fixture(&json!({
+            "chatId": "chat",
+            "status": "failed",
+            "snapshot": {
+                "agent": {
+                    "provider": "codex",
+                    "model": "gpt-6-sol",
+                    "access": { "backend": "auto" },
+                },
+            },
+        }))?;
+        db.save_agent(&serde_json::from_value(run["snapshot"]["agent"].clone())?)?;
+        let message = db.put_message(&json!({
+            "id": "input",
+            "chatId": "chat",
+            "text": "Question",
+            "provider": "codex",
+            "model": "gpt-6-sol",
+            "status": "queued",
+            "createdAt": 1,
+        }))?;
+        RunCheckpoint::fresh(None).store_in(db, "chat")?;
+        launch_turn(db, "chat", Some(run.clone()), message, run)?;
+
+        let applied = serde_json::from_value(json!({
+            "from": {
+                "provider": "codex",
+                "model": "gpt-6-sol",
+                "reasoning": "",
+                "speed": "",
+                "reason": "usage",
+                "at": 1,
+            },
+            "to": { "provider": "claude", "model": "opus", "reasoning": "", "speed": "" },
+            "active": true,
+        }))?;
+        fallback::carry_queue(db, "chat", "input", &applied)?;
+
+        let message = db.conversation_message("chat", "input")?.unwrap();
+        assert_eq!(message.provider, "claude");
+        assert_eq!(
+            db.run("chat")?.unwrap()["chatMessageDigest"],
+            crate::conversation_writers::entry_digest(&message)?
+        );
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_queued_plan_keeps_its_model_when_the_fallback_cannot_plan() {
+    with_test_db(|db| {
+        db.save_conversation_boundary(&json!({ "id": "chat" }))?;
+        for (at, (id, plan, choice)) in [
+            ("plan", true, json!({})),
+            (
+                "named",
+                true,
+                json!({ "provider": "codex", "model": "gpt-6-sol", "reasoning": "low" }),
+            ),
+            ("ordinary", false, json!({ "provider": "codex" })),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut message = json!({
+                "id": id,
+                "chatId": "chat",
+                "text": "Question",
+                "plan": plan,
+                "status": "queued",
+                "createdAt": at,
+            });
+            crate::store::merge(&mut message, &choice);
+            db.put_message(&message)?;
+        }
+        for (provider, plan) in [("opencode", "codex"), ("claude", "claude")] {
+            let applied = serde_json::from_value(json!({
+                "from": {
+                    "provider": "codex",
+                    "model": "gpt-6-sol",
+                    "reasoning": "high",
+                    "speed": "",
+                    "reason": "usage",
+                    "at": 1,
+                },
+                "to": { "provider": provider, "model": "other", "reasoning": "", "speed": "" },
+                "active": true,
+            }))?;
+            fallback::carry_queue(db, "chat", "turn", &applied)?;
+
+            let choice = |id| {
+                let message = db.conversation_message("chat", id)?.unwrap();
+                Ok::<_, crate::error::Error>([
+                    message.provider.clone(),
+                    message.model.clone(),
+                    message.reasoning.clone(),
+                ])
+            };
+            let kept = |reasoning| {
+                if plan == "codex" {
+                    ["codex", "gpt-6-sol", reasoning]
+                } else {
+                    [provider, "other", ""]
+                }
+            };
+            assert_eq!(choice("plan")?, kept("high"));
+            assert_eq!(choice("named")?, kept("low"));
+            assert_eq!(choice("ordinary")?, ["opencode", "other", ""]);
+        }
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn native_initial_resume_checks_frozen_input_before_and_after_placement() {
     for (backend, unchanged, switching, before_checkpoint) in [
         ("auto", false, false, true),

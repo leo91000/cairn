@@ -124,6 +124,13 @@ describe('conversation quota presentation', () => {
     expect(chatQuota({ ...run, accountWaitReason: 'Waiting for a free Claude Code account slot.' }, cards)).toBeNull()
   })
 
+  it('says why the fallback did not take over either', () => {
+    const fallback = 'The fallback, Codex, is not available either: usage limit reached.'
+    const accountWaitReason = `Waiting for a Claude Code account with available usage. ${fallback}`
+    expect(chatQuota({ ...run, accountWaitReason }, [])?.fallback).toBe(fallback)
+    expect(chatQuota({ ...run, accountWaitReason: 'Waiting for a Claude Code account with available usage.' }, [])).not.toHaveProperty('fallback')
+  })
+
   it('does not borrow recovered quota details for later admission or provider changes', () => {
     const recovered = [failure(4, message, false)]
     const admission = {

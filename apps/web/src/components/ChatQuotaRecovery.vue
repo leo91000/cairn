@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import type { Provider } from '../../../../packages/contracts/accounts'
 import type { CodingAgentOptions } from '../../../../packages/contracts/generated/typescript/CodingAgentOptions'
+import type { CodingAgentSwitch } from '../../../../packages/contracts/generated/typescript/CodingAgentSwitch'
 import type { ChatQuota } from '../chat-quota'
 import {
   computed,
@@ -17,7 +18,7 @@ import ChatQuotaCard from './ChatQuotaCard.vue'
 const props = defineProps<{
   chatId: string
   quota?: ChatQuota | null
-  progress?: { provider: Provider, error: string | null } | null
+  progress?: CodingAgentSwitch | null
   canManage: boolean
   readOnly?: boolean
   busy?: boolean
@@ -26,6 +27,8 @@ const emit = defineEmits<{ resume: [], switched: [provider: Provider] }>()
 
 const options = ref<CodingAgentOptions>()
 const pending = ref<Provider>()
+// Cairn, not a person, moves the turn: what the composer holds for the next message stays.
+const pendingAutomatic = ref(false)
 const error = ref('')
 const loadError = ref('')
 const sending = ref(false)
@@ -35,6 +38,9 @@ let lifetime = 0
 let timer: ReturnType<typeof setTimeout> | undefined
 let controller: AbortController | undefined
 const switching = computed(() => pending.value || options.value?.switching?.provider || props.progress?.provider)
+const automaticSwitch = computed(() => pending.value
+  ? pendingAutomatic.value
+  : !!(options.value?.switching ?? props.progress)?.automatic)
 const shownQuota = computed(() => props.quota || (switching.value
   ? {
       provider: providers[options.value?.provider || 'codex'].label,
@@ -65,10 +71,13 @@ async function load(epoch: number) {
       return
     options.value = result
     loadError.value = ''
-    if (result.switching && !pending.value)
+    if (result.switching && !pending.value) {
       pending.value = result.switching.provider
+      pendingAutomatic.value = !!result.switching.automatic
+    }
+
     if (pending.value && !result.switching && !sending.value) {
-      if (result.provider === pending.value)
+      if (result.provider === pending.value && !pendingAutomatic.value)
         emit('switched', pending.value)
       pending.value = undefined
     }
@@ -126,6 +135,7 @@ async function choose(provider: Provider) {
   sending.value = true
   error.value = ''
   pending.value = provider
+  pendingAutomatic.value = false
   try {
     await switchChatCodingAgent(api, {
       chatId,
@@ -185,6 +195,7 @@ async function cancel() {
     :loading="loading"
     :choices="options?.choices"
     :switching="switching ? providers[switching].label : undefined"
+    :automatic-switch="automaticSwitch"
     :switch-error="error || loadError || options?.switching?.error || undefined"
     @resume="emit('resume')"
     @switch="choose"

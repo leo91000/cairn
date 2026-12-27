@@ -81,6 +81,7 @@ import build.cairn.app.system.OpenConversation
 import build.cairn.app.system.chatNoticeTitle
 import build.cairn.app.system.clearChatNotifications
 import build.cairn.app.system.followable
+import build.cairn.contracts.ChatFallback
 import build.cairn.contracts.ChatInput
 import build.cairn.contracts.ChatMessageReference
 import build.cairn.contracts.EditChatMessage
@@ -220,8 +221,9 @@ internal fun ChatPage(
         }
     val synced = live.synced && !live.catchingUp
     // If the stream wins the race against the POST, recheck after acknowledgement.
-    LaunchedEffect(synced, chat?.execution, composer.acceptedMessage) {
-        if (synced) chat?.execution?.let { Analytics.observeTurn(it) }
+    val moving = chat?.codingAgentSwitch != null
+    LaunchedEffect(synced, chat?.execution, moving, composer.acceptedMessage) {
+        if (synced) chat?.execution?.let { Analytics.observeTurn(it, moving) }
     }
     // The member's agents may load after the new conversation opened, and a kept message may be
     // meant for an agent deleted since.
@@ -1055,6 +1057,25 @@ internal fun ChatPage(
         if (compact && !writing) Analytics.track("conversation_composer_expanded")
         writing = true
     }
+    val movedAt = chat?.fallback?.at
+    LaunchedEffect(movedAt) {
+        val fallback = chat?.fallback ?: return@LaunchedEffect
+        val chosen = ChosenModel(chosenProvider, composer.model)
+        composer.followFallback(fallback, chosen)
+    }
+    /** The next message goes back to the model the conversation left; writing it comes next. */
+    fun returnToFirstModel(first: ChatFallback) {
+        chooseProvider(first.provider)
+        composer.model = first.model
+        composer.reasoning = first.reasoning
+        composer.speed = firstModelSpeed(first)
+        Analytics.track(
+            "conversation_fallback_left",
+            mapOf("coding_agent" to first.provider),
+        )
+        beginWriting()
+        composerFocus.requestFocus()
+    }
     fun closeComposer() {
         writing = false
         focusManager.clearFocus()
@@ -1338,8 +1359,9 @@ internal fun ChatPage(
                         )
                         ActionIcon("Masquer l’erreur", CairnIcons.Close) { errorDismissed = true }
                     }
-                // A recovery the conversation opens with is already there.
-                if (quota == null && diskWait == null)
+                // A recovery the conversation opens with is already there. A change of coding agent
+                // stops the turn: its card says so.
+                if (quota == null && diskWait == null && chat?.codingAgentSwitch == null)
                     ChatRunWaitingNotice(
                         chat?.execution,
                         openConnections,
@@ -2260,6 +2282,36 @@ internal fun ChatPage(
                         if (goal != null && goalState != null)
                             GoalBar(goal, goalState, state.busy, !readOnly) { updateGoal(it) }
                         requestPlan?.let { PlanBar(it) }
+                        val fallback = chat?.fallback
+                        if (
+                            fallback != null &&
+                                quota == null &&
+                                retryNotice(chat.execution) == null &&
+                                chatWaitNotice(chat.execution) == null
+                        ) {
+                            val current =
+                                ChosenModel(currentProvider, conversationAssistant?.model.orEmpty())
+                            ChatFallbackBanner(
+                                chatFallbackNotice(
+                                    fallback,
+                                    current,
+                                    state.modelCatalog(fallback.provider).models,
+                                ),
+                                returning =
+                                    returnsToFirstModel(
+                                        fallback,
+                                        current,
+                                        ChosenModel(chosenProvider, composer.model),
+                                    ),
+                                enabled = composerEnabled && composer.editing == null,
+                                goBack =
+                                    if (readOnly) null
+                                    else
+                                        ({
+                                            returnToFirstModel(fallback)
+                                        }),
+                            )
+                        }
                         openedSubagent?.let { selected ->
                             SubagentSheet(
                                 subagentTeams,

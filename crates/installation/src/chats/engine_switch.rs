@@ -101,4 +101,25 @@ impl Db<'_> {
         self.0.prepare_cached("INSERT INTO conversation_engine_switches(chat_id,request_id,turn_id,provider,model,pending,error,retry_at,receipt_expires_at,current_expires_at,is_current,revision) VALUES(?,?,?,?,?,?,?,?,?,?,1,?) ON CONFLICT(chat_id,request_id) DO UPDATE SET pending=excluded.pending,error=excluded.error,retry_at=excluded.retry_at,current_expires_at=excluded.current_expires_at,is_current=1,revision=excluded.revision")?.execute(params![value.chat_id,value.request_id,value.turn_id,value.provider,value.model,value.pending,value.error,value.retry_at,value.receipt_expires_at,value.current_expires_at,id()])?;
         Ok(())
     }
+
+    /// Whether a request named like `prefix` moved this conversation lately.
+    pub(super) fn engine_switched_by(&self, chat: &str, prefix: &str) -> Result<bool> {
+        Ok(self
+            .0
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM conversation_engine_switches
+                 WHERE chat_id=?1 AND substr(request_id,1,length(?2))=?2 AND pending=0)",
+            )?
+            .query_row(params![chat, prefix], |row| row.get(0))?)
+    }
+
+    /// Removes a request together with its receipt, as if nobody had made it.
+    pub(super) fn forget_engine_switch(&self, value: &EngineSwitch) -> Result<()> {
+        self.0
+            .prepare_cached(
+                "DELETE FROM conversation_engine_switches WHERE chat_id=? AND request_id=?",
+            )?
+            .execute(params![value.chat_id, value.request_id])?;
+        Ok(())
+    }
 }

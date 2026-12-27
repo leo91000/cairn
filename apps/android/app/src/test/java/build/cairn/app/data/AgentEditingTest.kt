@@ -403,6 +403,57 @@ class AgentEditingTest {
     }
 
     @Test
+    fun aFallbackIsAnEngineChangeThatRebasesAndIsRemovedOutLoud() {
+        val claude = AgentFallback(provider = "claude", model = "opus")
+        val removed = AgentFallback(provider = null)
+        val saved = agent.copy(fallback = claude)
+
+        // Removing a saved one is said; one never saved is only left out.
+        assertEquals(removed, withFallback(saved, saved, null).fallback)
+        assertNull(withFallback(saved, agent, null).fallback)
+        assertNull(saved.copy(fallback = removed).chosenFallback)
+
+        for ((base, edited) in
+            listOf(
+                agent to saved,
+                saved to saved.copy(fallback = claude.copy(model = "sonnet")),
+                saved to saved.copy(fallback = removed),
+            )) {
+            assertTrue(profileChanged(base, edited))
+            assertEquals(listOf(AgentSection.Engine), agentChanges(base, AgentDraft(edited)))
+            assertEquals(edited.fallback, agentSettings(edited).fallback)
+        }
+        assertFalse(profileChanged(agent, agent.copy(fallback = removed)))
+        assertTrue(agentChanges(agent, AgentDraft(agent.copy(fallback = removed))).isEmpty())
+
+        val renamed = agent.copy(name = "Changed")
+        assertEquals(claude, rebaseAgent(agent, renamed, saved).fallback)
+        assertEquals(claude, rebaseAgent(agent, saved, renamed).fallback)
+        assertEquals(
+            removed,
+            rebaseAgent(saved, saved.copy(fallback = removed), saved.copy(name = "Changed"))
+                .fallback,
+        )
+    }
+
+    @Test
+    fun oneCodingAgentNeedsTwoNamedModels() {
+        fun problem(provider: String, model: String, fallback: AgentFallback) =
+            agentErrors(
+                AgentDraft(agent.copy(provider = provider, model = model, fallback = fallback))
+            )[AgentSection.Engine]
+
+        val sol = AgentFallback(provider = "codex", model = "gpt-6-sol")
+        assertNull(problem("claude", "", AgentFallback(provider = "codex")))
+        assertNull(problem("codex", "gpt-6-luna", sol))
+        assertEquals("Choisissez un autre modèle de secours.", problem("codex", "gpt-6-sol", sol))
+        val unnamed =
+            "Pour un secours avec le même assistant de code, choisissez les deux modèles par leur nom."
+        assertEquals(unnamed, problem("codex", "", sol))
+        assertEquals(unnamed, problem("codex", "gpt-6-sol", AgentFallback(provider = "codex")))
+    }
+
+    @Test
     fun invalidDraftsPointToTheirSection() {
         val invalid = AgentDraft(agent.copy(name = " "), timeout = "900")
         val errors = agentErrors(invalid)

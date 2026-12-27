@@ -16,6 +16,7 @@ use crate::{
         Lease, broker,
         output_redactions::{History, Observation},
     },
+    chats::fallback::Outcome,
     config::now,
     error::{Error, Result},
     execution,
@@ -1593,6 +1594,27 @@ impl Execution<'_> {
         // failed. Re-enter admission only after the normal cleanup fence.
         if saved.confirmed_codex_quota() {
             return Err(Error::conflict(saved.last_error()));
+        }
+        // Without a session, or in a live environment, an exhausted account ends the turn.
+        if self.may_switch_account(&exit)
+            && !saved.wait_launch_claimed(self.run)
+            && (session.is_none() || has_live_environment(&saved, self.retained, &workspace.env))
+        {
+            match self.fall_back().await? {
+                Outcome::Started => {
+                    self.finish(workspace, &exit, &saved, session.is_some())
+                        .await?;
+                    return Ok(Attempt::Finished);
+                }
+                Outcome::Unavailable(reason) => {
+                    // The turn ends with its coding agent's own error, which clients recognize.
+                    let id = self.id.clone();
+                    s.store
+                        .transaction(move |db| db.event(&id, &EventKind::Status, &reason, None))
+                        .await?;
+                }
+                Outcome::Unchanged => {}
+            }
         }
         if let Some(session) = session.as_ref()
             && self.may_switch_account(&exit)

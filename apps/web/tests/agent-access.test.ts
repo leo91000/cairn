@@ -8,8 +8,11 @@ import {
   accessSummary,
   backendOf,
   changes,
+  chosenFallback,
   draftOf,
   errorSection,
+  fallbackCandidates,
+  fallbackProblem,
   grantableConnection,
   grantablePackages,
   issues,
@@ -915,4 +918,53 @@ it('edits the Codex speed with the model and preserves it when rebasing', () => 
   const rebased = rebaseDraft(saved, mine, theirs)
   expect(rebased).toMatchObject({ speed: 'priority', reasoning: 'low' })
   expect(errorSection('Speed applies only to Codex agents. Remove it or choose Codex.')).toBe('model')
+})
+
+it('proposes a fallback the agent can run', () => {
+  const agent = newAgentDraft()
+  expect(fallbackCandidates(agent)).toEqual(['claude', 'antigravity'])
+  expect(fallbackCandidates({ ...agent, provider: 'claude', access: { ...agent.access, sandbox: 'read-only' } })).toEqual(['codex'])
+})
+
+it('saves, removes and merges the fallback model', () => {
+  const opus = {
+    provider: 'claude',
+    model: 'opus',
+    reasoning: '',
+    speed: '',
+  } as const
+  const none = newAgentDraft()
+  const saved = { ...none, fallback: opus }
+  expect(changes(none, saved)).toEqual(['model'])
+  expect(changes(saved, { ...none, fallback: { ...opus, reasoning: 'high' } })).toEqual(['model'])
+
+  // Turned off again before saving, nothing is sent; a saved one is removed out loud.
+  expect(chosenFallback(none, null)).toBeUndefined()
+  const removed = { ...none, fallback: chosenFallback(saved, null) }
+  expect(removed.fallback?.provider).toBeNull()
+  expect(changes(saved, removed)).toEqual(['model'])
+  expect(changes(none, removed)).toEqual([])
+
+  const elsewhere = { ...saved, description: 'Changed elsewhere' }
+  expect(rebaseDraft(saved, removed, elsewhere)).toMatchObject({ fallback: { provider: null }, description: 'Changed elsewhere' })
+  expect(rebaseDraft(none, { ...none, name: 'Renamed' }, elsewhere).fallback).toEqual(opus)
+})
+
+it('refuses a fallback that is the first model', () => {
+  const draft = { ...newAgentDraft(), provider: 'codex', model: 'gpt-6-sol' } as const
+  const fallback = (provider: 'codex' | 'claude', model: string) => ({
+    ...draft,
+    fallback: {
+      provider,
+      model,
+      reasoning: '',
+      speed: '',
+    },
+  })
+  expect(fallbackProblem(draft)).toBe('')
+  expect(fallbackProblem(fallback('claude', ''))).toBe('')
+  expect(fallbackProblem(fallback('codex', 'gpt-6-luna'))).toBe('')
+  expect(fallbackProblem(fallback('codex', ''))).toBe('To use the same coding agent as a fallback, choose both models by name.')
+  expect(fallbackProblem({ ...fallback('codex', 'gpt-6-luna'), model: '' })).toBe('To use the same coding agent as a fallback, choose both models by name.')
+  expect(fallbackProblem(fallback('codex', 'gpt-6-sol'))).toBe('Choose another model for the fallback.')
 })

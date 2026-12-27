@@ -355,15 +355,35 @@ pub(super) fn stopping_for_wait(db: &Db<'_>, chat: &Conversation, run: &Value) -
     Ok(takeover_for_turn(db, &chat.id, run)?.is_some())
 }
 
+/// Marks a turn that goes on elsewhere: on another coding agent, or on another account. The
+/// failure or stop before the mark did not end it.
+pub(crate) const SWITCHED_TURN: &str = "switchedTurnId";
+
+/// The mark of the current turn of `run`, for the event that announces the move.
+pub(crate) fn switched_turn(run: &Value) -> Option<Value> {
+    run["chatExecution"]["messageId"]
+        .as_str()
+        .map(|turn| json!({ SWITCHED_TURN: turn }))
+}
+
 /// Links the terminal event to this wakeup, so a plugin can follow the continuation
 /// once it launches. If Stop or new input replaced the wait, it reports cancellation.
+/// A turn stopped to start again on another coding agent names itself: it has not ended.
 pub(crate) fn stop_event_payload(db: &Db<'_>, run: &Value) -> Result<Option<Value>> {
     let chat_id = crate::validation::text(run, "chatId");
     let Some(chat) = db.conversation(chat_id)? else {
         return Ok(None);
     };
-    Ok(takeover_for_turn(db, &chat.id, run)?
-        .map(|takeover| json!({ "waitTakeoverWakeupId": takeover.wakeup_id })))
+    if let Some(takeover) = takeover_for_turn(db, &chat.id, run)? {
+        return Ok(Some(json!({ "waitTakeoverWakeupId": takeover.wakeup_id })));
+    }
+    Ok(db
+        .engine_switch(chat_id)?
+        .filter(|switch| {
+            switch.pending
+                && run["chatExecution"]["messageId"].as_str() == Some(switch.turn_id.as_str())
+        })
+        .map(|switch| json!({ SWITCHED_TURN: switch.turn_id })))
 }
 
 /// Whether the scheduler dispatched the current turn as a wakeup.

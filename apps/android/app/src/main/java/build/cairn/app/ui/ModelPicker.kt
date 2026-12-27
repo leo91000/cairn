@@ -259,6 +259,8 @@ internal fun ModelPicker(
     changeProvider: ((String) -> Unit)? = null,
     switching: Boolean = false,
     field: Boolean = false,
+    /** The choice is an agent's second model. */
+    fallback: Boolean = false,
     conversationDefault: Boolean = false,
     speed: String = "",
     defaultSpeed: String = "",
@@ -407,7 +409,16 @@ internal fun ModelPicker(
     }
     Box(modifier) {
         if (field)
-            FieldTrigger(provider, modelLabel, effectiveEffort, speedTag, enabled, summary, ::show)
+            FieldTrigger(
+                provider,
+                modelLabel,
+                effectiveEffort,
+                speedTag,
+                enabled,
+                summary,
+                fallback,
+                ::show,
+            )
         else PillTrigger(provider, modelLabel, effectiveEffort, speedTag, enabled, summary, ::show)
     }
     if (open)
@@ -680,6 +691,12 @@ internal fun ModelPicker(
                             if (changeProvider != null) "Assistant et modèle" else "Modèle",
                             style = MaterialTheme.typography.titleMedium,
                         )
+                        if (fallback)
+                            Text(
+                                "Utilisés quand le premier modèle est indisponible.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
                         if (inheriting && !field)
                             Text(
                                 "Ces réglages s’appliquent au prochain message.",
@@ -1166,6 +1183,7 @@ private fun FieldTrigger(
     speed: String,
     enabled: Boolean,
     summary: String,
+    fallback: Boolean,
     open: () -> Unit,
 ) {
     Surface(
@@ -1175,10 +1193,15 @@ private fun FieldTrigger(
         color = MaterialTheme.colorScheme.surface,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         modifier =
-            Modifier.fillMaxWidth().testTag("model-picker").semantics {
-                contentDescription =
-                    "Choisir l’assistant, le modèle, le raisonnement et la vitesse : $summary"
-            },
+            Modifier.fillMaxWidth()
+                .testTag(if (fallback) "fallback-model-picker" else "model-picker")
+                .semantics {
+                    contentDescription =
+                        if (fallback)
+                            "Choisir l’assistant, le modèle, le raisonnement et la vitesse de secours : $summary"
+                        else
+                            "Choisir l’assistant, le modèle, le raisonnement et la vitesse : $summary"
+                },
     ) {
         Row(
             Modifier.padding(horizontal = 14.dp, vertical = 12.dp),

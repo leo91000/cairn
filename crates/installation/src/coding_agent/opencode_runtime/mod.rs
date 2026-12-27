@@ -923,6 +923,22 @@ impl Catalog {
             .as_ref()
             .and_then(|catalog| lookup(catalog, model, provider)))
     }
+
+    /// Whether the last catalog covers `provider`: a partial one can miss it entirely.
+    pub fn lists(&self, provider: &str) -> bool {
+        let latest = self
+            .latest
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        latest
+            .as_ref()
+            .and_then(|catalog| catalog["models"].as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry["routes"].as_array())
+            .flatten()
+            .any(|route| route["provider"] == provider)
+    }
 }
 
 impl Catalog {

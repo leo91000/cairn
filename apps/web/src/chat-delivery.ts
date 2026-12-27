@@ -50,6 +50,11 @@ export function chatWaitNotice(run: ConversationExecution | null | undefined) {
   }
 }
 
+/** The wait to show above the composer. A change of coding agent stops the turn: its card says so. */
+export function shownWaitNotice(chat: ChatDetail | null | undefined) {
+  return chat?.codingAgentSwitch ? null : chatWaitNotice(chat?.execution)
+}
+
 /**
  * Once a submission appears in the queue, the server owns its lifetime.
  * Another device can resolve it without us ever seeing the cancelled row.

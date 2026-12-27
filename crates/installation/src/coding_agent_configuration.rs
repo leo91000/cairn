@@ -274,6 +274,38 @@ pub(crate) fn attach_defaults(db: &Db<'_>, agents: &mut [Agent]) -> Result<()> {
     Ok(())
 }
 
+/// `choice` with its empty model, reasoning and speed taken from the native configuration
+/// of its coding agent, as the settings show them.
+pub(crate) fn resolve_fallback(
+    db: &Db<'_>,
+    agent_id: &str,
+    choice: &AgentFallback,
+) -> Result<AgentFallback> {
+    let mut resolved = choice.clone();
+    let Some(provider) = choice.provider.map(Provider::from) else {
+        return Ok(resolved);
+    };
+    let agent_id = uuid::Uuid::parse_str(agent_id).map_err(|_| Error::bad("Invalid agent ID."))?;
+    let mut value = record(db, provider, None)?.value;
+    let own = record(db, provider, Some(AgentId(agent_id)))?;
+    merge(&mut value, &own.value);
+    for path in own.removed {
+        set(&mut value, &path, None)?;
+    }
+
+    let defaults = preferences(&value, provider);
+    for (field, default) in [
+        (&mut resolved.model, defaults.model),
+        (&mut resolved.reasoning, defaults.reasoning),
+        (&mut resolved.speed, defaults.speed),
+    ] {
+        if field.is_empty() {
+            *field = default;
+        }
+    }
+    Ok(resolved)
+}
+
 /// Validate resolved preferences while preserving empty, inheriting profile fields.
 pub(crate) fn validate_profile(db: &Db<'_>, agent: &Agent) -> Result<()> {
     let provider = Provider::from(agent.settings.provider);

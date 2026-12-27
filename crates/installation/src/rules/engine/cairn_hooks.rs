@@ -440,6 +440,7 @@ fn advance(db: &Db<'_>, chat: &str, at: i64) -> Result<Option<Advanced>> {
              ('chat.user','chat.wakeup','turn.started','turn.completed','turn.failed','retry.scheduled') \
              OR (type='status' AND (text IN ('failed','cancelled','interrupted') \
              OR json_extract(payload,'$.chatOperation')='compact' \
+             OR json_type(payload,'$.switchedTurnId')='text' \
              OR json_type(payload,'$.hookRuleTurn')='object' \
              OR json_type(payload,'$.hookRuleDepth')='integer'))) ORDER BY id LIMIT ?3",
         )?
@@ -560,6 +561,11 @@ fn advance(db: &Db<'_>, chat: &str, at: i64) -> Result<Option<Advanced>> {
                 watch.failed = None;
                 watch.error = None;
             }
+            // Moving to another coding agent or account: the same turn goes on.
+            "status" if payload[crate::chats::continuation::SWITCHED_TURN].is_string() => {
+                watch.failed = None;
+                watch.error = None;
+            }
             "turn.failed" if watch.open && payload["afterStop"] != true => {
                 watch.failed = Some(id);
                 watch.error =
@@ -601,7 +607,9 @@ fn advance(db: &Db<'_>, chat: &str, at: i64) -> Result<Option<Advanced>> {
     // succeeded still reports its turn's end.
     let state = db.run(chat)?.unwrap_or(Json::Null);
     let status = RunStatus::of(&state);
-    let working = status.is_some_and(RunStatus::is_active) || state["recoveryPending"] == true;
+    let working = status.is_some_and(RunStatus::is_active)
+        || state["recoveryPending"] == true
+        || crate::chats::coding_agent::pending_for_run(db, chat)?;
     if complete && watch.open && !working {
         let outcome = match status {
             Some(RunStatus::Cancelled) => Some("cancelled"),

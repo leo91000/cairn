@@ -2891,7 +2891,13 @@ async fn engine_switch_requesters_reach_the_conversation_for_good() {
 
 #[tokio::test]
 async fn profile_engine_changes_reach_conversations_whose_source_moves() {
-    for by_agent in [false, true] {
+    // The fallback moves them later, without anyone asking for it.
+    for (by_agent, change) in [
+        (false, json!({ "provider": "claude", "model": "" })),
+        (true, json!({ "provider": "claude", "model": "" })),
+        (false, json!({ "fallback": { "provider": "claude" } })),
+        (true, json!({ "fallback": { "provider": "claude" } })),
+    ] {
         let f = granted().await;
         common::relay_fixture::allow_member(&f.s, MEMBER, MAIN_AGENT_ID).await;
         let write = json!({ "definition": definition(&f, MAIN_AGENT_ID), "enabled": false });
@@ -2904,8 +2910,7 @@ async fn profile_engine_changes_reach_conversations_whose_source_moves() {
         // profile, although no text changed.
         let current = f.s.store.agent(MAIN_AGENT_ID).await.unwrap().unwrap();
         let mut settings = serde_json::to_value(&current.settings).unwrap();
-        settings["provider"] = "claude".into();
-        settings["model"] = "".into();
+        cairn_installation::store::merge(&mut settings, &change);
         let input = json!({
             "agentId": MAIN_AGENT_ID,
             "revision": current.revision,

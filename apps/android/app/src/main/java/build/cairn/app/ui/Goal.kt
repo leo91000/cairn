@@ -96,7 +96,10 @@ internal fun goalState(chat: Chat): GoalState? {
     val goal = chat.goal ?: return null
     // A stop, a failure, a plan turn or a paused queue holds an active goal until someone
     // resumes it.
-    val stopped = chat.execution?.status in setOf("failed", "interrupted", "cancelled")
+    // A turn moving to another coding agent stops on the way: it goes on by itself.
+    val stopped =
+        chat.codingAgentSwitch == null &&
+            chat.execution?.status in setOf("failed", "interrupted", "cancelled")
     val turn = chat.execution?.chatExecution
     val planned =
         chat.execution?.status == "succeeded" &&

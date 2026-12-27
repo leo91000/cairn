@@ -2189,6 +2189,79 @@ async fn replies_wait_for_the_turn_cairn_retries_after_a_failure() {
 }
 
 #[tokio::test]
+async fn replies_follow_a_turn_that_moves_to_another_coding_agent() {
+    // What the first coding agent began to say is no answer when the second gives none.
+    let silence = "The agent finished without a text reply. Open the conversation in Cairn.";
+    for (answer, expected) in [(Some("hello back"), "hello back"), (None, silence)] {
+        let (_root, s, connection) = fixture().await;
+        let turn = ReplyTurn::start(&s, &connection).await;
+        let delivery = common::plugin_deliveries(&s.store).await.unwrap().remove(0);
+        let reply = async || {
+            common::plugin_reply(&s, &connection, &delivery)
+                .await
+                .unwrap()
+        };
+        let switch = async |pending: bool| {
+            let switch = cairn_installation::chats::engine_switch::EngineSwitch {
+                chat_id: turn.run_id.clone(),
+                request_id: "fallback:fixture".into(),
+                turn_id: text(&turn.receipt, "messageId").into(),
+                provider: "claude".into(),
+                model: String::new(),
+                pending,
+                error: None,
+                retry_at: None,
+                receipt_expires_at: i64::MAX,
+                current_expires_at: None,
+            };
+            s.store
+                .transaction(move |db| db.save_engine_switch(&switch))
+                .await
+                .unwrap();
+        };
+        let status = async |status: cairn_contracts::RunStatus| {
+            s.store
+                .change_run(
+                    &turn.run_id,
+                    cairn_installation::runs::RunChanges::status(status),
+                )
+                .await
+                .unwrap();
+        };
+
+        turn.user_message().await;
+        turn.event("turn.started", "", None).await;
+        let partial = json!({ "item": { "type": "agent_message", "text": "Let me check" } });
+        turn.event("item.completed", "Let me check", Some(partial))
+            .await;
+        let limit = "Claude AI usage limit reached";
+        let failure = json!({ "error": { "message": limit } });
+        turn.event("turn.failed", limit, Some(failure)).await;
+        switch(true).await;
+        status(cairn_contracts::RunStatus::Cancelled).await;
+        let switched = json!({ "switchedTurnId": turn.receipt["messageId"] });
+        turn.event("status", "cancelled", Some(switched)).await;
+        assert!(reply().await.is_none(), "the turn is moving");
+
+        switch(false).await;
+        status(cairn_contracts::RunStatus::Queued).await;
+        assert!(reply().await.is_none(), "the turn is queued again");
+
+        if let Some(answer) = answer {
+            let item = json!({ "item": { "type": "agent_message", "text": answer } });
+            turn.event("item.completed", answer, Some(item)).await;
+        }
+        turn.event("turn.completed", "", None).await;
+        status(cairn_contracts::RunStatus::Succeeded).await;
+        let completed = reply().await.unwrap();
+        assert_eq!(
+            (completed.text.as_str(), completed.status),
+            (expected, "completed")
+        );
+    }
+}
+
+#[tokio::test]
 async fn replies_do_not_follow_a_retry_stopped_before_it_ran() {
     let (_root, s, connection) = fixture().await;
     let turn = ReplyTurn::start(&s, &connection).await;

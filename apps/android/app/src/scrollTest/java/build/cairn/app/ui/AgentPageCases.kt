@@ -355,6 +355,8 @@ abstract class AgentPageCases {
         val refreshWorkspace = AtomicReference<(() -> Unit)?>(null)
         val failGrantWrites = AtomicBoolean(false)
         val modelConnections = ConcurrentHashMap(mapOf("antigravity" to false))
+        /** Holds connection checks until released, as a slow network would. */
+        val heldConnections = AtomicReference<CountDownLatch?>(null)
         val browserProfiles = ConcurrentHashMap<String, AgentBrowserProfile>()
         val browserProfileDeletes = CopyOnWriteArrayList<String>()
     }
@@ -677,6 +679,7 @@ abstract class AgentPageCases {
                             path == "/api/account/session" -> beaconAccountFixture("fixture")
                             path.endsWith("/models") || path.endsWith("/model-availability") -> {
                                 val provider = path.substringBeforeLast('/').substringAfterLast('/')
+                                heldConnections.get()?.await(15, TimeUnit.SECONDS)
                                 val connected = modelConnections[provider] ?: true
                                 """{"models":[],"connected":$connected}"""
                             }
@@ -789,6 +792,150 @@ abstract class AgentPageCases {
             compose.onNode(sheet and hasText("gemini-saved")).assertExists()
             compose.onNodeWithText("Ouvrir les connexions").performScrollTo().performClick()
             assertEquals("connections", route.get())
+        }
+    }
+
+    @Test
+    fun aFallbackModelIsChosenAndRemoved() {
+        fun fallback(fixture: Fixture) =
+            fixture.saved.last().second["settings"]!!.jsonObject["fallback"]!!.jsonObject
+
+        journey(release.id) { fixture ->
+            open(AgentSection.Engine)
+            val switch = hasContentDescription("Modèle de secours") and isToggleable()
+            compose.onNodeWithTag("fallback-model-picker").assertDoesNotExist()
+            compose.onNode(switch).performScrollTo().assertIsOff().performClick().assertIsOn()
+            waitForFallback()
+            // Another coding agent is proposed: the first one's limits do not reach it.
+            compose
+                .onNodeWithTag("fallback-model-picker")
+                .assertContentDescriptionContains("Claude Code", substring = true)
+            back()
+            compose.onNodeWithTag("agent-section-Engine").performScrollTo()
+            waitForText("puis Claude Code", substring = true)
+            compose.onNodeWithText("Enregistrer").performClick()
+            confirmReview()
+            compose.waitUntil(15000) { fixture.saved.size == 1 }
+            assertEquals("claude", fallback(fixture)["provider"]!!.jsonPrimitive.content)
+
+            compose.waitUntil(15000) {
+                compose.onAllNodesWithText("Enregistrer").fetchSemanticsNodes().isEmpty()
+            }
+            open(AgentSection.Engine)
+            compose.onNode(switch).performScrollTo().assertIsOn().performClick().assertIsOff()
+            compose.onNodeWithTag("fallback-model-picker").assertDoesNotExist()
+            back()
+            compose.onNodeWithText("Enregistrer").performClick()
+            confirmReview()
+            compose.waitUntil(15000) { fixture.saved.size == 2 }
+            assertEquals(JsonNull, fallback(fixture)["provider"])
+        }
+    }
+
+    /** The switch checks the connections before it proposes a coding agent. */
+    private fun waitForFallback() =
+        compose.waitUntil(15000) {
+            compose.onAllNodesWithTag("fallback-model-picker").fetchSemanticsNodes().isNotEmpty()
+        }
+
+    @Test
+    fun aNewFallbackStartsOnACodingAgentConnectedSinceTheAppOpened() {
+        journey(release.id) { fixture ->
+            fixture.modelConnections["claude"] = false
+            fixture.modelConnections["antigravity"] = true
+            open(AgentSection.Engine)
+            val switch = hasContentDescription("Modèle de secours") and isToggleable()
+            compose.onNode(switch).performScrollTo().performClick().assertIsOn()
+            waitForFallback()
+            compose
+                .onNodeWithTag("fallback-model-picker")
+                .assertContentDescriptionContains("Antigravity", substring = true)
+        }
+    }
+
+    @Test
+    fun aNewFallbackStartsAlsoOnceItsSectionIsClosed() {
+        journey(release.id) { fixture ->
+            open(AgentSection.Engine)
+            val checks = CountDownLatch(1)
+            fixture.heldConnections.set(checks)
+            val switch = hasContentDescription("Modèle de secours") and isToggleable()
+            compose.onNode(switch).performScrollTo().performClick().assertIsOn()
+            back()
+            compose.onNodeWithText("Enregistrer").assertDoesNotExist()
+            checks.countDown()
+            compose.onNodeWithTag("agent-section-Engine").performScrollTo()
+            waitForText("puis Claude Code", substring = true)
+            waitForEnabled("Enregistrer")
+        }
+    }
+
+    @Test
+    fun aFallbackIsSavedOnlyOnceItsCodingAgentIsConnected() {
+        journey(release.id) { fixture ->
+            open(AgentSection.Engine)
+            val switch = hasContentDescription("Modèle de secours") and isToggleable()
+            compose.onNode(switch).performScrollTo().performClick().assertIsOn()
+            waitForFallback()
+            back()
+            fixture.modelConnections["claude"] = false
+            compose.onNodeWithText("Enregistrer").performClick()
+            confirmReview()
+            waitForText("Connectez Claude Code ou choisissez un autre assistant de code.")
+            assertTrue(fixture.saved.isEmpty())
+        }
+    }
+
+    @Test
+    fun aRecoveredCreationLosesTheFallbackRemovedMeanwhile() {
+        journey("", prepare = { it.loseCreation.set(true) }) { fixture ->
+            open(AgentSection.Identity)
+            compose.onNodeWithText("Nom").performTextReplacement("Nouvel agent")
+            back()
+            open(AgentSection.Engine)
+            val switch = hasContentDescription("Modèle de secours") and isToggleable()
+            compose.onNode(switch).performScrollTo().performClick().assertIsOn()
+            waitForFallback()
+            back()
+            compose.onNodeWithText("Créer l’agent").performClick()
+            waitForText("Sauvegarde de l’agent non confirmée", substring = true)
+
+            open(AgentSection.Engine)
+            compose.onNode(switch).performScrollTo().performClick().assertIsOff()
+            back()
+            waitForEnabled("Créer l’agent")
+            compose.onNodeWithText("Créer l’agent").performClick()
+            compose.waitUntil(15000) { fixture.saved.size == 3 }
+            val fallback = fixture.saved.last().second["settings"]!!.jsonObject["fallback"]
+            assertEquals(JsonNull, fallback!!.jsonObject["provider"])
+        }
+    }
+
+    @Test
+    fun aRecoveredCreationIsNotGivenAnUnconnectedFallback() {
+        journey("", prepare = { it.loseCreation.set(true) }) { fixture ->
+            open(AgentSection.Identity)
+            compose.onNodeWithText("Nom").performTextReplacement("Nouvel agent")
+            back()
+            compose.onNodeWithText("Créer l’agent").performClick()
+            waitForText("Sauvegarde de l’agent non confirmée", substring = true)
+            val sent = fixture.saved.size
+
+            open(AgentSection.Engine)
+            val switch = hasContentDescription("Modèle de secours") and isToggleable()
+            compose.onNode(switch).performScrollTo().performClick().assertIsOn()
+            waitForFallback()
+            back()
+            fixture.modelConnections["claude"] = false
+            waitForEnabled("Créer l’agent")
+            compose.onNodeWithText("Créer l’agent").performClick()
+            waitForText(
+                "Connectez Claude Code ou choisissez un autre assistant de code.",
+                substring = true,
+            )
+            // Only the first creation was sent again, without the fallback.
+            assertEquals(sent + 1, fixture.saved.size)
+            assertNull(fixture.saved.last().second["settings"]!!.jsonObject["fallback"])
         }
     }
 

@@ -2,6 +2,7 @@ import type { Agent, Project, Skill } from '../../../packages/contracts/contract
 import type { McpView } from '../../../packages/contracts/mcp'
 import type { ExecutionNode } from '../../../packages/contracts/nodes'
 import type { PluginConnection, PluginEntry } from './plugins'
+import { providers } from '../../../packages/contracts/accounts'
 import { MAIN_AGENT_ID } from '../../../packages/contracts/constants'
 import { LOCAL_NODE_ID } from '../../../packages/contracts/nodes'
 
@@ -136,6 +137,7 @@ export function draftOf(agent: Agent): AgentDraft {
     speed: agent.speed,
     timeoutMinutes: agent.timeoutMinutes ?? 0,
     followupMode: agent.followupMode,
+    fallback: agent.fallback,
     access: {
       backend: access.backend,
       nodes: access.nodes === null ? null : [...access.nodes],
@@ -231,6 +233,7 @@ export function rebaseDraft(base: AgentDraft, mine: AgentDraft, theirs: AgentDra
     reasoning: pick(base.reasoning, mine.reasoning, theirs.reasoning),
     speed: pick(base.speed, mine.speed, theirs.speed),
     followupMode: pick(base.followupMode, mine.followupMode, theirs.followupMode),
+    fallback: pick(base.fallback, mine.fallback, theirs.fallback),
     timeoutMinutes: pick(base.timeoutMinutes, mine.timeoutMinutes, theirs.timeoutMinutes),
     access: access as unknown as AgentAccess,
     exclusiveNodes: backendChanged && !compatibleNodes
@@ -551,6 +554,56 @@ function listCount(before: string[] | null, after: string[] | null) {
   return change.scope + change.added.length + change.removed.length
 }
 
+/** The second model an agent continues on, or null without one. */
+export function fallbackOf(draft: Pick<AgentDraft, 'fallback'>) {
+  const { fallback } = draft
+  return fallback?.provider ? { ...fallback, provider: fallback.provider } : null
+}
+
+/**
+ * What to save for `choice`. Removing a saved fallback has to be said: the server keeps one
+ * that is only left out, for editors that do not know it.
+ */
+export function chosenFallback(saved: Pick<AgentDraft, 'fallback'>, choice: AgentDraft['fallback'] | null): AgentDraft['fallback'] {
+  if (choice)
+    return choice
+  return fallbackOf(saved)
+    ? {
+        provider: null,
+        model: '',
+        reasoning: '',
+        speed: '',
+      }
+    : undefined
+}
+
+function sameFallback(left: AgentDraft, right: AgentDraft) {
+  const [first, second] = [fallbackOf(left), fallbackOf(right)]
+  if (!first || !second)
+    return first === second
+  return (['provider', 'model', 'reasoning', 'speed'] as const).every(key => first[key] === second[key])
+}
+
+/**
+ * The coding agents a new fallback can start on. A second one helps most: its accounts do not share
+ * the first one's limits. Antigravity only runs with YOLO access.
+ */
+export function fallbackCandidates(draft: AgentDraft) {
+  return (Object.keys(providers) as AgentDraft['provider'][])
+    .filter(provider => provider !== draft.provider && !providers[provider].requiresModel
+      && (provider !== 'antigravity' || draft.access.sandbox === 'yolo'))
+}
+
+/** Why the chosen fallback could never take over from the first model. */
+export function fallbackProblem(draft: AgentDraft) {
+  const fallback = fallbackOf(draft)
+  if (fallback?.provider !== draft.provider)
+    return ''
+  if (!draft.model || !fallback.model)
+    return 'To use the same coding agent as a fallback, choose both models by name.'
+  return draft.model === fallback.model ? 'Choose another model for the fallback.' : ''
+}
+
 /** The sections whose saved values differ, one entry per changed value. */
 export function changes(saved: AgentDraft, draft: AgentDraft) {
   const changed: SectionId[] = []
@@ -563,6 +616,7 @@ export function changes(saved: AgentDraft, draft: AgentDraft) {
     add('identity', Number(saved[key] !== draft[key]))
   for (const key of ['provider', 'model', 'reasoning', 'speed'] as const)
     add('model', Number(saved[key] !== draft[key]))
+  add('model', Number(!sameFallback(saved, draft)))
   add('advanced', Number(saved.timeoutMinutes !== draft.timeoutMinutes) + Number((saved.followupMode ?? 'autonomous') !== (draft.followupMode ?? 'autonomous')))
   add('projects', listCount(saved.access.projects, draft.access.projects))
   add('skills', listCount(saved.access.skills, draft.access.skills))

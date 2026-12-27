@@ -259,6 +259,8 @@ internal constructor(
                 submissionId = "",
                 submissionKey = "",
                 submissionProvider = "",
+                submissionModel = "",
+                submissionMovedKey = "",
                 page = held.page.takeIf { open }.orEmpty(),
                 created = null,
             )
@@ -1497,6 +1499,9 @@ data class ChatDraft(
     val submissionKey: String = "",
     /** The coding agent the first try of this submission left with; empty when the server picks. */
     val submissionProvider: String = "",
+    val submissionModel: String = "",
+    /** The key of this submission once its conversation has moved to a fallback model. */
+    val submissionMovedKey: String = "",
     val provider: String = "",
     /** The coding agent whose catalog the choices come from. */
     val catalog: String = "",
@@ -1506,6 +1511,8 @@ data class ChatDraft(
     /** The next messages are plan turns until the user turns it off or implements a plan. */
     val plan: Boolean = false,
     val speed: String = "",
+    /** The move to a fallback model these choices already know of. */
+    val fallbackAt: Long = 0,
     /** Where an unsent new conversation will start; null for an existing one. */
     val target: ConversationTarget? = null,
     /** The new conversation page that writes this draft; another one still open no longer does. */

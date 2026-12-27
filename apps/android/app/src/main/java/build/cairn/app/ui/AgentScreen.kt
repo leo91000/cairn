@@ -306,6 +306,11 @@ private fun AgentPage(
     }
 
     fun update(change: (Agent) -> Agent) = editDraft { it.copy(agent = change(it.agent)) }
+    val startingFallback = rememberSaveable { mutableStateOf(false) }
+    val editable = !saving && review == null
+    StartFallback(vm, state, draft.agent, startingFallback, editable) { fallback ->
+        update { it.copy(fallback = it.chosenFallback ?: fallback) }
+    }
 
     // Tool choices of connections no longer granted stay in the draft, so granting the connection
     // again restores them; only granted ones are saved.
@@ -342,6 +347,11 @@ private fun AgentPage(
         }
     }
 
+    suspend fun requireFallbackConnection(next: AgentFallback?, saved: AgentFallback?) {
+        val provider = next?.provider ?: return
+        if (provider != saved?.provider) requireCodingAgentConnection(provider)
+    }
+
     fun withSettings(agent: Agent, settings: build.cairn.contracts.AgentSettings) =
         agent.copy(
             name = settings.name,
@@ -350,6 +360,7 @@ private fun AgentPage(
             model = settings.model,
             reasoning = settings.reasoning,
             speed = settings.speed,
+            fallback = settings.fallback,
             instructions = settings.instructions,
             timeoutMinutes = settings.timeoutMinutes,
             followupMode = settings.followupMode,
@@ -381,6 +392,10 @@ private fun AgentPage(
 
         suspend fun submitReviewed(input: CreateAgentInput): Agent {
             requireCodingAgentConnection(input.settings.provider)
+            requireFallbackConnection(
+                withSettings(baseline, input.settings).chosenFallback,
+                saved = null,
+            )
             creation.replacePendingCreation(wireJson.encodeToJsonElement(input).jsonObject)
             rememberSubmission(input)
             return vm.api.createAgent(input)
@@ -422,6 +437,10 @@ private fun AgentPage(
             if (creating) creation.id.isBlank() && !creation.pendingCreation
             else edited.provider != baseline.provider
         if (needsConnection) requireCodingAgentConnection(edited.provider)
+        // A creation still to confirm is recovered first: its new fallback is checked with the
+        // update.
+        if (!creation.pendingCreation)
+            requireFallbackConnection(edited.chosenFallback, baseline.chosenFallback)
 
         // Explicit reapproval uses the revision-checked profile API, including grant-only edits.
         val profilePending =
@@ -452,7 +471,16 @@ private fun AgentPage(
                                 "/agents",
                                 value = {
                                     agentSaveBody(
-                                        edited.copy(id = baseline.id, revision = baseline.revision),
+                                        // The agent a recovered creation finds can have a fallback
+                                        // removed here meanwhile.
+                                        withFallback(
+                                            edited.copy(
+                                                id = baseline.id,
+                                                revision = baseline.revision,
+                                            ),
+                                            baseline,
+                                            edited.chosenFallback,
+                                        ),
                                         approved,
                                         mcpIds,
                                         nativeNodeReviews = nativeNodes,
@@ -504,6 +532,11 @@ private fun AgentPage(
                                         } else {
                                             if (edited.provider != baseline.provider)
                                                 requireCodingAgentConnection(edited.provider)
+                                            if (replaying)
+                                                requireFallbackConnection(
+                                                    edited.chosenFallback,
+                                                    baseline.chosenFallback,
+                                                )
                                             vm.api.replaceAgent(
                                                 wireJson.decodeFromJsonElement<ReplaceAgentInput>(
                                                     payload
@@ -571,6 +604,7 @@ private fun AgentPage(
                     "coding_agent" to saved.provider,
                     "followup_mode" to (saved.followupMode ?: "autonomous"),
                     "agent_administration" to (saved.access.agentAdministration == true),
+                    "fallback_agent" to (saved.chosenFallback?.provider ?: "none"),
                 ),
             )
         }
@@ -937,6 +971,7 @@ private fun AgentPage(
                             ::update,
                             !creating && !dirty,
                             saved = baseline.takeUnless { creating && creation.id.isBlank() },
+                            startingFallback = startingFallback,
                             openConnections = { navigate("connections") },
                         ) {
                             navigate(

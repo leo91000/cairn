@@ -2815,6 +2815,131 @@ async fn unmanaged_account_selection_completes_without_a_lease() {
 }
 
 #[tokio::test]
+async fn a_second_reason_joins_the_wait_and_leaves_it() {
+    let root = tempfile::tempdir().unwrap();
+    let (service, mut run) = preparation_fixture(root.path()).await;
+    let id = text(&run, "chatId").to_owned();
+    let first = "Usage exhausted. Waiting for an available Codex account to resume.";
+    let patch = crate::runs::RunChanges {
+        account_wait_reason: Some(Some(first.into())),
+        ..Default::default()
+    };
+    service.store.change_run(&id, patch).await.unwrap();
+    let checkpoint = Checkpoint::new(
+        service.store.clone(),
+        id.clone(),
+        RunCheckpoint::fresh(None),
+    );
+    let mut fixture = ExecutionFixture::new(None);
+    let execution = fixture.execution(&service, &checkpoint, &mut run, root.path().join("run"));
+
+    let second = |why: &str| {
+        let start = crate::chats::fallback::SECOND_REASON;
+        format!("{start}Claude Code, is not available either: {why}.")
+    };
+    for reason in [
+        Some(second("usage limit reached")),
+        Some(second("no account signed in and active")),
+        None,
+    ] {
+        execution
+            .report_second_reason(reason.clone())
+            .await
+            .unwrap();
+        let shown = service.store.run_state(&id).await.unwrap();
+        let expected =
+            reason.map_or_else(|| first.to_owned(), |reason| format!("{first} {reason}"));
+        assert_eq!(shown.account_wait_reason, Some(expected));
+    }
+}
+
+#[tokio::test]
+async fn a_turn_taken_by_a_live_environment_gives_both_reasons() {
+    use crate::common::account_fixture::AccountFixtures;
+
+    let root = tempfile::tempdir().unwrap();
+    let (service, mut run) = preparation_fixture(root.path()).await;
+    let id = text(&run, "chatId").to_owned();
+    for provider in [Provider::Codex, Provider::Claude] {
+        let account = service
+            .accounts
+            .create(&service, provider, "Spent")
+            .await
+            .unwrap();
+        // No credentials exist here. A first reading keeps the next one from replacing the usage.
+        service
+            .accounts
+            .refresh(&service, &account.id)
+            .await
+            .unwrap();
+        let mut account = serde_json::to_value(account).unwrap();
+        account["state"] = "ready".into();
+        account["usage"] = json!({
+            "allowed": true,
+            "checkedAt": now(),
+            "attemptedAt": now(),
+            "windows": [{ "id": "w", "usedPercent": 100, "models": [] }],
+            "resets": null,
+        });
+        service.store.save_account_fixture(account).await.unwrap();
+    }
+    let chat = id.clone();
+    run = service
+        .store
+        .transaction(move |db| {
+            db.set(
+                &format!("agent-fallback:{}", crate::config::MAIN_AGENT_ID),
+                &json!({ "provider": "claude", "model": "opus" }),
+                None,
+            )?;
+            let patch = crate::runs::RunChanges {
+                status: Some(crate::run_status::RunStatus::Queued),
+                account_wait_reason: Some(None),
+                boundary: Some(json!({ "chatExecution": {
+                    "messageId": "turn", "text": "Continue", "attachments": [], "recovery": false,
+                } })),
+                ..Default::default()
+            };
+            db.change_run(&chat, patch)?;
+            Ok(db.run(&chat)?.unwrap())
+        })
+        .await
+        .unwrap();
+    let checkpoint = Checkpoint::new(
+        service.store.clone(),
+        id.clone(),
+        RunCheckpoint::fresh(None),
+    );
+    let mut fixture = ExecutionFixture::new(None);
+    let cancel = fixture.cancel.clone();
+    let mut execution = fixture.execution(&service, &checkpoint, &mut run, root.path().join("run"));
+    let shown = async {
+        loop {
+            let state = service.store.run_state(&id).await.unwrap();
+            if let Some(reason) = state
+                .account_wait_reason
+                .filter(|reason| reason.contains(crate::chats::fallback::SECOND_REASON))
+            {
+                cancel.cancel();
+                return reason;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let (waited, reason) = tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::join!(execution.wait_for_account("", None), shown)
+    })
+    .await
+    .unwrap();
+    waited.unwrap();
+    assert_eq!(
+        reason,
+        "Waiting for a Codex account with available usage. \
+         The fallback, Claude Code, is not available either: usage limit reached."
+    );
+}
+
+#[tokio::test]
 async fn expiration_retires_materialized_admission_rejected_before_checkpoint_publication() {
     use crate::{agent_fixture::StoreAgentFixture, node_fixture::StoreNodeFixture};
     use axum::{Router, http::StatusCode, response::IntoResponse};

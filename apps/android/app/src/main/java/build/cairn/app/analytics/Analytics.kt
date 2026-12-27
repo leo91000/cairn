@@ -259,7 +259,9 @@ class PostHogClient(
         }
     }
 
-    internal fun observeTurn(run: ConversationExecution) {
+    /** A turn [moving] to another coding agent stops on the way: that is not its end. */
+    internal fun observeTurn(run: ConversationExecution, moving: Boolean = false) {
+        if (moving) return
         val messageId = run.chatExecution?.messageId ?: return
         if (run.status !in listOf("succeeded", "failed", "cancelled", "interrupted")) return
         synchronized(lock) {

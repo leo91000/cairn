@@ -41,6 +41,7 @@ use std::collections::HashSet;
 pub use storage::{Conversation, Message, MessageAnswer};
 
 pub mod engine_switch;
+pub(crate) mod fallback;
 #[cfg(test)]
 pub(crate) mod list_measurements;
 #[cfg(test)]
@@ -160,13 +161,16 @@ fn touch(chat: &mut Conversation) {
 
 /// Same text, agent settings and attachments.
 fn same_content(a: &Message, b: &Message) -> bool {
-    a.text == b.text
+    same_request(a, b)
         && a.provider == b.provider
         && a.model == b.model
         && a.reasoning == b.reasoning
-        && a.plan == b.plan
         && a.speed == b.speed
-        && a.attachments == b.attachments
+}
+
+/// Same text and attachments, whatever the model.
+fn same_request(a: &Message, b: &Message) -> bool {
+    a.text == b.text && a.plan == b.plan && a.attachments == b.attachments
 }
 
 // Other domains still accept a JSON projection; current conversation decisions
@@ -335,6 +339,7 @@ fn conversation_view_with_run(
         scheduled_times: followups::times(db, &chat.id)?,
         followups: None,
         next_selection: None,
+        fallback: None,
         answers_held: None,
         turn_returned: run
             .map(|run| turn_returned(db, text(run, "chatId")))
@@ -609,6 +614,13 @@ fn detail_messages(db: &Db<'_>, id: &str, undelivered: bool) -> Result<Value> {
     let mut result = serde_json::to_value(conversation_view_with_run(db, chat, run.as_ref())?)?;
     if let Some(selection) = next_selection {
         result["nextSelection"] = serde_json::to_value(selection)?;
+    }
+    if let Some(fallback) = run
+        .as_ref()
+        .filter(|_| is_active(&result))
+        .and_then(fallback::view)
+    {
+        result["fallback"] = serde_json::to_value(fallback)?;
     }
     if !is_active(&result) {
         result["questions"] = json!([]);
@@ -1110,7 +1122,11 @@ pub(crate) fn send_with_delivery(
         let same_answer = answer
             .as_ref()
             .is_none_or(|(question, _)| existing.question_id.as_deref() == Some(&question.id));
-        if !same_content(existing, &values) || !same_answer {
+        // A move to the fallback rewrote the choices of waiting messages: the rest still tells
+        // a retry, whatever its client knew of the move.
+        let same_message = same_content(existing, &values)
+            || same_request(existing, &values) && fallback::moved(db, chat_id)?;
+        if !same_message || !same_answer {
             return Err(Error::conflict(
                 "This message identifier has already been used.",
             ));

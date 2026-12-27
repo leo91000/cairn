@@ -223,6 +223,12 @@ user can pick another coding agent with an available account to resume that same
 request with its history and files.
 _Avoid_: provider, driver, code assistant
 
+**Fallback model**:
+The second coding agent and model an agent may name. A turn continues on it when no account
+can run the first one, and the conversation stays on it until someone goes back. New
+conversations start on the first model.
+_Avoid_: backup model, secondary model, failover
+
 **Coding agent configuration**:
 Settings specific to a coding engine, shared by default across the installation
 and customizable for each Cairn agent.

@@ -33,7 +33,7 @@ CREATE TABLE agents(
 CREATE INDEX agents_updated ON agents(updated_at DESC,id);
 ";
 
-const COLUMNS: &str = "id,name,provider,description,model,reasoning,speed,instructions,timeout_minutes,revision,created_at,updated_at,avatar_status,avatar_revision,avatar_url,avatar_error, (SELECT json_extract(data,'$') FROM kv WHERE key='agent-followups:' || agents.id)";
+const COLUMNS: &str = "id,name,provider,description,model,reasoning,speed,instructions,timeout_minutes,revision,created_at,updated_at,avatar_status,avatar_revision,avatar_url,avatar_error, (SELECT json_extract(data,'$') FROM kv WHERE key='agent-followups:' || agents.id), (SELECT data FROM kv WHERE key='agent-fallback:' || agents.id)";
 
 fn row(
     row: &rusqlite::Row<'_>,
@@ -61,6 +61,10 @@ fn row(
             instructions: row.get(7)?,
             timeout_minutes: row.get(8)?,
             followup_mode: row.get(16)?,
+            fallback: row
+                .get::<_, Option<String>>(17)?
+                .map(|saved| columns::decode(17, &saved))
+                .transpose()?,
             access,
             exclusive_nodes,
             node_priorities,
@@ -134,6 +138,12 @@ ON CONFLICT(id) DO UPDATE SET name=excluded.name,provider=excluded.provider,desc
             } else {
                 db.delete(&key)?;
             }
+            let key = format!("agent-fallback:{}", agent.id);
+            if let Some(fallback) = &settings.fallback {
+                db.set_as(&key, fallback, None)?;
+            } else {
+                db.delete(&key)?;
+            }
             db.save_permissions(agent)?;
             Ok(agent.clone())
         })
@@ -144,6 +154,7 @@ ON CONFLICT(id) DO UPDATE SET name=excluded.name,provider=excluded.provider,desc
             .prepare_cached("DELETE FROM agents WHERE id=?")?
             .execute([id])?;
         self.delete(&format!("agent-followups:{id}"))?;
+        self.delete(&format!("agent-fallback:{id}"))?;
         self.audit("agents.deleted", &serde_json::json!({ "id": id }))
     }
 

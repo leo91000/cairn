@@ -5,6 +5,7 @@ use super::{
 use crate::{
     accounts::Lease,
     admission_priority::{Before, Owed},
+    chats::fallback::{self, Cause, Outcome},
     config::now,
     error::{Error, Result},
     execution,
@@ -472,7 +473,32 @@ impl Worker {
             .acquire_for_resume(s, &run_id, provider, model, speed, previous)
             .await
         {
+            // Without managed accounts the turn relies on the login of the host, if any.
+            Ok(None) => {
+                match fallback::start(s, &run_id, Cause::Waiting).await? {
+                    Outcome::Started => return Ok(()),
+                    Outcome::Unavailable(reason) => {
+                        // It ends with its coding agent's own error, which clients recognize.
+                        let id = run_id.clone();
+                        s.store
+                            .transaction(move |db| db.event(&id, &EventKind::Status, &reason, None))
+                            .await?;
+                    }
+                    Outcome::Unchanged => {}
+                }
+                None
+            }
             Ok(account) => account,
+            Err(error) if error.is_conflict() => {
+                let error = match fallback::start(s, &run_id, Cause::Waiting).await? {
+                    Outcome::Started => return Ok(()),
+                    Outcome::Unavailable(reason) => {
+                        Error::conflict(format!("{} {reason}", error.message))
+                    }
+                    Outcome::Unchanged => error,
+                };
+                return report_account_wait(s, state, provider, &error).await;
+            }
             Err(error) => return report_account_wait(s, state, provider, &error).await,
         };
         let cancel = CancellationToken::new();
@@ -743,7 +769,7 @@ fn locked_projects(s: &Service, run: &Value) -> impl Iterator<Item = String> {
         .map(|project| text(&project, "id").to_owned())
 }
 
-async fn report_account_wait(
+pub(super) async fn report_account_wait(
     s: &Service,
     run: &ExecutionState,
     provider: Provider,

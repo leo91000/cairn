@@ -1,6 +1,6 @@
 # Agent and project chats
 
-The composer lets you choose **Codex**, **Claude Code**, **OpenCode** or **Antigravity** per message. Changing coding agents preserves the same chat and files, and starts a fresh native session with the visible conversation context. Queued messages retain their coding agent; the current turn finishes before a switch. See [Claude Code](CLAUDE-CODE.md) for context limits and recovery behavior.
+The composer lets you choose **Codex**, **Claude Code**, **OpenCode** or **Antigravity** per message. Changing coding agents preserves the same chat and files, and starts a fresh native session with the visible conversation context. Queued messages retain their coding agent; the current turn finishes before a switch. A conversation that moved to its agent's [fallback model](AGENT-ACCOUNTS.md#fallback-model) says why above the composer, with a button that sends the next message to the first model. Messages already queued for that model follow the conversation to the fallback; those that name another one keep it, and a plan keeps the first model when the fallback cannot plan. See [Claude Code](CLAUDE-CODE.md) for context limits and recovery behavior.
 
 ## Fork a conversation
 

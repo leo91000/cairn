@@ -357,6 +357,13 @@ pub(crate) fn record_message_before_change(db: &Db<'_>, message: &Message) -> Re
     Ok(())
 }
 
+/// Cairn changed only the model choices of `before`: what was attested about it still holds.
+pub(crate) fn keep_attestation(db: &Db<'_>, before: &Message, after: &Message) -> Result<()> {
+    db.0.prepare_cached("UPDATE conversation_entry_writers SET digest=? WHERE message_id=? AND chat_id=? AND digest=?")?
+        .execute(params![entry_digest(after)?, before.id, before.chat_id, entry_digest(before)?])?;
+    Ok(())
+}
+
 /// Attests who wrote a message as it is now stored: sent, edited or answered.
 pub(crate) fn record_message(
     db: &Db<'_>,
@@ -387,7 +394,8 @@ pub(crate) fn record_turn(db: &Db<'_>, run: &str, message: &str) -> Result<()> {
 
 /// A wakeup or an engine switch freezes instructions and skills again without a new
 /// entry. They join the conversation's permanent history under a key that no launch
-/// grant binds, so such a turn still never qualifies.
+/// grant binds. Only a turn switched before its first launch still qualifies through the
+/// message that started it.
 pub(crate) fn record_relaunch(db: &Db<'_>, run: &str, chat: &str) -> Result<()> {
     record_followed(db, run, &format!("relaunch:{}", crate::config::id()), chat)
 }

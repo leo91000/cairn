@@ -8,6 +8,7 @@ import androidx.compose.ui.text.TextRange
 import androidx.test.core.app.ApplicationProvider
 import build.cairn.app.data.*
 import build.cairn.app.initializeSynchronousWorkManager
+import build.cairn.contracts.ChatFallback
 import build.cairn.contracts.PlanApproval
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
@@ -278,6 +279,50 @@ class ComposerStateTest {
         assertEquals("claude", composer.sentProvider("claude"))
     }
 
+    private fun left(at: Long) =
+        ChatFallback(
+            at = at,
+            provider = "codex",
+            model = "gpt-6-sol",
+            reasoning = "",
+            speed = "",
+            reason = "usage",
+        )
+
+    @Test
+    fun `a model the conversation left for its fallback is chosen again only on purpose`() {
+        val composer = ComposerState(ChatDraft())
+        val sol = ChosenModel("codex", "gpt-6-sol")
+        fun choose() {
+            composer.provider = "codex"
+            composer.choose(
+                "codex",
+                agentProvider = "codex",
+                model = "gpt-6-sol",
+                reasoning = "high",
+            )
+        }
+        choose()
+        composer.followFallback(left(1), sol)
+        assertEquals("", composer.model)
+        assertEquals("", composer.reasoning)
+        assertEquals("claude", composer.sentProvider("claude"))
+
+        // Chosen since: it stays, also when the page opens again on its draft.
+        choose()
+        composer.followFallback(left(1), sol)
+        assertEquals("gpt-6-sol", composer.model)
+        val reopened = ComposerState(composer.draft(page = null))
+        reopened.followFallback(left(1), sol)
+        assertEquals("gpt-6-sol", reopened.model)
+
+        // The message sent with it moved again. Another model is no way back, and stays.
+        reopened.followFallback(left(2), sol)
+        assertEquals("", reopened.model)
+        composer.followFallback(left(2), ChosenModel("codex", "gpt-6-luna"))
+        assertEquals("gpt-6-sol", composer.model)
+    }
+
     @Test
     fun `a message brought back before the agent is read leaves its coding agent to the server`() {
         val message = ChatMessage(id = QUEUED, text = "Bonjour", model = "opus")
@@ -398,6 +443,60 @@ class ComposerStateTest {
         composer.provider = ""
         composer.sendAndWait(context(null, provider = "codex"))
         assertEquals(4, sentIds().distinct().size)
+    }
+
+    @Test
+    fun `a retry after the conversation moved to its fallback is the same message`() {
+        answer = { method, path ->
+            if (method == "POST" && path.endsWith("/messages")) refusal(500) else null
+        }
+        val sol = ChosenModel("codex", "gpt-6-sol")
+        for (model in listOf("", "gpt-6-sol")) {
+            val composer = composer()
+            composer.model = model
+            composer.sendAndWait(context(CREATED, provider = "codex"))
+            // The page may have been opened again meanwhile.
+            val reopened = ComposerState(composer.draft(page = null))
+            reopened.followFallback(left(1), sol)
+            reopened.sendAndWait(context(CREATED, provider = "claude"))
+            assertEquals(1, sentIds().takeLast(2).distinct().size)
+            // Lost for good, the first try must not bring the conversation back either.
+            val retry = posts("/chats/$CREATED/messages").last()
+            assertEquals("", retry["provider"]!!.jsonPrimitive.content)
+            assertEquals("", retry["model"]!!.jsonPrimitive.content)
+        }
+
+        // Another model stays chosen: the move changes nothing to its message.
+        val composer = composer()
+        composer.model = "gpt-6-luna"
+        composer.provider = "codex"
+        composer.sendAndWait(context(CREATED, provider = "codex"))
+        composer.followFallback(left(1), ChosenModel("codex", "gpt-6-luna"))
+        composer.sendAndWait(context(CREATED, provider = "codex"))
+        assertEquals(1, posts("/chats/$CREATED/messages").takeLast(2).distinct().size)
+    }
+
+    @Test
+    fun `a message still sending its files when the conversation moves goes with it`() {
+        // A model chosen besides the first one is no way back: it stays.
+        val kept = mapOf("" to "", "gpt-6-sol" to "", "gpt-6-luna" to "codex")
+        for ((model, provider) in kept) {
+            val composer = composer(files = listOf(staged("one")))
+            composer.provider = "codex"
+            composer.model = model
+            answer = { method, _ ->
+                if (method == "PUT") composer.followFallback(left(1), ChosenModel("codex", model))
+                null
+            }
+            composer.sendAndWait(context(CREATED, provider = "codex"))
+
+            val message = posts("/chats/$CREATED/messages").last()
+            assertEquals(provider, message["provider"]!!.jsonPrimitive.content)
+            assertEquals(
+                model.takeIf { provider.isNotEmpty() }.orEmpty(),
+                message["model"]!!.jsonPrimitive.content,
+            )
+        }
     }
 
     @Test
@@ -664,6 +763,8 @@ class ComposerStateTest {
                 submissionId = "id",
                 submissionKey = "key",
                 submissionProvider = "claude",
+                submissionModel = "opus",
+                submissionMovedKey = "moved",
                 provider = "claude",
                 catalog = "codex",
                 catalogAsked = true,

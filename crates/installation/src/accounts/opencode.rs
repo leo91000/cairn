@@ -339,6 +339,14 @@ impl Driver for Opencode {
         true
     }
 
+    fn lists_models(&self, s: &Service, account: &Account, model: &str) -> bool {
+        !model.starts_with(crate::opencode::AUTO)
+            || account
+                .model_provider
+                .as_deref()
+                .is_none_or(|provider| s.opencode.lists(provider))
+    }
+
     async fn prepare(&self, _s: &Service, _id: &str, home: &Path) -> Result<()> {
         private_dir(home).await
     }

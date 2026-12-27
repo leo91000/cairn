@@ -601,6 +601,17 @@
           "maxItems": 100,
           "type": "array"
         },
+        "fallback": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/AgentFallback"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The model this agent continues on when its accounts cannot run a turn.\nOmit on replacement to keep the previous choice while it stays usable; a null provider\nremoves it."
+        },
         "followupMode": {
           "description": "How this agent schedules one-time messages. Defaults to autonomous.\nOmit on replacement to keep the previous choice.",
           "pattern": "^(autonomous|ask|disabled)$",
@@ -731,6 +742,42 @@
       ],
       "type": "object"
     },
+    "AgentFallback": {
+      "additionalProperties": false,
+      "description": "The second choice of an agent: a coding agent with its own model and settings.",
+      "properties": {
+        "model": {
+          "default": "",
+          "description": "Empty for the coding agent's own default.",
+          "maxLength": 100,
+          "type": "string"
+        },
+        "provider": {
+          "description": "Null when the agent has no fallback.",
+          "pattern": "^(codex|claude|opencode|antigravity)$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reasoning": {
+          "default": "",
+          "maxLength": 40,
+          "pattern": "^(?:[a-z][a-z0-9_-]*)?$",
+          "type": "string"
+        },
+        "speed": {
+          "default": "",
+          "maxLength": 40,
+          "pattern": "^(?:[a-z][a-z0-9_-]*)?$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "provider"
+      ],
+      "type": "object"
+    },
     "AgentInput": {
       "additionalProperties": false,
       "properties": {
@@ -786,6 +833,17 @@
           },
           "maxItems": 100,
           "type": "array"
+        },
+        "fallback": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/AgentFallback"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The model this agent continues on when its accounts cannot run a turn.\nOmit on replacement to keep the previous choice while it stays usable; a null provider\nremoves it."
         },
         "followupMode": {
           "description": "How this agent schedules one-time messages. Defaults to autonomous.\nOmit on replacement to keep the previous choice.",
@@ -1279,6 +1337,17 @@
             }
           ],
           "default": null
+        },
+        "fallback": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ChatFallback"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Present while the conversation runs on the fallback's coding agent, or on its model when\nboth models belong to one coding agent. Read with the conversation: lists leave it out."
         },
         "finishedAt": {
           "default": null,
@@ -1883,6 +1952,43 @@
       },
       "required": [
         "messageId"
+      ],
+      "type": "object"
+    },
+    "ChatFallback": {
+      "description": "The model a conversation used before Cairn moved it to its agent's fallback.\nChoose it for the next message to go back.",
+      "properties": {
+        "at": {
+          "format": "int64",
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "model": {
+          "type": "string"
+        },
+        "provider": {
+          "pattern": "^(codex|claude|opencode|antigravity)$",
+          "type": "string"
+        },
+        "reason": {
+          "pattern": "^(usage|account|model)$",
+          "type": "string"
+        },
+        "reasoning": {
+          "type": "string"
+        },
+        "speed": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "provider",
+        "model",
+        "reasoning",
+        "speed",
+        "reason",
+        "at"
       ],
       "type": "object"
     },
@@ -2982,6 +3088,13 @@
     },
     "CodingAgentSwitch": {
       "properties": {
+        "automatic": {
+          "description": "Set when Cairn moves the turn to its agent's fallback, instead of a person.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "error": {
           "type": [
             "string",
@@ -12650,6 +12763,7 @@
     "ChatDeliveryResolution": "deserialize",
     "ChatEvent": "deserialize",
     "ChatExecution": "deserialize",
+    "ChatFallback": "deserialize",
     "ChatFollowup": "deserialize",
     "ChatGoal": "deserialize",
     "ChatHistoryWindowOutput": "serialize",
@@ -13153,6 +13267,17 @@
           "maxItems": 100,
           "type": "array"
         },
+        "fallback": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/AgentFallback"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The model this agent continues on when its accounts cannot run a turn.\nOmit on replacement to keep the previous choice while it stays usable; a null provider\nremoves it."
+        },
         "followupMode": {
           "description": "How this agent schedules one-time messages. Defaults to autonomous.\nOmit on replacement to keep the previous choice.",
           "pattern": "^(autonomous|ask|disabled)$",
@@ -13387,6 +13512,45 @@
         "suspended",
         "blocked",
         "alreadySuspended"
+      ],
+      "type": "object"
+    },
+    "AgentFallback": {
+      "additionalProperties": false,
+      "description": "The second choice of an agent: a coding agent with its own model and settings.",
+      "properties": {
+        "model": {
+          "default": "",
+          "description": "Empty for the coding agent's own default.",
+          "maxLength": 100,
+          "type": "string"
+        },
+        "provider": {
+          "description": "Null when the agent has no fallback.",
+          "pattern": "^(codex|claude|opencode|antigravity)$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reasoning": {
+          "default": "",
+          "maxLength": 40,
+          "pattern": "^(?:[a-z][a-z0-9_-]*)?$",
+          "type": "string"
+        },
+        "speed": {
+          "default": "",
+          "maxLength": 40,
+          "pattern": "^(?:[a-z][a-z0-9_-]*)?$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "provider",
+        "model",
+        "reasoning",
+        "speed"
       ],
       "type": "object"
     },

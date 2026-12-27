@@ -131,6 +131,17 @@ pub trait Driver: Send + Sync {
         false
     }
 
+    /// Whether the last inventory can tell if `account` offers `model`. A discovery that
+    /// failed says nothing about the account.
+    fn lists_models(&self, _s: &Service, _account: &Account, _model: &str) -> bool {
+        true
+    }
+
+    /// Whether usage the account banked is about to end its limit.
+    async fn restoring(&self, _s: &Service, _account: &Account) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Prepares `home` for a lease. Refresh credentials never enter it.
     async fn prepare(&self, s: &Service, id: &str, home: &Path) -> Result<()>;
 
@@ -199,6 +210,8 @@ pub struct Accounts {
     locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     initialized: OnceCell<()>,
     attempted: Mutex<HashMap<String, i64>>,
+    /// When each account began to fail its readings for a reason other than its sign-in.
+    unread: std::sync::Mutex<HashMap<String, i64>>,
     polling: Mutex<()>,
     antigravity_quota: std::sync::Mutex<antigravity::QuotaReads>,
     selection: Mutex<()>,
@@ -272,6 +285,27 @@ pub(crate) fn different_account() -> Error {
     Error::conflict("Sign-in belongs to a different account. Add it as a new account instead.")
 }
 
+/// Why a coding agent's accounts cannot run a model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Unavailable {
+    /// Every account that offers it reached its usage limit.
+    Usage,
+    /// No account is signed in and active.
+    Account,
+    /// No active account offers it.
+    Model,
+}
+
+impl Unavailable {
+    pub(crate) fn explanation(self) -> &'static str {
+        match self {
+            Self::Usage => "usage limit reached",
+            Self::Account => "no account signed in and active",
+            Self::Model => "no account offers this model",
+        }
+    }
+}
+
 /// Clears exhaustion once usage read after it shows the account recovered; otherwise that
 /// usage becomes what the next reading is compared with. Without any usage to compare, a
 /// coding agent that can run on unknown usage tries the account again after `fresh_for`.
@@ -329,6 +363,24 @@ fn capacity(account: &Account, driver: &dyn Driver, model: &str) -> Option<f64> 
     usage.remaining(&driver.usage_model(usage, model))
 }
 
+/// Whether the limit a run reached still keeps the account from running `model`. It covers
+/// every model until usage read since shows it to be the refused model's own: that one has
+/// nothing left, and `model` has.
+pub(crate) fn fenced(account: &Account, driver: &dyn Driver, model: &str) -> bool {
+    let Some(exhausted) = &account.exhausted else {
+        return false;
+    };
+    let usage = account.usage();
+    let read_since = usage.checked_at.is_some_and(|at| at > exhausted.at);
+    let refused = driver.usage_model(&usage, account.provider.run_model(&exhausted.model));
+    let wanted = driver.usage_model(&usage, model);
+    !(read_since
+        && fresh(account, driver)
+        && refused != wanted
+        && !usage.available(&refused)
+        && usage.available(&wanted))
+}
+
 /// Whether usage and state let the account take a new `model` run, ignoring its slots.
 fn schedulable(account: &Account, driver: &dyn Driver, model: &str) -> bool {
     let current = fresh(account, driver);
@@ -337,10 +389,35 @@ fn schedulable(account: &Account, driver: &dyn Driver, model: &str) -> bool {
     let has_capacity =
         capacity(account, driver, model).map_or(!driver.requires_usage(), |n| n > 0.);
     account.is_active()
-        && account.exhausted.is_none()
+        && !fenced(account, driver, model)
         && (current || !driver.requires_usage())
         && !blocked
         && has_capacity
+}
+
+/// Whether the account is known to have no usage left for `model`.
+fn limited(account: &Account, driver: &dyn Driver, model: &str) -> bool {
+    let usage = account.usage();
+    fenced(account, driver, model)
+        || fresh(account, driver) && usage.blocked(&driver.usage_model(&usage, model))
+        || capacity(account, driver, model).is_some_and(|remaining| remaining <= 0.)
+}
+
+/// The error of an account whose reading failed for a reason other than its sign-in, as far
+/// as its coding agent tells.
+fn unread(provider: Provider) -> String {
+    format!(
+        "Unable to read this {} account. Reconnect it and try again.",
+        provider.label()
+    )
+}
+
+/// How long an account can stay unreadable before it counts as signed out.
+const UNREAD_FOR: i64 = 10 * 60_000;
+
+/// Whether the last reading of the account failed for a reason other than its sign-in.
+fn is_unread(account: &Account) -> bool {
+    account.state == AccountState::Error && account.error == unread(account.provider)
 }
 
 fn running(leases: &[Lease], id: &str) -> usize {
@@ -364,6 +441,28 @@ pub(crate) async fn remove_directory(path: &Path) -> Result<()> {
 }
 
 impl Accounts {
+    /// Records when the readings of an account began to fail.
+    pub fn unread_since(&self, id: &str, at: i64) {
+        self.unread
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id.into(), at);
+    }
+
+    /// Whether the account only failed its last readings, and may answer the next one. After a
+    /// restart, its first failed reading starts the time again.
+    fn may_recover(&self, account: &Account) -> bool {
+        let unread = self
+            .unread
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        account.enabled
+            && is_unread(account)
+            && unread
+                .get(&account.id)
+                .is_none_or(|at| now() - at < UNREAD_FOR)
+    }
+
     pub async fn initialize(&self, s: &Service) -> Result<()> {
         self.initialized
             .get_or_try_init(|| async {
@@ -681,6 +780,77 @@ impl Accounts {
         Ok(Error::conflict(message))
     }
 
+    /// Why no account can run `model`, unless one can, or might once a slot frees, or its
+    /// usage, its models or its sign-in can be read again. Only a confirmed limit counts as
+    /// reached.
+    pub(crate) async fn unavailable(
+        &self,
+        s: &Service,
+        provider: Provider,
+        model: &str,
+    ) -> Result<Option<Unavailable>> {
+        self.initialize(s).await?;
+        let driver = provider.driver();
+        if !driver.managed(s).await? {
+            // Only Codex runs without accounts, on the login of the host.
+            return Ok((!codex::host_runs(s).await).then_some(Unavailable::Account));
+        }
+        let model = provider.run_model(model);
+        driver.warm(s, model).await?;
+        let accounts = self.of(s, provider).await?;
+        if accounts.iter().any(|account| self.may_recover(account)) {
+            return Ok(None);
+        }
+        let mut active = false;
+        let mut compatible = false;
+        for account in accounts.iter().filter(|account| account.is_active()) {
+            active = true;
+            if !driver.supports(s, &account.id, model, "").await? {
+                if !driver.lists_models(s, account, model) {
+                    return Ok(None);
+                }
+                continue;
+            }
+            compatible = true;
+            if !limited(account, driver, model) || driver.restoring(s, account).await? {
+                return Ok(None);
+            }
+        }
+        Ok(if compatible {
+            Some(Unavailable::Usage)
+        } else if !active {
+            Some(Unavailable::Account)
+        } else {
+            Some(Unavailable::Model)
+        })
+    }
+
+    /// Why no account can run `model` now, unless one only lacks a free slot. Unlike
+    /// [`Accounts::unavailable`], an account nobody can tell about is not enough.
+    pub(crate) async fn not_ready(
+        &self,
+        s: &Service,
+        provider: Provider,
+        model: &str,
+    ) -> Result<Option<&'static str>> {
+        if let Some(unavailable) = self.unavailable(s, provider, model).await? {
+            return Ok(Some(unavailable.explanation()));
+        }
+        let driver = provider.driver();
+        if !driver.managed(s).await? {
+            return Ok(None);
+        }
+        let model = provider.run_model(model);
+        for account in self.of(s, provider).await? {
+            if schedulable(&account, driver, model)
+                && driver.supports(s, &account.id, model, "").await?
+            {
+                return Ok(None);
+            }
+        }
+        Ok(Some("no account ready yet"))
+    }
+
     /// Whether runs of `provider` wait for the user to connect, reconnect or resume an account.
     pub async fn needs_attention(&self, s: &Service, provider: Provider) -> Result<bool> {
         Ok(provider.driver().managed(s).await?
@@ -847,14 +1017,21 @@ impl Accounts {
                 return Ok(());
             }
             let mut account = self.account(s, id).await?;
+            if error.status >= 500 {
+                let since = is_unread(&account).then(|| {
+                    self.unread
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .get(id)
+                        .copied()
+                });
+                self.unread_since(id, since.flatten().unwrap_or_else(now));
+            }
             account.state = AccountState::Error;
             account.error = if error.status < 500 {
                 error.message
             } else {
-                format!(
-                    "Unable to read this {} account. Reconnect it and try again.",
-                    provider.label()
-                )
+                unread(provider)
             };
             return s.store.save_coding_account(&account).await;
         }
@@ -873,7 +1050,14 @@ impl Accounts {
         let leases = s.store.read(|db| db.account_leases()).await?;
         let mut next = Vec::new();
         for provider in Provider::ALL {
-            if let Some(first) = self.eligible(s, provider, "", "", &leases).await?.first() {
+            // An account can still run some models while one of them reached its limit: it shows
+            // as waiting, and the next one is another.
+            let driver = provider.driver();
+            let ready = self.eligible(s, provider, "", "", &leases).await?;
+            if let Some(first) = ready
+                .iter()
+                .find(|account| status(account, driver, 0, true) == Status::Next)
+            {
                 next.push(first.id.clone());
             }
         }
@@ -1337,6 +1521,43 @@ fn view(account: &Account, leases: &[Lease], next: bool) -> CodingAgentAccount {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_limit_covers_every_model_until_usage_shows_it_is_one_models_own() {
+        let driver = Provider::Claude.driver();
+        let at = now() - 1000;
+        let account = |read_at: i64, general: u8, opus: u8| {
+            let mut account = Account::new(Provider::Claude, "Claude", AccountState::Ready);
+            account.exhausted = Some(Exhaustion {
+                at,
+                model: "claude-opus-5".into(),
+                usage: None,
+            });
+            account.usage = Usage::parse(&json!({
+                "allowed": true,
+                "checkedAt": read_at,
+                "windows": [
+                    { "id": "all", "usedPercent": general, "models": [] },
+                    { "id": "opus", "usedPercent": opus, "models": ["opus"] },
+                ],
+            }));
+            account
+        };
+        for (account, sonnet) in [
+            (account(at + 1, 20, 100), false),
+            // Read before the limit, it cannot tell which model is concerned.
+            (account(at - 1, 20, 100), true),
+            // The account itself is spent.
+            (account(at + 1, 100, 100), true),
+            // Nothing explains the limit.
+            (account(at + 1, 20, 90), true),
+        ] {
+            assert!(fenced(&account, driver, "opus"));
+            assert_eq!(fenced(&account, driver, "sonnet"), sonnet);
+            assert_eq!(limited(&account, driver, "sonnet"), sonnet);
+            assert_eq!(schedulable(&account, driver, "sonnet"), !sonnet);
+        }
+    }
 
     /// A path missing here would leave an interrupted run's credentials behind.
     #[test]

@@ -18,6 +18,8 @@ export interface ChatQuota {
   refusalTitle?: string
   canResumeRefusal?: boolean
   requiresFollowUp?: boolean
+  /** Why the agent's fallback did not take over either. */
+  fallback?: string
 }
 
 const antigravityRefusals = new Map([
@@ -63,6 +65,8 @@ export function chatQuota(run: ConversationExecution | null | undefined, cards: 
   // Admission has no current agent failure; saved failures have an authoritative error.
   const message = savedQuota || refusalTitle ? run.error! : exhausted ? failureMessage : ''
 
+  const fallback = waiting ? /The fallback, .+, is not available either: .+\.$/.exec(run.accountWaitReason ?? '')?.[0] : undefined
+
   return {
     provider: providers[provider].label,
     message,
@@ -71,6 +75,7 @@ export function chatQuota(run: ConversationExecution | null | undefined, cards: 
     reset: /\bresets\b(.*)$/i.exec(message)?.[1]?.trim().replace(/\.$/, '') || (message === failureMessage && limitReset(failureReset)) || null,
     // Pausing the follow-up queue does not pause an execution's capacity wait.
     automatic: waiting,
+    ...(fallback ? { fallback } : {}),
     ...(requiresFollowUp ? { requiresFollowUp } : {}),
     ...(refusalTitle ? { refusalTitle, canResumeRefusal: run.resumeAvailable === true } : {}),
   }

@@ -11,6 +11,7 @@ import {
   resumesOnSend,
   returnedMessages,
   scheduledWakeup,
+  shownWaitNotice,
 } from '../src/chat-delivery'
 import { chat as chatFixture } from './chat-fixture'
 
@@ -147,6 +148,11 @@ describe('chat delivery presentation', () => {
     const resolved = { ...snapshot, resolvedDeliveryIds: [outgoing.id] }
     expect(optimisticMessage(outgoing, resolved)).toBeNull()
     expect(chatDelivery(resolved, [], outgoing).sending).toEqual([])
+  })
+  it('leaves a change of coding agent, which stops the turn, to its own card', () => {
+    const moving = chat([], { ...running, status: 'queued', cancelRequestedAt: 1 })
+    expect(shownWaitNotice(moving)?.message).toContain('Stop requested')
+    expect(shownWaitNotice({ ...moving, codingAgentSwitch: { provider: 'claude', error: null, automatic: true } })).toBeNull()
   })
   it('shows Stop even while waiting to fence a disconnected node', () => {
     const stopping = chat([], {

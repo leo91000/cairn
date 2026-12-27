@@ -72,6 +72,9 @@ describe('goal state', () => {
     expect(goalView(chat())?.action).toBe('pause')
     expect(goalView(chat({ paused: true }))?.action).toBe('resume')
     expect(goalView(chat({ execution: { status: 'failed' } }))?.action).toBe('resume')
+    const moving = { execution: { status: 'cancelled' }, codingAgentSwitch: { provider: 'claude', error: null } }
+    expect(goalView(chat(moving))?.action).toBe('pause')
+    expect(goalView(chat({ ...moving, codingAgentSwitch: null }))?.action).toBe('resume')
     const planned = { plan: true }
     expect(goalView(chat({ execution: { status: 'succeeded', chatExecution: planned } }))?.action).toBe('resume')
     expect(goalView(chat({ execution: { status: 'running', chatExecution: planned } }))?.action).toBe('pause')

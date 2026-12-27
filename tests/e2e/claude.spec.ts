@@ -11,6 +11,7 @@ import {
   expectSingleScroll,
   grantFullAccess,
   openAgentSection,
+  saveAgent,
   signIn,
   test,
   useRelayForHttpMocks,
@@ -286,6 +287,153 @@ test('the quota card continues the pending request with Codex once, preserving f
   await page.reload()
   await expect(codexPicker).toBeVisible()
   await expect(card).toHaveCount(0)
+})
+
+test('an agent’s fallback takes over an exhausted model, and the conversation can go back', async ({ page, workspace }, testInfo) => {
+  test.setTimeout(120000)
+  await connectClaude(workspace, 'Exhausted first model', 'fixture-code:switch-running@example.test')
+  await seedCodexAccount(workspace, 'Fallback account', limits(10, 20))
+  await workspace.api('/api/accounts/refresh', 'POST')
+  const agent = workspace.service.agent({ name: 'Two models', provider: 'claude' })
+
+  await useRelayForHttpMocks(page)
+  await signIn(page, `/agents/${agent.id}`)
+  await openAgentSection(page, 'Model')
+  const section = page.getByRole('region', { name: 'Model', exact: true })
+  const toggle = section.getByRole('switch', { name: 'Fallback model', exact: true })
+  const picker = section.getByRole('button', { name: /^Fallback agent, model, reasoning and speed/ })
+  await expect(toggle).not.toBeChecked()
+  await expect(picker).toHaveCount(0)
+  await expectHelp(section, 'Fallback model', 'New conversations start on the first model.')
+  await toggle.click()
+  await expect(picker).toHaveAccessibleName(/: Codex/)
+  await expect(picker).toBeEnabled()
+  for (const [width, theme] of [[1440, 'light'], [390, 'dark']] as const) {
+    await page.setViewportSize({ width, height: 900 })
+    await page.emulateMedia({ colorScheme: theme })
+    await picker.scrollIntoViewIfNeeded()
+    await expectSingleScroll(page)
+    await page.screenshot({ path: testInfo.outputPath(`fallback-setting-${width}-${theme}.png`), animations: 'disabled' })
+  }
+
+  await saveAgent(page)
+  expect((await workspace.api(`/api/agents/${agent.id}`)).fallback).toMatchObject({ provider: 'codex' })
+
+  const chat = await workspace.api('/api/chats', 'POST', { agentId: agent.id })
+  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: crypto.randomUUID(), text: 'Inspect the workspace. fixture:spend-limit' })
+  const provider = async () => {
+    const { execution } = await workspace.api(`/api/chats/${chat.id}`)
+    return execution?.status === 'succeeded' && execution.snapshot.agent.provider
+  }
+
+  await expect.poll(provider, { timeout: 30000 }).toBe('codex')
+
+  await page.goto(workspacePath(`/chats/${chat.id}`))
+  const notice = page.getByTestId('chat-fallback')
+  await expect(notice.getByText('Continuing on Codex', { exact: true })).toBeVisible()
+  await expect(notice.getByRole('status')).toHaveText('Claude Code reached its usage limit.')
+  await expect(page.getByRole('status', { name: 'Coding agent quota reached' })).toHaveCount(0)
+  for (const [width, theme] of [[1440, 'light'], [390, 'dark']] as const) {
+    await page.setViewportSize({ width, height: 900 })
+    await page.emulateMedia({ colorScheme: theme })
+    await expectSingleScroll(page)
+    const back = notice.getByRole('button', { name: 'Return to Claude Code', exact: true })
+    await expect(back).toHaveText(width > 900 ? 'Return to Claude Code' : 'Return', { useInnerText: true })
+    await page.screenshot({ path: testInfo.outputPath(`fallback-chat-${width}-${theme}.png`), animations: 'disabled' })
+  }
+
+  await notice.getByRole('button', { name: 'Return to Claude Code', exact: true }).click()
+  await expect(notice.getByRole('status')).toHaveText('Your next message returns to Claude Code.')
+  await expect(notice.getByRole('button')).toHaveCount(0)
+  const composer = page.getByRole('textbox', { name: 'Message', exact: true })
+  await expect(composer).toBeFocused()
+  await composer.fill('Go on with the first model.')
+  // Its answer is lost: the message stays in the composer.
+  await page.route(`**/chats/${chat.id}/messages`, async (route) => {
+    await route.fetch()
+    await route.abort('failed')
+  }, { times: 1 })
+  await page.getByRole('button', { name: 'Send', exact: true }).click()
+  const sent = () => workspace.service.store.chatMessages(chat.id)
+    .filter((message: { text: string }) => message.text === 'Go on with the first model.')
+  await expect.poll(() => sent().length, { timeout: 15000 }).toBe(1)
+
+  // Claude Code still has no usage left: the conversation moves again, and the next message
+  // stays there until someone chooses to go back once more.
+  await expect.poll(provider, { timeout: 30000 }).toBe('codex')
+  await expect(notice.getByRole('status')).toHaveText('Claude Code reached its usage limit.')
+  await expect(notice.getByRole('button', { name: 'Return to Claude Code', exact: true })).toBeVisible()
+
+  // Sent again after the move, it is still the same message.
+  await expect(composer).toHaveValue('Go on with the first model.')
+  await page.getByRole('button', { name: 'Send', exact: true }).click()
+  await expect(composer).toHaveValue('')
+  expect(sent()).toHaveLength(1)
+  expect(await provider()).toBe('codex')
+
+  // A queued message for another model hides the notice while it runs. The same move, shown
+  // again, keeps what was chosen since.
+  const chosen = notice.getByRole('status')
+  await notice.getByRole('button', { name: 'Return to Claude Code', exact: true }).click()
+  await expect(chosen).toHaveText('Your next message returns to Claude Code.')
+  const { codingAgentFallback } = workspace.service.store.run(chat.id)!
+  expect(codingAgentFallback).toBeTruthy()
+  const show = async (move: unknown, title: string) => {
+    workspace.service.store.updateRun(chat.id, { codingAgentFallback: move })
+    // The fixture writes from another process: a change of the server itself reaches the page.
+    const { revision } = await workspace.api(`/api/chats/${chat.id}`)
+    await workspace.api(`/api/chats/${chat.id}`, 'PUT', { title, revision })
+  }
+
+  await show(null, 'On another model')
+  await expect(notice).toHaveCount(0)
+  await show(codingAgentFallback, 'Back on the fallback')
+  await expect(chosen).toHaveText('Your next message returns to Claude Code.')
+
+  // A message still sending its file when the conversation moves goes with it.
+  const upload = Promise.withResolvers<void>()
+  await page.route(`**/chats/${chat.id}/attachments/**`, async (route) => {
+    await upload.promise
+    await route.continue()
+  }, { times: 1 })
+  await page.getByLabel('Attach files').setInputFiles({ name: 'notes.txt', mimeType: 'text/plain', buffer: Buffer.from('Notes') })
+  await composer.fill('Read this file.')
+  const uploading = page.waitForRequest(request => request.url().includes(`/chats/${chat.id}/attachments/`))
+  const posted = page.waitForRequest(request => request.method() === 'POST' && request.url().endsWith(`/chats/${chat.id}/messages`))
+  await page.getByRole('button', { name: 'Send', exact: true }).click()
+  await uploading
+  const { from } = codingAgentFallback as { from: { at: number } }
+  await show({ ...codingAgentFallback!, from: { ...from, at: from.at + 1 } }, 'Moved during the upload')
+  await expect(chosen).toHaveText('Claude Code reached its usage limit.')
+  upload.resolve()
+  expect((await posted).postDataJSON()).toMatchObject({ text: 'Read this file.', provider: '', model: '' })
+  await expect(composer).toHaveValue('')
+
+  // Removing the fallback is said to the server, which keeps one that is only left out.
+  await page.goto(workspacePath(`/agents/${agent.id}`))
+  await openAgentSection(page, 'Model')
+  await expect(toggle).toBeChecked()
+  await toggle.click()
+  await expect(picker).toHaveCount(0)
+  await saveAgent(page)
+  expect((await workspace.api(`/api/agents/${agent.id}`)).fallback).toBeUndefined()
+})
+
+test('a new fallback starts on a coding agent connected since the last check', async ({ page, workspace }) => {
+  const agent = workspace.service.agent({ name: 'Checks again', provider: 'opencode', model: 'auto/cat-jam-free' })
+  await signIn(page, `/agents/${agent.id}`)
+  await openAgentSection(page, 'Model')
+  const section = page.getByRole('region', { name: 'Model', exact: true })
+  const toggle = section.getByRole('switch', { name: 'Fallback model', exact: true })
+  const picker = section.getByRole('button', { name: /^Fallback agent, model, reasoning and speed/ })
+  await toggle.click()
+  await expect(picker).toHaveAccessibleName(/: Codex/)
+  await toggle.click()
+  await expect(picker).toHaveCount(0)
+
+  await connectClaude(workspace, 'Connected meanwhile')
+  await toggle.click()
+  await expect(picker).toHaveAccessibleName(/: Claude Code/)
 })
 
 for (const state of ['queued', 'failed'] as const) {

@@ -15,6 +15,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.text.TextRange
 import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.*
+import build.cairn.contracts.ChatFallback
 import build.cairn.contracts.ChatGoal
 import build.cairn.contracts.ChatInput
 import build.cairn.contracts.ChatMessageInput
@@ -95,6 +96,7 @@ private constructor(
     var reasoning by mutableStateOf(draft.reasoning)
     var speed by mutableStateOf(draft.speed)
     var planning by mutableStateOf(draft.plan)
+    private var fallbackAt by mutableStateOf(draft.fallbackAt)
 
     private var catalog by mutableStateOf(draft.catalog)
     private var catalogAsked by mutableStateOf(draft.catalogAsked)
@@ -139,6 +141,32 @@ private constructor(
         this.speed = speed
     }
 
+    /**
+     * The model chosen for a message is kept for the next ones. Once the conversation has left it
+     * for its [fallback], what is [chosen] for that model goes; only a new choice goes back.
+     */
+    fun followFallback(fallback: ChatFallback, chosen: ChosenModel) {
+        if (fallback.at == fallbackAt) return
+        fallbackAt = fallback.at
+        // So does a message still sending its files; its other choices are read after them.
+        val leaving = ChosenModel(sendingProvider.ifEmpty { fallback.provider }, model)
+        if (leftWithFirstModel(fallback, leaving)) sendingProvider = ""
+        // A send whose response was lost follows too: tried again, it stays the same message.
+        val submitted =
+            ChosenModel(submissionProvider.ifEmpty { fallback.provider }, submissionModel)
+        if (submissionMovedKey.isNotEmpty() && leftWithFirstModel(fallback, submitted)) {
+            submissionKey = submissionMovedKey
+            submissionProvider = ""
+            submissionModel = ""
+        }
+        if (!leftWithFirstModel(fallback, chosen)) return
+        provider = ""
+        model = ""
+        reasoning = ""
+        speed = ""
+        forgetCatalog()
+    }
+
     private fun forgetCatalog() {
         catalog = ""
         catalogAsked = false
@@ -170,8 +198,14 @@ private constructor(
     var submissionId by mutableStateOf(draft.submissionId)
         private set
 
+    /** The coding agent a message leaves with, while its files are still on their way. */
+    private var sendingProvider = ""
     private var submissionKey by mutableStateOf(draft.submissionKey)
     private var submissionProvider by mutableStateOf(draft.submissionProvider)
+    private var submissionModel by mutableStateOf(draft.submissionModel)
+
+    /** [submissionKey] once the conversation has left its model for the fallback. */
+    private var submissionMovedKey by mutableStateOf(draft.submissionMovedKey)
 
     /** The message shown before the conversation confirms it. */
     var outgoing by mutableStateOf(outgoing)
@@ -193,12 +227,15 @@ private constructor(
             submissionId = submissionId,
             submissionKey = submissionKey,
             submissionProvider = submissionProvider,
+            submissionModel = submissionModel,
+            submissionMovedKey = submissionMovedKey,
             provider = provider,
             catalog = catalog,
             catalogAsked = catalogAsked,
             rejected = rejected,
             plan = planning,
             speed = speed,
+            fallbackAt = fallbackAt,
             target = ConversationTarget(agent, project).takeIf { page != null },
             page = page,
             created = createdId.takeIf { page != null },
@@ -258,6 +295,8 @@ private constructor(
     private fun forgetSubmission() {
         submissionKey = ""
         submissionProvider = ""
+        submissionModel = ""
+        submissionMovedKey = ""
         submissionId = ""
     }
 
@@ -338,12 +377,14 @@ private constructor(
         require(!plan || context.planAvailable) {
             "Le mode Plan nécessite Codex, Claude Code ou Antigravity. Désactivez Plan pour une demande ordinaire."
         }
+        sendingProvider = context.provider
         val direct =
             editing == null &&
                 !context.held &&
                 (mode == "steer" || (!context.responding && !context.queued))
         val chatId = context.chatId ?: createdId ?: create(vm, context, plan)
         upload(vm, chatId)
+        val provider = sendingProvider
         // Keep inheritance live; only explicit choices override the next turn.
         val chosen =
             EditChatMessage(
@@ -351,7 +392,7 @@ private constructor(
                     if (planApproval != null) "Implémente le plan que tu as proposé."
                     else objective ?: text.trim(),
                 mode = mode,
-                provider = context.provider,
+                provider = provider,
                 model = model,
                 reasoning = reasoning,
                 plan = plan,
@@ -360,17 +401,21 @@ private constructor(
             )
         // The mode is no part of the key: the first try may have started the turn that a second
         // one joins.
-        val asked = wireJson.encodeToJsonElement(chosen.copy(mode = "queue", provider = ""))
-        val key = "$chatId/${editing.orEmpty()}/$asked/$planApproval/${objective != null}"
+        fun keyOf(message: EditChatMessage): String {
+            val asked = wireJson.encodeToJsonElement(message.copy(mode = "queue", provider = ""))
+            return "$chatId/${editing.orEmpty()}/$asked/$planApproval/${objective != null}"
+        }
+        val key = keyOf(chosen)
         // Another coding agent makes another message. A first try left it to the server when the
         // agent was not read, as this one may: without a choice, it is the same message.
         val repeats =
-            submissionProvider == context.provider ||
-                (codingAgent.isEmpty() &&
-                    (submissionProvider.isEmpty() || context.provider.isEmpty()))
+            submissionProvider == provider ||
+                (codingAgent.isEmpty() && (submissionProvider.isEmpty() || provider.isEmpty()))
         if (key != submissionKey || !repeats) {
             submissionKey = key
-            submissionProvider = context.provider
+            submissionMovedKey = keyOf(chosen.copy(model = "", reasoning = "", speed = ""))
+            submissionProvider = provider
+            submissionModel = model
             submissionId = UUID.randomUUID().toString()
         }
         val content = chosen.copy(provider = submissionProvider)
@@ -379,6 +424,8 @@ private constructor(
                 it.copy(
                     submissionKey = submissionKey,
                     submissionProvider = submissionProvider,
+                    submissionModel = submissionModel,
+                    submissionMovedKey = submissionMovedKey,
                     submissionId = submissionId,
                 )
             }
@@ -427,7 +474,7 @@ private constructor(
                 Analytics.track(
                     "conversation_message_sent",
                     mapOf(
-                        "coding_agent" to context.provider.ifEmpty { null },
+                        "coding_agent" to provider.ifEmpty { null },
                         "mode" to if (direct && mode != "steer") "send" else mode,
                         "plan_mode" to plan,
                         "attachment_count" to attachments.size,
@@ -557,6 +604,7 @@ private constructor(
                 it.copy(
                     created = it.created.takeIf { !gone },
                     submissionKey = "",
+                    submissionMovedKey = "",
                     submissionId = "",
                 )
             }

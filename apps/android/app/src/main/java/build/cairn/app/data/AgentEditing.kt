@@ -16,6 +16,8 @@ typealias AgentDelegationEffect = build.cairn.contracts.AgentDelegationEffect
 
 typealias AgentPreview = build.cairn.contracts.AgentPreview
 
+typealias AgentFallback = build.cairn.contracts.AgentFallback
+
 /** The sections of the agent page, in the order of its overview. */
 enum class AgentSection(val title: String) {
     Projects("Projets"),
@@ -113,7 +115,33 @@ fun profileChanged(base: Agent, edited: Agent): Boolean =
         revision = base.revision,
         createdAt = base.createdAt,
         avatar = base.avatar,
-    ) != base
+        fallback = edited.chosenFallback,
+    ) != base.copy(fallback = base.chosenFallback)
+
+/** The second model an agent continues on, or null without one. */
+val Agent.chosenFallback: AgentFallback?
+    get() = fallback?.takeIf { it.provider != null }
+
+/**
+ * [edited] with [choice] as its second model. Removing the one [saved] has must be said: the server
+ * keeps a fallback that is only left out, for editors that do not know it.
+ */
+fun withFallback(edited: Agent, saved: Agent?, choice: AgentFallback?): Agent =
+    edited.copy(
+        fallback = choice ?: AgentFallback(provider = null).takeIf { saved?.chosenFallback != null }
+    )
+
+/** Why the chosen fallback could never take over from the first model. */
+fun fallbackProblem(agent: Agent): String? {
+    val fallback = agent.chosenFallback ?: return null
+    return when {
+        fallback.provider != agent.provider -> null
+        agent.model.isBlank() || fallback.model.isBlank() ->
+            "Pour un secours avec le même assistant de code, choisissez les deux modèles par leur nom."
+        agent.model == fallback.model -> "Choisissez un autre modèle de secours."
+        else -> null
+    }
+}
 
 /** The section of every unsaved change, once per changed setting. */
 fun agentChanges(original: Agent, draft: AgentDraft): List<AgentSection> {
@@ -131,6 +159,7 @@ fun agentChanges(original: Agent, draft: AgentDraft): List<AgentSection> {
                 edited.speed != original.speed
         )
             add(AgentSection.Engine)
+        if (edited.chosenFallback != original.chosenFallback) add(AgentSection.Engine)
         if (
             draft.timeout.trim() != original.timeoutMinutes.toString() ||
                 (edited.followupMode ?: "autonomous") != (original.followupMode ?: "autonomous")
@@ -188,6 +217,7 @@ fun agentErrors(draft: AgentDraft): Map<AgentSection, String> = buildMap {
             !Regex("(?:[a-z][a-z0-9_-]*)?").matches(agent.speed)
     )
         put(AgentSection.Engine, "Choisissez un modèle et un niveau de réflexion valides.")
+    else fallbackProblem(agent)?.let { put(AgentSection.Engine, it) }
     if (draft.timeout.trim().toIntOrNull() !in 0..720)
         put(AgentSection.Advanced, "Saisissez une limite entre 1 et 720 minutes.")
 }
@@ -207,6 +237,7 @@ fun sectionOfError(message: String): AgentSection? {
             "reasoning" in text ||
             "provider" in text ||
             "speed" in text ||
+            "fallback" in text ||
             "assistant de code" in text -> AgentSection.Engine
         "timeout" in text -> AgentSection.Advanced
         "name" in text || "instructions" in text || "description" in text -> AgentSection.Identity
@@ -927,6 +958,7 @@ fun rebaseAgent(
         reasoning = pick(base.reasoning, mine.reasoning, theirs.reasoning),
         speed = pick(base.speed, mine.speed, theirs.speed),
         provider = pick(base.provider, mine.provider, theirs.provider),
+        fallback = pick(base.fallback, mine.fallback, theirs.fallback),
         instructions = pick(base.instructions, mine.instructions, theirs.instructions),
         followupMode = pick(base.followupMode, mine.followupMode, theirs.followupMode),
         timeoutMinutes = pick(base.timeoutMinutes, mine.timeoutMinutes, theirs.timeoutMinutes),
@@ -1044,6 +1076,7 @@ fun agentSettings(agent: Agent, mcpIds: Set<String>? = null): build.cairn.contra
         model = agent.model,
         reasoning = agent.reasoning,
         speed = agent.speed,
+        fallback = agent.fallback,
         instructions = agent.instructions,
         timeoutMinutes = agent.timeoutMinutes,
         followupMode = agent.followupMode,

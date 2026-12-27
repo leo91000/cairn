@@ -193,7 +193,10 @@ pub(crate) fn working(db: &Db<'_>, chat: &Conversation) -> Result<bool> {
         return Ok(false);
     }
     let run = db.run_state(&chat.id)?;
-    if run.as_ref().is_some_and(|run| run.recovery_pending) {
+    // A turn stopped to continue on another coding agent has not ended.
+    if run.as_ref().is_some_and(|run| run.recovery_pending)
+        || chats::coding_agent::pending_for_run(db, &chat.id)?
+    {
         return Ok(true);
     }
     if chat.wakeup.is_some()

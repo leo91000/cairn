@@ -336,6 +336,22 @@ internal object CairnIcons {
             moveTo(16f, 16f)
             lineTo(20.5f, 20.5f)
         }
+    /** Two arrows trading places: one model takes over from another. */
+    val Repeat =
+        line("Repeat") {
+            moveTo(17f, 2f)
+            lineTo(21f, 6f)
+            lineTo(17f, 10f)
+            moveTo(3f, 11f)
+            quadTo(3f, 6f, 8f, 6f)
+            lineTo(21f, 6f)
+            moveTo(7f, 22f)
+            lineTo(3f, 18f)
+            lineTo(7f, 14f)
+            moveTo(21f, 13f)
+            quadTo(21f, 18f, 16f, 18f)
+            lineTo(3f, 18f)
+        }
     val Retry =
         line("Retry") {
             moveTo(19.5f, 12f)

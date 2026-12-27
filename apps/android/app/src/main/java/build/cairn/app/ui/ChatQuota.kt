@@ -39,6 +39,8 @@ internal data class ChatQuota(
     val refusalTitle: String? = null,
     val canResumeRefusal: Boolean = false,
     val requiresFollowUp: Boolean = false,
+    /** Why the agent's fallback did not take over either. */
+    val fallback: String? = null,
 )
 
 private const val FRESH_INPUT = " Send a new message to continue."
@@ -129,6 +131,7 @@ internal fun chatQuota(execution: ConversationExecution?, cards: List<TimelineCa
         refusalTitle,
         refusalTitle != null && execution.resumeAvailable,
         requiresFollowUp,
+        if (waiting) fallbackUnavailable(execution.accountWaitReason) else null,
     )
 }
 
@@ -141,6 +144,8 @@ internal fun ChatQuotaCard(
     resume: () -> Unit,
     choices: List<CodingAgentChoice> = emptyList(),
     switching: String? = null,
+    // The turn moves to its agent's fallback, for a reason the quota may have nothing to do with.
+    automaticSwitch: Boolean = false,
     switchError: String? = null,
     switch: (String) -> Unit = {},
     cancelSwitch: () -> Unit = {},
@@ -177,6 +182,7 @@ internal fun ChatQuotaCard(
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(
                         when {
+                            switching != null && automaticSwitch -> "Passage au modèle de secours…"
                             switching != null -> "Passage à $switching…"
                             quota.refusalTitle != null -> quota.refusalTitle
                             quota.spend -> "Limite de dépense ${quota.provider} atteinte"
@@ -206,6 +212,14 @@ internal fun ChatQuotaCard(
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
+                    if (switching == null)
+                        quota.fallback?.let {
+                            Text(
+                                it,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                     if (switching == null)
                         quota.reset?.let {
                             Text(
@@ -302,6 +316,8 @@ internal fun ChatQuotaRecovery(
 ) {
     var options by remember(chat.id) { mutableStateOf<CodingAgentOptions?>(null) }
     var pending by remember(chat.id) { mutableStateOf<String?>(null) }
+    // Cairn, not a person, moves the turn: what the composer holds for the next message stays.
+    var pendingAutomatic by remember(chat.id) { mutableStateOf(false) }
     var failure by remember(chat.id) { mutableStateOf<String?>(null) }
     var readFailure by remember(chat.id) { mutableStateOf<String?>(null) }
     var sending by remember(chat.id) { mutableStateOf(false) }
@@ -309,6 +325,9 @@ internal fun ChatQuotaRecovery(
     var optionsRefresh by remember(chat.id) { mutableIntStateOf(0) }
     val scope = rememberCoroutineScope()
     val switching = pending ?: options?.switching?.provider ?: chat.codingAgentSwitch?.provider
+    val automaticSwitch =
+        if (pending != null) pendingAutomatic
+        else (options?.switching ?: chat.codingAgentSwitch)?.automatic == true
     LaunchedEffect(
         chat.id,
         quota != null,
@@ -328,7 +347,8 @@ internal fun ChatQuotaRecovery(
                 options = result
                 if (result.switching != null && pending == null) {
                     pending = result.switching.provider
-                    followConversation()
+                    pendingAutomatic = result.switching.automatic == true
+                    if (!pendingAutomatic) followConversation()
                 }
                 if (pending != null && result.switching == null && !sending) {
                     pending = null
@@ -370,12 +390,14 @@ internal fun ChatQuotaRecovery(
         loading = loading,
         readOnly = readOnly,
         switching = switching?.let { codingAgent(it).label },
+        automaticSwitch = automaticSwitch,
         switchError = failure ?: readFailure ?: options?.switching?.error,
         switch = { provider ->
             val selected = options
             if (selected?.turnId != null && !sending) {
                 sending = true
                 pending = provider
+                pendingAutomatic = false
                 failure = null
                 scope.launch {
                     try {

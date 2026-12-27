@@ -687,6 +687,11 @@ impl Catalog {
             .is_some_and(|models| models.iter().any(|m| m["model"] == model))
     }
 
+    /// Whether the latest inventory covers accounts of `kind`.
+    pub fn lists(&self, kind: &str) -> bool {
+        self.cached_kind(kind).is_some()
+    }
+
     /// The models of `kind`, listed again when the latest listing lacks them: a kind
     /// whose listing failed briefly must not keep its accounts' turns from launching.
     async fn kind(&self, s: &Service, kind: &str) -> Result<Vec<Value>> {

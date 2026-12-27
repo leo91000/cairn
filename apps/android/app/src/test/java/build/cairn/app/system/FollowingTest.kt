@@ -10,6 +10,7 @@ import build.cairn.app.data.TaskOutcome
 import build.cairn.app.ui.wakeTime
 import build.cairn.contracts.ChatExecution
 import build.cairn.contracts.ChatWakeup
+import build.cairn.contracts.CodingAgentSwitch
 import build.cairn.contracts.WaitCondition
 import org.junit.Assert.*
 import org.junit.Test
@@ -78,6 +79,24 @@ class FollowingTest {
             Following.Lost,
             following(live("running", chat = Chat(id = "chat", lifecycle = "deleted"))),
         )
+    }
+
+    @Test
+    fun `a turn moving to another coding agent has not ended`() {
+        val moving =
+            Chat(
+                id = "chat",
+                agentName = "Marius",
+                title = "Site",
+                codingAgentSwitch =
+                    CodingAgentSwitch(provider = "claude", error = null, automatic = true),
+            )
+        assertEquals(
+            Following.Working("Marius · Site", "Changement d’assistant", "", null),
+            following(live("cancelled", chat = moving)),
+        )
+        assertTrue(followable(moving))
+        assertFalse(followable(moving.copy(codingAgentSwitch = null)))
     }
 
     @Test

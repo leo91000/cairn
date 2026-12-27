@@ -351,6 +351,7 @@ impl Service {
                 return Err(Error::forbidden("An agent cannot increase follow-up autonomy."));
             }
             agent.settings.followup_mode = mode.map(str::to_owned);
+            keep_fallback(db, &agent.id.to_string(), &mut agent.settings, current.as_ref())?;
 
             let previous = current.as_ref().and_then(|profile| profile.settings.access.agent_administration);
             let requested = agent.settings.access.agent_administration.or(previous).filter(|enabled| *enabled);
@@ -402,6 +403,7 @@ impl Service {
             let followed_before = current.as_ref()
                 .map(|profile| crate::coding_agent_configuration::followed_sources(db, &profile.id.to_string()))
                 .transpose()?;
+            let fallback_before = current.as_ref().and_then(|profile| fallback_agent(&profile.settings));
             let plugin_instruction_digests =
                 crate::conversation_writers::plugin_instruction_digests(db)?;
             let agent = crate::agent_grants::save_profile(db, agent, owner_review || native_administrator, &review.native_node_reviews, &writer)?;
@@ -409,8 +411,12 @@ impl Service {
             crate::conversation_writers::record_instructions(db, &agent_id, &before, &agent.settings.instructions, &writer)?;
             // An engine change can move conversations from the profile to a native
             // document without changing any text: whoever saved the profile reached them.
+            // A fallback on another coding agent does so later, when nobody asks for the move.
+            let fallback = fallback_agent(&agent.settings);
+            let falls_elsewhere = fallback.is_some() && fallback != fallback_before;
             if let Some(before) = followed_before
-                && before != crate::coding_agent_configuration::followed_sources(db, &agent_id)?
+                && (falls_elsewhere
+                    || before != crate::coding_agent_configuration::followed_sources(db, &agent_id)?)
             {
                 for chat in db.conversations()?.into_iter().filter(|chat| chat.agent_id == agent_id) {
                     crate::conversation_writers::record_entry(db, &chat.id, &writer)?;
@@ -489,20 +495,25 @@ impl Service {
         input.settings.followup_mode = input
             .settings
             .followup_mode
-            .or(agent.settings.followup_mode);
+            .or(agent.settings.followup_mode.clone());
         input.settings.access.agent_administration = input
             .settings
             .access
             .agent_administration
             .or(agent.settings.access.agent_administration)
             .filter(|enabled| *enabled);
+        let saved = agent.clone();
         agent.settings = input.settings;
         validate_profile(&agent)?;
         self.require_access_targets(&agent.settings.access).await?;
-        let validation_agent = agent.clone();
-        self.store
+        let agent = self
+            .store
             .read(move |db| {
-                crate::coding_agent_configuration::validate_profile(db, &validation_agent)
+                let mut agent = agent;
+                let id = agent.id.to_string();
+                keep_fallback(db, &id, &mut agent.settings, Some(&saved))?;
+                crate::coding_agent_configuration::validate_profile(db, &agent)?;
+                Ok(agent)
             })
             .await?;
         let agent = serde_json::to_value(&agent)?;
@@ -885,6 +896,14 @@ pub(crate) enum AgentEditor {
     Installation,
 }
 
+/// The other coding agent these settings let a turn move to.
+fn fallback_agent(
+    settings: &cairn_contracts::AgentSettings,
+) -> Option<cairn_contracts::AgentProvider> {
+    let fallback = settings.fallback.as_ref()?.provider?;
+    (fallback != settings.provider).then_some(fallback)
+}
+
 fn validate_profile(agent: &cairn_contracts::Agent) -> Result<()> {
     crate::models::validate_speed(&agent.settings.speed)?;
     if agent.settings.provider != cairn_contracts::AgentProvider::Codex
@@ -905,6 +924,56 @@ fn validate_profile(agent: &cairn_contracts::Agent) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Omission keeps the saved fallback, unless the new settings can no longer use it: an
+/// editor that does not know the field could not repair it.
+fn keep_fallback(
+    db: &crate::store::Db<'_>,
+    agent_id: &str,
+    settings: &mut cairn_contracts::AgentSettings,
+    current: Option<&cairn_contracts::Agent>,
+) -> Result<()> {
+    let Some(requested) = settings.fallback.take() else {
+        let saved = current.and_then(|agent| agent.settings.fallback.clone());
+        if let Some(saved) = saved
+            && check_fallback(db, agent_id, settings, &saved).is_ok()
+        {
+            settings.fallback = Some(saved);
+        }
+        return Ok(());
+    };
+    if requested.provider.is_some() {
+        check_fallback(db, agent_id, settings, &requested)?;
+        settings.fallback = Some(requested);
+    }
+    Ok(())
+}
+
+fn check_fallback(
+    db: &crate::store::Db<'_>,
+    agent_id: &str,
+    settings: &cairn_contracts::AgentSettings,
+    fallback: &cairn_contracts::AgentFallback,
+) -> Result<()> {
+    let mut candidate = settings.clone();
+    candidate.fallback = Some(fallback.clone());
+    candidate.validate().map_err(Error::bad)?;
+    let Some(provider) = fallback.provider else {
+        return Ok(());
+    };
+    crate::models::validate_speed(&fallback.speed)?;
+    if provider != cairn_contracts::AgentProvider::Codex && !fallback.speed.is_empty() {
+        return Err(Error::bad(
+            "Speed applies only to Codex. Remove it from the fallback model.",
+        ));
+    }
+    // The defaults it follows can complete it, such as a model OpenCode needs.
+    let resolved = crate::coding_agent_configuration::resolve_fallback(db, agent_id, fallback)?;
+    let agent = crate::chats::fallback::selection(&serde_json::to_value(settings)?, &resolved)?;
+    crate::provider::Provider::from(provider)
+        .adapter()
+        .validate_agent(&agent)
 }
 
 pub fn policy(agent: &Value) -> Value {

@@ -6,6 +6,7 @@ import build.cairn.app.data.ChatWakeup
 import build.cairn.app.data.ConversationExecution
 import build.cairn.app.data.wireJson
 import build.cairn.contracts.ChatGoal
+import build.cairn.contracts.CodingAgentSwitch
 import kotlinx.serialization.json.*
 import org.junit.Assert.*
 import org.junit.Test
@@ -100,6 +101,11 @@ class GoalTest {
         assertEquals("pause", goalState(chat())?.action)
         assertEquals("resume", goalState(chat(paused = true))?.action)
         assertEquals("resume", goalState(chat(execution = "failed"))?.action)
+        val moving =
+            chat(execution = "cancelled")
+                .copy(codingAgentSwitch = CodingAgentSwitch(provider = "claude", error = null))
+        assertEquals("pause", goalState(moving)?.action)
+        assertEquals("resume", goalState(moving.copy(codingAgentSwitch = null))?.action)
         assertEquals("resume", goalState(planned("succeeded"))?.action)
         assertEquals("pause", goalState(planned("running"))?.action)
         for (status in listOf("paused", "blocked", "limited")) assertEquals(

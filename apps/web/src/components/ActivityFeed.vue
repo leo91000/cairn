@@ -3,6 +3,7 @@ import type { Provider } from '../../../../packages/contracts/accounts'
 import type { Deliverable } from '../../../../packages/contracts/artifacts'
 import type { ChatWakeup } from '../../../../packages/contracts/chats'
 import type { ChatEvent, TaskOutcome } from '../../../../packages/contracts/contracts'
+import type { CodingAgentSwitch } from '../../../../packages/contracts/generated/typescript/CodingAgentSwitch'
 import type { TimelineEntry } from '../../../../packages/contracts/live'
 import type { ActivityEntry } from '../activity'
 import type { SendingMessage } from '../chat-delivery'
@@ -121,7 +122,7 @@ const props = defineProps<{
   quota?: ChatQuota | null
   chatId?: string
   forkSources?: Map<string, number>
-  codingAgentSwitch?: { provider: Provider, error: string | null } | null
+  codingAgentSwitch?: CodingAgentSwitch | null
   canManageAccounts?: boolean
   busy?: boolean
   // Without access to the agent, recovery choices that resume it are not offered.

@@ -479,7 +479,8 @@ fn family(model: &str) -> Cow<'_, str> {
     family.map_or(Cow::Borrowed(model), |family| Cow::Owned(family.into()))
 }
 
-/// Reads usage at most every five minutes. A failure keeps the last known windows.
+/// Reads usage at most every five minutes, or at once after a new limit. A failure keeps the
+/// last known windows.
 async fn read_usage(s: &Service, id: &str, previous: Option<Usage>) -> Usage {
     let mut current = previous.unwrap_or_default();
     if current
@@ -608,7 +609,14 @@ impl Driver for Claude {
             return Err(Error::conflict("Reconnect this Claude account."));
         }
         let mut account = s.accounts.account(s, id).await?;
-        let usage = read_usage(s, id, account.usage.take()).await;
+        let mut previous = account.usage.take();
+        // A limit reached since the last reading is read at once: it can be one model's own.
+        if let (Some(usage), Some(limit)) = (&mut previous, &account.exhausted)
+            && usage.attempted_at.is_some_and(|at| at < limit.at)
+        {
+            usage.attempted_at = None;
+        }
+        let usage = read_usage(s, id, previous).await;
         account.email = current.email;
         account.plan = current.subscription_type;
         account.mark_ready();
