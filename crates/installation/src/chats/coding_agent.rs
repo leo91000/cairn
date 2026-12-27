@@ -24,6 +24,7 @@ pub(crate) fn progress(
         .filter(|state| state.pending)
         .map(|state| {
             Ok(cairn_contracts::CodingAgentSwitch {
+                automatic: super::fallback::automatic(&state).then_some(true),
                 provider: serde_json::from_value(Value::from(state.provider))?,
                 error: state.error,
             })
@@ -467,7 +468,7 @@ async fn advance(
                 || RunCheckpoint::wait_launch_claimed_in(db, &run)?
                 || RunCheckpoint::native_replay_refused_in(db, &id)?
             {
-                return cancel_in(db, &id);
+                return settle_in(db, current);
             }
             let target = Provider::parse(&pending.provider)?;
             let mut snapshot = run.clone();
@@ -572,14 +573,23 @@ pub(crate) fn pending_for_run(db: &Db<'_>, chat_id: &str) -> Result<bool> {
         .is_some_and(|state| state.pending))
 }
 
+/// Drops the switch someone stopped before it ended.
 pub(crate) fn cancel_in(db: &Db<'_>, chat_id: &str) -> Result<()> {
-    if let Some(mut state) = db.engine_switch(chat_id)? {
-        state.pending = false;
-        state.error = None;
-        state.current_expires_at = Some(now() + RECEIPT_TTL_MS);
-        db.save_engine_switch(&state)?;
+    match db.engine_switch(chat_id)? {
+        // Its turn did not move: once resumed, it can still continue on the fallback.
+        Some(state) if state.pending && super::fallback::automatic(&state) => {
+            db.forget_engine_switch(&state)
+        }
+        Some(state) => settle_in(db, state),
+        None => Ok(()),
     }
-    Ok(())
+}
+
+fn settle_in(db: &Db<'_>, mut state: super::engine_switch::EngineSwitch) -> Result<()> {
+    state.pending = false;
+    state.error = None;
+    state.current_expires_at = Some(now() + RECEIPT_TTL_MS);
+    db.save_engine_switch(&state)
 }
 
 async fn pending_run(

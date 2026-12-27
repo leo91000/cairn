@@ -1643,6 +1643,7 @@ async fn quota_switch_is_revision_checked_idempotent_and_cancellable() {
         let (status, accepted) = app.request("POST", &endpoint, input.clone()).await;
         assert_eq!(status, StatusCode::OK, "{accepted}");
         assert_eq!(accepted["codingAgentSwitch"]["provider"], "claude");
+        assert!(accepted["codingAgentSwitch"].get("automatic").is_none());
         assert!(
             app.service
                 .store

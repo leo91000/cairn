@@ -348,6 +348,10 @@ pub struct CodingAgentSwitch {
     #[schemars(with = "String", pattern("^(codex|claude|opencode|antigravity)$"))]
     pub provider: AgentProvider,
     pub error: Option<String>,
+    /// Set when Cairn moves the turn to its agent's fallback, instead of a person.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub automatic: Option<bool>,
 }
 
 wire_enum! {
@@ -403,7 +407,8 @@ pub struct Chat {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub next_selection: Option<crate::CodingAgentPreferences>,
-    /// Present while the conversation runs on its agent's fallback model.
+    /// Present while the conversation runs on the fallback's coding agent, or on its model when
+    /// both models belong to one coding agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub fallback: Option<ChatFallback>,

@@ -8,7 +8,11 @@ import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.test.core.app.ApplicationProvider
 import build.cairn.app.data.*
+import build.cairn.contracts.CodingAgentSwitch
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.flow.first
 import kotlinx.serialization.json.*
 import okhttp3.mockwebserver.*
@@ -361,6 +365,30 @@ abstract class ChatProviderCases {
     }
 
     @Test
+    fun movingToTheFallbackKeepsAnotherModelChosenForTheNextMessage() {
+        val chosen = CountDownLatch(1)
+        val reads = AtomicInteger()
+        withOpenCodeConversation(
+            codingAgent = {
+                // The first answer finds a model already chosen for the next message.
+                chosen.await(20, TimeUnit.SECONDS)
+                reads.incrementAndGet()
+                """{"turnId":"turn","provider":"opencode","choices":[],"switching":{"provider":"claude","error":null,"automatic":true}}"""
+            }
+        ) { _, _, _, _ ->
+            compose.onNodeWithText("Passage au modèle de secours…").assertIsDisplayed()
+            compose.onNodeWithTag("model-picker").performClick()
+            compose.onNodeWithText("GPT 5.6 Luna", substring = true).performClick()
+            compose.onNodeWithText("Terminé").performClick()
+            chosen.countDown()
+            compose.waitUntil(10000) { reads.get() >= 2 }
+            compose
+                .onNodeWithTag("model-picker")
+                .assert(hasContentDescription("GPT 5.6 Luna", substring = true))
+        }
+    }
+
+    @Test
     fun openCodePrivacyRefusalOffersRetrySettingsAndANewConversation() {
         withOpenCodeConversation("OpenCode Go requires Global regions for this model.") {
             _,
@@ -388,6 +416,7 @@ abstract class ChatProviderCases {
     private fun withOpenCodeConversation(
         error: String? = null,
         fallback: build.cairn.contracts.ChatFallback? = null,
+        codingAgent: (() -> String)? = null,
         exercise:
             (
                 List<JsonObject>,
@@ -430,6 +459,10 @@ abstract class ChatProviderCases {
                     title = "Contexte conservé",
                     execution = execution,
                     fallback = fallback,
+                    codingAgentSwitch =
+                        codingAgent?.let {
+                            CodingAgentSwitch(provider = "claude", automatic = true)
+                        },
                     paused = error != null,
                 )
             server.dispatcher =
@@ -440,6 +473,10 @@ abstract class ChatProviderCases {
                             return MockResponse()
                                 .setHeader("Content-Type", "application/json")
                                 .setBody("""{"connected":true}""")
+                        if (codingAgent != null && path.endsWith("/coding-agent"))
+                            return MockResponse()
+                                .setHeader("Content-Type", "application/json")
+                                .setBody(codingAgent())
                         if (
                             path ==
                                 "/api/installations/fixture/api/chats/6cc6efab-10af-54c7-a91b-dcff664166a1/stream"

@@ -7,6 +7,8 @@ import kotlinx.serialization.Serializable
 @Serializable
 data class CodingAgentSwitch(
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val automatic: Boolean? = null,
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val error: String? = null,
     val provider: String,
 ) {

@@ -101,4 +101,14 @@ impl Db<'_> {
         self.0.prepare_cached("INSERT INTO conversation_engine_switches(chat_id,request_id,turn_id,provider,model,pending,error,retry_at,receipt_expires_at,current_expires_at,is_current,revision) VALUES(?,?,?,?,?,?,?,?,?,?,1,?) ON CONFLICT(chat_id,request_id) DO UPDATE SET pending=excluded.pending,error=excluded.error,retry_at=excluded.retry_at,current_expires_at=excluded.current_expires_at,is_current=1,revision=excluded.revision")?.execute(params![value.chat_id,value.request_id,value.turn_id,value.provider,value.model,value.pending,value.error,value.retry_at,value.receipt_expires_at,value.current_expires_at,id()])?;
         Ok(())
     }
+
+    /// Removes a request together with its receipt, as if nobody had made it.
+    pub(super) fn forget_engine_switch(&self, value: &EngineSwitch) -> Result<()> {
+        self.0
+            .prepare_cached(
+                "DELETE FROM conversation_engine_switches WHERE chat_id=? AND request_id=?",
+            )?
+            .execute(params![value.chat_id, value.request_id])?;
+        Ok(())
+    }
 }

@@ -33,7 +33,8 @@ export interface Chat {
    */
   nextSelection?: CodingAgentPreferences
   /**
-   * Present while the conversation runs on its agent's fallback model.
+   * Present while the conversation runs on the fallback's coding agent, or on its model when
+   * both models belong to one coding agent.
    */
   fallback?: ChatFallback
   /**

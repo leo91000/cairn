@@ -15,10 +15,20 @@ const props = defineProps<{
   loading?: boolean
   choices?: { provider: Provider, label: string }[]
   switching?: string
+  // The turn moves to its agent's fallback, for a reason the quota may have nothing to do with.
+  automaticSwitch?: boolean
   switchError?: string
 }>()
 const emit = defineEmits<{ resume: [], switch: [provider: Provider], cancelSwitch: [] }>()
 
+const switchTitle = computed(() => {
+  if (!props.switching)
+    return
+  return props.automaticSwitch ? 'Switching to the fallback model…' : `Switching to ${props.switching}…`
+})
+const name = computed(() => props.switching && props.automaticSwitch
+  ? 'Switching to the fallback model'
+  : props.quota.refusalTitle ?? 'Coding agent quota reached')
 const guidance = computed(() => {
   if (props.switching)
     return 'Your conversation and files stay here.'
@@ -35,7 +45,7 @@ const guidance = computed(() => {
 </script>
 
 <template>
-  <section class="chat-quota my-4 rounded-card border border-line bg-surface px-4 py-3" :aria-label="quota.refusalTitle ?? 'Coding agent quota reached'" role="status">
+  <section class="chat-quota my-4 rounded-card border border-line bg-surface px-4 py-3" :aria-label="name" role="status">
     <div class="flex flex-wrap items-center gap-x-4 gap-y-3">
       <div class="flex min-w-0 flex-1 items-start gap-3">
         <Icon
@@ -47,7 +57,7 @@ const guidance = computed(() => {
         <span v-else class="mt-1.5 size-1.5 shrink-0 rounded-full bg-warning" aria-hidden="true" />
         <div class="min-w-0">
           <h2 class="m-0! text-sm font-semibold text-ink">
-            {{ switching ? `Switching to ${switching}…` : quota.refusalTitle ?? `${quota.provider} ${quota.spend ? 'spending limit' : 'quota'} reached` }}
+            {{ switchTitle ?? quota.refusalTitle ?? `${quota.provider} ${quota.spend ? 'spending limit' : 'quota'} reached` }}
           </h2>
           <p v-if="guidance" class="mt-1! mb-0! text-xs text-muted">
             {{ guidance }}

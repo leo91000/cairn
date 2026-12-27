@@ -43,6 +43,23 @@ fn exhausted() -> Value {
     json!({ "usage": usage(100) })
 }
 
+/// Only `gpt-6-sol` has a window of its own, and a turn just reached its limit.
+fn only_sol_spent() -> Value {
+    json!({
+        "exhausted": { "at": now() - 1000, "model": "gpt-6-sol", "usage": null },
+        "usage": {
+            "allowed": true,
+            "checkedAt": now(),
+            "attemptedAt": now(),
+            "windows": [
+                { "id": "all", "usedPercent": 20, "models": [] },
+                { "id": "sol", "usedPercent": 100, "models": ["gpt-6-sol"] },
+            ],
+            "resets": null,
+        },
+    })
+}
+
 /// A Codex account whose last readings failed, without a word about its sign-in.
 fn unreadable() -> Value {
     json!({
@@ -173,6 +190,7 @@ async fn an_unavailable_model_moves_the_turn_and_tells_why() {
         assert!(run["cancelRequestedAt"].is_number(), "{run}");
         let detail = app.get(&path).await.1;
         assert_eq!(detail["codingAgentSwitch"]["provider"], "claude");
+        assert_eq!(detail["codingAgentSwitch"]["automatic"], true);
         assert!(detail["fallback"].is_null(), "{detail}");
 
         let run = switched(&app, &run_id, Provider::Claude).await;
@@ -361,6 +379,7 @@ async fn waiting_messages_written_for_the_first_model_follow_the_conversation() 
     account(&app, Provider::Claude, json!({})).await;
     let chat = app.create_chat().await;
     let path = chat_path(&chat);
+    let mut sent = Vec::new();
     for message in [
         json!({ "text": "First" }),
         json!({ "text": "Same coding agent", "provider": "codex" }),
@@ -371,9 +390,10 @@ async fn waiting_messages_written_for_the_first_model_follow_the_conversation() 
         let mut input = json!({ "id": id(), "mode": "queue" });
         cairn_installation::store::merge(&mut input, &message);
         let (status, body) = app
-            .request("POST", &format!("{path}/messages"), input)
+            .request("POST", &format!("{path}/messages"), input.clone())
             .await;
         assert_eq!(status, StatusCode::OK, "{body}");
+        sent.push(input);
     }
     app.tick().await;
     app.service.worker.tick(&app.service).await.unwrap();
@@ -398,6 +418,24 @@ async fn waiting_messages_written_for_the_first_model_follow_the_conversation() 
             ["antigravity", "", "", ""],
         ],
         "{detail}"
+    );
+
+    // An app that missed the first answer sends the same messages again.
+    for input in &sent {
+        let (status, body) = app
+            .request("POST", &format!("{path}/messages"), input.clone())
+            .await;
+        assert_eq!(status, StatusCode::OK, "{input} {body}");
+    }
+    let mut other = sent[2].clone();
+    other["model"] = "gpt-6-luna".into();
+    let (status, body) = app
+        .request("POST", &format!("{path}/messages"), other)
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(
+        app.get(&path).await.1["messages"].as_array().unwrap().len(),
+        sent.len()
     );
 
     // Cairn made these changes: removing the messages still finds them as their person left them.
@@ -536,6 +574,35 @@ async fn the_conversation_stays_on_the_fallback_until_someone_returns_to_the_fir
 }
 
 #[tokio::test]
+async fn a_move_someone_stops_can_start_again_once_the_turn_resumes() {
+    let app = with_fallback(json!({ "provider": "claude", "model": "opus" })).await;
+    account(&app, Provider::Codex, exhausted()).await;
+    account(&app, Provider::Claude, json!({})).await;
+    let (path, run_id, run) = send(&app, json!({})).await;
+    assert!(run["cancelRequestedAt"].is_number(), "{run}");
+
+    for (action, input) in [("stop", json!({})), ("resume", json!({}))] {
+        let (status, body) = app
+            .request("POST", &format!("{path}/{action}"), input)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let detail = app.get(&path).await.1;
+        assert!(detail["codingAgentSwitch"].is_null(), "{detail}");
+        assert_eq!(
+            detail["execution"]["snapshot"]["agent"]["provider"],
+            "codex"
+        );
+    }
+    app.service.worker.tick(&app.service).await.unwrap();
+    let detail = app.get(&path).await.1;
+    assert_eq!(
+        detail["codingAgentSwitch"]["provider"], "claude",
+        "{detail}"
+    );
+    switched(&app, &run_id, Provider::Claude).await;
+}
+
+#[tokio::test]
 async fn one_turn_moves_once() {
     let app = with_fallback(json!({ "provider": "claude" })).await;
     account(&app, Provider::Codex, exhausted()).await;
@@ -609,23 +676,7 @@ async fn a_plan_turn_only_moves_to_a_coding_agent_that_can_keep_it() {
 #[tokio::test]
 async fn another_model_of_the_same_coding_agent_can_be_the_fallback() {
     let app = with_fallback(json!({ "provider": "codex", "model": "gpt-6-luna" })).await;
-    // Only the first model has a window of its own, and a turn just reached its limit.
-    let refused = json!({ "at": now() - 1000, "model": "gpt-6-sol", "usage": null });
-    account(
-        &app,
-        Provider::Codex,
-        json!({ "exhausted": refused, "usage": {
-            "allowed": true,
-            "checkedAt": now(),
-            "attemptedAt": now(),
-            "windows": [
-                { "id": "all", "usedPercent": 20, "models": [] },
-                { "id": "sol", "usedPercent": 100, "models": ["gpt-6-sol"] },
-            ],
-            "resets": null,
-        } }),
-    )
-    .await;
+    account(&app, Provider::Codex, only_sol_spent()).await;
     let (path, run_id, run) = send(&app, json!({})).await;
     assert!(run["cancelRequestedAt"].is_number(), "{run}");
     let lease = |model| {
@@ -648,6 +699,27 @@ async fn another_model_of_the_same_coding_agent_can_be_the_fallback() {
     .await;
     assert_eq!(run["snapshot"]["agent"]["provider"], "codex");
     assert_eq!(app.get(&path).await.1["fallback"]["model"], "gpt-6-sol");
+}
+
+#[tokio::test]
+async fn the_next_account_is_one_that_can_run_every_model() {
+    let app = with_fallback(json!({ "provider": "codex", "model": "gpt-6-luna" })).await;
+    let spent = account(&app, Provider::Codex, only_sol_spent()).await;
+    let other = account(&app, Provider::Codex, json!({ "usage": usage(50) })).await;
+    let listed = serde_json::to_value(app.service.accounts.list(&app.service).await.unwrap());
+    let status = |account: &Value| {
+        listed
+            .as_ref()
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|listed| listed["id"] == account["id"])
+            .unwrap()["status"]
+            .clone()
+    };
+    assert_eq!(status(&spent), "waiting");
+    assert_eq!(status(&other), "next");
 }
 
 #[tokio::test]

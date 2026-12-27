@@ -1347,7 +1347,7 @@
               "type": "null"
             }
           ],
-          "description": "Present while the conversation runs on its agent's fallback model."
+          "description": "Present while the conversation runs on the fallback's coding agent, or on its model when\nboth models belong to one coding agent."
         },
         "finishedAt": {
           "default": null,
@@ -3088,6 +3088,13 @@
     },
     "CodingAgentSwitch": {
       "properties": {
+        "automatic": {
+          "description": "Set when Cairn moves the turn to its agent's fallback, instead of a person.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "error": {
           "type": [
             "string",

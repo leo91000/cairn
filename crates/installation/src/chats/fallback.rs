@@ -3,7 +3,7 @@
 //! The switch itself is the one a person can ask for when a quota blocks a turn: it is
 //! accepted durably, fences the previous execution and relaunches the same turn.
 use super::{
-    coding_agent::RECEIPT_TTL_MS, engine_switch::EngineSwitch, is_compaction, planning,
+    Message, coding_agent::RECEIPT_TTL_MS, engine_switch::EngineSwitch, is_compaction, planning,
     turns::set_speed,
 };
 use crate::{
@@ -279,32 +279,47 @@ pub(super) fn applied(run: &Value) -> Option<Applied> {
 }
 
 /// Messages written before the switch name the model they were written for. One written for
-/// the model that stopped follows the conversation; any other choice stays.
-pub(super) fn carry_queue(db: &Db<'_>, chat: &str, turn: &str, from: &ChatFallback) -> Result<()> {
+/// the model that stopped follows the conversation; any other choice stays. Returns whether
+/// the message had to change.
+fn follow(message: &mut Message, from: &ChatFallback) -> bool {
     let source = Provider::from(from.provider);
+    if !message.provider.is_empty() && message.provider != source.as_str() {
+        return false;
+    }
+    if message.model.is_empty() || message.model == from.model {
+        message.provider.clear();
+        message.model.clear();
+        message.reasoning.clear();
+        message.speed.clear();
+    } else {
+        // Its model belongs to the coding agent the conversation leaves.
+        message.provider = source.as_str().into();
+    }
+    true
+}
+
+pub(super) fn carry_queue(db: &Db<'_>, chat: &str, turn: &str, from: &ChatFallback) -> Result<()> {
     for mut message in db.conversation_messages(chat)? {
         let waits = matches!(
             message.status,
             MessageStatus::Queued | MessageStatus::Sending
         );
-        let same = message.provider.is_empty() || message.provider == source.as_str();
-        if !waits || message.id == turn || !same {
-            continue;
-        }
         let before = message.clone();
-        if message.model.is_empty() || message.model == from.model {
-            message.provider.clear();
-            message.model.clear();
-            message.reasoning.clear();
-            message.speed.clear();
-        } else {
-            // Its model belongs to the coding agent the conversation leaves.
-            message.provider = source.as_str().into();
+        if !waits || message.id == turn || !follow(&mut message, from) {
+            continue;
         }
         db.save_message(&message)?;
         crate::conversation_writers::keep_attestation(db, &before, &message)?;
     }
     Ok(())
+}
+
+/// `message` as [`carry_queue`] stored it, for a client that sends it again after the move.
+pub(super) fn carried_message(run: &Value, message: &Message) -> Option<Message> {
+    let applied = applied(run).filter(|applied| applied.active)?;
+    let mut message = message.clone();
+    follow(&mut message, &applied.from);
+    Some(message)
 }
 
 /// Whether `agent` still runs on the fallback `applied` moved the conversation to.

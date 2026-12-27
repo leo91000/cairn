@@ -1050,7 +1050,14 @@ impl Accounts {
         let leases = s.store.read(|db| db.account_leases()).await?;
         let mut next = Vec::new();
         for provider in Provider::ALL {
-            if let Some(first) = self.eligible(s, provider, "", "", &leases).await?.first() {
+            // An account can still run some models while one of them reached its limit: it shows
+            // as waiting, and the next one is another.
+            let driver = provider.driver();
+            let ready = self.eligible(s, provider, "", "", &leases).await?;
+            if let Some(first) = ready
+                .iter()
+                .find(|account| status(account, driver, 0, true) == Status::Next)
+            {
                 next.push(first.id.clone());
             }
         }

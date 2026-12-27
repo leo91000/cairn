@@ -1119,7 +1119,12 @@ pub(crate) fn send_with_delivery(
         let same_answer = answer
             .as_ref()
             .is_none_or(|(question, _)| existing.question_id.as_deref() == Some(&question.id));
-        if !same_content(existing, &values) || !same_answer {
+        let same_message = same_content(existing, &values)
+            || db
+                .run(chat_id)?
+                .and_then(|run| fallback::carried_message(&run, &values))
+                .is_some_and(|carried| same_content(existing, &carried));
+        if !same_message || !same_answer {
             return Err(Error::conflict(
                 "This message identifier has already been used.",
             ));

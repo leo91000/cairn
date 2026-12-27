@@ -47,6 +47,7 @@ fn summary(chat: &Value) -> Result<Value> {
         "contextUsage",
         "compaction",
         "codingAgentSwitch",
+        "fallback",
         "goal",
         "followups",
         "scheduledTimes",
@@ -916,6 +917,16 @@ mod tests {
             summary(&chat).unwrap()["codingAgentSwitch"],
             chat["codingAgentSwitch"]
         );
+
+        chat["fallback"] = json!({
+            "provider": "codex",
+            "model": "gpt-6-sol",
+            "reasoning": "",
+            "speed": "",
+            "reason": "usage",
+            "at": 1,
+        });
+        assert_eq!(summary(&chat).unwrap()["fallback"], chat["fallback"]);
     }
 
     #[test]
