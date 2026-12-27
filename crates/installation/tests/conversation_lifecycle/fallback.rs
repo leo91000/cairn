@@ -375,6 +375,37 @@ async fn codex_without_an_account_or_a_host_login_is_no_fallback() {
 }
 
 #[tokio::test]
+async fn codex_that_was_never_connected_moves_the_turn_unless_the_host_is_signed_in() {
+    let app = with_fallback(json!({ "provider": "claude", "model": "opus" })).await;
+    account(&app, Provider::Claude, json!({})).await;
+    let (path, run_id, _) = send(&app, json!({})).await;
+    switched(&app, &run_id, Provider::Claude).await;
+    assert_eq!(app.get(&path).await.1["fallback"]["reason"], "account");
+
+    let app = with_fallback(json!({ "provider": "claude", "model": "opus" })).await;
+    account(&app, Provider::Claude, json!({})).await;
+    let login = app.service.config.home.join(".codex");
+    std::fs::create_dir_all(&login).unwrap();
+    std::fs::write(
+        login.join("auth.json"),
+        json!({ "OPENAI_API_KEY": "fixture" }).to_string(),
+    )
+    .unwrap();
+    let (path, _, run) = send(&app, json!({})).await;
+    assert_eq!(run["snapshot"]["agent"]["provider"], "codex", "{run}");
+    assert!(app.get(&path).await.1["codingAgentSwitch"].is_null());
+
+    // Its fallback cannot run either: the turn starts as before, and the log says why.
+    let app = with_fallback(json!({ "provider": "claude", "model": "opus" })).await;
+    account(&app, Provider::Claude, exhausted()).await;
+    let (_, run_id, run) = send(&app, json!({})).await;
+    assert_eq!(run["snapshot"]["agent"]["provider"], "codex", "{run}");
+    let why = "The fallback, Claude Code, is not available either: usage limit reached.";
+    let logged = statuses(&app, &run_id).await;
+    assert!(logged.iter().any(|(text, _)| text == why), "{logged:?}");
+}
+
+#[tokio::test]
 async fn a_turn_never_moves_to_an_account_nobody_can_tell_about() {
     let app = with_fallback(json!({ "provider": "claude" })).await;
     configure(

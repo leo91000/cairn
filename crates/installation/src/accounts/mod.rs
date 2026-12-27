@@ -793,7 +793,7 @@ impl Accounts {
         let driver = provider.driver();
         if !driver.managed(s).await? {
             // Only Codex runs without accounts, on the login of the host.
-            return Ok((!codex::host_login_present(s).await).then_some(Unavailable::Account));
+            return Ok((!codex::host_runs(s).await).then_some(Unavailable::Account));
         }
         let model = provider.run_model(model);
         driver.warm(s, model).await?;

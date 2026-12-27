@@ -55,6 +55,8 @@ without a fallback, and the next message uses the fallback if it is needed:
 - a turn resumed from a scheduled wait whose launch is claimed;
 - a turn that fails in an environment kept alive while another account of the first model
   can take it;
+- a Codex turn on the login of the host, whose usage Cairn cannot read, as long as that login
+  exists;
 - a turn whose authorized nodes cannot run the fallback, such as Antigravity on Windows.
 
 When no account of the fallback is ready either, the turn waits for the first model and gives

@@ -807,6 +807,14 @@ async fn recover_sessions(s: &Service) -> Result<()> {
     Ok(())
 }
 
+/// Whether a run without a managed account finds the login it copies from the host. An API
+/// key counts: it cannot become an account, but runs with it work.
+pub(crate) async fn host_runs(s: &Service) -> bool {
+    tokio::fs::try_exists(s.config.home.join(".codex/auth.json"))
+        .await
+        .unwrap_or(true)
+}
+
 pub(crate) async fn host_login_present(s: &Service) -> bool {
     let home = s.config.home.join(".codex");
     let Ok(bytes) = tokio::fs::read(home.join("auth.json")).await else {
