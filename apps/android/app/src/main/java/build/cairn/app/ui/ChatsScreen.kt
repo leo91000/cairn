@@ -221,8 +221,9 @@ internal fun ChatPage(
         }
     val synced = live.synced && !live.catchingUp
     // If the stream wins the race against the POST, recheck after acknowledgement.
-    LaunchedEffect(synced, chat?.execution, composer.acceptedMessage) {
-        if (synced) chat?.execution?.let { Analytics.observeTurn(it) }
+    val moving = chat?.codingAgentSwitch != null
+    LaunchedEffect(synced, chat?.execution, moving, composer.acceptedMessage) {
+        if (synced) chat?.execution?.let { Analytics.observeTurn(it, moving) }
     }
     // The member's agents may load after the new conversation opened, and a kept message may be
     // meant for an agent deleted since.

@@ -50,7 +50,7 @@ export interface GoalView {
   action: 'pause' | 'resume' | null
 }
 
-export function goalView(chat: Pick<ChatDetail, 'goal' | 'paused' | 'execution'>): GoalView | null {
+export function goalView(chat: Pick<ChatDetail, 'goal' | 'paused' | 'execution' | 'codingAgentSwitch'>): GoalView | null {
   const status = chat.goal?.status
   if (!status)
     return null
@@ -62,7 +62,8 @@ export function goalView(chat: Pick<ChatDetail, 'goal' | 'paused' | 'execution'>
     return { label: 'Goal turn limit reached', tone: 'warning', action: 'resume' }
   // A stop, a failure, a plan turn or a paused queue holds an active goal until someone resumes it.
   const execution = chat.execution
-  const stopped = ['failed', 'interrupted', 'cancelled'].includes(execution?.status ?? '')
+  // A turn moving to another coding agent stops on the way: it goes on by itself.
+  const stopped = !chat.codingAgentSwitch && ['failed', 'interrupted', 'cancelled'].includes(execution?.status ?? '')
   const turn = execution?.chatExecution
   const planned = execution?.status === 'succeeded' && !!(turn?.plan || (turn?.operation === 'compact' && turn.afterPlan))
   if (status === 'paused' || chat.paused || stopped || planned)

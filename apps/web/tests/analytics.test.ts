@@ -521,6 +521,7 @@ describe('observed conversation turns', () => {
     runtime.turnSent(run.chatId, 'private-message')
     runtime.observeTurn({ ...done, chatId: 'different' })
     runtime.observeTurn(run)
+    runtime.observeTurn({ ...run, status: 'cancelled' }, true)
     runtime.observeTurn(done)
     runtime.turnSent(run.chatId, 'private-message')
     runtime.observeTurn(done)

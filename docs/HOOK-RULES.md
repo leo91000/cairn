@@ -741,8 +741,8 @@ changes too, and so does the native rewrite a profile save makes when it changes
 it belongs to whoever saved the profile. A profile save that moves an engine to another
 instruction source, even without changing any text, reaches that agent's conversations
 as an entry of whoever saved it. So does one that names another coding agent as the
-[fallback](AGENT-ACCOUNTS.md#fallback-model): nobody asks for the move it allows later. Wakeups and engine switches never launch a qualifying
-turn, but the instructions and skills they freeze join the conversation's permanent
+[fallback](AGENT-ACCOUNTS.md#fallback-model): nobody asks for the move it allows later. A wakeup never launches a qualifying turn, nor does
+an engine switch of a turn that already launched, but the instructions and skills they freeze join the conversation's permanent
 history like any launch. Accepting an engine switch also records whoever requested
 it as a conversation entry, before asynchronous recovery: another person, an agent
 or an unknown requester closes the conversation even after a return to the original

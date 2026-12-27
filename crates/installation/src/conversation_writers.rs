@@ -394,7 +394,8 @@ pub(crate) fn record_turn(db: &Db<'_>, run: &str, message: &str) -> Result<()> {
 
 /// A wakeup or an engine switch freezes instructions and skills again without a new
 /// entry. They join the conversation's permanent history under a key that no launch
-/// grant binds, so such a turn still never qualifies.
+/// grant binds. Only a turn switched before its first launch still qualifies through the
+/// message that started it.
 pub(crate) fn record_relaunch(db: &Db<'_>, run: &str, chat: &str) -> Result<()> {
     record_followed(db, run, &format!("relaunch:{}", crate::config::id()), chat)
 }

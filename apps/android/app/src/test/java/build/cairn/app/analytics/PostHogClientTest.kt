@@ -72,6 +72,7 @@ class PostHogClientTest {
             client.turnSent(run.chatId, "private-message")
             client.observeTurn(done.copy(chatId = "other"))
             client.observeTurn(run)
+            client.observeTurn(run.copy(status = "cancelled"), moving = true)
             client.observeTurn(done)
             client.turnSent(run.chatId, "private-message")
             client.observeTurn(done)

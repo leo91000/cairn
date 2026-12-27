@@ -64,7 +64,8 @@ internal sealed interface Following {
  * A turn, or the wait before the next one. A compaction is neither: it only hides the last reply.
  */
 internal fun followable(chat: Chat): Boolean {
-    val works = chat.execution?.let { it.active && !it.compacts } == true
+    val works =
+        chat.codingAgentSwitch != null || chat.execution?.let { it.active && !it.compacts } == true
     return works || (scheduledWakeup(chat) != null && turnEnd(chat) == null)
 }
 
@@ -75,6 +76,9 @@ internal fun following(live: LiveSnapshot): Following? {
     val chat = live.state?.withChatExecution()?.chat ?: return null
     if (chat.lifecycle != "active") return Following.Lost
     val active = chat.execution?.active == true
+    // The turn stops on one coding agent to go on with another: it has not ended.
+    if (!active && chat.codingAgentSwitch != null)
+        return Following.Working(chatNoticeTitle(chat), "Changement d’assistant", "", null)
     if (!active) {
         if (writtenAgain(chat))
             return Following.Working(chatNoticeTitle(chat), "En attente", "", null)

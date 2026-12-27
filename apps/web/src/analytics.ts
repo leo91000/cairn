@@ -688,9 +688,10 @@ export function createAnalyticsRuntime(options: AnalyticsRuntimeOptions = {}) {
     turns.set(messageId, { chatId, finished: false })
   }
 
-  function observeTurn(run: ConversationExecution) {
+  /** A turn `moving` to another coding agent stops on the way: that is not its end. */
+  function observeTurn(run: ConversationExecution, moving = false) {
     const messageId = run.chatExecution?.messageId
-    if (!messageId || !['succeeded', 'failed', 'cancelled', 'interrupted'].includes(run.status))
+    if (moving || !messageId || !['succeeded', 'failed', 'cancelled', 'interrupted'].includes(run.status))
       return
     const turn = turns.get(messageId)
     if (!turn || turn.finished || turn.chatId !== run.chatId)

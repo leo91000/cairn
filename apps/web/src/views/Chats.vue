@@ -1268,7 +1268,7 @@ watch(live.snapshot, (value) => {
 function observeTurn() {
   const run = detail.value?.execution
   if (run && live.synced.value && !catchingUp.value && run.chatId === selectedChatId.value)
-    analytics.observeTurn(run)
+    analytics.observeTurn(run, !!detail.value?.codingAgentSwitch)
 }
 
 watch([detail, live.synced, catchingUp, selectedChatId], observeTurn)
