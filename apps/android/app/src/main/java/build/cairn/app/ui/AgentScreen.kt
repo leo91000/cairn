@@ -306,6 +306,11 @@ private fun AgentPage(
     }
 
     fun update(change: (Agent) -> Agent) = editDraft { it.copy(agent = change(it.agent)) }
+    val startingFallback = rememberSaveable { mutableStateOf(false) }
+    val editable = !saving && review == null
+    StartFallback(vm, state, draft.agent, startingFallback, editable) { fallback ->
+        update { it.copy(fallback = it.chosenFallback ?: fallback) }
+    }
 
     // Tool choices of connections no longer granted stay in the draft, so granting the connection
     // again restores them; only granted ones are saved.
@@ -966,6 +971,7 @@ private fun AgentPage(
                             ::update,
                             !creating && !dirty,
                             saved = baseline.takeUnless { creating && creation.id.isBlank() },
+                            startingFallback = startingFallback,
                             openConnections = { navigate("connections") },
                         ) {
                             navigate(

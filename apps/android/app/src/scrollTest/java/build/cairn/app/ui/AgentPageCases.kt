@@ -355,6 +355,8 @@ abstract class AgentPageCases {
         val refreshWorkspace = AtomicReference<(() -> Unit)?>(null)
         val failGrantWrites = AtomicBoolean(false)
         val modelConnections = ConcurrentHashMap(mapOf("antigravity" to false))
+        /** Holds connection checks until released, as a slow network would. */
+        val heldConnections = AtomicReference<CountDownLatch?>(null)
         val browserProfiles = ConcurrentHashMap<String, AgentBrowserProfile>()
         val browserProfileDeletes = CopyOnWriteArrayList<String>()
     }
@@ -677,6 +679,7 @@ abstract class AgentPageCases {
                             path == "/api/account/session" -> beaconAccountFixture("fixture")
                             path.endsWith("/models") || path.endsWith("/model-availability") -> {
                                 val provider = path.substringBeforeLast('/').substringAfterLast('/')
+                                heldConnections.get()?.await(15, TimeUnit.SECONDS)
                                 val connected = modelConnections[provider] ?: true
                                 """{"models":[],"connected":$connected}"""
                             }
@@ -847,6 +850,23 @@ abstract class AgentPageCases {
             compose
                 .onNodeWithTag("fallback-model-picker")
                 .assertContentDescriptionContains("Antigravity", substring = true)
+        }
+    }
+
+    @Test
+    fun aNewFallbackStartsAlsoOnceItsSectionIsClosed() {
+        journey(release.id) { fixture ->
+            open(AgentSection.Engine)
+            val checks = CountDownLatch(1)
+            fixture.heldConnections.set(checks)
+            val switch = hasContentDescription("Modèle de secours") and isToggleable()
+            compose.onNode(switch).performScrollTo().performClick().assertIsOn()
+            back()
+            compose.onNodeWithText("Enregistrer").assertDoesNotExist()
+            checks.countDown()
+            compose.onNodeWithTag("agent-section-Engine").performScrollTo()
+            waitForText("puis Claude Code", substring = true)
+            waitForEnabled("Enregistrer")
         }
     }
 

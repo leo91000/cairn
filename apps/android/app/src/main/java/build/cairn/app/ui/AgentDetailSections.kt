@@ -19,9 +19,9 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import build.cairn.app.data.*
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.flow.first
 
 @Composable
 internal fun ScopeChoice(all: Boolean, feminine: Boolean, change: (Boolean) -> Unit) {
@@ -951,6 +951,7 @@ internal fun EngineSection(
     update: ((Agent) -> Agent) -> Unit,
     configurationEnabled: Boolean,
     saved: Agent?,
+    startingFallback: MutableState<Boolean>,
     openConnections: () -> Unit,
     configuration: () -> Unit,
 ) {
@@ -989,7 +990,7 @@ internal fun EngineSection(
     ) { model, reasoning ->
         update { it.copy(model = model, reasoning = reasoning) }
     }
-    FallbackChoice(vm, state, agent, saved, openConnections) { choose ->
+    FallbackChoice(vm, state, agent, saved, startingFallback, openConnections) { choose ->
         update { withFallback(it, saved, choose(it.chosenFallback)) }
     }
     Explained(
@@ -1007,6 +1008,37 @@ internal fun EngineSection(
     if (!configurationEnabled) Note("Enregistrez l’agent avant d’ouvrir sa configuration native.")
 }
 
+/**
+ * Gives the agent a second model once [starting]. It belongs to the page: the connections checked
+ * first may answer after the reader has left the section.
+ */
+@Composable
+internal fun StartFallback(
+    vm: CairnViewModel,
+    state: Workspace,
+    agent: Agent,
+    starting: MutableState<Boolean>,
+    editable: Boolean,
+    start: (AgentFallback) -> Unit,
+) {
+    val yolo = agent.access.sandbox == "yolo"
+    val candidates = fallbackCandidates(agent.provider, yolo)
+    val catalogs by rememberUpdatedState(state.modelCatalogs)
+    val canStart by rememberUpdatedState(editable)
+    LaunchedEffect(starting.value, candidates) {
+        if (!starting.value) return@LaunchedEffect
+        // An account may have been added or removed since the catalogs were read.
+        val checked = candidates.map { provider ->
+            async { vm.refreshModels(provider, availabilityOnly = true)?.let { provider to it } }
+        }
+        val connections = catalogs + checked.awaitAll().filterNotNull()
+        // The draft takes no change while it is reviewed or saved.
+        snapshotFlow { canStart }.first { it }
+        start(AgentFallback(provider = suggestedFallback(agent.provider, connections, yolo)))
+        starting.value = false
+    }
+}
+
 /** The agent's second model: on or off, then which one. */
 @Composable
 private fun FallbackChoice(
@@ -1014,40 +1046,21 @@ private fun FallbackChoice(
     state: Workspace,
     agent: Agent,
     saved: Agent?,
+    starting: MutableState<Boolean>,
     openConnections: () -> Unit,
     change: ((AgentFallback?) -> AgentFallback?) -> Unit,
 ) {
     val fallback = agent.chosenFallback
-    val yolo = agent.access.sandbox == "yolo"
-    val candidates = fallbackCandidates(agent.provider, yolo)
-    // An account may have been added or removed since the catalogs were read.
-    val connections = remember(candidates) { CompletableDeferred<Map<String, ModelCatalog>>() }
-    LaunchedEffect(connections) {
-        val checked = candidates.map { provider ->
-            async { vm.refreshModels(provider, availabilityOnly = true)?.let { provider to it } }
-        }
-        connections.complete(checked.awaitAll().filterNotNull().toMap())
-    }
-    var starting by remember { mutableStateOf(false) }
-    val catalogs by rememberUpdatedState(state.modelCatalogs)
-    LaunchedEffect(starting, connections) {
-        if (!starting) return@LaunchedEffect
-        // Only a checked connection can be proposed.
-        val proposed =
-            suggestedFallback(agent.provider, catalogs + connections.await(), yolo = yolo)
-        change { it ?: AgentFallback(provider = proposed) }
-        starting = false
-    }
     SwitchRow(
         "Modèle de secours",
         "Prend le relais quand aucun compte ne peut utiliser le premier.",
-        fallback != null || starting,
+        fallback != null || starting.value,
         enabled = !state.busy,
         help =
             "Utilisé quand aucun compte ne peut utiliser le premier modèle : sa limite d’utilisation est atteinte, ses comptes sont déconnectés ou en pause, ou aucun ne le propose. Une tâche change de modèle avant de commencer, ou en cours de route quand son quota s’épuise.\n\nLa conversation reste ensuite sur ce modèle jusqu’à ce que vous choisissiez de revenir. Les nouvelles conversations commencent sur le premier modèle.",
     ) { on ->
-        starting = on && saved?.chosenFallback == null
-        if (!starting) change { if (on) saved?.chosenFallback else null }
+        starting.value = on && saved?.chosenFallback == null
+        if (!starting.value) change { if (on) saved?.chosenFallback else null }
     }
     val provider = fallback?.provider ?: return
     val defaults = agent.codingAgentDefaults?.get(provider)
