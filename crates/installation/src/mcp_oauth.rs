@@ -5,7 +5,7 @@ use crate::{
     error::{Error, Result, required},
     mcp_client::Client,
     mcps::{
-        Mcps, PROBE_DEADLINE, callback_url,
+        ConnectionGuard, Mcps, PROBE_DEADLINE, callback_url,
         record::{ConnectionState, McpServer, OAuthDiscovery, PendingAuthorization},
     },
     network,
@@ -37,6 +37,13 @@ mod tests;
 
 /// Pending authorizations expire after ten minutes.
 const PENDING_TTL_MS: i64 = 600_000;
+
+pub(crate) const PROVIDER_UNAVAILABLE: &str =
+    "The OAuth provider is temporarily unavailable. Try again.";
+
+pub(crate) const REFRESH_REJECTED: &str =
+    "The OAuth provider rejected the refresh token. Sign in again.";
+
 const EXPIRED: &str = "Authorization session expired. Start again from MCP servers.";
 pub(crate) const CIMD_REFUSED: &str = "The provider rejected Cairn's OAuth client metadata. Enter a registered client ID under OAuth settings and connect again.";
 pub(crate) const ISSUER_CHANGED: &str = "The OAuth issuer changed. Verify the provider, then replace its OAuth client credentials or remove the saved credentials before connecting again.";
@@ -992,27 +999,28 @@ async fn exchange(
         server.allow_private_network,
     )
     .await?;
+    let refreshing = parameters
+        .get("grant_type")
+        .is_some_and(|grant| grant == "refresh_token");
     if !(200..300).contains(&response.status) {
-        if client.cimd && response.status == 503 {
-            return Err(Error::bad_gateway(
-                "The OAuth provider is temporarily unavailable. Try again.",
-            ));
-        }
-        if client.cimd
-            && response
-                .json()
-                .is_ok_and(|body| cimd_refused(text(&body, "error")))
+        let body = response.json().unwrap_or_default();
+        let code = text(&body, "error");
+        if matches!(response.status, 408 | 429 | 500..=599)
+            || matches!(code, "temporarily_unavailable" | "server_error")
         {
+            return Err(Error::bad_gateway(PROVIDER_UNAVAILABLE));
+        }
+        if client.cimd && cimd_refused(code) {
             return Err(Error::unauthorized(CIMD_REFUSED));
+        }
+        if refreshing && code == "invalid_grant" {
+            return Err(Error::unauthorized(REFRESH_REJECTED));
         }
         return Err(Error::unauthorized("Sign in to connect this server."));
     }
     let mut tokens = response.json()?;
     validate_tokens(server, discovery, &tokens)?;
     // Servers may omit an unchanged refresh token from a refresh response.
-    let refreshing = parameters
-        .get("grant_type")
-        .is_some_and(|grant| grant == "refresh_token");
     if refreshing && tokens.get("refresh_token").is_none() {
         let previous = parameters.get("refresh_token").cloned().unwrap_or_default();
         tokens["refresh_token"] = previous.into();
@@ -1319,7 +1327,7 @@ impl Mcps {
             result: result.to_owned(),
             connection_id: id.to_owned(),
         };
-        let _guard = self.lock(id).await;
+        let guard = self.lock(id).await;
         s.store
             .transaction(move |db| {
                 if db.pending_mcp_oauth(&key, &vault)?.is_none() {
@@ -1355,7 +1363,7 @@ impl Mcps {
             .get("code")
             .filter(|code| !code.is_empty() && code.len() <= 10000)
             .ok_or_else(|| Error::bad("Missing authorization code."))?;
-        let tools = self.complete(s, &server, parameters, code).await;
+        let tools = self.complete(s, &server, parameters, code, &guard).await;
         let result = if tools.is_ok() { "connected" } else { "failed" };
         self.record_discovery_live(s, server, tools, Authorization::new(s, |_| Ok(())))
             .await?;
@@ -1369,6 +1377,7 @@ impl Mcps {
         server: &McpServer,
         parameters: &HashMap<String, String>,
         code: &str,
+        guard: &ConnectionGuard,
     ) -> Result<crate::mcp_client::DiscoveredCatalogue> {
         let secrets = self.server_secrets(s, &server.id).await?;
         let discovery = match &secrets.discovery {
@@ -1409,7 +1418,7 @@ impl Mcps {
             secrets.oauth_redirect_uri = None;
         })
         .await?;
-        Client::list_tools_live(s, server, Authorization::new(s, |_| Ok(()))).await
+        Client::list_tools_live(s, server, Authorization::new(s, |_| Ok(())), guard).await
     }
 }
 

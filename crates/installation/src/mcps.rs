@@ -57,6 +57,8 @@ const KNOWN_FAILURES: &[&str] = &[
     "The endpoint redirects. Configure its final URL.",
     "Instance metadata endpoints are unavailable.",
     crate::mcp_oauth::CIMD_REFUSED,
+    crate::mcp_oauth::PROVIDER_UNAVAILABLE,
+    crate::mcp_oauth::REFRESH_REJECTED,
     crate::mcp_oauth::ISSUER_CHANGED,
     crate::mcp_oauth::SLACK_CLIENT_REQUIRED,
     crate::mcp_oauth::SLACK_SCOPES_REQUIRED,
@@ -461,8 +463,11 @@ fn record_failure(server: &mut McpServer, error: &Error) {
     server.checked_at = Some(now());
 }
 
+/// An in-flight OAuth rotation shares the caller's lock until its response is saved.
+pub type ConnectionGuard = Arc<tokio::sync::OwnedMutexGuard<()>>;
+
 impl Mcps {
-    pub async fn lock(&self, id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    pub async fn lock(&self, id: &str) -> ConnectionGuard {
         let connection = self
             .locks
             .lock()
@@ -470,7 +475,7 @@ impl Mcps {
             .entry(id.into())
             .or_default()
             .clone();
-        connection.lock_owned().await
+        Arc::new(connection.lock_owned().await)
     }
 
     pub async fn server(&self, s: &Service, id: &str) -> Result<McpServer> {
@@ -949,7 +954,7 @@ impl Mcps {
         authorize: crate::authorization::Authorization,
     ) -> Result<McpView> {
         authorize.recheck().await?;
-        let _guard = self.lock(id).await;
+        let guard = self.lock(id).await;
         authorize.recheck().await?;
         let server = self.server(s, id).await?;
         s.store
@@ -963,7 +968,8 @@ impl Mcps {
                 "This connection changed before it could be tested.",
             ));
         }
-        let tools = crate::mcp_client::Client::list_tools_live(s, &server, authorize.clone()).await;
+        let tools =
+            crate::mcp_client::Client::list_tools_live(s, &server, authorize.clone(), &guard).await;
         self.record_discovery_live(s, server, tools, authorize)
             .await?;
         self.view(s, &self.server(s, id).await?).await

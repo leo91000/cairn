@@ -226,7 +226,7 @@ async fn fetch(
             // The previous holder may have signed in or tested the connection.
             access = Access::for_grant(s, &access.server.id, bearer).await?;
             let authority = access.authority.clone();
-            let client = Client::connect_server_live(s, &access.server, authority).await;
+            let client = Client::connect_server_live(s, &access.server, authority, &guard).await;
             (Some(guard), client)
         }
         Err(error) => (None, Err(error)),
