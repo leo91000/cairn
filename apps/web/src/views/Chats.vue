@@ -977,7 +977,7 @@ function returnToFirstModel() {
   analytics.track('conversation_fallback_left', { coding_agent: first.provider })
   // The button leaves with the choice: the message to send is next, in the composer an open
   // question may hide.
-  writing.value = true
+  beginWriting()
   questionCard.value?.setAside()
   void nextTick(() => textarea.value?.focus())
 }
