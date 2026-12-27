@@ -381,10 +381,16 @@ async fn run() -> Result<(), String> {
     )?)
     .merge(cairn_beacon::installer::gateway_router(
         &origin,
-        node_gateway(
-            "CAIRN_NODE_GATEWAY",
-            "/usr/local/lib/cairn/cairn-node-gateway",
-        ),
+        cairn_beacon::installer::Gateways {
+            linux: node_gateway(
+                "CAIRN_NODE_GATEWAY",
+                "/usr/local/lib/cairn/cairn-node-gateway",
+            ),
+            macos: node_gateway(
+                "CAIRN_NODE_GATEWAY_MACOS",
+                "/usr/local/lib/cairn/cairn-node-gateway-macos-arm64",
+            ),
+        },
     ))
     .merge(cairn_beacon::installer::windows_gateway_router(
         &origin,

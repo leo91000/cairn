@@ -55,8 +55,13 @@ pub mod execution;
 
 pub use cairn_installation_core::file_lock;
 
+pub mod guest;
+#[cfg(unix)]
+mod host;
 pub mod http;
 mod installation_mcp;
+#[cfg(all(unix, not(target_os = "linux")))]
+mod linux_abi;
 pub mod live;
 mod live_sessions;
 pub mod mcp_client;

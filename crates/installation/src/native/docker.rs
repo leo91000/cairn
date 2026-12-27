@@ -1,6 +1,7 @@
 //! Lazy Docker inside the conversation's RootlessKit enclave. The host daemon
 //! is never involved. Docker's mandatory authorization plugin bounds its API
 //! to the same files and permissions as the engine.
+use crate::platform::libc;
 use crate::{
     error::{Error, Result},
     validation::text,

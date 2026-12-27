@@ -31,6 +31,10 @@ export const engines = {
     name: 'Antigravity',
     manifest: 'https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json',
     archive: 'linux-x64/cli_linux_x64.tar.gz',
+    macos: {
+      manifest: 'https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/darwin_arm64.json',
+      archive: 'darwin-arm/cli_mac_arm64.tar.gz',
+    },
     // The oldest release the adapter supports (antigravity::MINIMUM).
     minimum: '1.5.14',
   },
@@ -97,7 +101,7 @@ async function engineVersion(engine, { request }) {
 
 // The image installs exactly the tarball the manifest names after checking its
 // SHA-512, so the URL is restricted to Google's release bucket and this release.
-async function antigravityRelease(engine, { request }) {
+export async function antigravityRelease(engine, { request = json } = {}) {
   const release = await request(engine.manifest)
   const { version, url, sha512 } = release ?? {}
   if (typeof version !== 'string' || !stable.test(version))
@@ -109,7 +113,7 @@ async function antigravityRelease(engine, { request }) {
     ? url.slice(prefix.length, -engine.archive.length - 1)
     : ''
   if (!/^\d+$/.test(build))
-    throw new Error(`${engine.name} ${version} manifest does not name its official linux-x64 archive.`)
+    throw new Error(`${engine.name} ${version} manifest does not name its official ${engine.archive.split('/')[0]} archive.`)
   if (typeof sha512 !== 'string' || !/^[0-9a-f]{128}$/.test(sha512))
     throw new Error(`${engine.name} ${version} manifest does not carry a SHA-512 digest.`)
   return { version, url, sha512 }

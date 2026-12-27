@@ -2,6 +2,7 @@
 //! user/PID/network namespaces. Inheriting systemd's masked submounts prevents
 //! unprivileged procfs/sysfs creation and leaves a misleading host proc view.
 use crate::error::{Error, Result};
+use crate::platform::libc;
 use std::{ffi::CString, os::unix::fs::MetadataExt};
 
 #[repr(C)]

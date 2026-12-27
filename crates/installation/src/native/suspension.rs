@@ -264,6 +264,6 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 #[path = "suspension_measurements.rs"]
 mod measurements;

@@ -22,6 +22,8 @@ pub const WARNING: &str = "Native administrator gives every admitted conversatio
 
 const WINDOWS_WARNING: &str = "Native administrator runs every admitted conversation with administrator rights on the real Windows computer. An administrator can read local files and credentials, alter Cairn, services and processes, and escape cooperative budgets, leases and cancellation. Existing remote Cairn permissions do not expand. Windows machines have no protected mode: disable native execution to stop new conversations. That does not undo changes or clean the computer. An administrator can defeat Cairn's supervisor: stop confirmation is cooperative, not tamper-proof revocation.";
 
+const MACOS_WARNING: &str = "Native administrator runs every admitted conversation with the full access of the account that installed Cairn on the real Mac. It can read that account's files and credentials, alter Cairn and its processes, and escape cooperative budgets, leases and cancellation. It becomes root wherever that account can use sudo without a password. Existing remote Cairn permissions do not expand. Macs have no protected mode: disable native execution to stop new conversations. That does not undo changes or clean the Mac. Stop confirmation is cooperative, not tamper-proof revocation.";
+
 pub use cairn_contracts::NativeMode as Mode;
 
 pub fn requested(node: &Value) -> Value {
@@ -329,6 +331,8 @@ fn snapshot(db: &Db<'_>, node: &ExecutionNode, mode: Mode) -> Result<ReviewSnaps
         tasks,
         warning: if node.capabilities.windows() {
             WINDOWS_WARNING
+        } else if node.capabilities.macos() {
+            MACOS_WARNING
         } else {
             WARNING
         },
@@ -369,8 +373,12 @@ pub(crate) async fn change_live(
         if node.revoked || node.capabilities.backend != cairn_contracts::NodeBackend::Native {
             return Err(Error::conflict("Choose an enrolled native node."));
         }
-        if change.mode == Mode::Protected && node.capabilities.windows() {
-            return Err(Error::conflict("Windows machines have no protected mode. Disable native execution on this machine instead."));
+        if change.mode == Mode::Protected && node.capabilities.administrator_only() {
+            return Err(Error::conflict(if node.capabilities.windows() {
+                "Windows machines have no protected mode. Disable native execution on this machine instead."
+            } else {
+                "Macs have no protected mode. Disable native execution on this machine instead."
+            }));
         }
 
         let view = snapshot(db, &node, change.mode)?;

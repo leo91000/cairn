@@ -267,7 +267,7 @@ internal fun MachinePage(
                 Box {
                     RoundAction("Actions de la machine", CairnIcons.More) { menu = true }
                     DropdownMenu(menu, { menu = false }) {
-                        if (!node.windows)
+                        if (!node.administratorOnly)
                             DropdownMenuItem(
                                 text = {
                                     Text(if (node.isNative()) "Passer en VM" else "Passer en natif")

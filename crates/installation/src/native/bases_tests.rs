@@ -1,4 +1,5 @@
 use super::{bases::*, capacity::Shortage, disk, spares::SpareUse};
+use crate::platform::libc;
 use crate::{
     microvm::budget::Budget,
     project_archives::Archive,

@@ -782,6 +782,50 @@ async fn windows_machines_enroll_natively_and_only_as_administrator() {
 }
 
 #[tokio::test]
+async fn macs_enroll_natively_and_only_as_administrator() {
+    let owner = Owner::new().await;
+    let invite = async |body: Value| owner.send("POST", "/api/nodes/enrollments", body).await;
+    let (status, refused) = invite(json!({ "name": "Mac", "os": "macos" })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+
+    let mut linux = capabilities(false, 8, 16384, 65536);
+    linux["backend"] = "native".into();
+    let mut mac = linux.clone();
+    mac["os"] = "macos".into();
+    mac["arch"] = "arm64".into();
+
+    for (os, other) in [("macos", &linux), ("linux", &mac), ("windows", &mac)] {
+        let (status, invitation) =
+            invite(json!({ "name": "Mac", "backend": "native", "os": os })).await;
+        assert_eq!(status, StatusCode::OK, "{invitation}");
+        assert_eq!(invitation["os"], os);
+        let request = enrollment(&invitation, "Mac", other);
+        let (status, body) = owner.call("POST", ENROLL, request, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    }
+
+    let (_, invitation) =
+        invite(json!({ "name": "Mac", "backend": "native", "os": "macos" })).await;
+    let request = enrollment(&invitation, "Mac", &mac);
+    let (status, identity) = owner.call("POST", ENROLL, request, None).await;
+    assert_eq!(status, StatusCode::OK, "{identity}");
+
+    let node = identity["nodeId"].as_str().unwrap();
+    let path = format!("/api/nodes/{node}/native-mode");
+    let (status, body) = owner
+        .send("POST", &path, json!({ "mode": "protected" }))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+    let (status, review) = owner
+        .send("POST", &path, json!({ "mode": "administrator" }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{review}");
+    let warning = review["preview"]["warning"].as_str().unwrap();
+    assert!(warning.contains("Mac"), "{warning}");
+}
+
+#[tokio::test]
 async fn direct_node_channel_accepts_private_proxy_hosts_and_keeps_credentials_required() {
     let owner = Owner::new().await;
     let (listener, address) = common::bind().await;

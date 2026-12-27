@@ -1,4 +1,5 @@
 //! Optional cgroup v2 containment inside the existing VM / systemd boundary.
+use crate::platform::libc;
 use std::{
     fs::{self, File},
     io::{self, Write},

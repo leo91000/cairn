@@ -1,13 +1,6 @@
 use super::*;
 use crate::platform::libc;
 
-async fn on_windows(s: &Service, node: &str) -> Result<bool> {
-    Ok(s.store
-        .node(node)
-        .await?
-        .is_some_and(|node| node.capabilities.windows()))
-}
-
 /// Require both the controller's authenticated receipt and the matching
 /// relay exit. The latter follows delivery of the entire sealed log range.
 async fn pause_native_turn(
@@ -279,7 +272,7 @@ impl Execution<'_> {
             let mut context = crate::plugins::agents::with_instructions(self.s, self.run).await;
             context["nativeMode"] = plan["nativeMode"].clone();
             let node = saved.node_id.as_ref().and_then(Option::as_deref);
-            context["nativeWindows"] = on_windows(self.s, node.unwrap_or_default()).await?.into();
+            context["nativeOs"] = nodes::operating_system(self.s, node).await?.into();
             let mut native_chat = chat;
             run_output::native_chat_privileges(&mut native_chat, &context, &workspace.prepared);
             plan["chat"] = native_chat;
@@ -1139,7 +1132,9 @@ impl Execution<'_> {
         let mut context = crate::plugins::agents::with_instructions(s, self.run).await;
         context["snapshot"]["skills"] = run_output::prepared_skills(self.run, prepared);
         context["nativeMode"] = placement["nativeMode"].clone();
-        context["nativeWindows"] = on_windows(s, text(placement, "nodeId")).await?.into();
+        context["nativeOs"] = nodes::operating_system(s, placement["nodeId"].as_str())
+            .await?
+            .into();
         if prepared["backend"] == "native" {
             run_output::native_chat_privileges(&mut chat, &context, prepared);
             let id = self.id.clone();

@@ -18,6 +18,6 @@ data class NodeEnrollment(
     init {
         require(Regex("^(firecracker|native)\$").containsMatchIn(backend))
         java.util.UUID.fromString(nodeId)
-        require(Regex("^(linux|windows)\$").containsMatchIn(os))
+        require(Regex("^(linux|windows|macos)\$").containsMatchIn(os))
     }
 }

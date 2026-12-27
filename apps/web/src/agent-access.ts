@@ -292,6 +292,18 @@ export function isWindowsNode(node: Pick<ExecutionNode, 'capabilities'>) {
   return node.capabilities.os === 'windows'
 }
 
+/** Macs only run native environments, in the account that installed Cairn. */
+export function isMacNode(node: Pick<ExecutionNode, 'capabilities'>) {
+  return node.capabilities.os === 'macos'
+}
+
+/** What an agent receives on a machine in Native administrator mode. */
+export function administratorAccess(node: Pick<ExecutionNode, 'capabilities'>) {
+  if (isWindowsNode(node))
+    return 'administrator rights'
+  return isMacNode(node) ? 'the full access of the account that installed Cairn' : 'unrestricted passwordless sudo'
+}
+
 const placeholders = new WeakSet<ExecutionNode>()
 
 /** The current runner when the node list does not report it: its state is unknown. */
@@ -617,9 +629,12 @@ export function reviewLines(saved: AgentDraft, draft: AgentDraft, context: Conte
   const node = (id: string) => nodeName(context.nodes.find(item => item.id === id), id)
   for (const id of nativeReviewNodes(draft, context)) {
     const reviewed = context.nodes.find(item => item.id === id)
-    const consequences = reviewed && isWindowsNode(reviewed)
-      ? 'Every admitted conversation receives administrator rights on the real computer. An administrator can read local files and credentials, change services and defeat cooperative limits. Withdrawing access does not clean or restore the machine.'
-      : 'Every admitted conversation receives unrestricted passwordless sudo on the real host. Root can read local files and credentials, change services and defeat cooperative limits. Returning to protected does not clean or restore the machine.'
+    let consequences = 'Every admitted conversation receives unrestricted passwordless sudo on the real host. Root can read local files and credentials, change services and defeat cooperative limits. Returning to protected does not clean or restore the machine.'
+    if (reviewed && isWindowsNode(reviewed))
+      consequences = 'Every admitted conversation receives administrator rights on the real computer. An administrator can read local files and credentials, change services and defeat cooperative limits. Withdrawing access does not clean or restore the machine.'
+    else if (reviewed && isMacNode(reviewed))
+      consequences = 'Every admitted conversation receives the full access of the account that installed Cairn on the real Mac. It can read that account’s files and credentials, change its programs and defeat cooperative limits. Withdrawing access does not clean or restore the Mac.'
+
     lines.push({ kind: 'power', section: 'nodes', text: `Added: administrator access to ${node(id)}. ${consequences}` })
   }
 

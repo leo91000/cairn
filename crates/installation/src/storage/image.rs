@@ -569,6 +569,7 @@ pub(crate) async fn capacity_blocked(state: &Path) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::libc;
     use serde_json::json;
 
     const SIZE: u64 = 128 * 1024 * 1024;

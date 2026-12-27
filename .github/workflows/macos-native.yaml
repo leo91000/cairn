@@ -1,0 +1,66 @@
+name: Native node on macOS
+# Manual only. GitHub's hosted Macs are disposable, so the installer can change them.
+on:
+  workflow_call:
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
+jobs:
+  versions:
+    name: Current engine versions
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      codex: ${{ steps.tools.outputs.codex }}
+      claude: ${{ steps.tools.outputs.claude }}
+      opencode: ${{ steps.tools.outputs.opencode }}
+      gh: ${{ steps.tools.outputs.gh }}
+      patchright: ${{ steps.tools.outputs.patchright }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: ./.github/actions/setup-pnpm
+        with:
+          install: false
+      - id: tools
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/release/cli-updates.mjs build-versions
+  release:
+    name: Release files
+    needs: versions
+    uses: ./.github/workflows/macos-release.yaml
+    with:
+      codex: ${{ needs.versions.outputs.codex }}
+      claude: ${{ needs.versions.outputs.claude }}
+      opencode: ${{ needs.versions.outputs.opencode }}
+      gh: ${{ needs.versions.outputs.gh }}
+      patchright: ${{ needs.versions.outputs.patchright }}
+  node:
+    name: Installation and executions
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - run: rustup toolchain install 1.97.1 --profile minimal && rustup default 1.97.1
+      - run: cargo build --locked -p cairn-installation --bin cairn
+        env:
+          # Nodes refuse a binary above 256 MiB, which an unstripped development build exceeds.
+          CARGO_PROFILE_DEV_STRIP: symbols
+      - name: Install, run, crash, update and remove a node
+        env:
+          CAIRN_NATIVE_DISPOSABLE_HOST: '1'
+        run: /usr/bin/python3 scripts/tests/macos_node_test.py target/debug/cairn
+  rust:
+    name: Rust tests
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - run: rustup toolchain install 1.97.1 --profile minimal && rustup default 1.97.1
+      - name: Test the modules with macOS implementations
+        run: |
+          cargo test --locked -p cairn-installation --lib -- native::launchd native::quota native::ingress::tests::a_bounded_writer native::workspace::tests::restricted_directories host:: guest:: background_jobs:: --skip microvm::

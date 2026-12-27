@@ -109,11 +109,15 @@ pub async fn connect_environment() -> Result<(tokio::net::UnixStream, Value)> {
             }
             tokio::net::UnixStream::from_std(stream)?
         } else {
-            tokio::net::UnixStream::connect("/run/cairn-environment/control.sock").await?
+            tokio::net::UnixStream::connect(
+                cairn_installation::guest::environment().join("control.sock"),
+            )
+            .await?
         };
+    #[cfg(target_os = "linux")]
     if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
         return Err(Error::internal(std::io::Error::last_os_error()));
     }
-    let plan = serde_json::from_slice(&tokio::fs::read("/run/cairn-plan.json").await?)?;
+    let plan = serde_json::from_slice(&tokio::fs::read(cairn_installation::guest::plan()).await?)?;
     Ok((stream, plan))
 }

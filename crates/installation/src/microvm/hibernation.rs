@@ -7,6 +7,7 @@
 
 use super::{suspension, vm::AttemptRecord};
 use crate::error::{Error, Result};
+use crate::platform::libc;
 use serde::Serialize;
 use std::{
     fs, io,
@@ -39,8 +40,7 @@ pub struct ReclaimReport {
 /// The host ceiling complements the controller's cgroup ceiling. In particular,
 /// zram can reduce a cgroup's resident usage without freeing equally much RAM.
 pub fn available_host_memory_mib() -> Result<u64> {
-    let memory = fs::read_to_string("/proc/meminfo")?;
-    Ok(kib_field(&memory, "MemAvailable:")? / 1_048_576)
+    Ok(crate::host::available_memory_mi_b()?)
 }
 
 /// Hold the administrative reason and physical VM ownership until reclamation

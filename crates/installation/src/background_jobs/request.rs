@@ -77,6 +77,8 @@ impl From<Receipt> for ProcessReceipt {
 /// Monotonic deadline clock shared with the environment entrypoint.
 #[cfg(unix)]
 pub fn boot_ms() -> io::Result<u64> {
+    use crate::platform::libc;
+
     let mut time = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,

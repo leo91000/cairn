@@ -446,6 +446,7 @@ mod tests {
         assert!(matches!(reply.unwrap(), Event::Activity { jobs: true, .. }));
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn guest_drains_terminal_events_after_request_stream_disconnects() {
         let terminal = drain_after_failed_write(
@@ -459,6 +460,7 @@ mod tests {
         assert!(matches!(terminal, Some(Event::TurnFailed { .. })));
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn native_drains_the_uid_after_a_failed_request() {
         let terminal = drain_after_failed_write(
@@ -484,6 +486,8 @@ mod tests {
         assert!(channel.finish_native().is_err());
     }
 
+    /// Only Linux fails a write as soon as the peer shuts down its reads.
+    #[cfg(target_os = "linux")]
     async fn drain_after_failed_write(
         attach: fn(UnixStream) -> (Channel, mpsc::Receiver<Event>, DropGuard),
         terminal: &Event,

@@ -59,6 +59,21 @@ where
         };
     }
 
+    #[cfg(target_os = "macos")]
+    if let Some(job) = args.first().and_then(|arg| match arg.as_str() {
+        "native-launch" => Some(cairn_installation::native::launch_job as fn(&[String]) -> _),
+        "native-attach" => Some(cairn_installation::native::attach_job as fn(&[String]) -> _),
+        _ => None,
+    }) {
+        let result: std::io::Result<i32> = job(&args[1..]);
+        return match result {
+            Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
+            Err(error) => {
+                eprintln!("Native job failed: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if args.first().is_some_and(|arg| arg == "plugin-worker") {
         return match cairn_plugin_runtime::worker() {
             Ok(()) => ExitCode::SUCCESS,
@@ -299,11 +314,12 @@ async fn environment_entry(stop: CancellationToken) -> Result<i32> {
     #[cfg(windows)]
     let (stream, plan) = cairn_installation::native::connect_environment().await?;
     #[cfg(unix)]
-    let _docker_activation = if cairn_installation::native::administrator(&plan) {
-        Some(cairn_installation::native::docker::administrator::activate_on_request()?)
-    } else {
-        None
-    };
+    let _docker_activation =
+        if cfg!(target_os = "linux") && cairn_installation::native::administrator(&plan) {
+            Some(cairn_installation::native::docker::administrator::activate_on_request()?)
+        } else {
+            None
+        };
     let launch = provider_launch(&plan, false).await?;
     let remaining = plan["expires"].as_i64().map_or(86_400_000, |expiry| {
         expiry
@@ -353,6 +369,12 @@ async fn provider_launch(
     let started_at_ms = cairn_installation::performance::unix_ms();
     let run_id = cairn_installation::performance::identity(text(plan, "runId"));
     let attempt_id = cairn_installation::performance::identity(text(plan, "id"));
+    #[cfg(unix)]
+    let plan = &{
+        let mut plan = plan.clone();
+        cairn_installation::guest::localize(&mut plan);
+        plan
+    };
     let home = cairn_installation::process::workload_home()?;
     let inherited = std::env::vars().collect();
     let resumes_firecracker_session =

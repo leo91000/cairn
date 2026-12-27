@@ -44,13 +44,21 @@ const val NATIVE_BACKEND = "native"
 /** The default execution backend: a Firecracker VM. */
 const val VM_BACKEND = "firecracker"
 
-/** The operating systems of machines. Windows only runs native environments, as administrator. */
+/** The operating systems of machines. Only Linux offers VMs and the protected native mode. */
 const val LINUX = "linux"
 
 const val WINDOWS = "windows"
 
+const val MACOS = "macos"
+
 val ExecutionNode.windows
     get() = capabilities.os == WINDOWS
+
+val ExecutionNode.mac
+    get() = capabilities.os == MACOS
+
+val ExecutionNode.administratorOnly
+    get() = windows || mac
 
 /** Whether the node runs on the agent's execution backend: the server refuses any other grant. */
 fun ExecutionNode.accepts(agent: Agent) =
@@ -293,14 +301,16 @@ private fun supervisorOutdated(node: ExecutionNode) =
 private fun serviceName(node: ExecutionNode) =
     when {
         node.windows -> "CairnNode"
+        node.mac -> "dev.cairn.node"
         node.capabilities.backend == NATIVE_BACKEND -> "cairn-native-node"
         else -> "cairn-node"
     }
 
-/** The Windows installer restarts the service itself. */
+/** The Windows installer restarts the service itself. The Mac installer prints its command. */
 private fun supervisorRecovery(node: ExecutionNode) =
     "Le superviseur natif ne peut pas installer cette version de Cairn. Relancez la commande d’installation affichée par le manager" +
         if (node.windows) "."
+        else if (node.mac) ", puis la commande qu’elle affiche lorsque la machine est inactive."
         else ", puis redémarrez cairn-native-node lorsque la machine est inactive."
 
 /**

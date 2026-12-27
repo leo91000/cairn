@@ -27,9 +27,9 @@ pub mod workspace;
 
 #[cfg(test)]
 mod heartbeat_tests;
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod plan_measurements;
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod plan_tests;
 
 use crate::{
@@ -138,6 +138,14 @@ pub(crate) async fn checkpoint(s: &Service, run: &str) -> Result<Value> {
 
 pub(crate) fn db_checkpoint(db: &Db<'_>, run: &str) -> Result<Value> {
     Ok(db.checkpoint_boundary(run)?.unwrap_or_default())
+}
+
+/// The system a native attempt runs on, for the instructions its agent receives.
+pub(crate) async fn operating_system(s: &Service, node: Option<&str>) -> Result<Option<String>> {
+    let Some(node) = node else {
+        return Ok(None);
+    };
+    Ok(s.store.node(node).await?.map(|node| node.capabilities.os))
 }
 
 pub(crate) async fn runner_secret(s: &Service) -> Result<String> {
@@ -826,8 +834,12 @@ pub(crate) async fn invite_live(
     authorize.recheck().await?;
     let name = name(&request.name)?;
     let windows = request.os == NodeOs::Windows;
-    if windows && request.backend != NodeBackend::Native {
-        return Err(Error::bad("Windows machines only offer native execution."));
+    if request.os != NodeOs::Linux && request.backend != NodeBackend::Native {
+        return Err(Error::bad(if windows {
+            "Windows machines only offer native execution."
+        } else {
+            "Macs only offer native execution."
+        }));
     }
     let backend = backend_name(request.backend);
     let direct = match request.manager_url {
@@ -1228,7 +1240,7 @@ async fn enroll(s: &Service, body: Value) -> Result<Value> {
                     "Enrollment backend differs from the owner's invitation.",
                 ));
             }
-            if request.capabilities.windows() != (invitation.os == NodeOs::Windows) {
+            if request.capabilities.os != invitation.os.name() {
                 return Err(Error::forbidden(
                     "The operating system differs from the owner's invitation.",
                 ));
@@ -1413,7 +1425,7 @@ fn record_heartbeat(
             ));
         }
         // The owner reviewed the privileges of one operating system.
-        if capabilities.windows() != node.capabilities.windows() {
+        if capabilities.os != node.capabilities.os {
             return Err(Error::conflict(
                 "A node cannot change its operating system. Enroll the machine again as a new node.",
             ));

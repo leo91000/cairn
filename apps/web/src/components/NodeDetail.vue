@@ -18,7 +18,7 @@ import {
   slotCapacity,
   usedPercent,
 } from '../../../../packages/contracts/nodes'
-import { isWindowsNode, nodeBackend } from '../agent-access'
+import { isMacNode, isWindowsNode, nodeBackend } from '../agent-access'
 import { listKnown, state } from '../api'
 import { chatList } from '../chat-list'
 import { Server, Settings2 } from '../icons'
@@ -61,6 +61,8 @@ const emit = defineEmits<{
   switch: []
   revoke: []
 }>()
+// Only Linux offers both runtimes.
+const switchable = computed(() => !isWindowsNode(props.node) && !isMacNode(props.node))
 
 type Section = 'overview' | 'access' | 'storage' | 'settings'
 
@@ -546,7 +548,7 @@ const reserve = computed(() => {
               Danger zone
             </h3>
             <div class="grid gap-3 rounded-xl border border-danger/30 p-4">
-              <div v-if="!isWindowsNode(node)" class="flex items-center justify-between gap-3">
+              <div v-if="switchable" class="flex items-center justify-between gap-3">
                 <p class="text-xs text-muted">
                   Enroll this machine again with the {{ nodeBackend(node) === 'native' ? 'Firecracker VM' : 'native process' }} runtime.
                 </p>
@@ -554,7 +556,7 @@ const reserve = computed(() => {
                   {{ nodeBackend(node) === 'native' ? 'Switch to VM' : 'Switch to native' }}
                 </UiButton>
               </div>
-              <div class="flex items-center justify-between gap-3" :class="{ 'border-t border-line pt-3': !isWindowsNode(node) }">
+              <div class="flex items-center justify-between gap-3" :class="{ 'border-t border-line pt-3': switchable }">
                 <p class="text-xs text-muted">
                   Remove this machine’s access to Cairn.
                 </p>

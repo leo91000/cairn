@@ -1,6 +1,7 @@
 //! Installation-owned program cache daemons. Cairn never caches command output;
 //! it owns each daemon's private home/socket and lifetime.
 use crate::error::{Error, Result};
+#[cfg(not(target_os = "macos"))]
 use crate::platform::libc;
 use crate::platform::os::unix::fs::PermissionsExt;
 use cairn_plugin_api::ProgramCache;
@@ -340,9 +341,9 @@ impl Daemon {
                 }
                 let connected = crate::platform::net::UnixStream::connect(&daemon.socket).await;
                 if let Ok(stream) = connected {
-                    #[cfg(not(target_os = "linux"))]
+                    #[cfg(windows)]
                     drop(stream);
-                    #[cfg(target_os = "linux")]
+                    #[cfg(unix)]
                     if stream
                         .peer_cred()
                         .ok()

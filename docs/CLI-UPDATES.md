@@ -18,6 +18,11 @@ archives the image installs: `antigravity-url` and `antigravity-sha512`,
 | Google Chrome | Google APT index `dl.google.com/linux/chrome/deb` | `google-chrome-stable`, current release only | `tests/patchright-smoke.mjs` |
 | GitHub CLI | GitHub `cli/cli` latest release | not draft or prerelease | none |
 
+Mac nodes receive the same versions, from each publisher's macOS build
+(`deploy/nodes/bundle-macos.mjs`). Antigravity has a separate `darwin_arm64.json`
+manifest, so its macOS version can differ for a short time. Each engine must start on the
+build Mac; the native checks above run on Linux.
+
 Tools configured with a dist-tag follow it into new minor and major releases.
 A release that breaks its adapter fails CI.
 

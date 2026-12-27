@@ -2,6 +2,7 @@
 //! never by the shared device number used by every conversation on this node.
 use crate::error::{Error, Result};
 use crate::native::workspace::mount_path as unescape;
+use crate::platform::libc;
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},

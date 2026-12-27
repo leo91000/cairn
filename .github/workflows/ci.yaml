@@ -5,9 +5,9 @@ on:
   workflow_dispatch:
     inputs:
       ci-diagnostic:
-        description: Capture backend/native diagnostics or check direct storage during development; never release provenance
+        description: Capture backend/native diagnostics, or check direct storage or a macOS node during development; never release provenance
         type: choice
-        options: [none, backend, native, storage]
+        options: [none, backend, native, storage, macos]
         default: none
       backend-diagnostic-selector:
         description: Fixed backend diagnostic workload; ignored outside ci-diagnostic=backend
@@ -68,6 +68,10 @@ jobs:
       backend-only: ${{ inputs.backend-only }}
       diagnostic-candidate: ${{ inputs.diagnostic-candidate }}
       diagnostic-reference: ${{ inputs.diagnostic-reference }}
+  macos-development:
+    name: Native node on macOS
+    if: github.event_name == 'workflow_dispatch' && inputs.ci-diagnostic == 'macos'
+    uses: ./.github/workflows/macos-native.yaml
   vm-discard-qualification:
     name: Direct VM discard implementation qualification
     needs: resolve
@@ -257,7 +261,7 @@ jobs:
           --health-cmd "pg_isready -U cairn -d cairn_beacon_test"
           --health-interval 5s --health-timeout 5s --health-retries 10
     needs: resolve
-    if: always() && !cancelled() && inputs.ci-diagnostic != 'native' && (inputs.ci-diagnostic == 'backend' || inputs.backend-only == true || needs.resolve.result == 'success')
+    if: always() && !cancelled() && inputs.ci-diagnostic != 'native' && inputs.ci-diagnostic != 'macos' && (inputs.ci-diagnostic == 'backend' || inputs.backend-only == true || needs.resolve.result == 'success')
     runs-on: ubuntu-24.04
     # Keep time for the post-test namespace qualification and doctests after a cold build.
     timeout-minutes: ${{ inputs.ci-diagnostic == 'backend' && 30 || 40 }}
@@ -1090,10 +1094,22 @@ jobs:
           name: android-direct-device-evidence-${{ matrix.scenario }}
           path: test-results/android-direct/
           retention-days: 14
-  image:
-    # Compile the release image immediately; wait for fixtures only before smoke tests.
+  macos-release:
+    name: macOS release files
     needs: resolve
-    if: inputs.validation-only != true || inputs.vm-storage-qualification == true
+    if: inputs.validation-only != true
+    uses: ./.github/workflows/macos-release.yaml
+    with:
+      codex: ${{ needs.resolve.outputs.codex }}
+      claude: ${{ needs.resolve.outputs.claude }}
+      opencode: ${{ needs.resolve.outputs.opencode }}
+      gh: ${{ needs.resolve.outputs.gh }}
+      patchright: ${{ needs.resolve.outputs.patchright }}
+  image:
+    # Compile the release image without waiting for tests; wait for fixtures only before
+    # smoke tests. A published image includes the files for Macs.
+    needs: [resolve, macos-release]
+    if: always() && !cancelled() && needs.resolve.result == 'success' && ((inputs.validation-only != true && needs.macos-release.result == 'success') || inputs.vm-storage-qualification == true)
     outputs:
       digest: ${{ steps.build.outputs.digest }}
       published: ${{ env.PUBLISH }}
@@ -1141,6 +1157,11 @@ jobs:
             echo "destination=type=docker,name=cairn:test" >> "$GITHUB_OUTPUT"
             echo "local=cairn:test" >> "$GITHUB_OUTPUT"
           fi
+      - uses: actions/download-artifact@v8.0.1
+        if: env.PUBLISH == 'true'
+        with:
+          name: macos-node
+          path: deploy/nodes/macos
       - uses: docker/build-push-action@v7.3.0
         id: build
         with:
@@ -1268,7 +1289,7 @@ jobs:
         if: always()
         run: df -h /
   beacon-image:
-    needs: resolve
+    needs: [resolve, macos-release]
     if: inputs.validation-only != true
     outputs:
       digest: ${{ steps.build.outputs.digest }}
@@ -1296,6 +1317,11 @@ jobs:
         with:
           images: ghcr.io/${{ github.repository_owner }}/cairn-beacon
           labels: org.opencontainers.image.version=${{ steps.package.outputs.version }}
+      - uses: actions/download-artifact@v8.0.1
+        if: env.PUBLISH == 'true'
+        with:
+          name: macos-node
+          path: deploy/nodes/macos
       - uses: docker/build-push-action@v7.3.0
         id: build
         with:

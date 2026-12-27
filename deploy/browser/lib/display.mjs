@@ -17,7 +17,11 @@ import path from 'node:path'
 import process from 'node:process'
 import { fileURLToPath } from 'node:url'
 
-export const CHROME_EXECUTABLE = fileURLToPath(new URL('../chrome/chrome', import.meta.url))
+const MACOS = process.platform === 'darwin'
+// A Mac uses its installed Chrome, with Cairn's own profile.
+export const CHROME_EXECUTABLE = MACOS
+  ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
+  : fileURLToPath(new URL('../chrome/chrome', import.meta.url))
 export const SCREEN = { width: 1440, height: 900 }
 
 const DISPLAY_START_TIMEOUT_MS = 10000
@@ -104,6 +108,10 @@ function privateDisplayNumber() {
 }
 
 export async function startVirtualDisplay(options) {
+  // A window would appear on the desktop of the person who uses this Mac.
+  if (MACOS)
+    throw new Error('macOS has no private virtual screen')
+
   for (let attempt = 1; ; attempt++) {
     try {
       return await startXvfb(options)

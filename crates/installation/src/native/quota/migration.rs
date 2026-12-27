@@ -10,6 +10,7 @@
 use super::{
     MigratedLimits, Ownership, Pool, Quota, current, open, pool_identity, set_limits, set_project,
 };
+use crate::platform::libc;
 use crate::{
     error::{Error, Result},
     native::{atomic_write, identity, workspace},

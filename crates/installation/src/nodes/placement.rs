@@ -261,12 +261,13 @@ impl<'a> Request<'a> {
         {
             return false;
         }
-        // Windows nodes have no Antigravity engine and cannot protect a
-        // read-only workspace.
+        // Windows nodes have no Antigravity engine. Neither Windows nor macOS can
+        // protect a read-only workspace.
         let agent = &run["snapshot"]["agent"];
-        if node["capabilities"]["os"] == "windows"
-            && (agent["provider"] == "antigravity"
-                || crate::execution::Sandbox::is_read_only(&policy(agent)["sandbox"]))
+        let os = &node["capabilities"]["os"];
+        if os == "windows" && agent["provider"] == "antigravity"
+            || (os == "windows" || os == "macos")
+                && crate::execution::Sandbox::is_read_only(&policy(agent)["sandbox"])
         {
             return false;
         }
@@ -3071,7 +3072,7 @@ use crate::attempt_fixture::*;
 #[cfg(test)]
 use crate::run_fixture::DbRunFixture;
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod preparation_measurements;
 
 #[cfg(test)]
@@ -3085,6 +3086,8 @@ mod tests {
             ("windows", "antigravity", "yolo", false),
             ("windows", "claude", "yolo", true),
             ("windows", "claude", "read-only", false),
+            ("macos", "claude", "yolo", true),
+            ("macos", "claude", "read-only", false),
             ("linux", "antigravity", "yolo", true),
             ("linux", "claude", "read-only", true),
         ] {

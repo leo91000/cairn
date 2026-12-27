@@ -5,12 +5,13 @@ use serde_json::Value;
 use std::path::Path;
 
 #[cfg(unix)]
-pub(crate) use linux::*;
+pub(crate) use unix::*;
 #[cfg(windows)]
 pub(crate) use windows::*;
 
 #[cfg(unix)]
-mod linux {
+mod unix {
+    pub(super) use crate::host::{ARCH, cpu_count, memory_mi_b};
     use crate::{
         error::{Error, Result},
         platform::{
@@ -20,74 +21,14 @@ mod linux {
     };
     use std::path::Path;
 
-    pub(crate) const NAME: &str = "Linux node";
+    pub(crate) const NAME: &str = if cfg!(target_os = "macos") {
+        "Mac"
+    } else {
+        "Linux node"
+    };
 
-    fn mi_b(blocks: libc::fsblkcnt_t, block_size: libc::c_ulong) -> u64 {
+    fn mi_b(blocks: u64, block_size: libc::c_ulong) -> u64 {
         (u128::from(blocks) * u128::from(block_size) / 1_048_576).min(u128::from(u64::MAX)) as u64
-    }
-
-    /// Memory in MiB, bounded by the cgroup limit when one applies.
-    pub(super) fn memory_mi_b() -> Result<u64> {
-        let mut memory = std::fs::read_to_string("/proc/meminfo")?
-            .lines()
-            .find_map(|line| {
-                line.strip_prefix("MemTotal:")
-                    .and_then(|v| v.split_whitespace().next())
-                    .and_then(|v| v.parse::<u64>().ok())
-            })
-            .ok_or_else(|| Error::bad("Cannot detect node memory."))?
-            / 1024;
-        for limit in [
-            "/sys/fs/cgroup/memory.max",
-            "/sys/fs/cgroup/memory/memory.limit_in_bytes",
-        ] {
-            if let Ok(value) = std::fs::read_to_string(limit)
-                && let Ok(bytes) = value.trim().parse::<u64>()
-            {
-                memory = memory.min(bytes / 1_048_576);
-            }
-        }
-        Ok(memory)
-    }
-
-    /// Read the namespace root quota, rather than the controller's configured leaf.
-    pub(in crate::nodes) fn cpu_capacity(affinity: usize, quota: &str) -> Result<usize> {
-        let mut fields = quota.split_whitespace();
-        let quota = fields
-            .next()
-            .ok_or_else(|| Error::bad("Invalid node CPU quota."))?;
-        let period = fields
-            .next()
-            .and_then(|value| value.parse::<u64>().ok())
-            .filter(|period| *period > 0)
-            .ok_or_else(|| Error::bad("Invalid node CPU period."))?;
-        if quota == "max" {
-            return Ok(affinity);
-        }
-        let quota = quota.parse::<u64>().map_err(Error::internal)?;
-        Ok(affinity.min((quota / period).max(1) as usize))
-    }
-
-    pub(super) fn cpu_count() -> Result<usize> {
-        let mut affinity = std::mem::MaybeUninit::<libc::cpu_set_t>::zeroed();
-        if unsafe {
-            libc::sched_getaffinity(
-                0,
-                std::mem::size_of::<libc::cpu_set_t>(),
-                affinity.as_mut_ptr(),
-            )
-        } != 0
-        {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        let count = unsafe { libc::CPU_COUNT(&affinity.assume_init()) } as usize;
-        match std::fs::read_to_string("/sys/fs/cgroup/cpu.max") {
-            Ok(quota) => cpu_capacity(count, &quota),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                Ok(std::thread::available_parallelism()?.get())
-            }
-            Err(error) => Err(error.into()),
-        }
     }
 
     pub(crate) fn filesystem(path: &Path) -> Result<libc::statvfs> {
@@ -131,6 +72,7 @@ mod windows {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
     pub(crate) const NAME: &str = "Windows node";
+    pub(super) const ARCH: &str = std::env::consts::ARCH;
     const MIB: u64 = 1_048_576;
 
     pub(super) fn memory_mi_b() -> Result<u64> {
@@ -160,11 +102,15 @@ mod windows {
 
 pub fn capabilities(path: &Path) -> Result<Value> {
     let os = std::env::consts::OS;
-    if !matches!(os, "linux" | "windows") || std::env::consts::ARCH != "x86_64" {
-        return Err(Error::bad("Nodes require Linux or Windows on x86-64."));
+    if !cairn_contracts::node_platform(os, ARCH) {
+        return Err(Error::bad(
+            "Nodes require Linux or Windows on x86-64, or macOS on Apple silicon.",
+        ));
     }
-    if os == "windows" && !crate::native::enabled() {
-        return Err(Error::bad("Windows nodes only run native environments."));
+    if os != "linux" && !crate::native::enabled() {
+        return Err(Error::bad(
+            "Windows and macOS nodes only run native environments.",
+        ));
     }
     let memory = memory_mi_b()?;
     // Enrollment passes its identity directory, while health passes state.
@@ -179,7 +125,7 @@ pub fn capabilities(path: &Path) -> Result<Value> {
     let cpu = cpu_count()?;
     let detected = Capabilities {
         os: os.into(),
-        arch: "x86_64".into(),
+        arch: ARCH.into(),
         backend: if crate::native::enabled() {
             cairn_contracts::NodeBackend::Native
         } else {

@@ -1959,7 +1959,7 @@ fn claude_structured_terminal_disk_error_works_without_result_or_stderr() {
 /// cannot replace at its path.
 fn running_program() -> Result<String> {
     #[cfg(unix)]
-    return Ok(format!("/proc/{}/exe", std::process::id()));
+    return Ok(crate::host::running_executable()?);
     #[cfg(windows)]
     std::env::current_exe()?
         .into_os_string()

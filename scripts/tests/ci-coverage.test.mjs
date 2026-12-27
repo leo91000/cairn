@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import path from 'node:path'
 import process from 'node:process'
 import { runInNewContext } from 'node:vm'
 import { describe, expect, it } from 'vitest'
@@ -145,6 +146,8 @@ describe('parallel CI coverage', () => {
       'ci-storage.yaml': ['workflow_call'],
       'cli-watch.yaml': ['workflow_dispatch'],
       'firecracker-discard.yaml': ['workflow_dispatch'],
+      'macos-native.yaml': ['workflow_call', 'workflow_dispatch'],
+      'macos-release.yaml': ['workflow_call'],
       'nested-android.yaml': ['workflow_dispatch'],
       'webkit-dependency-regression.yaml': ['workflow_dispatch'],
     })
@@ -461,6 +464,35 @@ describe('parallel CI coverage', () => {
     expect(canPublishDirect('', 'skipped', 'skipped')).toBe(false)
   })
 
+  it('ships the files for Macs in every published image', () => {
+    for (const name of ['image', 'beacon-image']) {
+      const { needs, steps } = quality.jobs[name]
+      expect(needs).toContain('macos-release')
+      const download = steps.findIndex(step => step.with?.name === 'macos-node')
+      expect(steps[download].if).toBe('env.PUBLISH == \'true\'')
+      expect(steps[download].with.path).toBe('deploy/nodes/macos')
+      expect(download).toBeLessThan(steps.findIndex(step => step.id === 'build'))
+    }
+
+    const runs = (validationOnly, storage, resolve, macos) => runInNewContext(quality.jobs.image.if
+      .replaceAll('inputs.validation-only', 'validationOnly')
+      .replaceAll('inputs.vm-storage-qualification', 'storage')
+      .replaceAll('needs.resolve.result', 'resolve')
+      .replaceAll('needs.macos-release.result', 'macos'), {
+      validationOnly,
+      storage,
+      resolve,
+      macos,
+      always: () => true,
+      cancelled: () => false,
+    }, { timeout: 1000 })
+    expect(runs(false, false, 'success', 'success')).toBe(true)
+    expect(runs(false, false, 'success', 'failure')).toBe(false)
+    expect(runs(false, false, 'skipped', 'skipped')).toBe(false)
+    expect(runs(true, true, 'success', 'skipped')).toBe(true)
+    expect(runs(true, false, 'success', 'skipped')).toBe(false)
+  })
+
   it('keeps every split validation in the image publication gate', () => {
     for (const name of ['build', 'quality', 'rust-check', 'backend', 'cli-qualification', 'node-checks', 'browser', 'network-bench', 'native-runtime', 'native-runtime-xfs', 'android-direct-build', 'android-direct', 'image', 'beacon-image']) {
       expect(quality.jobs.publish.needs).toContain(name)
@@ -688,12 +720,14 @@ describe('parallel CI coverage', () => {
       expect(runsWith({ ...legacy, 'ci-diagnostic': mode })).toEqual([mode === 'native' ? 'native-runtime' : 'backend'])
     }
 
+    expect(runsWith({ ...legacy, 'ci-diagnostic': 'macos' })).toEqual(['macos-development'])
+
     for (const mode of ['', 'none']) {
       expect(runsWith({ ...legacy, 'ci-diagnostic': mode })).toEqual(['backend', 'rust-check'])
     }
 
     // A version tag has no dispatch inputs and runs the complete qualification through deployment.
-    const manualOnly = ['backend-migration-qualification', 'storage-development', 'vm-discard-qualification']
+    const manualOnly = ['backend-migration-qualification', 'macos-development', 'storage-development', 'vm-discard-qualification']
     const release = Object.keys(quality.jobs).filter(name => !manualOnly.includes(name)).sort()
     expect(runsWith({ 'ci-diagnostic': '' }, 'push', 'refs/tags/v1.0.0')).toEqual(release)
     expect(runsWith({ 'ci-diagnostic': '' }, 'push', 'refs/tags/v1.0.0', { android_direct_run: 'false' })).toEqual(
@@ -706,7 +740,7 @@ describe('parallel CI coverage', () => {
       'backend-qualification': 'none',
     }
     expect(runsWith(full)).toEqual(release.filter(name => name !== 'deploy'))
-    expect(runsWith({ ...full, 'validation-only': true })).toEqual(release.filter(name => !['image', 'beacon-image', 'publish', 'deploy'].includes(name)))
+    expect(runsWith({ ...full, 'validation-only': true })).toEqual(release.filter(name => !['macos-release', 'image', 'beacon-image', 'publish', 'deploy'].includes(name)))
   })
 
   it('gives installer and update fixtures their own database and web assets', () => {
@@ -1109,6 +1143,23 @@ describe('parallel CI coverage', () => {
     expect(finalCairnCopy).toBeGreaterThan(bundleBrowserRun)
     expect(finalDistCopy).toBeGreaterThan(bundleBrowserRun)
     expect(finalPkgCopy).toBeGreaterThan(bundleBrowserRun)
+  })
+
+  it('copies every embedded machine script into the images that compile it', () => {
+    const dockerfile = readFileSync(new URL('../../Dockerfile', import.meta.url), 'utf8')
+    const copies = dockerfile.split('\n').filter(line => line.startsWith('COPY deploy/nodes/') && line.endsWith(' ./deploy/nodes/'))
+    const patterns = copies.map(line => line.split(' ').slice(1, -1))
+
+    const crates = new URL('../../crates/', import.meta.url)
+    const embedded = new Set(readdirSync(crates, { recursive: true })
+      .filter(file => /^[^/]+\/src\/.*\.rs$/.test(file))
+      .flatMap(file => [...readFileSync(new URL(file, crates), 'utf8').matchAll(/include_(?:str|bytes)!\(\s*"[^"]*(deploy\/nodes\/[^"]+)"/g)])
+      .map(match => match[1]))
+
+    expect(copies).toHaveLength(2)
+    expect(embedded).toContain('deploy/nodes/native-install.ps1')
+    for (const sources of patterns)
+      expect([...embedded].filter(file => !sources.some(source => path.matchesGlob(file, source)))).toEqual([])
   })
 
   it('consolidates Rust integration test binaries and stubs every explicit test entrypoint in Dockerfile', () => {

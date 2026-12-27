@@ -1,4 +1,5 @@
 //! Native workspace ownership, file copying and disk accounting.
+use crate::platform::libc;
 use crate::{
     error::{Error, Result},
     nodes::files,
@@ -16,6 +17,13 @@ pub(super) fn control_for_workload(workload: &Path) -> Result<PathBuf> {
     let pool = workload
         .parent()
         .ok_or_else(|| Error::bad("Missing native data pool."))?;
+    if cfg!(target_os = "macos") {
+        let state = super::state_dir();
+        if data_root(&state) == pool {
+            let run = workload.file_name().and_then(|name| name.to_str());
+            return directory(&state, run.unwrap_or(""));
+        }
+    }
     if pool.file_name().is_none_or(|name| name != "native-data") {
         return Err(Error::bad("Native workload is outside its data pool."));
     }
@@ -49,6 +57,7 @@ pub(super) fn workload_for_control(control: &Path) -> Result<PathBuf> {
     )
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(super) fn mount_path(path: &str) -> std::io::Result<PathBuf> {
     use std::os::unix::ffi::OsStringExt;
     let mut bytes = Vec::new();
@@ -76,6 +85,7 @@ pub(super) fn mount_path(path: &str) -> std::io::Result<PathBuf> {
     Ok(std::ffi::OsString::from_vec(bytes).into())
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn parse_mount_points(mounts: &str) -> std::io::Result<Vec<PathBuf>> {
     mounts
         .lines()
@@ -89,6 +99,12 @@ fn parse_mount_points(mounts: &str) -> std::io::Result<Vec<PathBuf>> {
         .collect()
 }
 
+#[cfg(target_os = "macos")]
+pub(super) fn mount_points() -> Result<Vec<PathBuf>> {
+    crate::host::mount_points().map_err(Into::into)
+}
+
+#[cfg(not(target_os = "macos"))]
 pub(super) fn mount_points() -> Result<Vec<PathBuf>> {
     Ok(parse_mount_points(&std::fs::read_to_string(
         "/proc/self/mountinfo",
@@ -423,6 +439,166 @@ pub(super) fn extent_usage(
     })
 }
 
+/// Removes a tree that a fenced workload may have restricted.
+#[cfg(not(target_os = "macos"))]
+pub(super) async fn remove_tree(path: &Path) -> std::io::Result<()> {
+    tokio::fs::remove_dir_all(path).await
+}
+
+/// The controller on a Mac is not root: read-only directories, such as those of
+/// Go's module cache, need write access first. Files of other accounts need sudo.
+#[cfg(target_os = "macos")]
+pub(super) async fn remove_tree(path: &Path) -> std::io::Result<()> {
+    let denied = |error: &std::io::Error| error.kind() == std::io::ErrorKind::PermissionDenied;
+    match tokio::fs::remove_dir_all(path).await {
+        Err(error) if denied(&error) => {}
+        result => return result,
+    }
+
+    let owned = path.to_owned();
+    tokio::task::spawn_blocking(move || make_removable(&owned))
+        .await
+        .map_err(std::io::Error::other)?;
+    let error = match tokio::fs::remove_dir_all(path).await {
+        Err(error) if denied(&error) => error,
+        result => return result,
+    };
+
+    let removed = tokio::process::Command::new("/usr/bin/sudo")
+        .args(["-n", "--", "/bin/rm", "-rf", "--"])
+        .arg(path)
+        .env_clear()
+        .current_dir("/")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .status()
+        .await?;
+    if removed.success() {
+        Ok(())
+    } else {
+        Err(error)
+    }
+}
+
+/// Never follows a link. What stays restricted makes the next removal fail.
+#[cfg(target_os = "macos")]
+fn make_removable(root: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut pending = vec![root.to_owned()];
+    while let Some(directory) = pending.pop() {
+        let _ = std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700));
+        let Ok(entries) = std::fs::read_dir(&directory) else {
+            continue;
+        };
+        pending.extend(
+            entries
+                .flatten()
+                .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+                .map(|entry| entry.path()),
+        );
+    }
+}
+
+/// Darwin has no path to an open directory's entries. This walk never follows a
+/// link, but the workload can move a directory while the walk reads it.
+#[cfg(target_os = "macos")]
+fn measure_with_seen(
+    root: &Path,
+    basis: Measurement,
+    mut seen: Option<&mut std::collections::HashSet<(u64, u64)>>,
+    excluded_device: Option<u64>,
+    check: &impl Fn() -> Result<()>,
+) -> Result<u64> {
+    use std::os::unix::fs::MetadataExt;
+
+    check()?;
+    let reclaimable = matches!(basis, Measurement::Reclaimable);
+    let device = match std::fs::symlink_metadata(root) {
+        Ok(metadata) if metadata.is_dir() => metadata.dev(),
+        Ok(_) => {
+            return Err(Error::conflict(
+                "Native environment directory cannot be an alias.",
+            ));
+        }
+        Err(error)
+            if (seen.is_some() || matches!(basis, Measurement::ExclusiveCredit))
+                && !reclaimable
+                && error.kind() == std::io::ErrorKind::NotFound =>
+        {
+            return Ok(0);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    // Unlike the Linux controller, this one is not root. A directory that the
+    // workload restricts must not end its execution.
+    let vanished = |error: &std::io::Error| {
+        !reclaimable
+            && matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound
+                    | std::io::ErrorKind::PermissionDenied
+                    | std::io::ErrorKind::NotADirectory
+            )
+    };
+    let mut pending = vec![root.to_owned()];
+    let mut total = 0u64;
+    while let Some(directory) = pending.pop() {
+        check()?;
+        let entries = match std::fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) if vanished(&error) => continue,
+            Err(error) => return Err(error.into()),
+        };
+        for entry in entries {
+            check()?;
+            let entry = entry?;
+            let metadata = match entry.metadata() {
+                Ok(metadata) => metadata,
+                Err(error) if vanished(&error) => continue,
+                Err(error) => return Err(error.into()),
+            };
+            if reclaimable && metadata.dev() != device {
+                continue;
+            }
+            let inode = (metadata.dev(), metadata.ino());
+            if metadata.is_dir() {
+                let skipped = match basis {
+                    Measurement::Logical => seen.as_ref().is_some_and(|seen| seen.contains(&inode)),
+                    Measurement::Allocated => false,
+                    Measurement::ExclusiveCredit | Measurement::Reclaimable => {
+                        seen.as_mut().is_some_and(|seen| !seen.insert(inode))
+                    }
+                };
+                if !skipped {
+                    pending.push(entry.path());
+                }
+                continue;
+            }
+            if !metadata.is_file()
+                || Some(metadata.dev()) == excluded_device
+                || seen.as_mut().is_some_and(|seen| !seen.insert(inode))
+            {
+                continue;
+            }
+            let allocated = metadata.blocks().saturating_mul(512);
+            total = total.saturating_add(match basis {
+                Measurement::Logical => metadata.len(),
+                Measurement::Allocated => allocated,
+                Measurement::ExclusiveCredit if metadata.nlink() == 1 => {
+                    metadata.len().min(allocated)
+                }
+                // A clone can share these blocks. Never promise to free them.
+                Measurement::ExclusiveCredit | Measurement::Reclaimable => 0,
+            });
+        }
+    }
+    Ok(total)
+}
+
+#[cfg(not(target_os = "macos"))]
 fn measure_with_seen(
     root: &Path,
     basis: Measurement,
@@ -612,6 +788,37 @@ mod tests {
             assert_eq!(fs::read(file).unwrap(), [index; 8]);
         }
         fs::set_permissions(nested, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn restricted_directories_are_measured_and_removed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let tree = root.path().join("tree");
+        std::fs::create_dir_all(tree.join("module/nested")).unwrap();
+        std::fs::create_dir(tree.join("closed")).unwrap();
+        std::fs::write(tree.join("module/nested/file"), vec![7; 64 * 1024]).unwrap();
+        let restrict = |path: &str, mode| {
+            std::fs::set_permissions(tree.join(path), std::fs::Permissions::from_mode(mode))
+                .unwrap();
+        };
+        restrict("module/nested", 0o555);
+        restrict("module", 0o555);
+
+        // The Linux controller is root, so nothing is closed to it.
+        if cfg!(target_os = "macos") {
+            restrict("closed", 0);
+        }
+        assert!(measure(&tree, true).unwrap() >= 64 * 1024);
+
+        if cfg!(target_os = "macos") || unsafe { libc::geteuid() } == 0 {
+            remove_tree(&tree).await.unwrap();
+            assert!(!tree.exists());
+        } else {
+            restrict("module", 0o755);
+            restrict("module/nested", 0o755);
+        }
     }
 
     #[test]

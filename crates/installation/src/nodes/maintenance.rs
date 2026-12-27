@@ -78,6 +78,10 @@ pub async fn downloads(State(app): State<App>, request: Request) -> Result<Respo
             "text/x-python",
             include_str!("../../../../deploy/nodes/native-host.py").into(),
         ),
+        "/internal/nodes/macos-host.py" => (
+            "text/x-python",
+            include_str!("../../../../deploy/nodes/macos-host.py").into(),
+        ),
         "/internal/nodes/native-install.sh" => (
             "text/x-shellscript",
             include_str!("../../../../deploy/nodes/native-install.sh").into(),

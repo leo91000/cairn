@@ -132,6 +132,16 @@ const RUNTIME: &[Command] = &[
         details: "Started by the native controller for one execution attempt.",
     },
     Command {
+        usage: "native-launch <property-list> <socket>",
+        description: "Submit a native execution to launchd.",
+        details: "Started by the native controller on macOS for one execution attempt.",
+    },
+    Command {
+        usage: "native-attach <job-directory>",
+        description: "Run a native execution inside its launchd job.",
+        details: "Started by launchd on macOS for one execution attempt.",
+    },
+    Command {
         usage: "toolkit-env",
         description: "Print the resolved toolkit environment as JSON.",
         details: "Used by the runtime. Output can contain sensitive environment values; do not\ncopy it into conversation history or logs.",

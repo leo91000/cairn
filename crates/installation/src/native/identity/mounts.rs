@@ -2,6 +2,7 @@
 //! The canonical data tree remains accessible to controller-side recovery.
 use super::{COUNT, Identity};
 use crate::error::{Error, Result};
+use crate::platform::libc;
 use std::{
     ffi::CString,
     os::unix::fs::{DirBuilderExt, MetadataExt},

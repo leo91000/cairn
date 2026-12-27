@@ -73,11 +73,15 @@ pub async fn router(service: Arc<Service>) -> Result<Router> {
         "/internal/nodes/native-binary",
         "/internal/nodes/native-tools",
         "/internal/nodes/native-browser",
+        "/internal/nodes/native-binary/macos-arm64",
+        "/internal/nodes/native-tools/macos-arm64",
+        "/internal/nodes/native-browser/macos-arm64",
     ] {
         internal = internal.route(path, any(crate::native::releases::download));
     }
     for path in [
         "/internal/nodes/native-host.py",
+        "/internal/nodes/macos-host.py",
         "/internal/nodes/native-install.sh",
         "/internal/nodes/native-install.ps1",
         "/internal/nodes/release",

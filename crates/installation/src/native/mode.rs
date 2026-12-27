@@ -10,6 +10,8 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 pub const FILE: &str = "native-mode.json";
+/// macOS offers no equivalent of the protected sandbox.
+pub const PROTECTED_UNAVAILABLE: &str = "macOS nodes run conversations only in Native administrator mode. Turn it on for this machine first.";
 
 pub fn request(value: Value) -> Result<Request> {
     let request: Request = serde_json::from_value(value)
@@ -69,6 +71,16 @@ impl State {
             target: self.change.take().and_then(|change| change.target),
             error: Some(error),
         });
+    }
+
+    /// Whether this state already records that a Mac refused the same request.
+    pub fn refused(&self, request: &Request) -> bool {
+        request.mode == Mode::Protected
+            && self.status == Status::Failed
+            && self.change.as_ref().is_some_and(|change| {
+                change.target.as_ref() == Some(request)
+                    && change.error.as_deref() == Some(PROTECTED_UNAVAILABLE)
+            })
     }
 
     pub fn confirms(&self, expected: &Request) -> bool {
@@ -132,6 +144,21 @@ pub fn administrator(plan: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mac_answers_a_repeated_protected_request_once() {
+        let mut state = State::applied(Request::default()).pending(Request::default());
+        assert!(!state.refused(&Request::default()));
+        state.fail(PROTECTED_UNAVAILABLE.into());
+        assert!(state.refused(&Request::default()));
+        assert!(!state.confirms(&Request::default()));
+
+        let administrator = Request {
+            mode: Mode::Administrator,
+            generation: Some("8f7ad2a8-9e6f-4b43-a0b7-4f2f5d3a7c11".into()),
+        };
+        assert!(!state.refused(&administrator));
+    }
 
     #[test]
     fn unknown_modes_and_stale_or_unconfirmed_plans_fail_closed() {

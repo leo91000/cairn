@@ -9,6 +9,7 @@ use super::{
     bases::{Bases, Ready},
     directory, disk, quota, workspace,
 };
+use crate::platform::libc;
 use crate::{
     error::{Error, Result},
     skills::private_dir,
@@ -675,6 +676,7 @@ fn own_bytes(state: &Path, spare: &Spare) -> Result<u64> {
 
 /// The quota projects of ready spares and the bytes each shares with its base.
 /// The caller holds the storage gate, so neither can leave meanwhile.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(super) fn shared_projects(state: &Path) -> Result<HashMap<u32, u64>> {
     let mut projects = HashMap::new();
     for spare in files(state)? {

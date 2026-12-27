@@ -35,7 +35,12 @@ import {
   observeRunner,
   observeUnready,
 } from '../../../../packages/contracts/nodes'
-import { isWindowsNode, nodeBackend } from '../agent-access'
+import {
+  administratorAccess,
+  isMacNode,
+  isWindowsNode,
+  nodeBackend,
+} from '../agent-access'
 import { analytics } from '../analytics'
 import {
   api,
@@ -64,9 +69,9 @@ const nodes = ref<ExecutionNode[]>([])
 const share = shareSpaceRead('nodes')
 const nativeCallers = ref<NativeCaller[]>([])
 const enrollmentBackend = ref<'firecracker' | 'native'>('firecracker')
-const enrollmentOs = ref<'linux' | 'windows'>('linux')
-// A Windows machine only runs native environments.
-const requestedBackend = computed(() => enrollmentOs.value === 'windows' ? 'native' : enrollmentBackend.value)
+const enrollmentOs = ref<'linux' | 'windows' | 'macos'>('linux')
+// Windows machines and Macs only run native environments.
+const requestedBackend = computed(() => enrollmentOs.value === 'linux' ? enrollmentBackend.value : 'native')
 
 // Stops before deleting while a conversation disk is mounted and keeps the unit until the rest is gone, so it can be rerun.
 // Both runtimes share the gateway to Cairn; the last one on the machine removes it.
@@ -80,11 +85,20 @@ const uninstallCommands = {
   firecracker: `sudo systemctl disable --now cairn-node; sudo docker rm -f cairn-execution-node; sudo rm -rf /etc/systemd/system/cairn-node.service /opt/cairn-node /var/lib/cairn-node; sudo sh -c 'if [ ! -e /var/lib/cairn-native ]; then systemctl disable --now cairn-node-gateway 2>/dev/null; rm -rf /etc/systemd/system/cairn-node-gateway.service /opt/cairn-gateway /var/lib/cairn-gateway; systemctl daemon-reload; fi'`,
   native: nativeUninstallCommand,
 }
+const macosUninstallCommand = 'sudo /usr/bin/python3 -I /opt/cairn-native/macos-host.py uninstall --delete-data'
+
 // `rd` accepts the long paths that conversations leave behind, unlike Windows PowerShell's Remove-Item.
 const windowsUninstallCommand = String.raw`Stop-Service CairnNode -ErrorAction Stop; Remove-LocalGroupMember -SID S-1-5-32-544 -Member 'NT SERVICE\CairnNode'; sc.exe delete CairnNode; cmd /c rd /s /q "\\?\$env:ProgramData\Cairn"`
 
 function uninstallCommand(node: ExecutionNode) {
-  return isWindowsNode(node) ? windowsUninstallCommand : uninstallCommands[nodeBackend(node)]
+  if (isWindowsNode(node))
+    return windowsUninstallCommand
+  return isMacNode(node) ? macosUninstallCommand : uninstallCommands[nodeBackend(node)]
+}
+
+/** Only Linux mounts a disk for each native conversation. */
+function mountsDisks(node: ExecutionNode) {
+  return nodeBackend(node) === 'native' && node.capabilities.os === 'linux'
 }
 
 const backendNames = { firecracker: 'Firecracker VM', native: 'native process' }
@@ -99,7 +113,7 @@ const adding = ref(false)
 const enrollment = ref<NodeEnrollment | null>(null)
 const enrollmentCommand = computed(() => {
   const origin = enrollment.value?.managerUrl
-  return origin && enrollment.value?.os !== 'windows' ? `sudo cairn node-enroll '${origin.replaceAll('\'', '\'\\\'\'')}' /var/lib/cairn-node/data/node` : ''
+  return origin && enrollment.value?.os === 'linux' ? `sudo cairn node-enroll '${origin.replaceAll('\'', '\'\\\'\'')}' /var/lib/cairn-node/data/node` : ''
 })
 const error = ref('')
 const busy = ref(false)
@@ -674,7 +688,7 @@ function revoke() {
           Install the {{ backendNames[enrollmentBackend] }} runtime on the machine running {{ replacing.name }}. It appears here beside {{ replacing.name }}; once it connects and is set up, Cairn offers to revoke {{ replacing.name }}. Conversations keep their execution backend, and each agent’s backend is chosen on its page.
         </p>
         <p v-else class="text-sm text-muted">
-          Connect a trusted Linux or Windows machine, then choose its execution backend and authorized agents.
+          Connect a trusted Linux, Windows or Mac computer, then choose its execution backend and authorized agents.
         </p>
         <p class="text-sm text-muted">
           Cairn introduces the machine to the manager: no manager address, certificate or open port is needed. They connect directly when the networks allow it. Otherwise their traffic, including conversation disks, passes through Cairn’s servers encrypted end to end, so Cairn cannot read it.
@@ -690,10 +704,14 @@ function revoke() {
             :options="[
               { value: 'linux', label: 'Linux' },
               { value: 'windows', label: 'Windows' },
+              { value: 'macos', label: 'macOS' },
             ]"
           />
           <p v-if="enrollmentOs === 'windows'" class="text-sm text-power">
             Windows only offers Native administrator, for people you trust: agents run directly on the computer, without a VM, with administrator rights. There is no protected mode. Requires Windows 10 (1809 or later), Windows 11 or Windows Server 2019 or later, on x86-64. Cairn’s managed browser and Antigravity are not available there yet.
+          </p>
+          <p v-if="enrollmentOs === 'macos'" class="text-sm text-power">
+            A Mac only offers Native administrator, for people you trust: agents run directly on the Mac, without a VM, with the full access of the account that installs Cairn. There is no protected mode. Requires Apple silicon and macOS 14 or newer.
           </p>
           <VirtualSelect
             v-if="!replacing && enrollmentOs === 'linux'"
@@ -735,6 +753,9 @@ function revoke() {
           <template v-if="enrollment.installCommand">
             <p v-if="enrollment.os === 'windows'">
               <strong>1.</strong> On the Windows computer, open PowerShell with “Run as administrator” and run:
+            </p>
+            <p v-else-if="enrollment.os === 'macos'">
+              <strong>1.</strong> On the Mac, with the Xcode Command Line Tools installed, open Terminal in the account that will run the agents and run:
             </p>
             <p v-else>
               <strong>1.</strong> On the Linux machine ({{ enrollment.backend === 'native' ? 'x86-64 with Python 3, curl, systemd, and e2fsprogs' : 'x86-64 with KVM, Docker, curl and systemd' }}), run:
@@ -876,7 +897,7 @@ function revoke() {
           Chosen agents may run their conversations on this machine. A tag or capability never grants access by itself.
         </p>
         <p v-if="granting.nativeModeRequest?.mode === 'administrator'" class="text-power">
-          Granting access here gives these agents {{ isWindowsNode(granting) ? 'administrator rights' : 'unrestricted passwordless sudo' }} on the real host. Every trusted person may direct them to administer this machine. {{ isWindowsNode(granting) ? 'An administrator' : 'Root' }} can read local credentials and defeat cooperative limits. Saving confirms this access.
+          Granting access here gives these agents {{ administratorAccess(granting) }} on the real host. Every trusted person may direct them to administer this machine. {{ isWindowsNode(granting) ? 'An administrator' : isMacNode(granting) ? 'These agents' : 'Root' }} can read local credentials and defeat cooperative limits. Saving confirms this access.
         </p>
         <ResourceListStatus kind="agents" />
         <label v-for="agent in state.agents" :key="agent.id" class="access-row">
@@ -1083,7 +1104,7 @@ function revoke() {
         <p class="text-sm text-muted">
           Removing these directories also deletes the local conversation disks kept on that machine.
         </p>
-        <p v-if="revoking.capabilities.backend === 'native' && !isWindowsNode(revoking)" class="text-sm text-muted">
+        <p v-if="mountsDisks(revoking)" class="text-sm text-muted">
           If a conversation disk is still mounted, the command lists it and stops before deleting anything: start cairn-native-node so its recovery releases owned disks, then run the command again.
         </p>
         <UiAlert v-if="error">
@@ -1118,7 +1139,7 @@ function revoke() {
         <p class="text-sm text-muted">
           Removing these directories also deletes the local conversation disks kept for the previous runtime.
         </p>
-        <p v-if="nodeBackend(retiring.previous) === 'native'" class="text-sm text-muted">
+        <p v-if="mountsDisks(retiring.previous)" class="text-sm text-muted">
           If a conversation disk is still mounted, the command lists it and stops before deleting anything: start cairn-native-node so its recovery releases owned disks, then run the command again.
         </p>
         <UiAlert v-if="error">

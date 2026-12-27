@@ -2,6 +2,7 @@
 //! cannot make a mutable pathname safe between plugin approval and mount(2).
 use super::{DATA, Policy, RUNTIME};
 use crate::error::{Error, Result};
+use crate::platform::libc;
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::CString,

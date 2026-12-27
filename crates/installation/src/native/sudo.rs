@@ -9,6 +9,10 @@ use std::{
 const SUDO_HEADER: &str = "# Cairn native administrator; protected units retain NoNewPrivileges.";
 
 pub fn available() -> bool {
+    // The owner's account already runs the node. No host change is needed.
+    if cfg!(target_os = "macos") {
+        return true;
+    }
     Path::new("/usr/bin/sudo").is_file()
         && Path::new("/usr/sbin/visudo").is_file()
         && Path::new("/usr/sbin/runuser").is_file()
@@ -56,6 +60,14 @@ async fn remove_sudo_policies(directory: &Path, user: &str) -> Result<()> {
 }
 
 pub async fn grant(identity: &systemd::Identity, enabled: bool) -> Result<()> {
+    // macOS keeps the owner's own sudo policy.
+    if cfg!(target_os = "macos") {
+        return if enabled {
+            Ok(())
+        } else {
+            Err(Error::conflict(super::mode::PROTECTED_UNAVAILABLE))
+        };
+    }
     if !enabled {
         // A supported reinstall can assign this username a different UID.
         // Remove its owned grants across generations, not just today's filename.

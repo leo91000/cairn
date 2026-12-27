@@ -616,7 +616,8 @@ fn spawn_turn(
     helper
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
-        .env("LANG", "C.UTF-8");
+        .env("LANG", "C.UTF-8")
+        .envs(crate::guest::inherited());
     if allow_sudo {
         helper.env(super::request::SUDO_FALLBACK, "1");
     }

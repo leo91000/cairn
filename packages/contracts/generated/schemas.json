@@ -3905,8 +3905,8 @@
         },
         "os": {
           "default": "linux",
-          "description": "Windows machines only offer native execution.",
-          "pattern": "^(linux|windows)$",
+          "description": "Windows machines and Macs only offer native execution.",
+          "pattern": "^(linux|windows|macos)$",
           "type": "string"
         }
       },
@@ -7524,7 +7524,7 @@
         "os": {
           "default": "linux",
           "description": "Absent from earlier managers, which only enroll Linux machines.",
-          "pattern": "^(linux|windows)$",
+          "pattern": "^(linux|windows|macos)$",
           "type": "string"
         },
         "route": {

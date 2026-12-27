@@ -1,6 +1,7 @@
 //! Run tests that must own process-global controller state in a fresh process,
 //! and bound test steps that only have to finish, not finish quickly.
 
+use crate::platform::libc;
 use std::{
     process::{Command, ExitStatus},
     time::{Duration, Instant},

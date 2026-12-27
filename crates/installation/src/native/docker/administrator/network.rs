@@ -1,5 +1,6 @@
 //! Rootful Docker owns a private network and /run. Slirp provides egress and
 //! published IPv4 TCP/UDP ports without editing the node's firewall or bridges.
+use crate::platform::libc;
 use crate::{
     error::{Error, Result},
     validation::text,

@@ -15,8 +15,15 @@ internal const val NATIVE_ADMIN_WARNING =
 internal const val WINDOWS_ADMIN_WARNING =
     "Natif administrateur exécute toutes les conversations admises avec les droits administrateur sur l’ordinateur Windows réel. Un administrateur peut lire les fichiers et identifiants locaux, modifier Cairn, les services et processus, et contourner les budgets, baux et annulations coopératifs. Les droits Cairn distants restent inchangés. Windows n’a pas de mode protégé : désactivez l’exécution native pour arrêter les nouvelles conversations. Cela ne nettoie ni ne restaure l’ordinateur. Un administrateur peut déjouer le superviseur de Cairn : l’arrêt confirmé reste coopératif."
 
+internal const val MACOS_ADMIN_WARNING =
+    "Natif administrateur exécute toutes les conversations admises avec tous les droits du compte qui a installé Cairn sur le Mac réel. Elles peuvent lire ses fichiers et identifiants, modifier Cairn et ses processus, et contourner les budgets, baux et annulations coopératifs. Elles deviennent root si ce compte utilise sudo sans mot de passe. Les droits Cairn distants restent inchangés. macOS n’a pas de mode protégé : désactivez l’exécution native pour arrêter les nouvelles conversations. Cela ne nettoie ni ne restaure le Mac. L’arrêt confirmé reste coopératif."
+
 internal fun adminWarning(node: ExecutionNode) =
-    if (node.windows) WINDOWS_ADMIN_WARNING else NATIVE_ADMIN_WARNING
+    when {
+        node.windows -> WINDOWS_ADMIN_WARNING
+        node.mac -> MACOS_ADMIN_WARNING
+        else -> NATIVE_ADMIN_WARNING
+    }
 
 @Composable
 internal fun NativeNodeMode(
@@ -31,7 +38,7 @@ internal fun NativeNodeMode(
     val transitioning = node.nativeModeStatus == "pending" || node.nativeModeStatus == "failed"
     val confirmed = !transitioning && node.nativeModeObserved?.status == "applied"
     val target =
-        if (node.windows) "administrator"
+        if (node.administratorOnly) "administrator"
         else
             node.nativeModeProposal?.mode
                 ?: if (node.nativeModeStatus == "failed" || node.nativeModeStatus == "pending")
@@ -81,9 +88,9 @@ internal fun NativeNodeMode(
             )
         if (node.nativeModeProposal != null)
             Text("Un agent demande ${nativeModeLabel(target)}. Le propriétaire doit confirmer.")
-        if (node.windows && confirmed)
+        if (node.administratorOnly && confirmed)
             Text(
-                "Windows n’a pas de mode protégé. Désactivez l’exécution native sur cette machine pour arrêter les nouvelles conversations."
+                "${if (node.mac) "macOS" else "Windows"} n’a pas de mode protégé. Désactivez l’exécution native sur cette machine pour arrêter les nouvelles conversations."
             )
         else
             TextButton(
@@ -92,13 +99,13 @@ internal fun NativeNodeMode(
             ) {
                 Text(
                     if (node.nativeModeProposal != null) "Examiner la demande"
-                    else if (node.windows) "Autoriser l’accès administrateur"
+                    else if (node.administratorOnly) "Autoriser l’accès administrateur"
                     else if (node.nativeModeStatus == "failed") "Réessayer le basculement"
                     else "Passer en ${nativeModeLabel(target)}"
                 )
             }
         if (
-            !node.windows &&
+            !node.administratorOnly &&
                 node.nativeModeStatus == "failed" &&
                 node.nativeModeRequest?.mode == "administrator"
         )

@@ -605,8 +605,11 @@ pub fn prompt(run: &Value, _chat: bool) -> String {
     let skills = skill_index(&run["snapshot"]["skills"]);
     let access = policy(&run["snapshot"]["agent"]);
     let native = access["backend"] == "native";
-    let windows = run["nativeWindows"] == true;
-    let storage = if windows {
+    let storage = if native && run["nativeOs"] == "macos" {
+        "Use $TMPDIR for temporary files: Cairn deletes it with the execution environment, while /tmp belongs to the whole Mac. \
+            Keep SDKs and build caches (including DerivedData and Cargo target directories) in the managed home or workspace. \
+            Cairn stops an execution that exceeds its disk budget."
+    } else if native && run["nativeOs"] == "windows" {
         "The managed temporary directory (TEMP) is cleared on every execution attempt. Keep SDKs \
             and build caches (including Cargo target directories) in the managed home or workspace. \
             Every conversation on this machine shares one disk budget."
@@ -628,7 +631,14 @@ pub fn prompt(run: &Value, _chat: bool) -> String {
     } else {
         ""
     };
-    let tooling = if windows {
+    let tooling = if native && run["nativeOs"] == "macos" {
+        "Tooling: This execution runs directly on a real Mac with Apple silicon, in the account of its owner and outside any sandbox. \
+            Cairn supplies the pinned coding engines, Node.js and GitHub CLI. Xcode, simulators, Homebrew and project SDKs depend on this Mac; check availability before using them. \
+            HOME is a managed directory that persists between turns. Keep durable work in it or in the workspace; do not read or change the owner's own home unless the user asks. \
+            Linux tools and paths such as apt, systemd and /proc do not exist here, and system commands are the BSD versions. \
+            Changes outside HOME and the workspace persist on this Mac and may affect other work. Apps opened with `open`, and simulator devices, outlive this execution: close what you started. \
+            Respect the user's scope; this mode does not grant new remote Cairn accounts or resources. Do not expose credentials."
+    } else if native && run["nativeOs"] == "windows" {
         "Tooling: This execution uses Native administrator directly on a real Windows computer, \
             without WSL, a container or a desktop session. The owner entrusted this machine to \
             admitted conversations. Cairn supplies the pinned coding engines, Node.js, Git for \
@@ -675,7 +685,10 @@ pub fn prompt(run: &Value, _chat: bool) -> String {
             Python environments. Do not upgrade project pins unless the task requests \
             it."
     };
-    let browser = if !windows && !crate::chats::planning(run) && access["browser"] == true {
+    let browser = if run["nativeOs"] != "windows"
+        && !crate::chats::planning(run)
+        && access["browser"] == true
+    {
         crate::browser_profiles::INSTRUCTIONS
     } else {
         ""
@@ -943,7 +956,9 @@ pub(crate) fn native_chat_privileges(chat: &mut Value, run: &Value, prepared: &V
 
 /// Always delivered on a native attempt, including an engine session resumed after a switch.
 pub(crate) fn native_privileges(run: &Value) -> &'static str {
-    if run["nativeWindows"] == true {
+    if run["nativeOs"] == "macos" {
+        "Effective node mode: Native administrator on a Mac. You run with the full access of the account that installed Cairn, including its personal files; sudo works without a password only if that account allows it. The owner confirmed this access. Budgets, leases and cancellation are cooperative. Existing remote Cairn authorizations remain unchanged. Stay within the user's instructions."
+    } else if run["nativeOs"] == "windows" {
         "Effective node mode: Native administrator. You run as a service account with administrator rights on the real Windows computer. The owner confirmed this access. An administrator can alter the supervisor and local credentials; budgets, leases and cancellation are cooperative. Existing remote Cairn authorizations remain unchanged. Stay within the user's instructions."
     } else if run["nativeMode"]["mode"] == "administrator" {
         "Effective node mode: Native administrator. You run as an ordinary user with unrestricted passwordless sudo on the real host. The owner confirmed this access. Root can alter the supervisor and local credentials; budgets, leases and cancellation are cooperative. Existing remote Cairn authorizations remain unchanged. Stay within the user's instructions."
@@ -971,6 +986,26 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn agents_on_a_mac_receive_its_own_rules() {
+        let run = serde_json::json!({
+            "isolated": true,
+            "nativeOs": "macos",
+            "nativeMode": { "mode": "administrator" },
+            "snapshot": { "agent": { "access": { "backend": "native", "sandbox": "yolo" } } },
+        });
+        let mut chat = serde_json::json!({ "execution": { "text": "Build the app." } });
+        super::native_chat_privileges(&mut chat, &run, &serde_json::json!({}));
+        for text in [&chat["instructions"], &chat["execution"]["text"]] {
+            let text = text.as_str().unwrap();
+            assert!(text.contains("Native administrator on a Mac"));
+            assert!(!text.contains("unrestricted passwordless sudo"));
+        }
+        let instructions = chat["instructions"].as_str().unwrap();
+        assert!(instructions.contains("Use $TMPDIR for temporary files"));
+        assert!(!instructions.contains("real Linux host"));
     }
 
     #[test]
@@ -1249,7 +1284,7 @@ mod tests {
     fn windows_conversations_describe_windows_only() {
         let run = json!({
             "isolated": true,
-            "nativeWindows": true,
+            "nativeOs": "windows",
             "nativeMode": { "mode": "administrator" },
             "snapshot": {
                 "agent": { "access": { "backend": "native", "browser": true } },

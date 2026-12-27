@@ -1,4 +1,5 @@
 //! Publish guest projects only after their filesystem policy is effective.
+use crate::platform::libc;
 use crate::{
     error::{Error, Result},
     skills::atomic_write,

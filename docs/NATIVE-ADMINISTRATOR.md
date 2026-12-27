@@ -5,7 +5,9 @@ The node has one privilege choice: **Native protected** (the existing default) o
 privilege-mode permission. All conversations placed on a node use its confirmed
 mode. Firecracker and protected native hardening remain unchanged. A
 [Windows node](NATIVE-WINDOWS.md) only offers Native administrator, through a service
-account of the Administrators group instead of `sudo`.
+account of the Administrators group instead of `sudo`. A [Mac](MACOS-NODES.md) also only
+offers it, with the access of the account that installed Cairn. The rest of this page
+describes Linux.
 
 Administrator runs the ordinary Cairn workload account with unrestricted,
 passwordless `sudo`, on the real host filesystem. It omits the protected unit's

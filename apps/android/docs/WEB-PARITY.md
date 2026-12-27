@@ -154,6 +154,15 @@ enforces [ADR-0102](../../../docs/adr/0102-bounded-agent-administration.md).
   project again. There it also narrows the list of **Agents** and the conversations drawer, which has
   the same choice; the web's list of agents and its conversation switcher keep every project.
 
+## Macs as machines (2026-12-26)
+
+- Adding a machine offers macOS beside Linux and Windows on both apps, with its own
+  requirements and command. It only offers Native administrator.
+- Like a Windows machine, a Mac never offers « Passer en Natif protégé » or a switch to a
+  VM, and its warnings name the access of the account that installed Cairn, not `sudo`.
+- Both apps give the command that removes Cairn from a Mac, which
+  `scripts/tests/native-uninstall.test.ts` compares.
+
 ## Windows machines (2026-12-26)
 
 - Adding a machine starts with its operating system, Linux or Windows, on both apps.

@@ -1,5 +1,6 @@
 use super::*;
 use crate::native::bases_warmer::Wanted;
+use crate::platform::libc;
 use crate::project_archives::foreground_waiter;
 
 #[tokio::test]

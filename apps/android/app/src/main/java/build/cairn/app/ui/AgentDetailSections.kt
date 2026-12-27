@@ -637,6 +637,8 @@ internal fun NodesSection(
                     Note(
                         if (node.windows)
                             "Natif administrateur : accorder l’accès donne les droits administrateur sur l’ordinateur réel. Un administrateur peut lire les fichiers et identifiants locaux, modifier les services et contourner les limites coopératives. Retirer l’accès ne restaure pas la machine."
+                        else if (node.mac)
+                            "Natif administrateur : accorder l’accès donne tous les droits du compte qui a installé Cairn sur le Mac réel. L’agent peut lire ses fichiers et identifiants, modifier ses programmes et contourner les limites coopératives. Retirer l’accès ne restaure pas le Mac."
                         else
                             "Natif administrateur : accorder l’accès donne sudo sans mot de passe sur l’hôte réel. Root peut lire les fichiers et identifiants locaux, modifier les services et contourner les limites coopératives. Le retour en protégé ne restaure pas la machine."
                     )

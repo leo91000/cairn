@@ -693,16 +693,4 @@ mod capacity_tests {
         health["pool"]["quarantined"] = true.into();
         assert!(!controller_ready(&health));
     }
-
-    #[test]
-    fn parent_cpu_capacity_tracks_resize_and_affinity_independently_of_leaf_budget() {
-        use crate::nodes::host::cpu_capacity;
-
-        assert_eq!(cpu_capacity(32, "800000 100000").unwrap(), 8);
-        assert_eq!(cpu_capacity(32, "1600000 100000").unwrap(), 16);
-        assert_eq!(cpu_capacity(32, "400000 100000").unwrap(), 4);
-        assert_eq!(cpu_capacity(2, "800000 100000").unwrap(), 2);
-        assert_eq!(cpu_capacity(32, "max 100000").unwrap(), 32);
-        assert!(cpu_capacity(32, "800000 0").is_err());
-    }
 }

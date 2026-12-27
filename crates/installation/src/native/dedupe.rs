@@ -1,6 +1,7 @@
 //! Opportunistic sharing between retained native trees. The index is ephemeral.
 //! Names and lengths only nominate pairs. The kernel compares every byte.
 use super::{capacity::Targets, workspace};
+use crate::platform::libc;
 use crate::{
     error::{Error, Result},
     file_lock,

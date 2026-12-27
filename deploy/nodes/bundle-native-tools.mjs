@@ -103,11 +103,12 @@ export async function copyNativeTool(name, source, destination) {
   return { path: `bin/${name}`, size: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') }
 }
 
-export async function createNativeToolsArchive(target, files) {
+export const linuxPlatform = { os: 'linux', arch: 'x86_64' }
+
+export async function createNativeToolsArchive(target, files, platform = linuxPlatform) {
   const manifest = `${JSON.stringify({
     version: 1,
-    os: 'linux',
-    arch: 'x86_64',
+    ...platform,
     files,
   })}\n`
   const manifestBytes = Buffer.byteLength(manifest)

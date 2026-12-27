@@ -771,6 +771,8 @@ fun agentReview(
                 ReviewKind.Power,
                 if (node?.windows == true)
                     "Ajout : accès administrateur à $name. Toutes ses conversations admises auront les droits administrateur sur l’ordinateur réel. Un administrateur peut lire les fichiers et identifiants locaux, modifier les services et contourner les limites coopératives. Retirer l’accès ne nettoie ni ne restaure la machine."
+                else if (node?.mac == true)
+                    "Ajout : accès administrateur à $name. Toutes ses conversations admises auront tous les droits du compte qui a installé Cairn sur le Mac réel. Elles peuvent lire ses fichiers et identifiants, modifier ses programmes et contourner les limites coopératives. Retirer l’accès ne nettoie ni ne restaure le Mac."
                 else
                     "Ajout : accès administrateur à $name. Toutes ses conversations admises auront sudo sans mot de passe sur l’hôte réel. Root peut lire les fichiers et identifiants locaux, modifier les services et contourner les limites coopératives. Le retour en protégé ne nettoie ni ne restaure la machine.",
             )

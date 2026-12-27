@@ -7,6 +7,7 @@ use super::{
     protocol::{Event, GuestRequest, GuestStatus, Reply},
     wire,
 };
+use crate::platform::libc;
 use crate::{
     error::{Error, Result},
     nodes::Resources,

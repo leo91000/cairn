@@ -15,10 +15,10 @@ pub async fn stop_requested() {
 }
 
 /// The home of a workload, inside its own environment. Every Linux backend mounts
-/// it at the same path; Windows gives each conversation its real directory.
+/// it at the same path; other systems give each conversation its real directory.
 #[cfg(unix)]
 pub fn workload_home() -> Result<PathBuf> {
-    Ok(crate::microvm::plan::HOME.into())
+    Ok(crate::guest::home())
 }
 
 #[cfg(windows)]

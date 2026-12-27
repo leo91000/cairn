@@ -13,6 +13,6 @@ data class CreateNodeEnrollmentInput(
 ) {
     init {
         require(Regex("^(firecracker|native)\$").containsMatchIn(backend))
-        require(Regex("^(linux|windows)\$").containsMatchIn(os))
+        require(Regex("^(linux|windows|macos)\$").containsMatchIn(os))
     }
 }

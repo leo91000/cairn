@@ -12,6 +12,7 @@ use super::{
     disk,
     spares::{self, Spare, SpareUse, Withdrawn},
 };
+use crate::platform::libc;
 use crate::{
     error::{Error, Result},
     microvm::budget::Budget,

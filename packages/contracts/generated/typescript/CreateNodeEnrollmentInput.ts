@@ -6,7 +6,7 @@ export interface CreateNodeEnrollmentInput {
   name: string
   backend: NodeBackend
   /**
-   * Windows machines only offer native execution.
+   * Windows machines and Macs only offer native execution.
    */
   os: NodeOs
   managerUrl: string | null

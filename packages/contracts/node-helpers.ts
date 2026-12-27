@@ -181,14 +181,18 @@ function runnerSilence(node: ExecutionNode, clock: number | null) {
 function serviceName(node: ExecutionNode) {
   if (node.capabilities.os === 'windows')
     return 'CairnNode'
+  if (node.capabilities.os === 'macos')
+    return 'dev.cairn.node'
   return node.capabilities.backend === 'native' ? 'cairn-native-node' : 'cairn-node'
 }
 
-/** The Windows installer restarts the service itself. */
+/** The Windows installer restarts the service itself. The Mac installer prints its restart command. */
 function supervisorRecovery(node: ExecutionNode) {
   const recovery = 'The native supervisor on this machine cannot install this Cairn release. Rerun the installation command shown by the manager'
-  return node.capabilities.os === 'windows'
-    ? `${recovery}.`
+  if (node.capabilities.os === 'windows')
+    return `${recovery}.`
+  return node.capabilities.os === 'macos'
+    ? `${recovery}, then the command it prints when the machine is idle.`
     : `${recovery}, then restart cairn-native-node when the machine is idle.`
 }
 

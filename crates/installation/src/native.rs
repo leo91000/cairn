@@ -1,6 +1,8 @@
 //! Host execution. Permissions and lifecycle are separate from coding-engine adapters.
 mod base_pins;
+// The Linux implementation still compiles on macOS, where nothing runs it.
 #[cfg(unix)]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) mod bases;
 #[cfg(unix)]
 mod bases_flight;
@@ -13,6 +15,8 @@ mod bases_warmer_tests;
 #[cfg(unix)]
 mod bootstrap;
 #[cfg(unix)]
+mod bundles;
+#[cfg(unix)]
 mod capacity;
 #[cfg(unix)]
 mod cleanup;
@@ -24,12 +28,14 @@ pub(crate) mod directory;
 pub(crate) mod disk;
 pub(crate) mod disk_recovery;
 #[cfg(unix)]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub mod docker;
 #[cfg(unix)]
 pub(crate) mod home;
 #[cfg(any(windows, test))]
 mod host_release;
 #[cfg(unix)]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 mod identity;
 #[cfg(unix)]
 pub(crate) mod ingress;
@@ -41,7 +47,11 @@ mod node_budget;
 pub mod policy;
 #[cfg(unix)]
 mod protection;
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
+mod quota;
+// APFS has no directory quotas. This module measures the same allowances.
+#[cfg(target_os = "macos")]
+#[path = "native/quota/measured.rs"]
 mod quota;
 pub mod releases;
 #[cfg(unix)]
@@ -53,7 +63,11 @@ mod storage;
 mod sudo;
 #[cfg(unix)]
 mod suspension;
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
+mod systemd;
+// launchd runs executions behind the interface that Linux gets from systemd.
+#[cfg(target_os = "macos")]
+#[path = "native/launchd.rs"]
 mod systemd;
 #[cfg(unix)]
 mod watchdog;
@@ -83,6 +97,8 @@ pub use service::serve;
 pub(crate) use service::tests::{
     output_limit_completion, retired_cleanup_completion, validate_staged_plan,
 };
+#[cfg(target_os = "macos")]
+pub use systemd::{attach_job, launch_job};
 #[cfg(unix)]
 pub use watchdog::serve as watchdog;
 

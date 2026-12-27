@@ -52,7 +52,10 @@ export function spaceRustDeclarations(source) {
 
       const start = (leading ?? node).range().start.index
 
-      if (previous && (!compactGroup(node) || compactGroup(node) !== compactGroup(previous))) {
+      // The grammar rejects `unsafe extern "C" {`: its two halves are one declaration.
+      const split = previous?.kind() === 'ERROR'
+
+      if (previous && !split && (!compactGroup(node) || compactGroup(node) !== compactGroup(previous))) {
         const gap = source.slice(previous.range().end.index, start)
 
         if (!/\n[\t \r]*\n/.test(gap)) {
