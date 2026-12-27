@@ -288,7 +288,7 @@ fun PluginGrantEditor(
                                 Spacer(Modifier.width(12.dp))
                                 Explained(
                                     "${entry.name} · ${connection.name}",
-                                    "Avec un compte accordé, l’agent peut lister les coffres, les éléments et les noms de champs, puis lire une valeur avec cairn plugin onepassword read. Il ne peut créer des éléments et modifier des champs qu’avec les comptes dont l’écriture est autorisée ; il ne supprime jamais d’élément.\n\nCe que le compte voit et écrit se règle dans 1Password : créez un autre compte de service pour d’autres droits.\n\nRetirer l’accès bloque immédiatement les lectures suivantes ; un secret déjà lu ne peut pas être rappelé."
+                                    "Avec un compte accordé, l’agent peut lister les coffres, les éléments et les noms de champs, puis lire une valeur avec cairn plugin onepassword read. Il ne peut créer des éléments et modifier des champs qu’avec les comptes dont l’écriture est autorisée ; il ne supprime jamais d’élément.\n\nCe que le compte voit et écrit se règle dans 1Password : créez un autre compte de service pour d’autres droits.\n\nRetirer l’accès bloque immédiatement les lectures et écritures suivantes ; un secret déjà lu ne peut pas être rappelé."
                                         .takeIf { entry.id == "onepassword" },
                                     Modifier.weight(1f),
                                 ) {
@@ -298,7 +298,7 @@ fun PluginGrantEditor(
                             // What access gives stays written.
                             val gives =
                                 if (entry.id == "onepassword")
-                                    "L’agent peut lire les secrets du compte. Aucun accès par défaut, Main compris. Un secret déjà lu ne peut pas être rappelé."
+                                    "L’agent peut lire les secrets du compte, et en écrire si le compte l’autorise. Aucun accès par défaut, Main compris. Un secret déjà lu ne peut pas être rappelé."
                                 else manifest.agentAccess?.description.orEmpty()
                             if (gives.isNotBlank())
                                 Text(gives, style = MaterialTheme.typography.bodySmall)

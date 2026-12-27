@@ -84,6 +84,7 @@ import {
   effortLabels,
   matchingPreset,
   pluginSetup,
+  presetWarns,
   sharedSources,
   shortValue,
   stepFields,
@@ -170,7 +171,7 @@ const stepHelp = computed(() => {
   const item = current.value
   const presets = item?.shared && reuse.value ? [] : item?.presets ?? []
   return presets
-    .filter(preset => preset.description && preset.risk !== 'high')
+    .filter(preset => preset.description && !presetWarns(preset))
     .map(preset => `${preset.title}: ${preset.description}`)
     .join('\n\n')
 })

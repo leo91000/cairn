@@ -242,7 +242,7 @@ watch(error, async (next) => {
           >
             Last {{ DAYS }} days
           </component>
-          <UiHelp :about="`Last ${DAYS} days`" text="A launch is skipped while a conversation of the rule still works. An event that led to no action leaves no run here." />
+          <UiHelp :about="`Last ${DAYS} days`" :text="`${summary.skipped ? 'A launch is skipped while a conversation of the rule still works. ' : ''}An event that led to no action leaves no run here.`" />
         </div>
         <div v-if="error" class="grid justify-items-start gap-2 text-[13px] text-muted" role="alert">
           The runs could not be loaded. {{ error }}

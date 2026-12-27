@@ -1213,8 +1213,8 @@ private fun RadioCard(
                 Modifier.weight(1f).padding(top = 2.dp),
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
-                // What a high-risk choice allows stays written.
-                val warns = risk == "high"
+                // What a risky choice allows stays written.
+                val warns = risk == "medium" || risk == "high"
                 Explained(title, help.takeUnless { warns }) {
                     FlowRow(
                         Modifier.weight(1f, fill = false),

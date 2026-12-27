@@ -37,6 +37,11 @@ export function stepFields(step: SetupStep, fields: SettingField[]) {
   return (step.settings ?? []).flatMap(key => fields.filter(field => field.key === key))
 }
 
+/** Whether what a choice allows stays written beside it. */
+export function presetWarns(preset: SetupPreset) {
+  return preset.risk === 'medium' || preset.risk === 'high'
+}
+
 /** The preset the step's switches match, or '' when they were fine-tuned. */
 export function matchingPreset(step: SetupStep, fields: SettingField[], values: Record<string, unknown>) {
   const switches = stepFields(step, fields).filter(field => field.type === 'boolean')

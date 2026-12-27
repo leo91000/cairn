@@ -122,7 +122,7 @@ internal fun AgentPortraitEditor(vm: CairnViewModel, state: Workspace, initial: 
                         "Connectez et activez un compte Codex dans Connexions pour générer des portraits.",
                     "Un portrait illustré sera créé après l’enregistrement."
                         .takeIf { configured && agent.id.isBlank() },
-                    "Import : PNG, JPEG ou WebP · 5 Mo maximum, recadrée en carré. Le portrait est enregistré immédiatement."
+                    "Import : PNG, JPEG ou WebP · 5 Mo maximum. L’image est recadrée en carré. Le portrait est enregistré immédiatement."
                         .takeIf { agent.id.isNotBlank() },
                 )
                 .joinToString("\n\n")

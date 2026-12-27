@@ -1298,7 +1298,7 @@ abstract class AgentPageCases {
             compose.onAllNodesWithText("1Password · comptes de service").assertCountEquals(2)
             compose
                 .onAllNodesWithText(
-                    "L’agent peut lire les secrets du compte. Aucun accès par défaut, Main compris. Un secret déjà lu ne peut pas être rappelé."
+                    "L’agent peut lire les secrets du compte, et en écrire si le compte l’autorise. Aucun accès par défaut, Main compris. Un secret déjà lu ne peut pas être rappelé."
                 )
                 .assertCountEquals(2)
             compose.onNodeWithText("Compte désactivé").assertExists()

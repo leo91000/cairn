@@ -2095,7 +2095,7 @@ abstract class McpJourneyCases {
             waitForText("Commande · s’exécute dans la VM de l’agent")
             compose
                 .onNodeWithText(
-                    "L’ajout la lance une fois dans le dossier personnel du gestionnaire d’installation, hors de toute VM."
+                    "L’ajout la lance dans le dossier personnel du gestionnaire d’installation, hors de toute VM."
                 )
                 .assertExists()
             compose.onNodeWithText("Github").assertExists()

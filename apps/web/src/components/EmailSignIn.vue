@@ -232,17 +232,17 @@ function changeEmail() {
       >
         <Icon :name="ArrowLeft" :size="15" />Use another email
       </UiButton>
-      <div class="flex items-center">
-        <UiButton
-          size="small"
-          class="rounded-full border-transparent disabled:border-transparent! disabled:bg-transparent!"
-          :disabled="busy || resendCooldown > 0"
-          @click="resendCode"
-        >
-          {{ resendCooldown > 0 ? `Try again in ${resendCooldown}s` : 'Request a code' }}
-        </UiButton>
-        <UiHelp about="requesting a code" text="Codes are valid for up to 10 minutes after sending. Cairn sends a new code after the previous one expires." />
-      </div>
+      <UiButton
+        size="small"
+        class="rounded-full border-transparent disabled:border-transparent! disabled:bg-transparent!"
+        :disabled="busy || resendCooldown > 0"
+        @click="resendCode"
+      >
+        {{ resendCooldown > 0 ? `Try again in ${resendCooldown}s` : 'Request a code' }}
+      </UiButton>
     </div>
+    <p class="mt-2 text-xs text-muted">
+      Codes are valid for up to 10 minutes after sending. Cairn sends a new code after the previous one expires.
+    </p>
   </template>
 </template>

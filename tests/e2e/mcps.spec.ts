@@ -969,7 +969,7 @@ test('adds, signs in, narrows tools and shows agent access for MCP connections o
     await commandInput.fill('OLD_TOKEN=synthetic npx other-mcp')
     await expect(dialog.getByLabel('Variable 1 name')).toHaveValue('OLD_TOKEN')
     await commandInput.fill('pnpm dlx example-mcp-server')
-    await expect(dialog.getByText('Adding it starts it once in the installation manager’s home directory, outside any VM.')).toBeVisible()
+    await expect(dialog.getByText('Adding it starts it in the installation manager’s home directory, outside any VM.')).toBeVisible()
     await expect(dialog.getByLabel('Variable 1 name')).toHaveCount(0)
     await expect(dialog.getByLabel('Name', { exact: true })).toHaveValue('Example')
     // Run the failing connection test with an offline command.

@@ -1213,7 +1213,7 @@ function endpoint(server: McpDraft) {
             <span><strong class="font-semibold">Client configuration</strong> <span class="text-muted">· {{ parsed.drafts.length }} {{ parsed.drafts.length === 1 ? 'server' : 'servers' }} found{{ parsed.skipped.length ? `, ${parsed.skipped.length} without a URL or command` : '' }}</span></span>
           </p>
           <p v-if="testsCommands" class="text-xs text-muted">
-            Adding {{ single ? 'it' : 'a command' }} starts it once in the installation manager’s home directory, outside any VM.
+            Adding {{ single ? 'it' : 'a command' }} starts it in the installation manager’s home directory, outside any VM.
           </p>
         </div>
 

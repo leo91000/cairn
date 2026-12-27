@@ -2,12 +2,17 @@
 import type { SetupPreset, SetupStep } from '../plugin-setup'
 import type { SettingField } from '../plugins'
 import { computed, useId } from 'vue'
-import { matchingPreset, presetValues, riskLabels } from '../plugin-setup'
+import {
+  matchingPreset,
+  presetValues,
+  presetWarns,
+  riskLabels,
+} from '../plugin-setup'
 import { riskTones } from '../plugins'
 
 // A step's switches as a few named choices, e.g. "Read only". Fine-tuned switches that
 // match no preset leave none selected. The step's title explains what each one allows; what a
-// high-risk one allows stays written.
+// risky one allows stays written.
 const props = defineProps<{
   step: SetupStep
   fields: SettingField[]
@@ -44,7 +49,7 @@ function choose(preset: SetupPreset) {
         @change="choose(preset)"
       ><span class="text-xs font-semibold">{{ preset.title }}</span>
       <span v-if="preset.risk" class="rounded-full px-2 py-px text-3xs font-semibold" :class="riskTones[preset.risk]">{{ riskLabels[preset.risk] }}</span>
-      <small v-if="preset.risk === 'high' && preset.description" class="col-start-2 col-end-4">{{ preset.description }}</small>
+      <small v-if="presetWarns(preset) && preset.description" class="col-start-2 col-end-4">{{ preset.description }}</small>
     </label>
     <small v-if="!selected" class="text-muted">Custom permissions, set below.</small>
   </fieldset>

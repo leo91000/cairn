@@ -88,14 +88,14 @@ function supplierName(pluginId: string) {
 
 function groupHelp(entry: PluginEntry) {
   return entry.id === 'onepassword'
-    ? 'No access by default, including Main.\n\nWith a granted account the agent can list vaults, items and field names, and read a value with “cairn plugin onepassword read”. It can create items and change fields only with accounts whose owner allowed writing; it never deletes items. What the account can see and write is set in 1Password; create another service account for different rights. Removing access blocks the next reads immediately; secrets already read cannot be recalled.'
+    ? 'No access by default, including Main.\n\nWith a granted account the agent can list vaults, items and field names, and read a value with “cairn plugin onepassword read”. It can create items and change fields only with accounts whose owner allowed writing; it never deletes items. What the account can see and write is set in 1Password; create another service account for different rights. Removing access blocks the next reads and writes immediately; secrets already read cannot be recalled.'
     : 'Agents with access receive the commands, tools and instructions of the instance.'
 }
 
 // What access gives stays written.
 function groupAccess(entry: PluginEntry) {
   return entry.id === 'onepassword'
-    ? 'With access, the agent reads the secrets of the account. No access by default, including Main. Secrets already read cannot be recalled.'
+    ? 'With access, the agent reads the secrets of the account, and writes them where the account allows it. No access by default, including Main. Secrets already read cannot be recalled.'
     : entry.manifest?.agentAccess?.description
 }
 </script>

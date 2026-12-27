@@ -1347,7 +1347,7 @@ internal fun McpAddSheet(
                 // Adding starts a command at once, away from the agents' machines.
                 if (testsCommands)
                     Note(
-                        "${if (single != null) "L’ajout la" else "L’ajout d’une commande la"} lance une fois dans le dossier personnel du gestionnaire d’installation, hors de toute VM."
+                        "${if (single != null) "L’ajout la" else "L’ajout d’une commande la"} lance dans le dossier personnel du gestionnaire d’installation, hors de toute VM."
                     )
 
                 if (single != null) {
