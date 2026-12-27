@@ -286,7 +286,7 @@ function prepareImage(image: HTMLImageElement, previews: MarkdownPreviews, resol
     // On the page of a conversation link, any address of one of its files names that file.
     // Elsewhere in Cairn, its reader only reaches public files.
     const target = artifactLink(url.href, window.location.origin)
-    if (target || privateFile || (url.origin === window.location.origin && !/^\/api\/public\/installations\/[^/]+\/(?:conversations\/[^/]+\/)?artifacts\/[^/]+$/.test(url.pathname))) {
+    if (target || (url.origin === window.location.origin && !/^\/api\/public\/installations\/[^/]+\/(?:conversations\/[^/]+\/)?artifacts\/[^/]+$/.test(url.pathname))) {
       showArtifact(image, image.alt, target ? resolve?.(target.id, 'url') : undefined, previews)
       return
     }

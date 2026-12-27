@@ -83,8 +83,10 @@ struct Tunnel {
     slots: Arc<Semaphore>,
     stream_slots: Arc<Semaphore>,
     public_slots: Arc<Semaphore>,
-    // Shared conversations queue for these, and leave one public slot to other links.
-    conversation_slots: Arc<Semaphore>,
+    // Shared conversations queue for these: one for what they say and two for their files,
+    // whose transfers can last. Other links keep the last public slot.
+    conversation_slot: Arc<Semaphore>,
+    conversation_file_slots: Arc<Semaphore>,
     file_slots: Arc<Semaphore>,
     // Each account's share of this installation's file slots.
     account_file_slots: Mutex<HashMap<String, Weak<Semaphore>>>,
@@ -436,7 +438,8 @@ async fn serve_socket(
         slots: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
         stream_slots: Arc::new(Semaphore::new(cairn_protocol::MAX_STREAMS)),
         public_slots: Arc::new(Semaphore::new(MAX_PUBLIC_IN_FLIGHT)),
-        conversation_slots: Arc::new(Semaphore::new(MAX_PUBLIC_IN_FLIGHT - 1)),
+        conversation_slot: Arc::new(Semaphore::new(1)),
+        conversation_file_slots: Arc::new(Semaphore::new(MAX_PUBLIC_IN_FLIGHT - 2)),
         file_slots: Arc::new(Semaphore::new(MAX_FILE_IN_FLIGHT)),
         account_file_slots: Mutex::new(HashMap::new()),
         node_requests,
@@ -1346,7 +1349,12 @@ async fn send(
         ))
     } else if public_file && target.starts_with("/api/shared-conversations/") {
         // A page asks for its data and several images at once; they take turns.
-        Some((tunnel.conversation_slots.clone(), "Installation busy"))
+        let slots = if target.contains("/artifacts/") {
+            &tunnel.conversation_file_slots
+        } else {
+            &tunnel.conversation_slot
+        };
+        Some((slots.clone(), "Installation busy"))
     } else {
         None
     };

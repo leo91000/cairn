@@ -39,9 +39,9 @@ impl SharedPage {
         let policy = format!(
             "sandbox allow-scripts allow-forms allow-downloads allow-popups allow-popups-to-escape-sandbox; \
 default-src 'none'; script-src {origin}/assets/ {origin}/pdfjs/ {origin}/theme.js 'wasm-unsafe-eval'; \
-style-src {origin}/assets/ 'unsafe-inline'; font-src {origin}/assets/ data:; img-src {origin} https: data: blob:; \
+style-src {origin}/assets/ 'unsafe-inline'; font-src {origin}/assets/ {origin}/pdfjs/ data:; img-src {origin} https: data: blob:; \
 media-src {origin} blob:; connect-src {origin}/api/public/ {origin}/assets/ {origin}/pdfjs/; \
-worker-src {origin}/assets/ blob:; frame-src {frames}; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+worker-src {origin}/assets/ data:; frame-src {frames}; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
         );
         Ok(Self {
             page: usercontent.map_or_else(|| html.to_owned(), |content| content.shared_shell(html)),
@@ -174,6 +174,12 @@ mod tests {
             .find(|directive| directive.trim().starts_with("script-src"))
             .unwrap();
         assert!(!scripts.contains("'self'") && !scripts.contains("unsafe-inline"));
+        // The PDF reader's worker and the fonts it brings.
+        assert!(policy.contains("worker-src https://cairn.build/assets/ data:;"));
+        assert!(
+            policy
+                .contains("font-src https://cairn.build/assets/ https://cairn.build/pdfjs/ data:;")
+        );
         assert!(policy.contains("frame-src https://content.example/shared/;"));
         assert_eq!(response.headers()["cache-control"], "no-store");
         assert_eq!(response.headers()["referrer-policy"], "no-referrer");

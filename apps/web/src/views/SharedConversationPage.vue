@@ -11,7 +11,7 @@ import {
   ref,
 } from 'vue'
 import { latestArtifacts } from '../../../../packages/contracts/artifacts'
-import { state } from '../api'
+import { notify, state } from '../api'
 import ActivityContent from '../components/ActivityContent.vue'
 import ArtifactRail from '../components/ArtifactRail.vue'
 import BrandWordmark from '../components/BrandWordmark.vue'
@@ -108,7 +108,8 @@ async function load() {
     loading.value = false
     if (again) {
       await nextTick()
-      retry.value?.querySelector('button')?.focus()
+      const next = retry.value?.querySelector('button') ?? retry.value?.querySelector('h1')
+      next?.focus()
     }
   }
 }
@@ -205,6 +206,11 @@ const expires = computed(() => new Date(conversation.value?.expiresAt ?? 0).toLo
 onMounted(() => {
   // A reader never manages the files of a conversation.
   state.installationRole = 'member'
+  // A viewer loads when it opens. After an update of Cairn or offline, say why it does not.
+  window.addEventListener('vite:preloadError', () => {
+    viewing.value = undefined
+    notify('This part of the page did not load. Reload the page to try again.')
+  })
   void load()
 })
 </script>
@@ -334,7 +340,7 @@ onMounted(() => {
         class="flex max-w-105 flex-col items-center text-center"
       >
         <span class="mb-5 grid size-16 place-items-center rounded-[19px] border border-line bg-surface text-muted"><Icon :name="Link" :size="26" /></span>
-        <h1 class="m-0! text-xl! leading-tight! font-semibold tracking-[-0.015em]!">
+        <h1 tabindex="-1" class="m-0! outline-none text-xl! leading-tight! font-semibold tracking-[-0.015em]!">
           {{ failures[failure].title }}
         </h1>
         <p class="mt-2.5! mb-0! text-sm text-muted">

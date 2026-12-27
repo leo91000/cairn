@@ -2,6 +2,7 @@ import type { Deliverable } from '../../../packages/contracts/artifacts'
 import type { SharedConversation } from '../../../packages/contracts/generated/typescript/SharedConversation'
 import type { SharedFile } from '../../../packages/contracts/generated/typescript/SharedFile'
 import type { SharedMessage } from '../../../packages/contracts/generated/typescript/SharedMessage'
+import { SHARED_CHAT } from './shared-source'
 
 /** Why a conversation link shows no conversation. */
 export type SharedFailure = 'gone' | 'offline' | 'busy' | 'failed'
@@ -45,7 +46,7 @@ export async function continueSharedMessage(url: string, message: SharedMessage)
 export function sharedDeliverable({ file, answer, ...item }: SharedFile): Deliverable {
   return {
     ...item,
-    chatId: 'shared',
+    chatId: SHARED_CHAT,
     messageId: String(answer),
     key: String(file),
     group: '',

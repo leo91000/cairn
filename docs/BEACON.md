@@ -406,8 +406,8 @@ the installation is too old to answer with data.
 
 Reads of the data and of the plain document count toward the 30 public requests per minute of
 an address. Files of a conversation have their own 300 per minute, since one page can hold many
-images. These requests wait for a slot instead of failing at once, and take at most three of
-the installation's four public slots.
+images. These requests wait for a slot instead of failing at once. Of the installation's four
+public slots, files take at most two and the other reads one.
 
 External MCP clients use the beacon `/mcp` URL. Discovery is at
 `/.well-known/oauth-protected-resource/mcp` and
@@ -430,8 +430,8 @@ from authenticated API and live streams. Idle downloads are cancelled after 30
 seconds without file progress, independently of downstream reads. HTML and SVG
 are always served as attachments, and Content-Length is preserved for downloads,
 byte ranges and HEAD responses.
-The public file route also allows at most 30 requests per minute per resolved
-client across installations, using the existing persisted rate-limit module.
+Apart from the files of a shared conversation, public routes also allow at most 30
+requests per minute per resolved client across installations, using the existing persisted rate-limit module.
 Resolution follows the trusted proxy rules above, then the IPv6 /64 grouping;
 untrusted forwarding headers cannot choose a quota. Authenticated account
 routes use their own quotas.

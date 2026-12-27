@@ -15,7 +15,7 @@ import {
 import { sharedSource } from '../src/shared-source'
 
 const url = 'https://cairn.build/api/public/installations/home/conversations/token'
-const file = { id: 'file-1', chatId: 'chat-1' } as Deliverable
+const file = { id: 'file-1', chatId: 'shared' } as Deliverable
 
 afterEach(() => {
   sharedSource.value = undefined
@@ -23,7 +23,7 @@ afterEach(() => {
 })
 
 it('reads every file through the conversation link', () => {
-  expect(artifactUrl(file)).toBe('/api/chats/chat-1/artifacts/file-1')
+  expect(artifactUrl(file)).toBe('/api/chats/shared/artifacts/file-1')
   sharedSource.value = { url, files: [file] }
   expect(artifactUrl(file)).toBe(`${url}/artifacts/file-1`)
   expect(artifactUrl(file, 'preview')).toBe(`${url}/artifacts/file-1?preview=1`)
@@ -33,7 +33,7 @@ it('reads every file through the conversation link', () => {
 it('opens the shared files a message names, and leaves every other link alone', () => {
   vi.stubGlobal('window', { location: new URL(url) })
   sharedSource.value = { url, files: [file] }
-  const target = { chatId: 'chat-1', id: 'file-1' }
+  const target = { chatId: 'shared', id: 'file-1' }
   for (const link of [
     '/api/chats/chat-1/artifacts/file-1',
     'https://leo.cairn.build/api/chats/chat-1/artifacts/file-1',
@@ -41,7 +41,15 @@ it('opens the shared files a message names, and leaves every other link alone', 
     `${url}/artifacts/file-1`,
   ])
     expect(artifactLink(link, 'https://cairn.build'), link).toEqual(target)
-  for (const link of ['/api/chats/chat-1/artifacts/other', 'https://example.test/artifacts/file-1', 'https://['])
+  // A file this link does not publish is still a file, for the page to say so.
+  for (const link of ['/api/chats/chat-1/artifacts/other', 'https://leo.cairn.build/api/chats/chat-1/artifacts/other', `${url}/artifacts/other`])
+    expect(artifactLink(link, 'https://cairn.build'), link).toEqual({ chatId: 'shared', id: 'other' })
+  for (const link of [
+    'https://example.test/api/chats/chat-1/artifacts/other',
+    'https://cairn.build/api/public/installations/home/conversations/other/artifacts/other',
+    'https://example.test/artifacts/file-1',
+    'https://[',
+  ])
     expect(artifactLink(link, 'https://cairn.build'), link).toBeNull()
 })
 

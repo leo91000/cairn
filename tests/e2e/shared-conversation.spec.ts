@@ -24,7 +24,7 @@ interface SharedJourney {
 /** An owner's conversation behind a real Beacon, with its user content origin and one conversation link. */
 async function withSharedConversation(owner: Page, title: string, use: (journey: SharedJourney) => Promise<void>) {
   // Chromium and WebKit projects may run at once locally, and so may the tests of this file.
-  const port = 4460 + (test.info().project.name.includes('webkit') ? 10 : 0) + test.info().parallelIndex % 10
+  const port = (test.info().project.name.includes('webkit') ? 4480 : 4460) + test.info().parallelIndex % 10
   const url = `http://localhost:${port}`
   const database = new URL(process.env.CAIRN_BEACON_TEST_DATABASE_URL!)
   const schema = `shared_${randomUUID().replaceAll('-', '')}`
@@ -180,6 +180,8 @@ test('a conversation link shows the conversation as Cairn does, without the read
       '',
       `![Public chart](${await publicLink(chart.id)})`,
       '',
+      `[Read the draft](/api/chats/${chatId}/artifacts/${randomUUID()})`,
+      '',
       `[Read the report](/api/chats/${chatId}/artifacts/${report.id})`,
       '',
       '<img src="x" onerror="window.injected = true"><script>window.injected = true</script>',
@@ -229,6 +231,10 @@ test('a conversation link shows the conversation as Cairn does, without the read
     await expect(drawing).toHaveAttribute('href', `${link}/artifacts/${report.id}`)
     await page.keyboard.press('Escape')
 
+    // A file the link does not publish says so in place.
+    await page.getByRole('link', { name: 'Read the draft' }).click()
+    await expect(page.getByText('This file is no longer available.')).toBeVisible()
+
     // A file named by its private address opens here, read only.
     await page.getByRole('link', { name: 'Read the report' }).click()
     const viewer = page.getByRole('dialog', { name: 'Deliverables viewer' })
@@ -253,6 +259,8 @@ test('a conversation link shows the conversation as Cairn does, without the read
     await expect(viewer.getByText('Page 1 of 1')).toBeVisible()
     await expect(viewer.getByRole('img', { name: 'Printable plan, page 1' })).toHaveAttribute('aria-busy', 'false')
     await expect(viewer.getByRole('alert')).toHaveCount(0)
+    // Parsing stays off the page's own thread.
+    expect(page.workers()).toHaveLength(1)
     await page.screenshot({ path: test.info().outputPath('shared-pdf.png'), animations: 'disabled' })
     await viewer.getByRole('button', { name: 'Close viewer' }).click()
     await page.getByRole('button', { name: 'Files 4' }).click()

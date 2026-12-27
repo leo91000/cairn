@@ -8,7 +8,12 @@ import {
   FileText,
   Play,
 } from './icons'
-import { sharedFile, sharedFileUrl, sharedSource } from './shared-source'
+import {
+  SHARED_CHAT,
+  sharedFile,
+  sharedFileUrl,
+  sharedSource,
+} from './shared-source'
 
 export function artifactUrl(item: Deliverable, action?: 'preview' | 'download') {
   if (sharedSource.value)
@@ -40,8 +45,8 @@ export function artifactHref(link: string, id: string) {
 
 export function artifactLink(link: string, origin: string) {
   if (sharedSource.value) {
-    const item = sharedFile(sharedSource.value.files, link)
-    return item ? { chatId: item.chatId, id: item.id } : null
+    const id = sharedFile(sharedSource.value, link)
+    return id ? { chatId: SHARED_CHAT, id } : null
   }
 
   try {
