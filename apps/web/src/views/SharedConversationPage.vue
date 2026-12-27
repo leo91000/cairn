@@ -176,7 +176,9 @@ const entries = computed(() => {
     text: message.answers ? questionAnswerText(message.text, message.id) : message.text,
     ...(message.role === 'user' ? { role: 'user' as const } : {}),
   })) ?? []
-  return deliveryEntries(list, files.value)
+  // Files older than the messages at hand belong to earlier ones, not to the first of these.
+  const start = conversation.value?.before == null ? 0 : conversation.value.messages[0]?.createdAt ?? Infinity
+  return deliveryEntries(list, files.value.filter(file => file.createdAt >= start))
 })
 
 function resolveArtifact(id: string) {
@@ -219,7 +221,7 @@ onMounted(() => {
   <div class="chat-page shared-page min-h-dvh bg-canvas text-ink">
     <header class="sticky top-0 z-20 bg-canvas print:static">
       <!-- As in Cairn, what scrolls under the header fades out. -->
-      <span aria-hidden="true" class="pointer-events-none absolute inset-x-0 top-full h-5 bg-linear-to-b from-canvas to-transparent" />
+      <span aria-hidden="true" class="pointer-events-none absolute inset-x-0 top-full h-5 print:hidden bg-linear-to-b from-canvas to-transparent" />
       <div class="mx-auto flex h-15 w-full max-w-[804px] items-center gap-3 px-[34px] phone:px-4">
         <a
           href="/"

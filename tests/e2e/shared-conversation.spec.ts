@@ -300,6 +300,13 @@ test('a long shared conversation, a failed read and a reader without scripts', a
     reply,
     publish,
   }) => {
+    await publish({
+      title: 'Early draft',
+      name: 'draft.md',
+      kind: 'markdown',
+      mediaType: 'text/markdown',
+      createdAt: Date.now() - 60_000,
+    }, new TextEncoder().encode('Draft'))
     ask('The very first question')
     ask('')
     for (let index = 0; index < 101; index++)
@@ -332,15 +339,25 @@ test('a long shared conversation, a failed read and a reader without scripts', a
     // The heading of a long table follows the page, below its header.
     await page.getByRole('cell', { name: 'City 40' }).evaluate(element => element.scrollIntoView({ block: 'center' }))
     await expect.poll(async () => Math.round((await page.getByRole('columnheader', { name: 'City' }).boundingBox())!.y)).toBe(60)
+    // On paper it is back above its first row, and nothing of the header hangs over the text.
+    const fade = page.locator('header > span[aria-hidden]')
+    await expect(fade).toBeVisible()
+    await page.emulateMedia({ media: 'print' })
+    await expect(page.locator('.reply-grid thead')).toHaveCSS('transform', 'none')
+    await expect(fade).toBeHidden()
+    await page.emulateMedia({ media: null })
 
     // A viewer that no longer loads says so.
     await page.route('**/assets/ArtifactViewer-*.js', route => route.fulfill({ status: 404 }))
     await page.getByRole('button', { name: 'Open Meeting notes' }).click()
     await expect(page.getByText('This part of the page did not load.')).toBeVisible()
 
+    // A file sent with earlier messages comes with them.
     await expect(page.getByText('The very first question')).toHaveCount(0)
+    await expect(page.getByRole('button', { name: 'Open Early draft' })).toHaveCount(0)
     await page.getByRole('button', { name: 'Show earlier messages' }).click()
     await expect(page.getByText('The very first question')).toHaveCount(1)
+    await expect(page.getByRole('button', { name: 'Open Early draft' })).toHaveCount(1)
     await expect(page.getByText('Answer number 0', { exact: true })).toHaveCount(1)
     await expect(page.getByRole('button', { name: 'Show earlier messages' })).toHaveCount(0)
     await expect(page.getByText('Sent attachments, which this link does not share')).toHaveCount(1)
