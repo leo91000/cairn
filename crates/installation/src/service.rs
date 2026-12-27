@@ -403,6 +403,7 @@ impl Service {
             let followed_before = current.as_ref()
                 .map(|profile| crate::coding_agent_configuration::followed_sources(db, &profile.id.to_string()))
                 .transpose()?;
+            let fallback_before = current.as_ref().and_then(|profile| fallback_agent(&profile.settings));
             let plugin_instruction_digests =
                 crate::conversation_writers::plugin_instruction_digests(db)?;
             let agent = crate::agent_grants::save_profile(db, agent, owner_review || native_administrator, &review.native_node_reviews, &writer)?;
@@ -410,8 +411,12 @@ impl Service {
             crate::conversation_writers::record_instructions(db, &agent_id, &before, &agent.settings.instructions, &writer)?;
             // An engine change can move conversations from the profile to a native
             // document without changing any text: whoever saved the profile reached them.
+            // A fallback on another coding agent does so later, when nobody asks for the move.
+            let fallback = fallback_agent(&agent.settings);
+            let falls_elsewhere = fallback.is_some() && fallback != fallback_before;
             if let Some(before) = followed_before
-                && before != crate::coding_agent_configuration::followed_sources(db, &agent_id)?
+                && (falls_elsewhere
+                    || before != crate::coding_agent_configuration::followed_sources(db, &agent_id)?)
             {
                 for chat in db.conversations()?.into_iter().filter(|chat| chat.agent_id == agent_id) {
                     crate::conversation_writers::record_entry(db, &chat.id, &writer)?;
@@ -889,6 +894,14 @@ pub(crate) fn forget_agent(db: &Db<'_>, id: &str) -> Result<()> {
 pub(crate) enum AgentEditor {
     Owner,
     Installation,
+}
+
+/// The other coding agent these settings let a turn move to.
+fn fallback_agent(
+    settings: &cairn_contracts::AgentSettings,
+) -> Option<cairn_contracts::AgentProvider> {
+    let fallback = settings.fallback.as_ref()?.provider?;
+    (fallback != settings.provider).then_some(fallback)
 }
 
 fn validate_profile(agent: &cairn_contracts::Agent) -> Result<()> {
