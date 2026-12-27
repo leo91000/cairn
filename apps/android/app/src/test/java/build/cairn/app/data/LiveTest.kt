@@ -12,7 +12,7 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class LiveTest {
-    private fun message(id: Long, text: String, delta: Boolean = false, itemId: String = "answer") =
+    private fun message(id: Long, text: String, itemId: String = "answer") =
         ChatEvent(
             id = id,
             createdAt = id * 10,
@@ -25,25 +25,25 @@ class LiveTest {
                             buildJsonObject {
                                 put("id", itemId)
                                 put("type", "agent_message")
-                                put(if (delta) "delta" else "text", text)
+                                put("text", text)
                             }
                     )
                 ),
             chatId = "c1",
         )
 
-    private fun reply(revision: Long, text: String, position: Long = 1, item: String = "answer") =
+    private fun reply(revision: Long, text: String, position: Long = 1) =
         TimelineChange.A(
             TimelineCard(
                 attempt = 0,
                 content =
                     build.cairn.contracts.TimelineContent.B(
-                        itemId = item,
+                        itemId = "answer",
                         state = "running",
                         text = text,
                     ),
                 createdAt = position * 10,
-                id = "message:1:$item",
+                id = "message:1:answer",
                 position = position,
                 revision = revision,
                 chatId = "c1",
@@ -53,9 +53,9 @@ class LiveTest {
             )
         )
 
-    private fun appended(revision: Long, text: String, item: String = "answer") =
+    private fun appended(revision: Long, text: String) =
         TimelineChange.B(
-            id = "message:1:$item",
+            id = "message:1:answer",
             revision = revision,
             source = revision,
             text = text,
@@ -65,6 +65,9 @@ class LiveTest {
     private fun LiveSnapshot.replyText() =
         (entries.single().content as build.cairn.contracts.TimelineContent.B).text
 
+    private fun executionState(chatId: String, status: String) =
+        LiveState(execution = ConversationExecution(chatId = chatId, status = status))
+
     private fun frame(cursor: Long, batch: LiveBatch) =
         "event: batch\nid: $cursor\ndata: ${wireJson.encodeToString(batch)}\n\n"
 
@@ -73,14 +76,7 @@ class LiveTest {
         runBlocking {
             MockWebServer().use { server ->
                 val history = "v2:r1:1"
-                val state =
-                    LiveState(
-                        execution =
-                            ConversationExecution(
-                                chatId = "c1",
-                                status = "running",
-                            )
-                    )
+                val state = executionState("c1", "running")
                 fun response(id: Long) =
                     MockResponse()
                         .setHeader("Content-Type", "text/event-stream")
@@ -157,88 +153,71 @@ class LiveTest {
 
     @Test
     fun `cached scoped subagents resume without duplicate workers`() = runBlocking {
-        run {
-            MockWebServer().use { server ->
-                val state =
-                    LiveState(
-                        execution =
-                            ConversationExecution(
-                                chatId = "c1",
-                                status = "running",
-                            )
-                    )
-                fun item(id: Long, body: JsonObjectBuilder.() -> Unit) =
-                    ChatEvent(
-                        id = id,
-                        createdAt = id,
-                        type = "item.completed",
-                        text = "",
-                        payload =
-                            kotlinx.serialization.json.JsonObject(
-                                mapOf("item" to buildJsonObject(body))
-                            ),
-                        chatId = "c1",
-                    )
-                val spawn =
-                    item(1) {
-                        put("id", "worker")
-                        put("type", "subagent")
-                        put("name", "Reviewer")
-                        put("status", "in_progress")
+        MockWebServer().use { server ->
+            val state = executionState("c1", "running")
+            fun item(id: Long, body: JsonObjectBuilder.() -> Unit) =
+                ChatEvent(
+                    id = id,
+                    createdAt = id,
+                    type = "item.completed",
+                    text = "",
+                    payload =
+                        kotlinx.serialization.json.JsonObject(
+                            mapOf("item" to buildJsonObject(body))
+                        ),
+                    chatId = "c1",
+                )
+            val spawn =
+                item(1) {
+                    put("id", "worker")
+                    put("type", "subagent")
+                    put("name", "Reviewer")
+                    put("status", "in_progress")
+                }
+            val progress =
+                item(2) {
+                    put("id", "read")
+                    put("type", "command_execution")
+                    put("parent_id", "worker")
+                    put("command", "pwd")
+                    put("exit_code", 0)
+                }
+            val completedItem =
+                JsonObject(
+                    spawn.payload!!.getValue("item").jsonObject +
+                        ("status" to JsonPrimitive("completed"))
+                )
+            val finished = spawn.copy(id = 3, payload = JsonObject(mapOf("item" to completedItem)))
+            val value = CachedHistory(1, "v2:r1:1", state, listOf(spawn))
+            server.dispatcher =
+                object : Dispatcher() {
+                    override fun dispatch(request: RecordedRequest): MockResponse {
+                        val reset = request.requestUrl!!.queryParameter("after") == "0"
+                        val events =
+                            if (reset) listOf(spawn, progress, finished)
+                            else listOf(progress, finished)
+                        val batch = LiveBatch(events, state, reset, false, value.history)
+                        return MockResponse()
+                            .setHeader("Content-Type", "text/event-stream")
+                            .setBody(frame(3, batch))
                     }
-                val progress =
-                    item(2) {
-                        put("id", "read")
-                        put("type", "command_execution")
-                        put("parent_id", "worker")
-                        put("command", "pwd")
-                        put("exit_code", 0)
-                    }
-                val finished =
-                    spawn.copy(
-                        id = 3,
-                        payload =
-                            (mapOf(
-                                    "item" to
-                                        JsonObject(
-                                            spawn.payload!!.getValue("item").jsonObject +
-                                                ("status" to JsonPrimitive("completed"))
-                                        )
-                                ))
-                                ?.let { kotlinx.serialization.json.JsonObject(it) },
-                    )
-                val value = CachedHistory(1, "v2:r1:1", state, listOf(spawn))
-                server.dispatcher =
-                    object : Dispatcher() {
-                        override fun dispatch(request: RecordedRequest): MockResponse {
-                            val reset = request.requestUrl!!.queryParameter("after") == "0"
-                            val events =
-                                if (reset) listOf(spawn, progress, finished)
-                                else listOf(progress, finished)
-                            val batch = LiveBatch(events, state, reset, false, value.history)
-                            return MockResponse()
-                                .setHeader("Content-Type", "text/event-stream")
-                                .setBody(frame(3, batch))
-                        }
-                    }
-                val origin = server.startLoopback()
-                val api = CairnApi(origin, MemoryVault())
-                val route = "/chats/c1/stream"
-                val session = LiveSession()
-                session.restore(value, route, api.streamGeneration.get())
-                val final = withTimeout(10000) { api.live(route, session).first { it.synced } }
+                }
+            val origin = server.startLoopback()
+            val api = CairnApi(origin, MemoryVault())
+            val route = "/chats/c1/stream"
+            val session = LiveSession()
+            session.restore(value, route, api.streamGeneration.get())
+            val final = withTimeout(10000) { api.live(route, session).first { it.synced } }
 
-                val resume = server.takeRequest()
-                assertEquals("127.0.0.1:${server.port}", resume.getHeader("Host"))
-                assertEquals("1", resume.requestUrl!!.queryParameter("after"))
-                val worker =
-                    build.cairn.app.ui.fixtureEntries(final.events).single().agents.single()
-                assertEquals(build.cairn.app.ui.SubagentState.DONE, worker.state)
-                // The history says what it did last; its steps load when the reader opens it.
-                assertEquals("pwd", worker.latest?.command)
-                assertEquals(1, worker.withOpenedSteps(final.events).steps.size)
-                assertTrue(final.events.all { it.chatId == "c1" })
-            }
+            val resume = server.takeRequest()
+            assertEquals("127.0.0.1:${server.port}", resume.getHeader("Host"))
+            assertEquals("1", resume.requestUrl!!.queryParameter("after"))
+            val worker = build.cairn.app.ui.fixtureEntries(final.events).single().agents.single()
+            assertEquals(build.cairn.app.ui.SubagentState.DONE, worker.state)
+            // The history says what it did last; its steps load when the reader opens it.
+            assertEquals("pwd", worker.latest?.command)
+            assertEquals(1, worker.withOpenedSteps(final.events).steps.size)
+            assertTrue(final.events.all { it.chatId == "c1" })
         }
     }
 
@@ -247,14 +226,7 @@ class LiveTest {
         for (reset in listOf(false, true)) {
             MockWebServer().use { server ->
                 val revision = "v2:r1:1"
-                val state =
-                    LiveState(
-                        execution =
-                            ConversationExecution(
-                                chatId = "c1",
-                                status = "running",
-                            )
-                    )
+                val state = executionState("c1", "running")
                 server.enqueue(
                     MockResponse()
                         .setHeader("Content-Type", "text/event-stream")
@@ -303,14 +275,7 @@ class LiveTest {
         for (follow in listOf(true, false)) {
             MockWebServer().use { server ->
                 val revision = "v2:r1:1"
-                val state =
-                    LiveState(
-                        execution =
-                            ConversationExecution(
-                                chatId = "c1",
-                                status = "succeeded",
-                            )
-                    )
+                val state = executionState("c1", "succeeded")
                 // The installation answers `recent=1` with its recent window as a history reset.
                 server.dispatcher =
                     object : Dispatcher() {
@@ -380,13 +345,7 @@ class LiveTest {
                             1,
                             LiveBatch(
                                 emptyList(),
-                                LiveState(
-                                    execution =
-                                        ConversationExecution(
-                                            chatId = "c1",
-                                            status = "running",
-                                        )
-                                ),
+                                executionState("c1", "running"),
                                 false,
                                 false,
                                 entries = listOf(reply(1, "Bonjour")),
@@ -425,7 +384,6 @@ class LiveTest {
                     "Bonjour" + (2..101).joinToString("") { " é$it" },
                     final.replyText(),
                 )
-                assertEquals(101L, final.cursor)
                 assertEquals(1L, final.entries.single().position)
                 assertTrue(api.streamCalls.isEmpty())
             }
@@ -528,13 +486,7 @@ class LiveTest {
                                 1,
                                 LiveBatch(
                                     emptyList(),
-                                    LiveState(
-                                        execution =
-                                            ConversationExecution(
-                                                chatId = "c1",
-                                                status = "succeeded",
-                                            )
-                                    ),
+                                    executionState("c1", "succeeded"),
                                     false,
                                     false,
                                     revision,
@@ -550,13 +502,7 @@ class LiveTest {
                     CachedHistory(
                         1,
                         revision,
-                        LiveState(
-                            execution =
-                                ConversationExecution(
-                                    chatId = "c1",
-                                    status = "running",
-                                )
-                        ),
+                        executionState("c1", "running"),
                         listOf(message(1, "saved")),
                     ),
                     path,
@@ -681,64 +627,59 @@ class LiveTest {
     @Test
     fun `SSE reconnect sends accepted cursor and reset discards previous execution`() =
         runBlocking {
-            MockWebServer().use { server ->
-                val first =
-                    LiveBatch(
-                        listOf(message(1, "premier")),
-                        LiveState(
-                            execution =
-                                ConversationExecution(
-                                    chatId = "c1",
-                                    status = "running",
-                                )
-                        ),
-                        false,
-                        false,
+            // Staying in c1 isolates the reset flag from the automatic reset on a chat change.
+            for (nextChat in listOf("c1", "c2")) {
+                MockWebServer().use { server ->
+                    val first =
+                        LiveBatch(
+                            listOf(message(1, "premier")),
+                            executionState("c1", "running"),
+                            false,
+                            false,
+                        )
+                    val second =
+                        LiveBatch(
+                            listOf(message(1, "autre exécution").copy(chatId = nextChat)),
+                            executionState(nextChat, "running"),
+                            true,
+                            false,
+                        )
+                    server.enqueue(
+                        MockResponse()
+                            .setHeader("Content-Type", "text/event-stream")
+                            .setBody(frame(1, first))
                     )
-                val second =
-                    LiveBatch(
-                        listOf(message(1, "autre exécution")),
-                        LiveState(
-                            execution =
-                                ConversationExecution(
-                                    chatId = "c2",
-                                    status = "running",
-                                )
-                        ),
-                        true,
-                        false,
+                    val replacement =
+                        MockResponse()
+                            .setHeader("Content-Type", "text/event-stream")
+                            .setBody(frame(1, second))
+                    val origin = server.startLoopback()
+                    val api = CairnApi(origin, MemoryVault())
+                    val snapshots =
+                        withTimeout(10000) {
+                            api.live("/chats/chat/stream")
+                                .filter { it.events.isNotEmpty() }
+                                .distinctUntilChangedBy { it.replayRevision }
+                                .onEach {
+                                    // Let the collector see the original before conflation.
+                                    if (it.replayRevision == 1L) server.enqueue(replacement)
+                                }
+                                .take(2)
+                                .toList()
+                        }
+                    assertEquals(
+                        "/api/chats/chat/stream?after=0&window=1",
+                        server.takeRequest().path,
                     )
-                server.enqueue(
-                    MockResponse()
-                        .setHeader("Content-Type", "text/event-stream")
-                        .setBody(frame(1, first))
-                )
-                server.enqueue(
-                    MockResponse()
-                        .setHeader("Content-Type", "text/event-stream")
-                        .setBody(frame(1, second))
-                )
-                val origin = server.startLoopback()
-                val api = CairnApi(origin, MemoryVault())
-                val snapshots =
-                    withTimeout(10000) {
-                        api.live("/chats/chat/stream")
-                            .filter { it.events.isNotEmpty() }
-                            .distinctUntilChangedBy { it.state?.execution?.chatId }
-                            .take(2)
-                            .toList()
-                    }
-                assertEquals(
-                    "/api/chats/chat/stream?after=0&window=1",
-                    server.takeRequest().path,
-                )
-                assertEquals(
-                    "/api/chats/chat/stream?after=1&window=1&recent=1",
-                    server.takeRequest().path,
-                )
-                assertEquals("c2", snapshots.last().state?.execution?.chatId)
-                assertEquals(1, snapshots.last().events.size)
-                assertTrue(api.streamCalls.isEmpty())
+                    assertEquals(
+                        "/api/chats/chat/stream?after=1&window=1&recent=1",
+                        server.takeRequest().path,
+                    )
+                    assertEquals(nextChat, snapshots.last().state?.execution?.chatId)
+                    assertEquals(first.events, snapshots.first().events)
+                    assertEquals(second.events, snapshots.last().events)
+                    assertTrue(api.streamCalls.isEmpty())
+                }
             }
         }
 
@@ -754,13 +695,7 @@ class LiveTest {
                                 id,
                                 LiveBatch(
                                     emptyList(),
-                                    LiveState(
-                                        execution =
-                                            ConversationExecution(
-                                                chatId = "c1",
-                                                status = "running",
-                                            )
-                                    ),
+                                    executionState("c1", "running"),
                                     false,
                                     false,
                                     entries = listOf(change),

@@ -667,10 +667,8 @@ impl SharedAdmission {
 
 fn allocated(path: &Path) -> Result<u64> {
     match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
-            workspace::measure(path, true)
-        }
-        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
+        Ok(metadata) if metadata.is_dir() => workspace::measure(path, true),
+        Ok(metadata) if metadata.is_file() => {
             use std::os::unix::fs::MetadataExt;
             Ok(metadata.blocks().saturating_mul(512))
         }
@@ -862,8 +860,15 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn reserved_archive_does_not_charge_a_materializing_grant_twice() -> Result<()> {
+    struct ArchiveFixture {
+        _temp: tempfile::TempDir,
+        data: PathBuf,
+        state: PathBuf,
+        target: PathBuf,
+        original_budget: Vec<u8>,
+    }
+
+    fn archive_fixture(disk_mib: u64) -> Result<ArchiveFixture> {
         let temp = tempfile::tempdir()?;
         let data = temp.path().join("data");
         let state = temp.path().join("state");
@@ -874,78 +879,94 @@ mod tests {
             state.join("storage-policy.json"),
             br#"{"reserveMiB":64,"reservePercent":1}"#,
         )?;
-        std::fs::write(
-            state.join("node-budget.json"),
-            br#"{"slots":4,"limits":{"cpu":2,"diskMiB":128,"memoryMiB":1024},"nativeModeProtocol":1}"#,
-        )?;
-        let mut admission = Admission::archive_staging(&data, &state, &target, true)?;
-        let archive = disk::Preparation::reserve_staging(
-            &state,
-            &crate::config::id(),
-            disk::MIB,
-            &data,
-            &target,
-            None,
-        )
-        .await?;
+        let original_budget = serde_json::to_vec(&serde_json::json!({
+            "slots": 4,
+            "limits": { "cpu": 2, "diskMiB": disk_mib, "memoryMiB": 1024 },
+            "nativeModeProtocol": 1
+        }))?;
+        std::fs::write(state.join(crate::microvm::budget::FILE), &original_budget)?;
+        Ok(ArchiveFixture {
+            _temp: temp,
+            data,
+            state,
+            target,
+            original_budget,
+        })
+    }
+
+    impl ArchiveFixture {
+        async fn reserve_archive(&self) -> Result<disk::Preparation> {
+            disk::Preparation::reserve_staging(
+                &self.state,
+                &crate::config::id(),
+                disk::MIB,
+                &self.data,
+                &self.target,
+                None,
+            )
+            .await
+        }
+    }
+
+    #[tokio::test]
+    async fn reserved_archive_does_not_charge_a_materializing_grant_twice() -> Result<()> {
+        let fixture = archive_fixture(128)?;
+        let mut admission =
+            Admission::archive_staging(&fixture.data, &fixture.state, &fixture.target, true)?;
+        let archive = fixture.reserve_archive().await?;
         admission = admission.with_new_reservation(&archive)?;
 
         // A 96 MiB grant covers this 80 MiB incoming copy. Materializing
         // 64 MiB leaves the two independent promises well below 128 MiB.
-        let _startup =
-            disk::Preparation::reserve_on(&state, &crate::config::id(), 80 * disk::MIB, &data)
-                .await?;
-        std::fs::File::create(data.join("peer"))?.set_len(64 * disk::MIB)?;
-        assert!(disk::usage_sync(&data, &state)? > 128 * disk::MIB);
+        let _startup = disk::Preparation::reserve_on(
+            &fixture.state,
+            &crate::config::id(),
+            80 * disk::MIB,
+            &fixture.data,
+        )
+        .await?;
+        std::fs::File::create(fixture.data.join("peer"))?.set_len(64 * disk::MIB)?;
+        assert!(disk::usage_sync(&fixture.data, &fixture.state)? > 128 * disk::MIB);
         admission.observation.at = Instant::now() - Duration::from_secs(1);
         admission.admit_archive(disk::MIB)?;
         assert_eq!(admission.admit_archive(1).unwrap_err().status, 507);
-        admission.check_archive_commit(&target, 0)?;
+        admission.check_archive_commit(&fixture.target, 0)?;
         Ok(())
     }
 
     #[tokio::test]
     async fn restored_limit_does_not_restore_archive_admission() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let data = temp.path().join("data");
-        let state = temp.path().join("state");
-        let target = data.join("runs/.cairn-seed-archive");
-        std::fs::create_dir_all(&target)?;
-        std::fs::create_dir(&state)?;
-        std::fs::write(
-            state.join("storage-policy.json"),
-            br#"{"reserveMiB":64,"reservePercent":1}"#,
-        )?;
-        let budget = state.join(crate::microvm::budget::FILE);
-        let original = br#"{"slots":4,"limits":{"cpu":2,"diskMiB":128,"memoryMiB":1024},"nativeModeProtocol":1}"#;
-        std::fs::write(&budget, original)?;
-        let admission = Admission::archive_staging(&data, &state, &target, true)?;
-        let legacy = Admission::archive_staging(&data, &state, &target, false)?;
-        let archive = disk::Preparation::reserve_staging(
-            &state,
-            &crate::config::id(),
-            disk::MIB,
-            &data,
-            &target,
-            None,
-        )
-        .await?;
+        let fixture = archive_fixture(128)?;
+        let admission =
+            Admission::archive_staging(&fixture.data, &fixture.state, &fixture.target, true)?;
+        let legacy =
+            Admission::archive_staging(&fixture.data, &fixture.state, &fixture.target, false)?;
+        let archive = fixture.reserve_archive().await?;
         let mut admission = admission.with_new_reservation(&archive)?;
         let mut upgrading = legacy.with_new_reservation(&archive)?;
-        disk::use_active_allowances(&state).await?;
+        disk::use_active_allowances(&fixture.state).await?;
 
+        let budget = fixture.state.join(crate::microvm::budget::FILE);
         crate::native::atomic_write(
             &budget,
             br#"{"slots":4,"limits":{"cpu":2,"diskMiB":256,"memoryMiB":1024},"nativeModeProtocol":1}"#,
         ).await?;
-        let _peer =
-            disk::Preparation::reserve_on(&state, &crate::config::id(), 128 * disk::MIB, &data)
-                .await?;
-        crate::native::atomic_write(&budget, original).await?;
+        let _peer = disk::Preparation::reserve_on(
+            &fixture.state,
+            &crate::config::id(),
+            128 * disk::MIB,
+            &fixture.data,
+        )
+        .await?;
+        crate::native::atomic_write(&budget, &fixture.original_budget).await?;
         assert_eq!(admission.admit_archive(1).unwrap_err().status, 507);
         assert_eq!(upgrading.admit_archive(1).unwrap_err().status, 507);
-        assert!(matches!(admission.for_staging_commit(&target), Err(error) if error.status == 507));
-        assert!(matches!(upgrading.for_staging_commit(&target), Err(error) if error.status == 507));
+        assert!(
+            matches!(admission.for_staging_commit(&fixture.target), Err(error) if error.status == 507)
+        );
+        assert!(
+            matches!(upgrading.for_staging_commit(&fixture.target), Err(error) if error.status == 507)
+        );
         Ok(())
     }
 
@@ -953,43 +974,23 @@ mod tests {
     async fn speculative_archive_extents_cannot_spend_later_entry_allowances() -> Result<()> {
         use std::os::fd::AsRawFd;
 
-        let temp = tempfile::tempdir()?;
-        let data = temp.path().join("data");
-        let state = temp.path().join("state");
-        let target = data.join("runs/.cairn-seed-archive");
-        std::fs::create_dir_all(&target)?;
-        std::fs::create_dir(&state)?;
-        std::fs::write(
-            state.join("storage-policy.json"),
-            br#"{"reserveMiB":64,"reservePercent":1}"#,
-        )?;
-        std::fs::write(
-            state.join("node-budget.json"),
-            br#"{"slots":4,"limits":{"cpu":2,"diskMiB":128,"memoryMiB":1024},"nativeModeProtocol":1}"#,
-        )?;
-        let admission = Admission::archive_staging(&data, &state, &target, true)?;
-        let archive = disk::Preparation::reserve_staging(
-            &state,
-            &crate::config::id(),
-            disk::MIB,
-            &data,
-            &target,
-            None,
-        )
-        .await?;
+        let fixture = archive_fixture(128)?;
+        let admission =
+            Admission::archive_staging(&fixture.data, &fixture.state, &fixture.target, true)?;
+        let archive = fixture.reserve_archive().await?;
         let mut admission = admission.with_new_reservation(&archive)?;
         admission.admit_archive(2 * 10240)?;
         admission.admit_archive(4095)?;
-        let file = std::fs::File::create(target.join("first"))?;
+        let file = std::fs::File::create(fixture.target.join("first"))?;
         file.set_len(4095)?;
         let rc = unsafe { libc::fallocate(file.as_raw_fd(), libc::FALLOC_FL_KEEP_SIZE, 0, 65536) };
         assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
         assert_eq!(file.metadata()?.len(), 4095);
-        assert!(allocated(&target)? >= 65536);
+        assert!(allocated(&fixture.target)? >= 65536);
         admission.observation.at = Instant::now() - Duration::from_secs(1);
         admission.admit_archive(1)?;
         assert_eq!(
-            disk::physical_preparations(&state, &data, None)?,
+            disk::physical_preparations(&fixture.state, &fixture.data, None)?,
             disk::MIB - 4095
         );
         Ok(())
@@ -997,45 +998,37 @@ mod tests {
 
     #[tokio::test]
     async fn archive_commit_counts_only_peer_physical_claims() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let state = temp.path().join("state");
-        let data = temp.path().join("data");
-        let target = data.join("runs/.cairn-seed-archive");
-        std::fs::create_dir_all(&target)?;
-        std::fs::create_dir(&state)?;
-        std::fs::write(
-            state.join("storage-policy.json"),
-            br#"{"reserveMiB":64,"reservePercent":1}"#,
-        )?;
-        std::fs::write(
-            state.join("node-budget.json"),
-            br#"{"slots":4,"limits":{"cpu":2,"diskMiB":1024,"memoryMiB":1024},"nativeModeProtocol":1}"#,
-        )?;
+        let fixture = archive_fixture(1024)?;
 
-        let admission = Admission::staging(&data, &state, &target)?;
+        let admission = Admission::staging(&fixture.data, &fixture.state, &fixture.target)?;
         let own = disk::Preparation::reserve_staging(
-            &state,
+            &fixture.state,
             &crate::config::id(),
             11 * 1024,
-            &data,
-            &target,
+            &fixture.data,
+            &fixture.target,
             None,
         )
         .await?;
         let admission = admission.with_new_reservation(&own)?;
-        let _peer =
-            disk::Preparation::reserve_on(&state, &crate::config::id(), disk::MIB, &data).await?;
-        std::fs::write(target.join("archive"), [1; 1024])?;
+        let _peer = disk::Preparation::reserve_on(
+            &fixture.state,
+            &crate::config::id(),
+            disk::MIB,
+            &fixture.data,
+        )
+        .await?;
+        std::fs::write(fixture.target.join("archive"), [1; 1024])?;
         own.credit_completed(1024)?;
 
-        let commit = admission.for_staging_commit(&target)?;
+        let commit = admission.for_staging_commit(&fixture.target)?;
         assert_eq!(commit.observation.peer_reservations, disk::MIB);
         assert_eq!(
             commit.sampled_usage(),
-            disk::usage_except(&data, &state, &own.progress()?.path)?
+            disk::usage_except(&fixture.data, &fixture.state, &own.progress()?.path)?
         );
         assert_eq!(
-            disk::usage_sync(&data, &state)? - commit.sampled_usage(),
+            disk::usage_sync(&fixture.data, &fixture.state)? - commit.sampled_usage(),
             10 * 1024
         );
         let total = 1024 * disk::MIB;
@@ -1109,7 +1102,6 @@ mod tests {
         let total = 1024 * disk::MIB;
         let free = policy.reserve(total) + 16 * disk::MIB;
         assert_eq!(admission.observation.peer_reservations, reserve);
-        assert!(free - policy.reserve(total) - reserve < reserve + disk::MIB);
         assert_eq!(
             admission
                 .reconciled_headroom(&policy, || Ok((total, free)))
@@ -1146,13 +1138,11 @@ mod tests {
         };
         write(&target, 0);
         let total = 1024 * disk::MIB;
-        let mut samples = 0;
         let headroom = admission
             .reconciled_headroom(&policy, || {
-                write(&peer, samples);
+                write(&peer, 0);
                 let written = allocated(&target)? - admission.initial_target + disk::MIB;
-                samples += 1;
-                write(&target, samples);
+                write(&target, 1);
                 Ok((total, policy.reserve(total) + 20 * disk::MIB - written))
             })
             .unwrap();

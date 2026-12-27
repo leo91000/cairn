@@ -26,10 +26,6 @@ const PURGE_RETRY_MS: i64 = 60_000;
 
 pub use cairn_contracts::ConversationRetention as Retention;
 
-fn retention(db: &Db<'_>) -> Result<Retention> {
-    db.conversation_retention()
-}
-
 fn cutoff(policy: &Retention) -> Option<i64> {
     (policy.inactivity_days > 0).then(|| now() - i64::from(policy.inactivity_days) * DAY)
 }
@@ -106,17 +102,10 @@ fn cancel_pending_input(
     Ok(())
 }
 
-/// Deleted conversations must not stay reachable through public artifact links.
-fn unshare_artifacts(db: &Db<'_>, run: &str) -> Result<()> {
-    db.unshare_artifacts(run)
-}
-
-/// Drops pending push notifications and MCP grants tied to the conversation.
-fn revoke_chat_access(db: &Db<'_>, id: &str) -> Result<()> {
-    db.revoke_mcp_run(id)?;
+pub(crate) fn remove_pending_notifications(db: &Db<'_>, chat: &str, run: &str) -> Result<()> {
     for prefix in ["push-outbox:", "turn-notice:"] {
         for (key, value) in db.keys(prefix)? {
-            if value["chatId"] == id || value["runId"] == id {
+            if value["chatId"] == chat || value["runId"] == run {
                 db.delete(&key)?;
             }
         }
@@ -154,8 +143,8 @@ pub(crate) fn delete(db: &Db<'_>, id: &str, confirmed: bool) -> Result<(Value, V
                 .is_some_and(|saved| saved.held_environment.is_some());
         if has_turn
             || crate::worker::control::pending_continuation(db, &child.id)?
-            || crate::chats::continuation::has_pending_input(db, &child)?
             || crate::chats::followups::has_scheduled(db, &child.id)?
+            || db.has_pending_messages(&child.id)?
         {
             delegated_busy = true;
             crate::chats::hold_queued_answers(db, &child.id)?;
@@ -214,7 +203,8 @@ pub(crate) fn delete(db: &Db<'_>, id: &str, confirmed: bool) -> Result<(Value, V
         )?;
         db.revoke_mcp_run(run_id)?;
     }
-    unshare_artifacts(db, &chat.id)?;
+    // Deleted conversations must not stay reachable through public artifact links.
+    db.unshare_artifacts(&chat.id)?;
     crate::conversation_sharing::revoke(db, &chat.id)?;
     db.delete(&format!("chat-title-pending:{id}"))?;
     if let Some(run) = run.filter(|run| run_is_active(Some(run))) {
@@ -226,7 +216,8 @@ pub(crate) fn delete(db: &Db<'_>, id: &str, confirmed: bool) -> Result<(Value, V
     chat.cancelled_by_deletion = busy;
     chat.wakeup = None;
     crate::chats::continuation::clear_takeover(db, &chat.id)?;
-    revoke_chat_access(db, id)?;
+    db.revoke_mcp_run(id)?;
+    remove_pending_notifications(db, id, id)?;
     crate::chats::followups::clear(db, id)?;
     chat.lifecycle = Lifecycle::Deleted;
     chat.paused = true;
@@ -251,7 +242,7 @@ impl Service {
         self.store
             .read(move |db| {
                 authorize.authorize(db)?;
-                Ok(serde_json::to_value(retention(db)?)?)
+                Ok(serde_json::to_value(db.conversation_retention()?)?)
             })
             .await
     }
@@ -278,7 +269,7 @@ impl Service {
             .store
             .transaction(move |db| {
                 authorize.authorize(db)?;
-                let mut policy = retention(db)?;
+                let mut policy = db.conversation_retention()?;
                 policy.inactivity_days = input.inactivity_days;
                 if let Some(gib) = input.native_reserve_gi_b.or_else(|| {
                     input
@@ -420,7 +411,7 @@ fn expire_inactive(db: &Db<'_>, id: &str) -> Result<bool> {
     let Some(mut chat) = db.conversation(id)? else {
         return Ok(false);
     };
-    let cutoff = cutoff(&retention(db)?);
+    let cutoff = cutoff(&db.conversation_retention()?);
     if !inactive_due(&chat, cutoff) {
         return Ok(false);
     }
@@ -488,7 +479,7 @@ impl Service {
         let (mut chats, reserve_enabled) = self
             .store
             .read(|db| {
-                let policy = retention(db)?;
+                let policy = db.conversation_retention()?;
                 let cutoff = cutoff(&policy);
                 let reserve =
                     cutoff.is_some() && policy.native_reserve_gi_b.unwrap_or_default() > 0;

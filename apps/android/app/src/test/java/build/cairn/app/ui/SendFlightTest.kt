@@ -56,13 +56,7 @@ class SendFlightTest {
         assertNull(flights.launchOf("message:sent", duration))
     }
 
-    @Test
-    fun aSentRowFliesFromTheComposerInsteadOfArriving() {
-        compose.mainClock.autoAdvance = false
-        val arrivals = arriving()
-        val flights = SendFlights(::clock).apply { composerTop = 600f }
-        flights.launch("sent")
-
+    private fun mountSentRow(arrivals: RowArrivals, flights: SendFlights) {
         compose.setContent {
             Box(
                 Modifier.arrivalOrFlight("message:sent", arrivals, flights)
@@ -71,6 +65,16 @@ class SendFlightTest {
             )
         }
         compose.mainClock.advanceTimeByFrame()
+    }
+
+    @Test
+    fun aSentRowFliesFromTheComposerInsteadOfArriving() {
+        compose.mainClock.autoAdvance = false
+        val arrivals = arriving()
+        val flights = SendFlights(::clock).apply { composerTop = 600f }
+        flights.launch("sent")
+
+        mountSentRow(arrivals, flights)
         val flying = top()
         // An arrival would only rise 10 dp: the row leaves from the composer, far below.
         assertTrue("a sent row starts near the composer: $flying", flying > 300.dp)
@@ -93,14 +97,7 @@ class SendFlightTest {
         val arrivals = RowArrivals(clock = ::clock)
         arrivals.update(listOf("message:sent"), still = false)
 
-        compose.setContent {
-            Box(
-                Modifier.arrivalOrFlight("message:sent", arrivals, flights)
-                    .size(40.dp)
-                    .testTag("row")
-            )
-        }
-        compose.mainClock.advanceTimeByFrame()
+        mountSentRow(arrivals, flights)
         assertEquals(0.dp, top())
     }
 
@@ -118,14 +115,7 @@ class SendFlightTest {
             val flights = SendFlights(::clock).apply { composerTop = 600f }
             flights.launch("sent")
 
-            compose.setContent {
-                Box(
-                    Modifier.arrivalOrFlight("message:sent", arrivals, flights)
-                        .size(40.dp)
-                        .testTag("row")
-                )
-            }
-            compose.mainClock.advanceTimeByFrame()
+            mountSentRow(arrivals, flights)
             assertEquals(0.dp, top())
         } finally {
             Settings.Global.putFloat(

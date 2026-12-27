@@ -25,7 +25,7 @@ export function displayPluginValue(value: unknown) {
 }
 
 /** An agent absent from the list was removed only when the list is `known`. */
-export function agentDisplayNames(connection: PluginConnection, agents: Agent[], known: boolean) {
+export function agentDisplayNames(connection: Pick<PluginConnection, 'agentIds'>, agents: Agent[], known: boolean) {
   const names = (connection.agentIds ?? []).map(agent => agents.find(item => item.id === agent)?.name)
   if (!known && names.includes(undefined))
     return [`${names.length}, not known by name yet`]

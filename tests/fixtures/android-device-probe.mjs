@@ -136,7 +136,7 @@ async function main() {
     tap(node)
   }
 
-  assert.match(await waitForScreen(xml => /Device test passed/i.test(xml)), /Device test passed/i)
+  await waitForScreen(xml => /Device test passed/i.test(xml))
   fs.writeFileSync('device.png', execFileSync('adb', ['-s', 'emulator-5580', 'exec-out', 'screencap', '-p'], { env, timeout: 30000 }))
   fs.writeFileSync(saved, JSON.stringify({ boot, sdkMtime: fs.statSync(path.join(env.ANDROID_HOME, 'cmdline-tools/latest/bin/sdkmanager')).mtimeMs }))
   process.stdout.write('probe.capture\n')

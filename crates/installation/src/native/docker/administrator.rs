@@ -196,6 +196,15 @@ async fn disable_restarts(store: &Path, group: &str) -> Result<()> {
     Ok(())
 }
 
+async fn ping(client: &reqwest::Client, timeout: Duration) -> bool {
+    client
+        .get("http://localhost/_ping")
+        .timeout(timeout)
+        .send()
+        .await
+        .is_ok_and(|response| response.status().is_success())
+}
+
 pub async fn ensure(stop: tokio_util::sync::CancellationToken) -> Result<()> {
     if unsafe { libc::geteuid() } != 0 {
         return Err(Error::forbidden(
@@ -217,13 +226,7 @@ pub async fn ensure(stop: tokio_util::sync::CancellationToken) -> Result<()> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     let _lock = loop {
         let client = crate::native::controller_client(Path::new(super::SOCKET))?;
-        if client
-            .get("http://localhost/_ping")
-            .timeout(Duration::from_secs(1))
-            .send()
-            .await
-            .is_ok_and(|response| response.status().is_success())
-        {
+        if ping(&client, Duration::from_secs(1)).await {
             return Ok(());
         }
         match crate::file_lock::exclusive(
@@ -237,13 +240,7 @@ pub async fn ensure(stop: tokio_util::sync::CancellationToken) -> Result<()> {
         }
     };
     let client = crate::native::controller_client(Path::new(super::SOCKET))?;
-    if client
-        .get("http://localhost/_ping")
-        .timeout(Duration::from_secs(2))
-        .send()
-        .await
-        .is_ok_and(|response| response.status().is_success())
-    {
+    if ping(&client, Duration::from_secs(2)).await {
         return Ok(());
     }
     // A failed launch is not retried in the same attempt: two daemons must never
@@ -319,13 +316,7 @@ pub async fn ensure(stop: tokio_util::sync::CancellationToken) -> Result<()> {
                 "Managed Docker exited ({status}); see /tmp/cairn-dockerd.log."
             )));
         }
-        if client
-            .get("http://localhost/_ping")
-            .timeout(Duration::from_secs(1))
-            .send()
-            .await
-            .is_ok_and(|response| response.status().is_success())
-        {
+        if ping(&client, Duration::from_secs(1)).await {
             break;
         }
         if tokio::time::Instant::now() >= deadline {
@@ -364,10 +355,11 @@ pub async fn ready() -> Result<String> {
     let client = crate::native::controller_client(Path::new(super::SOCKET))?;
     tokio::time::timeout(Duration::from_secs(35), async {
         loop {
-            let network_ready = tokio::fs::try_exists(Path::new(super::RUNTIME).join("network.ready")).await.unwrap_or(false);
-            if network_ready {
-                let response = client.get("http://localhost/_ping").timeout(Duration::from_secs(1)).send().await;
-                if response.is_ok_and(|response| response.status().is_success()) { return; }
+            let network_ready = tokio::fs::try_exists(Path::new(super::RUNTIME).join("network.ready"))
+                .await
+                .unwrap_or(false);
+            if network_ready && ping(&client, Duration::from_secs(1)).await {
+                return;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }

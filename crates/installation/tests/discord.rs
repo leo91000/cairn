@@ -213,9 +213,7 @@ async fn rest_with_gateway() -> (String, tokio::task::JoinHandle<()>, GatewayBot
                 }
             }),
         );
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let origin = format!("http://{}", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (origin, server) = common::serve_locally(app).await;
     (origin, server, gateway)
 }
 
@@ -248,6 +246,19 @@ async fn save_for_plugin(
         None,
     )
     .await
+}
+
+async fn default_connection(s: &Service, agent: &Value) -> Connection {
+    let saved = save(s, agent, json!({ "guildId": "100", "channelId": "200" }))
+        .await
+        .unwrap();
+    serde_json::from_value(saved).unwrap()
+}
+
+async fn gateway_listener(s: &Service) -> TcpListener {
+    let (listener, address) = common::bind().await;
+    s.plugins.route_sockets_to(Some(format!("ws://{address}")));
+    listener
 }
 
 #[tokio::test]
@@ -400,6 +411,17 @@ async fn send(
         .unwrap();
 }
 
+async fn send_hello(socket: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>) {
+    send(
+        socket,
+        json!({
+            "op": 10,
+            "d": { "heartbeat_interval": REQUESTED_HEARTBEAT_INTERVAL_MS },
+        }),
+    )
+    .await;
+}
+
 async fn receive(socket: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>) -> Value {
     loop {
         match socket.next().await.unwrap().unwrap() {
@@ -450,8 +472,7 @@ async fn acknowledge_heartbeat(
 
 #[tokio::test]
 async fn gateway_expectations_acknowledge_heartbeats_until_the_dispatch_sequence() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
+    let (listener, address) = common::bind().await;
     let upstream = async {
         let (stream, _) = listener.accept().await.unwrap();
         let mut socket = accept_async(stream).await.unwrap();
@@ -480,8 +501,7 @@ async fn gateway_expectations_acknowledge_heartbeats_until_the_dispatch_sequence
 
 #[tokio::test]
 async fn gateway_expectations_acknowledge_heartbeats_before_authentication() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
+    let (listener, address) = common::bind().await;
     let upstream = async {
         let (stream, _) = listener.accept().await.unwrap();
         let mut socket = accept_async(stream).await.unwrap();
@@ -546,28 +566,15 @@ fn mention(sequence: u64) -> Value {
 #[tokio::test]
 async fn gateway_identifies_heartbeats_admits_mentions_and_resumes_in_luau() {
     let (_root, s, agent) = service().await;
-    let saved = save(&s, &agent, json!({ "guildId": "100", "channelId": "200" }))
-        .await
-        .unwrap();
-    let connection: Connection = serde_json::from_value(saved).unwrap();
+    let connection = default_connection(&s, &agent).await;
     let (origin, server, gateway) = rest_with_gateway().await;
     s.plugins.route_http_to(Some(origin));
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    s.plugins
-        .route_sockets_to(Some(format!("ws://{}", listener.local_addr().unwrap())));
+    let listener = gateway_listener(&s).await;
     let upstream = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
         let mut socket = accept_async(stream).await.unwrap();
-        send(
-            &mut socket,
-            json!({
-                "op": 10,
-                "d": { "heartbeat_interval": REQUESTED_HEARTBEAT_INTERVAL_MS },
-            }),
-        )
-        .await;
+        send_hello(&mut socket).await;
         let identify = receive_op(&mut socket, 2).await;
-        assert_eq!(identify["op"], 2);
         // Guilds, guild messages and reactions; no privileged intent by default.
         assert_eq!(identify["d"]["intents"], 1 + 512 + 1024);
         // The host put the token where the script wrote {{secret}}.
@@ -592,16 +599,8 @@ async fn gateway_identifies_heartbeats_admits_mentions_and_resumes_in_luau() {
         // Reconnect requested: the script resumes the same session.
         let (stream, _) = listener.accept().await.unwrap();
         let mut socket = accept_async(stream).await.unwrap();
-        send(
-            &mut socket,
-            json!({
-                "op": 10,
-                "d": { "heartbeat_interval": REQUESTED_HEARTBEAT_INTERVAL_MS },
-            }),
-        )
-        .await;
+        send_hello(&mut socket).await;
         let resume = receive_op(&mut socket, 6).await;
-        assert_eq!(resume["op"], 6);
         assert_eq!(
             resume["d"],
             json!({ "token": "synthetic_discord_token", "session_id": "synthetic_session", "seq": 3 })
@@ -656,23 +655,10 @@ async fn gateway_identifies_heartbeats_admits_mentions_and_resumes_in_luau() {
 #[tokio::test]
 async fn sockets_reach_only_declared_hosts_from_the_transport_worker() {
     let (_root, s, agent) = service().await;
-    let saved = save(&s, &agent, json!({ "guildId": "100", "channelId": "200" }))
-        .await
-        .unwrap();
-    let connection: Connection = serde_json::from_value(saved).unwrap();
+    let connection = default_connection(&s, &agent).await;
     let (origin, server, _) = rest_with_gateway().await;
     s.plugins.route_http_to(Some(origin));
-    let package = registry::active(&s, "discord").await.unwrap();
-    let mut session = s
-        .plugins
-        .host
-        .start(
-            &PathBuf::from(env!("CARGO_BIN_EXE_cairn")),
-            &package.manifest,
-            &package.source,
-        )
-        .await
-        .unwrap();
+    let (package, mut session) = common::start_plugin_session(&s, "discord").await;
     let (link, mut commands) = socket::Link::channel();
     for event in [
         json!({ "type": "start", "settings": connection.settings }),
@@ -792,7 +778,9 @@ fn sent(commands: &[socket::Command]) -> Vec<Value> {
     commands
         .iter()
         .filter_map(|command| match command {
-            socket::Command::Send(message) => serde_json::from_str(&message.text).ok(),
+            socket::Command::Send(message) => Some(
+                serde_json::from_str(&message.text).expect("Discord gateway sends must be JSON"),
+            ),
             _ => None,
         })
         .collect()
@@ -818,26 +806,13 @@ fn closes(commands: &[socket::Command]) -> Vec<u16> {
 #[tokio::test]
 async fn unused_session_budget_connects_and_identifies() {
     let (_root, s, agent) = service().await;
-    let saved = save(&s, &agent, json!({ "guildId": "100", "channelId": "200" }))
-        .await
-        .unwrap();
-    let connection: Connection = serde_json::from_value(saved).unwrap();
+    let connection = default_connection(&s, &agent).await;
     let (origin, server, gateway) = rest_with_gateway().await;
 
     // A bot that has never identified has its full budget and no reset countdown.
     gateway.remaining(1000, 0);
     s.plugins.route_http_to(Some(origin));
-    let package = registry::active(&s, "discord").await.unwrap();
-    let mut session = s
-        .plugins
-        .host
-        .start(
-            &PathBuf::from(env!("CARGO_BIN_EXE_cairn")),
-            &package.manifest,
-            &package.source,
-        )
-        .await
-        .unwrap();
+    let (_, mut session) = common::start_plugin_session(&s, "discord").await;
     let (link, mut commands) = socket::Link::channel();
     let mut on = async |event: Value| {
         handle(&s, &connection, &mut session, &link, &mut commands, event).await
@@ -892,23 +867,10 @@ async fn unused_session_budget_connects_and_identifies() {
 #[tokio::test]
 async fn gateway_lifecycle_matches_discord_and_discord_js() {
     let (_root, s, agent) = service().await;
-    let saved = save(&s, &agent, json!({ "guildId": "100", "channelId": "200" }))
-        .await
-        .unwrap();
-    let connection: Connection = serde_json::from_value(saved).unwrap();
+    let connection = default_connection(&s, &agent).await;
     let (origin, server, gateway) = rest_with_gateway().await;
     s.plugins.route_http_to(Some(origin));
-    let package = registry::active(&s, "discord").await.unwrap();
-    let mut session = s
-        .plugins
-        .host
-        .start(
-            &PathBuf::from(env!("CARGO_BIN_EXE_cairn")),
-            &package.manifest,
-            &package.source,
-        )
-        .await
-        .unwrap();
+    let (_, mut session) = common::start_plugin_session(&s, "discord").await;
     let (link, mut commands) = socket::Link::channel();
     let mut on = async |event: Value| {
         handle(&s, &connection, &mut session, &link, &mut commands, event).await
@@ -1073,9 +1035,7 @@ async fn oversized_gateway_payloads_keep_threads_without_blocking_on_rest() {
     let connection: Connection = serde_json::from_value(saved).unwrap();
     let (origin, server, gateway) = rest_with_gateway().await;
     s.plugins.route_http_to(Some(origin));
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    s.plugins
-        .route_sockets_to(Some(format!("ws://{}", listener.local_addr().unwrap())));
+    let listener = gateway_listener(&s).await;
     let (phase, current_phase) = tokio::sync::watch::channel("preparing_large_frame");
     let mut upstream = tokio::spawn(async move {
         // Construct and serialize the large frame before Hello starts heartbeat
@@ -1096,16 +1056,9 @@ async fn oversized_gateway_payloads_keep_threads_without_blocking_on_rest() {
         stream.set_nodelay(true).unwrap();
         let mut socket = accept_async(stream).await.unwrap();
         phase.send_replace("sending_hello");
-        send(
-            &mut socket,
-            json!({
-                "op": 10,
-                "d": { "heartbeat_interval": REQUESTED_HEARTBEAT_INTERVAL_MS },
-            }),
-        )
-        .await;
+        send_hello(&mut socket).await;
         phase.send_replace("awaiting_identify");
-        assert_eq!(receive_op(&mut socket, 2).await["op"], 2);
+        receive_op(&mut socket, 2).await;
         phase.send_replace("sending_ready");
         send(
             &mut socket,
@@ -1198,18 +1151,8 @@ async fn oversized_gateway_payloads_keep_threads_without_blocking_on_rest() {
 async fn same_credential_reserves_the_last_session_start_across_instances() {
     use cairn_installation::plugins::capabilities::{self, Context};
     let (_root, s, agent) = service().await;
-    let first: Connection = serde_json::from_value(
-        save(&s, &agent, json!({ "guildId": "100", "channelId": "200" }))
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    let second: Connection = serde_json::from_value(
-        save(&s, &agent, json!({ "guildId": "100", "channelId": "200" }))
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let first = default_connection(&s, &agent).await;
+    let second = default_connection(&s, &agent).await;
     let package = registry::active(&s, "discord").await.unwrap();
     let (link, mut commands) = socket::Link::channel();
     let context = |connection| Context {
@@ -1253,22 +1196,13 @@ async fn same_credential_reserves_the_last_session_start_across_instances() {
 #[tokio::test]
 async fn waiting_for_identify_keeps_heartbeats_and_the_worker_alive() {
     let (_root, s, agent) = service().await;
-    let mut connections = Vec::new();
-    for _ in 0..2 {
-        connections.push(
-            serde_json::from_value::<Connection>(
-                save(&s, &agent, json!({ "guildId": "100", "channelId": "200" }))
-                    .await
-                    .unwrap(),
-            )
-            .unwrap(),
-        );
-    }
+    let connections = [
+        default_connection(&s, &agent).await,
+        default_connection(&s, &agent).await,
+    ];
     let (origin, server, _) = rest_with_gateway().await;
     s.plugins.route_http_to(Some(origin));
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    s.plugins
-        .route_sockets_to(Some(format!("ws://{}", listener.local_addr().unwrap())));
+    let listener = gateway_listener(&s).await;
     let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
     let upstream = tokio::spawn(async move {
         let mut clients = tokio::task::JoinSet::new();
@@ -1328,7 +1262,12 @@ async fn waiting_for_identify_keeps_heartbeats_and_the_worker_alive() {
     while let Some(result) = workers.join_next().await {
         result.unwrap().unwrap();
     }
-    upstream.await.unwrap();
+    if evidence.is_err() {
+        // A missing connection leaves the mock waiting on its second accept.
+        upstream.abort();
+    } else {
+        upstream.await.unwrap();
+    }
     server.abort();
     evidence.unwrap();
 }
@@ -1336,74 +1275,30 @@ async fn waiting_for_identify_keeps_heartbeats_and_the_worker_alive() {
 #[tokio::test]
 async fn expired_session_budget_is_refetched_before_identifying() {
     let (_root, s, agent) = service().await;
-    let connection: Connection = serde_json::from_value(
-        save(&s, &agent, json!({ "guildId": "100", "channelId": "200" }))
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let connection = default_connection(&s, &agent).await;
     let (origin, server, gateway) = rest_with_gateway().await;
     gateway.remaining(1, 100);
     s.plugins.route_http_to(Some(origin));
-    let package = registry::active(&s, "discord").await.unwrap();
-    let mut session = s
-        .plugins
-        .host
-        .start(
-            &PathBuf::from(env!("CARGO_BIN_EXE_cairn")),
-            &package.manifest,
-            &package.source,
-        )
-        .await
-        .unwrap();
+    let (_, mut session) = common::start_plugin_session(&s, "discord").await;
     let (link, mut commands) = socket::Link::channel();
-    handle(
-        &s,
-        &connection,
-        &mut session,
-        &link,
-        &mut commands,
-        json!({ "type": "start", "settings": connection.settings }),
-    )
-    .await;
-    handle(
-        &s,
-        &connection,
-        &mut session,
-        &link,
-        &mut commands,
-        json!({ "type": "tick", "name": "connect" }),
-    )
-    .await;
+    let mut on = async |event: Value| {
+        handle(&s, &connection, &mut session, &link, &mut commands, event).await
+    };
+    on(json!({ "type": "start", "settings": connection.settings })).await;
+    on(json!({ "type": "tick", "name": "connect" })).await;
     // Dialing or Hello arrives after the observation's old reset boundary.
     tokio::time::sleep(Duration::from_millis(150)).await;
     gateway.remaining(999, 60000);
     let hello = frame(&json!({ "op": 10, "d": { "heartbeat_interval": 41250 } }));
-    let issued = handle(
-        &s,
-        &connection,
-        &mut session,
-        &link,
-        &mut commands,
-        hello.clone(),
-    )
-    .await;
+    let issued = on(hello.clone()).await;
     assert!(
         sent(&issued).is_empty(),
         "the expired observation must never reserve a send"
     );
     assert_eq!(closes(&issued), [4000]);
     assert_eq!(timer(&issued, "connect"), Some((Duration::ZERO, None)));
-    handle(
-        &s,
-        &connection,
-        &mut session,
-        &link,
-        &mut commands,
-        json!({ "type": "tick", "name": "connect" }),
-    )
-    .await;
-    let issued = handle(&s, &connection, &mut session, &link, &mut commands, hello).await;
+    on(json!({ "type": "tick", "name": "connect" })).await;
+    let issued = on(hello).await;
     assert_eq!(sent(&issued)[0]["op"], 2);
     assert_eq!(gateway.calls(), 2);
     session.stop().await;
@@ -1413,12 +1308,7 @@ async fn expired_session_budget_is_refetched_before_identifying() {
 #[tokio::test]
 async fn every_named_socket_send_delivers_its_completion() {
     let (_root, s, agent) = service().await;
-    let connection: Connection = serde_json::from_value(
-        save(&s, &agent, json!({ "guildId": "100", "channelId": "200" }))
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let connection = default_connection(&s, &agent).await;
     let mut package = registry::active(&s, "discord").await.unwrap();
     package.source.main = r#"
         return { socket = function(event)
@@ -1433,9 +1323,7 @@ async fn every_named_socket_send_delivers_its_completion() {
         end }
     "#
     .into();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    s.plugins
-        .route_sockets_to(Some(format!("ws://{}", listener.local_addr().unwrap())));
+    let listener = gateway_listener(&s).await;
     let upstream = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
         let mut socket = accept_async(stream).await.unwrap();
@@ -1462,12 +1350,7 @@ async fn every_named_socket_send_delivers_its_completion() {
 #[tokio::test]
 async fn continuous_named_send_completions_do_not_starve_reads_or_cancellation() {
     let (_root, s, agent) = service().await;
-    let connection: Connection = serde_json::from_value(
-        save(&s, &agent, json!({ "guildId": "100", "channelId": "200" }))
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let connection = default_connection(&s, &agent).await;
     let mut package = registry::active(&s, "discord").await.unwrap();
     package.source.main = r#"
         return { socket = function(event)
@@ -1481,9 +1364,7 @@ async fn continuous_named_send_completions_do_not_starve_reads_or_cancellation()
         end }
     "#
     .into();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    s.plugins
-        .route_sockets_to(Some(format!("ws://{}", listener.local_addr().unwrap())));
+    let listener = gateway_listener(&s).await;
     let (started, active) = tokio::sync::oneshot::channel();
     let upstream = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
@@ -1717,21 +1598,7 @@ async fn server_activity_becomes_hooks_rules_listen_to() {
     let (origin, server, gateway) = rest_with_gateway().await;
     s.plugins.route_http_to(Some(origin));
     // Resources name the server, its channels and threads, checked against Discord.
-    let resolve = |resource_type: &str, id: &str| {
-        let input = serde_json::from_value(json!({
-            "pluginId": connection.plugin_id,
-            "instanceId": connection.id,
-            "resourceType": resource_type,
-            "id": id,
-        }))
-        .unwrap();
-        let s = s.clone();
-        async move {
-            cairn_installation::plugins::resources::resolve(&s, input, None)
-                .await
-                .map(|resolved| serde_json::to_value(resolved).unwrap())
-        }
-    };
+    let resolve = common::resource_resolver(&s, &connection.plugin_id, &connection.id);
     let thread = resolve("thread", "700").await.unwrap();
     assert_eq!(thread["resource"]["name"], "Question");
     assert_eq!(thread["ancestors"][0]["name"], "#support");
@@ -1744,9 +1611,7 @@ async fn server_activity_becomes_hooks_rules_listen_to() {
         resolve("channel", "900").await.is_err(),
         "another server's channel"
     );
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    s.plugins
-        .route_sockets_to(Some(format!("ws://{}", listener.local_addr().unwrap())));
+    let listener = gateway_listener(&s).await;
     // Discord writes edit times as UTC with microseconds.
     let edited_at = chrono::Utc::now()
         .format("%Y-%m-%dT%H:%M:%S%.6f+00:00")
@@ -1755,14 +1620,7 @@ async fn server_activity_becomes_hooks_rules_listen_to() {
     let upstream = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
         let mut socket = accept_async(stream).await.unwrap();
-        send(
-            &mut socket,
-            json!({
-                "op": 10,
-                "d": { "heartbeat_interval": REQUESTED_HEARTBEAT_INTERVAL_MS },
-            }),
-        )
-        .await;
+        send_hello(&mut socket).await;
         let identify = receive_op(&mut socket, 2).await;
         // Members joining and leaving add Server Members, a privileged intent.
         assert_eq!(identify["d"]["intents"], 1 + 2 + 512 + 1024);
@@ -1974,13 +1832,7 @@ async fn server_activity_becomes_hooks_rules_listen_to() {
     assert_eq!(result.unwrap_err().status, 403);
 
     let queued = common::queued_hooks(&s.store, &connection.id).await;
-    let hook = |id: &str| {
-        queued
-            .iter()
-            .find(|event| event["id"] == id)
-            .unwrap_or_else(|| panic!("{id} in {queued:?}"))
-            .clone()
-    };
+    let hook = |id: &str| common::queued_hook(&queued, id);
     assert_eq!(queued.len(), 15, "{queued:?}");
     assert!(
         queued

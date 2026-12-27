@@ -692,6 +692,23 @@ mod tests {
         upstream.abort();
     }
 
+    async fn start_refresh(
+        s: &Arc<Service>,
+        id: &str,
+        bearer: &str,
+        expected: Option<Identity>,
+        timeout: Duration,
+    ) -> Identity {
+        let access = Access::for_grant(s, id, bearer).await.unwrap();
+        let identity = match expected {
+            Some(identity) => identity,
+            None => access.lookup(s).await.unwrap().identity,
+        };
+        let (previous, _) = s.mcps.gateway_catalogs.get(id, identity).unwrap();
+        refresh_in_background(s.clone(), access, identity, previous, timeout);
+        identity
+    }
+
     async fn wait_for_refresh_release(catalogs: &Catalogs, id: &str) {
         tokio::time::timeout(Duration::from_secs(3), async {
             while catalogs.refreshing.lock().unwrap().contains(id) {
@@ -995,16 +1012,7 @@ mod tests {
         close_release.notify_one();
         wait_for_refresh_release(&s.mcps.gateway_catalogs, id).await;
 
-        let access = Access::for_grant(&s, id, bearer).await.unwrap();
-        let identity = access.lookup(&s).await.unwrap().identity;
-        let (previous, _) = s.mcps.gateway_catalogs.get(id, identity).unwrap();
-        refresh_in_background(
-            s.clone(),
-            access,
-            identity,
-            previous,
-            Duration::from_secs(1),
-        );
+        start_refresh(&s, id, bearer, None, Duration::from_secs(1)).await;
         tokio::time::timeout(Duration::from_secs(3), entered.notified())
             .await
             .unwrap();
@@ -1019,16 +1027,7 @@ mod tests {
         release.notify_one();
         wait_for_refresh_release(&s.mcps.gateway_catalogs, id).await;
 
-        let access = Access::for_grant(&s, id, bearer).await.unwrap();
-        let identity = access.lookup(&s).await.unwrap().identity;
-        let (previous, _) = s.mcps.gateway_catalogs.get(id, identity).unwrap();
-        refresh_in_background(
-            s.clone(),
-            access,
-            identity,
-            previous,
-            Duration::from_secs(3),
-        );
+        let identity = start_refresh(&s, id, bearer, None, Duration::from_secs(3)).await;
         tokio::time::timeout(Duration::from_secs(3), close_entered.notified())
             .await
             .expect("an oversize initialize body must still close the session from its headers");
@@ -1036,15 +1035,7 @@ mod tests {
         close_release.notify_one();
         wait_for_refresh_release(&s.mcps.gateway_catalogs, id).await;
 
-        let access = Access::for_grant(&s, id, bearer).await.unwrap();
-        let (previous, _) = s.mcps.gateway_catalogs.get(id, identity).unwrap();
-        refresh_in_background(
-            s.clone(),
-            access,
-            identity,
-            previous,
-            Duration::from_secs(3),
-        );
+        start_refresh(&s, id, bearer, Some(identity), Duration::from_secs(3)).await;
         tokio::time::timeout(Duration::from_secs(3), close_entered.notified())
             .await
             .expect("the denied initialization must close its legacy session");
@@ -1084,15 +1075,7 @@ mod tests {
             "fixture"
         );
 
-        let access = Access::for_grant(&s, id, bearer).await.unwrap();
-        let (previous, _) = s.mcps.gateway_catalogs.get(id, identity).unwrap();
-        refresh_in_background(
-            s.clone(),
-            access,
-            identity,
-            previous,
-            Duration::from_secs(3),
-        );
+        start_refresh(&s, id, bearer, Some(identity), Duration::from_secs(3)).await;
         tokio::time::timeout(Duration::from_secs(3), revoked_entered.notified())
             .await
             .unwrap();
@@ -1114,15 +1097,7 @@ mod tests {
         assert!(s.mcps.gateway_catalogs.get(id, identity).is_none());
 
         list(&s, id, bearer).await.unwrap();
-        let access = Access::for_grant(&s, id, bearer).await.unwrap();
-        let (previous, _) = s.mcps.gateway_catalogs.get(id, identity).unwrap();
-        refresh_in_background(
-            s.clone(),
-            access,
-            identity,
-            previous,
-            Duration::from_secs(3),
-        );
+        start_refresh(&s, id, bearer, Some(identity), Duration::from_secs(3)).await;
         wait_for_refresh_release(&s.mcps.gateway_catalogs, id).await;
         assert!(s.mcps.gateway_catalogs.get(id, identity).is_none());
         list(&s, id, bearer).await.unwrap();

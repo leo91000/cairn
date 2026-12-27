@@ -46,6 +46,11 @@ pub fn codex_message(text: &str) -> Value {
 
 /// A model Codex lists, ranked by its catalog: one whose shell runs through `exec`.
 pub fn codex_model(binary: &str, home: &Path) -> String {
+    codex_model_at_rank(binary, home, 0)
+}
+
+/// Selects a listed model by zero-based rank, falling back to the first.
+pub fn codex_model_at_rank(binary: &str, home: &Path, rank: usize) -> String {
     let output = std::process::Command::new(binary)
         .args(["debug", "models"])
         .env("CODEX_HOME", home)
@@ -59,7 +64,10 @@ pub fn codex_model(binary: &str, home: &Path) -> String {
         .filter(|model| model["visibility"] == "list")
         .collect::<Vec<_>>();
     listed.sort_by_key(|model| model["priority"].as_i64());
-    listed.first().expect("Codex lists no model")["slug"]
+    listed
+        .get(rank)
+        .or_else(|| listed.first())
+        .expect("Codex lists no model")["slug"]
         .as_str()
         .unwrap()
         .to_owned()

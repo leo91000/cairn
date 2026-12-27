@@ -4,7 +4,10 @@
 use cairn_installation::{
     config::{id, now},
     error::Result,
-    nodes::attempts::Attempt,
+    nodes::{attempts::Attempt, placement},
+    run_status::RunStatus,
+    runs::RunChanges,
+    service::Service,
     store::{Db, Store, merge},
 };
 use serde_json::{Value, json};
@@ -74,4 +77,57 @@ impl StoreAttemptFixture for Store {
     async fn attempts_fixture(&self) -> Result<Vec<Value>> {
         self.read(|db| db.attempts_fixture()).await
     }
+}
+
+pub enum AdmissionStatus {
+    KeepRunning,
+    RestorePrevious,
+}
+
+pub async fn publish_admission_fixture(
+    service: &Service,
+    run: &str,
+    attempt: &str,
+    status: AdmissionStatus,
+) {
+    placement::materialize(service, attempt).await.unwrap();
+    let (run, attempt) = (run.to_owned(), attempt.to_owned());
+    service
+        .store
+        .transaction(move |db| {
+            let current = db.run(&run)?.unwrap();
+            let held = db.attempt(&attempt)?.unwrap();
+            let mut checkpoint = db.checkpoint_boundary(&run)?.unwrap_or_else(|| json!({}));
+            checkpoint["runnerId"] = attempt.clone().into();
+            checkpoint["nodeId"] = held.node_id.into();
+            db.save_checkpoint_boundary(&run, &checkpoint)?;
+
+            db.change_run(
+                &run,
+                RunChanges {
+                    status: Some(RunStatus::Running),
+                    cancel_requested_at: Some(None),
+                    ..Default::default()
+                },
+            )?;
+            placement::publish_admission(
+                db,
+                &run,
+                &attempt,
+                &current["environmentAdmissionRevision"],
+            )?;
+
+            if let AdmissionStatus::RestorePrevious = status {
+                db.change_run(
+                    &run,
+                    RunChanges {
+                        status: RunStatus::of(&current),
+                        ..Default::default()
+                    },
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
 }

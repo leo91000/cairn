@@ -41,12 +41,16 @@ elif args[0]=='stop':
 '''
 
 
+def load_host():
+    spec = importlib.util.spec_from_file_location('node_supervisor', SOURCE)
+    host = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(host)
+    return host
+
+
 class Supervisor(unittest.TestCase):
     def test_ready_pool_options_survive_launch(self):
-        spec = importlib.util.spec_from_file_location('node_supervisor', SOURCE)
-        host = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(host)
-        self.assertEqual(host.vm_arguments({}), [])
+        host = load_host()
         self.assertEqual(host.vm_arguments({'readyVmPool': False}), ['-e', 'CAIRN_READY_VM_POOL=false'])
         config = {}
         self.assertEqual(host.vm_arguments(config), [])
@@ -67,9 +71,7 @@ class Supervisor(unittest.TestCase):
         self.assertEqual(host.vm_arguments(config), ['-e', 'CAIRN_READY_VM_POOL_SIZE=4'])
 
     def test_invalid_pool_configuration_never_removes_the_running_node(self):
-        spec = importlib.util.spec_from_file_location('node_supervisor', SOURCE)
-        host = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(host)
+        host = load_host()
         for config in [{'readyVmPoolSize': value} for value in [0, 5, True, '4', 1.5]]:
             with self.subTest(config=config), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
@@ -80,9 +82,7 @@ class Supervisor(unittest.TestCase):
                 remove.assert_not_called()
 
     def test_vm_io_preflight_requires_io_uring(self):
-        spec = importlib.util.spec_from_file_location('node_supervisor', SOURCE)
-        host = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(host)
+        host = load_host()
         with patch.object(host, 'command') as command, patch.object(Path, 'read_text', return_value='0'):
             host.require_vm_io()
         command.assert_not_called()
@@ -91,9 +91,7 @@ class Supervisor(unittest.TestCase):
                 host.require_vm_io()
 
     def test_vm_io_preflight_does_not_remove_a_running_node(self):
-        spec = importlib.util.spec_from_file_location('node_supervisor', SOURCE)
-        host = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(host)
+        host = load_host()
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             (root / 'config.json').write_text(json.dumps({}))
@@ -103,14 +101,12 @@ class Supervisor(unittest.TestCase):
             remove.assert_not_called()
 
     def test_health_checks_accept_idle_on_demand_nodes(self):
-        spec = importlib.util.spec_from_file_location('node_supervisor', SOURCE)
-        host = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(host)
+        host = load_host()
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             (root / 'data/node').mkdir(parents=True)
             (root / 'data/node/identity.json').write_text(json.dumps({'nodeId': 'fixture-node'}))
-            with patch.object(host, 'ROOT', root), patch.object(host, 'remove'), patch.object(host, 'command') as command:
+            with patch.object(host, 'ROOT', root), patch.object(host, 'remove'), patch.object(host, 'require_vm_io'), patch.object(host, 'command') as command:
                 host.launch(NEW)
             launch = command.call_args_list[0].args[0]
             probe = command.call_args_list[1].args[0][3:]

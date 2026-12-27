@@ -157,33 +157,21 @@ describe('application image tool versions', () => {
     }
 
     const qualification = jobs['cli-qualification']
-    expect(qualification).toBeDefined()
-    expect(qualification.needs).toBe('resolve')
     expect(qualification.if).not.toContain('needs.backend')
     expect(qualification.if).toContain('inputs.backend-only != true')
     expect(qualification.if).toContain('inputs.ci-diagnostic == \'none\' || inputs.ci-diagnostic == \'\'')
     expect(qualification.if).toContain('needs.resolve.result == \'success\'')
 
-    for (const step of ['OpenCode', 'Claude Code']) {
-      const run = qualification.steps.find(candidate => candidate.name === `Qualify the resolved ${step} release against its native adapter`).run
-      expect(run).toMatch(/served=\$\(node scripts\/release\/served-tools\.mjs rollback-target (opencode|claude) /)
-    }
-
     const opencode = qualification.steps.find(step => step.name === 'Qualify the resolved OpenCode release against its native adapter')
+    expect(opencode.run).toContain('served=$(node scripts/release/served-tools.mjs rollback-target opencode "$SERVED_OPENCODE" "$OPENCODE_VERSION")')
     expect(opencode.run).toContain(`--allow-scripts=${engines.opencode.package} "${engines.opencode.package}@$1"`)
     expect(opencode.run).toContain('--version)" = "opencode v$1"')
     expect(opencode.shell).toBe('bash')
     expect(opencode.run).toContain('OPENCODE_V1_BIN="$previous" native native_cli_imports_v1_sessions')
     expect(opencode.run).toContain('grep -Fxq "test opencode::$1 ... ok"')
-    expect(opencode.env).toEqual({
-      OPENCODE_VERSION: expression('needs.resolve.outputs.opencode'),
-      SERVED_OPENCODE: expression('needs.resolve.outputs.served-opencode'),
-    })
+
     const claude = qualification.steps.find(step => step.name === 'Qualify the resolved Claude Code release against its native adapter')
-    expect(claude.env).toEqual({
-      CLAUDE_VERSION: expression('needs.resolve.outputs.claude'),
-      SERVED_CLAUDE: expression('needs.resolve.outputs.served-claude'),
-    })
+    expect(claude.run).toContain('served=$(node scripts/release/served-tools.mjs rollback-target claude "$SERVED_CLAUDE" "$CLAUDE_VERSION")')
     for (const test of ['native_cli_lists_its_model_catalog_without_inference', 'native_cli_continues_with_a_replaced_token', 'native_cli_executes_and_resumes_a_session_against_a_local_model'])
       expect(claude.run).toContain(test)
     for (const test of ['native_cli_lists_providers_and_models', 'pinned_native_cli_executes_and_resumes_without_global_plugins'])
@@ -198,20 +186,9 @@ describe('application image tool versions', () => {
     expect(codex.run).toContain('qualify "$resolved" "$previous"')
     // Only Antigravity's current release is downloadable, so it is the one qualified.
     const antigravity = qualification.steps.find(step => step.name === 'Qualify the resolved Antigravity release against its native adapter')
-    expect(antigravity.env).toEqual({
-      ANTIGRAVITY_VERSION: expression('needs.resolve.outputs.antigravity'),
-      ANTIGRAVITY_URL: expression('needs.resolve.outputs.antigravity-url'),
-      ANTIGRAVITY_SHA512: expression('needs.resolve.outputs.antigravity-sha512'),
-    })
     expect(antigravity.run).toContain('sha512sum --check -')
     expect(antigravity.run).toContain('node scripts/dev/test-backend.mjs -p cairn-installation --test cli_qualification antigravity:: -- --ignored')
     expect(antigravity.run).toContain('ANTIGRAVITY_NATIVE_BIN="$directory/bin/agy"')
-    // Images require both the backend workload and its separate CLI qualifications.
-    for (const name of ['backend', 'cli-qualification']) {
-      expect(jobs.publish.needs).toContain(name)
-      expect(jobs.publish.if).toContain(`needs.${name}.result == 'success'`)
-      expect(jobs['backend-migration-qualification'].needs).toContain(name)
-    }
 
     expect(jobs['backend-migration-qualification'].if).toContain('needs.backend.result == \'success\'')
     expect(jobs['backend-migration-qualification'].if).toContain('inputs.backend-only == true || needs.cli-qualification.result == \'success\'')

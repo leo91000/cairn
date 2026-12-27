@@ -159,11 +159,6 @@ fn withhold_browser(chat: &mut Value) {
     }
 }
 
-/// Drops OAuth authorizations started for this connection.
-pub(crate) fn cancel_pending(db: &Db<'_>, id: &str) -> Result<()> {
-    db.cancel_mcp_oauth(id)
-}
-
 fn reserved_env(key: &str) -> bool {
     RESERVED_ENV.contains(&key) || key.starts_with("CAIRN_") || key.starts_with("RUNNER_")
 }
@@ -354,10 +349,6 @@ impl RunConfiguration {
                     .collect(),
             },
         );
-    }
-
-    fn add_workspace(&mut self, origin: &str) {
-        self.add_internal(origin, "cairn_workspace", "/mcp-workspace", Some(3660));
     }
 
     fn add_internal(&mut self, origin: &str, name: &str, path: &str, timeout: Option<u64>) {
@@ -764,7 +755,7 @@ impl Mcps {
                     };
                     db.set(key, &vault.encrypt(key, &serde_json::to_value(receipt)?)?, None)?;
                 }
-                cancel_pending(db, &id)?;
+                db.cancel_mcp_oauth(&id)?;
                 db.audit("mcp.saved", &json!({ "id": id }))?;
                 Ok((server, Some(secrets), false))
             })
@@ -805,7 +796,7 @@ impl Mcps {
             .transaction(move |db| {
                 authorize.authorize(db)?;
                 let mut server = required(db.mcp_server(&id)?, NOT_FOUND)?;
-                cancel_pending(db, &id)?;
+                db.cancel_mcp_oauth(&id)?;
                 db.delete_mcp_credentials(&id)?;
                 let revision = if remove {
                     revoke_agent_access(db, &id)?;
@@ -1372,7 +1363,7 @@ impl Mcps {
                 configuration.add_stdio(&server, tools, env);
             }
         }
-        configuration.add_workspace(origin);
+        configuration.add_internal(origin, "cairn_workspace", "/mcp-workspace", Some(3660));
         let installation = access["installation"] == true;
         if installation {
             configuration.add_internal(origin, "cairn_installation", "/mcp-installation", None);
@@ -1548,10 +1539,7 @@ pub(crate) fn grant_in(db: &Db<'_>, id: &str, bearer: &str) -> Result<(McpServer
 #[cfg(test)]
 mod management_authorization_tests {
     use super::*;
-    use crate::{
-        agent_fixture::AgentFixture,
-        plugin_grant_fixture::{Fixture, contribution, support},
-    };
+    use crate::plugin_grant_fixture::Fixture;
     use std::sync::{Arc, atomic::Ordering};
 
     #[tokio::test]
@@ -1569,31 +1557,7 @@ mod management_authorization_tests {
 
     #[tokio::test]
     async fn connection_updates_recheck_delegation_after_waiting_for_the_lock() {
-        let f = Fixture::new().await;
-        f.marker("live-parent").await;
-        f.set(json!([contribution("tool", "grant_probe_post", support())]))
-            .await;
-        let child =
-            f.s.agent_fixture(
-                json!({
-                    "name": "Child",
-                    "access": { "installation": true },
-                }),
-                None,
-            )
-            .await
-            .unwrap();
-        let child_id = text(&child, "id");
-        f.set_for(
-            child_id,
-            json!([contribution(
-                "tool",
-                "grant_probe_post",
-                json!([{ "resourceType": "thread", "id": "support-thread" }])
-            )]),
-        )
-        .await;
-        let (_, bearer) = f.delegated(crate::config::MAIN_AGENT_ID, child_id).await;
+        let (f, bearer) = Fixture::delegated_manager().await;
         let initial = f
             .s
             .mcps

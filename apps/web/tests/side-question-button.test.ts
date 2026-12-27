@@ -11,6 +11,7 @@ import {
 } from 'vitest'
 import * as vue from 'vue'
 import { compileScript, parse } from 'vue/compiler-sfc'
+import { node, renderer } from './renderer-fixture'
 
 const source = readFileSync(new URL('../src/components/SideQuestionButton.vue', import.meta.url), 'utf8')
 const script = compileScript(parse(source).descriptor, { id: 'side-question-button', inlineTemplate: true }).content
@@ -27,38 +28,6 @@ runInNewContext(code, {
     if (dependency === '../icons')
       return { MessageSquareQuote: 'message-square-quote' }
     return { __esModule: true, default: { render: () => null } }
-  },
-})
-
-interface HostNode {
-  children: HostNode[]
-  parent?: HostNode
-}
-
-function node(): HostNode {
-  return vue.markRaw({ children: [] })
-}
-
-const renderer = vue.createRenderer<HostNode, HostNode>({
-  createElement: node,
-  createText: node,
-  createComment: node,
-  setText: () => {},
-  setElementText: () => {},
-  patchProp: () => {},
-  parentNode: child => child.parent ?? null,
-  nextSibling: child => child.parent?.children[child.parent.children.indexOf(child) + 1] ?? null,
-  insert: (child, parent, anchor) => {
-    child.parent = parent
-    const index = anchor ? parent.children.indexOf(anchor) : parent.children.length
-    parent.children.splice(index, 0, child)
-  },
-  remove: (child) => {
-    const parent = child.parent
-    if (parent) {
-      parent.children.splice(parent.children.indexOf(child), 1)
-      delete child.parent
-    }
   },
 })
 

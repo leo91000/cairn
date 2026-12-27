@@ -209,7 +209,6 @@ private fun packageArgumentIndex(tokens: List<String>): Int =
             !token.startsWith("-") &&
             !optionValue &&
             token.lowercase() !in RUNNERS &&
-            !ENV_ASSIGNMENT_ANY_CASE.containsMatchIn(token) &&
             !isPlaceholder(token) &&
             !confidentialNamePart(token)
     } ?: -1

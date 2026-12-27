@@ -1,10 +1,9 @@
-import type { Route } from '@playwright/test'
+import type { Page, Route } from '@playwright/test'
 import { randomUUID } from 'node:crypto'
 import { renderedBorderContrast, renderedTextContrast } from '../fixtures/text-contrast'
 import { fillBrowserStorage, fillSessionStorage } from './account-draft-journey'
 import { sendMessageAndWaitForSuccess } from './chat-turn-setup'
 import {
-  signIn as authenticateWorkspace,
   closeChatDetails,
   expect,
   expectChatReady,
@@ -14,6 +13,7 @@ import {
   isolatedWorkspaceTest,
   openChatDetails,
   openPhoneConversations,
+  signIn,
   test,
   useRelayForHttpMocks,
   workspacePath,
@@ -34,8 +34,7 @@ test('conversation navigation uses desktop search and the phone switcher without
   const second = await workspace.api('/api/chats', 'POST', {})
   workspace.service.store.put('chats', { ...first, title: 'Simplify the chat navigation', updatedAt: Date.now() })
   workspace.service.store.put('chats', { ...second, title: 'Review the release notes', updatedAt: Date.now() - 86400000 })
-  await page.goto(workspacePath(`/chats/${first.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${first.id}`)
   await expect(page.getByRole('heading', { name: 'Simplify the chat navigation', exact: true })).toBeVisible()
   const message = page.getByRole('textbox', { name: 'Message', exact: true })
   await message.fill('Keep this unsent draft')
@@ -76,8 +75,7 @@ test('conversation navigation uses desktop search and the phone switcher without
       expect(box!.x).toBeCloseTo(0, 0)
       expect(box!.x).toBeGreaterThanOrEqual(0)
       expect(box!.x + box!.width).toBeLessThanOrEqual(width)
-      if (width < 641)
-        expect(Math.round(box!.y + box!.height)).toBe(width === 320 ? 600 : 900)
+      expect(Math.round(box!.y + box!.height)).toBe(width === 320 ? 600 : 900)
       await expect(dialog.getByRole('link', { name: /Simplify the chat navigation/ })).toHaveAttribute('aria-current', 'page')
       await page.screenshot({ path: test.info().outputPath(`switcher-${colorScheme}-${width}.png`), animations: 'disabled' })
       await page.keyboard.press('Shift+Tab')
@@ -142,8 +140,7 @@ test('desktop sidebar toggles in place and the floating panel keeps the scrollba
   workspace.service.chatRun(chat.id, 'Floating panel')
   const text = 'Read a long conversation while inspecting its details.\n\n'.repeat(60)
   workspace.service.store.event(chat.id, 'item.completed', text, { item: { id: 'report', type: 'agent_message', text } })
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${chat.id}`)
   const sidebar = page.getByRole('complementary', { name: 'Sidebar', exact: true })
   const list = page.locator('#workspace-sidebar')
   const rail = page.getByRole('navigation', { name: 'Workspace navigation' })
@@ -217,8 +214,7 @@ test('desktop sidebar toggles in place and the floating panel keeps the scrollba
 
 test('the new conversation chooser keeps its scrollbar clear of the panel', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 520 })
-  await page.goto(workspacePath('/chats'))
-  await authenticateWorkspace(page)
+  await signIn(page, '/chats')
   // A tall composer makes the start page outgrow a short window that still has room for the panel.
   await page.addStyleTag({ content: '.chat-start .chat-composer { min-height: 480px }' })
   const chooser = page.locator('.chat-start')
@@ -237,8 +233,7 @@ test('the new conversation chooser keeps its scrollbar clear of the panel', asyn
 test('phone edge gestures open drawers without moving the current conversation', async ({ page, workspace }) => {
   const chat = await workspace.api('/api/chats', 'POST', {})
   await page.setViewportSize({ width: 390, height: 844 })
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${chat.id}`)
   const draft = page.getByRole('textbox', { name: 'Message', exact: true })
   await draft.fill('Keep this draft')
   const original = page.url()
@@ -310,10 +305,7 @@ test('workspace shortcuts open search while the initial refresh is pending', asy
   const chat = await workspace.api('/api/chats', 'POST', {})
   await useRelayForHttpMocks(page)
   let refreshRequests = 0
-  let releaseRefresh!: () => void
-  const refreshPending = new Promise<void>((resolve) => {
-    releaseRefresh = resolve
-  })
+  const { promise: refreshPending, resolve: releaseRefresh } = Promise.withResolvers<void>()
   await page.route('**/api/mcps', async (route) => {
     refreshRequests++
     await refreshPending
@@ -321,8 +313,7 @@ test('workspace shortcuts open search while the initial refresh is pending', asy
   })
 
   try {
-    await page.goto(workspacePath(`/chats/${chat.id}`))
-    await authenticateWorkspace(page)
+    await signIn(page, `/chats/${chat.id}`)
     const message = page.getByRole('textbox', { name: 'Message', exact: true })
     await message.fill('Keep this draft during startup')
     await expect.poll(() => refreshRequests).toBeGreaterThan(0)
@@ -345,8 +336,7 @@ test('workspace shortcuts open search while the initial refresh is pending', asy
 
 test('starting a conversation from the command palette focuses its composer', async ({ page, workspace }) => {
   const chat = await workspace.api('/api/chats', 'POST', {})
-  await page.goto(workspacePath('/'))
-  await authenticateWorkspace(page)
+  await signIn(page, '/')
   const composer = page.getByRole('textbox', { name: 'Message', exact: true })
   const palette = page.getByRole('dialog', { name: 'Search and commands', exact: true })
   const search = palette.getByRole('combobox', { name: 'Search', exact: true })
@@ -410,8 +400,7 @@ test('changing agents while projects load clears a project outside the new agent
   })
 
   try {
-    await page.goto(workspacePath(`/chats?project=${project.id}`))
-    await authenticateWorkspace(page)
+    await signIn(page, `/chats?project=${project.id}`)
     await chooseTarget(page, 'Agent', agent.name)
     await expectTarget(page, 'Project', 'All projects')
   }
@@ -423,8 +412,7 @@ test('changing agents while projects load clears a project outside the new agent
 test('explicit conversation links and agent commands focus the composer', async ({ page, workspace }) => {
   const agent = workspace.service.agent({ name: 'Focus fixture agent', access: { projects: [], skills: null, mcps: null } })
   await page.setViewportSize({ width: 1440, height: 900 })
-  await page.goto(workspacePath('/'))
-  await authenticateWorkspace(page)
+  await signIn(page, '/')
   const composer = page.getByRole('textbox', { name: 'Message', exact: true })
   const newConversation = page.getByRole('navigation', { name: 'Workspace navigation' }).getByRole('link', { name: 'New conversation', exact: true })
   await newConversation.click()
@@ -478,10 +466,8 @@ test('compact mobile toolbar keeps details and workspace controls accessible', a
   test.setTimeout(60000)
   await workspace.restart()
   const chat = await workspace.api('/api/chats', 'POST', {})
-  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Review the mobile navigation and keep the conversation easy to find.' })
-  await expect.poll(() => workspace.service.chats.detail(chat.id).execution?.status).toBe('succeeded')
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await sendMessageAndWaitForSuccess(workspace, chat.id, 'Review the mobile navigation and keep the conversation easy to find.')
+  await signIn(page, `/chats/${chat.id}`)
   const trigger = page.getByRole('button', { name: 'Conversation panel', exact: true })
   const title = page.locator('.chat-header h1 button')
   const panel = page.getByTestId('conversation-panel')
@@ -564,8 +550,7 @@ test('a delegated title and the conversation panel both lead to the requester', 
   }))
   for (const width of [320, 1440]) {
     await page.setViewportSize({ width, height: 800 })
-    await page.goto(workspacePath(`/chats/${child.id}`))
-    await authenticateWorkspace(page)
+    await signIn(page, `/chats/${child.id}`)
     const heading = page.locator('.chat-header h1 button')
     await expect(heading).toHaveAccessibleName(title)
     await heading.click()
@@ -591,11 +576,9 @@ test('phone headers carry the installation, its route and the conversation conne
   test.setTimeout(60000)
   await workspace.restart()
   const chat = await workspace.api('/api/chats', 'POST', {})
-  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Check the phone header.' })
-  await expect.poll(() => workspace.service.chats.detail(chat.id).execution?.status).toBe('succeeded')
+  await sendMessageAndWaitForSuccess(workspace, chat.id, 'Check the phone header.')
   await page.setViewportSize({ width: 390, height: 844 })
-  await page.goto(workspacePath('/'))
-  await authenticateWorkspace(page)
+  await signIn(page, '/')
 
   // The Fil header replaces the global installation bar on phones.
   const banner = page.getByRole('banner', { name: 'Current installation', exact: true })
@@ -655,17 +638,13 @@ test('ordinary sends and steering stay in the transcript while only follow-ups q
   test.setTimeout(90000)
   await workspace.restart()
   const chat = await workspace.api('/api/chats', 'POST', {})
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${chat.id}`)
   await page.setViewportSize({ width: 390, height: 844 })
   await page.emulateMedia({ colorScheme: 'dark' })
   const composer = page.getByRole('textbox', { name: 'Message', exact: true })
   const userMessages = page.locator('.activity-message').filter({ has: page.getByText('You', { exact: true }) })
   const first = 'Review the navigation. fixture:slow-delivery fixture:chat-hang'
-  let release!: () => void
-  const gate = new Promise<void>((resolve) => {
-    release = resolve
-  })
+  const { promise: gate, resolve: release } = Promise.withResolvers<void>()
   await page.route(`**/api/chats/${chat.id}/messages`, async (route) => {
     await gate
     await route.continue()
@@ -729,8 +708,7 @@ test('a rejected ordinary send preserves its draft and removes the optimistic me
   await useRelayForHttpMocks(page)
   await workspace.restart()
   const chat = await workspace.api('/api/chats', 'POST', {})
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${chat.id}`)
   await page.route(`**/api/chats/${chat.id}/messages`, route => route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: 'Temporarily unavailable' }) }))
   await page.getByRole('textbox', { name: 'Message', exact: true }).fill('Keep this draft on failure')
   await page.getByRole('button', { name: 'Send', exact: true }).click()
@@ -762,8 +740,7 @@ test('blocked outcomes stay with the reply and expose evidence without crowding 
     messageId,
   }
   workspace.service.store.updateRun(chat.id, { outcome })
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${chat.id}`)
   const panel = page.getByRole('region', { name: 'Task outcome', exact: true })
   await expect(panel.getByText('Blocked', { exact: true })).toBeVisible()
   expect(await panel.evaluate(element => !!element.closest('.activity-scroll'))).toBe(true)
@@ -813,6 +790,7 @@ test('blocked outcomes stay with the reply and expose evidence without crowding 
       && (detail.execution.finishedAt ?? 0) > previousFinish
   }).toBe(true)
   await page.reload()
+  await expect(page.locator('.user-bubble').filter({ hasText: 'Another reply without an outcome report' })).toBeVisible()
   await expect(panel).toHaveCount(0)
   // Completion is implicit, so a completed report adds nothing beneath the reply.
   // Outcomes without evidence still expose their reason; attention stays visible.
@@ -839,17 +817,16 @@ test('blocked outcomes stay with the reply and expose evidence without crowding 
 
   workspace.service.store.updateRun(chat.id, { status: 'failed' })
   await page.reload()
+  await expectPanelStatus(page, 'Failed')
   await expect(panel).toHaveCount(0)
 })
 
 test('failed replies show the current error instead of an old answer and can be dismissed', async ({ page, workspace }) => {
   const chat = await workspace.api('/api/chats', 'POST', {})
-  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'A successful first reply' })
-  await expect.poll(() => workspace.service.chats.detail(chat.id).execution?.status).toBe('succeeded')
+  await sendMessageAndWaitForSuccess(workspace, chat.id, 'A successful first reply')
   workspace.service.store.event(chat.id, 'error', 'Validation needs attention.', { message: 'Validation needs attention.' })
   workspace.service.store.event(chat.id, 'status', 'interrupted')
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${chat.id}`)
   await expect(page.getByRole('note').filter({ hasText: 'Validation needs attention.' })).toBeVisible()
   await expect(page.getByRole('note').filter({ hasText: 'Interrupted' })).toBeVisible()
   await expect(page.getByTestId('agent-actions').filter({ hasText: 'Followed the run' })).toHaveCount(0)
@@ -898,8 +875,7 @@ test('the keyboard-focused composer border contrasts with both adjacent surfaces
   const chat = await workspace.api('/api/chats', 'POST', {})
   await workspace.api(`/api/chats/${chat.id}/pause`, 'POST', { paused: true })
   await page.setViewportSize({ width: 1280, height: 800 })
-  await page.goto(workspacePath(`/chats/${chat.slug}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${chat.slug}`)
   const badge = (await openChatDetails(page)).details.getByText('Paused', { exact: true })
   await expect(badge).toBeVisible()
   for (const colorScheme of ['light', 'dark'] as const) {
@@ -933,8 +909,7 @@ test('withdraws an obsolete question without sending an answer on desktop and mo
     await sendMessageAndWaitForSuccess(workspace, chat.id, 'fixture:cairn-question')
 
     await page.setViewportSize({ width, height: 844 })
-    await page.goto(workspacePath(`/chats/${chat.id}`))
-    await authenticateWorkspace(page)
+    await signIn(page, `/chats/${chat.id}`)
     // Desktop puts the question in the composer's place; a phone opens it as a sheet.
     const composer = page.getByRole('textbox', { name: 'Message', exact: true })
     const card = page.getByRole('form', { name: 'Main agent asks' })
@@ -961,6 +936,9 @@ test('withdraws an obsolete question without sending an answer on desktop and mo
     const userEvents = workspace.service.store.events(chat.id, 0, 100).filter(event => event.type === 'chat.user')
     expect(userEvents).toHaveLength(1)
     await page.reload()
+    await expect(page.locator('.activity-message').last()).toBeVisible()
+    await expect(composer).toBeVisible()
+    await expect(card).toHaveCount(0)
     await expect(page.getByRole('button', { name: 'Answer pending questions' })).not.toBeVisible()
   }
 })
@@ -970,8 +948,7 @@ test('answers in-flight questions with choices or free text on desktop and mobil
   // independent flow with a fresh limiter while preserving the seeded data.
   await workspace.restart()
   initializeRepository(workspace.projectPath)
-  await page.goto(workspacePath('/chats'))
-  await authenticateWorkspace(page)
+  await signIn(page, '/chats')
   await page.getByRole('textbox', { name: 'Message', exact: true }).fill('Plan the navigation refresh. fixture:cairn-question')
   await page.getByRole('button', { name: 'Send', exact: true }).click()
   await expect(page.getByRole('button', { name: 'Answer pending questions' })).toBeVisible()
@@ -1023,8 +1000,7 @@ test('answers in-flight questions with choices or free text on desktop and mobil
 
 test('installation push registration is removed in favor of the beacon account', async ({ page, workspace }) => {
   await workspace.restart()
-  await page.goto(workspacePath('/chats'))
-  await authenticateWorkspace(page)
+  await signIn(page, '/chats')
   // Notifications belong to the account, not to a conversation: its menu no longer links them.
   const { details } = await openChatDetails(page)
   await expect(details.getByTestId('panel-actions').getByRole('button')).toHaveText(['Connection'])
@@ -1042,14 +1018,12 @@ test('long words and URLs wrap inside messages without widening the conversation
   const url = `https://example.test/files/${'a1b2c3d4'.repeat(28)}.pdf`
   const word = 'UnbrokenWord'.repeat(30)
   const text = `Here is the document:\n${url}\n\nReference: ${word}`
-  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text })
-  await expect.poll(() => workspace.service.chats.detail(chat.id).execution?.status).toBe('succeeded')
+  await sendMessageAndWaitForSuccess(workspace, chat.id, text)
   const reply = `The document is ready: [${url}](${url}).\n\nReference: \`${word}\`.\n\n\`\`\`text\n${word}\n\`\`\``
   workspace.service.store.event(chat.id, 'item.completed', reply, { item: { type: 'agent_message', text: reply } })
   await page.setViewportSize({ width: 390, height: 844 })
   await page.emulateMedia({ colorScheme: 'dark' })
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${chat.id}`)
   const user = page.locator('.activity-message').filter({ has: page.locator('p', { hasText: 'Here is the document:' }) }).first()
   await expect(user).toContainText(text)
   const scroller = page.getByRole('region', { name: 'Activity output' })
@@ -1089,8 +1063,7 @@ test('a list update between saving a title and receiving its live conversation k
   await page.route(`**/chats/${chat.id}`, route => route.request().method() === 'PUT'
     ? route.fulfill({ json: { ...chat, title: route.request().postDataJSON().title } })
     : route.continue())
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${chat.id}`)
   await showWholeFil(page)
   const dialog = page.getByRole('dialog', { name: 'Rename conversation', exact: true })
   const title = dialog.getByRole('textbox', { name: 'Title', exact: true })
@@ -1116,11 +1089,9 @@ test('a list update between saving a title and receiving its live conversation k
 test('a renamed conversation keeps its title and Cairn stops naming it', async ({ page, workspace }) => {
   test.setTimeout(60000)
   const chat = await workspace.api('/api/chats', 'POST', {})
-  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Draft the release notes for the next version' })
-  await expect.poll(() => workspace.service.chats.detail(chat.id).execution?.status).toBe('succeeded')
+  await sendMessageAndWaitForSuccess(workspace, chat.id, 'Draft the release notes for the next version')
   await useRelayForHttpMocks(page)
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${chat.id}`)
   const details = page.getByRole('button', { name: 'Conversation panel', exact: true })
   const dialog = page.getByRole('dialog', { name: 'Rename conversation', exact: true })
   const title = dialog.getByRole('textbox', { name: 'Title', exact: true })
@@ -1279,10 +1250,8 @@ test('conversation deletion is visible, confirmed and permanent on desktop and m
   const chat = await workspace.api('/api/chats', 'POST', {})
   workspace.service.store.put('chats', { ...chat, title: 'Finalize the October release' })
   await useRelayForHttpMocks(page)
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${chat.id}`)
   await page.getByRole('textbox', { name: 'Message', exact: true }).fill('An unsent draft to remove')
-  const openConversations = () => openPhoneConversations(page)
 
   const dialog = page.getByRole('dialog', { name: /Conversations/ })
   const confirmation = page.getByRole('dialog', { name: 'Delete conversation?', exact: true })
@@ -1296,7 +1265,7 @@ test('conversation deletion is visible, confirmed and permanent on desktop and m
   for (const [width, colorScheme] of [[390, 'light'], [320, 'dark']] as const) {
     await page.setViewportSize({ width, height: width === 390 ? 844 : 900 })
     await page.emulateMedia({ colorScheme })
-    await openConversations()
+    await openPhoneConversations(page)
     const remove = dialog.getByRole('button', { name: 'Delete Finalize the October release', exact: true })
     await expect(remove).toBeInViewport()
     await page.screenshot({ path: testInfo.outputPath(`delete-conversations-${width}.png`), animations: 'disabled' })
@@ -1309,7 +1278,7 @@ test('conversation deletion is visible, confirmed and permanent on desktop and m
     await dialog.getByRole('button', { name: 'Close conversations' }).click()
   }
 
-  await openConversations()
+  await openPhoneConversations(page)
   await dialog.getByRole('button', { name: 'Delete Finalize the October release', exact: true }).click()
   const deletionUrl = `**/api/chats/${chat.id}`
   await page.route(deletionUrl, route => route.request().method() === 'DELETE'
@@ -1326,14 +1295,13 @@ test('conversation deletion is visible, confirmed and permanent on desktop and m
   await expect(page).toHaveURL(new RegExp(`${workspacePath('/chats')}$`))
   await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toHaveValue('')
   await expect.poll(() => workspace.service.store.get('chats', chat.id)).toBeUndefined()
-  await openConversations()
+  await openPhoneConversations(page)
   await expect(dialog.getByRole('link', { name: /Finalize the October release/ })).toHaveCount(0)
 })
 
 test('permanently deleting a chat removes its quota-limited unsent draft from browser storage', async ({ page, workspace }) => {
   const chat = await workspace.api('/api/chats', 'POST', {})
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${chat.id}`)
   const composer = page.getByRole('textbox', { name: 'Message', exact: true })
   await expect(composer).toBeEditable()
   await fillSessionStorage(page)
@@ -1359,13 +1327,13 @@ test('deletion from another client removes the open transcript', async ({ page, 
   const message = 'Private conversation removed remotely'
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: message })
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status, { timeout: 20000 }).toBe('succeeded')
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${chat.id}`)
   await expect(page.locator('.activity-message').getByText(message, { exact: true }).first()).toBeVisible({ timeout: 30000 })
   await workspace.api(`/api/chats/${chat.id}`, 'DELETE', {})
   await expect(page.locator('.activity-message').getByText(message, { exact: true })).toHaveCount(0)
   await expect.poll(() => workspace.service.store.get('chats', chat.id), { timeout: 20000 }).toBeUndefined()
   await page.reload()
+  await expect(page.getByRole('alert').filter({ hasText: 'Chat not found' })).toBeVisible({ timeout: 20000 })
   await expect(page.locator('.activity-message').getByText(message, { exact: true })).toHaveCount(0)
 })
 
@@ -1393,8 +1361,7 @@ test('an explicit immediate result replaces the wait despite changed wording', a
     status: 'succeeded',
   })
   await workspace.restart()
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${chat.id}`)
   const cards = page.locator('.chat-wait')
   await expect(cards).toHaveCount(2)
   await expect(cards.first()).toContainText('Replaced by a later wait call')
@@ -1468,8 +1435,7 @@ test('a plugin condition wait reads in its plugin\'s words, with generic fallbac
     waitCondition: nightly,
   })
   await workspace.restart()
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${chat.id}`)
   const cards = page.locator('.chat-wait')
   await expect(cards).toHaveCount(2)
   await expect(cards.first()).toContainText('Required checks passed')
@@ -1481,8 +1447,7 @@ test('a plugin condition wait reads in its plugin\'s words, with generic fallbac
 })
 
 test('a goal continues turn after turn until the agent completes it', async ({ page, workspace }) => {
-  await page.goto(workspacePath('/chats'))
-  await authenticateWorkspace(page)
+  await signIn(page, '/chats')
   const composer = page.getByRole('textbox', { name: 'Message', exact: true })
   // Touch keyboards keep Enter for new lines.
   const send = page.locator('.chat-composer button[type=submit]')
@@ -1522,21 +1487,24 @@ test('a goal continues turn after turn until the agent completes it', async ({ p
   await expect(composer).toHaveValue('')
 })
 
+function headerAttentionDot(page: Page) {
+  return page.getByRole('button', { name: 'Conversation panel', exact: true }).locator(':scope > span[aria-hidden="true"]')
+}
+
 test('context usage shows the latest request and an explicit compaction keeps the visible history', async ({ page, workspace }, testInfo) => {
   const chat = await workspace.api('/api/chats', 'POST', {})
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Measure the context' })
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status, { timeout: 15000 }).toBe('succeeded')
   const opened = await workspace.api(`/api/chats/${chat.id}`)
   const before = opened.execution
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${chat.id}`)
 
   // Codex reports the latest request (40,900 tokens), not the thread's cumulative total. The header
   // mentions the context only once the window is nearly full; the ⋯ menu always shows it.
-  await expect(page.getByTestId('context-indicator')).toHaveCount(0)
   const earlierReply = page.getByRole('region', { name: 'Conversation', exact: true })
     .getByText('Ready for the next step.', { exact: true })
   await expect(earlierReply).toBeVisible()
+  await expect(headerAttentionDot(page)).toHaveCount(0)
   let { details, action } = await openChatDetails(page)
   await expect(details.getByTestId('context-usage')).toContainText('41K / 258K · 16%')
   await details.getByTestId('context-usage').click()
@@ -1554,6 +1522,7 @@ test('context usage shows the latest request and an explicit compaction keeps th
   // The divider arrives with the worker's first compaction event. Check its count and completion together.
   await expect(divider).toHaveText([/Context compacted/], { timeout: 15000 })
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).contextUsage?.contextTokens).toBe(6200)
+  await expect(headerAttentionDot(page)).toHaveCount(0)
   ;({ details } = await openChatDetails(page))
   await expect(details.getByTestId('context-usage')).toContainText('≈ 6K / 258K · 2%')
   await closeChatDetails(page)
@@ -1598,35 +1567,28 @@ test('a nearly full context is measured on desktop, and its compaction dialog re
   const chat = await workspace.api('/api/chats', 'POST', {})
   await sendMessageAndWaitForSuccess(workspace, chat.id, 'Measure the context')
   await page.setViewportSize({ width: 1280, height: 844 })
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${chat.id}`)
 
   // The panel keeps the exact measurement and compaction close at hand.
-  workspace.service.store.updateRun(chat.id, {
-    contextUsage: {
-      contextTokens: 227400,
-      contextWindow: 258400,
-      cachedTokens: null,
-      estimated: false,
-    },
-  } as any)
+  const contextUsage = {
+    contextTokens: 227400,
+    contextWindow: 258400,
+    cachedTokens: null,
+    estimated: false,
+  }
+  workspace.service.store.updateRun(chat.id, { contextUsage })
   await page.reload()
+  await expect(headerAttentionDot(page)).toBeVisible()
   const indicator = page.getByTestId('context-usage')
   await openChatDetails(page)
   await indicator.click()
   await expect(page.getByTestId('conversation-panel')).toContainText('227,400 of 258,400 tokens (88%)')
-  workspace.service.store.updateRun(chat.id, {
-    contextUsage: {
-      contextTokens: 227400,
-      contextWindow: 258400,
-      cachedTokens: null,
-      estimated: true,
-    },
-  } as any)
+  workspace.service.store.updateRun(chat.id, { contextUsage: { ...contextUsage, estimated: true } })
   await page.reload()
   let { action } = await openChatDetails(page)
   await indicator.click()
   await expect(page.getByTestId('conversation-panel')).toContainText('Estimated by the coding agent')
+  await expect(headerAttentionDot(page)).toBeVisible()
   await action('Conversation').click()
   await action('Compact context').click()
   const confirmCompaction = page.getByRole('dialog', { name: 'Compact the agent context?', exact: true })
@@ -1638,7 +1600,8 @@ test('a nearly full context is measured on desktop, and its compaction dialog re
   await (await openChatDetails(page)).action('Compact context').click()
   await confirmCompaction.getByRole('button', { name: 'Compact context', exact: true }).click()
   await expect(confirmCompaction).toHaveCount(0)
-  await expect(indicator).toHaveCount(0, { timeout: 15000 })
+  await expect(page.getByTestId('context-compaction')).toHaveText(/Context compacted/, { timeout: 15000 })
+  await expect(headerAttentionDot(page)).toHaveCount(0)
   await expect(page.getByRole('button', { name: 'Conversation panel', exact: true })).toBeFocused()
 
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).compaction?.available, { timeout: 15000 }).toBe(true)
@@ -1656,8 +1619,7 @@ test('compaction is unavailable while a turn runs and explains why', async ({ pa
   const chat = await workspace.api('/api/chats', 'POST', {})
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'fixture:chat-hang' })
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status, { timeout: 15000 }).toBe('running')
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${chat.id}`)
   const { details, action } = await openChatDetails(page)
   await expect(action('Compact context')).toBeDisabled()
   await expect(action('Compact context')).toHaveAccessibleDescription('Wait for the current turn to finish before compacting.')
@@ -1680,8 +1642,7 @@ for (const state of ['open', 'away from Cairn', 'away with local storage at quot
     }
 
     const conversation = workspacePath(`/chats/${chat.slug}`)
-    await page.goto(workspacePath(`/chats/${chat.id}`))
-    await authenticateWorkspace(page)
+    await signIn(page, `/chats/${chat.id}`)
 
     const uidDraft = 'Unsent text in the first tab'
     const slugDraft = 'Unsent text stored before the slug resolved'
@@ -1791,7 +1752,7 @@ test('returning from Account reconciles a provisional slug draft and reload keep
   await page.route(streams, delay)
   try {
     await page.goto(path)
-    await authenticateWorkspace(page)
+    await signIn(page)
     const composer = page.getByRole('textbox', { name: 'Message', exact: true })
     const original = 'Written on the slug URL before resolution'
     await composer.fill(original)
@@ -1848,8 +1809,7 @@ isolatedWorkspaceTest('conversation panel navigates prompts beside the chat and 
     json: { projects: [{ ...project, origin: 'https://github.com/example/design.git' }] },
   }))
   await page.setViewportSize({ width: 1440, height: 800 })
-  await page.goto(workspacePath(`/chats?project=${project.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats?project=${project.id}`)
   const draft = await openChatDetails(page)
   await expect(draft.details.getByRole('link', { name: 'Open Design system on GitHub' })).toHaveAttribute('href', 'https://github.com/example/design')
   await closeChatDetails(page)
@@ -1941,8 +1901,7 @@ isolatedWorkspaceTest('fork a conversation at a delivered message and continue i
     { text: later, status: 'delivered' },
   ])
 
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${chat.id}`)
   const messages = page.locator('.user-bubble')
   await expect(messages.filter({ hasText: later })).toBeVisible()
   await (await openChatDetails(page)).action('Fork conversation').click()
@@ -1989,8 +1948,7 @@ isolatedWorkspaceTest('the floating composer expands on focus and keeps a draft 
   await sendMessageAndWaitForSuccess(workspace, chat.id, 'Review the mobile layout.')
   await page.setViewportSize({ width: 390, height: 844 })
   await page.emulateMedia({ colorScheme: 'dark', reducedMotion: 'reduce' })
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${chat.id}`)
   const input = page.getByRole('textbox', { name: 'Message', exact: true })
   const expand = page.getByRole('button', { name: 'Expand composer' })
   const form = page.locator('.chat-composer')
@@ -2025,8 +1983,7 @@ test('an action pressed while the conversation panel is still appearing opens on
   await page.emulateMedia({ reducedMotion: 'no-preference' })
   await page.setViewportSize({ width: 1440, height: 900 })
   const chat = await workspace.api('/api/chats', 'POST', {})
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${chat.id}`)
   const trigger = page.getByRole('button', { name: 'Conversation panel', exact: true })
   await expect(trigger).toBeVisible()
 
@@ -2066,16 +2023,12 @@ for (const dismissal of ['Escape', 'transcript click'] as const) {
     await useRelayForHttpMocks(page)
     const chat = await workspace.api('/api/chats', 'POST', {})
     await sendMessageAndWaitForSuccess(workspace, chat.id, 'Review the mobile layout.')
-    await page.goto(workspacePath(`/chats/${chat.id}`))
-    await authenticateWorkspace(page)
+    await signIn(page, `/chats/${chat.id}`)
     const input = page.getByRole('textbox', { name: 'Message', exact: true })
     const expand = page.getByRole('button', { name: 'Expand composer' })
     await expect(expand).toBeVisible()
 
-    let release!: () => void
-    const gate = new Promise<void>((resolve) => {
-      release = resolve
-    })
+    const { promise: gate, resolve: release } = Promise.withResolvers<void>()
     const messages = `**/api/chats/${chat.id}/messages`
     await page.route(messages, async (route) => {
       await gate
@@ -2109,8 +2062,7 @@ test('a refused pause on a phone gives way to the reason', async ({ page, worksp
   await useRelayForHttpMocks(page)
   await page.route('**/pause', route => route.fulfill({ status: 503, json: { error: 'The installation is busy' } }))
   await page.setViewportSize({ width: 390, height: 844 })
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${chat.id}`)
   const { details } = await openChatDetails(page)
 
   try {
@@ -2123,7 +2075,9 @@ test('a refused pause on a phone gives way to the reason', async ({ page, worksp
   }
 })
 
-test('schedule a message, review a suggestion and return from the calendar', async ({ page, workspace }) => {
+isolatedWorkspaceTest('schedule a message, review a suggestion and return from the calendar', async ({ page, workspace }) => {
+  const planSettings = await workspace.api('/api/settings/chat-plan')
+  await workspace.api('/api/settings/chat-plan', 'PUT', { ...planSettings, enabled: true })
   const chat = await workspace.api('/api/chats', 'POST', {})
   const path = `/api/chats/${chat.id}`
   test.setTimeout(60000)
@@ -2132,11 +2086,16 @@ test('schedule a message, review a suggestion and return from the calendar', asy
   const reply = 'The fix is live. I suggest checking the error rate again after a full day of traffic.'
   workspace.service.store.event(chat.id, 'item.completed', reply, { item: { id: 'report', type: 'agent_message', text: reply } })
   const followup = 'Compare the checkout error rate with yesterday’s baseline and report any regression.'
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${chat.id}`)
   const composer = page.getByRole('textbox', { name: 'Message', exact: true })
   await composer.fill(followup)
-  await page.getByRole('button', { name: 'Schedule message' }).click()
+
+  const plan = page.getByTestId('plan-toggle')
+  const schedule = page.getByRole('button', { name: 'Schedule message' })
+  await plan.click()
+  await expect(schedule).toHaveCount(0)
+  await plan.click()
+  await schedule.click()
   const modal = page.getByRole('dialog', { name: 'Schedule message' })
   await modal.getByText('In 24 hours').click()
   await page.screenshot({ path: test.info().outputPath('editor.png'), animations: 'disabled' })

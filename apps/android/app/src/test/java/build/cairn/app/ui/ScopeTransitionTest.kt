@@ -13,14 +13,14 @@ import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.datastore.preferences.core.edit
 import androidx.test.core.app.ApplicationProvider
-import androidx.work.Configuration
-import androidx.work.testing.SynchronousExecutor
 import androidx.work.testing.WorkManagerTestInitHelper
 import build.cairn.app.data.*
+import build.cairn.app.initializeSynchronousWorkManager
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit.SECONDS
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.*
 import okhttp3.Interceptor
@@ -67,10 +67,7 @@ class ScopeTransitionTest {
 
     @Before
     fun setup() {
-        WorkManagerTestInitHelper.initializeTestWorkManager(
-            application,
-            Configuration.Builder().setExecutor(SynchronousExecutor()).build(),
-        )
+        initializeSynchronousWorkManager(application)
         // The fixture exercises scope changes and persistence with real CairnApi instances.
         val client = OkHttpClient.Builder().addInterceptor(::respond).build()
         vm =
@@ -335,6 +332,7 @@ class ScopeTransitionTest {
     fun nothingShownWhileSigningOutOutlivesTheSession() {
         seed()
         val manager = application.getSystemService(android.app.NotificationManager::class.java)
+        val notified = AtomicBoolean()
         duringLogout = {
             // What a followed conversation could still say while the server answers.
             manager.createNotificationChannel(android.app.NotificationChannel("late", "Late", 3))
@@ -345,14 +343,14 @@ class ScopeTransitionTest {
                     .build(),
             )
             assertEquals(1, manager.activeNotifications.size)
+            notified.set(true)
         }
-        action { runCatching { vm.logout() } }
+        expectRefusedLogout()
+        assertTrue("A notification was shown during logout", notified.get())
         assertEquals(0, manager.activeNotifications.size)
     }
 
-    @Test
-    fun refusedLogoutStillForgetsSessionAndClearsPrivateState() {
-        val generation = seed()
+    private fun expectRefusedLogout() {
         action {
             try {
                 vm.logout()
@@ -361,6 +359,12 @@ class ScopeTransitionTest {
                 assertEquals(503, error.status)
             }
         }
+    }
+
+    @Test
+    fun refusedLogoutStillForgetsSessionAndClearsPrivateState() {
+        val generation = seed()
+        expectRefusedLogout()
         assertStorageCleared(generation)
         assertFalse(vm.state.value.session.authenticated)
         assertTrue(values.isEmpty())

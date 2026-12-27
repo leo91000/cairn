@@ -96,9 +96,7 @@ impl Suspension {
         }
         record.account();
         self.save(record).await?;
-        Ok(record.finished
-            || (!record.ready && !paused)
-            || (record.ready && record.confirmed == Some(paused)))
+        Ok(record.ready || !paused)
     }
 
     pub async fn set_reason(&self, reason: &Reason, enabled: bool) -> Result<bool> {

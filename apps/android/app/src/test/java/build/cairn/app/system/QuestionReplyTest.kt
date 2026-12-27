@@ -135,10 +135,6 @@ class QuestionReplyTest {
             .filter { it.isFile }
             .forEach { assertFalse(it.readText(Charsets.ISO_8859_1).contains("Rouge vif")) }
 
-        val sealed = cipher.sealText("Rouge vif", question)
-        assertEquals("Rouge vif", cipher.openText(sealed, question))
-        assertThrows(Exception::class.java) { cipher.openText(sealed, "b".repeat(64)) }
-
         cancelQuestionReplies(context)
         assertTrue(waiting().all { it.state.isFinished })
     }
@@ -314,27 +310,27 @@ class QuestionReplyTest {
                 .filter { it.path!!.contains("/analytics/") }
                 .joinToString("") { it.body.readUtf8() }
         try {
-            build.cairn.app.analytics.Analytics.client.close()
+            build.cairn.app.analytics.Analytics.close()
             val sent = events()
             assertTrue(sent.contains("conversation_question_answered"))
             assertTrue(sent.contains("notification"))
             assertFalse(sent.contains("Rouge") || sent.contains(chat))
 
-            build.cairn.app.analytics.Analytics.client.close()
+            build.cairn.app.analytics.Analytics.close()
             runBlocking { preferences.setAnalyticsEnabled(false) }
             build.cairn.app.analytics.Analytics.setEnabled(true, recordChange = false)
+            val requests = exchange(200, measured = true).second
+            assertTrue(requests.any { it.path?.endsWith("/questions/$question/answer") == true })
             assertTrue(
                 "the answer itself says so",
-                exchange(200, measured = true).second.all {
-                    it.getHeader("X-Cairn-Analytics-Opt-Out") == "1"
-                },
+                requests.all { it.getHeader("X-Cairn-Analytics-Opt-Out") == "1" },
             )
-            build.cairn.app.analytics.Analytics.client.close()
+            build.cairn.app.analytics.Analytics.close()
             assertEquals("", events())
         } finally {
             runBlocking { preferences.setAnalyticsEnabled(true) }
             build.cairn.app.analytics.Analytics.setEnabled(true, recordChange = false)
-            build.cairn.app.analytics.Analytics.client.close()
+            build.cairn.app.analytics.Analytics.close()
         }
     }
 

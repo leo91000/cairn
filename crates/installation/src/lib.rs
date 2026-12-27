@@ -128,6 +128,9 @@ pub mod agents;
 extern crate self as cairn_installation;
 
 #[cfg(test)]
+mod test_capture;
+
+#[cfg(test)]
 pub(crate) mod test_process;
 
 #[cfg(test)]

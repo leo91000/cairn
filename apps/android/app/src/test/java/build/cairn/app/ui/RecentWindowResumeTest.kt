@@ -1,21 +1,15 @@
 package build.cairn.app.ui
 
 import android.app.Application
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.material3.Surface
-import androidx.compose.runtime.*
-import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
-import androidx.lifecycle.*
-import androidx.lifecycle.compose.LocalLifecycleOwner
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ApplicationProvider
 import build.cairn.app.data.*
+import build.cairn.app.initializeSynchronousWorkManager
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
-import kotlinx.coroutines.flow.first
 import okhttp3.mockwebserver.*
 import org.junit.Assert.*
 import org.junit.Rule
@@ -32,21 +26,10 @@ import org.robolectric.annotation.GraphicsMode
 class RecentWindowResumeTest {
     @get:Rule val compose = createComposeRule()
 
-    private class Owner : LifecycleOwner {
-        val registry = LifecycleRegistry(this)
-        override val lifecycle: Lifecycle
-            get() = registry
-    }
-
     @Test
     fun `a recent window replaces the history and older pages load from its boundary`() {
         val app = ApplicationProvider.getApplicationContext<Application>()
-        androidx.work.testing.WorkManagerTestInitHelper.initializeTestWorkManager(
-            app,
-            androidx.work.Configuration.Builder()
-                .setExecutor(androidx.work.testing.SynchronousExecutor())
-                .build(),
-        )
+        initializeSynchronousWorkManager(app)
         try {
             MockWebServer().use { server ->
                 val revision = "v2:fixture:1"
@@ -141,51 +124,13 @@ class RecentWindowResumeTest {
                                         )
                                     )
                             }
-                            val body =
-                                when (request.path?.substringBefore('?')) {
-                                    "/api/installations" -> beaconInstallationsFixture()
-                                    "/api/account/session" -> beaconAccountFixture("fixture")
-                                    "/api/installations/fixture/api/projects" ->
-                                        """{"projects":[]}"""
-                                    "/api/installations/fixture/api/agents" -> """{"agents":[]}"""
-                                    "/api/installations/fixture/api/skills" -> "[]"
-                                    "/api/installations/fixture/api/mcps" -> """{"mcps":[]}"""
-                                    else -> "{}"
-                                }
-                            return MockResponse()
-                                .setHeader("Content-Type", "application/json")
-                                .setBody(body)
+
+                            return historyFallbackResponse(request.path?.substringBefore('?'))
                         }
                     }
                 server.start()
-                val vm = CairnViewModel(app, MemoryVault(), beaconOrigin = "")
-                lateinit var owner: Owner
-                var opened by mutableStateOf(true)
-                compose.setContent {
-                    val workspace by vm.state.collectAsStateWithLifecycle()
-                    LaunchedEffect(Unit) {
-                        vm.state.first { it.ready }
-                        vm.connect(server.url("/").toString())
-                    }
-                    val testOwner = remember {
-                        Owner().also { it.registry.currentState = Lifecycle.State.RESUMED }
-                    }
-                    owner = testOwner
-                    if (workspace.session.authenticated && opened) {
-                        CompositionLocalProvider(LocalLifecycleOwner provides testOwner) {
-                            CairnTheme("dark") {
-                                Surface(Modifier.fillMaxSize()) {
-                                    ChatScreen(
-                                        vm,
-                                        workspace,
-                                        "aa61a476-87e5-5034-b813-8a63564107d7",
-                                        openChat = {},
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
+                val fixture = ScrollResumeFixture(compose, app, server)
+
                 fun rows() =
                     compose
                         .onNodeWithTag("conversation-history")
@@ -206,9 +151,9 @@ class RecentWindowResumeTest {
                     compose.onNodeWithText("Message 060").assertIsDisplayed()
 
                     // Returning while following asks for the recent window.
-                    compose.runOnIdle { owner.registry.currentState = Lifecycle.State.CREATED }
-                    compose.waitUntil(5000) { vm.api.streamCalls.isEmpty() }
-                    compose.runOnIdle { owner.registry.currentState = Lifecycle.State.RESUMED }
+                    compose.runOnIdle { fixture.lifecycle.currentState = Lifecycle.State.CREATED }
+                    compose.waitUntil(5000) { fixture.vm.api.streamCalls.isEmpty() }
+                    compose.runOnIdle { fixture.lifecycle.currentState = Lifecycle.State.RESUMED }
                     compose.waitUntil(10000) {
                         compose.waitForIdle()
                         olderRequests.size == 2
@@ -234,11 +179,11 @@ class RecentWindowResumeTest {
                     )
                 } finally {
                     compose.runOnIdle {
-                        owner.registry.currentState = Lifecycle.State.DESTROYED
-                        opened = false
+                        fixture.lifecycle.currentState = Lifecycle.State.DESTROYED
+                        fixture.opened = false
                     }
                     compose.waitForIdle()
-                    vm.api.closeStreams()
+                    fixture.vm.api.closeStreams()
                 }
             }
         } finally {

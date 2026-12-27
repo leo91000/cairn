@@ -1,5 +1,6 @@
 package build.cairn.app.ui
 
+import androidx.compose.ui.graphics.Color
 import build.cairn.app.data.*
 import java.time.LocalDateTime
 import java.time.ZoneId
@@ -357,7 +358,6 @@ class SignalPresentationTest {
 
     @Test
     fun `a snoozed conversation asks again tomorrow at nine, local time`() {
-        val zone = ZoneId.of("Europe/Paris")
         val evening = LocalDateTime.of(2026, 10, 20, 22, 30).atZone(zone).toInstant().toEpochMilli()
         assertEquals(
             LocalDateTime.of(2026, 10, 21, 9, 0).atZone(zone).toInstant().toEpochMilli(),
@@ -416,43 +416,32 @@ class SignalPresentationTest {
 
     @Test
     fun `search finds every kind of item with title matches first`() {
+        val reviewer =
+            Agent(
+                exclusiveNodes = emptyList(),
+                plugins = emptyList(),
+                revision = "",
+                createdAt = 0,
+                access =
+                    AccessPolicy(
+                        mcpTools = build.cairn.contracts.McpTools(emptyMap()),
+                        projects = null,
+                        skills = null,
+                        mcps = null,
+                    ),
+                id = "5ca9d6c5-caa1-5234-8069-c22f7aa2da85",
+                name = "Revue de code",
+                description = "Relit les PR",
+            )
+        val ops =
+            reviewer.copy(
+                id = "ae334e0d-2067-57a0-8791-222ba70e89e8",
+                name = "Ops",
+                description = "Revue des déploiements",
+            )
         val state =
             Workspace(
-                agents =
-                    listOf(
-                        Agent(
-                            exclusiveNodes = emptyList(),
-                            plugins = emptyList(),
-                            revision = "",
-                            createdAt = 0,
-                            access =
-                                AccessPolicy(
-                                    mcpTools = build.cairn.contracts.McpTools(emptyMap()),
-                                    projects = null,
-                                    skills = null,
-                                    mcps = null,
-                                ),
-                            id = "5ca9d6c5-caa1-5234-8069-c22f7aa2da85",
-                            name = "Revue de code",
-                            description = "Relit les PR",
-                        ),
-                        Agent(
-                            exclusiveNodes = emptyList(),
-                            plugins = emptyList(),
-                            revision = "",
-                            createdAt = 0,
-                            access =
-                                AccessPolicy(
-                                    mcpTools = build.cairn.contracts.McpTools(emptyMap()),
-                                    projects = null,
-                                    skills = null,
-                                    mcps = null,
-                                ),
-                            id = "ae334e0d-2067-57a0-8791-222ba70e89e8",
-                            name = "Ops",
-                            description = "Revue des déploiements",
-                        ),
-                    ),
+                agents = listOf(ops, reviewer),
                 projects =
                     listOf(
                         Project(
@@ -468,8 +457,8 @@ class SignalPresentationTest {
                 Chat(
                     id = "c",
                     title = "Relecture PR",
-                    agentName = "Revue de code",
-                    agentId = "5ca9d6c5-caa1-5234-8069-c22f7aa2da85",
+                    agentName = reviewer.name,
+                    agentId = reviewer.id,
                 ),
                 Chat(
                     id = "22db892f-1069-55df-8435-9b003528bdcf",
@@ -493,9 +482,9 @@ class SignalPresentationTest {
             }
         )
         // Title matches first: the agent named "Revue de code" before "Ops" (description only).
-        assertTrue(
-            hits.indexOfFirst { it.id == "5ca9d6c5-caa1-5234-8069-c22f7aa2da85" } <
-                hits.indexOfFirst { it.id == "ae334e0d-2067-57a0-8791-222ba70e89e8" }
+        assertEquals(
+            listOf(reviewer.id, ops.id),
+            hits.filter { it.kind == SearchKind.AGENT }.map { it.id },
         )
         assertEquals("Revue de code", hits.first { it.kind == SearchKind.CHAT }.avatar)
         assertTrue(searchWorkspace("   ", chats, state).isEmpty())
@@ -651,7 +640,10 @@ class SignalPresentationTest {
 
     @Test
     fun `identity colours and initials are stable`() {
-        assertEquals(identityColor("agent-1"), identityColor("agent-1"))
+        val first = identityColor("agent-1")
+        assertEquals(Color(0xFFD9542F), first)
+        assertEquals(Color(0xFFB23F8C), identityColor("agent-2"))
+        assertEquals(first, identityColor("agent-1"))
         assertEquals("R", initial("revue de code"))
         assertEquals("C", initial("  « Cairn »"))
         assertEquals("?", initial("   "))

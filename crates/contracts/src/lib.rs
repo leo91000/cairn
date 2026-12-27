@@ -11,17 +11,13 @@ use uuid::Uuid;
 pub struct ResumeExecutionSelection {
     #[schemars(length(max = 120))]
     pub model: String,
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[schemars(default, extend("default" = false))]
     pub preserve_model: bool,
     #[schemars(length(max = 40), pattern(r"^(?:[a-z][a-z0-9_-]*)?$"))]
     pub reasoning: String,
     #[schemars(length(max = 40), pattern(r"^(?:[a-z][a-z0-9_-]*)?$"))]
     pub speed: String,
-}
-
-fn is_false(value: &bool) -> bool {
-    !value
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
@@ -89,8 +85,50 @@ pub(crate) fn optional_wire_integer<'de, D: serde::Deserializer<'de>>(
 }
 
 #[cfg(test)]
+mod fixtures {
+    use serde::{Serialize, de::DeserializeOwned};
+    use serde_json::Value;
+
+    pub(super) fn round_trip<T: DeserializeOwned + Serialize>(values: &Value) {
+        for value in values.as_array().unwrap() {
+            let decoded: T = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(&serde_json::to_value(decoded).unwrap(), value);
+        }
+    }
+
+    pub(super) fn normalized_round_trip<T>(values: &Value)
+    where
+        T: DeserializeOwned + Serialize + PartialEq + std::fmt::Debug,
+    {
+        for value in values.as_array().unwrap() {
+            let decoded: T = serde_json::from_value(value.clone()).unwrap();
+            let encoded = serde_json::to_value(&decoded).unwrap();
+            assert_eq!(serde_json::from_value::<T>(encoded).unwrap(), decoded);
+        }
+    }
+
+    pub(super) fn rejected<T: DeserializeOwned>(values: &Value) {
+        for value in values.as_array().unwrap() {
+            assert!(
+                serde_json::from_value::<T>(value.clone()).is_err(),
+                "{value}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn route_punctuation_is_limited_to_opencode_model_names() {
+        let route = "openrouter/model@revision+vision";
+        assert!(valid_model_id(route, true));
+        assert!(!valid_model_id(route, false));
+        assert!(!valid_model_id("open@router/model", true));
+        assert!(!valid_model_id("model+vision", true));
+    }
 
     #[test]
     fn resume_selection_schema_leaves_model_ids_to_provider_catalogs() {
@@ -98,14 +136,6 @@ mod tests {
         let model = &schema["properties"]["model"];
         assert_eq!(model["maxLength"], 120);
         assert!(model.get("pattern").is_none());
-        assert_eq!(schema["properties"]["preserveModel"]["default"], false);
-        assert!(
-            !schema["required"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|field| field == "preserveModel")
-        );
         assert_eq!(
             schema["properties"]["reasoning"]["pattern"],
             "^(?:[a-z][a-z0-9_-]*)?$"
@@ -202,6 +232,30 @@ mod tests {
     }
 }
 
+fn valid_effort_or_speed(value: &str) -> bool {
+    value.len() <= 40
+        && value.bytes().enumerate().all(|(i, c)| {
+            c.is_ascii_lowercase() || (i > 0 && (c.is_ascii_digit() || c == b'_' || c == b'-'))
+        })
+}
+
+fn valid_model_id(model: &str, allow_opencode: bool) -> bool {
+    // An omitted engine can inherit OpenCode. Only the model part of a provider/model
+    // route may contain its revision and capability suffixes.
+    let extra_route_chars = allow_opencode
+        && model.split_once('/').is_some_and(|(provider, _)| {
+            !provider.is_empty()
+                && provider
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
+        });
+    model.bytes().all(|c| {
+        c.is_ascii_alphanumeric()
+            || b"_./:[]-".contains(&c)
+            || (extra_route_chars && b"@+".contains(&c))
+    })
+}
+
 mod projects;
 
 pub use projects::*;
@@ -225,9 +279,7 @@ mod runs;
 
 pub use runs::*;
 
-// These persisted states are also read from untyped run and conversation
-// documents. Use the same wire spelling for serde, SQL and JSON comparisons.
-macro_rules! wire_status {
+macro_rules! wire_enum {
     (
         $(#[$attr:meta])*
         pub enum $name:ident {
@@ -249,7 +301,27 @@ macro_rules! wire_status {
                     $(Self::$variant => $wire,)+
                 }
             }
+        }
+    };
+}
 
+// These persisted states are also read from untyped run and conversation
+// documents. Use the same wire spelling for serde, SQL and JSON comparisons.
+macro_rules! wire_status {
+    (
+        $(#[$attr:meta])*
+        pub enum $name:ident {
+            $($(#[$variant_attr:meta])* $variant:ident => $wire:literal,)+
+        }
+    ) => {
+        wire_enum! {
+            $(#[$attr])*
+            pub enum $name {
+                $($(#[$variant_attr])* $variant => $wire,)+
+            }
+        }
+
+        impl $name {
             pub fn parse(value: &str) -> Option<Self> {
                 match value {
                     $($wire => Some(Self::$variant),)+

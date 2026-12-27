@@ -49,8 +49,8 @@ function step(id: number, itemId: string, status: string, command = 'cargo test'
   }, status === 'completed' ? 'item.completed' : 'item.started')
 }
 
-function agent(status: 'in_progress' | 'completed'): ActivityArtifact {
-  const entries = activityEntries([
+function workerEntries(status: 'in_progress' | 'completed') {
+  return activityEntries([
     event(1, {
       id: 'early',
       type: 'subagent',
@@ -65,6 +65,10 @@ function agent(status: 'in_progress' | 'completed'): ActivityArtifact {
       status,
     }),
   ])
+}
+
+function agent(status: 'in_progress' | 'completed'): ActivityArtifact {
+  const entries = workerEntries(status)
   return entries[0]!.kind === 'team' ? entries[0]!.agents[0]! : undefined!
 }
 
@@ -128,6 +132,24 @@ it('reads a subagent’s steps when it opens, following every page', async () =>
   stop()
 })
 
+it('keeps every open reader past the cache limit and evicts a closed one first', async () => {
+  const workers = Array.from({ length: 51 }, (_, index) => {
+    const worker = agent('completed')
+    worker.subagent!.itemIds = [`agent-${index}`]
+    return worker
+  })
+  vi.mocked(api).mockResolvedValue({ events: [], nextAfter: 0, hasMore: false })
+  const open = ref(workers)
+  const { stop } = mount(() => open.value, () => false)
+  await vi.waitFor(() => expect(workers.every(worker => loadedSteps(worker)?.loaded)).toBe(true))
+
+  open.value = workers.slice(1)
+  await nextTick()
+  expect(loadedSteps(workers[0]!)).toBeUndefined()
+  expect(open.value.every(worker => loadedSteps(worker)?.loaded)).toBe(true)
+  stop()
+})
+
 it('reads a working subagent again from where it stopped, merging each step’s updates', async () => {
   pages({ events: [step(3, 'test', 'in_progress')], nextAfter: 3, hasMore: false })
   const current = ref(agent('in_progress'))
@@ -180,21 +202,7 @@ it('stops reading when the subagent closes and shows nested subagents once opene
   const open = ref([worker])
   const { stop } = mount(() => open.value, () => true)
   await vi.waitFor(() => expect(loadedSteps(worker)?.loaded).toBe(true))
-  const entries = activityEntries([
-    event(1, {
-      id: 'early',
-      type: 'subagent',
-      name: 'Worker',
-      status: 'in_progress',
-    }, 'item.started'),
-    event(2, {
-      id: 'agent',
-      replaces_id: 'early',
-      type: 'subagent',
-      name: 'Worker',
-      status: 'in_progress',
-    }),
-  ])
+  const entries = workerEntries('in_progress')
   expect(subagentTeams(entries).map(team => team.map(item => item.title))).toEqual([['Worker'], ['Nested']])
 
   open.value = []

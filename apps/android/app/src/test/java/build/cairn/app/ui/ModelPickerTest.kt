@@ -1,10 +1,15 @@
 package build.cairn.app.ui
 
+import android.content.ActivityNotFoundException
+import android.content.ContextWrapper
+import android.content.Intent
+import android.os.Bundle
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.*
 import androidx.compose.ui.unit.dp
@@ -402,6 +407,39 @@ class ModelPickerTest : ModelPickerCases() {
         compose.onNodeWithText("Gemini 4 Flare").performClick()
         compose.waitForIdle()
         assert(chosen == ("gemini-4-flare" to "")) { chosen.toString() }
+    }
+
+    @Test
+    fun usageLinkOffersCopyWhenNoBrowserCanOpenIt() {
+        var available = false
+        var opened: String? = null
+        compose.setContent {
+            val context = LocalContext.current
+            val browser =
+                remember(context) {
+                    object : ContextWrapper(context) {
+                        override fun startActivity(intent: Intent, options: Bundle?) {
+                            if (!available) throw ActivityNotFoundException()
+                            opened = intent.dataString
+                        }
+                    }
+                }
+            CairnTheme {
+                CompositionLocalProvider(LocalContext provides browser) {
+                    Column { SpeedUsageLink() }
+                }
+            }
+        }
+        val link = compose.onNodeWithText("Consommation selon votre offre")
+        compose.onNodeWithText("Copier le lien").assertDoesNotExist()
+        link.performClick()
+        compose.onNodeWithText("Impossible d’ouvrir le navigateur.").assertExists()
+        compose.onNodeWithText("Copier le lien").assertIsEnabled()
+
+        compose.runOnIdle { available = true }
+        link.performClick()
+        compose.onNodeWithText("Copier le lien").assertDoesNotExist()
+        compose.runOnIdle { assertEquals(SPEED_USAGE_URL, opened) }
     }
 
     @Test

@@ -315,42 +315,23 @@ private fun GoogleMark(modifier: Modifier = Modifier) {
         val inset = stroke / 2f
         val arcSize = Size(size.width - stroke, size.height - stroke)
         val topLeft = Offset(inset, inset)
-        drawArc(
-            color = Color(0xFFEA4335),
-            startAngle = 215f,
-            sweepAngle = 100f,
-            useCenter = false,
-            topLeft = topLeft,
-            size = arcSize,
-            style = Stroke(stroke, cap = StrokeCap.Butt),
-        )
-        drawArc(
-            color = Color(0xFFFBBC05),
-            startAngle = 140f,
-            sweepAngle = 78f,
-            useCenter = false,
-            topLeft = topLeft,
-            size = arcSize,
-            style = Stroke(stroke, cap = StrokeCap.Butt),
-        )
-        drawArc(
-            color = Color(0xFF34A853),
-            startAngle = 42f,
-            sweepAngle = 100f,
-            useCenter = false,
-            topLeft = topLeft,
-            size = arcSize,
-            style = Stroke(stroke, cap = StrokeCap.Butt),
-        )
-        drawArc(
-            color = Color(0xFF4285F4),
-            startAngle = -8f,
-            sweepAngle = 54f,
-            useCenter = false,
-            topLeft = topLeft,
-            size = arcSize,
-            style = Stroke(stroke, cap = StrokeCap.Butt),
-        )
+        val style = Stroke(stroke, cap = StrokeCap.Butt)
+        fun arc(color: Color, start: Float, sweep: Float) {
+            drawArc(
+                color = color,
+                startAngle = start,
+                sweepAngle = sweep,
+                useCenter = false,
+                topLeft = topLeft,
+                size = arcSize,
+                style = style,
+            )
+        }
+
+        arc(Color(0xFFEA4335), 215f, 100f)
+        arc(Color(0xFFFBBC05), 140f, 78f)
+        arc(Color(0xFF34A853), 42f, 100f)
+        arc(Color(0xFF4285F4), -8f, 54f)
         val midY = size.height * 0.51f
         drawPath(
             path =
@@ -359,7 +340,7 @@ private fun GoogleMark(modifier: Modifier = Modifier) {
                     lineTo(size.width * 0.94f, midY)
                 },
             color = Color(0xFF4285F4),
-            style = Stroke(stroke, cap = StrokeCap.Butt),
+            style = style,
         )
     }
 }

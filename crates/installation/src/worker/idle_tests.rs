@@ -1,5 +1,5 @@
 use super::*;
-use std::{env::VarError, sync::Arc};
+use std::{collections::BTreeSet, env::VarError, sync::Arc};
 
 #[test]
 fn the_window_is_bounded_and_can_be_disabled() {
@@ -36,7 +36,7 @@ fn only_per_turn_choices_keep_the_same_identity() {
         identity(&run) == identity(&next)
     };
     // Written out here, so a field added to either list needs its own review.
-    for field in [
+    let per_turn = [
         "model",
         "reasoning",
         "speed",
@@ -45,14 +45,19 @@ fn only_per_turn_choices_keep_the_same_identity() {
         "avatar",
         "revision",
         "codingAgentDefaults",
-    ] {
+    ];
+    assert_eq!(
+        BTreeSet::from(per_turn),
+        BTreeSet::from(PER_TURN_AGENT_FIELDS)
+    );
+    for field in per_turn {
         assert!(same(&|run| run["snapshot"]["agent"][field] = "x".into()));
     }
     assert!(same(&|run| run["status"] = "queued".into()));
     assert!(same(
         &|run| run["snapshot"]["task"]["prompt"] = "Next".into()
     ));
-    for field in [
+    let execution = [
         "nativePrincipals",
         "nativeAuthorityNodes",
         "nativeParentChatId",
@@ -66,7 +71,9 @@ fn only_per_turn_choices_keep_the_same_identity() {
         "requiredTags",
         "environmentAdmissionRevision",
         "environmentExpired",
-    ] {
+    ];
+    assert_eq!(BTreeSet::from(execution), BTreeSet::from(EXECUTION_FIELDS));
+    for field in execution {
         assert!(!same(&|run| run[field] = "x".into()), "{field}");
     }
     assert!(!same(

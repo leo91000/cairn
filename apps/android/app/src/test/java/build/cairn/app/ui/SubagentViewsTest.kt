@@ -23,7 +23,6 @@ import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
 import build.cairn.app.data.ChatEvent
-import java.io.File
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.*
 import org.junit.Assert.assertEquals
@@ -145,7 +144,7 @@ class SubagentViewsTest {
         compose.onNodeWithText("1 terminé").assertIsDisplayed()
         compose.onNodeWithText("All billing tests pass.").assertIsDisplayed()
         compose.onAllNodesWithTag("subagent").assertCountEquals(2)
-        capture("subagent-team")
+        compose.screenshot("subagent-team")
 
         compose.onAllNodesWithTag("subagent")[0].performClick()
         compose.onNodeWithTag("subagent-sheet").assertIsDisplayed()
@@ -157,7 +156,7 @@ class SubagentViewsTest {
         compose.onNodeWithText("Lire webhook.rs").assertIsDisplayed()
         compose.onNodeWithText("Dernier message").assertIsDisplayed()
         // The message itself renders through Markwon's TextView, outside Compose semantics.
-        capture("subagent-sheet")
+        compose.screenshot("subagent-sheet")
 
         // Subagents started together share the sheet as tabs.
         compose
@@ -174,6 +173,80 @@ class SubagentViewsTest {
                 .isNotEmpty()
         }
         compose.onNodeWithText("Ce sous-agent n’a signalé aucune étape.").assertIsDisplayed()
+    }
+
+    @Test
+    fun `a short prompt that wraps past three lines can expand and collapse`() {
+        val prompt = List(3) { "W".repeat(40) }.joinToString("\n")
+        val agent = team.last().copy(prompt = prompt)
+        compose.setContent {
+            CairnTheme("light") { SubagentSheet(listOf(listOf(agent)), agent.id, false, {}, {}) }
+        }
+
+        compose.onNodeWithText("Tout afficher").performClick()
+        compose.onNodeWithText("Réduire").performClick()
+        compose.onNodeWithText("Tout afficher").assertIsDisplayed()
+    }
+
+    @Test
+    fun `a failed prompt and report read can retry their shared event without reloading steps`() {
+        val full = events.last()
+        val agent =
+            team
+                .last()
+                .copy(
+                    prompt = "Audit…",
+                    result = "All…",
+                    promptEvent = full.id,
+                    resultEvent = full.id,
+                )
+        val source =
+            object : ActivitySource {
+                var details = 0
+                var steps = 0
+
+                override suspend fun content(chatId: String, eventId: Long): ChatEvent {
+                    assertEquals(full.id, eventId)
+                    if (++details == 1) error("Offline")
+                    return full
+                }
+
+                override suspend fun activity(
+                    chatId: String,
+                    after: Long,
+                    before: Long,
+                    parentIds: List<String>?,
+                    finishedFrom: Long?,
+                ): build.cairn.app.data.OpenedActivity {
+                    steps++
+                    return build.cairn.app.data.OpenedActivity(emptyList(), after)
+                }
+            }
+        compose.setContent {
+            val scope = rememberCoroutineScope()
+            val reader = remember { ActivityReader(source, scope) }
+            CairnTheme("light") {
+                CompositionLocalProvider(LocalActivityReader provides reader) {
+                    SubagentSheet(listOf(listOf(agent)), agent.id, false, {}, {})
+                }
+            }
+        }
+
+        compose.waitUntil(5_000) {
+            compose
+                .onAllNodesWithText("Ce sous-agent n’a signalé aucune étape.")
+                .fetchSemanticsNodes()
+                .isNotEmpty()
+        }
+        compose.onNodeWithText("Détails indisponibles · Offline").assertIsDisplayed()
+        compose.onNodeWithText("Consigne · Audit…").assertIsDisplayed()
+        compose.onNodeWithText("Réessayer").performClick()
+        compose.onNodeWithText("Consigne · ${team.last().prompt}").assertIsDisplayed()
+        compose.onNodeWithText("Réessayer").assertDoesNotExist()
+        compose.runOnIdle {
+            assertEquals(2, source.details)
+            assertEquals(1, source.steps)
+        }
     }
 
     @Test
@@ -202,39 +275,48 @@ class SubagentViewsTest {
             }
         }
         compose.onNodeWithText("1 sous-agent").assertIsDisplayed()
-        capture("subagent-bar")
+        compose.screenshot("subagent-bar")
         compose
             .onNodeWithContentDescription("1 sous-agent au travail. Ouvrir leur activité")
             .performClick()
         assertEquals(team.first().id, opened)
     }
 
-    @Test
-    fun `a press on the bar opens once even when a queued message moves it before release`() {
+    private inner class PhoneBar {
         val opened = mutableListOf<String>()
         var queued by mutableStateOf(false)
-        compose.setContent {
-            CairnTheme("light") {
-                Column(
-                    Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background),
-                    verticalArrangement = Arrangement.Bottom,
-                ) {
-                    SubagentBar(team, active = true) { opened += it }
-                    // The queue strip opens the composer below the bar and pushes it up.
-                    if (queued) Spacer(Modifier.height(72.dp))
-                    Spacer(Modifier.height(56.dp))
+
+        init {
+            compose.setContent {
+                CairnTheme("light") {
+                    Column(
+                        Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background),
+                        verticalArrangement = Arrangement.Bottom,
+                    ) {
+                        SubagentBar(team, active = true) { opened += it }
+                        // The queue strip opens the composer below the bar and pushes it up.
+                        if (queued) Spacer(Modifier.height(72.dp))
+                        Spacer(Modifier.height(56.dp))
+                    }
                 }
             }
         }
+
         val button =
             compose.onNodeWithContentDescription("1 sous-agent au travail. Ouvrir leur activité")
+    }
+
+    @Test
+    fun `a press on the bar opens once even when a queued message moves it before release`() {
+        val bar = PhoneBar()
+        val button = bar.button
         button.performClick()
         button.performSemanticsAction(SemanticsActions.OnClick)
-        assertEquals(listOf(team.first().id, team.first().id), opened)
+        assertEquals(listOf(team.first().id, team.first().id), bar.opened)
 
         val pressedTop = button.getBoundsInRoot().top
         button.performTouchInput { down(center) }
-        queued = true
+        bar.queued = true
         compose.waitForIdle()
         assertNotEquals(pressedTop, button.getBoundsInRoot().top)
         // The finger jitters where the button was, then lifts.
@@ -242,7 +324,7 @@ class SubagentViewsTest {
             moveBy(Offset(0f, 2f))
             up()
         }
-        assertEquals(3, opened.size)
+        assertEquals(3, bar.opened.size)
 
         // As with Compose's tap, a press that leaves the unmoved button and comes back opens
         // nothing, however short the excursion.
@@ -253,7 +335,7 @@ class SubagentViewsTest {
             moveTo(center)
             up()
         }
-        assertEquals(3, opened.size)
+        assertEquals(3, bar.opened.size)
 
         // A press dragged away from both positions opens nothing, even when it comes back.
         button.performTouchInput {
@@ -267,27 +349,13 @@ class SubagentViewsTest {
             moveTo(center)
             up()
         }
-        assertEquals(3, opened.size)
+        assertEquals(3, bar.opened.size)
     }
 
     @Test
     fun `a press near the bar's edge opens when it lifts just past it, moved or not`() {
-        val opened = mutableListOf<String>()
-        var queued by mutableStateOf(false)
-        compose.setContent {
-            CairnTheme("light") {
-                Column(
-                    Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background),
-                    verticalArrangement = Arrangement.Bottom,
-                ) {
-                    SubagentBar(team, active = true) { opened += it }
-                    if (queued) Spacer(Modifier.height(72.dp))
-                    Spacer(Modifier.height(56.dp))
-                }
-            }
-        }
-        val button =
-            compose.onNodeWithContentDescription("1 sous-agent au travail. Ouvrir leur activité")
+        val bar = PhoneBar()
+        val button = bar.button
 
         // As with Compose's tap, a lift just past the unmoved edge still counts.
         button.performTouchInput {
@@ -296,13 +364,13 @@ class SubagentViewsTest {
             updatePointerTo(0, Offset(centerX, height + 3f))
             up()
         }
-        assertEquals(1, opened.size)
+        assertEquals(1, bar.opened.size)
 
         // Pressed near the top edge, then the button moves up and the finger drifts a few pixels
         // past where that edge was: still within touch slop of the press, so it opens.
         val before = button.getBoundsInRoot().top
         button.performTouchInput { down(Offset(centerX, 2f)) }
-        queued = true
+        bar.queued = true
         compose.waitForIdle()
         val moved = with(compose.density) { (before - button.getBoundsInRoot().top).toPx() }
         assertTrue(moved > 0f)
@@ -310,7 +378,7 @@ class SubagentViewsTest {
             moveTo(Offset(centerX, moved - 3f))
             up()
         }
-        assertEquals(2, opened.size)
+        assertEquals(2, bar.opened.size)
     }
 
     @Test
@@ -340,9 +408,7 @@ class SubagentViewsTest {
         assertEquals(3, opened.size)
     }
 
-    @Test
-    @Config(qualifiers = "w720dp-h900dp-xhdpi")
-    fun `swiping the chip row or stopping its fling opens no chip`() {
+    private fun mountChipRow(open: (String) -> Unit): SemanticsNodeInteraction {
         val many =
             fixtureEntries(
                     (1..12).map { subagent("item.started", "Agent number $it") },
@@ -350,18 +416,23 @@ class SubagentViewsTest {
                 )
                 .single()
                 .agents
-        val opened = mutableListOf<String>()
         compose.setContent {
             CairnTheme("light") {
                 Column(Modifier.background(MaterialTheme.colorScheme.background)) {
-                    SubagentBar(many, active = true) { opened += it }
+                    SubagentBar(many, active = true, open = open)
                 }
             }
         }
-        val row =
-            compose.onNode(
-                SemanticsMatcher.keyIsDefined(SemanticsProperties.HorizontalScrollAxisRange)
-            )
+        return compose.onNode(
+            SemanticsMatcher.keyIsDefined(SemanticsProperties.HorizontalScrollAxisRange)
+        )
+    }
+
+    @Test
+    @Config(qualifiers = "w720dp-h900dp-xhdpi")
+    fun `swiping the chip row or stopping its fling opens no chip`() {
+        val opened = mutableListOf<String>()
+        val row = mountChipRow { opened += it }
         fun scrolled() =
             row.fetchSemanticsNode().config[SemanticsProperties.HorizontalScrollAxisRange].value()
         // A point on the chip nearest the row's middle, in the row's coordinates.
@@ -408,25 +479,8 @@ class SubagentViewsTest {
     @Test
     @Config(qualifiers = "w720dp-h900dp-xhdpi")
     fun `a chip clipped by the row still opens when a tap drifts past the row's edge`() {
-        val many =
-            fixtureEntries(
-                    (1..12).map { subagent("item.started", "Agent number $it") },
-                    chat = true,
-                )
-                .single()
-                .agents
         val opened = mutableListOf<String>()
-        compose.setContent {
-            CairnTheme("light") {
-                Column(Modifier.background(MaterialTheme.colorScheme.background)) {
-                    SubagentBar(many, active = true) { opened += it }
-                }
-            }
-        }
-        val row =
-            compose.onNode(
-                SemanticsMatcher.keyIsDefined(SemanticsProperties.HorizontalScrollAxisRange)
-            )
+        val row = mountChipRow { opened += it }
         val bounds = row.fetchSemanticsNode().boundsInRoot
         val clipped =
             compose
@@ -447,6 +501,24 @@ class SubagentViewsTest {
         assertEquals(1, opened.size)
     }
 
+    @Composable
+    private fun RecordPressInteractions(
+        source: MutableInteractionSource,
+        seen: MutableList<String>,
+    ) {
+        LaunchedEffect(source) {
+            source.interactions.collect {
+                seen +=
+                    when (it) {
+                        is PressInteraction.Press -> "press"
+                        is PressInteraction.Release -> "release"
+                        is PressInteraction.Cancel -> "cancel"
+                        else -> "other"
+                    }
+            }
+        }
+    }
+
     @Test
     fun `press feedback completes only when the press opens`() {
         val interactions = MutableInteractionSource()
@@ -455,17 +527,7 @@ class SubagentViewsTest {
         var queued by mutableStateOf(false)
         var wide by mutableStateOf(false)
         compose.setContent {
-            LaunchedEffect(interactions) {
-                interactions.interactions.collect {
-                    seen +=
-                        when (it) {
-                            is PressInteraction.Press -> "press"
-                            is PressInteraction.Release -> "release"
-                            is PressInteraction.Cancel -> "cancel"
-                            else -> "other"
-                        }
-                }
-            }
+            RecordPressInteractions(interactions, seen)
             CairnTheme("light") {
                 Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.Bottom) {
                     Surface(onClick = { opened++ }, interactionSource = interactions) {
@@ -539,17 +601,7 @@ class SubagentViewsTest {
         val interactions = MutableInteractionSource()
         val seen = mutableListOf<String>()
         compose.setContent {
-            LaunchedEffect(interactions) {
-                interactions.interactions.collect {
-                    seen +=
-                        when (it) {
-                            is PressInteraction.Press -> "press"
-                            is PressInteraction.Release -> "release"
-                            is PressInteraction.Cancel -> "cancel"
-                            else -> "other"
-                        }
-                }
-            }
+            RecordPressInteractions(interactions, seen)
             CairnTheme("light") {
                 Surface(onClick = {}, interactionSource = interactions) {
                     Box(
@@ -647,12 +699,6 @@ class SubagentViewsTest {
                 .asAndroidBitmap()
         }
 
-    /** Applies a change, then shows its first frames: enough for an instant change to show. */
-    private fun frames() {
-        compose.waitForIdle()
-        repeat(3) { compose.mainClock.advanceTimeByFrame() }
-    }
-
     @Test
     @Config(qualifiers = "w720dp-h900dp-xhdpi")
     fun `a subagent that reports back while shown pops its pill and dot once`() {
@@ -661,7 +707,7 @@ class SubagentViewsTest {
         compose.mainClock.autoAdvance = false
 
         agents = reported
-        frames()
+        compose.advanceFirstFrames()
         val moving = marks()
         compose.mainClock.advanceTimeBy(2_000)
         val rest = marks()
@@ -681,7 +727,7 @@ class SubagentViewsTest {
             compose.mainClock.autoAdvance = false
 
             agents = reported
-            frames()
+            compose.advanceFirstFrames()
             val first = marks()
             compose.mainClock.advanceTimeBy(2_000)
 
@@ -698,7 +744,7 @@ class SubagentViewsTest {
     fun `a subagent already finished when shown does not pop`() {
         compose.mainClock.autoAdvance = false
         compose.setContent { Reporting(reported) }
-        frames()
+        compose.advanceFirstFrames()
         val first = marks()
         compose.mainClock.advanceTimeBy(2_000)
 
@@ -715,23 +761,9 @@ class SubagentViewsTest {
         compose.waitForIdle()
         compose.mainClock.autoAdvance = false
         selected = team.last().id
-        frames()
+        compose.advanceFirstFrames()
         val pill = marks().getValue("subagent-pill")
         compose.mainClock.advanceTimeBy(1000)
         assertTrue(pill.sameAs(marks().getValue("subagent-pill")))
-    }
-
-    private fun capture(name: String) {
-        val dir = System.getProperty("cairn.screenshots.dir") ?: return
-        File(dir).mkdirs()
-        compose
-            .onRoot()
-            .captureToImage()
-            .asAndroidBitmap()
-            .compress(
-                android.graphics.Bitmap.CompressFormat.PNG,
-                100,
-                File(dir, "$name.png").outputStream(),
-            )
     }
 }

@@ -88,13 +88,7 @@ where
     }
     if args.first().is_some_and(|arg| arg == "browser-mcp") {
         let check = args.iter().skip(1).any(|arg| arg == "--check");
-        return match cairn_installation::browser_profiles::run_mcp_command(check) {
-            Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
-            Err(error) => {
-                eprintln!("{}", error.message);
-                ExitCode::FAILURE
-            }
-        };
+        return exit_code(cairn_installation::browser_profiles::run_mcp_command(check));
     }
     // Antigravity refuses the tool unless this prints an allow decision.
     if args.first().is_some_and(|arg| arg == "antigravity-hook") {
@@ -142,6 +136,10 @@ where
         // On Windows, neither can a thread that waits for console input.
         runtime.shutdown_timeout(Duration::from_secs(2));
     }
+    exit_code(result)
+}
+
+fn exit_code(result: Result<i32>) -> ExitCode {
     match result {
         Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
         Err(error) => {
@@ -454,15 +452,10 @@ async fn provider_launch(
 }
 
 #[cfg(unix)]
-/// Runs a periodic maintenance job until shutdown; failures are logged and retried.
-fn spawn_periodic(
-    service: &Arc<Service>,
-    operation: &'static str,
-    period: Duration,
-) -> tokio::task::JoinHandle<()> {
+fn spawn_account_polling(service: &Arc<Service>) -> tokio::task::JoinHandle<()> {
     let s = service.clone();
     tokio::spawn(async move {
-        let mut timer = tokio::time::interval(period);
+        let mut timer = tokio::time::interval(Duration::from_secs(15));
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
@@ -470,7 +463,7 @@ fn spawn_periodic(
                 _ = timer.tick() => {
                     let result = s.accounts.poll(&s, true).await;
                     if let Err(error) = result {
-                        tracing::warn!(operation, error = %error, "Background operation failed");
+                        tracing::warn!(operation = "accounts", error = %error, "Background operation failed");
                     }
                 }
             }
@@ -617,11 +610,7 @@ where
             background.push(tokio::spawn(cairn_installation::rules::engine::start(
                 service.clone(),
             )));
-            background.push(spawn_periodic(
-                &service,
-                "accounts",
-                Duration::from_secs(15),
-            ));
+            background.push(spawn_account_polling(&service));
         }
         ready.cancel();
         println!("Listening on http://{address}");

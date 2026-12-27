@@ -1,7 +1,7 @@
 //! Rule templates (ADR-0075, « Modèles de règles »): ready-made sets of hook rules a
 //! plugin declares. Installing one asks for its parameters, then creates ordinary rules
 //! owned by whoever installs it, with no link to the template.
-use crate::{Manifest, client_default, short, slug};
+use crate::{Manifest, client_default, identifier, short, slug};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -112,13 +112,6 @@ pub fn placeholder(value: &Value) -> Option<Result<Placeholder<'_>, &'static str
         return Some(Err("A rule template placeholder has unknown fields."));
     }
     Some(Ok(Placeholder { name, ids }))
-}
-
-fn identifier(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 40
-        && name.starts_with(|c: char| c.is_ascii_lowercase())
-        && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
 }
 
 fn placeholders(
@@ -247,7 +240,7 @@ mod tests {
     use crate::Manifest;
     use serde_json::{Value, json};
 
-    fn manifest(templates: &Value) -> Result<(), &'static str> {
+    fn manifest(templates: &Value) -> Manifest {
         serde_json::from_value::<Manifest>(json!({
             "id": "chat", "name": "Chat", "version": "1", "apiVersion": 2,
             "capabilities": ["hooks"], "agentAccess": {},
@@ -255,8 +248,7 @@ mod tests {
             "hooks": [{ "name": "message", "description": "Message", "payloadSchema": { "type": "object" } }],
             "ruleTemplates": templates,
         }))
-        .map_err(|_| "parse")?
-        .validate()
+        .unwrap()
     }
 
     fn template() -> Value {
@@ -293,8 +285,12 @@ mod tests {
 
     #[test]
     fn templates_declare_used_parameters_of_known_kinds() {
-        assert!(manifest(&json!([template()])).is_ok());
-        assert!(manifest(&json!([template(), template()])).is_err());
+        assert!(manifest(&json!([template()])).validate().is_ok());
+        assert!(
+            manifest(&json!([template(), template()]))
+                .validate()
+                .is_err()
+        );
 
         let invalid: [(&str, Value); 11] = [
             ("/name", json!("Not a slug")),
@@ -319,40 +315,39 @@ mod tests {
                 Value::Array(items) => items[key.parse::<usize>().unwrap()] = value,
                 parent => parent[key] = value,
             }
-            assert!(manifest(&json!([changed])).is_err(), "{pointer}");
+            assert!(manifest(&json!([changed])).validate().is_err(), "{pointer}");
         }
 
         let mut unused = template();
-        unused["parameters"][2]["name"] = "other".into();
-        assert!(manifest(&json!([unused])).is_err());
+        unused["parameters"].as_array_mut().unwrap().push(json!({
+            "name": "other", "title": "Other", "kind": "text",
+        }));
+        assert_eq!(
+            manifest(&json!([unused])).validate(),
+            Err("A rule template declares a parameter its rules do not use.")
+        );
+
         let mut field = template();
         field["rules"][0]["executionAgentId"]["field"] = "id".into();
-        assert!(manifest(&json!([field])).is_err());
+        assert!(manifest(&json!([field])).validate().is_err());
         let mut extra = template();
         extra["rules"][0]["executionAgentId"]["other"] = true.into();
-        assert!(manifest(&json!([extra])).is_err());
+        assert!(manifest(&json!([extra])).validate().is_err());
     }
 
     #[test]
     fn the_approved_digest_covers_the_templates() {
-        let parse = |templates: Value| {
-            serde_json::from_value::<Manifest>(json!({
-                "id": "chat", "name": "Chat", "version": "1", "apiVersion": 2,
-                "capabilities": ["hooks"], "agentAccess": {},
-                "resources": [{ "name": "channel", "description": "Channel" }],
-                "hooks": [{ "name": "message", "description": "Message", "payloadSchema": { "type": "object" } }],
-                "ruleTemplates": templates,
-            }))
-            .unwrap()
-        };
         let source = crate::Sources::default();
-        let original = source.digest(&parse(json!([template()]))).unwrap();
+        let original = source.digest(&manifest(&json!([template()]))).unwrap();
         let mut changed = template();
         changed["rules"][0]["name"] = "Changed".into();
-        assert_ne!(original, source.digest(&parse(json!([changed]))).unwrap());
+        assert_ne!(
+            original,
+            source.digest(&manifest(&json!([changed]))).unwrap()
+        );
         assert_eq!(
             original,
-            source.digest(&parse(json!([template()]))).unwrap()
+            source.digest(&manifest(&json!([template()]))).unwrap()
         );
     }
 }

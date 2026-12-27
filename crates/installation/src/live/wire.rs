@@ -90,15 +90,43 @@ fn output_tail(output: &str) -> String {
 
 /// Lines a unified diff adds and removes, without its file headers.
 fn diff_counts(diff: &str) -> (usize, usize) {
-    diff.lines().fold((0, 0), |(added, removed), line| {
-        if line.starts_with('+') && !line.starts_with("+++") {
-            (added + 1, removed)
-        } else if line.starts_with('-') && !line.starts_with("---") {
-            (added, removed + 1)
-        } else {
-            (added, removed)
+    static HUNK: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^@@ -[0-9]+(?:,([0-9]+))? \+[0-9]+(?:,([0-9]+))? @@").unwrap()
+    });
+    let (mut added, mut removed) = (0, 0);
+    let mut remaining = 0usize;
+    for line in diff.lines() {
+        if line.starts_with("@@") {
+            remaining = HUNK.captures(line).map_or(0, |captures| {
+                let count = |index| {
+                    captures
+                        .get(index)
+                        .and_then(|v| v.as_str().parse::<usize>().ok())
+                        .unwrap_or(1)
+                };
+                count(1).saturating_add(count(2))
+            });
+        } else if line.starts_with(' ') {
+            // Context lines count against both sides of the hunk.
+            remaining = remaining.saturating_sub(2);
+        } else if line.starts_with(['+', '-']) {
+            if remaining == 0
+                && (line.starts_with("+++ ")
+                    || line.starts_with("--- ")
+                    || line.starts_with("+++\t")
+                    || line.starts_with("---\t"))
+            {
+                continue;
+            }
+            remaining = remaining.saturating_sub(1);
+            if line.starts_with('+') {
+                added += 1;
+            } else {
+                removed += 1;
+            }
         }
-    })
+    }
+    (added, removed)
 }
 
 fn summarize_item(item: &mut Map<String, Value>) -> bool {
@@ -110,7 +138,10 @@ fn summarize_item(item: &mut Map<String, Value>) -> bool {
     let mut omitted = false;
     match item_type.as_str() {
         "command_execution" => {
-            if let Some(output) = item.remove("aggregated_output") {
+            // Codex can retain the original field alongside the normalized one.
+            let original = item.remove("aggregatedOutput");
+            omitted |= present(original.as_ref());
+            if let Some(output) = item.remove("aggregated_output").or(original) {
                 omitted |= present(Some(&output));
                 let output = match output {
                     Value::String(text) => text,
@@ -335,6 +366,15 @@ fn unplaced(event: &Event) -> bool {
     matches!(event.kind, EventKind::ContextUsage | EventKind::Artifact)
 }
 
+fn started_at(event: &Event) -> i64 {
+    event
+        .payload
+        .as_ref()
+        .and_then(|payload| serde_json::from_str::<Value>(payload.get()).ok())
+        .and_then(|payload| payload["item"]["started_at"].as_i64())
+        .unwrap_or(event.created_at)
+}
+
 fn set_started_at(event: &mut Event, started_at: i64) {
     let Some(mut payload) = event
         .payload
@@ -456,25 +496,20 @@ pub(crate) fn start_at_earliest(event: &mut Event, starts: &HashMap<String, i64>
     let Some(&start) = starts.get(&item.id) else {
         return;
     };
-    let current = event
-        .payload
-        .as_ref()
-        .and_then(|payload| serde_json::from_str::<Value>(payload.get()).ok())
-        .and_then(|payload| payload["item"]["started_at"].as_i64())
-        .unwrap_or(event.created_at);
-    if start < current {
+    if start < started_at(event) {
         set_started_at(event, start);
     }
 }
 
 /// A finished call, which a run of finished work can fold. Engines record a tool call's
 /// start: one whose start is not in the page started in an older page, which shows it
-/// started or updated, so it stays here to complete it. Thinking that Claude Code did not
-/// stream arrives once, complete, with no earlier snapshot.
-fn foldable(event: &Event, item: Option<&Item>) -> bool {
+/// started or updated, so it stays here to complete it. Only a page reaching the turn
+/// boundary can distinguish unstreamed Claude thinking from a completion on its own.
+fn foldable(event: &Event, item: Option<&Item>, saw_boundary: bool) -> bool {
     event.kind == EventKind::ItemCompleted
         && item.is_some_and(|item| {
-            (item.begins || (item.kind == "reasoning" && item.first == event.id))
+            let standalone = saw_boundary && item.kind == "reasoning" && item.first == event.id;
+            (item.begins || standalone)
                 && item.call()
                 && item.parent.is_empty()
                 && !item.failed
@@ -527,14 +562,7 @@ fn fold_runs(events: Vec<(Event, Option<Item>)>) -> Vec<(Event, Option<Item>)> {
         // The earliest start among its calls, which need not be the first to finish.
         let started_at = run
             .iter()
-            .map(|(event, _)| {
-                event
-                    .payload
-                    .as_ref()
-                    .and_then(|payload| serde_json::from_str::<Value>(payload.get()).ok())
-                    .and_then(|payload| payload["item"]["started_at"].as_i64())
-                    .unwrap_or(event.created_at)
-            })
+            .map(|(event, _)| started_at(event))
             .min()
             .unwrap_or(first.created_at);
         let folded = Event {
@@ -561,8 +589,10 @@ fn fold_runs(events: Vec<(Event, Option<Item>)>) -> Vec<(Event, Option<Item>)> {
         result.push((folded, None));
         result[start..].sort_by_key(|(event, _)| event.id);
     };
+    let mut saw_boundary = false;
     for (index, (event, item)) in events.into_iter().enumerate() {
-        if index < last_end && foldable(&event, item.as_ref()) {
+        saw_boundary = saw_boundary || turn_boundary(&event);
+        if index < last_end && foldable(&event, item.as_ref(), saw_boundary) {
             run.push((event, item));
             continue;
         }
@@ -575,7 +605,6 @@ fn fold_runs(events: Vec<(Event, Option<Item>)>) -> Vec<(Event, Option<Item>)> {
         flush(&mut result, &mut run, &mut aside);
         result.push((event, item));
     }
-    flush(&mut result, &mut run, &mut aside);
     result
 }
 
@@ -683,6 +712,27 @@ mod tests {
             unchanged.payload.unwrap().get(),
             small.payload.unwrap().get()
         );
+    }
+
+    #[test]
+    fn codex_command_summaries_omit_both_output_fields() {
+        let output = "x".repeat(600);
+        let command = crate::coding_agent::codex_process::chat_item(
+            json!({
+                "id": "c",
+                "type": "commandExecution",
+                "aggregatedOutput": output,
+            }),
+            false,
+        );
+        let mut run = event(1, "item.completed", &json!({ "item": command }));
+        summarize(&mut run);
+        let summary = item(&run);
+        assert!(summary.get("aggregated_output").is_none());
+        assert!(summary.get("aggregatedOutput").is_none());
+        assert_eq!(summary["output_tail"], output_tail(&output));
+        assert_eq!(summary["output_bytes"], 600);
+        assert_eq!(summary["detail_omitted"], true);
     }
 
     #[test]
@@ -847,6 +897,12 @@ mod tests {
     }
 
     #[test]
+    fn increment_and_decrement_lines_count_as_changes() {
+        let diff = "--- a/main.c\n+++ b/main.c\n@@ -1 +1,2 @@\n---i;\n+++i;\n+++ j;\n---\ta/next\n+++\tb/next";
+        assert_eq!(diff_counts(diff), (2, 1));
+    }
+
+    #[test]
     fn a_file_change_keeps_its_line_counts() {
         let mut diff = event(
             1,
@@ -926,20 +982,54 @@ mod tests {
                 &json!({"item": {"id": format!("t{id}"), "type": "reasoning", "text": "Next"}}),
             )
         };
-        let mut events = vec![event(1, "chat.user", &json!({}))];
-        for (call, id) in [("bash", 2), ("read", 5), ("edit", 8)] {
+        let mut events = vec![
+            event(1, "chat.user", &json!({})),
+            event(2, "turn.started", &json!({})),
+        ];
+        for (call, id) in [("bash", 3), ("read", 6), ("edit", 9)] {
             events.push(thinking(id));
             events.push(command(id + 1, "item.started", call, None));
             events.push(command(id + 2, "item.completed", call, Some(0)));
         }
-        events.push(event(11, "turn.completed", &json!({})));
+        events.push(event(12, "turn.completed", &json!({})));
         let window = page(events, Shape::Window);
         let kinds: Vec<&str> = window.iter().map(|event| event.kind.as_str()).collect();
-        assert_eq!(kinds, ["chat.user", FOLDED, "turn.completed"]);
+        assert_eq!(
+            kinds,
+            ["chat.user", "turn.started", FOLDED, "turn.completed"]
+        );
         let folded: Value =
-            serde_json::from_str(window[1].payload.as_ref().unwrap().get()).unwrap();
+            serde_json::from_str(window[2].payload.as_ref().unwrap().get()).unwrap();
         assert_eq!(folded["count"], 6);
-        assert_eq!(folded["startedAt"], 2000);
+        assert_eq!(folded["startedAt"], 3000);
+    }
+
+    #[test]
+    fn a_reasoning_completion_at_the_page_boundary_stays_visible() {
+        let thinking = json!({ "item": {
+            "id": "assistant-reasoning-1",
+            "type": "reasoning",
+            "text": "Next",
+        }});
+        let events = vec![
+            event(1, "item.started", &thinking),
+            event(2, "item.completed", &thinking),
+            command(3, "item.started", "a", None),
+            command(4, "item.completed", "a", Some(0)),
+            command(5, "item.started", "b", None),
+            command(6, "item.completed", "b", Some(0)),
+            event(7, "turn.completed", &json!({})),
+        ];
+        let split = page(events[1..].to_vec(), Shape::Window);
+        assert_eq!(
+            split.iter().map(|event| event.id).collect::<Vec<_>>(),
+            [2, 4, 6, 7]
+        );
+
+        let whole = page(events, Shape::Window);
+        assert_eq!(whole[0].kind.as_str(), FOLDED);
+        let folded: Value = serde_json::from_str(whole[0].payload.as_ref().unwrap().get()).unwrap();
+        assert_eq!(folded["startedAt"], 1000);
     }
 
     #[test]

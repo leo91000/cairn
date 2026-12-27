@@ -66,16 +66,7 @@ async fn conversation_updates_arrive_through_the_real_relay() {
         serde_json::json!([])
     );
 
-    let response = relay
-        .app
-        .client
-        .post(format!("{}/chats", relay.base))
-        .header("cookie", &relay.cookie)
-        .header("origin", &relay.app.url)
-        .header("x-csrf-token", relay.session["csrf"].as_str().unwrap())
-        .json(&serde_json::json!({}))
-        .expect_status(StatusCode::OK)
-        .await;
+    let response = relay.create_chat().await;
     let chat: Value = response.json().await.unwrap();
     assert_eq!(
         stream.batch().await.1["chatChanges"]["upserts"][0]["id"],

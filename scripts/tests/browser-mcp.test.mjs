@@ -20,6 +20,7 @@ import {
   describe,
   expect,
   it,
+  onTestFinished,
   vi,
 } from 'vitest'
 import { detectCaptchaFromMetadata, isCaptchaSelector } from '../../deploy/browser/lib/captcha.mjs'
@@ -62,6 +63,27 @@ import {
 import { createHandler } from '../../deploy/browser/mcp-server.mjs'
 import { BROWSER_TOOL_NAMES } from '../../deploy/browser/tools.mjs'
 
+async function testDirectory(prefix) {
+  const directory = await mkdtemp(path.join(os.tmpdir(), prefix))
+  onTestFinished(() => rm(directory, { recursive: true, force: true }))
+  return directory
+}
+
+function dispatchTool(handler, id, name, args) {
+  return handler.dispatch({
+    jsonrpc: '2.0',
+    id,
+    method: 'tools/call',
+    params: { name, arguments: args },
+  })
+}
+
+function createToolCaller(session) {
+  const handler = createHandler(session)
+  let nextId = 1
+  return async (name, args) => (await dispatchTool(handler, nextId++, name, args)).result
+}
+
 class FakeDownload {
   constructor({
     url,
@@ -73,11 +95,9 @@ class FakeDownload {
   }) {
     this._url = url
     this._suggested = suggestedFilename
-    this._content = content
     this._failure = failure
     this._staged = path.join(stagingDir, `staged-${Math.random().toString(36).slice(2)}`)
     this.canceled = false
-    this.deleted = false
     this._ready = (async () => {
       await new Promise(resolve => setTimeout(resolve, delayMs))
       if (!failure)
@@ -109,7 +129,6 @@ class FakeDownload {
   }
 
   async delete() {
-    this.deleted = true
     await rm(this._staged, { force: true })
   }
 
@@ -293,10 +312,14 @@ class FakePage extends EventEmitter {
   }
 }
 
-// These sessions use a fake browser: they need no virtual screen.
+// Fake browsers should never probe the host's display or graphics cards.
 class BrowserSession extends ManagedBrowserSession {
   constructor(options) {
-    super({ startDisplay: async () => ({ env: { DISPLAY: ':99' }, stop() {} }), ...options })
+    super({
+      startDisplay: async () => ({ env: { DISPLAY: ':99' }, stop() {} }),
+      findGraphics: async () => [{ name: 'software rendering', args: [], env: {} }],
+      ...options,
+    })
   }
 }
 
@@ -323,6 +346,26 @@ class FakeContext extends EventEmitter {
   async close() {
     this.closed = true
     this.emit('close')
+  }
+}
+
+function singlePageContext({ url, ...overrides }) {
+  const page = {
+    url,
+    isClosed: () => false,
+    frames: () => [{ url }],
+    on: () => {},
+    evaluate: async () => ({ selectors: [], text: '' }),
+    ...overrides,
+  }
+
+  return {
+    setDefaultTimeout: () => {},
+    addInitScript: async () => {},
+    on: () => {},
+    pages: () => [page],
+    newPage: async () => page,
+    close: async () => {},
   }
 }
 
@@ -367,7 +410,6 @@ describe('patchright browser MCP helpers', () => {
       expect(await readFile(path.join(target, 'Default/Network/Cookies'), 'utf8')).toBe('cookies')
       await expect(stat(path.join(target, 'WasmTtsEngine'))).rejects.toThrow()
 
-      // Reject path traversal payloads in corrupt archives
       const badArchive = archiveOf([{ path: '../escape', size: 1 }], 'x')
       await expect(unpackProfileArchive(badArchive, target)).rejects.toThrow(/Unsafe browser profile path/)
     }
@@ -489,65 +531,33 @@ describe('patchright browser MCP helpers', () => {
     expect(listed.result.tools.map(t => t.name)).toEqual(BROWSER_TOOL_NAMES)
     expect(BROWSER_TOOL_NAMES.some(name => name.includes('console'))).toBe(false)
 
-    // Navigate and verify no console listener was attached
-    const nav = await handler.dispatch({
-      jsonrpc: '2.0',
-      id: 3,
-      method: 'tools/call',
-      params: { name: 'browser_navigate', arguments: { url: 'https://portal.example.test/login' } },
-    })
+    const nav = await dispatchTool(handler, 3, 'browser_navigate', { url: 'https://portal.example.test/login' })
     expect(nav.result.isError).toBeUndefined()
     expect(page.listenedEvents).not.toContain('console')
     expect(page.listenedEvents).toContain('pageerror')
 
-    // Emit page error and verify it is captured
     page.emit('pageerror', new Error('Uncaught ReferenceError: boom'))
-    const errs = await handler.dispatch({
-      jsonrpc: '2.0',
-      id: 4,
-      method: 'tools/call',
-      params: { name: 'browser_page_errors', arguments: {} },
-    })
+    const errs = await dispatchTool(handler, 4, 'browser_page_errors', {})
     expect(errs.result.structuredContent.errors).toHaveLength(1)
     expect(errs.result.structuredContent.errors[0].message).toContain('ReferenceError: boom')
 
     // Snapshot to collect @e refs
-    const snap = await handler.dispatch({
-      jsonrpc: '2.0',
-      id: 5,
-      method: 'tools/call',
-      params: { name: 'browser_snapshot', arguments: {} },
-    })
+    const snap = await dispatchTool(handler, 5, 'browser_snapshot', {})
     expect(snap.result.structuredContent.elements).toHaveLength(3)
 
     // Owner decision (ADR-0101): plain text is accepted in a password input.
-    const plainFill = await handler.dispatch({
-      jsonrpc: '2.0',
-      id: 6,
-      method: 'tools/call',
-      params: { name: 'browser_fill', arguments: { ref: '@e2', value: 'plaintext' } },
-    })
+    const plainFill = await dispatchTool(handler, 6, 'browser_fill', { ref: '@e2', value: 'plaintext' })
     expect(plainFill.result.isError).toBeUndefined()
 
     // Exactly one source: neither or both is a clear error.
     for (const args of [{ ref: '@e2' }, { ref: '@e2', value: 'x', secret: { reference: 'op://v/i/f' } }]) {
-      const invalid = await handler.dispatch({
-        jsonrpc: '2.0',
-        id: 60,
-        method: 'tools/call',
-        params: { name: 'browser_fill', arguments: args },
-      })
+      const invalid = await dispatchTool(handler, 60, 'browser_fill', args)
       expect(invalid.result.isError).toBe(true)
       expect(invalid.result.content[0].text).toContain('exactly one of value')
     }
 
     for (const secret of [{}, { reference: 'op://v/i/f', file: '/x' }, { reference: 'op://v/i/f', key: 'K' }]) {
-      const invalid = await handler.dispatch({
-        jsonrpc: '2.0',
-        id: 61,
-        method: 'tools/call',
-        params: { name: 'browser_fill', arguments: { ref: '@e2', secret } },
-      })
+      const invalid = await dispatchTool(handler, 61, 'browser_fill', { ref: '@e2', secret })
       expect(invalid.result.isError).toBe(true)
     }
 
@@ -555,14 +565,9 @@ describe('patchright browser MCP helpers', () => {
     page.filledValues.length = 0
 
     // A secret is typed into the page and redacted from future outputs.
-    const secFill = await handler.dispatch({
-      jsonrpc: '2.0',
-      id: 7,
-      method: 'tools/call',
-      params: {
-        name: 'browser_fill',
-        arguments: { ref: '@e2', secret: { accountId: 'acc-1', reference: 'op://Work/Portal/password' } },
-      },
+    const secFill = await dispatchTool(handler, 7, 'browser_fill', {
+      ref: '@e2',
+      secret: { accountId: 'acc-1', reference: 'op://Work/Portal/password' },
     })
     expect(secFill.result.isError).toBeUndefined()
     expect(secFill.result.structuredContent.filledFromSecret).toBe(true)
@@ -574,63 +579,30 @@ describe('patchright browser MCP helpers', () => {
 
     // If the page somehow echoes the secret, snapshot redacts it
     page._secretLeak = 'TopSecretPass!42'
-    const redactedSnap = await handler.dispatch({
-      jsonrpc: '2.0',
-      id: 8,
-      method: 'tools/call',
-      params: { name: 'browser_snapshot', arguments: {} },
-    })
+    const redactedSnap = await dispatchTool(handler, 8, 'browser_snapshot', {})
     expect(JSON.stringify(redactedSnap)).not.toContain('TopSecretPass!42')
     expect(redactedSnap.result.structuredContent.text).toContain('[REDACTED]')
 
     // Owner decision (ADR-0101): clicking CAPTCHA / human-verification controls is allowed.
-    const captchaClick = await handler.dispatch({
-      jsonrpc: '2.0',
-      id: 9,
-      method: 'tools/call',
-      params: { name: 'browser_click', arguments: { ref: '@e3' } },
-    })
+    const captchaClick = await dispatchTool(handler, 9, 'browser_click', { ref: '@e3' })
     expect(captchaClick.result.isError).toBeUndefined()
     expect(page.clickedSelectors).toContain('[data-cairn-ref="@e3"]')
-    const captchaSelectorClick = await handler.dispatch({
-      jsonrpc: '2.0',
-      id: 90,
-      method: 'tools/call',
-      params: { name: 'browser_click', arguments: { selector: '.cf-turnstile input[name="captcha"]' } },
+    const captchaSelectorClick = await dispatchTool(handler, 90, 'browser_click', {
+      selector: '.cf-turnstile input[name="captcha"]',
     })
     expect(captchaSelectorClick.result.isError).toBeUndefined()
     expect(page.clickedSelectors).toContain('.cf-turnstile input[name="captcha"]')
 
     // Navigating to a CAPTCHA page still reports humanVerification for the agent to solve it.
-    const captchaNav = await handler.dispatch({
-      jsonrpc: '2.0',
-      id: 10,
-      method: 'tools/call',
-      params: { name: 'browser_navigate', arguments: { url: 'https://portal.example.test/captcha' } },
-    })
+    const captchaNav = await dispatchTool(handler, 10, 'browser_navigate', { url: 'https://portal.example.test/captcha' })
     expect(captchaNav.result.structuredContent.humanVerification.humanVerificationRequired).toBe(true)
-    const captchaFill = await handler.dispatch({
-      jsonrpc: '2.0',
-      id: 100,
-      method: 'tools/call',
-      params: { name: 'browser_fill', arguments: { selector: '#captcha-answer', value: 'answer' } },
-    })
+    const captchaFill = await dispatchTool(handler, 100, 'browser_fill', { selector: '#captcha-answer', value: 'answer' })
     expect(captchaFill.result.isError).toBeUndefined()
-    const captchaPress = await handler.dispatch({
-      jsonrpc: '2.0',
-      id: 101,
-      method: 'tools/call',
-      params: { name: 'browser_press', arguments: { key: 'Enter' } },
-    })
+    const captchaPress = await dispatchTool(handler, 101, 'browser_press', { key: 'Enter' })
     expect(captchaPress.result.isError).toBeUndefined()
 
     // Closing persists encrypted profile and deletes temp directory
-    const closed = await handler.dispatch({
-      jsonrpc: '2.0',
-      id: 11,
-      method: 'tools/call',
-      params: { name: 'browser_close', arguments: {} },
-    })
+    const closed = await dispatchTool(handler, 11, 'browser_close', {})
     expect(closed.result.structuredContent.saved).toBe(true)
     expect(pushed.leaseId).toBe('lease-1')
     expect(pushed.release).toBe(true)
@@ -643,7 +615,7 @@ describe('patchright browser MCP helpers', () => {
     const stopped = []
     let failLaunch = false
     let startDisplay = async () => ({ env: { DISPLAY: ':42' }, stop: () => stopped.push(':42') })
-    const session = new ManagedBrowserSession({
+    const session = new BrowserSession({
       syncEnabled: false,
       startDisplay: () => startDisplay(),
       loadChromium: async () => ({
@@ -978,7 +950,7 @@ describe('patchright browser MCP helpers', () => {
     }
   })
 
-  it('bundles the native browser archive with SHA-256 manifest', async () => {
+  it('bundles a deterministic native browser archive with a SHA-256 manifest', async () => {
     const { execFileSync } = await import('node:child_process')
     const { createNativeBrowserArchive } = await import('../../deploy/nodes/bundle-native-browser.mjs')
     const root = await mkdtemp(path.join(os.tmpdir(), 'cairn-browser-bundle-'))
@@ -990,6 +962,7 @@ describe('patchright browser MCP helpers', () => {
       await writeFile(path.join(src, 'mcp-server.mjs'), 'console.log("ok")\n')
       await writeFile(path.join(src, 'lib/session.mjs'), 'export const ok = true\n')
       await writeFile(path.join(src, 'chrome/chrome'), '#!/bin/sh\n', { mode: 0o755 })
+      await symlink('../chrome/chrome', path.join(src, 'lib/browser'))
 
       const archive = await createNativeBrowserArchive(src, outPrefix, '1.66.1')
 
@@ -1003,11 +976,20 @@ describe('patchright browser MCP helpers', () => {
       expect(manifest.patchright).toBe('1.66.1')
       expect(manifest.files.map(file => file.path)).toEqual([
         'chrome/chrome',
+        'lib/browser',
         'lib/session.mjs',
         'mcp-server.mjs',
       ])
       expect(manifest.files[0].mode).toBe('0555')
       expect(manifest.files[0].sha256).toMatch(/^[a-f0-9]{64}$/)
+      expect(manifest.files[1]).toEqual({ ...manifest.files[0], path: 'lib/browser' })
+
+      const secondPrefix = path.join(root, 'second')
+      await new Promise(resolve => setTimeout(resolve, 1100))
+      await createNativeBrowserArchive(src, secondPrefix, '1.66.1')
+      const first = await readFile(`${outPrefix}.zip`)
+      const second = await readFile(`${secondPrefix}.zip`)
+      expect(first.equals(second)).toBe(true)
     }
     finally {
       await rm(root, { recursive: true, force: true })
@@ -1017,7 +999,6 @@ describe('patchright browser MCP helpers', () => {
   it('recovers from closing the last tab, falls back when Chromium sandbox is unavailable, and cleans up after saveSession failure', async () => {
     const launchCalls = []
     let currentDir = null
-    const failPush = true
     let releasedLease = null
     const session = new BrowserSession({
       syncEnabled: true,
@@ -1039,9 +1020,7 @@ describe('patchright browser MCP helpers', () => {
           return { leaseId: 'lease-recovery', revision: null, archive: null }
         },
         async pushProfile() {
-          if (failPush)
-            throw new Error('Simulated upload failure')
-          return { revision: 'rev-ok' }
+          throw new Error('Simulated upload failure')
         },
         async releaseProfileLease({ leaseId }) {
           releasedLease = leaseId
@@ -1051,53 +1030,28 @@ describe('patchright browser MCP helpers', () => {
     const handler = createHandler(session)
 
     // Opening succeeds via automatic sandbox fallback.
-    const nav1 = await handler.dispatch({
-      jsonrpc: '2.0',
-      id: 1,
-      method: 'tools/call',
-      params: { name: 'browser_navigate', arguments: { url: 'https://portal.example.test/login' } },
-    })
+    const nav1 = await dispatchTool(handler, 1, 'browser_navigate', { url: 'https://portal.example.test/login' })
     expect(nav1.result.isError).toBeUndefined()
     expect(launchCalls.some(call => call.options.chromiumSandbox === false)).toBe(true)
 
     // Closing the only tab succeeds and next navigation opens a fresh tab cleanly.
-    const closeTab = await handler.dispatch({
-      jsonrpc: '2.0',
-      id: 2,
-      method: 'tools/call',
-      params: { name: 'browser_tabs', arguments: { action: 'close', index: 0 } },
-    })
+    const closeTab = await dispatchTool(handler, 2, 'browser_tabs', { action: 'close', index: 0 })
     expect(closeTab.result.isError).toBeUndefined()
     expect(closeTab.result.structuredContent.remainingTabs).toBe(1)
 
-    const nav2 = await handler.dispatch({
-      jsonrpc: '2.0',
-      id: 3,
-      method: 'tools/call',
-      params: { name: 'browser_navigate', arguments: { url: 'https://portal.example.test/dashboard' } },
-    })
+    const nav2 = await dispatchTool(handler, 3, 'browser_navigate', { url: 'https://portal.example.test/dashboard' })
     expect(nav2.result.isError).toBeUndefined()
 
     // Failed saveSession must wipe the volatile directory and release the lease immediately
     // without relaunching Chromium or revisiting authenticated URLs.
     const firstDir = currentDir
-    const failedSave = await handler.dispatch({
-      jsonrpc: '2.0',
-      id: 4,
-      method: 'tools/call',
-      params: { name: 'browser_save_session', arguments: {} },
-    })
+    const failedSave = await dispatchTool(handler, 4, 'browser_save_session', {})
     expect(failedSave.result.isError).toBe(true)
     await expect(stat(firstDir)).rejects.toThrow()
     expect(releasedLease).toBe('lease-recovery')
 
     // Subsequent close is a clean no-op and handler.drain() resolves.
-    const closed = await handler.dispatch({
-      jsonrpc: '2.0',
-      id: 5,
-      method: 'tools/call',
-      params: { name: 'browser_close', arguments: {} },
-    })
+    const closed = await dispatchTool(handler, 5, 'browser_close', {})
     await handler.drain()
     expect(closed.result.isError).toBeUndefined()
   })
@@ -1133,58 +1087,33 @@ describe('patchright browser MCP helpers', () => {
     })
     const handler = createHandler(session)
 
-    await handler.dispatch({
-      jsonrpc: '2.0',
-      id: 1,
-      method: 'tools/call',
-      params: { name: 'browser_navigate', arguments: { url: 'https://portal.example.test/login' } },
-    })
+    await dispatchTool(handler, 1, 'browser_navigate', { url: 'https://portal.example.test/login' })
     // Inject secret so redactor remembers it, then read the page and verify redaction.
-    await handler.dispatch({
-      jsonrpc: '2.0',
-      id: 2,
-      method: 'tools/call',
-      params: {
-        name: 'browser_fill',
-        arguments: { selector: 'input[type="password"]', secret: { accountId: 'acc-1', reference: 'op://Work/Portal/password' } },
-      },
+    await dispatchTool(handler, 2, 'browser_fill', {
+      selector: 'input[type="password"]',
+      secret: { accountId: 'acc-1', reference: 'op://Work/Portal/password' },
     })
-    const snapshot = await handler.dispatch({
-      jsonrpc: '2.0',
-      id: 3,
-      method: 'tools/call',
-      params: { name: 'browser_snapshot', arguments: {} },
-    })
+    const snapshot = await dispatchTool(handler, 3, 'browser_snapshot', {})
     expect(snapshot.result.isError).toBeUndefined()
     expect(snapshot.result.structuredContent.text).toBe('Welcome [REDACTED]')
     expect(JSON.stringify(snapshot.result)).not.toContain('TopSecretPass!42')
 
-    const evaluated = await handler.dispatch({
-      jsonrpc: '2.0',
-      id: 30,
-      method: 'tools/call',
-      params: { name: 'browser_evaluate', arguments: { expression: 'async () => ({ status: "Portal ready TopSecretPass!42", nested: ["x TopSecretPass!42"] })' } },
+    const evaluated = await dispatchTool(handler, 30, 'browser_evaluate', {
+      expression: 'async () => ({ status: "Portal ready TopSecretPass!42", nested: ["x TopSecretPass!42"] })',
     })
     expect(evaluated.result.isError).toBeUndefined()
     expect(evaluated.result.structuredContent.result).toEqual({ status: 'Portal ready [REDACTED]', nested: ['x [REDACTED]'] })
     expect(JSON.stringify(evaluated.result)).not.toContain('TopSecretPass!42')
 
     // Owner decision (ADR-0101): browser_fill accepts CAPTCHA answer fields too.
-    const captchaFill = await handler.dispatch({
-      jsonrpc: '2.0',
-      id: 4,
-      method: 'tools/call',
-      params: { name: 'browser_fill', arguments: { selector: '.cf-turnstile input[name="captcha"]', value: 'abc' } },
+    const captchaFill = await dispatchTool(handler, 4, 'browser_fill', {
+      selector: '.cf-turnstile input[name="captcha"]',
+      value: 'abc',
     })
     expect(captchaFill.result.isError).toBeUndefined()
 
     // When close fails during pushProfile, it must release the manager lease and wipe tempDir.
-    const failedClose = await handler.dispatch({
-      jsonrpc: '2.0',
-      id: 5,
-      method: 'tools/call',
-      params: { name: 'browser_close', arguments: {} },
-    })
+    const failedClose = await dispatchTool(handler, 5, 'browser_close', {})
     expect(failedClose.result.isError).toBe(true)
     expect(releasedLease).toBe('lease-close-fail')
     await expect(stat(openedDir)).rejects.toThrow()
@@ -1217,14 +1146,7 @@ describe('patchright browser MCP helpers', () => {
       },
       readSecret: async () => 'Sec"ret\\Value-77',
     })
-    const handler = createHandler(session)
-    let nextId = 1
-    const call = async (name, args) => (await handler.dispatch({
-      jsonrpc: '2.0',
-      id: nextId++,
-      method: 'tools/call',
-      params: { name, arguments: args },
-    })).result
+    const call = createToolCaller(session)
 
     await call('browser_navigate', { url: 'https://portal.example.test/home' })
 
@@ -1273,12 +1195,10 @@ describe('patchright browser MCP helpers', () => {
     expect(JSON.stringify(thrown)).toContain('boom [REDACTED]')
     expect(JSON.stringify(thrown)).not.toContain('Value-77')
 
-    // Duration limit.
     const slow = await call('browser_evaluate', { expression: 'async () => new Promise(() => {})', timeoutMs: 100 })
     expect(slow.isError).toBe(true)
     expect(JSON.stringify(slow)).toMatch(/timed out after 100 ms/)
 
-    // Input validation.
     expect((await call('browser_evaluate', { expression: '   ' })).isError).toBe(true)
     expect((await call('browser_evaluate', { expression: '1', world: 'other' })).isError).toBe(true)
 
@@ -1317,17 +1237,11 @@ describe('patchright browser MCP helpers', () => {
         async releaseProfileLease() {},
       },
     })
-    const handler = createHandler(session)
-    let nextId = 1
-    const call = async (name, args) => (await handler.dispatch({
-      jsonrpc: '2.0',
-      id: nextId++,
-      method: 'tools/call',
-      params: { name, arguments: args },
-    })).result
+    const call = createToolCaller(session)
     const activeIndex = async () => (await call('browser_tabs', { action: 'list' })).structuredContent.tabs.findIndex(tab => tab.active)
 
-    await call('browser_navigate', { url: 'https://portal.example.test/home' })
+    const home = await call('browser_navigate', { url: 'https://portal.example.test/home' })
+    expect(home.structuredContent.newTabs).toBeUndefined()
     const [context] = contexts
     const origin = context.pages()[0]
 
@@ -1448,8 +1362,8 @@ describe('patchright browser MCP helpers', () => {
   })
 
   it('saves downloads (same tab, new tab, navigation, inline PDF, late, failed) with sanitized unique names and attaches uploads', async () => {
-    const downloadDir = await mkdtemp(path.join(os.tmpdir(), 'cairn-dl-test-'))
-    const stagingDir = await mkdtemp(path.join(os.tmpdir(), 'cairn-dl-staging-'))
+    const downloadDir = await testDirectory('cairn-dl-test-')
+    const stagingDir = await testDirectory('cairn-dl-staging-')
     const page = new FakePage()
     const context = new FakeContext(page)
     let launchOptions = null
@@ -1475,14 +1389,7 @@ describe('patchright browser MCP helpers', () => {
         async releaseProfileLease() {},
       },
     })
-    const handler = createHandler(session)
-    let nextId = 1
-    const call = async (name, args) => (await handler.dispatch({
-      jsonrpc: '2.0',
-      id: nextId++,
-      method: 'tools/call',
-      params: { name, arguments: args },
-    })).result
+    const call = createToolCaller(session)
     const startDownload = (target, options) => {
       const download = new FakeDownload({ stagingDir, ...options })
       target.emit('download', download)
@@ -1593,7 +1500,7 @@ describe('patchright browser MCP helpers', () => {
     ])
 
     // Uploads: a file input directly, a button through the file chooser, and refusals.
-    const uploadDir = await mkdtemp(path.join(os.tmpdir(), 'cairn-up-test-'))
+    const uploadDir = await testDirectory('cairn-up-test-')
     const receipt = path.join(uploadDir, 'receipt.pdf')
     const notes = path.join(uploadDir, 'notes.txt')
     await writeFile(receipt, 'receipt')
@@ -1642,7 +1549,7 @@ describe('patchright browser MCP helpers', () => {
     expect(sanitizeFileName(`${'x'.repeat(400)}.pdf`)).toHaveLength(180)
     expect(sanitizeFileName(`${'x'.repeat(400)}.pdf`).endsWith('.pdf')).toBe(true)
 
-    const dir = await mkdtemp(path.join(os.tmpdir(), 'cairn-unique-'))
+    const dir = await testDirectory('cairn-unique-')
     expect(path.basename(await reserveUniquePath(dir, 'a.pdf'))).toBe('a.pdf')
     expect(path.basename(await reserveUniquePath(dir, 'a.pdf'))).toBe('a (1).pdf')
     expect(path.basename(await reserveUniquePath(dir, 'a.pdf'))).toBe('a (2).pdf')
@@ -1718,32 +1625,20 @@ describe('patchright browser MCP helpers', () => {
       readSecret,
     })
     const handler = createHandler(session)
-    await handler.dispatch({
-      jsonrpc: '2.0',
-      id: 1,
-      method: 'tools/call',
-      params: { name: 'browser_navigate', arguments: { url: 'https://portal.example.test/login' } },
-    })
+    await dispatchTool(handler, 1, 'browser_navigate', { url: 'https://portal.example.test/login' })
 
-    const captchaFill = await handler.dispatch({
-      jsonrpc: '2.0',
-      id: 2,
-      method: 'tools/call',
-      params: { name: 'browser_fill', arguments: { selector: '.cf-turnstile input[name="captcha"]', value: 'abc' } },
+    const captchaFill = await dispatchTool(handler, 2, 'browser_fill', {
+      selector: '.cf-turnstile input[name="captcha"]',
+      value: 'abc',
     })
     expect(captchaFill.result.isError).toBeUndefined()
     expect(page.filledValues).toEqual([{ selector: '.cf-turnstile input[name="captcha"]', value: 'abc' }])
     page.filledValues.length = 0
 
     // CAPTCHA widgets receive secrets too once the target is inspected.
-    const captchaSecret = await handler.dispatch({
-      jsonrpc: '2.0',
-      id: 20,
-      method: 'tools/call',
-      params: {
-        name: 'browser_fill',
-        arguments: { selector: '.cf-turnstile input[name="captcha"]', secret: { accountId: 'acc-1', reference: 'op://Work/Portal/pw' } },
-      },
+    const captchaSecret = await dispatchTool(handler, 20, 'browser_fill', {
+      selector: '.cf-turnstile input[name="captcha"]',
+      secret: { accountId: 'acc-1', reference: 'op://Work/Portal/pw' },
     })
     expect(captchaSecret.result.isError).toBeUndefined()
     expect(readSecret).toHaveBeenCalledTimes(1)
@@ -1754,40 +1649,30 @@ describe('patchright browser MCP helpers', () => {
 
     // Failing target inspection must fail closed before reading a secret or performing the action.
     page._failEvaluate = true
-    const failedSecretFill = await handler.dispatch({
-      jsonrpc: '2.0',
-      id: 21,
-      method: 'tools/call',
-      params: {
-        name: 'browser_fill',
-        arguments: { selector: 'input[type="password"]', secret: { accountId: 'acc-1', reference: 'op://Work/Portal/pw' }, timeoutMs: 25000 },
-      },
+    const failedSecretFill = await dispatchTool(handler, 21, 'browser_fill', {
+      selector: 'input[type="password"]',
+      secret: { accountId: 'acc-1', reference: 'op://Work/Portal/pw' },
+      timeoutMs: 25000,
     })
     expect(failedSecretFill.result.isError).toBe(true)
     expect(readSecret).toHaveBeenCalledTimes(1)
     expect(page.filledValues).toEqual([])
 
-    const failedFill = await handler.dispatch({
-      jsonrpc: '2.0',
-      id: 3,
-      method: 'tools/call',
-      params: { name: 'browser_fill', arguments: { selector: 'input[type="password"]', value: 'plain', timeoutMs: 25000 } },
+    const failedFill = await dispatchTool(handler, 3, 'browser_fill', {
+      selector: 'input[type="password"]',
+      value: 'plain',
+      timeoutMs: 25000,
     })
     expect(failedFill.result.isError).toBe(true)
     expect(page.filledValues).toEqual([])
 
-    const failedClick = await handler.dispatch({
-      jsonrpc: '2.0',
-      id: 4,
-      method: 'tools/call',
-      params: { name: 'browser_click', arguments: { selector: '#captcha-btn', timeoutMs: 25000 } },
-    })
+    const failedClick = await dispatchTool(handler, 4, 'browser_click', { selector: '#captcha-btn', timeoutMs: 25000 })
     expect(failedClick.result.isError).toBe(true)
     expect(page.clickedSelectors).toEqual([])
     await session.close()
   })
 
-  it('redacts 3-char PINs and page-error URLs, enforces mid-session revocation, allows CAPTCHA keyboard input, and produces deterministic native archives', async () => {
+  it('redacts 3-char PINs and page-error URLs, enforces mid-session revocation, and allows CAPTCHA keyboard input', async () => {
     // 1. SecretRedactor redacts 3-character PINs/CVVs as well as longer secrets.
     const redactor = new SecretRedactor()
     redactor.remember('739')
@@ -1844,78 +1729,28 @@ describe('patchright browser MCP helpers', () => {
     })
     const handler = createHandler(session)
 
-    await handler.dispatch({
-      jsonrpc: '2.0',
-      id: 1,
-      method: 'tools/call',
-      params: { name: 'browser_navigate', arguments: { url: 'https://portal.example.test/pin?k=739' } },
-    })
-    await handler.dispatch({
-      jsonrpc: '2.0',
-      id: 2,
-      method: 'tools/call',
-      params: { name: 'browser_fill', arguments: { selector: 'input[type="password"]', secret: { accountId: 'acc', reference: 'op://v/i/pin' } } },
+    await dispatchTool(handler, 1, 'browser_navigate', { url: 'https://portal.example.test/pin?k=739' })
+    await dispatchTool(handler, 2, 'browser_fill', {
+      selector: 'input[type="password"]',
+      secret: { accountId: 'acc', reference: 'op://v/i/pin' },
     })
     page.emit('pageerror', new Error('boom'))
-    const errs = await handler.dispatch({
-      jsonrpc: '2.0',
-      id: 3,
-      method: 'tools/call',
-      params: { name: 'browser_page_errors', arguments: {} },
-    })
+    const errs = await dispatchTool(handler, 3, 'browser_page_errors', {})
     expect(errs.result.structuredContent.errors[0].url).not.toContain('739')
     expect(errs.result.structuredContent.errors[0].url).toContain('[REDACTED]')
 
     // On a CAPTCHA page, browser_press works like on any other page.
-    await handler.dispatch({
-      jsonrpc: '2.0',
-      id: 4,
-      method: 'tools/call',
-      params: { name: 'browser_navigate', arguments: { url: 'https://portal.example.test/captcha' } },
-    })
-    const allowedPress = await handler.dispatch({
-      jsonrpc: '2.0',
-      id: 5,
-      method: 'tools/call',
-      params: { name: 'browser_press', arguments: { key: 'Enter' } },
-    })
+    await dispatchTool(handler, 4, 'browser_navigate', { url: 'https://portal.example.test/captcha' })
+    const allowedPress = await dispatchTool(handler, 5, 'browser_press', { key: 'Enter' })
     expect(allowedPress.result.isError).toBeUndefined()
     expect(keysPressed).toEqual(['Enter'])
 
     // Revoking mid-session must fail the next call, close context, and wipe temp dir immediately.
     revoked = true
-    const afterRevoke = await handler.dispatch({
-      jsonrpc: '2.0',
-      id: 6,
-      method: 'tools/call',
-      params: { name: 'browser_navigate', arguments: { url: 'https://portal.example.test/next' } },
-    })
+    const afterRevoke = await dispatchTool(handler, 6, 'browser_navigate', { url: 'https://portal.example.test/next' })
     expect(afterRevoke.result.isError).toBe(true)
     expect(context.closed).toBe(true)
     await expect(stat(launchedDir)).rejects.toThrow()
-
-    // 4. Deterministic native browser ZIP: two builds from identical inputs produce the exact same SHA-256.
-    const { createNativeBrowserArchive } = await import('../../deploy/nodes/bundle-native-browser.mjs')
-    const tmp = await mkdtemp(path.join(os.tmpdir(), 'cairn-det-zip-'))
-    try {
-      const src = path.join(tmp, 'src')
-      await mkdir(path.join(src, 'lib'), { recursive: true })
-      await mkdir(path.join(src, 'chrome'), { recursive: true })
-      await writeFile(path.join(src, 'mcp-server.mjs'), 'console.log("ok")\n')
-      await writeFile(path.join(src, 'lib', 'a.mjs'), 'export const a = 1\n')
-      await writeFile(path.join(src, 'chrome', 'chrome'), 'bin\n')
-      const out1 = path.join(tmp, 'b1')
-      const out2 = path.join(tmp, 'b2')
-      await createNativeBrowserArchive(src, out1, '1.66.1')
-      await new Promise(resolve => setTimeout(resolve, 1100))
-      await createNativeBrowserArchive(src, out2, '1.66.1')
-      const b1 = await readFile(`${out1}.zip`)
-      const b2 = await readFile(`${out2}.zip`)
-      expect(b1.equals(b2)).toBe(true)
-    }
-    finally {
-      await rm(tmp, { recursive: true, force: true })
-    }
   })
 
   it('enforces authority on network/page-errors/saveSession, redacts split OTPs, requires tmpfs, and reports CAPTCHA inspection errors without blocking', async () => {
@@ -1944,38 +1779,23 @@ describe('patchright browser MCP helpers', () => {
     const navigations = []
     let launchedDir = null
 
-    function makePage(url) {
-      return {
-        url: () => url,
-        title: async () => 'Account',
-        isClosed: () => false,
-        frames: () => [{ url: () => url }],
-        on: () => {},
-        goto: async (u) => {
-          navigations.push(u)
-          url = u
-          return { status: () => 200 }
-        },
-        evaluate: async () => ({ selectors: [], text: '' }),
-        keyboard: { press: async () => {} },
-      }
-    }
-
     const session = new BrowserSession({
       syncEnabled: true,
       loadChromium: async () => ({
         launchPersistentContext: async (dir) => {
           launchCount += 1
           launchedDir = dir
-          const page = makePage('about:blank')
-          return {
-            setDefaultTimeout: () => {},
-            addInitScript: async () => {},
-            on: () => {},
-            pages: () => [page],
-            newPage: async () => page,
-            close: async () => {},
-          }
+          let url = 'about:blank'
+          return singlePageContext({
+            url: () => url,
+            title: async () => 'Account',
+            goto: async (target) => {
+              navigations.push(target)
+              url = target
+              return { status: () => 200 }
+            },
+            keyboard: { press: async () => {} },
+          })
         },
       }),
       profileOps: {
@@ -2012,26 +1832,14 @@ describe('patchright browser MCP helpers', () => {
         launchPersistentContext: async (dir) => {
           saveLaunchCount += 1
           saveDir = dir
-          const page = {
+          return singlePageContext({
             url: () => 'https://portal.example.test/secret-dashboard',
             title: async () => 'Dashboard',
-            isClosed: () => false,
-            frames: () => [{ url: () => 'https://portal.example.test/secret-dashboard' }],
-            on: () => {},
-            goto: async (u) => {
-              saveNavs.push(u)
+            goto: async (target) => {
+              saveNavs.push(target)
               return { status: () => 200 }
             },
-            evaluate: async () => ({ selectors: [], text: '' }),
-          }
-          return {
-            setDefaultTimeout: () => {},
-            addInitScript: async () => {},
-            on: () => {},
-            pages: () => [page],
-            newPage: async () => page,
-            close: async () => {},
-          }
+          })
         },
       }),
       profileOps: {
@@ -2077,37 +1885,22 @@ describe('patchright browser MCP helpers', () => {
     const detectedLong = await inspectPageCaptcha(longPrefixPage)
     expect(detectedLong?.humanVerificationRequired).toBe(true)
 
-    // 4. Owner decision: browser_fill types one-time codes, and refuses only password and card fields.
     const filled = []
     const otpSession = new BrowserSession({
       syncEnabled: false,
       loadChromium: async () => ({
-        launchPersistentContext: async () => {
-          const page = {
-            url: () => 'https://portal.example.test/2fa',
-            title: async () => '2FA',
-            isClosed: () => false,
-            frames: () => [{ url: () => 'https://portal.example.test/2fa' }],
-            on: () => {},
-            evaluate: async () => ({ selectors: [], text: '' }),
-            locator: selector => ({
-              first: () => ({
-                evaluate: async () => ({ isCaptcha: false }),
-                fill: async (value) => {
-                  filled.push([selector, value])
-                },
-              }),
+        launchPersistentContext: async () => singlePageContext({
+          url: () => 'https://portal.example.test/2fa',
+          title: async () => '2FA',
+          locator: selector => ({
+            first: () => ({
+              evaluate: async () => ({ isCaptcha: false }),
+              fill: async (value) => {
+                filled.push([selector, value])
+              },
             }),
-          }
-          return {
-            setDefaultTimeout: () => {},
-            addInitScript: async () => {},
-            on: () => {},
-            pages: () => [page],
-            newPage: async () => page,
-            close: async () => {},
-          }
-        },
+          }),
+        }),
       }),
     })
     await expect(otpSession.fill({ selector: 'input[autocomplete="one-time-code"]', value: '123456' })).resolves.toMatchObject({ ok: true })
@@ -2156,69 +1949,41 @@ describe('patchright browser MCP helpers', () => {
     const failingMaskSession = new BrowserSession({
       syncEnabled: false,
       loadChromium: async () => ({
-        launchPersistentContext: async () => {
-          const page = {
-            url: () => 'https://portal.example.test/account',
-            title: async () => 'Account',
-            isClosed: () => false,
-            frames: () => [{ url: () => 'https://portal.example.test/account' }],
-            on: () => {},
-            evaluate: async () => {
-              throw new Error('Frame navigated during masking')
-            },
-            screenshot: async () => {
-              screenshotCalled = true
-            },
-          }
-          return {
-            setDefaultTimeout: () => {},
-            addInitScript: async () => {},
-            on: () => {},
-            pages: () => [page],
-            newPage: async () => page,
-            close: async () => {},
-          }
-        },
+        launchPersistentContext: async () => singlePageContext({
+          url: () => 'https://portal.example.test/account',
+          title: async () => 'Account',
+          evaluate: async () => {
+            throw new Error('Frame navigated during masking')
+          },
+          screenshot: async () => {
+            screenshotCalled = true
+          },
+        }),
       }),
     })
     await expect(failingMaskSession.screenshot()).rejects.toThrow(/Frame navigated/i)
     expect(screenshotCalled).toBe(false)
     await failingMaskSession.close()
 
-    // 4. browser_press refuses printable key on focused sensitive input, permits Enter,
-    // and close() clears captured network/page-error diagnostics.
     const pressedKeys = []
     const pressSession = new BrowserSession({
       syncEnabled: false,
       loadChromium: async () => ({
-        launchPersistentContext: async () => {
-          const page = {
-            url: () => 'https://portal.example.test/login',
-            title: async () => 'Login',
-            isClosed: () => false,
-            frames: () => [{ url: () => 'https://portal.example.test/login' }],
-            on: () => {},
-            evaluate: async (fn) => {
-              const src = String(fn)
-              if (src.includes('document.activeElement'))
-                return true
-              return { selectors: [], text: '' }
+        launchPersistentContext: async () => singlePageContext({
+          url: () => 'https://portal.example.test/login',
+          title: async () => 'Login',
+          evaluate: async (fn) => {
+            const src = String(fn)
+            if (src.includes('document.activeElement'))
+              return true
+            return { selectors: [], text: '' }
+          },
+          keyboard: {
+            press: async (k) => {
+              pressedKeys.push(k)
             },
-            keyboard: {
-              press: async (k) => {
-                pressedKeys.push(k)
-              },
-            },
-          }
-          return {
-            setDefaultTimeout: () => {},
-            addInitScript: async () => {},
-            on: () => {},
-            pages: () => [page],
-            newPage: async () => page,
-            close: async () => {},
-          }
-        },
+          },
+        }),
       }),
     })
     await pressSession.ensureOpen()
@@ -2284,12 +2049,7 @@ describe('patchright browser MCP helpers', () => {
     try {
       const env = path.join(dir, '.env')
       await writeFile(env, 'INDY_PASSWORD=File-Secret-91\n')
-      const call = async (name, args) => (await createHandler(session).dispatch({
-        jsonrpc: '2.0',
-        id: 1,
-        method: 'tools/call',
-        params: { name, arguments: args },
-      })).result
+      const call = async (name, args) => (await dispatchTool(createHandler(session), 1, name, args)).result
       await call('browser_navigate', { url: 'https://portal.example.test/login' })
       const filled = await call('browser_fill', { selector: 'input[type="password"]', secret: { file: env, key: 'INDY_PASSWORD' } })
       expect(filled.isError).toBeUndefined()
@@ -2478,6 +2238,26 @@ describe('patchright browser MCP helpers', () => {
     }
   })
 
+  it('waits for visible selector and text matches even when the first match is hidden', async () => {
+    const session = new BrowserSession({ syncEnabled: false })
+    const page = new FakePage()
+    session.context = new FakeContext(page)
+    session.activePage = page
+
+    const matches = visibility => ({
+      filter: ({ visible }) => matches(visibility.filter(value => value === visible)),
+      first: () => matches(visibility.slice(0, 1)),
+      count: async () => visibility.length,
+      isVisible: async () => visibility[0],
+    })
+    page.locator = () => matches([false, true])
+    page.getByText = () => matches([false])
+    page.frames = () => [{ url: () => 'about:blank', locator: () => matches([]), getByText: () => matches([false, true]) }]
+
+    await expect(session.wait({ selector: '.ready', timeoutMs: 500 })).resolves.toMatchObject({ ok: true })
+    await expect(session.wait({ text: 'Ready', timeoutMs: 500 })).resolves.toMatchObject({ ok: true })
+  })
+
   it('keeps action selectors on the active page, requires snapshot refs for child frames, and fails waits fast on invalid selectors or closed tabs', async () => {
     const session = new BrowserSession({ syncEnabled: false, readSecret: async () => 'Frame-Secret-77' })
     const filled = []
@@ -2617,12 +2397,7 @@ describe('patchright browser MCP helpers', () => {
       readSecret: async () => 'Popup-Secret-55',
     })
     const handler = createHandler(session)
-    const call = async (name, args) => (await handler.dispatch({
-      jsonrpc: '2.0',
-      id: 1,
-      method: 'tools/call',
-      params: { name, arguments: args },
-    })).result
+    const call = async (name, args) => (await dispatchTool(handler, 1, name, args)).result
     try {
       await call('browser_navigate', { url: 'https://portal.test/one' })
       await call('browser_tabs', { action: 'new' })

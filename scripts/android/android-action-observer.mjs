@@ -150,82 +150,54 @@ function numericEntries(directoryPath, limit) {
   return { entries, status }
 }
 
-function descriptorSnapshot(procRoot, stat) {
-  const counts = {
-    socket: 0,
-    pipe: 0,
-    anon_inode: 0,
-    devnull: 0,
-    other: 0,
+function emptyDescriptorSnapshot(status) {
+  return {
+    counts: {
+      socket: 0,
+      pipe: 0,
+      anon_inode: 0,
+      devnull: 0,
+      other: 0,
+    },
+    stdio: { 0: 'unavailable', 1: 'unavailable', 2: 'unavailable' },
+    status,
   }
-  const stdio = { 0: 'unavailable', 1: 'unavailable', 2: 'unavailable' }
+}
+
+function descriptorSnapshot(procRoot, stat) {
   const directoryPath = path.join(procRoot, String(stat.pid), 'fd')
   const listing = numericEntries(directoryPath, MAX_FD_ENTRIES)
+  const snapshot = emptyDescriptorSnapshot(listing.status)
   if (listing.status === 'permission-denied' || listing.status === 'process-disappeared' || listing.status === 'unavailable') {
-    return { counts, stdio, status: listing.status }
+    return snapshot
   }
 
-  const fds = listing.entries.sort((left, right) => {
-    const leftIndex = STDIO_FDS.indexOf(left)
-    const rightIndex = STDIO_FDS.indexOf(right)
-    if (leftIndex !== -1 || rightIndex !== -1) {
-      if (leftIndex === -1)
-        return 1
-      if (rightIndex === -1)
-        return -1
-      return leftIndex - rightIndex
-    }
-
-    return Number(left) - Number(right)
-  })
-
-  let status = listing.status
+  const fds = listing.entries.sort((left, right) => Number(left) - Number(right))
   for (const fd of fds) {
     try {
       const kind = classifyFdTarget(readlinkSync(path.join(directoryPath, fd)))
-      counts[kind] += 1
+      snapshot.counts[kind] += 1
       if (STDIO_FDS.includes(fd))
-        stdio[fd] = kind
+        snapshot.stdio[fd] = kind
     }
     catch (error) {
       if (error?.code === 'EACCES' || error?.code === 'EPERM')
-        status = 'permission-denied'
+        snapshot.status = 'permission-denied'
       else if (error?.code === 'ESRCH')
-        status = 'process-disappeared'
+        snapshot.status = 'process-disappeared'
     }
   }
 
   try {
     const current = readStat(procRoot, stat.pid)
-    if (!current || current.startTicks !== stat.startTicks) {
-      return {
-        counts: {
-          socket: 0,
-          pipe: 0,
-          anon_inode: 0,
-          devnull: 0,
-          other: 0,
-        },
-        stdio: { 0: 'unavailable', 1: 'unavailable', 2: 'unavailable' },
-        status: 'process-disappeared',
-      }
-    }
+    if (!current || current.startTicks !== stat.startTicks)
+      return emptyDescriptorSnapshot('process-disappeared')
   }
   catch (error) {
-    return {
-      counts: {
-        socket: 0,
-        pipe: 0,
-        anon_inode: 0,
-        devnull: 0,
-        other: 0,
-      },
-      stdio: { 0: 'unavailable', 1: 'unavailable', 2: 'unavailable' },
-      status: errorKind(error),
-    }
+    return emptyDescriptorSnapshot(errorKind(error))
   }
 
-  return { counts, stdio, status }
+  return snapshot
 }
 
 function processRecord(procRoot, stat) {
@@ -270,10 +242,6 @@ export function collectSnapshot({
   const append = (stat, actionProcess = false) => {
     if (!stat || seen.has(stat.pid) || stat.pid === process.pid || (!actionProcess && excluded.has(stat.pid)) || !isWhitelisted(procRoot, stat))
       return
-    if (records.length >= MAX_RECORDED_PROCESS_COUNT) {
-      processScan = 'limit-reached'
-      return
-    }
 
     seen.add(stat.pid)
     records.push(processRecord(procRoot, stat))
@@ -445,17 +413,20 @@ function waitUntil(target) {
   return new Promise(resolve => setTimeout(resolve, remaining))
 }
 
-async function observe(actionNode, outputDirectory, excludedPids) {
+export async function observe(actionNode, outputDirectory, excludedPids) {
   const startedAt = performance.now()
   for (let index = 0; index < SAMPLE_OFFSETS_MS.length; index += 1) {
     const offset = SAMPLE_OFFSETS_MS[index]
     await waitUntil(startedAt + offset)
-    const elapsedMs = Math.min(OBSERVER_HARD_STOP_MS, Math.max(0, Math.round(performance.now() - startedAt)))
+    const elapsed = performance.now() - startedAt
+    if (elapsed > OBSERVER_HARD_STOP_MS)
+      return
+
     const snapshot = collectSnapshot({
       actionNode,
       sampleIndex: index,
       scheduledOffsetMs: offset,
-      elapsedMs,
+      elapsedMs: Math.round(elapsed),
       excludedPids,
     })
     try {

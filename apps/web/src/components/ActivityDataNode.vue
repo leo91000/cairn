@@ -17,23 +17,14 @@ import Icon from './Icon.vue'
 
 const props = withDefaults(defineProps<{ value: DataValue, depth?: number, field?: string }>(), { depth: 0, field: '' })
 const limit = ref(8)
-const opened = ref(new Set<string>())
-const closed = ref(new Set<string>())
+const expanded = ref(new Map<string, boolean>())
 
 function isOpen(key: string) {
-  return !closed.value.has(key) && (opened.value.has(key) || (props.depth < 2 && ['jobs', 'files'].includes(key)))
+  return expanded.value.get(key) ?? (props.depth < 2 && ['jobs', 'files'].includes(key))
 }
 
 function toggled(key: string, event: Event) {
-  const open = (event.target as HTMLDetailsElement).open
-  if (open) {
-    opened.value.add(key)
-    closed.value.delete(key)
-  }
-  else {
-    opened.value.delete(key)
-    closed.value.add(key)
-  }
+  expanded.value.set(key, (event.target as HTMLDetailsElement).open)
 }
 
 const items = computed(() => Array.isArray(props.value) ? props.value.slice(0, limit.value) : [])

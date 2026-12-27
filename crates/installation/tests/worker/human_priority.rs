@@ -21,7 +21,6 @@ struct TimedNode {
     budget: std::sync::Mutex<Value>,
 }
 
-#[derive(Clone)]
 struct Started {
     chat: String,
     at: Instant,
@@ -442,6 +441,7 @@ fn percentile(sorted: &[u128], percent: usize) -> u128 {
 ///
 /// `CAIRN_MEASURE_ROUNDS` (default 3) repeats the scenario on fresh data, and
 /// `CAIRN_MEASURE_STRETCH` (default 1) multiplies how long background turns last.
+/// Zero measures an unsaturated baseline with instantaneous turns.
 #[tokio::test]
 #[ignore = "local measurement"]
 async fn measure_message_wait_and_background_throughput() {
@@ -480,16 +480,24 @@ async fn measure_message_wait_and_background_throughput() {
                     .await,
             );
         }
-        // People write once background work holds all the slots that it can take.
-        eventually(
-            Duration::from_secs(120),
-            Duration::from_millis(10),
-            async || {
-                let begun = backlog.iter().filter(|chat| !node.starts(chat).is_empty());
-                (begun.count() >= SLOTS - 1).then_some(())
-            },
-        )
-        .await;
+        // Instantaneous turns cannot hold slots. Otherwise require simultaneous use.
+        if stretch > 0 {
+            eventually(
+                Duration::from_secs(120),
+                Duration::from_millis(10),
+                async || {
+                    let attempts = node.attempts.lock().unwrap();
+                    let now = Instant::now();
+                    let active = attempts
+                        .values()
+                        .filter(|attempt| now < attempt.until && backlog.contains(&attempt.chat))
+                        .count();
+                    (active >= SLOTS - 1).then_some(())
+                },
+            )
+            .await;
+        }
+
         let before = usage(&fixture);
         let mut sends = Vec::new();
         for (index, (kind, existing)) in [
@@ -522,25 +530,33 @@ async fn measure_message_wait_and_background_throughput() {
                 (kind, start.duration_since(sent).as_millis())
             });
         }
-        for (kind, wait) in futures_util::future::join_all(sends).await {
+        let drain = async {
+            for chat in &backlog {
+                fixture.chat_run(chat).await;
+                let run = fixture.until_finished(chat).await;
+                assert_eq!(run["status"], RunStatus::Succeeded, "{run}");
+                assert_eq!(node.starts(chat).len(), 1, "a background turn ran twice");
+            }
+            started.elapsed().as_secs_f64()
+        };
+        let (elapsed, samples) = tokio::join!(drain, futures_util::future::join_all(sends));
+        for (kind, wait) in samples {
             waits.entry(kind).or_default().push(wait);
         }
-        for chat in &backlog {
-            fixture.chat_run(chat).await;
-            let run = fixture.until_finished(chat).await;
-            assert_eq!(run["status"], RunStatus::Succeeded, "{run}");
-            assert_eq!(node.starts(chat).len(), 1, "a background turn ran twice");
-        }
-        let elapsed = started.elapsed().as_secs_f64();
         let after = usage(&fixture);
         let database: u64 = ["manager.db", "manager.db-wal"]
             .iter()
             .filter_map(|name| fixture.service.config.data_dir.join(name).metadata().ok())
             .map(|file| file.len())
             .sum();
+        let load = if stretch == 0 {
+            "unsaturated baseline"
+        } else {
+            "saturated"
+        };
         writeln!(
             report,
-            "round {round}: {BACKGROUND} background turns in {elapsed:.1} s ({:.2}/s), manager CPU {} ms, peak {} MiB, database {} KiB",
+            "round {round} ({load}): {BACKGROUND} background turns in {elapsed:.1} s ({:.2}/s), manager CPU {} ms, peak {} MiB, database {} KiB",
             BACKGROUND as f64 / elapsed,
             after.cpu_ms - before.cpu_ms,
             after.peak_kib / 1024,

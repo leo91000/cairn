@@ -10,7 +10,7 @@ use serde_json::json;
 use std::{io::Write, os::unix::fs::MetadataExt, path::Path};
 use tokio_util::sync::CancellationToken;
 
-fn warm_budget() -> std::sync::Arc<tokio::sync::Mutex<Budget>> {
+pub(super) fn warm_budget() -> std::sync::Arc<tokio::sync::Mutex<Budget>> {
     disk_budget(16384)
 }
 
@@ -62,6 +62,28 @@ pub(super) async fn fixture() -> (tempfile::TempDir, Bases, Archive, storage::po
     };
     let policy = serde_json::from_value(json!({ "reserveMiB": 64, "reservePercent": 1 })).unwrap();
     (root, bases, archive, policy)
+}
+
+pub(super) async fn warm_and_lookup(
+    bases: &Bases,
+    archives: &[Archive],
+    policy: &storage::policy::Policy,
+    stop: &CancellationToken,
+) -> Ready {
+    bases
+        .warm(archives, 128, 16 * 1024 * disk::MIB, policy, stop)
+        .await
+        .unwrap();
+    bases.lookup(archives, 128).await.unwrap().unwrap()
+}
+
+async fn write_policy(bases: &Bases, policy: &storage::policy::Policy) {
+    super::atomic_write(
+        &bases.state.join("storage-policy.json"),
+        &serde_json::to_vec(policy).unwrap(),
+    )
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -145,11 +167,7 @@ async fn prepared_directory_base_is_verified_and_private_copies_survive_cache_re
     let (_root, bases, archive, policy) = fixture().await;
     let archives = vec![archive.clone()];
     let stop = CancellationToken::new();
-    bases
-        .warm(&archives, 128, 16 * 1024 * 1024 * 1024, &policy, &stop)
-        .await
-        .unwrap();
-    let ready = bases.lookup(&archives, 128).await.unwrap().unwrap();
+    let ready = warm_and_lookup(&bases, &archives, &policy, &stop).await;
     assert!(bases.lookup(&archives, 256).await.unwrap().is_none());
     let other = Bases {
         identity: (bases.identity.0 + 1, bases.identity.1),
@@ -237,10 +255,7 @@ async fn interrupted_cold_directory_still_extracts_archives_after_the_base_warms
     assert!(!bases.initialize(&plan, &stop).await.unwrap());
     private_dir(&stage.join("project-archives")).await.unwrap();
     std::fs::hard_link(
-        bases
-            .data
-            .join("project-archives")
-            .join(format!("{}.zip", archive.hash)),
+        archive.path(&bases.data),
         stage
             .join("project-archives")
             .join(format!("{}.zip", archive.project_id)),
@@ -267,11 +282,7 @@ async fn published_clone_needs_no_archives_before_its_first_boot() {
     let disk = crate::storage::environment::directory(state, &run).unwrap();
     let archives = vec![archive.clone()];
     let stop = CancellationToken::new();
-    bases
-        .warm(&archives, 128, 16 * 1024 * 1024 * 1024, &policy, &stop)
-        .await
-        .unwrap();
-    let ready = bases.lookup(&archives, 128).await.unwrap().unwrap();
+    let ready = warm_and_lookup(&bases, &archives, &policy, &stop).await;
     private_dir(&control).await.unwrap();
     private_dir(&disk).await.unwrap();
     private_dir(&data).await.unwrap();
@@ -288,13 +299,7 @@ async fn published_clone_needs_no_archives_before_its_first_boot() {
         .await
         .unwrap();
     std::fs::write(control.join("block-seeding"), b"1").unwrap();
-    std::fs::remove_file(
-        bases
-            .data
-            .join("project-archives")
-            .join(format!("{}.zip", archive.hash)),
-    )
-    .unwrap();
+    std::fs::remove_file(archive.path(&bases.data)).unwrap();
     assert!(!control.join("block-initialized").exists());
     assert_eq!(
         super::directory::archive_seed(state, &run).await.unwrap(),
@@ -360,26 +365,15 @@ async fn tiny_file_archives_reserve_allocated_blocks_before_extraction() {
         zip.write_all(b"x").unwrap();
     }
     let bytes = zip.finish().unwrap().into_inner();
-    tokio::fs::remove_file(
-        bases
-            .data
-            .join("project-archives")
-            .join(format!("{}.zip", archive.hash)),
-    )
-    .await
-    .unwrap();
+    tokio::fs::remove_file(archive.path(&bases.data))
+        .await
+        .unwrap();
     archive.hash = blake3::hash(&bytes).to_hex().to_string();
     archive.bytes = bytes.len() as u64;
     archive.logical_bytes = 8192;
-    tokio::fs::write(
-        bases
-            .data
-            .join("project-archives")
-            .join(format!("{}.zip", archive.hash)),
-        bytes,
-    )
-    .await
-    .unwrap();
+    tokio::fs::write(archive.path(&bases.data), bytes)
+        .await
+        .unwrap();
     let limit = 4 * 1024 * disk::MIB;
     // Logical text bytes fit, but 8192 separately allocated files need at
     // least 32 MiB. Admission must use that allocation before extracting.
@@ -401,17 +395,7 @@ async fn tiny_file_archives_reserve_allocated_blocks_before_extraction() {
 async fn changed_cache_payload_is_rejected_before_a_conversation_can_claim_it() {
     let (_root, bases, archive, policy) = fixture().await;
     let archives = vec![archive];
-    bases
-        .warm(
-            &archives,
-            128,
-            16 * 1024 * 1024 * 1024,
-            &policy,
-            &CancellationToken::new(),
-        )
-        .await
-        .unwrap();
-    let ready = bases.lookup(&archives, 128).await.unwrap().unwrap();
+    let ready = warm_and_lookup(&bases, &archives, &policy, &CancellationToken::new()).await;
     let source = bases.state.join("native-bases").join(&ready.key);
     let payload = bases
         .contents(&ready.key)
@@ -481,11 +465,7 @@ async fn every_change_to_a_base_is_found_after_a_restart_under_both_digests() {
             let archive = varied_archive(&bases);
             let archives = std::slice::from_ref(&archive);
             let stop = CancellationToken::new();
-            bases
-                .warm(archives, 128, 16 * 1024 * disk::MIB, &policy, &stop)
-                .await
-                .unwrap();
-            let ready = bases.lookup(archives, 128).await.unwrap().unwrap();
+            let ready = warm_and_lookup(&bases, archives, &policy, &stop).await;
             if earlier {
                 super::bases::record_earlier_digest(&bases, &ready.key);
             }
@@ -556,12 +536,7 @@ impl SharedBuild {
             std::sync::Arc::clone(&entered),
             std::sync::Arc::clone(&proceed),
         ]);
-        super::atomic_write(
-            &bases.state.join("storage-policy.json"),
-            &serde_json::to_vec(&policy).unwrap(),
-        )
-        .await
-        .unwrap();
+        write_policy(&bases, &policy).await;
         disk::use_active_allowances(&bases.state).await.unwrap();
         assume_reflink(&bases).await;
         let capacity = std::sync::Arc::default();
@@ -813,8 +788,6 @@ async fn a_build_that_waits_to_publish_stops_while_storage_is_held() {
 
 #[tokio::test]
 async fn a_start_that_arrives_after_the_publication_builds_nothing() {
-    use std::os::unix::fs::MetadataExt;
-
     let shared = SharedBuild::new(|_| BuildFixture::DirectorySync).await;
     within(shared.start()).await.unwrap().unwrap();
     let published = || {
@@ -884,12 +857,8 @@ async fn growth_elsewhere_leaves_a_build_that_a_start_waits_for() {
     let archives = std::slice::from_ref(&other);
     let mut bases = shared.bases.clone();
     bases.build_fixture = BuildFixture::DirectorySync;
-    let (policy, limit) = (crate::storage::policy::Policy::default(), 16384 * disk::MIB);
-    bases
-        .warm(archives, 128, limit, &policy, &shared.stop)
-        .await
-        .unwrap();
-    let ready = bases.lookup(archives, 128).await.unwrap().unwrap();
+    let policy = crate::storage::policy::Policy::default();
+    let ready = warm_and_lookup(&bases, archives, &policy, &shared.stop).await;
     super::spares::record_ready(&bases.state, &ready).await;
 
     let start = shared.start();
@@ -935,8 +904,7 @@ async fn background_work_waits_for_the_build_of_a_start_and_uses_it() {
 #[tokio::test]
 async fn a_start_continues_alone_when_its_archive_is_damaged_or_gone() {
     let shared = SharedBuild::new(|_| BuildFixture::DirectorySync).await;
-    let cached = shared.bases.data.join("project-archives");
-    let cached = cached.join(format!("{}.zip", shared.archive.hash));
+    let cached = shared.archive.path(&shared.bases.data);
     let mut bytes = std::fs::read(&cached).unwrap();
     // Payload of the first entry: the directory of the archive stays valid.
     bytes[36] ^= 1;
@@ -1158,14 +1126,9 @@ async fn background_preparation_discards_missing_and_evicted_archives_while_stor
     )
     .await
     .unwrap();
-    tokio::fs::remove_file(
-        bases
-            .data
-            .join("project-archives")
-            .join(format!("{}.zip", archive.hash)),
-    )
-    .await
-    .unwrap();
+    tokio::fs::remove_file(archive.path(&bases.data))
+        .await
+        .unwrap();
     drop(delayed);
     tokio::time::timeout(Duration::from_secs(2), warm.wait_idle())
         .await
@@ -1179,12 +1142,7 @@ async fn one_unreadable_warming_group_does_not_block_later_projects() {
 
     let (_root, mut bases, archive, policy) = fixture().await;
     bases.build_fixture = BuildFixture::DirectorySync;
-    super::atomic_write(
-        &bases.state.join("storage-policy.json"),
-        &serde_json::to_vec(&policy).unwrap(),
-    )
-    .await
-    .unwrap();
+    write_policy(&bases, &policy).await;
     let unreadable = Archive {
         project_id: crate::config::id(),
         ..archive.clone()
@@ -1284,12 +1242,7 @@ async fn background_preparation_yields_to_foreground_intent_and_then_finishes_ch
 
     let (_root, mut bases, archive, policy) = fixture().await;
     bases.build_fixture = BuildFixture::DirectorySync;
-    super::atomic_write(
-        &bases.state.join("storage-policy.json"),
-        &serde_json::to_vec(&policy).unwrap(),
-    )
-    .await
-    .unwrap();
+    write_policy(&bases, &policy).await;
     let foreground = crate::file_lock::shared(
         &bases.state.join("storage-foreground.lock"),
         "test foreground",
@@ -1343,12 +1296,7 @@ async fn a_background_build_runs_beside_foreground_work_and_yields_its_space_on_
     let (_root, mut bases, archive, policy) = fixture().await;
     let entered = Arc::new(tokio::sync::Notify::new());
     bases.build_fixture = BuildFixture::WaitForCancellation(entered.clone());
-    super::atomic_write(
-        &bases.state.join("storage-policy.json"),
-        &serde_json::to_vec(&policy).unwrap(),
-    )
-    .await
-    .unwrap();
+    write_policy(&bases, &policy).await;
     super::disk::use_active_allowances(&bases.state)
         .await
         .unwrap();
@@ -1426,11 +1374,7 @@ async fn a_base_makes_way_with_its_spare_only_when_that_is_known_to_help() {
     let archives = std::slice::from_ref(&archive);
     let stop = CancellationToken::new();
     let limit = 16 * 1024 * disk::MIB;
-    bases
-        .warm(archives, 128, limit, &policy, &stop)
-        .await
-        .unwrap();
-    let ready = bases.lookup(archives, 128).await.unwrap().unwrap();
+    let ready = warm_and_lookup(&bases, archives, &policy, &stop).await;
     super::spares::record_ready(&bases.state, &ready).await;
     let another = [Archive {
         project_id: crate::config::id(),
@@ -1498,11 +1442,7 @@ async fn deferred_growth_removes_spares_in_the_background_when_that_helps() {
     let (_root, bases, archive, policy) = fixture().await;
     let archives = std::slice::from_ref(&archive);
     let stop = CancellationToken::new();
-    bases
-        .warm(archives, 128, 16 * 1024 * disk::MIB, &policy, &stop)
-        .await
-        .unwrap();
-    let ready = bases.lookup(archives, 128).await.unwrap().unwrap();
+    let ready = warm_and_lookup(&bases, archives, &policy, &stop).await;
     super::spares::record_ready(&bases.state, &ready).await;
 
     // Leaving the last project also checks the room, without any job.
@@ -1513,18 +1453,14 @@ async fn deferred_growth_removes_spares_in_the_background_when_that_helps() {
         .enqueue(bases.clone(), request, warm_budget(), stop.clone())
         .await
         .unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(20), empty.wait_idle())
-        .await
-        .unwrap();
+    within(empty.wait_idle()).await;
     assert!(!super::spares::any(&bases.state).unwrap());
     super::spares::record_ready(&bases.state, &ready).await;
 
     // A request that nothing here can satisfy leaves the spare in place.
     let warmer = std::sync::Arc::new(super::bases_warmer::Warmer::default());
     warmer.relieve(bases.clone(), Shortage::new(u64::MAX, 0, 0), stop.clone());
-    tokio::time::timeout(std::time::Duration::from_secs(20), warmer.wait_idle())
-        .await
-        .unwrap();
+    within(warmer.wait_idle()).await;
     assert!(super::spares::is_prepared(&bases.state, &ready.key).unwrap());
 
     // Growth decides under the gate, so removal waits until it is released.
@@ -1533,9 +1469,7 @@ async fn deferred_growth_removes_spares_in_the_background_when_that_helps() {
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     assert!(super::spares::is_prepared(&bases.state, &ready.key).unwrap());
     drop(growth);
-    tokio::time::timeout(std::time::Duration::from_secs(20), warmer.wait_idle())
-        .await
-        .unwrap();
+    within(warmer.wait_idle()).await;
     assert!(!super::spares::any(&bases.state).unwrap());
     assert!(bases.lookup(archives, 128).await.unwrap().is_some());
 }
@@ -1629,14 +1563,7 @@ async fn measure_prepared_native_bases() {
     archive.hash = blake3::hash(&bytes).to_hex().to_string();
     archive.bytes = bytes.len() as u64;
     archive.logical_bytes = 24 * 1024 * 1024;
-    std::fs::write(
-        bases
-            .data
-            .join("project-archives")
-            .join(format!("{}.zip", archive.hash)),
-        bytes,
-    )
-    .unwrap();
+    std::fs::write(archive.path(&bases.data), bytes).unwrap();
     let archives = vec![archive.clone()];
     let stop = CancellationToken::new();
     let begin = Instant::now();
@@ -1815,21 +1742,7 @@ async fn kernel_prepared_base_admission_and_recovery() {
     let (_root, mut bases, archive, policy) = fixture().await;
     bases.state = state.clone();
     let stop = CancellationToken::new();
-    bases
-        .warm(
-            std::slice::from_ref(&archive),
-            128,
-            16 * 1024 * 1024 * 1024,
-            &policy,
-            &stop,
-        )
-        .await
-        .unwrap();
-    let ready = bases
-        .lookup(std::slice::from_ref(&archive), 128)
-        .await
-        .unwrap()
-        .unwrap();
+    let ready = warm_and_lookup(&bases, std::slice::from_ref(&archive), &policy, &stop).await;
     let source = state.join("native-bases").join(&ready.key);
     for phase in ["fresh", "copying", "renamed", "committed"] {
         let run = crate::config::id();
@@ -2094,21 +2007,7 @@ async fn committed_prepared_intent_cleanup_preserves_later_user_work_without_cac
 async fn prepared_initialization_intent_does_not_authorize_unrecognized_old_payloads() {
     let (_root, bases, archive, policy) = fixture().await;
     let stop = CancellationToken::new();
-    bases
-        .warm(
-            std::slice::from_ref(&archive),
-            128,
-            16 * 1024 * 1024 * 1024,
-            &policy,
-            &stop,
-        )
-        .await
-        .unwrap();
-    let ready = bases
-        .lookup(std::slice::from_ref(&archive), 128)
-        .await
-        .unwrap()
-        .unwrap();
+    let ready = warm_and_lookup(&bases, std::slice::from_ref(&archive), &policy, &stop).await;
     let run = crate::config::id();
     let attempt = crate::config::id();
     let directory = storage::environment::directory(&bases.state, &run).unwrap();
@@ -2191,17 +2090,7 @@ async fn trimming_uses_recorded_sizes_and_unpublishes_before_removing_contents()
 async fn startup_cleanup_removes_orphans_and_unsealed_entries() {
     let (_root, bases, archive, policy) = fixture().await;
     let archives = vec![archive];
-    bases
-        .warm(
-            &archives,
-            128,
-            16 * 1024 * disk::MIB,
-            &policy,
-            &CancellationToken::new(),
-        )
-        .await
-        .unwrap();
-    let ready = bases.lookup(&archives, 128).await.unwrap().unwrap();
+    let ready = warm_and_lookup(&bases, &archives, &policy, &CancellationToken::new()).await;
     let controls = bases.state.join("native-bases");
     let pool = super::workspace::data_root(&bases.state).join(POOL_DIRECTORY);
     let key = |index: u8| format!("{index:02x}").repeat(32);
@@ -2241,17 +2130,15 @@ async fn startup_cleanup_removes_orphans_and_unsealed_entries() {
         .unwrap();
     recover_cache(&bases.state).await.unwrap();
 
-    let mut remaining = std::fs::read_dir(&pool)
+    let remaining = std::fs::read_dir(&pool)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .collect::<Vec<_>>();
-    remaining.sort();
     assert_eq!(remaining, vec![ready.key.clone()]);
-    let mut records = std::fs::read_dir(&controls)
+    let records = std::fs::read_dir(&controls)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .collect::<Vec<_>>();
-    records.sort();
     assert_eq!(records, vec![ready.key.clone()]);
     assert!(bases.lookup(&archives, 128).await.unwrap().is_some());
 }

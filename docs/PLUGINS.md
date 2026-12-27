@@ -1228,8 +1228,9 @@ the bot. The event worker does the rest:
   create threads); attachments go to the agent with the message;
 - while the agent works, keeps “typing…” visible and edits one status message with
   the current step and a Stop button; “stop” or “cancel” in the thread does the same;
-- posts the agent's questions with one button per option (free-text fields are
-  answered by replying in the thread; private fields must be answered in Cairn);
+- shows up to five rows of five option buttons for agent questions. Thread
+  replies provide free text. Open Cairn to select options without buttons or
+  answer a question with private fields.
 - posts the final answer in Discord-sized chunks with deterministic nonces, uploads
   the turn's deliverables as files (up to 10 MB each, otherwise noted as available
   in Cairn), then marks the request ✅, ❌ or ⏹;
@@ -1271,8 +1272,9 @@ Its transport worker keeps Gateway heartbeats, acknowledgement checks and resuma
 sessions; the host paces reconnections. It uses guild, guild-message and reaction
 intents (and Server Members when member hooks are on). For conversations it ignores
 bots and webhooks, and Cairn checks people's grants before keeping message content;
-[hooks](#discord-hooks) a rule listens to keep what anyone in the server does,
-including other bots, whatever their grants. People approved,
+[hooks](#discord-hooks) keep what anyone in the server does, including other bots,
+whatever their grants: those a rule listens to, and the latest ones
+[to try rules](HOOK-RULES.md#trying-a-rule). People approved,
 denied or removed on the bot's page apply to the next message without restarting the
 Gateway session. Accepted messages enter the connection's durable event queue and
 deduplicate for 30 days. Submission and conversation binding are
@@ -1571,8 +1573,9 @@ service protocol deadlines.
 
 Admission is atomic and durable in SQLite: event plus receipt, per instance.
 `true` means queued; `false` means a duplicate ID, or that no enabled rule listens to
-this hook on the instance. In that last case nothing is recorded, not even the ID, and
-the call takes no write lock: a package can emit everything its service reports (every
+this hook on the instance. In that last case nothing is queued, not even the ID, and
+the call takes no write lock; the event is only kept aside among the latest 20 of the
+instance, [to try rules](HOOK-RULES.md#trying-a-rule): a package can emit everything its service reports (every
 message of a busy server) without filling the queue or the ledger, and an ID emitted
 before a rule listened is admitted once one does. When the queue or the recent
 receipts are full, the call raises `rate_limited` and records nothing: the producer

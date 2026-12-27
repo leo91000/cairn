@@ -107,6 +107,29 @@ pub(crate) struct QueuedRun {
 
 const STATE_COLUMNS: &str = "e.chat_id,e.project_id,e.status,e.created_at,e.started_at,e.finished_at,e.summary,e.error,e.session_id,e.workspace,e.recovery_pending,e.resume_available,e.resume_count,e.cancel_requested_at,e.account_id,e.account_name,e.account_wait_reason,e.account_required,e.provider,e.capacity_wait_until,e.retry_attempt,e.retry_limit,e.retry_next_at,e.retry_started_at,e.retry_deadline_at,e.retry_cause,e.requested_by";
 
+const CARD_JSON: &str = "json_object(
+    'chatId',e.chat_id, 'status',e.status, 'finishedAt',e.finished_at,
+    'sessionId',e.session_id,
+    'recoveryPending',json(CASE WHEN e.recovery_pending THEN 'true' ELSE 'false' END),
+    'accountWaitReason',e.account_wait_reason, 'accountRequired',e.account_required,
+    'provider',e.provider,
+    'snapshot',json_object('agent',json_object('provider',e.provider)),
+    'contextUsage',json(e.boundary -> '$.contextUsage'),
+    'antigravityCompactSession',json(e.boundary -> '$.antigravityCompactSession'),
+    'outcome',json(e.boundary -> '$.outcome'),
+    'environmentExpirationCause',json(e.boundary -> '$.environmentExpirationCause'),
+    'suspendedByExclusive',json(e.placement_suspended_by_exclusive),
+    'cancelRequestedAt',e.cancel_requested_at,
+    'sideQuestions',json(e.boundary -> '$.sideQuestions'),
+    'sideQuestionsCompacting',json(e.boundary -> '$.sideQuestionsCompacting'),
+    'sideQuestionsClosed',json(e.boundary -> '$.sideQuestionsClosed'),
+    'chatExecution',json_object(
+        'operation',json_extract(e.boundary,'$.chatExecution.operation'),
+        'plan',json(CASE WHEN e.boundary -> '$.chatExecution.plan'='true' THEN 'true' ELSE 'false' END),
+        'afterPlan',json(CASE WHEN e.boundary -> '$.chatExecution.afterPlan'='true' THEN 'true' ELSE 'false' END)
+    )
+)";
+
 pub(crate) struct NativeParent {
     pub chat_id: String,
     pub delegated: bool,
@@ -333,41 +356,14 @@ impl Db<'_> {
     /// Conversation cards need lifecycle/display fields, never the frozen prompt,
     /// skill sources or other execution inputs in the snapshot.
     pub fn conversation_run(&self, chat_id: &str) -> Result<Option<Value>> {
-        let mut run = self.json_rows(
-            "SELECT json_object(
-                'chatId',chat_id, 'status',status, 'finishedAt',finished_at,
-                'sessionId',session_id,
-                'recoveryPending',json(CASE WHEN recovery_pending THEN 'true' ELSE 'false' END),
-                'accountWaitReason',account_wait_reason, 'accountRequired',account_required,
-                'provider',provider,
-                'snapshot',json_object('agent',json_object('provider',provider)),
-                'contextUsage',json(boundary -> '$.contextUsage'),
-                'antigravityCompactSession',json(boundary -> '$.antigravityCompactSession'),
-                'outcome',json(boundary -> '$.outcome'),
-                'environmentExpirationCause',json(boundary -> '$.environmentExpirationCause'),
-                'suspendedByExclusive',json(placement_suspended_by_exclusive),
-                'cancelRequestedAt',cancel_requested_at,
-                'sideQuestions',json(boundary -> '$.sideQuestions'),
-                'sideQuestionsCompacting',json(boundary -> '$.sideQuestionsCompacting'),
-                'sideQuestionsClosed',json(boundary -> '$.sideQuestionsClosed'),
-                'chatExecution',json_object(
-                    'operation',json_extract(boundary,'$.chatExecution.operation'),
-                    'plan',json(CASE WHEN boundary -> '$.chatExecution.plan'='true' THEN 'true' ELSE 'false' END),
-                    'afterPlan',json(CASE WHEN boundary -> '$.chatExecution.afterPlan'='true' THEN 'true' ELSE 'false' END)
-                )
-             ) FROM conversation_executions WHERE chat_id=?",
-            [chat_id],
-        )?.pop();
+        let mut run = self
+            .json_rows(
+                &format!("SELECT {CARD_JSON} FROM conversation_executions e WHERE e.chat_id=?"),
+                [chat_id],
+            )?
+            .pop();
         if let Some(view) = &mut run {
-            let pending = if view["status"] == RunStatus::Succeeded
-                && view["recoveryPending"] == true
-                && let Some(state) = self.run_state(chat_id)?
-            {
-                crate::worker::control::stoppable_native_cleanup_in(self, &state)?
-            } else {
-                false
-            };
-            view["nativeCleanupPending"] = pending.into();
+            self.set_native_cleanup_pending(chat_id, view)?;
         }
         Ok(run)
     }
@@ -375,47 +371,33 @@ impl Db<'_> {
     /// Batch load lightweight execution summaries for active conversations (eliminates N+1 in `chats::list`).
     pub(crate) fn active_conversation_runs(&self) -> Result<HashMap<String, Value>> {
         let rows = self.json_rows(
-            "SELECT json_object(
-                'chatId',e.chat_id, 'status',e.status, 'finishedAt',e.finished_at,
-                'sessionId',e.session_id,
-                'recoveryPending',json(CASE WHEN e.recovery_pending THEN 'true' ELSE 'false' END),
-                'accountWaitReason',e.account_wait_reason, 'accountRequired',e.account_required,
-                'provider',e.provider,
-                'snapshot',json_object('agent',json_object('provider',e.provider)),
-                'contextUsage',json(e.boundary -> '$.contextUsage'),
-                'antigravityCompactSession',json(e.boundary -> '$.antigravityCompactSession'),
-                'outcome',json(e.boundary -> '$.outcome'),
-                'environmentExpirationCause',json(e.boundary -> '$.environmentExpirationCause'),
-                'suspendedByExclusive',json(e.placement_suspended_by_exclusive),
-                'cancelRequestedAt',e.cancel_requested_at,
-                'sideQuestions',json(e.boundary -> '$.sideQuestions'),
-                'sideQuestionsCompacting',json(e.boundary -> '$.sideQuestionsCompacting'),
-                'sideQuestionsClosed',json(e.boundary -> '$.sideQuestionsClosed'),
-                'chatExecution',json_object(
-                    'operation',json_extract(e.boundary,'$.chatExecution.operation'),
-                    'plan',json(CASE WHEN e.boundary -> '$.chatExecution.plan'='true' THEN 'true' ELSE 'false' END),
-                    'afterPlan',json(CASE WHEN e.boundary -> '$.chatExecution.afterPlan'='true' THEN 'true' ELSE 'false' END)
-                )
-             ) FROM conversation_executions e
-             JOIN conversations c ON c.id=e.chat_id
-             WHERE c.lifecycle='active'",
+            &format!(
+                "SELECT {CARD_JSON} FROM conversation_executions e
+                 JOIN conversations c ON c.id=e.chat_id
+                 WHERE c.lifecycle='active'"
+            ),
             [],
         )?;
         let mut by_chat = HashMap::with_capacity(rows.len());
         for mut view in rows {
             let chat_id = view["chatId"].as_str().unwrap_or_default().to_owned();
-            let pending = if view["status"] == RunStatus::Succeeded
-                && view["recoveryPending"] == true
-                && let Some(state) = self.run_state(&chat_id)?
-            {
-                crate::worker::control::stoppable_native_cleanup_in(self, &state)?
-            } else {
-                false
-            };
-            view["nativeCleanupPending"] = pending.into();
+            self.set_native_cleanup_pending(&chat_id, &mut view)?;
             by_chat.insert(chat_id, view);
         }
         Ok(by_chat)
+    }
+
+    fn set_native_cleanup_pending(&self, chat_id: &str, view: &mut Value) -> Result<()> {
+        let pending = if view["status"] == RunStatus::Succeeded
+            && view["recoveryPending"] == true
+            && let Some(state) = self.run_state(chat_id)?
+        {
+            crate::worker::control::stoppable_native_cleanup_in(self, &state)?
+        } else {
+            false
+        };
+        view["nativeCleanupPending"] = pending.into();
+        Ok(())
     }
 
     /// Structural checks need only the edge and its permission, without
@@ -529,58 +511,7 @@ impl Db<'_> {
         let provider = state
             .provider
             .or_else(|| snapshot.map(|s| s.agent.settings.provider));
-        self.0
-            .prepare_cached(
-                "INSERT INTO conversation_executions(chat_id,project_id,status,created_at,started_at,finished_at,summary,error,session_id,workspace,recovery_pending,resume_available,resume_count,cancel_requested_at,account_id,account_name,account_wait_reason,account_required,provider,capacity_wait_until,retry_attempt,retry_limit,retry_next_at,retry_started_at,retry_deadline_at,retry_cause,requested_by,boundary) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            )?
-            .execute(params![
-                state.chat_id,
-                state.project_id,
-                state.status.as_str(),
-                state.created_at,
-                state.started_at,
-                state.finished_at,
-                state.summary,
-                state.error,
-                state.session_id,
-                state.workspace,
-                state.recovery_pending,
-                state.resume_available,
-                state.resume_count,
-                state.cancel_requested_at,
-                state.account_id,
-                state.account_name,
-                state.account_wait_reason,
-                state.account_required.as_ref().map(|provider| Provider::from(*provider).as_str()),
-                provider.as_ref().map(|provider| Provider::from(*provider).as_str()),
-                state.capacity_wait_until,
-                state
-                    .retry
-                    .as_ref()
-                    .map(|r| i64::try_from(r.attempt))
-                    .transpose()
-                    .map_err(|_| Error::bad("Invalid retry attempt"))?,
-                state
-                    .retry
-                    .as_ref()
-                    .map(|r| i64::try_from(r.limit))
-                    .transpose()
-                    .map_err(|_| Error::bad("Invalid retry limit"))?,
-                state.retry.as_ref().and_then(|r| r.next_attempt_at),
-                state.retry.as_ref().and_then(|r| r.started_at),
-                state.retry.as_ref().and_then(|r| r.deadline_at),
-                state
-                    .retry
-                    .as_ref()
-                    .map(|r| serde_json::to_string(&r.cause))
-                    .transpose()?,
-                state
-                    .requested_by
-                    .as_ref()
-                    .map(serde_json::to_string)
-                    .transpose()?,
-                serde_json::to_string(&boundary)?
-            ])?;
+        self.write_run_state(state, provider, Some(&boundary))?;
         if let Some(snapshot) = snapshot {
             self.0
                 .prepare_cached("INSERT INTO conversation_snapshots(chat_id,snapshot) VALUES(?,?)")?
@@ -611,7 +542,6 @@ impl Db<'_> {
                 let mut state = previous_state.clone();
                 let mut change = change;
                 let placement_change = change.placement.take();
-                let explicit_provider = change.provider.is_some();
                 let (snapshot, boundary) = change.apply(&mut state);
                 // Stop and a stale fence result can arrive in either order. The
                 // merged state is authoritative, even while the node is offline.
@@ -626,9 +556,6 @@ impl Db<'_> {
                     db.change_run_placement(chat_id, *change)?;
                 }
                 if let Some(snapshot) = snapshot {
-                    if !explicit_provider {
-                        state.provider = Some(snapshot.agent.settings.provider);
-                    }
                     db.0.execute(
                         "INSERT INTO conversation_snapshots(chat_id,snapshot) VALUES(?,?)
                          ON CONFLICT(chat_id) DO UPDATE SET snapshot=excluded.snapshot",
@@ -653,7 +580,7 @@ impl Db<'_> {
                             &serde_json::json!({ "capacityNodes": null }),
                         )?;
                     }
-                    db.write_run_state(&state)?;
+                    db.write_run_state(&state, state.provider, None)?;
                 }
                 let boundary = if state.status == RunStatus::Queued
                     && previous_state.status != RunStatus::Queued
@@ -676,7 +603,7 @@ impl Db<'_> {
                     || state.recovery_pending != previous_state.recovery_pending
                     || retirement_changed
                 {
-                    crate::waits::mark_run_dependency_changed(db, chat_id)?;
+                    crate::waits::mark_dependency_changed(db, chat_id)?;
                 }
                 let failed = matches!(state.status, RunStatus::Failed | RunStatus::Interrupted);
                 let ended = if previous_state.status.is_active() {
@@ -725,58 +652,89 @@ impl Db<'_> {
         Ok(())
     }
 
-    fn write_run_state(&self, state: &ExecutionState) -> Result<()> {
-        self.0
-            .prepare_cached(
-                "UPDATE conversation_executions SET project_id=?,status=?,created_at=?,started_at=?,finished_at=?,summary=?,error=?,session_id=?,workspace=?,recovery_pending=?,resume_available=?,resume_count=?,cancel_requested_at=?,account_id=?,account_name=?,account_wait_reason=?,account_required=?,provider=?,capacity_wait_until=?,retry_attempt=?,retry_limit=?,retry_next_at=?,retry_started_at=?,retry_deadline_at=?,retry_cause=?,requested_by=? WHERE chat_id=?",
-            )?
-            .execute(params![
-                state.project_id,
-                state.status.as_str(),
-                state.created_at,
-                state.started_at,
-                state.finished_at,
-                state.summary,
-                state.error,
-                state.session_id,
-                state.workspace,
-                state.recovery_pending,
-                state.resume_available,
-                state.resume_count,
-                state.cancel_requested_at,
-                state.account_id,
-                state.account_name,
-                state.account_wait_reason,
-                state.account_required.as_ref().map(|provider| Provider::from(*provider).as_str()),
-                state.provider.as_ref().map(|provider| Provider::from(*provider).as_str()),
-                state.capacity_wait_until,
-                state
-                    .retry
-                    .as_ref()
-                    .map(|r| i64::try_from(r.attempt))
-                    .transpose()
-                    .map_err(|_| Error::bad("Invalid retry attempt"))?,
-                state
-                    .retry
-                    .as_ref()
-                    .map(|r| i64::try_from(r.limit))
-                    .transpose()
-                    .map_err(|_| Error::bad("Invalid retry limit"))?,
-                state.retry.as_ref().and_then(|r| r.next_attempt_at),
-                state.retry.as_ref().and_then(|r| r.started_at),
-                state.retry.as_ref().and_then(|r| r.deadline_at),
-                state
-                    .retry
-                    .as_ref()
-                    .map(|r| serde_json::to_string(&r.cause))
-                    .transpose()?,
-                state
-                    .requested_by
-                    .as_ref()
-                    .map(serde_json::to_string)
-                    .transpose()?,
-                state.chat_id
-            ])?;
+    fn write_run_state(
+        &self,
+        state: &ExecutionState,
+        provider: Option<AgentProvider>,
+        initial_boundary: Option<&Value>,
+    ) -> Result<()> {
+        let values = params![
+            state.chat_id,
+            state.project_id,
+            state.status.as_str(),
+            state.created_at,
+            state.started_at,
+            state.finished_at,
+            state.summary,
+            state.error,
+            state.session_id,
+            state.workspace,
+            state.recovery_pending,
+            state.resume_available,
+            state.resume_count,
+            state.cancel_requested_at,
+            state.account_id,
+            state.account_name,
+            state.account_wait_reason,
+            state
+                .account_required
+                .as_ref()
+                .map(|provider| Provider::from(*provider).as_str()),
+            provider
+                .as_ref()
+                .map(|provider| Provider::from(*provider).as_str()),
+            state.capacity_wait_until,
+            state
+                .retry
+                .as_ref()
+                .map(|r| i64::try_from(r.attempt))
+                .transpose()
+                .map_err(|_| Error::bad("Invalid retry attempt"))?,
+            state
+                .retry
+                .as_ref()
+                .map(|r| i64::try_from(r.limit))
+                .transpose()
+                .map_err(|_| Error::bad("Invalid retry limit"))?,
+            state.retry.as_ref().and_then(|r| r.next_attempt_at),
+            state.retry.as_ref().and_then(|r| r.started_at),
+            state.retry.as_ref().and_then(|r| r.deadline_at),
+            state
+                .retry
+                .as_ref()
+                .map(|r| serde_json::to_string(&r.cause))
+                .transpose()?,
+            state
+                .requested_by
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?,
+            initial_boundary.map(serde_json::to_string).transpose()?
+        ];
+
+        if initial_boundary.is_some() {
+            self.0.prepare_cached(
+                "INSERT INTO conversation_executions(
+                    chat_id,project_id,status,created_at,started_at,finished_at,summary,error,
+                    session_id,workspace,recovery_pending,resume_available,resume_count,
+                    cancel_requested_at,account_id,account_name,account_wait_reason,account_required,
+                    provider,capacity_wait_until,retry_attempt,retry_limit,retry_next_at,
+                    retry_started_at,retry_deadline_at,retry_cause,requested_by,boundary
+                 ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            )?.execute(values)?;
+        } else {
+            // The chat ID stays at ?1. Only admission writes the final boundary parameter.
+            self.0.prepare_cached(
+                "UPDATE conversation_executions SET
+                    project_id=?2,status=?3,created_at=?4,started_at=?5,finished_at=?6,summary=?7,error=?8,
+                    session_id=?9,workspace=?10,recovery_pending=?11,resume_available=?12,resume_count=?13,
+                    cancel_requested_at=?14,account_id=?15,account_name=?16,account_wait_reason=?17,
+                    account_required=?18,provider=?19,capacity_wait_until=?20,retry_attempt=?21,
+                    retry_limit=?22,retry_next_at=?23,retry_started_at=?24,retry_deadline_at=?25,
+                    retry_cause=?26,requested_by=?27
+                 WHERE chat_id=?1",
+            )?.execute(&values[..values.len() - 1])?;
+        }
         Ok(())
     }
 
@@ -784,7 +742,7 @@ impl Db<'_> {
         self.write_tracked(|db| {
             db.write_run_boundary(chat_id, patch)?;
             if patch.get("environmentExpired").is_some() || patch.get("retiredWait").is_some() {
-                crate::waits::mark_run_dependency_changed(db, chat_id)?;
+                crate::waits::mark_dependency_changed(db, chat_id)?;
             }
             Ok(())
         })

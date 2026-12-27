@@ -2,6 +2,7 @@ package build.cairn.app.ui
 
 import android.app.Application
 import androidx.test.core.app.ApplicationProvider
+import build.cairn.app.initializeSynchronousWorkManager
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
@@ -13,12 +14,7 @@ import org.robolectric.annotation.GraphicsMode
 class PlanTurnJourneyTest : PlanTurnCases() {
     @org.junit.Before
     fun initializeWork() {
-        androidx.work.testing.WorkManagerTestInitHelper.initializeTestWorkManager(
-            ApplicationProvider.getApplicationContext<Application>(),
-            androidx.work.Configuration.Builder()
-                .setExecutor(androidx.work.testing.SynchronousExecutor())
-                .build(),
-        )
+        initializeSynchronousWorkManager(ApplicationProvider.getApplicationContext<Application>())
     }
 
     @org.junit.After

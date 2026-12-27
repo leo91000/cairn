@@ -4,14 +4,14 @@
 use super::*;
 use crate::plugins::hooks::HookEvent;
 
-pub(super) fn fanout(db: &Db<'_>, event: &HookEvent, fields: &[String]) -> Result<usize> {
+pub(super) fn fanout(db: &Db<'_>, event: &HookEvent, fields: &[String]) -> Result<()> {
     let current = db.0.query_row(
         "SELECT EXISTS(SELECT 1 FROM plugin_hook_events e JOIN plugin_instances i ON i.id=e.instance_id
          WHERE e.instance_id=?1 AND e.id=?2 AND e.revision=?3 AND i.revision=e.revision)",
         params![event.instance_id, event.id, event.revision], |row| row.get::<_, bool>(0),
     )?;
     if !current {
-        return Ok(0);
+        return Ok(());
     }
     let listeners_sql = "SELECT DISTINCT rule_id FROM hook_rule_uses u \
         WHERE kind='hook' AND instance_id=?1 AND name=?2 \
@@ -27,7 +27,6 @@ pub(super) fn fanout(db: &Db<'_>, event: &HookEvent, fields: &[String]) -> Resul
     let fields_json = serde_json::to_string(fields)?;
     let fits = event_json.len() + fields_json.len() <= MAX_RECORDED_BYTES - ERROR_RESERVE
         && hook_record(event, fields).to_string().len() + 256 <= MAX_RECORDED_BYTES - ERROR_RESERVE;
-    let mut copied = 0;
     for rule in rules {
         let listener = match eligible_listener(db, &rule) {
             Ok(listener) => listener,
@@ -46,14 +45,13 @@ pub(super) fn fanout(db: &Db<'_>, event: &HookEvent, fields: &[String]) -> Resul
             db.record_admission_refusal(&rule, &event.id)?;
             continue;
         }
-        copied += db.0.execute(
+        db.0.execute(
             "INSERT OR IGNORE INTO hook_rule_admissions(rule_id,event_id,version,instance_id,event,fields,created_at) \
              VALUES(?1,?2,?3,?4,?5,?6,?7)",
             params![rule, event.id, version.version, event.instance_id, event_json, fields_json, now()],
         )?;
     }
-    db.remove_plugin_hook(&event.instance_id, &event.id)?;
-    Ok(copied)
+    db.remove_plugin_hook(&event.instance_id, &event.id)
 }
 
 /// Source approval and both rule versions are rechecked in the effect transaction.

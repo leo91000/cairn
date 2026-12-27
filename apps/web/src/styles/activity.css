@@ -1,29 +1,3 @@
-.activity-toolbar-title > span:last-child {
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-
-.activity-toolbar-title small {
-  display: block;
-  margin-top: 3px;
-  font-weight: 400;
-  font-size: 11px;
-  color: light-dark(#6b6887, var(--dark-muted));
-}
-
-.activity-presence.live {
-  background: light-dark(#3b3674, var(--dark-accent-surface));
-  box-shadow: 0 0 0 4px light-dark(#e6e5f0, #00000060);
-  animation: activity-pulse 2s ease-in-out infinite;
-}
-
-.activity-toolbar-controls .checkbox {
-  margin: 0;
-  font-size: 11px;
-  white-space: nowrap;
-  min-height: 44px;
-}
-
 .activity-toolbar-controls .icon-button {
   min-width: 40px;
   min-height: 40px;
@@ -44,10 +18,7 @@
 }
 
 .artifact-heading strong {
-  font-size: 12px;
-  color: light-dark(#413f53, var(--dark-text));
   display: block;
-  font-weight: 500;
 }
 
 .artifact-heading > span {
@@ -56,9 +27,6 @@
   -webkit-box-orient: vertical;
   overflow: hidden;
   overflow-wrap: anywhere;
-  font-size: 11px;
-  margin-top: 5px;
-  line-height: 1.6;
 }
 
 .artifact-command {
@@ -167,12 +135,6 @@
   color: light-dark(#48437d, var(--dark-text));
 }
 
-.activity-end > span {
-  height: 1px;
-  width: 32px;
-  background: light-dark(#d6d5e4, var(--dark-surface));
-}
-
 .activity-fullscreen::backdrop {
   background: light-dark(#18172980, #020208b3);
 }
@@ -222,12 +184,6 @@
   }
 }
 
-@keyframes activity-pulse {
-  50% {
-    opacity: .55;
-  }
-}
-
 /* Hidden for the first moments of an open, so a quick one never flashes the loader. */
 .opening-loader {
   animation: opening-loader 160ms ease-out 200ms both;
@@ -244,27 +200,12 @@
     min-width: 44px;
     min-height: 44px;
   }
-  .artifact-heading strong {
-    font-size: 12px;
-  }
-  .artifact-heading > span {
-    font-size: 11px;
-  }
   .activity-code pre {
     padding: 12px;
     font-size: 12px;
   }
   .is-fullscreen .activity-toolbar {
     padding: max(12px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) 12px max(16px, env(safe-area-inset-left));
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .activity-presence.live {
-    animation: none;
-  }
-  .opening-loader {
-    animation-duration: 1ms;
   }
 }
 
@@ -617,12 +558,6 @@
 @keyframes subagent-settle {
   from {
     transform: scale(0.9);
-  }
-}
-@media (prefers-reduced-motion: reduce) {
-  .subagent-pulse,
-  .subagent-settle {
-    animation: none;
   }
 }
 

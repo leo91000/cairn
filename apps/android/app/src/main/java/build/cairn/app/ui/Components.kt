@@ -4,6 +4,7 @@ package build.cairn.app.ui
 
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import androidx.browser.customtabs.CustomTabsIntent
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.horizontalScroll
@@ -92,7 +93,7 @@ inline fun <reified T : Any> rememberForm(initial: T): MutableState<T> =
 fun Poll(key: Any?, interval: Long = 3000, action: suspend () -> Unit) {
     val owner = LocalLifecycleOwner.current
     val latest by rememberUpdatedState(action)
-    LaunchedEffect(owner, key) {
+    LaunchedEffect(owner, key, interval) {
         owner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             while (true) {
                 latest()
@@ -221,34 +222,6 @@ internal fun statusLabel(value: String): String =
     }
 
 @Composable
-fun Status(value: String) {
-    val label = statusLabel(value)
-    val (container, content) =
-        when (value) {
-            "failed",
-            "interrupted" -> signal.attentionSoft to signal.attention
-            "running",
-            "waiting",
-            "queued" ->
-                MaterialTheme.colorScheme.primaryContainer to
-                    MaterialTheme.colorScheme.onPrimaryContainer
-            "succeeded" -> signal.success.copy(alpha = 0.14f) to signal.success
-            else ->
-                MaterialTheme.colorScheme.surfaceVariant to
-                    MaterialTheme.colorScheme.onSurfaceVariant
-        }
-    Surface(color = container, shape = androidx.compose.foundation.shape.CircleShape) {
-        Text(
-            label,
-            Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-            style = MaterialTheme.typography.labelMedium,
-            fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
-            color = content,
-        )
-    }
-}
-
-@Composable
 fun Field(
     label: String,
     value: String,
@@ -275,15 +248,7 @@ fun Choice(
     label: String,
     selected: String,
     choices: List<Pair<String, String>>,
-    onChange: (String) -> Unit,
-) = Choice(label, selected, choices, enabled = true, onChange = onChange)
-
-@Composable
-fun Choice(
-    label: String,
-    selected: String,
-    choices: List<Pair<String, String>>,
-    enabled: Boolean,
+    enabled: Boolean = true,
     onChange: (String) -> Unit,
 ) {
     var expanded by remember { mutableStateOf(false) }
@@ -429,17 +394,19 @@ private const val MARKDOWN_SYNC_RENDER = 8 * 1024
 private fun openMarkdownLink(context: Context, link: String, openArtifact: (String) -> Boolean) {
     if (openArtifact(link)) return
     val uri = link.toUri()
-    if (uri.scheme in setOf("https", "http") && uri.host != null) {
-        runCatching { CustomTabsIntent.Builder().build().launchUrl(context, uri) }
-            .onFailure {
-                android.widget.Toast.makeText(
-                        context,
-                        "Aucune application disponible pour ouvrir ce lien.",
-                        android.widget.Toast.LENGTH_LONG,
-                    )
-                    .show()
-            }
-    }
+    if (uri.scheme in setOf("https", "http") && uri.host != null) openCustomTab(context, uri)
+}
+
+private fun openCustomTab(context: Context, uri: Uri) {
+    runCatching { CustomTabsIntent.Builder().build().launchUrl(context, uri) }
+        .onFailure {
+            android.widget.Toast.makeText(
+                    context,
+                    "Aucune application disponible pour ouvrir ce lien.",
+                    android.widget.Toast.LENGTH_LONG,
+                )
+                .show()
+        }
 }
 
 /**
@@ -765,16 +732,21 @@ fun ShareButton(text: String) {
     )
 }
 
+internal fun shareLink(context: Context, url: String) {
+    val send =
+        Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_TEXT, url)
+        }
+    context.startActivity(Intent.createChooser(send, "Partager le lien"))
+}
+
 @Composable
 fun ExternalButton(label: String, url: String) {
     val context = LocalContext.current
     val uri = url.toUri()
     if (uri.scheme in setOf("https", "http") && uri.host != null) {
-        OutlinedButton(
-            onClick = { runCatching { CustomTabsIntent.Builder().build().launchUrl(context, uri) } }
-        ) {
-            Text(label)
-        }
+        OutlinedButton(onClick = { openCustomTab(context, uri) }) { Text(label) }
     }
 }
 

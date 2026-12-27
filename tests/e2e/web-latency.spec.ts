@@ -17,8 +17,7 @@ import { rulesFixture } from './rules-fixture'
 
 test('the Fil reaches the entire list and retains offscreen focus', async ({ workspace, page }) => {
   workspace.service.seedConversations(1000)
-  await page.goto(workspacePath('/'))
-  await signIn(page)
+  await signIn(page, '/')
   await expect(filList(page).locator('section').first()).toBeVisible({ timeout: 30000 })
   await showWholeFil(page)
   const list = filList(page)
@@ -53,17 +52,13 @@ test('a direct conversation starts account reads before the route finishes loadi
   const message = 'Waiting for the chat module'
   const chat = workspace.service.queueChat({}, message, message)
   await expect.poll(() => workspace.service.chats.detail(chat.id).execution?.status).toBe('succeeded')
-  await page.goto(workspacePath('/'))
-  await signIn(page)
+  await signIn(page, '/')
 
   let held = false
-  let release!: () => void
-  const gate = new Promise<void>((resolve) => {
-    release = resolve
-  })
+  const gate = Promise.withResolvers<void>()
   await page.route('**/assets/Chats-*.js', async (route) => {
     held = true
-    await gate
+    await gate.promise
     await route.continue()
   })
   const reads: string[] = []
@@ -77,7 +72,7 @@ test('a direct conversation starts account reads before the route finishes loadi
     await expect.poll(() => held && reads.length === 2).toBe(true)
   }
   finally {
-    release()
+    gate.resolve()
   }
 
   await expect(page.locator('.activity-message').filter({ hasText: message }).first()).toBeVisible()
@@ -87,8 +82,7 @@ test('a direct conversation starts account reads before the route finishes loadi
 test('idle routes load ahead and Rules refreshes its previous list in the background', async ({ workspace, page }) => {
   const { definition } = await rulesFixture(workspace)
   await useRelayForHttpMocks(page)
-  await page.goto(workspacePath('/'))
-  await signIn(page)
+  await signIn(page, '/')
   await expect.poll(() => page.evaluate(() => {
     const files = performance.getEntriesByType('resource').map(entry => new URL(entry.name).pathname)
     return ['Rules', 'Settings'].every(name => files.some(path => path.includes(`/assets/${name}-`) && path.endsWith('.js')))
@@ -102,12 +96,9 @@ test('idle routes load ahead and Rules refreshes its previous list in the backgr
   await expect(list).toHaveCount(0)
   await workspace.api('/api/hook-rules', 'POST', { definition, enabled: false })
 
-  let release!: () => void
-  const gate = new Promise<void>((resolve) => {
-    release = resolve
-  })
+  const gate = Promise.withResolvers<void>()
   await page.route('**/hook-rules', async (route) => {
-    await gate
+    await gate.promise
     await route.continue()
   })
   try {
@@ -117,7 +108,7 @@ test('idle routes load ahead and Rules refreshes its previous list in the backgr
     await expect(list).toContainText('No rules yet')
   }
   finally {
-    release()
+    gate.resolve()
   }
 
   await expect(list).toContainText(definition.name)
@@ -139,8 +130,7 @@ for (const late of [false, true]) {
     }
 
     try {
-      await page.goto(workspacePath(`/chats/${chat.slug || chat.id}`))
-      await signIn(page)
+      await signIn(page, `/chats/${chat.slug || chat.id}`)
       if (!late)
         await expect(page.locator('[data-fil-section="recent"]')).toBeAttached()
       await page.getByRole('button', { name: 'Conversations', exact: true }).press('Enter')
@@ -162,8 +152,7 @@ for (const modal of ['Snooze conversation', 'Search and commands']) {
   test(`${modal} returns focus to a Fil row after a shorter resize`, async ({ page, workspace }) => {
     workspace.service.seedConversations(120)
     await page.setViewportSize({ width: 1440, height: 1600 })
-    await page.goto(workspacePath('/'))
-    await signIn(page)
+    await signIn(page, '/')
     await showWholeFil(page)
     const more = filList(page).getByRole('button', { name: 'More actions for “Performance fixture 00018”', exact: true })
     await expect(more).toBeInViewport()
@@ -208,8 +197,7 @@ test('Installation previews the version while refreshing clients and audit from 
     await route.fulfill({ json: { entries: [{ id: 'one', action: `${label} audit`, createdAt: Date.now() }] } })
   })
 
-  await page.goto(workspacePath('/settings/installation'))
-  await signIn(page)
+  await signIn(page, '/settings/installation')
   const sections = page.getByRole('navigation', { name: 'Settings sections' })
   for (const field of ['version', 'client', 'audit'])
     await expect(page.getByText(`Previous ${field}`, { exact: true })).toBeVisible()
@@ -264,8 +252,7 @@ test('committing a delayed list keeps a title saved after the conversation opene
   })
   const header = page.locator('.chat-header').getByRole('heading')
   try {
-    await page.goto(workspacePath(`/chats/${chat.slug || chat.id}`))
-    await signIn(page)
+    await signIn(page, `/chats/${chat.slug || chat.id}`)
     await (await openChatDetails(page)).action('Rename conversation').click()
     const title = page.getByRole('dialog', { name: 'Rename conversation' }).getByRole('textbox', { name: 'Title' })
     await title.fill('Saved before the Fil arrived')
@@ -311,8 +298,7 @@ test('a delegated task stays visible while its list entry is pending', async ({ 
       more: false,
     })}\n\n`,
   }))
-  await page.goto(workspacePath(`/chats/${parent.id}`))
-  await signIn(page)
+  await signIn(page, `/chats/${parent.id}`)
   const team = page.getByTestId('subagent-team')
   await expect(team.getByRole('link')).toContainText('Checking conversation status')
   await expect(team).not.toContainText('Conversation deleted')
@@ -338,8 +324,7 @@ test('the conversation has its current Plan setting while the Fil is still loadi
     contentType: 'text/event-stream',
     body: `id: 0\nevent: batch\ndata: ${JSON.stringify(opening)}\n\n`,
   }))
-  await page.goto(workspacePath(`/chats/${chat.slug || chat.id}`))
-  await signIn(page)
+  await signIn(page, `/chats/${chat.slug || chat.id}`)
   const plan = page.getByRole('button', { name: 'Plan first', exact: true })
   await plan.click({ timeout: 7000 })
   await expect(plan).toHaveAttribute('aria-pressed', 'true')
@@ -349,8 +334,7 @@ test('the conversation has its current Plan setting while the Fil is still loadi
 test('a focused row moving to Running leaves the distant viewport in place', async ({ workspace, page }) => {
   workspace.service.seedConversations(120)
   const chat = (await workspace.api('/api/chats')).find((item: { title: string }) => item.title === 'Performance fixture 00000')
-  await page.goto(workspacePath('/'))
-  await signIn(page)
+  await signIn(page, '/')
   await showWholeFil(page)
   const list = filList(page)
   const first = list.getByRole('button', { name: 'Open “Performance fixture 00000”' })
@@ -369,8 +353,7 @@ test('a saved rule cannot be enabled before a successful list refresh', async ({
   await useRelayForHttpMocks(page)
   // Phones switch a rule from the list itself.
   await page.setViewportSize({ width: 390, height: 844 })
-  await page.goto(workspacePath('/'))
-  await signIn(page)
+  await signIn(page, '/')
   const rules = page.locator('.dock [data-responsive-nav="/rules"]')
   const toggle = page.getByTestId('rules').getByRole('switch', { name: `Enable ${definition.name}` })
   await rules.click()
@@ -408,8 +391,7 @@ test('agent switches keep their styles when idle route stylesheets are unavailab
   // failure must not leave the next route with an unstyled control.
   await page.route('**/assets/UiSwitch-*.css', route => route.abort())
   const preloaded = page.waitForEvent('requestfinished', request => /\/assets\/Settings-.*\.js$/.test(request.url()))
-  await page.goto(workspacePath('/agents'))
-  await signIn(page)
+  await signIn(page, '/agents')
   await preloaded
   await page.getByRole('link', { name: 'New agent', exact: true }).click()
   await openAgentSection(page, 'Elevated rights')
@@ -427,8 +409,7 @@ test('a failed idle js import only offers recovery on navigation', async ({ page
   })
   await page.route('**/assets/Rules-*.js', route => route.abort())
   const failed = page.waitForEvent('requestfailed', request => request.url().includes('/assets/Rules-') && request.url().endsWith('.js'))
-  await page.goto(workspacePath('/'))
-  await signIn(page)
+  await signIn(page, '/')
   await failed
   await expect(page.locator('html')).toHaveAttribute('data-preload-failed', 'true')
   const recovery = page.getByRole('button', { name: 'Reload Cairn' })
@@ -564,8 +545,7 @@ for (const size of [100, 1000, 10000]) {
     for (const chat of conversations)
       await expect.poll(() => workspace.service.chats.detail(chat.id).execution?.status, { timeout: 60000 }).toBe('succeeded')
     workspace.service.seedConversations(size - conversations.length)
-    await page.goto(workspacePath('/'))
-    await signIn(page)
+    await signIn(page, '/')
     await expect(filList(page).locator('section').first()).toBeVisible({ timeout: 30000 })
     await showWholeFil(page)
     const list = filList(page)
@@ -628,8 +608,7 @@ for (const size of [100, 1000, 10000]) {
     const chat = workspace.service.queueChat({}, message, message)
     await expect.poll(() => workspace.service.chats.detail(chat.id).execution?.status).toBe('succeeded')
     workspace.service.seedConversations(size - 1)
-    await page.goto(workspacePath('/'))
-    await signIn(page)
+    await signIn(page, '/')
     const times: number[] = []
     const cookies = await page.context().cookies()
     await page.close()
@@ -674,8 +653,7 @@ test('scrolling refreshes timestamps after a time zone change without new messag
 
   const session = await page.context().newCDPSession(page)
   await session.send('Emulation.setTimezoneOverride', { timezoneId: 'UTC' })
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await signIn(page)
+  await signIn(page, `/chats/${chat.id}`)
   const feed = page.locator('.activity-scroll')
   const time = feed.locator('.activity-message time').last()
   await expect(time).toBeInViewport()
@@ -730,8 +708,7 @@ for (const width of [1440, 390]) {
       ]
     })
     workspace.service.store.seedEvents(chat.id, events.flat())
-    await page.goto(workspacePath(`/chats/${chat.id}`))
-    await signIn(page)
+    await signIn(page, `/chats/${chat.id}`)
     const feed = page.locator('.activity-scroll')
     const replies = feed.locator('.activity-message')
     await expect(replies.last()).toContainText(`Sample ${messages - 1}.`)

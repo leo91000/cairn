@@ -53,6 +53,19 @@ private fun uninstallCommand(node: ExecutionNode) =
     }
 
 @Composable
+private fun UninstallInstructions(node: ExecutionNode, removalWarning: String) {
+    val command = uninstallCommand(node)
+    Code(command)
+    CopyButton("Copier la commande", command)
+    Text(removalWarning, style = MaterialTheme.typography.bodySmall)
+    if (node.capabilities.backend == NATIVE_BACKEND && !node.administratorOnly)
+        Text(
+            "Si un disque de conversation est encore monté, la commande l’affiche et s’arrête avant de supprimer quoi que ce soit : démarrez cairn-native-node pour que sa reprise libère les disques dont il est propriétaire, puis relancez la commande.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+}
+
+@Composable
 fun NodesScreen(
     vm: CairnViewModel,
     state: Workspace,
@@ -60,7 +73,7 @@ fun NodesScreen(
     openAgents: () -> Unit = {},
     back: () -> Unit = {},
 ) {
-    val chats = LocalFilSnapshot.current?.conversations?.state?.chats
+    val chats = LocalFilSnapshot.current?.state?.chats
     var nodes by remember { mutableStateOf<List<ExecutionNode>>(emptyList()) }
     var loaded by remember { mutableStateOf(false) }
     // When the built-in runner's contact last changed, as seen by this device: an unchanged
@@ -78,7 +91,6 @@ fun NodesScreen(
     var nativeCallers by remember { mutableStateOf<List<NativeCaller>>(emptyList()) }
     // Never persist enrollment secrets in saved instance state.
     var enrollment by remember { mutableStateOf<NodeEnrollment?>(null) }
-    // Machines known when the code was created, to recognise the newly connected one.
     var recovery by remember { mutableStateOf<NodeRuntimeSettings?>(null) }
     var editing by remember { mutableStateOf<ExecutionNode?>(null) }
     var revoking by remember { mutableStateOf<ExecutionNode?>(null) }
@@ -325,7 +337,7 @@ fun NodesScreen(
                 if (active.isNotEmpty()) {
                     SignalRow(
                         fleetCapacity(nodes, ::health),
-                        fleetSummary(nodes, clock = clock, runner = runner, unready = unready).let {
+                        fleetSummary(nodes, clock = clock, runner = runner).let {
                             "${it.connected} sur ${it.machines} en contact"
                         },
                         Modifier.semantics(mergeDescendants = true) {},
@@ -579,8 +591,6 @@ fun NodesScreen(
         }
     }
     revoking?.let { node ->
-        val mounts = node.capabilities.backend == NATIVE_BACKEND && !node.administratorOnly
-        val command = uninstallCommand(node)
         Confirm(
             "Révoquer ${node.name} ?",
             buildString {
@@ -598,17 +608,10 @@ fun NodesScreen(
             state.error,
             { revoking = null },
             details = {
-                Code(command)
-                CopyButton("Copier la commande", command)
-                Text(
+                UninstallInstructions(
+                    node,
                     "Supprimer ces répertoires efface aussi les disques de conversation conservés sur la machine.",
-                    style = MaterialTheme.typography.bodySmall,
                 )
-                if (mounts)
-                    Text(
-                        "Si un disque de conversation est encore monté, la commande l’affiche et s’arrête avant de supprimer quoi que ce soit : démarrez cairn-native-node pour que sa reprise libère les disques dont il est propriétaire, puis relancez la commande.",
-                        style = MaterialTheme.typography.bodySmall,
-                    )
             },
         ) {
             vm.perform {
@@ -691,17 +694,10 @@ internal fun RetireNode(
             "Les fichiers de travail de cette conversation seront perdus. L’historique, les pièces jointes et les artefacts sont conservés. Cela concerne toutes les conversations de l’ancien runtime. Leurs environnements expirent. Le prochain message crée un environnement vide."
         )
         Text("Puis désinstallez l’ancien runtime sur la machine :")
-        Code(uninstallCommand(previous))
-        CopyButton("Copier la commande", uninstallCommand(previous))
-        Text(
+        UninstallInstructions(
+            previous,
             "Supprimer ces répertoires efface aussi les disques de conversation conservés pour l’ancien runtime.",
-            style = MaterialTheme.typography.bodySmall,
         )
-        if (previousNative)
-            Text(
-                "Si un disque de conversation est encore monté, la commande l’affiche et s’arrête avant de supprimer quoi que ce soit : démarrez cairn-native-node pour que sa reprise libère les disques dont il est propriétaire, puis relancez-la.",
-                style = MaterialTheme.typography.bodySmall,
-            )
         state.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             TextButton(onClick = keep, enabled = !state.busy) {
@@ -931,9 +927,7 @@ internal fun NodeEditor(
     }
 }
 
-internal fun gib(mib: Long) =
-    if (mib % 1024 == 0L) (mib / 1024).toString()
-    else "%.2f".format(java.util.Locale.ROOT, mib / 1024.0)
+internal fun gib(mib: Long) = mib.toBigDecimal().divide(1024.toBigDecimal()).toPlainString()
 
 internal fun mib(gib: String) =
     gib.replace(',', '.').toDoubleOrNull()?.let { Math.round(it * 1024) }

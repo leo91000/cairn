@@ -73,7 +73,6 @@ private val AllSettingsSearchEntries =
             route = "plugins",
             icon = CairnIcons.Layers,
             ownerOnly = true,
-            keywords = "discord github gmail 1password",
         ),
         SettingsSearchEntry(
             title = "Serveurs MCP",

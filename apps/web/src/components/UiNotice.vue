@@ -4,8 +4,6 @@ import { computed } from 'vue'
 import { CircleAlert, Clock, TriangleAlert } from '../icons'
 import Icon from './Icon.vue'
 
-// One way to state something beside the work: a tinted icon carries the tone, the text stays
-// readable on a quiet card.
 const props = withDefaults(defineProps<{
   tone?: 'info' | 'warning' | 'danger'
   title?: string

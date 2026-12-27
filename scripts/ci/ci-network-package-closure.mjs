@@ -102,7 +102,6 @@ export async function acquireNetworkPackages(directory, {
   for (const entry of manifest.packages) {
     const packageSignal = createTimeoutSignal(packageFetchTimeoutMs)
     const sources = packageSources(entry)
-    let acquired = false
 
     for (let index = 0; index < sources.length; index += 1) {
       const source = sources[index]
@@ -195,12 +194,8 @@ export async function acquireNetworkPackages(directory, {
 
       writeFileSync(path.join(directory, entry.filename), contents, { flag: 'wx', mode: 0o644 })
       reportSource(report, 'source-selected', entry, source, response.status)
-      acquired = true
       break
     }
-
-    if (!acquired)
-      fail('DOWNLOAD_FAILED')
   }
 
   writeFileSync(path.join(directory, 'manifest.json'), manifestBytes(manifest), { flag: 'wx', mode: 0o644 })

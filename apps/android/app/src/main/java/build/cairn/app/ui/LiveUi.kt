@@ -44,13 +44,29 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.*
 
 /** How long a revalidation of a saved conversation may take before the reader is told. */
 internal const val SLOW_UPDATE_MILLIS = 1000L
 
 /** How long opening a conversation waits for the copy read ahead of it before streaming. */
 internal const val READ_AHEAD_WAIT_MILLIS = 3000L
+
+private fun HistoryCacheWriter.offerSnapshot(snapshot: LiveSnapshot, expectedGeneration: Long) {
+    val history = snapshot.history ?: return
+    val detail = snapshot.state ?: return
+    offer(
+        CachedHistory(
+            snapshot.cursor,
+            history,
+            detail,
+            snapshot.events,
+            snapshot.entries,
+            oldest = snapshot.oldest,
+            hasOlder = snapshot.hasOlder,
+        ),
+        expectedGeneration = expectedGeneration,
+    )
+}
 
 @Composable
 fun rememberLive(
@@ -188,21 +204,8 @@ fun rememberLive(
                                             status = it.status,
                                             error = it.error,
                                         )
-                                } else if (
-                                    !it.catchingUp && it.state != null && it.history != null
-                                ) {
-                                    cacheWriter?.offer(
-                                        CachedHistory(
-                                            it.cursor,
-                                            it.history,
-                                            it.state,
-                                            value.events,
-                                            value.entries,
-                                            oldest = value.oldest,
-                                            hasOlder = value.hasOlder,
-                                        ),
-                                        expectedGeneration = cacheGeneration,
-                                    )
+                                } else if (!it.catchingUp) {
+                                    cacheWriter?.offerSnapshot(value, cacheGeneration)
                                 }
                                 if (it.httpStatus in listOf(401, 403, 404))
                                     vm.report(
@@ -264,20 +267,7 @@ fun rememberLive(
                             // must not leave the reader on the new rows while restoration waits.
                             pageApplied = true
                             loadingOlder = false
-                            value.state?.let { detail ->
-                                cacheWriter?.offer(
-                                    CachedHistory(
-                                        value.cursor,
-                                        history,
-                                        detail,
-                                        value.events,
-                                        value.entries,
-                                        oldest = value.oldest,
-                                        hasOlder = value.hasOlder,
-                                    ),
-                                    expectedGeneration = cacheGeneration,
-                                )
-                            }
+                            cacheWriter?.offerSnapshot(applied, cacheGeneration)
                         }
                     } catch (e: CancellationException) {
                         throw e
@@ -299,22 +289,8 @@ fun rememberLive(
         expandFolded = expand@{ folded, calls, generation ->
                 val expanded = pages.expand(folded, calls, value) ?: return@expand false
                 value = expanded
-                val history = expanded.history
-                val detail = expanded.state
                 // Saved with the history like any page the reader loaded.
-                if (history != null && detail != null)
-                    cacheWriter?.offer(
-                        CachedHistory(
-                            expanded.cursor,
-                            history,
-                            detail,
-                            expanded.events,
-                            expanded.entries,
-                            oldest = expanded.oldest,
-                            hasOlder = expanded.hasOlder,
-                        ),
-                        expectedGeneration = generation,
-                    )
+                cacheWriter?.offerSnapshot(expanded, generation)
                 true
             },
     )
@@ -335,16 +311,6 @@ internal fun Modifier.onPressDown(action: (() -> Unit)?): Modifier =
             }
         }
 
-/** Reads a conversation of the Fil ahead of opening it, when it has no saved copy. */
-internal fun CairnViewModel.readAheadOnPress(chatId: String) {
-    readAhead(chatId, press = true)
-}
-
-/**
- * Inverted infinite scroll: prepend older pages ahead of the reader, several screens before the
- * start, and let Compose keep the first visible row in place by its key. A scrolled history never
- * gets a requested position, so a drag or fling in progress is never interrupted.
- */
 @Composable
 internal fun TimelineRow(
     vm: CairnViewModel,
@@ -484,188 +450,183 @@ fun MessageRow(
     justDelivered: Boolean = false,
     streaming: Boolean = false,
 ) {
-    run {
-        val time =
-            java.text
-                .SimpleDateFormat(
-                    "HH:mm",
-                    androidx.compose.ui.platform.LocalConfiguration.current.locales[0],
-                )
-                .format(java.util.Date(createdAt))
-        val caption =
-            listOfNotNull("Plan".takeIf { planRequest }, receivedBy?.let { "Reçu par $it" }, time)
-                .joinToString(" · ")
-        BoxWithConstraints(
-            Modifier.fillMaxWidth(),
-            contentAlignment = if (user) Alignment.CenterEnd else Alignment.CenterStart,
+    val time =
+        java.text
+            .SimpleDateFormat(
+                "HH:mm",
+                androidx.compose.ui.platform.LocalConfiguration.current.locales[0],
+            )
+            .format(java.util.Date(createdAt))
+    val caption =
+        listOfNotNull("Plan".takeIf { planRequest }, receivedBy?.let { "Reçu par $it" }, time)
+            .joinToString(" · ")
+    BoxWithConstraints(
+        Modifier.fillMaxWidth(),
+        contentAlignment = if (user) Alignment.CenterEnd else Alignment.CenterStart,
+    ) {
+        // Like the web and other chat apps, a message's files stand above its bubble.
+        Column(
+            if (user) Modifier.widthIn(max = maxWidth * 0.9f) else Modifier.fillMaxWidth(),
+            horizontalAlignment = Alignment.End,
+            verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            // Like the web and other chat apps, a message's files stand above its bubble.
-            Column(
-                if (user) Modifier.widthIn(max = maxWidth * 0.9f) else Modifier.fillMaxWidth(),
-                horizontalAlignment = Alignment.End,
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                if (attachments.isNotEmpty()) MessageAttachments(vm, attachments)
-                val progress =
-                    if (pendingLabel != null) 0f else deliveryProgress(justDelivered && user)
-                if (!user || content.isNotBlank() || attachments.isEmpty()) {
-                    val shape = RoundedCornerShape(20.dp, 20.dp, 5.dp, 20.dp)
-                    val colors = MaterialTheme.colorScheme
-                    val edge = colors.primary.copy(alpha = 0.7f * (1f - progress))
-                    Surface(
-                        color =
-                            if (user) lerp(colors.surface, colors.primaryContainer, progress)
-                            else Color.Transparent,
-                        shape = shape,
-                        modifier =
-                            when {
-                                !user -> Modifier.fillMaxWidth()
-                                progress >= 1f -> Modifier
-                                else ->
-                                    Modifier.drawWithCache {
-                                        val outline =
-                                            shape.createOutline(size, layoutDirection, this)
-                                        val stroke =
-                                            Stroke(
-                                                1.5.dp.toPx(),
-                                                pathEffect =
-                                                    PathEffect.dashPathEffect(
-                                                        floatArrayOf(5.dp.toPx(), 4.dp.toPx())
-                                                    ),
-                                            )
-                                        onDrawWithContent {
-                                            drawContent()
-                                            drawOutline(outline, edge, style = stroke)
-                                        }
-                                    }
-                            },
-                    ) {
-                        Column(
-                            Modifier.padding(
-                                horizontal = if (user) 16.dp else 0.dp,
-                                vertical = if (user) 12.dp else 8.dp,
-                            ),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            val side = if (user) null else LocalSideQuestions.current
-                            if (!user)
-                                Row(
-                                    Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Box(
-                                        Modifier.size(24.dp)
-                                            .background(
-                                                MaterialTheme.colorScheme.primaryContainer,
-                                                RoundedCornerShape(8.dp),
-                                            )
-                                            .clearAndSetSemantics {},
-                                        contentAlignment = Alignment.Center,
-                                    ) {
-                                        Text(
-                                            initial(agent),
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = MaterialTheme.colorScheme.primary,
-                                            fontWeight = FontWeight.Bold,
+            if (attachments.isNotEmpty()) MessageAttachments(vm, attachments)
+            val progress = if (pendingLabel != null) 0f else deliveryProgress(justDelivered && user)
+            if (!user || content.isNotBlank() || attachments.isEmpty()) {
+                val shape = RoundedCornerShape(20.dp, 20.dp, 5.dp, 20.dp)
+                val colors = MaterialTheme.colorScheme
+                val edge = colors.primary.copy(alpha = 0.7f * (1f - progress))
+                Surface(
+                    color =
+                        if (user) lerp(colors.surface, colors.primaryContainer, progress)
+                        else Color.Transparent,
+                    shape = shape,
+                    modifier =
+                        when {
+                            !user -> Modifier.fillMaxWidth()
+                            progress >= 1f -> Modifier
+                            else ->
+                                Modifier.drawWithCache {
+                                    val outline = shape.createOutline(size, layoutDirection, this)
+                                    val stroke =
+                                        Stroke(
+                                            1.5.dp.toPx(),
+                                            pathEffect =
+                                                PathEffect.dashPathEffect(
+                                                    floatArrayOf(5.dp.toPx(), 4.dp.toPx())
+                                                ),
                                         )
+                                    onDrawWithContent {
+                                        drawContent()
+                                        drawOutline(outline, edge, style = stroke)
                                     }
-                                    Text(
-                                        agent,
-                                        Modifier.weight(1f, fill = false),
-                                        style = MaterialTheme.typography.labelLarge,
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        color = MaterialTheme.colorScheme.onSurface,
-                                    )
-                                    val prefix = "event:$itemId:"
-                                    val asked =
-                                        (side?.counts?.get("item:$itemId") ?: 0) +
-                                            side?.counts.orEmpty().entries.sumOf { (key, count) ->
-                                                val id =
-                                                    key.removePrefix(prefix)
-                                                        .takeIf { key.startsWith(prefix) }
-                                                        ?.toLongOrNull()
-                                                if (id != null && id in firstEvent..lastEvent) count
-                                                else 0
-                                            }
-                                    // The question count comes and goes with the reply's questions;
-                                    // it never changes the line's height, so the history does not
-                                    // move.
-                                    if (side != null && itemId.isNotEmpty() && asked > 0)
-                                        Box(Modifier.withoutLineHeight()) {
-                                            val label =
-                                                if (asked == 1)
-                                                    "Voir 1 question à côté sur cette réponse"
-                                                else
-                                                    "Voir $asked questions à côté sur cette réponse"
-                                            TextButton(
-                                                onClick = {
-                                                    side.show(itemId, firstEvent, lastEvent)
-                                                },
-                                                modifier =
-                                                    Modifier.semantics {
-                                                        contentDescription = label
-                                                    },
-                                                contentPadding = PaddingValues(horizontal = 8.dp),
-                                            ) {
-                                                Icon(
-                                                    CairnIcons.SideQuestion,
-                                                    null,
-                                                    Modifier.size(14.dp),
-                                                )
-                                                Spacer(Modifier.width(4.dp))
-                                                Text(
-                                                    "$asked",
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                )
-                                            }
-                                        }
-                                    Text(
-                                        time,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
                                 }
-                            if (user)
-                                androidx.compose.foundation.text.selection.SelectionContainer(
-                                    Modifier.align(Alignment.End)
+                        },
+                ) {
+                    Column(
+                        Modifier.padding(
+                            horizontal = if (user) 16.dp else 0.dp,
+                            vertical = if (user) 12.dp else 8.dp,
+                        ),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        val side = if (user) null else LocalSideQuestions.current
+                        if (!user)
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Box(
+                                    Modifier.size(24.dp)
+                                        .background(
+                                            MaterialTheme.colorScheme.primaryContainer,
+                                            RoundedCornerShape(8.dp),
+                                        )
+                                        .clearAndSetSemantics {},
+                                    contentAlignment = Alignment.Center,
                                 ) {
                                     Text(
-                                        highlightSkills(
-                                            content,
-                                            LocalSkillNames.current,
-                                            skillMentionStyle(),
-                                        ),
-                                        style = MaterialTheme.typography.bodyLarge,
-                                        color = colors.onPrimaryContainer,
+                                        initial(agent),
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        fontWeight = FontWeight.Bold,
                                     )
                                 }
-                            else
-                                CompositionLocalProvider(
-                                    LocalSideQuestionAsk provides
-                                        side
-                                            ?.takeIf { it.canAsk && itemId.isNotEmpty() }
-                                            ?.let { actions ->
-                                                { quote -> actions.ask(itemId, quote, firstEvent) }
-                                            }
-                                ) {
-                                    Markdown(content, streaming, reply = true)
-                                }
-                            if (user)
-                                MessageCaption(
-                                    caption,
-                                    planRequest,
-                                    delivered,
-                                    pendingLabel,
-                                    progress,
-                                    Modifier.align(Alignment.End),
+                                Text(
+                                    agent,
+                                    Modifier.weight(1f, fill = false),
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    color = MaterialTheme.colorScheme.onSurface,
                                 )
-                        }
+                                val prefix = "event:$itemId:"
+                                val asked =
+                                    (side?.counts?.get("item:$itemId") ?: 0) +
+                                        side?.counts.orEmpty().entries.sumOf { (key, count) ->
+                                            val id =
+                                                key.removePrefix(prefix)
+                                                    .takeIf { key.startsWith(prefix) }
+                                                    ?.toLongOrNull()
+                                            if (id != null && id in firstEvent..lastEvent) count
+                                            else 0
+                                        }
+                                // The question count comes and goes with the reply's questions;
+                                // it never changes the line's height, so the history does not
+                                // move.
+                                if (side != null && itemId.isNotEmpty() && asked > 0)
+                                    Box(Modifier.withoutLineHeight()) {
+                                        val label =
+                                            if (asked == 1)
+                                                "Voir 1 question à côté sur cette réponse"
+                                            else "Voir $asked questions à côté sur cette réponse"
+                                        TextButton(
+                                            onClick = {
+                                                side.show(itemId, firstEvent, lastEvent)
+                                            },
+                                            modifier =
+                                                Modifier.semantics {
+                                                    contentDescription = label
+                                                },
+                                            contentPadding = PaddingValues(horizontal = 8.dp),
+                                        ) {
+                                            Icon(
+                                                CairnIcons.SideQuestion,
+                                                null,
+                                                Modifier.size(14.dp),
+                                            )
+                                            Spacer(Modifier.width(4.dp))
+                                            Text(
+                                                "$asked",
+                                                style = MaterialTheme.typography.labelSmall,
+                                            )
+                                        }
+                                    }
+                                Text(
+                                    time,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        if (user)
+                            androidx.compose.foundation.text.selection.SelectionContainer(
+                                Modifier.align(Alignment.End)
+                            ) {
+                                Text(
+                                    highlightSkills(
+                                        content,
+                                        LocalSkillNames.current,
+                                        skillMentionStyle(),
+                                    ),
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = colors.onPrimaryContainer,
+                                )
+                            }
+                        else
+                            CompositionLocalProvider(
+                                LocalSideQuestionAsk provides
+                                    side
+                                        ?.takeIf { it.canAsk && itemId.isNotEmpty() }
+                                        ?.let { actions ->
+                                            { quote -> actions.ask(itemId, quote, firstEvent) }
+                                        }
+                            ) {
+                                Markdown(content, streaming, reply = true)
+                            }
+                        if (user)
+                            MessageCaption(
+                                caption,
+                                planRequest,
+                                delivered,
+                                pendingLabel,
+                                progress,
+                                Modifier.align(Alignment.End),
+                            )
                     }
-                } else MessageCaption(caption, planRequest, delivered, pendingLabel, progress)
-            }
+                }
+            } else MessageCaption(caption, planRequest, delivered, pendingLabel, progress)
         }
     }
 }

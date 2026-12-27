@@ -260,6 +260,35 @@ class Network:
         child = self.spawn(namespace, binary, "udp-server", f"{address}:{port}", str(ready))
         wait_ready(ready, child, "UDP diagnostic listener")
 
+    def start_forwarders(self, roles):
+        command = [os.sys.executable, str(Path(__file__).resolve()), "forward", "4398", "198.18.103.1"]
+        for role in roles:
+            ready = self.directory / (role + "-proxy")
+            child = self.spawn(self.participants[role]["namespace"], *command, str(ready))
+            wait_ready(ready, child, role + " TCP forwarder")
+
+        proxy = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.children.append(proxy)
+
+    def wrapper(self, name, role, executable, preserve=(), arguments=()):
+        path = self.directory / name
+        command = namespace_command(self.participants[role]["namespace"], executable, *arguments)
+        if preserve:
+            command.insert(2, "--preserve-env=" + ",".join(preserve))
+        path.write_text("#!/bin/sh\nexec " + shlex.join(command) + ' "$@"\n')
+        path.chmod(0o700)
+        return str(path)
+
+    def installation_wrapper(self, *, android=False, qualification=False):
+        preserve = ["DATA_DIR", "AGENT_HOME", "WORKSPACE_ROOTS", "NODE_ENV", "WORKER_ENABLED", "HOST", "PORT",
+                    "CAIRN_BEACON_ORIGIN", "CAIRN_INSTALLATION_CLAIM_CODE", "CAIRN_INSTALLATION_NAME"]
+        if not android:
+            preserve.append("CAIRN_DIRECT_ENABLED")
+        preserve.extend(["CAIRN_DIRECT_STUN_URLS", "CAIRN_DIRECT_PUBLIC_IP"])
+        executable = "target/debug/examples/network_qualification" if qualification else "target/debug/cairn"
+        arguments = (str(self.directory / "qualification-control"),) if qualification else ()
+        return self.wrapper("installation", "installation", str(Path(executable).resolve()), preserve, arguments)
+
     def probe(self, binary, role, targets=("198.18.102.1:49001", "198.18.102.1:49002")):
         participant = self.participants[role]
         return json.loads(self.exec(participant["namespace"], binary, "udp-probe",
@@ -324,6 +353,7 @@ def main():
     if "198.18.103.0/30" in run("ip", "route", "show"):
         parser.error("Another network bench is active; run scenarios sequentially")
     with tempfile.TemporaryDirectory(prefix="cairn-network-") as directory:
+        report_written = False
         try:
             binary = str(Path(directory) / "network-client")
             network.directory = Path(directory)
@@ -379,6 +409,7 @@ def main():
                     raise RuntimeError("Peer-to-peer diagnostic packets did not match the scenario")
             args.output.parent.mkdir(parents=True, exist_ok=True)
             args.output.write_text(json.dumps(report) + "\n")
+            report_written = True
             if not args.probe_only:
                 if args.android:
                     android(network, Path(directory), args, report)
@@ -391,7 +422,7 @@ def main():
                 counts = network.loss_counts()
                 if set(counts) != {"client", "installation"}:
                     raise RuntimeError("Both packet-loss routers must provide count snapshots")
-                saved = json.loads(args.output.read_text()) if args.output.exists() else {"scenario": args.scenario}
+                saved = json.loads(args.output.read_text()) if report_written else {"scenario": args.scenario}
                 args.output.parent.mkdir(parents=True, exist_ok=True)
                 args.output.write_text(json.dumps({**saved, "lossCounters": counts}) + "\n")
 
@@ -596,21 +627,9 @@ def android(network, directory, args, report):
         run("ip", "route", "add", destination, "via", "198.18.103.2")
     network.exec(network.internet, "iptables", "-t", "nat", "-I", "POSTROUTING", "1",
                  "-d", "198.18.103.1", "-j", "RETURN")
-    installation = network.participants["installation"]
-    ready = directory / "installation-proxy"
-    proxy = network.spawn(installation["namespace"], os.sys.executable, str(Path(__file__).resolve()),
-                          "forward", "4398", "198.18.103.1", str(ready))
-    wait_ready(ready, proxy, "Android installation TCP forwarder")
-    proxy = subprocess.Popen([os.sys.executable, str(Path(__file__).resolve()), "forward", "4398", "198.18.103.1"],
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    network.children.append(proxy)
-    wrapper = directory / "installation"
-    command = namespace_command(installation["namespace"], str(Path("target/debug/cairn").resolve()))
-    command.insert(2, "--preserve-env=DATA_DIR,AGENT_HOME,WORKSPACE_ROOTS,NODE_ENV,WORKER_ENABLED,HOST,PORT,CAIRN_BEACON_ORIGIN,CAIRN_INSTALLATION_CLAIM_CODE,CAIRN_INSTALLATION_NAME,CAIRN_DIRECT_STUN_URLS,CAIRN_DIRECT_PUBLIC_IP")
-    wrapper.write_text("#!/bin/sh\nexec " + shlex.join(command) + ' "$@"\n')
-    wrapper.chmod(0o700)
+    network.start_forwarders(["installation"])
     env = os.environ.copy()
-    env.update(CAIRN_NETWORK_INSTALLATION_BINARY=str(wrapper), CAIRN_NETWORK_ANDROID="true",
+    env.update(CAIRN_NETWORK_INSTALLATION_BINARY=network.installation_wrapper(android=True), CAIRN_NETWORK_ANDROID="true",
                CAIRN_BEACON_STUN_URL="stun:" + network.stun_address)
     private = directory / "direct-fixture.json"
     fixture_log = directory / "fixture.log"
@@ -620,12 +639,12 @@ def android(network, directory, args, report):
     network.children.append(fixture)
     network.groups.append(fixture.pid)
     wait_ready(private, fixture, "Authenticated Android installation fixture", seconds=60)
-    adb("reverse", "tcp:4398", "tcp:4398")
     for path in ["apps/android/app/build/outputs/apk/debug/app-debug.apk",
                  "apps/android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk"]:
         adb("install", "-r", "-t", path)
     adb("shell", "run-as", "build.cairn.app", "mkdir", "-p", "files")
     completed = False
+    adb("reverse", "tcp:4398", "tcp:4398")
     try:
         adb("shell", "run-as", "build.cairn.app", "sh", "-c", "'cat > files/direct-fixture.json'", input=private.read_bytes())
         android_instrumentation(adb, args.scenario, args.output)
@@ -658,23 +677,7 @@ def browser(network, binary, directory, args, report):
                 "CODEX_HOME", "OPENAI_API_KEY", "CODEX_API_KEY", "CLAUDE_CONFIG_DIR",
                 "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"]:
         env.pop(key, None)
-    for role in ["client", "installation"]:
-        participant = network.participants[role]
-        ready = directory / (role + "-proxy")
-        child = network.spawn(participant["namespace"], python, script, "forward", "4398", "198.18.103.1", str(ready))
-        wait_ready(ready, child, role + " TCP forwarder")
-    proxy = subprocess.Popen([python, script, "forward", "4398", "198.18.103.1"],
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    network.children.append(proxy)
-
-    def wrapper(name, role, executable, preserve="", arguments=()):
-        path = directory / name
-        command = namespace_command(network.participants[role]["namespace"], executable, *arguments)
-        if preserve:
-            command.insert(2, "--preserve-env=" + preserve)
-        path.write_text("#!/bin/sh\nexec " + shlex.join(command) + ' "$@"\n')
-        path.chmod(0o700)
-        return str(path)
+    network.start_forwarders(["client", "installation"])
 
     env["CAIRN_BEACON_STUN_URL"] = "stun:" + network.stun_address
     # Empty operator override must use authenticated beacon STUN, not disable direct.
@@ -682,12 +685,9 @@ def browser(network, binary, directory, args, report):
     if args.scenario == "same-server":
         env["CAIRN_DIRECT_PUBLIC_IP"] = "198.18.102.3"
     # The production Rust Binding responder runs before host-facing masquerade.
-    env["CAIRN_NETWORK_DIRECT_CLIENT"] = wrapper(
-        "direct-client", "client", str(Path("target/debug/examples/network_direct_client").resolve()), "")
-    env["CAIRN_NETWORK_INSTALLATION_BINARY"] = wrapper(
-        "installation", "installation", str(Path("target/debug/examples/network_qualification" if args.scenario == "qualification" else "target/debug/cairn").resolve()),
-        "DATA_DIR,AGENT_HOME,WORKSPACE_ROOTS,NODE_ENV,WORKER_ENABLED,HOST,PORT,CAIRN_BEACON_ORIGIN,CAIRN_INSTALLATION_CLAIM_CODE,CAIRN_INSTALLATION_NAME,CAIRN_DIRECT_ENABLED,CAIRN_DIRECT_STUN_URLS,CAIRN_DIRECT_PUBLIC_IP",
-        arguments=(str(directory / "qualification-control"),) if args.scenario == "qualification" else ())
+    env["CAIRN_NETWORK_DIRECT_CLIENT"] = network.wrapper(
+        "direct-client", "client", str(Path("target/debug/examples/network_direct_client").resolve()))
+    env["CAIRN_NETWORK_INSTALLATION_BINARY"] = network.installation_wrapper(qualification=args.scenario == "qualification")
     # sudo closes inherited descriptors, including Playwright's CDP pipes (3/4).
     # Transfer those descriptors over a private Unix socket after entering the
     # namespace; browser traffic still traverses the real network topology.
@@ -696,8 +696,8 @@ def browser(network, binary, directory, args, report):
     browser_wrapper.write_text("#!/bin/sh\nexec " + shlex.join(browser_command) + ' "$@"\n')
     browser_wrapper.chmod(0o700)
     env["CAIRN_NETWORK_CHROMIUM"] = str(browser_wrapper)
-    env["CAIRN_NETWORK_RUST_CLIENT"] = wrapper("rust-client", "client", binary)
-    env["CAIRN_NETWORK_LOCAL_CLIENT"] = wrapper("local-client", "installation", binary)
+    env["CAIRN_NETWORK_RUST_CLIENT"] = network.wrapper("rust-client", "client", binary)
+    env["CAIRN_NETWORK_LOCAL_CLIENT"] = network.wrapper("local-client", "installation", binary)
     env["CAIRN_NETWORK_SCENARIO"] = args.scenario
     env["CAIRN_NETWORK_EXPECT_ROUTE"] = args.expect_route
     env["CAIRN_NETWORK_EXPECT_RUST_ROUTE"] = args.expect_rust_route

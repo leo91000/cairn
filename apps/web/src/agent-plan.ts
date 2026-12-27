@@ -1,4 +1,5 @@
 import type { ActivityEntry } from './activity'
+import { record, text } from './activity-values'
 
 /**
  * The plan an agent keeps while it works. Codex, Claude Code and OpenCode each report the whole
@@ -57,14 +58,6 @@ const states: Record<string, PlanStepState> = {
   pending: 'pending',
 }
 
-function record(value: unknown): Record<string, unknown> {
-  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
-}
-
-function text(value: unknown) {
-  return typeof value === 'string' ? value : ''
-}
-
 /** Steps of a `todo_list` item. Older items, and Codex exec, only say whether a step is done. */
 export function planSteps(item: Record<string, unknown>): PlanStep[] {
   return (Array.isArray(item.items) ? item.items : [])
@@ -115,16 +108,16 @@ export function continuesPlan(previous: PlanStep[], next: PlanStep[]) {
  * a step by leaving it out of the list.
  */
 export function planChange(previous: PlanStep[], next: PlanStep[]): PlanChange | null {
-  const before = new Map(previous.map(step => [step.text, step.state]))
-  const kept = new Set(next.map(step => step.text))
+  const remaining = new Map(keyedPlanSteps(previous).map(({ key, step }) => [key, step]))
   const change: PlanChange = {
     done: [],
     started: [],
     added: [],
     cancelled: [],
   }
-  for (const step of next) {
-    const state = before.get(step.text)
+  for (const { key, step } of keyedPlanSteps(next)) {
+    const state = remaining.get(key)?.state
+    remaining.delete(key)
     if (state === step.state)
       continue
     if (step.state === 'done')
@@ -137,8 +130,8 @@ export function planChange(previous: PlanStep[], next: PlanStep[]): PlanChange |
       change.added.push(step.text)
   }
 
-  for (const step of previous) {
-    if (!kept.has(step.text) && (step.state === 'pending' || step.state === 'active'))
+  for (const step of remaining.values()) {
+    if (step.state === 'pending' || step.state === 'active')
       change.cancelled.push(step.text)
   }
 

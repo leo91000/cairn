@@ -13,10 +13,15 @@ const FixtureApiError = vi.hoisted(() => class extends Error {
     super(message)
   }
 })
-vi.mock('../src/api', () => ({ api: request, ApiError: FixtureApiError, state: { installationId: 'fixture-installation' } }))
+vi.mock('../src/api', async () => {
+  const { reactive } = await import('vue')
+  return { api: request, ApiError: FixtureApiError, state: reactive({ installationId: 'fixture-installation' }) }
+})
 
-beforeEach(() => {
+beforeEach(async () => {
   vi.resetModules()
+  const { state } = await import('../src/api')
+  state.installationId = 'fixture-installation'
   request.mockReset()
   const values = new Map<string, string>()
   vi.stubGlobal('localStorage', {
@@ -93,7 +98,8 @@ describe('coding-agent model catalogs', () => {
     request.mockResolvedValueOnce({ connected: false })
     await models.checkConnection()
 
-    request.mockResolvedValue({ connected: false })
+    const recheck = Promise.withResolvers<{ connected: boolean }>()
+    request.mockReturnValueOnce(recheck.promise)
     older.resolve({
       connected: true,
       models: [],
@@ -101,6 +107,10 @@ describe('coding-agent model catalogs', () => {
       error: '',
     })
     await inventory
+    expect(models.catalog.connected).toBe(false)
+    expect(models.connection.loading).toBe(true)
+
+    recheck.resolve({ connected: false })
     await models.checkConnection()
     expect(models.catalog.connected).toBe(false)
   })
@@ -143,6 +153,29 @@ describe('coding-agent model catalogs', () => {
     request.mockResolvedValueOnce({ ...response, checkedAt: 2 })
     await modelCatalogs.opencode.load()
     expect(modelCatalogs.opencode.catalog.nativeDefaults).toBeUndefined()
+  })
+
+  it('scopes saved labels and late availability results when Beacon selects the installation after import', async () => {
+    const { state } = await import('../src/api')
+    state.installationId = ''
+    const { modelCatalogs } = await import('../src/models')
+    localStorage.setItem('first:cairn-models:codex', JSON.stringify({ models: [{ model: 'first-model' }], connected: true }))
+    state.installationId = 'first'
+    expect(modelCatalogs.codex.catalog.models[0].model).toBe('first-model')
+
+    const availability = Promise.withResolvers<{ connected: boolean }>()
+    request.mockReturnValueOnce(availability.promise)
+    const pending = modelCatalogs.codex.checkConnection()
+    state.installationId = 'second'
+    expect(modelCatalogs.codex.catalog.models).toEqual([])
+    availability.resolve({ connected: false })
+    await pending
+
+    expect(modelCatalogs.codex.catalog.connected).toBeUndefined()
+    expect(localStorage.getItem('second:cairn-models:codex')).toBeNull()
+    expect(localStorage.getItem('cairn-models:codex')).toBeNull()
+    state.installationId = 'first'
+    expect(modelCatalogs.codex.catalog.connected).toBe(false)
   })
 
   it('keeps whether an agent is connected across reloads', async () => {

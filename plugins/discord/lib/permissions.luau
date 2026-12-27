@@ -37,7 +37,6 @@ local function bits(value: any): number
     return number
 end
 
--- Discord's documented permission resolution for one member in one channel.
 local function permissions(guild: any, member: any, user: string, channel: any): number
     if guild.owner_id == user then
         return ALL

@@ -50,6 +50,7 @@ import {
   endpointLabel,
   fixLabel,
   fixSection,
+  healthLabels,
   needsAttention,
 } from '../mcp-tools'
 import { keepFocusOn, useSteadyFocus } from '../navigation-focus'
@@ -72,14 +73,6 @@ useSteadyFocus((held) => {
   return server ? () => document.querySelector<HTMLElement>(`[data-mcp="${CSS.escape(server)}"] a`) ?? heading.value : undefined
 })
 
-const healthLabels: Record<ConnectionHealth, string> = {
-  'error': 'Connection error',
-  'sign-in': 'Sign in required',
-  'credentials': 'Credentials required',
-  'untested': 'Not tested',
-  'connected': 'Connected',
-  'off': 'Off',
-}
 const healthTones: Record<ConnectionHealth, string> = {
   'error': 'text-danger',
   'sign-in': 'text-warning',

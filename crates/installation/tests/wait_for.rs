@@ -24,6 +24,16 @@ use tempfile::TempDir;
 
 const SHA: &str = "1111111111111111111111111111111111111111";
 
+fn workflow_response(status: &str, conclusion: Option<&str>) -> Value {
+    json!({
+        "id": 42,
+        "head_sha": SHA,
+        "status": status,
+        "conclusion": conclusion,
+        "run_attempt": 1,
+    })
+}
+
 struct Fixture {
     root: TempDir,
     s: Arc<Service>,
@@ -115,7 +125,7 @@ impl Fixture {
             token,
             project,
         };
-        f.github_state("in_progress", None, 0);
+        f.github_state("in_progress", None);
         f
     }
 
@@ -130,11 +140,52 @@ impl Fixture {
         json!({ "type": "github_workflow", "projectId": self.project, "runId": 42, "headSha": SHA })
     }
 
-    fn github_state(&self, status: &str, conclusion: Option<&str>, delay: u64) {
+    fn github_state(&self, status: &str, conclusion: Option<&str>) {
+        self.github
+            .state(&json!({ "response": workflow_response(status, conclusion) }));
+    }
+
+    fn gate_github_probe(&self, status: &str, conclusion: Option<&str>) {
         self.github.state(&json!({
-            "delay": delay,
-            "response": { "id": 42, "head_sha": SHA, "status": status, "conclusion": conclusion, "run_attempt": 1 },
+            "waitForRelease": true,
+            "response": workflow_response(status, conclusion),
         }));
+    }
+
+    fn release_github_probe(&self) {
+        std::fs::write(self.root.path().join("github-release"), "").unwrap();
+    }
+
+    async fn wait_for_github_call(&self, count: usize) {
+        common::eventually(
+            Duration::from_secs(3),
+            Duration::from_millis(10),
+            || async { (self.calls().len() == count).then_some(()) },
+        )
+        .await;
+    }
+
+    async fn start_old_plan(
+        &self,
+    ) -> tokio::task::JoinHandle<cairn_installation::error::Result<Value>> {
+        self.gate_github_probe("in_progress", None);
+        let s = self.s.clone();
+        let token = self.token.clone();
+        let condition = self.github_condition();
+        let request = tokio::spawn(async move {
+            wait_for::schedule(
+                &s,
+                &token,
+                &json!({
+                    "conditions": [condition],
+                    "reason": "Old plan",
+                    "timeoutSeconds": 420,
+                }),
+            )
+            .await
+        });
+        self.wait_for_github_call(1).await;
+        request
     }
 
     fn calls(&self) -> Vec<Value> {
@@ -236,16 +287,7 @@ async fn run_wait_survives_restart_and_only_resumes_after_target_completion() {
         restarted.chat_detail(&f.chat).await.unwrap()["wakeup"],
         wait["wakeup"]
     );
-    f.s.store
-        .change_run(
-            text(&target, "chatId"),
-            cairn_installation::runs::RunChanges::finished(
-                cairn_contracts::RunStatus::Succeeded,
-                now(),
-            ),
-        )
-        .await
-        .unwrap();
+    f.set_status(&target, "succeeded").await;
     restarted
         .chat_tick(&HashSet::from([f.run.clone()]))
         .await
@@ -301,7 +343,7 @@ async fn reconnect_revalidates_saved_wait_history_after_purging_a_run_dependency
         .find(|event| event["type"] == "chat.wakeup")
         .unwrap();
     assert_eq!(previous["payload"]["observation"]["status"], "deleted");
-    let event_id = previous["id"].clone();
+    let event_id = &previous["id"];
     let target_chat = target_chat.to_owned();
     f.s.store
         .transaction(move |db| {
@@ -315,17 +357,7 @@ async fn reconnect_revalidates_saved_wait_history_after_purging_a_run_dependency
         .await
         .unwrap();
 
-    let history = initial["history"].as_str().unwrap();
-    let (latest_cursor, resumed) =
-        first_history_batch(&f, &format!("window=1&after={cursor}&history={history}")).await;
-    assert_eq!(latest_cursor, cursor);
-    assert_eq!(resumed["reset"], true);
-    let refreshed = resumed["events"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|event| event["id"] == event_id)
-        .unwrap();
+    let (refreshed, _) = reconnect_event(&f, cursor, &initial, event_id).await;
     assert_eq!(refreshed["payload"]["observation"]["state"], "unavailable");
 }
 
@@ -375,9 +407,29 @@ async fn first_history_batch(f: &Fixture, query: &str) -> (i64, Value) {
     .unwrap()
 }
 
+async fn reconnect_event(
+    f: &Fixture,
+    cursor: i64,
+    initial: &Value,
+    event_id: &Value,
+) -> (Value, Value) {
+    let history = initial["history"].as_str().unwrap();
+    let (latest_cursor, resumed) =
+        first_history_batch(f, &format!("window=1&after={cursor}&history={history}")).await;
+    assert_eq!(latest_cursor, cursor);
+    assert_eq!(resumed["reset"], true);
+    let refreshed = resumed["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| &event["id"] == event_id)
+        .unwrap();
+    (refreshed.clone(), resumed["history"].clone())
+}
+
 async fn verify_wait_history_reconnect(change_origin: bool) {
     let f = Fixture::new().await;
-    f.github_state("completed", Some("success"), 0);
+    f.github_state("completed", Some("success"));
     let ready = f.schedule(f.github_condition()).await;
     assert_eq!(ready["deferred"], false);
     assert_eq!(ready["observation"]["state"], "completed");
@@ -389,7 +441,7 @@ async fn verify_wait_history_reconnect(change_origin: bool) {
         .find(|event| event["type"] == "chat.wait_ready")
         .unwrap();
     assert_eq!(previous["payload"]["state"], "completed");
-    let event_id = previous["id"].clone();
+    let event_id = &previous["id"];
 
     if change_origin {
         let project = f.project.clone();
@@ -413,18 +465,8 @@ async fn verify_wait_history_reconnect(change_origin: bool) {
             .unwrap();
     }
 
-    let history = initial["history"].as_str().unwrap();
-    let (latest_cursor, resumed) =
-        first_history_batch(&f, &format!("window=1&after={cursor}&history={history}")).await;
-    assert_eq!(latest_cursor, cursor);
-    assert_eq!(resumed["reset"], true);
-    assert_ne!(resumed["history"], initial["history"]);
-    let refreshed = resumed["events"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|event| event["id"] == event_id)
-        .unwrap();
+    let (refreshed, history) = reconnect_event(&f, cursor, &initial, event_id).await;
+    assert_ne!(history, initial["history"]);
     assert_eq!(refreshed["payload"]["state"], "unavailable");
     assert!(refreshed["payload"]["pluginResult"].is_null());
 }
@@ -488,7 +530,7 @@ async fn already_finished_sources_return_results_without_scheduling_or_ending_th
         assert_eq!(f.s.store.run(&f.run).await.unwrap()["status"], "running");
     }
     let f = Fixture::new().await;
-    f.github_state("completed", Some("failure"), 0);
+    f.github_state("completed", Some("failure"));
     let result = f.schedule(f.github_condition()).await;
     assert_eq!(result["deferred"], false);
     assert_eq!(
@@ -651,33 +693,44 @@ async fn signed_workflow_hint_advances_a_saved_wait_and_still_requires_the_live_
     let hinted = f.s.chat_detail(&f.chat).await.unwrap()["wakeup"].clone();
     assert!(hinted["nextCheckAt"].as_i64().is_some_and(|at| at <= now()));
     assert!(hinted["observation"].is_null());
-    let started = f.root.path().join("probe-started");
-    let released = f.root.path().join("probe-released");
-    f.github.state(&json!({
-        "gate":{"path":"repos/fixture/repo/actions/runs/42","started":started,"released":released},
-        "response":{"id":42,"head_sha":SHA,"status":"in_progress","conclusion":null,"run_attempt":1},
-    }));
-    let service = f.s.clone();
-    let probe = tokio::spawn(async move { conditions::poll_once(&service).await });
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !started.exists() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
-    let later = request(
-        "workflow_run",
+
+    let poll_with_hint = async |response: Value, hint_id: &str, payload: Value| {
+        let started = f.root.path().join("probe-started");
+        let released = f.root.path().join("probe-released");
+        f.github.state(&json!({
+            "gate": {
+                "path": "repos/fixture/repo/actions/runs/42",
+                "started": started,
+                "released": released,
+            },
+            "response": response,
+        }));
+        let service = f.s.clone();
+        let probe = tokio::spawn(async move { conditions::poll_once(&service).await });
+        common::eventually(
+            Duration::from_secs(10),
+            Duration::from_millis(10),
+            || async { started.exists().then_some(()) },
+        )
+        .await;
+
+        let later = request("workflow_run", hint_id, payload, expires_at);
+        assert_eq!(
+            router.clone().oneshot(later).await.unwrap().status(),
+            StatusCode::OK
+        );
+        std::fs::write(&released, b"").unwrap();
+        probe.await.unwrap().unwrap();
+        std::fs::remove_file(started).unwrap();
+        std::fs::remove_file(released).unwrap();
+    };
+
+    poll_with_hint(
+        workflow_response("in_progress", None),
         "github:in-flight",
-        json!({"workflow_run":{"id":42,"head_sha":SHA}}),
-        expires_at,
-    );
-    assert_eq!(
-        router.clone().oneshot(later).await.unwrap().status(),
-        StatusCode::OK
-    );
-    std::fs::write(&released, b"").unwrap();
-    probe.await.unwrap().unwrap();
+        json!({ "workflow_run": { "id": 42, "head_sha": SHA } }),
+    )
+    .await;
     let still_due = f.s.chat_detail(&f.chat).await.unwrap()["wakeup"].clone();
     assert!(
         still_due["nextCheckAt"]
@@ -685,41 +738,19 @@ async fn signed_workflow_hint_advances_a_saved_wait_and_still_requires_the_live_
             .is_some_and(|at| at <= now())
     );
     assert!(still_due["observation"].is_null());
-    std::fs::remove_file(&started).unwrap();
-    std::fs::remove_file(&released).unwrap();
-    f.github.state(&json!({
-        "gate":{"path":"repos/fixture/repo/actions/runs/42","started":started,"released":released},
-        "response":{"id":42,"head_sha":SHA,"status":"completed","conclusion":"cancelled","run_attempt":1},
-    }));
-    let service = f.s.clone();
-    let probe = tokio::spawn(async move { conditions::poll_once(&service).await });
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !started.exists() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
-    let later = request(
-        "workflow_run",
+
+    poll_with_hint(
+        workflow_response("completed", Some("cancelled")),
         "github:in-flight-terminal",
-        json!({"workflow_run":{"id":42,"head_sha":SHA,"conclusion":"success"}}),
-        expires_at,
-    );
-    assert_eq!(
-        router.oneshot(later).await.unwrap().status(),
-        StatusCode::OK
-    );
-    std::fs::write(&released, b"").unwrap();
-    probe.await.unwrap().unwrap();
+        json!({ "workflow_run": { "id": 42, "head_sha": SHA, "conclusion": "success" } }),
+    )
+    .await;
     let observed = f.s.chat_detail(&f.chat).await.unwrap()["wakeup"]["observation"].clone();
     assert_eq!(observed["pluginResult"]["conclusion"], "cancelled");
 }
 
 #[tokio::test]
 async fn github_wait_targets_reach_both_chat_readers() {
-    use axum::{body::Body, http::StatusCode};
-
     let f = Fixture::new().await;
     f.github.state(&json!({
         "response": {
@@ -741,22 +772,14 @@ async fn github_wait_targets_reach_both_chat_readers() {
         ("/mcp", public.as_str()),
         ("/mcp-installation", f.token.as_str()),
     ] {
-        let request = common::request("POST", endpoint)
-            .header("authorization", format!("Bearer {token}"))
-            .header("content-type", "application/json")
-            .body(Body::from(
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "tools/call",
-                    "params": common::mcp_arguments("get_chat", &json!({ "chatId": f.chat })),
-                })
-                .to_string(),
-            ))
-            .unwrap();
-        let response = common::send(&app, request).await;
-        assert_eq!(response.status(), StatusCode::OK);
-        let response = common::read_json(response).await;
+        let response = common::mcp_tool(
+            &app,
+            endpoint,
+            token,
+            "get_chat",
+            json!({ "chatId": f.chat }),
+        )
+        .await;
         let output = &response["result"]["structuredContent"]["result"];
         let wakeup = &output["chat"]["execution"]["wakeup"];
         assert_eq!(&wakeup["display"]["details"], details, "{endpoint}");
@@ -784,7 +807,7 @@ async fn github_monitor_pins_identity_and_wakes_on_failure_without_polling_the_l
         2,
         "Polling respects the persisted interval"
     );
-    f.github_state("completed", Some("cancelled"), 0);
+    f.github_state("completed", Some("cancelled"));
     f.next_poll().await;
     let restarted = f.restart().await;
     conditions::poll_once(&restarted).await.unwrap();
@@ -845,7 +868,7 @@ async fn github_monitor_only_probes_resumable_wakeups() {
     }
 
     // The original, still-resumable wait remains observable after the guards clear.
-    f.github_state("completed", Some("success"), 0);
+    f.github_state("completed", Some("success"));
     conditions::poll_once(&f.s).await.unwrap();
     assert_eq!(f.calls().len(), 2);
     assert_eq!(
@@ -860,26 +883,17 @@ async fn github_monitor_rechecks_a_pause_after_the_probe() {
     let f = Fixture::new().await;
     f.schedule(f.github_condition()).await;
     f.finish().await;
-    f.github_state("completed", Some("success"), 0);
-    let state_path = f.root.path().join("github-state.json");
-    let mut state: Value = serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
-    state["waitForRelease"] = true.into();
-    std::fs::write(state_path, state.to_string()).unwrap();
+    f.gate_github_probe("completed", Some("success"));
     let s = f.s.clone();
     let observer = tokio::spawn(async move { conditions::poll_once(&s).await });
-    common::eventually(
-        Duration::from_secs(3),
-        Duration::from_millis(10),
-        || async { (f.calls().len() == 2).then_some(()) },
-    )
-    .await;
+    f.wait_for_github_call(2).await;
 
     // Pause the stored conversation directly, keeping its wakeup, to isolate
     // the eligibility guard from a pause request's own wakeup handling.
     let mut chat = f.s.conversation_boundary(&f.chat).await.unwrap();
     chat["paused"] = true.into();
     let chat = f.s.store.save_conversation_boundary(chat).await.unwrap();
-    std::fs::write(f.root.path().join("github-release"), "").unwrap();
+    f.release_github_probe();
     observer.await.unwrap().unwrap();
     assert_eq!(f.s.conversation_boundary(&f.chat).await.unwrap(), chat);
     assert_eq!(f.calls().len(), 2);
@@ -912,18 +926,14 @@ async fn late_github_results_cannot_restore_a_wait_replaced_by_user_input() {
     let f = Fixture::new().await;
     f.schedule(f.github_condition()).await;
     f.finish().await;
-    f.github_state("completed", Some("success"), 350);
+    f.gate_github_probe("completed", Some("success"));
     let s = f.s.clone();
     let observer = tokio::spawn(async move { conditions::poll_once(&s).await });
-    common::eventually(
-        Duration::from_secs(3),
-        Duration::from_millis(10),
-        || async { (f.calls().len() == 2).then_some(()) },
-    )
-    .await;
+    f.wait_for_github_call(2).await;
     f.s.chat_send(&f.chat, json!({ "id": id(), "text": "Change the plan" }))
         .await
         .unwrap();
+    f.release_github_probe();
     observer.await.unwrap().unwrap();
     assert!(f.s.chat_detail(&f.chat).await.unwrap()["wakeup"].is_null());
     let detail = f.tick().await;
@@ -946,13 +956,13 @@ async fn transient_github_errors_preserve_the_wait_and_never_expose_cli_output()
     assert!(!failed.to_string().contains("fixture-secret"));
     assert_eq!(f.tick().await["execution"]["status"], "succeeded");
     // GitHub answers again, without a result yet: the conversation no longer reports an outage.
-    f.github_state("in_progress", None, 0);
+    f.github_state("in_progress", None);
     f.next_poll().await;
     conditions::poll_once(&f.s).await.unwrap();
     let recovered = f.s.chat_detail(&f.chat).await.unwrap();
     assert!(recovered["wakeup"].is_object());
     assert!(recovered["wakeup"].get("lastError").is_none());
-    f.github_state("completed", Some("success"), 0);
+    f.github_state("completed", Some("success"));
     f.next_poll().await;
     conditions::poll_once(&f.s).await.unwrap();
     assert_eq!(f.tick().await["execution"]["status"], "queued");
@@ -1056,24 +1066,11 @@ async fn delay_replaces_condition_waits_and_private_tokens_follow_agent_identity
 #[tokio::test]
 async fn deferred_target_conversations_are_not_finished_and_cycles_are_rejected() {
     let f = Fixture::new().await;
-    let other = f.s.chat_create(json!({})).await.unwrap();
-    let other_id = text(&other, "id");
-    f.s.chat_send(
-        other_id,
-        json!({ "id": id(), "text": "Other conversation" }),
-    )
-    .await
-    .unwrap();
-    f.s.chat_tick(&HashSet::new()).await.unwrap();
-    let target = f.s.chat_detail(other_id).await.unwrap()["execution"].clone();
-    f.s.chat_acknowledge(
-        text(&target, "chatId"),
-        text(&target["chatExecution"], "messageId"),
-    )
-    .await
-    .unwrap();
-    let mut other = f.s.conversation_boundary(other_id).await.unwrap();
-    other["requestedBy"] = json!({ "chatId": f.chat });
+    let target = f.target().await;
+    let mut other =
+        f.s.conversation_boundary(text(&target, "chatId"))
+            .await
+            .unwrap();
     other["wakeup"] = json!({
         "id": id(), "messageId": target["chatExecution"]["messageId"],
         "reason": "Dependency fixture", "seconds": 420, "createdAt": now(),
@@ -1154,7 +1151,6 @@ async fn input_validation_self_waits_and_pending_steering_cannot_register_wakeup
 #[tokio::test]
 async fn queued_follow_ups_do_not_prevent_registering_a_wait() {
     let f = Fixture::new().await;
-    f.github_state("in_progress", None, 0);
     f.s.chat_send(
         &f.chat,
         json!({ "id": id(), "text": "Afterwards, tidy up" }),
@@ -1196,34 +1192,14 @@ async fn newly_queued_input_during_the_initial_probe_cannot_be_held_by_a_wait() 
             .await
             .unwrap();
         }
-        f.github_state("in_progress", None, 350);
-        let s = f.s.clone();
-        let token = f.token.clone();
-        let condition = f.github_condition();
-        let request = tokio::spawn(async move {
-            wait_for::schedule(
-                &s,
-                &token,
-                &json!({
-                    "conditions": [condition],
-                    "reason": "Old plan",
-                    "timeoutSeconds": 420,
-                }),
-            )
-            .await
-        });
-        common::eventually(
-            Duration::from_secs(3),
-            Duration::from_millis(10),
-            || async { (!f.calls().is_empty()).then_some(()) },
-        )
-        .await;
+        let request = f.start_old_plan().await;
         f.s.chat_send(
             &f.chat,
             json!({ "id": id(), "text": "New instruction during the probe" }),
         )
         .await
         .unwrap();
+        f.release_github_probe();
 
         assert_eq!(request.await.unwrap().unwrap_err().status, 409);
         assert!(f.s.chat_detail(&f.chat).await.unwrap()["wakeup"].is_null());
@@ -1238,26 +1214,7 @@ async fn newly_queued_input_during_the_initial_probe_cannot_be_held_by_a_wait() 
 #[tokio::test]
 async fn delivered_steering_input_during_the_initial_probe_cannot_be_overwritten() {
     let f = Fixture::new().await;
-    f.github_state("in_progress", None, 350);
-    let s = f.s.clone();
-    let token = f.token.clone();
-    let condition = f.github_condition();
-    let request = tokio::spawn(async move {
-        wait_for::schedule(
-            &s,
-            &token,
-            &json!({
-                "conditions": [condition], "reason": "Old plan", "timeoutSeconds": 420,
-            }),
-        )
-        .await
-    });
-    common::eventually(
-        Duration::from_secs(3),
-        Duration::from_millis(10),
-        || async { (!f.calls().is_empty()).then_some(()) },
-    )
-    .await;
+    let request = f.start_old_plan().await;
     let message = id();
     f.s.chat_send(
         &f.chat,
@@ -1266,6 +1223,7 @@ async fn delivered_steering_input_during_the_initial_probe_cannot_be_overwritten
     .await
     .unwrap();
     f.s.chat_acknowledge(&f.run, &message).await.unwrap();
+    f.release_github_probe();
     assert_eq!(request.await.unwrap().unwrap_err().status, 409);
     assert!(f.s.chat_detail(&f.chat).await.unwrap()["wakeup"].is_null());
 }
@@ -1326,7 +1284,7 @@ async fn watchers_share_requests_only_for_the_same_granted_project_origin() {
             .await
             .unwrap();
         assert_eq!(f.calls().len(), 2);
-        f.github_state("completed", Some("success"), 0);
+        f.github_state("completed", Some("success"));
         conditions::poll_once(&f.s).await.unwrap();
         assert_eq!(f.calls().len(), 3);
         let first = f.s.chat_detail(&f.chat).await.unwrap()["wakeup"].clone();
@@ -1520,15 +1478,6 @@ fn milliseconds(samples: &mut [f64]) -> Value {
     })
 }
 
-fn process_cpu_ms() -> f64 {
-    let mut time: libc::timespec = unsafe { std::mem::zeroed() };
-    assert_eq!(
-        unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut time) },
-        0
-    );
-    time.tv_sec as f64 * 1000.0 + time.tv_nsec as f64 / 1_000_000.0
-}
-
 fn child_cpu_ms() -> f64 {
     let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
     assert_eq!(
@@ -1549,7 +1498,7 @@ async fn measure_wait_metadata() {
             pr_checks::pending(&f);
         }
         let mut writes = Vec::new();
-        let cpu_start = process_cpu_ms();
+        let cpu_start = common::process_cpu_ms();
         let child_cpu_start = child_cpu_ms();
         for i in 0..100 {
             let reason = format!("Measurement {i}");
@@ -1590,7 +1539,7 @@ async fn measure_wait_metadata() {
             }
             writes.push(started.elapsed().as_secs_f64() * 1000.0);
         }
-        let write_cpu_ms = process_cpu_ms() - cpu_start;
+        let write_cpu_ms = common::process_cpu_ms() - cpu_start;
         let child_cpu_ms = child_cpu_ms() - child_cpu_start;
         let chat = f.s.conversation_boundary(&f.chat).await.unwrap();
         let mut warm = Vec::new();

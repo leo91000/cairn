@@ -482,7 +482,8 @@ export function waitOutcome(observation: Observation): WaitOutcome {
     } | undefined
     const success = receipt?.exitCode === 0 && !receipt?.signal && !receipt?.stopped && !receipt?.timedOut
     const title = success ? 'Background job finished' : 'Background job stopped'
-    const detail = receipt ? `Exit ${receipt.exitCode ?? receipt.signal ?? 'unknown'} · ${((receipt.elapsedMs ?? 0) / 1000).toFixed(1)}s\n${receipt.logTail ?? ''}` : ''
+    const status = receipt?.exitCode != null ? `Exit ${receipt.exitCode}` : receipt?.signal != null ? `Signal ${receipt.signal}` : 'Exit unknown'
+    const detail = receipt ? `${status} · ${((receipt.elapsedMs ?? 0) / 1000).toFixed(1)}s\n${receipt.logTail ?? ''}` : ''
     if (state !== 'timed_out')
       return { tone: success ? 'ok' : 'error', title, detail }
     if (receipt) {

@@ -318,6 +318,7 @@ async fn rule_routes(s: &Arc<Service>, input: &Input, route: Route<'_>) -> Resul
             json!({ "agentId": query("agentId") }),
         ),
         ("POST", ["hook-rules", "validate"]) => ("validate_hook_rule", input.body.clone()),
+        ("POST", ["hook-rules", "try"]) => ("try_hook_rule", input.body.clone()),
         ("POST", ["hook-rules", "schedule", "preview"]) => ("preview_schedule", input.body.clone()),
         ("GET", ["hook-rules", "templates"]) => (
             "list_hook_rule_templates",
@@ -382,30 +383,19 @@ async fn chat_detail(s: &Service, input: &Input, id: &str) -> Result<Value> {
         .identity
         .as_ref()
         .map(|identity| identity.account_id.clone());
-    let mut detail = s
-        .store
+    s.store
         .read(move |db| {
-            let mut detail = crate::chats::public_detail(db, &chat_id)?;
+            let mut detail = crate::chats::public_stream_detail(db, &chat_id, true)?;
             detail["unread"] = crate::reads::Reads::load_for(db, reader.as_deref())?
                 .turn_unread(db, &mut detail)?
                 .into();
             Ok(detail)
         })
-        .await?;
-    if let Some(messages) = detail["messages"].as_array_mut() {
-        messages.retain(|m| m["status"] != crate::chats::MessageStatus::Delivered);
-    }
-    Ok(detail)
+        .await
 }
 
 async fn chat_command(s: &Arc<Service>, input: &Input, name: &str, args: Value) -> Result<Value> {
-    let member_account = input
-        .identity
-        .as_ref()
-        .filter(|identity| {
-            identity.role == crate::auth::InstallationRole::Member && identity.mcp_scopes.is_none()
-        })
-        .map(|identity| identity.account_id.clone());
+    let member_account = crate::capabilities::member_account(input.identity.as_ref());
     crate::capabilities::chat_operation(name)
         .expect("registered conversation command")
         .invoke(

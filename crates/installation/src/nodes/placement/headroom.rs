@@ -180,68 +180,15 @@ fn select(
             by_run.entry(&attempt.run_id).or_default().push(attempt);
         }
     }
-    let mut victims = Vec::new();
-    for (run, retained) in &sample.retained_bytes {
-        if *retained == 0 || excluded.contains(run) {
-            continue;
-        }
-        let Some(related) = by_run.get(run.as_str()) else {
-            continue;
-        };
-        let Some(activity) =
-            super::retained_victim_activity(db, run, id, sample.captured_at, related)?
-        else {
-            continue;
-        };
-        let matching = |footprint: &&disk_capacity::ReclaimableFootprint| {
-            disk_capacity::matches_retained_generation(
-                related.iter().copied(),
-                id,
-                &footprint.attempt_id,
-            )
-        };
-        let measured = pressure.reclaimable.get(run).filter(matching);
-        if let Some(footprint) = measured {
-            let bytes = footprint.bytes.min(*retained);
-            if bytes > 0 {
-                victims.push((activity, run, bytes, bytes, true));
-            }
-        } else if (pressure.measuring_reclaimable || pressure.can_measure_reclaimable)
-            && related.iter().any(|attempt| {
-                attempt.node_id == id && attempt.released && attempt.disk_materialized
-            })
-        {
-            let estimate = pressure.measurement_estimates.get(run).filter(matching);
-            let bytes = estimate.map_or(*retained, |footprint| footprint.bytes.min(*retained));
-            victims.push((activity, run, bytes, *retained, false));
-        }
-    }
-    victims.sort_unstable();
-    victims.truncate(4096);
-    let possible = victims
-        .iter()
-        .map(|(_, _, _, upper, _)| *upper)
-        .fold(0, u64::saturating_add);
-    if possible < required {
-        return Ok(None);
-    }
-
-    let mut remaining = required;
-    let mut prefix = Vec::new();
-    let mut all_measured = true;
-    for (_, run, bytes, _, measured) in victims {
-        prefix.push(run.clone());
-        remaining = remaining.saturating_sub(bytes);
-        all_measured &= measured;
-        if remaining == 0 {
-            return Ok(Some(if all_measured {
-                Plan::Expire(prefix.remove(0))
-            } else {
-                Plan::Measure(prefix)
-            }));
-        }
-    }
-    Ok(Some(Plan::Measure(prefix)))
+    let victims = super::idle_disks(db, id, &sample, &pressure, &by_run, excluded, None)?;
+    let plan = match super::reclaim::choose_for_headroom(victims, required) {
+        super::Choice::Nothing => None,
+        super::Choice::Retire(run) => Some(Plan::Expire(run.to_owned())),
+        super::Choice::Measure { runs, needed } => Some(Plan::Measure(
+            runs.into_iter().take(needed).map(str::to_owned).collect(),
+        )),
+    };
+    Ok(plan)
 }
 
 /// Run inside the conversation cleanup pass with its storage locks held.
@@ -375,10 +322,6 @@ mod tests {
                         "createdAt": activity, "finishedAt": activity, "nodeId": node_id,
                     }),
                 )?;
-                db.update_run_placement(run, nodes::run_placement::PlacementChanges {
-                    node_id: Some(Some(node_id.clone())),
-                    ..Default::default()
-                })?;
                 db.put_attempt_fixture(&json!({
                     "id": attempt_id, "runId": run, "nodeId": node_id, "released": true,
                     "diskMaterialized": true, "createdAt": activity, "releasedAt": activity,

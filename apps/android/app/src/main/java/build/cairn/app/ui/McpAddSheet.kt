@@ -166,21 +166,9 @@ private fun McpDraft.input(
     )
 }
 
-/** Servers that need changes in the pasted configuration before they can be added. */
-private fun McpDraft.unsupported() =
-    invalidArguments ||
-        invalidEnvironment ||
-        invalidHeaders ||
-        invalidUrl ||
-        unsupportedHeaders.isNotEmpty() ||
-        legacySse ||
-        hasEndpointPlaceholders() ||
-        hasDuplicateEnvironment(env)
-
 private fun McpDraft.endpoint() =
     if (transport == "http") url else (listOf(command) + args).joinToString(" ")
 
-/** A token is needed: the configuration left a placeholder, or the server's probe asks for one. */
 private fun ProbeMcpOutput.usable() = !skipped && reachable && error.isBlank()
 
 private fun ProbeMcpOutput.detectedAuth() = auth.takeIf {
@@ -477,8 +465,22 @@ internal fun McpAddSheet(
             acknowledged.any { it.endpoint == server.endpointKey() }
     }
 
-    fun canImport(server: McpDraft) =
-        !alreadyAdded(server) && !hasUnconfirmedAlias(server) && !server.unsupported()
+    fun unavailableReason(server: McpDraft): String? =
+        when {
+            alreadyAdded(server) -> "Déjà ajouté"
+            hasUnconfirmedAlias(server) -> "Vérifiez la liste des MCP"
+            server.legacySse -> "SSE non pris en charge"
+            server.hasEndpointPlaceholders() -> "Valeurs à remplacer"
+            hasDuplicateEnvironment(server.env) -> "Variables en double"
+            server.invalidArguments -> "Les arguments doivent être un tableau de chaînes"
+            server.invalidUrl -> "Saisissez une URL HTTP(S) sans identifiants intégrés ni fragment"
+            server.invalidEnvironment -> "L’environnement doit être un objet nom-valeur"
+            server.invalidHeaders -> "Les en-têtes doivent être un objet nom-valeur"
+            server.unsupportedHeaders.isNotEmpty() -> "En-têtes non pris en charge"
+            else -> null
+        }
+
+    fun canImport(server: McpDraft) = unavailableReason(server) == null
 
     fun creationId(server: McpDraft): String {
         val key = server.creationKey()
@@ -668,6 +670,13 @@ internal fun McpAddSheet(
     fun usesAnonymousImport(server: McpDraft): Boolean =
         server.key in configAnonymous && offersAnonymousImport(server)
 
+    fun configAuth(server: McpDraft, detection: ProbeMcpOutput?) =
+        when {
+            server.token.isNotEmpty() -> "bearer"
+            usesAnonymousImport(server) -> "none"
+            else -> detection?.detectedAuth() ?: "none"
+        }
+
     fun needsPrivate(server: McpDraft): Boolean {
         val result = configNetworkProbe(server)
         val found = result?.detectedAuth()
@@ -691,32 +700,19 @@ internal fun McpAddSheet(
 
     val configured = (parsed as? McpPaste.Config)?.drafts
     LaunchedEffect(configured, confidentialPaste) {
-        val list = configured
-        if (list == null) {
-            generation++
-            appliedConfig = null
-            drafts = emptyList()
-            detected = emptyMap()
-            configNetworkProbes = emptyMap()
-            unavailableConfigProbes = emptySet()
-            chosen = emptySet()
-            privateAllowed = emptyMap()
-            configNames = emptyMap()
-            configTokenKeys = emptySet()
-            configClientIds = emptyMap()
-            configAnonymous = emptySet()
-            return@LaunchedEffect
-        }
         generation++
         detected = emptyMap()
         configNetworkProbes = emptyMap()
         unavailableConfigProbes = emptySet()
-        val signature =
+
+        val list = configured.orEmpty()
+        val signature = configured?.let {
             pasteIdentity(
-                wireJson.encodeToString(ListSerializer(McpDraft.serializer()), list),
+                wireJson.encodeToString(ListSerializer(McpDraft.serializer()), it),
                 confidentialPaste,
             )
-        if (appliedConfig == signature) {
+        }
+        if (signature != null && appliedConfig == signature) {
             // After process death, restore each row's choices and require typed tokens again.
             if (drafts.map { it.key } != list.map { it.key })
                 drafts = list.map {
@@ -871,6 +867,8 @@ internal fun McpAddSheet(
                     probingConfig && slowConfig ->
                         "Certains serveurs répondent lentement : ils sont ajoutés sans connexion détectée."
                     probingConfig -> "Vérification de la connexion de chaque serveur…"
+                    selected.any { configAuth(it, configProbeFor(it)) == "oauth" } ->
+                        "Après l’ajout, connectez-vous aux serveurs OAuth. Les autres sont testés automatiquement."
                     else -> "Chaque serveur est testé juste après son ajout."
                 }
             unresolvedSingle -> "Remplacez les paramètres d’exemple de l’adresse ou de la commande."
@@ -1040,11 +1038,7 @@ internal fun McpAddSheet(
         // The connection exists from here: never offer to create it again, even if refreshing
         // the list fails.
         if (!isCurrentMcpTarget(target)) return
-        try {
-            refresh()
-        } catch (e: Exception) {
-            if (e is CancellationException) throw e
-        }
+        refreshAfterMcpWrite()
         if (!isCurrentMcpTarget(target) || !browser.isCurrent()) return
         requireCreated(created.id, id, wasRemoved)
         if (created.replayedCreation == true) {
@@ -1110,12 +1104,7 @@ internal fun McpAddSheet(
                         "Renseignez les valeurs manquantes pour ${server.name} avant son ajout."
                     }
                 }
-                val kind =
-                    when {
-                        server.token.isNotEmpty() -> "bearer"
-                        usesAnonymousImport(server) -> "none"
-                        else -> detection?.detectedAuth() ?: "none"
-                    }
+                val kind = configAuth(server, detection)
                 val payload =
                     server.input(
                         creationId(server),
@@ -1447,52 +1436,31 @@ internal fun McpAddSheet(
                                 )
                             }
                             if (oauthDetails) {
-                                Field(
-                                    if (slackEndpoint) "Identifiant du client Slack (requis)"
-                                    else "Identifiant du client (facultatif)",
-                                    clientId,
-                                    { clientId = it },
-                                    enabled = editable,
-                                    keyboardOptions = InputKeyboards.Literal,
-                                )
-                                Text(
-                                    if (slackEndpoint)
-                                        "Utilisez une app Slack qui autorise le MCP et PKCE."
-                                    else
-                                        "Si le fournisseur refuse le client automatique, saisissez l’identifiant qu’il vous a fourni.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                                SecretField(
-                                    if (missingClientSecret) "Secret du client à ressaisir"
-                                    else "Secret du client (facultatif)",
-                                    clientSecret,
+                                McpOAuthFields(
+                                    slackEndpoint = slackEndpoint,
+                                    clientId = clientId,
+                                    changeClientId = { clientId = it },
+                                    scopes = scopes,
+                                    changeScopes = { scopes = it },
+                                    callbackUrl = callbackUrl,
                                     enabled = editable,
                                 ) {
-                                    clientSecret = it
-                                    clientSecretWasEntered = it.isNotEmpty()
-                                }
-                                if (missingClientSecret)
-                                    TextButton(
+                                    SecretField(
+                                        if (missingClientSecret) "Secret du client à ressaisir"
+                                        else "Secret du client (facultatif)",
+                                        clientSecret,
                                         enabled = editable,
-                                        onClick = { clientSecretWasEntered = false },
                                     ) {
-                                        Text("Continuer sans secret")
+                                        clientSecret = it
+                                        clientSecretWasEntered = it.isNotEmpty()
                                     }
-                                Field(
-                                    "Scopes approuvés, séparés par des espaces",
-                                    scopes,
-                                    { scopes = it },
-                                    enabled = editable,
-                                    keyboardOptions = InputKeyboards.Literal,
-                                )
-                                callbackUrl?.let {
-                                    Text(
-                                        "Adresse de retour",
-                                        style = MaterialTheme.typography.labelLarge,
-                                    )
-                                    Code(it)
-                                    CopyButton("Copier l’adresse de retour", it)
+                                    if (missingClientSecret)
+                                        TextButton(
+                                            enabled = editable,
+                                            onClick = { clientSecretWasEntered = false },
+                                        ) {
+                                            Text("Continuer sans secret")
+                                        }
                                 }
                             }
                         }
@@ -1544,28 +1512,11 @@ internal fun McpAddSheet(
                         drafts.forEachIndexed { index, server ->
                             if (index > 0)
                                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            val unavailable = unavailableReason(server)
                             ImportRow(
                                 server,
                                 enabled = editable,
-                                unavailable =
-                                    when {
-                                        alreadyAdded(server) -> "Déjà ajouté"
-                                        hasUnconfirmedAlias(server) -> "Vérifiez la liste des MCP"
-                                        server.legacySse -> "SSE non pris en charge"
-                                        server.hasEndpointPlaceholders() -> "Valeurs à remplacer"
-                                        hasDuplicateEnvironment(server.env) -> "Variables en double"
-                                        server.invalidArguments ->
-                                            "Les arguments doivent être un tableau de chaînes"
-                                        server.invalidUrl ->
-                                            "Saisissez une URL HTTP(S) sans identifiants intégrés ni fragment"
-                                        server.invalidEnvironment ->
-                                            "L’environnement doit être un objet nom-valeur"
-                                        server.invalidHeaders ->
-                                            "Les en-têtes doivent être un objet nom-valeur"
-                                        server.unsupportedHeaders.isNotEmpty() ->
-                                            "En-têtes non pris en charge"
-                                        else -> null
-                                    },
+                                unavailable = unavailable,
                                 needsPrivate = needsPrivate(server),
                                 privateRequired = requiresPrivateForImport(server),
                                 privateAllowed = privateAllowed[server.key] == true,
@@ -1573,7 +1524,7 @@ internal fun McpAddSheet(
                                     privateAllowed = privateAllowed + (server.key to allowed)
                                     detectConfig(server, allowed)
                                 },
-                                checked = server.key in chosen && canImport(server),
+                                checked = server.key in chosen && unavailable == null,
                                 detection = configProbeFor(server),
                                 registrationClientId = configClientIds[server.key].orEmpty(),
                                 setRegistrationClientId = { id ->
@@ -1778,6 +1729,11 @@ private fun ImportRow(
     edit: ((McpDraft) -> McpDraft) -> Unit,
 ) {
     val already = unavailable != null
+    val usesBearer = server.token.isNotEmpty() || server.tokenMissing
+    val failedProbe = detection?.takeIf {
+        !it.skipped && !it.usable() && !((usesBearer || anonymous == true) && it.privateOAuthOnly())
+    }
+
     Column(
         Modifier.fillMaxWidth()
             .testTag("mcp-import-${server.key}")
@@ -1818,12 +1774,6 @@ private fun ImportRow(
             }
             Spacer(Modifier.width(8.dp))
             val missing = server.missing(detection)
-            val usesBearer = server.token.isNotEmpty() || server.tokenMissing
-            val probeFailed =
-                detection != null &&
-                    !detection.skipped &&
-                    !detection.usable() &&
-                    !((usesBearer || anonymous == true) && detection.privateOAuthOnly())
             when {
                 unavailable != null ->
                     Pill(
@@ -1850,7 +1800,7 @@ private fun ImportRow(
                         MaterialTheme.colorScheme.secondaryContainer,
                         MaterialTheme.colorScheme.onSecondaryContainer,
                     )
-                probeFailed -> Pill("Injoignable", signal.warningSoft, signal.warning)
+                failedProbe != null -> Pill("Injoignable", signal.warningSoft, signal.warning)
                 else -> Pill("Prêt", signal.success.copy(alpha = 0.14f), signal.success)
             }
         }
@@ -1860,17 +1810,9 @@ private fun ImportRow(
             Note(
                 "Utilisez un nom différent pour chaque variable d’environnement dans le JSON collé."
             )
-        if (
-            !already &&
-                !privateRequired &&
-                detection != null &&
-                !detection.skipped &&
-                !detection.usable() &&
-                !((server.token.isNotEmpty() || server.tokenMissing || anonymous == true) &&
-                    detection.privateOAuthOnly())
-        )
+        if (!already && !privateRequired && failedProbe != null)
             Text(
-                detection.error.ifBlank { "Le serveur n’a pas répondu." },
+                failedProbe.error.ifBlank { "Le serveur n’a pas répondu." },
                 style = MaterialTheme.typography.bodySmall,
                 color = signal.warning,
             )

@@ -67,36 +67,20 @@ pub struct PluginCatalog {
     pub connections: Vec<PluginConnection>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(rename_all = "lowercase")]
-pub enum ProgramArchiveFormat {
-    Zip,
-    Binary,
-}
-
-impl ProgramArchiveFormat {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Zip => "zip",
-            Self::Binary => "binary",
-        }
+wire_enum! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+    pub enum ProgramArchiveFormat {
+        Zip => "zip",
+        Binary => "binary",
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(rename_all = "lowercase")]
-pub enum PluginManifestFormat {
-    #[default]
-    Json,
-    Toml,
-}
-
-impl PluginManifestFormat {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Json => "json",
-            Self::Toml => "toml",
-        }
+wire_enum! {
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+    pub enum PluginManifestFormat {
+        #[default]
+        Json => "json",
+        Toml => "toml",
     }
 }
 
@@ -297,25 +281,9 @@ mod tests {
         for value in corpus["installs"].as_array().unwrap() {
             let _: InstallPluginPackageInput = serde_json::from_value(value.clone()).unwrap();
         }
-        for value in corpus["invalidInstalls"].as_array().unwrap() {
-            assert!(
-                serde_json::from_value::<InstallPluginPackageInput>(value.clone()).is_err(),
-                "{value}"
-            );
-        }
-        for value in corpus["programs"].as_array().unwrap() {
-            let command: PluginProgramInput = serde_json::from_value(value.clone()).unwrap();
-            assert_eq!(serde_json::to_value(command).unwrap(), *value);
-        }
-        for value in corpus["invalidPrograms"].as_array().unwrap() {
-            assert!(
-                serde_json::from_value::<PluginProgramInput>(value.clone()).is_err(),
-                "{value}"
-            );
-        }
-        for value in corpus["operations"].as_array().unwrap() {
-            let operation: PluginOperation = serde_json::from_value(value.clone()).unwrap();
-            assert_eq!(serde_json::to_value(operation).unwrap(), *value);
-        }
+        fixtures::rejected::<InstallPluginPackageInput>(&corpus["invalidInstalls"]);
+        fixtures::round_trip::<PluginProgramInput>(&corpus["programs"]);
+        fixtures::rejected::<PluginProgramInput>(&corpus["invalidPrograms"]);
+        fixtures::round_trip::<PluginOperation>(&corpus["operations"]);
     }
 }

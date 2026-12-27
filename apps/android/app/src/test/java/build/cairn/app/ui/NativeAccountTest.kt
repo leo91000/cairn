@@ -1,6 +1,7 @@
 package build.cairn.app.ui
 
 import androidx.test.core.app.ApplicationProvider
+import build.cairn.app.initializeSynchronousWorkManager
 import org.junit.After
 import org.junit.Before
 import org.junit.Test
@@ -19,12 +20,7 @@ class NativeAccountTest : NativeAccountCases() {
                 ApplicationProvider.getApplicationContext<android.app.Application>()
             )
             .grantPermissions(android.Manifest.permission.POST_NOTIFICATIONS)
-        androidx.work.testing.WorkManagerTestInitHelper.initializeTestWorkManager(
-            ApplicationProvider.getApplicationContext(),
-            androidx.work.Configuration.Builder()
-                .setExecutor(androidx.work.testing.SynchronousExecutor())
-                .build(),
-        )
+        initializeSynchronousWorkManager(ApplicationProvider.getApplicationContext())
     }
 
     @After

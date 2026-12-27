@@ -146,35 +146,13 @@ async fn chat_resume_selection_resolves_opencode_catalog_default_before_adapter_
     let session = common::relay_fixture::context(&s).await;
     let client = reqwest::Client::new();
     let relay_token = text(&session, "value").to_owned();
-    let stopped = client
-        .post(format!("{}/api/chats/{chat_id}/stop", fixture.url))
-        .header("x-test-relay-token", &relay_token)
-        .json(&json!({}))
-        .send()
-        .await
-        .unwrap();
-    stopped.error_for_status().unwrap();
+    fixture.stop_chat(&client, &chat_id, &relay_token).await;
     eprintln!("CAIRN_RESUME_TEST_PHASE test=opencode_catalog_default phase=stopped_resumable");
-    let cancelled = fixture
-        .until(&run_id, |run| {
-            run["status"] == RunStatus::Cancelled && run["resumeAvailable"] == true
-        })
-        .await;
+    let cancelled = fixture.until_resumable_cancelled(&run_id).await;
     fixture.until_worker_quiescent().await;
     let checkpoint_before = fixture.checkpoint(&run_id).await;
     fixture.stop(false).await;
-    s.store
-        .change_run(
-            &run_id,
-            cairn_installation::runs::RunChanges {
-                status: Some(RunStatus::Failed),
-                finished_at: Some(Some(now())),
-                error: Some(Some("Usage limit has been reached".into())),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+    fixture.seed_quota_failure(&run_id, false).await;
 
     let app = common::relay_fixture::router(s.clone()).await.unwrap();
     for model in ["not-a-model", "openrouter/unlisted-model"] {
@@ -278,7 +256,6 @@ async fn chat_resume_selection_resolves_opencode_catalog_default_before_adapter_
     assert_eq!(selected_plan["chat"]["model"], expected_plan_model);
     assert_eq!(selected_plan["sandbox"], "yolo");
     assert_eq!(selected_plan["chat"]["sessionId"], cancelled["sessionId"]);
-    assert_eq!(selected_plan["chat"]["execution"]["messageId"], turn_id);
     assert_eq!(
         selected_plan["chat"]["execution"]["attachments"],
         cancelled["chatExecution"]["attachments"]
@@ -338,35 +315,13 @@ async fn opencode_hidden_auto_resume_rejects_omission_and_selection_but_keeps_pi
     let relay = common::relay_fixture::context(&s).await;
     let relay_token = text(&relay, "value").to_owned();
     let client = reqwest::Client::new();
-    let stopped = client
-        .post(format!("{}/api/chats/{chat_id}/stop", fixture.url))
-        .header("x-test-relay-token", &relay_token)
-        .json(&json!({}))
-        .send()
-        .await
-        .unwrap();
-    stopped.error_for_status().unwrap();
+    fixture.stop_chat(&client, &chat_id, &relay_token).await;
     eprintln!("CAIRN_RESUME_TEST_PHASE test=opencode_hidden_auto phase=stopped_resumable");
-    let cancelled = fixture
-        .until(&run_id, |run| {
-            run["status"] == RunStatus::Cancelled && run["resumeAvailable"] == true
-        })
-        .await;
+    let cancelled = fixture.until_resumable_cancelled(&run_id).await;
     fixture.until_worker_quiescent().await;
     let checkpoint_before = fixture.checkpoint(&run_id).await;
     fixture.stop(false).await;
-    s.store
-        .change_run(
-            &run_id,
-            cairn_installation::runs::RunChanges {
-                status: Some(RunStatus::Failed),
-                finished_at: Some(Some(now())),
-                error: Some(Some("Usage limit has been reached".into())),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+    fixture.seed_quota_failure(&run_id, false).await;
 
     // The run began on a pinned route; model the saved Auto parent after all of its
     // current provider routes have since become deprecated, without changing the
@@ -405,63 +360,24 @@ async fn opencode_hidden_auto_resume_rejects_omission_and_selection_but_keeps_pi
         before_rejection["snapshot"]["agent"]["model"],
         "auto/retired-model"
     );
+    assert_eq!(before_rejection["chatExecution"]["messageId"], turn_id);
+    assert_eq!(before_rejection["sessionId"], cancelled["sessionId"]);
+    assert_eq!(before_rejection["workspace"], cancelled["workspace"]);
 
     let app = common::relay_fixture::router(s.clone()).await.unwrap();
-    for (label, path, body) in [(
-        "omitted chat resume",
-        format!("/api/chats/{chat_id}/resume"),
-        json!({ "turnId": turn_id }),
-    )] {
-        let (status, response) = api_post(&app, &relay_token, &path, body).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{label}: {response}");
-        assert_eq!(
-            s.store.run(&run_id).await.unwrap(),
-            before_rejection,
-            "{label}"
-        );
-        assert_eq!(
-            fixture.checkpoint(&run_id).await,
-            checkpoint_before,
-            "{label}"
-        );
-        assert_eq!(
-            s.store
-                .attempts_fixture()
-                .await
-                .unwrap()
-                .into_iter()
-                .filter(|attempt| attempt["runId"] == run_id)
-                .count(),
-            attempts_before,
-            "{label} must not create an attempt",
-        );
-        assert_eq!(
-            controller
-                .plans
-                .lock()
-                .await
-                .iter()
-                .filter(|plan| plan["runId"] == run_id)
-                .count(),
-            plans_before,
-            "{label} must not reach the worker",
-        );
-    }
-
-    for (label, model) in [
-        ("hidden default", ""),
-        ("explicit hidden Auto", "auto/retired-model"),
+    let resume_path = format!("/api/chats/{chat_id}/resume");
+    let with_model = |model: &str| {
+        json!({
+            "turnId": turn_id,
+            "selection": { "model": model, "reasoning": "", "speed": "" },
+        })
+    };
+    for (label, body) in [
+        ("omitted chat resume", json!({ "turnId": turn_id })),
+        ("hidden default", with_model("")),
+        ("explicit hidden Auto", with_model("auto/retired-model")),
     ] {
-        let (status, response) = api_post(
-            &app,
-            &relay_token,
-            &format!("/api/chats/{chat_id}/resume"),
-            json!({
-                "turnId": turn_id,
-                "selection": { "model": model, "reasoning": "", "speed": "" },
-            }),
-        )
-        .await;
+        let (status, response) = api_post(&app, &relay_token, &resume_path, body).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{label}: {response}");
         assert_eq!(
             s.store.run(&run_id).await.unwrap(),
@@ -495,23 +411,13 @@ async fn opencode_hidden_auto_resume_rejects_omission_and_selection_but_keeps_pi
             plans_before,
             "{label} must not reach the worker",
         );
-        assert_eq!(before_rejection["chatExecution"]["messageId"], turn_id);
-        assert_eq!(before_rejection["sessionId"], cancelled["sessionId"]);
-        assert_eq!(before_rejection["workspace"], cancelled["workspace"]);
     }
 
     let (status, response) = api_post(
         &app,
         &relay_token,
-        &format!("/api/chats/{chat_id}/resume"),
-        json!({
-            "turnId": turn_id,
-            "selection": {
-                "model": "opencode/retired-model",
-                "reasoning": "",
-                "speed": "",
-            },
-        }),
+        &resume_path,
+        with_model("opencode/retired-model"),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{response}");
@@ -560,6 +466,28 @@ async fn opencode_hidden_auto_resume_rejects_omission_and_selection_but_keeps_pi
     server.abort();
 }
 
+async fn start_hanging_codex_chat(
+    fixture: &Fixture,
+    model: &str,
+    reasoning: &str,
+) -> (String, String, String, Value) {
+    let mut sent = message("fixture:chat-hang");
+    sent["provider"] = "codex".into();
+    sent["model"] = model.into();
+    sent["reasoning"] = reasoning.into();
+    sent["speed"] = "priority".into();
+    let turn_id = text(&sent, "id").to_owned();
+
+    let chat_id = fixture.start_chat(sent).await;
+    let run_id = fixture.chat_run(&chat_id).await;
+    let running = fixture
+        .until(&run_id, |run| {
+            run["status"] == RunStatus::Running && run["sessionId"].is_string()
+        })
+        .await;
+    (chat_id, run_id, turn_id, running)
+}
+
 #[tokio::test]
 async fn chat_resume_selection_keeps_saved_identity_and_reaches_the_worker_plan() {
     let mut fixture = Fixture::new().await;
@@ -573,42 +501,9 @@ async fn chat_resume_selection_keeps_saved_identity_and_reaches_the_worker_plan(
         .with_state(controller.clone());
     let server = fixture.serve_runner(app).await;
     let s = fixture.service.clone();
-    let home = s.config.home.join(".codex");
-    tokio::fs::create_dir_all(&home).await.unwrap();
-    tokio::fs::write(home.join("auth.json"), "{}")
-        .await
-        .unwrap();
+    fixture.seed_codex_home().await;
     cairn_installation::nodes::refresh_local(&s).await.unwrap();
-    s.store
-        .set(
-            "codex-models:",
-            json!({
-                "checkedAt": now(),
-                "models": [
-                    {
-                        "model": "gpt-6-sol",
-                        "isDefault": true,
-                        "supportedReasoningEfforts": [{ "reasoningEffort": "high" }],
-                        "serviceTiers": [{ "id": "priority" }],
-                    },
-                    {
-                        "model": "gpt-6-luna",
-                        "isDefault": false,
-                        "supportedReasoningEfforts": [{ "reasoningEffort": "xhigh" }],
-                        "serviceTiers": [{ "id": "priority" }],
-                    },
-                    {
-                        "model": "my-alias",
-                        "isDefault": false,
-                        "supportedReasoningEfforts": [{ "reasoningEffort": "high" }],
-                        "serviceTiers": [{ "id": "priority" }],
-                    },
-                ],
-            }),
-            None,
-        )
-        .await
-        .unwrap();
+    fixture.seed_codex_models(true).await;
 
     let chat = s.chat_create(json!({})).await.unwrap();
     let chat_id = text(&chat, "id");
@@ -651,11 +546,12 @@ async fn chat_resume_selection_keeps_saved_identity_and_reaches_the_worker_plan(
     .await;
 
     let session = common::relay_fixture::context(&s).await;
+    let relay_token = text(&session, "value");
     let client = reqwest::Client::new();
     let resume = |body: Value| {
         client
             .post(format!("{}/api/chats/{chat_id}/resume", fixture.url))
-            .header("x-test-relay-token", text(&session, "value"))
+            .header("x-test-relay-token", relay_token)
             .json(&body)
     };
     let turn_id = text(&active["chatExecution"], "messageId").to_owned();
@@ -678,147 +574,74 @@ async fn chat_resume_selection_keeps_saved_identity_and_reaches_the_worker_plan(
         active["snapshot"]
     );
 
-    let stopped = client
-        .post(format!("{}/api/chats/{chat_id}/stop", fixture.url))
-        .header("x-test-relay-token", text(&session, "value"))
-        .json(&json!({}))
-        .send()
-        .await
-        .unwrap();
-    stopped.error_for_status().unwrap();
-    let before = fixture
-        .until(&run_id, |run| {
-            run["status"] == RunStatus::Cancelled && run["resumeAvailable"] == true
-        })
-        .await;
+    fixture.stop_chat(&client, chat_id, relay_token).await;
+    let before = fixture.until_resumable_cancelled(&run_id).await;
     fixture.until_worker_quiescent().await;
     let checkpoint_before = fixture.checkpoint(&run_id).await;
     assert!(checkpoint_before["prepared"].is_object());
     let checkpoint_generation_before = checkpoint_before.get("generation").cloned();
 
-    let stale_chat = resume(json!({
-        "chatId": id(),
-        "turnId": turn_id,
-        "selection": override_selection,
-    }))
-    .send()
-    .await
-    .unwrap();
-    assert_eq!(stale_chat.status(), StatusCode::CONFLICT);
-    let stale_turn = resume(json!({
-        "turnId": "stale-turn",
-        "selection": override_selection,
-    }))
-    .send()
-    .await
-    .unwrap();
-    assert_eq!(stale_turn.status(), StatusCode::CONFLICT);
-    for body in [
-        json!({ "selection": override_selection }),
-        json!({ "chatId": chat_id, "selection": override_selection }),
+    for (label, body, expected_status) in [
+        (
+            "stale chat",
+            json!({
+                "chatId": id(),
+                "turnId": turn_id,
+                "selection": override_selection,
+            }),
+            StatusCode::CONFLICT,
+        ),
+        (
+            "stale turn",
+            json!({ "turnId": "stale-turn", "selection": override_selection }),
+            StatusCode::CONFLICT,
+        ),
+        (
+            "missing guard",
+            json!({ "selection": override_selection }),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "missing turn",
+            json!({ "chatId": chat_id, "selection": override_selection }),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "unknown model",
+            json!({
+                "turnId": turn_id,
+                "selection": {
+                    "model": "gpt-6-not-in-catalog",
+                    "reasoning": "xhigh",
+                    "speed": "",
+                },
+            }),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "invalid default speed",
+            json!({
+                "turnId": turn_id,
+                "selection": {
+                    "model": "gpt-6-luna",
+                    "reasoning": "xhigh",
+                    "speed": "default",
+                },
+            }),
+            StatusCode::BAD_REQUEST,
+        ),
     ] {
-        let missing_guard = resume(body).send().await.unwrap();
-        assert_eq!(missing_guard.status(), StatusCode::BAD_REQUEST);
+        let response = resume(body).send().await.unwrap();
+        assert_eq!(response.status(), expected_status, "{label}");
+        let unchanged = s.store.run(&run_id).await.unwrap();
+        assert_eq!(unchanged["snapshot"], before["snapshot"], "{label}");
+        assert_eq!(unchanged["status"], RunStatus::Cancelled, "{label}");
     }
-    assert_eq!(
-        s.store.run(&run_id).await.unwrap()["snapshot"],
-        before["snapshot"]
-    );
-    assert_eq!(
-        s.store.run(&run_id).await.unwrap()["status"],
-        RunStatus::Cancelled
-    );
-    let unknown_model = resume(json!({
-        "turnId": turn_id,
-        "selection": {
-            "model": "gpt-6-not-in-catalog",
-            "reasoning": "xhigh",
-            "speed": "",
-        },
-    }))
-    .send()
-    .await
-    .unwrap();
-    assert_eq!(unknown_model.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(
-        s.store.run(&run_id).await.unwrap()["snapshot"],
-        before["snapshot"]
-    );
-    assert_eq!(
-        s.store.run(&run_id).await.unwrap()["status"],
-        RunStatus::Cancelled
-    );
-    let invalid_default_speed = resume(json!({
-        "turnId": turn_id,
-        "selection": {
-            "model": "gpt-6-luna",
-            "reasoning": "xhigh",
-            "speed": "default",
-        },
-    }))
-    .send()
-    .await
-    .unwrap();
-    assert_eq!(invalid_default_speed.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(
-        s.store.run(&run_id).await.unwrap()["snapshot"],
-        before["snapshot"]
-    );
-    assert_eq!(
-        s.store.run(&run_id).await.unwrap()["status"],
-        RunStatus::Cancelled
-    );
 
     fixture.stop(false).await;
-    s.store
-        .change_run(
-            &run_id,
-            cairn_installation::runs::RunChanges {
-                status: Some(RunStatus::Failed),
-                finished_at: Some(Some(now())),
-                error: Some(Some("Usage limit has been reached".into())),
-                cancel_requested_at: Some(None),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    let failed_quota_run = s.store.run(&run_id).await.unwrap();
-    assert_eq!(failed_quota_run["status"], RunStatus::Failed);
-    assert_eq!(failed_quota_run["cancelRequestedAt"], Value::Null);
-    assert!(
-        failed_quota_run["error"]
-            .as_str()
-            .unwrap()
-            .contains("Usage limit")
-    );
-    let mut alternative = serde_json::to_value(
-        s.accounts
-            .create(&s, Provider::Claude, "Switch target")
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    let alternative_id = text(&alternative, "id").to_owned();
-    alternative["state"] = "ready".into();
-    s.store.save_account_fixture(alternative).await.unwrap();
-    let claude_home = accounts::claude::account_home(&s.config, &alternative_id);
-    std::fs::create_dir_all(&claude_home).unwrap();
-    std::fs::write(
-        claude_home.join(".credentials.json"),
-        json!({
-            "claudeAiOauth": {
-                "accessToken": "fixture-access",
-                "expiresAt": now() + 3_600_000,
-                "scopes": ["user:inference"],
-            },
-        })
-        .to_string(),
-    )
-    .unwrap();
+    fixture.seed_quota_switch(&run_id).await;
 
     let app = common::relay_fixture::router(s.clone()).await.unwrap();
-    let relay_token = text(&session, "value");
     let switch_id = id();
     let switch = json!({
         "turnId": turn_id,
@@ -833,15 +656,7 @@ async fn chat_resume_selection_keeps_saved_identity_and_reaches_the_worker_plan(
     )
     .await;
     assert_eq!(switch_status, StatusCode::OK);
-    let staged = s
-        .store
-        .read({
-            let chat_id = chat_id.to_owned();
-            move |db| db.engine_switch(&chat_id)
-        })
-        .await
-        .unwrap()
-        .unwrap();
+    let staged = fixture.engine_switch(chat_id).await;
     assert_eq!(staged.request_id, switch_id);
     assert!(staged.pending);
 
@@ -872,15 +687,7 @@ async fn chat_resume_selection_keeps_saved_identity_and_reaches_the_worker_plan(
         fixture.checkpoint(&run_id).await,
         checkpoint_before_legacy_resume
     );
-    let preserved_switch = s
-        .store
-        .read({
-            let chat_id = chat_id.to_owned();
-            move |db| db.engine_switch(&chat_id)
-        })
-        .await
-        .unwrap()
-        .unwrap();
+    let preserved_switch = fixture.engine_switch(chat_id).await;
     assert_eq!(
         serde_json::to_value(&preserved_switch).unwrap(),
         serde_json::to_value(&staged).unwrap()
@@ -906,15 +713,7 @@ async fn chat_resume_selection_keeps_saved_identity_and_reaches_the_worker_plan(
     assert_eq!(queued_resume["snapshot"]["agent"]["provider"], "codex");
     assert_eq!(queued_resume["snapshot"]["agent"]["speed"], "priority");
     assert_eq!(queued_resume["chatExecution"]["messageId"], turn_id);
-    let cancelled_switch = s
-        .store
-        .read({
-            let chat_id = chat_id.to_owned();
-            move |db| db.engine_switch(&chat_id)
-        })
-        .await
-        .unwrap()
-        .unwrap();
+    let cancelled_switch = fixture.engine_switch(chat_id).await;
     assert_eq!(cancelled_switch.request_id, switch_id);
     assert!(!cancelled_switch.pending);
 
@@ -940,15 +739,7 @@ async fn chat_resume_selection_keeps_saved_identity_and_reaches_the_worker_plan(
     )
     .await;
     assert_eq!(completed_switch_retry_status, StatusCode::OK);
-    assert!(
-        !s.store
-            .read({
-                let chat_id = chat_id.to_owned();
-                move |db| Ok(db.engine_switch(&chat_id)?.unwrap().pending)
-            })
-            .await
-            .unwrap()
-    );
+    assert!(!fixture.engine_switch(chat_id).await.pending);
 
     controller
         .hold
@@ -957,7 +748,7 @@ async fn chat_resume_selection_keeps_saved_identity_and_reaches_the_worker_plan(
     let resume = |body: Value| {
         client
             .post(format!("{}/api/chats/{chat_id}/resume", fixture.url))
-            .header("x-test-relay-token", text(&session, "value"))
+            .header("x-test-relay-token", relay_token)
             .json(&body)
     };
     let completed = fixture.until_finished(&run_id).await;
@@ -998,7 +789,7 @@ async fn chat_resume_selection_keeps_saved_identity_and_reaches_the_worker_plan(
 
     let unpaused = client
         .post(format!("{}/api/chats/{chat_id}/pause", fixture.url))
-        .header("x-test-relay-token", text(&session, "value"))
+        .header("x-test-relay-token", relay_token)
         .json(&json!({ "paused": false }))
         .send()
         .await
@@ -1038,19 +829,8 @@ async fn chat_resume_selection_keeps_saved_identity_and_reaches_the_worker_plan(
         },
     )
     .await;
-    let stopped = client
-        .post(format!("{}/api/chats/{chat_id}/stop", fixture.url))
-        .header("x-test-relay-token", text(&session, "value"))
-        .json(&json!({}))
-        .send()
-        .await
-        .unwrap();
-    stopped.error_for_status().unwrap();
-    let later_turn_stopped = fixture
-        .until(&run_id, |run| {
-            run["status"] == RunStatus::Cancelled && run["resumeAvailable"] == true
-        })
-        .await;
+    fixture.stop_chat(&client, chat_id, relay_token).await;
+    let later_turn_stopped = fixture.until_resumable_cancelled(&run_id).await;
     fixture.until_worker_quiescent().await;
     assert_eq!(
         later_turn_stopped["chatExecution"]["messageId"],
@@ -1123,23 +903,8 @@ async fn chat_resume_selection_keeps_saved_identity_and_reaches_the_worker_plan(
         .expect("the explicit Standard request must reach the resumed worker plan");
     assert_eq!(standard_plan["chat"]["serviceTier"], "default");
 
-    controller
-        .hold
-        .store(false, std::sync::atomic::Ordering::Relaxed);
-
     fixture.stop(false).await;
-    s.store
-        .change_run(
-            &run_id,
-            cairn_installation::runs::RunChanges {
-                status: Some(RunStatus::Failed),
-                finished_at: Some(Some(now())),
-                error: Some(Some("Usage limit has been reached".into())),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+    fixture.seed_quota_failure(&run_id, false).await;
     let normal_switch_id = id();
     let normal_switch = json!({
         "turnId": later_turn_id,
@@ -1166,15 +931,7 @@ async fn chat_resume_selection_keeps_saved_identity_and_reaches_the_worker_plan(
     )
     .await;
     assert_eq!(normal_retry_status, StatusCode::OK);
-    let normal_staged = s
-        .store
-        .read({
-            let chat_id = chat_id.to_owned();
-            move |db| db.engine_switch(&chat_id)
-        })
-        .await
-        .unwrap()
-        .unwrap();
+    let normal_staged = fixture.engine_switch(chat_id).await;
     assert_eq!(normal_staged.request_id, normal_switch_id);
     assert!(normal_staged.pending);
 
@@ -1188,31 +945,18 @@ async fn chat_resume_selection_keeps_saved_identity_and_reaches_the_worker_plan(
     assert_eq!(switched["chatExecution"]["messageId"], later_turn_id);
     let completed_switch = fixture.until_finished(&run_id).await;
     assert_eq!(completed_switch["snapshot"]["agent"]["provider"], "claude");
-    let normal_receipt = s
-        .store
-        .read({
-            let chat_id = chat_id.to_owned();
-            move |db| db.engine_switch(&chat_id)
-        })
-        .await
-        .unwrap()
-        .unwrap();
+    let normal_receipt = fixture.engine_switch(chat_id).await;
     assert_eq!(normal_receipt.request_id, normal_switch_id);
     assert_eq!(normal_receipt.provider, "claude");
     assert!(!normal_receipt.pending);
-    let claude_plan = controller
-        .plans
-        .lock()
-        .await
-        .iter()
-        .find(|plan| {
+    assert!(
+        controller.plans.lock().await.iter().any(|plan| {
             plan["runId"] == run_id
                 && plan["chat"]["execution"]["messageId"] == later_turn_id
                 && plan["chat"]["provider"] == "claude"
-        })
-        .cloned()
-        .expect("the normal pending switch must reach the Claude worker plan");
-    assert_eq!(claude_plan["chat"]["provider"], "claude");
+        }),
+        "the normal pending switch must reach the Claude worker plan"
+    );
     let plans_before_receipt_retry = controller.plans.lock().await.len();
     let (normal_receipt_retry_status, _) = api_post(
         &app,
@@ -1245,32 +989,22 @@ async fn chat_resume_selection_keeps_saved_identity_and_reaches_the_worker_plan(
             run["status"] == RunStatus::Running && run["sessionId"].is_string()
         })
         .await;
-    let stopped = client
-        .post(format!(
-            "{}/api/chats/{compatibility_chat_id}/stop",
-            fixture.url
-        ))
-        .header("x-test-relay-token", text(&session, "value"))
-        .json(&json!({}))
-        .send()
-        .await
-        .unwrap();
-    stopped.error_for_status().unwrap();
+    fixture
+        .stop_chat(&client, compatibility_chat_id, relay_token)
+        .await;
     let compatibility_before = fixture
-        .until(&compatibility_run_id, |run| {
-            run["status"] == RunStatus::Cancelled && run["resumeAvailable"] == true
-        })
+        .until_resumable_cancelled(&compatibility_run_id)
         .await;
     controller
         .hold
         .store(false, std::sync::atomic::Ordering::Relaxed);
-    let active_runs_before_resume = fixture.until_worker_quiescent().await;
+    fixture.until_worker_quiescent().await;
     let compatible = client
         .post(format!(
             "{}/api/chats/{compatibility_chat_id}/resume",
             fixture.url
         ))
-        .header("x-test-relay-token", text(&session, "value"))
+        .header("x-test-relay-token", relay_token)
         .json(&json!({}))
         .send()
         .await
@@ -1278,9 +1012,7 @@ async fn chat_resume_selection_keeps_saved_identity_and_reaches_the_worker_plan(
     let compatible_status = compatible.status();
     assert!(
         compatible_status.is_success(),
-        "resume returned HTTP {}; active_conflict_before_resume={}",
-        compatible_status.as_u16(),
-        active_runs_before_resume > 0
+        "resume returned HTTP {compatible_status}"
     );
     let compatibility_completed = fixture.until_finished(&compatibility_run_id).await;
     assert_eq!(
@@ -1305,39 +1037,14 @@ async fn chat_resume_selection_keeps_saved_identity_and_reaches_the_worker_plan(
     controller
         .hold
         .store(true, std::sync::atomic::Ordering::Relaxed);
-    let default_model_chat = s.chat_create(json!({})).await.unwrap();
-    let default_model_chat_id = text(&default_model_chat, "id").to_owned();
-    let mut default_model_message = message("fixture:chat-hang");
-    default_model_message["provider"] = "codex".into();
-    default_model_message["model"] = "".into();
-    default_model_message["reasoning"] = "high".into();
-    default_model_message["speed"] = "priority".into();
-    let default_model_turn_id = text(&default_model_message, "id").to_owned();
-    s.chat_send(&default_model_chat_id, default_model_message)
-        .await
-        .unwrap();
-    let default_model_run_id = fixture.chat_run(&default_model_chat_id).await;
-    let default_model_running = fixture
-        .until(&default_model_run_id, |run| {
-            run["status"] == RunStatus::Running && run["sessionId"].is_string()
-        })
-        .await;
+    let (default_model_chat_id, default_model_run_id, default_model_turn_id, default_model_running) =
+        start_hanging_codex_chat(&fixture, "", "high").await;
     assert_eq!(default_model_running["snapshot"]["agent"]["model"], "");
-    let stopped = client
-        .post(format!(
-            "{}/api/chats/{default_model_chat_id}/stop",
-            fixture.url
-        ))
-        .header("x-test-relay-token", text(&session, "value"))
-        .json(&json!({}))
-        .send()
-        .await
-        .unwrap();
-    stopped.error_for_status().unwrap();
+    fixture
+        .stop_chat(&client, &default_model_chat_id, relay_token)
+        .await;
     let default_model_before = fixture
-        .until(&default_model_run_id, |run| {
-            run["status"] == RunStatus::Cancelled && run["resumeAvailable"] == true
-        })
+        .until_resumable_cancelled(&default_model_run_id)
         .await;
     fixture.until_worker_quiescent().await;
     assert_eq!(
@@ -1345,22 +1052,13 @@ async fn chat_resume_selection_keeps_saved_identity_and_reaches_the_worker_plan(
         default_model_running["sessionId"]
     );
     fixture.stop(false).await;
-    s.store
-        .change_run(
-            &default_model_run_id,
-            cairn_installation::runs::RunChanges {
-                status: Some(RunStatus::Failed),
-                finished_at: Some(Some(now())),
-                error: Some(Some("Usage limit has been reached".into())),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+    fixture
+        .seed_quota_failure(&default_model_run_id, false)
+        .await;
     let default_plan_count_before_resume = controller.plans.lock().await.len();
     let (default_resume_status, default_resume_response) = api_post(
         &app,
-        text(&session, "value"),
+        relay_token,
         &format!("/api/chats/{default_model_chat_id}/resume"),
         json!({
             "turnId": default_model_turn_id,
@@ -1438,43 +1136,24 @@ async fn chat_resume_selection_keeps_saved_identity_and_reaches_the_worker_plan(
     controller
         .hold
         .store(true, std::sync::atomic::Ordering::Relaxed);
-    let preserved_model_chat = s.chat_create(json!({})).await.unwrap();
-    let preserved_model_chat_id = text(&preserved_model_chat, "id").to_owned();
-    let mut preserved_model_message = message("fixture:chat-hang");
-    preserved_model_message["provider"] = "codex".into();
-    preserved_model_message["model"] = "".into();
-    preserved_model_message["reasoning"] = "".into();
-    preserved_model_message["speed"] = "priority".into();
-    let preserved_model_turn_id = text(&preserved_model_message, "id").to_owned();
-    s.chat_send(&preserved_model_chat_id, preserved_model_message)
-        .await
-        .unwrap();
-    let preserved_model_run_id = fixture.chat_run(&preserved_model_chat_id).await;
-    let preserved_model_running = fixture
-        .until(&preserved_model_run_id, |run| {
-            run["status"] == RunStatus::Running && run["sessionId"].is_string()
-        })
-        .await;
+    let (
+        preserved_model_chat_id,
+        preserved_model_run_id,
+        preserved_model_turn_id,
+        preserved_model_running,
+    ) = start_hanging_codex_chat(&fixture, "", "").await;
     assert_eq!(preserved_model_running["snapshot"]["agent"]["model"], "");
-    let stopped = client
-        .post(format!(
-            "{}/api/chats/{preserved_model_chat_id}/stop",
-            fixture.url
-        ))
-        .header("x-test-relay-token", relay_token)
-        .json(&json!({}))
-        .send()
-        .await
-        .unwrap();
-    stopped.error_for_status().unwrap();
+    fixture
+        .stop_chat(&client, &preserved_model_chat_id, relay_token)
+        .await;
     let preserved_model_before = fixture
-        .until(&preserved_model_run_id, |run| {
-            run["status"] == RunStatus::Cancelled && run["resumeAvailable"] == true
-        })
+        .until_resumable_cancelled(&preserved_model_run_id)
         .await;
     fixture.until_worker_quiescent().await;
     let preserved_checkpoint_before = fixture.checkpoint(&preserved_model_run_id).await;
     let preserved_generation_before = preserved_checkpoint_before.get("generation").cloned();
+
+    fixture.stop(false).await;
     let preserved_plan_count_before_resume = controller.plans.lock().await.len();
     let (preserve_status, preserve_response) = api_post(
         &app,
@@ -1506,6 +1185,7 @@ async fn chat_resume_selection_keeps_saved_identity_and_reaches_the_worker_plan(
     controller
         .hold
         .store(false, std::sync::atomic::Ordering::Relaxed);
+    fixture.start().await;
     let preserved_completed = fixture.until_finished(&preserved_model_run_id).await;
     assert_eq!(preserved_completed["status"], RunStatus::Succeeded);
     assert_eq!(preserved_completed["snapshot"]["agent"]["model"], "");
@@ -1554,22 +1234,9 @@ async fn chat_resume_selection_keeps_saved_identity_and_reaches_the_worker_plan(
     controller
         .hold
         .store(true, std::sync::atomic::Ordering::Relaxed);
-    let alias_chat = s.chat_create(json!({})).await.unwrap();
-    let alias_chat_id = text(&alias_chat, "id").to_owned();
-    let mut alias_message = message("fixture:chat-hang");
-    alias_message["provider"] = "codex".into();
-    alias_message["model"] = "my-alias".into();
-    alias_message["reasoning"] = "high".into();
-    alias_message["speed"] = "priority".into();
-    let alias_turn_id = text(&alias_message, "id").to_owned();
     let alias_initial_plan_boundary = controller.plans.lock().await.len();
-    s.chat_send(&alias_chat_id, alias_message).await.unwrap();
-    let alias_run_id = fixture.chat_run(&alias_chat_id).await;
-    let alias_running = fixture
-        .until(&alias_run_id, |run| {
-            run["status"] == RunStatus::Running && run["sessionId"].is_string()
-        })
-        .await;
+    let (alias_chat_id, alias_run_id, alias_turn_id, alias_running) =
+        start_hanging_codex_chat(&fixture, "my-alias", "high").await;
     assert_eq!(alias_running["snapshot"]["agent"]["model"], "my-alias");
     assert_eq!(alias_running["snapshot"]["agent"]["reasoning"], "high");
     assert_eq!(alias_running["snapshot"]["agent"]["speed"], "priority");
@@ -1604,48 +1271,16 @@ async fn chat_resume_selection_keeps_saved_identity_and_reaches_the_worker_plan(
     assert_eq!(alias_initial_plan["chat"]["model"], "my-alias");
     assert_eq!(alias_initial_plan["chat"]["reasoning"], "high");
     assert_eq!(alias_initial_plan["chat"]["serviceTier"], "priority");
-    let stopped = client
-        .post(format!("{}/api/chats/{alias_chat_id}/stop", fixture.url))
-        .header("x-test-relay-token", relay_token)
-        .json(&json!({}))
-        .send()
-        .await
-        .unwrap();
-    stopped.error_for_status().unwrap();
-    let alias_before = fixture
-        .until(&alias_run_id, |run| {
-            run["status"] == RunStatus::Cancelled && run["resumeAvailable"] == true
-        })
+    fixture
+        .stop_chat(&client, &alias_chat_id, relay_token)
         .await;
+    let alias_before = fixture.until_resumable_cancelled(&alias_run_id).await;
     fixture.until_worker_quiescent().await;
     let alias_checkpoint_before = fixture.checkpoint(&alias_run_id).await;
     let alias_generation_before = alias_checkpoint_before.get("generation").cloned();
 
     fixture.stop(false).await;
-    s.store
-        .set(
-            "codex-models:",
-            json!({
-                "checkedAt": now(),
-                "models": [
-                    {
-                        "model": "gpt-6-sol",
-                        "isDefault": true,
-                        "supportedReasoningEfforts": [{ "reasoningEffort": "high" }],
-                        "serviceTiers": [{ "id": "priority" }],
-                    },
-                    {
-                        "model": "gpt-6-luna",
-                        "isDefault": false,
-                        "supportedReasoningEfforts": [{ "reasoningEffort": "xhigh" }],
-                        "serviceTiers": [{ "id": "priority" }],
-                    },
-                ],
-            }),
-            None,
-        )
-        .await
-        .unwrap();
+    fixture.seed_codex_models(false).await;
 
     let changed_alias = json!({
         "turnId": alias_turn_id,
@@ -1993,7 +1628,7 @@ async fn queued_work_waits_for_node_capacity_without_failing() {
     let run_id = text(&run, "chatId");
     let resources = json!({"cpu": 2, "memoryMiB": 4096, "diskMiB": 32768});
     s.store
-        .update_run_boundary_fixture(run_id, json!({"requestedResources": resources}))
+        .change_run_fixture(run_id, json!({"requestedResources": resources}))
         .await
         .unwrap();
     fixture.start().await;

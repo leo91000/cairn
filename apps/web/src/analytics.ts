@@ -121,6 +121,7 @@ export type AnalyticsEventName
     | 'rule_created'
     | 'rule_updated'
     | 'rule_toggled'
+    | 'rule_tried'
     | 'rule_overlap_opened'
     | 'rule_deleted'
     | 'node_token_created'
@@ -285,35 +286,22 @@ const droppedBasePropertyKeys = new Set([
   'title',
   'search_engine',
   'ph_keyword',
-  'utm_source',
-  'utm_medium',
-  'utm_campaign',
-  'utm_content',
-  'utm_term',
   'gad_source',
   'mc_cid',
-  'gclid',
   'gclsrc',
-  'dclid',
   'gbraid',
   'wbraid',
-  'fbclid',
   'msclkid',
-  'twclid',
   'li_fat_id',
   'igshid',
-  'ttclid',
   'rdt_cid',
   'epik',
-  'qclid',
   'sccid',
   'sscid',
   'oppref',
   'bfcid',
-  'irclid',
   '_kx',
   '_gl',
-  'kclid',
 ])
 
 function shouldDropPostHogProperty(key: string): boolean {

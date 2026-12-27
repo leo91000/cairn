@@ -13,7 +13,7 @@ pub const FIELD_TYPES: &[&str] = &[
     "url",
 ];
 
-fn optional_text(field: &Value, key: &str, max: usize) -> bool {
+pub(super) fn optional_text(field: &Value, key: &str, max: usize) -> bool {
     match field.get(key) {
         None | Some(Value::Null) => true,
         Some(Value::String(value)) => super::short(value, max),
@@ -172,7 +172,7 @@ pub fn validate_settings_schema(settings: &[Value]) -> Result<(), &'static str> 
         let choice = matches!(kind, "select" | "multiselect");
         // Dynamic choices come from the package's `form` handler while the owner edits.
         let dynamic = field["dynamic"] == true;
-        let needs_options = choice && !dynamic;
+        let has_options = field.get("options").is_some();
         let flags_ok = ["required", "hidden", "dynamic", "refresh"]
             .iter()
             .all(|flag| field.get(*flag).is_none_or(Value::is_boolean))
@@ -186,8 +186,8 @@ pub fn validate_settings_schema(settings: &[Value]) -> Result<(), &'static str> 
             }
             Some(_) => false,
         };
-        if (needs_options || !dynamic) && needs_options != field.get("options").is_some()
-            || (field.get("options").is_some() && choices.is_none())
+        if (!dynamic && choice != has_options)
+            || (has_options && choices.is_none())
             || !flags_ok
             || !pattern_ok
             || !optional_text(field, "description", 300)

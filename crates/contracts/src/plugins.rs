@@ -531,16 +531,7 @@ mod tests {
             "../../../tests/fixtures/plugin-contracts.json"
         ))
         .unwrap();
-        for input in corpus["inputs"].as_array().unwrap() {
-            let command: ManagePluginInput = serde_json::from_value(input.clone()).unwrap();
-            let encoded = serde_json::to_value(&command).unwrap();
-            assert_eq!(command, serde_json::from_value(encoded).unwrap());
-        }
-        for input in corpus["invalidInputs"].as_array().unwrap() {
-            assert!(
-                serde_json::from_value::<ManagePluginInput>(input.clone()).is_err(),
-                "{input}"
-            );
-        }
+        fixtures::normalized_round_trip::<ManagePluginInput>(&corpus["inputs"]);
+        fixtures::rejected::<ManagePluginInput>(&corpus["invalidInputs"]);
     }
 }

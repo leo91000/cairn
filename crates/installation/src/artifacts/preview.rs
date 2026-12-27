@@ -195,8 +195,11 @@ pub async fn prepare(s: Service, mut artifact: Deliverable) -> Result<()> {
         .store
         .read(move |db| crate::conversation_lifecycle::require_active_run(db, &run))
         .await;
-    if active.is_err() {
-        return Ok(());
+    if let Err(error) = active {
+        if error.is_conflict() {
+            return Ok(());
+        }
+        return Err(error);
     }
     let directory = s.config.data_dir.join("artifacts");
     let path = directory.join(&artifact.id);
@@ -233,8 +236,12 @@ pub async fn recover(s: Arc<Service>) {
     if let Err(error) = reconcile(&s).await {
         tracing::warn!(error = %error, "artifact file reconciliation failed");
     }
-    let Ok(items) = s.store.artifacts(None).await else {
-        return;
+    let items = match s.store.artifacts(None).await {
+        Ok(items) => items,
+        Err(error) => {
+            tracing::warn!(%error, "could not list artifacts for preview recovery");
+            return;
+        }
     };
     for item in items {
         if item.preview_status == PreviewStatus::Pending.as_str()

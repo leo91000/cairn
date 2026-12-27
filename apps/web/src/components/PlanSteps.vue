@@ -6,7 +6,6 @@ import { X } from '../icons'
 import { useLiveChanges } from '../live-changes'
 import Icon from './Icon.vue'
 
-// The steps of the agent's plan, with the one in progress and what the agent does during it.
 const props = defineProps<{ steps: PlanStep[] }>()
 const rows = computed(() => keyedPlanSteps(props.steps))
 const labels: Record<PlanStepState, string> = {
@@ -71,7 +70,6 @@ const finishing = useLiveChanges(
 </template>
 
 <style scoped>
-/* A step that finishes while shown: its circle pops with a spring, then its check is drawn. */
 .plan-step-finishing {
   animation: plan-step-pop var(--duration-base) var(--ease-spring) both;
 }

@@ -69,7 +69,7 @@ async fn metadata_writes_by_frozen_snapshot_size() {
             .read(|db| {
                 Ok((
                     db.0.query_row(
-                        "SELECT length(snapshot) FROM runs WHERE id='measured'",
+                        "SELECT length(snapshot) FROM conversation_snapshots WHERE chat_id='measured'",
                         [],
                         |r| r.get(0),
                     )?,
@@ -207,17 +207,12 @@ async fn wire_reads_by_frozen_snapshot_size() {
             };
             let connection = rusqlite::Connection::open(root.path().join("manager.db")).unwrap();
             let expected = read(&connection);
-            assert_eq!(expected.len(), 1);
+            let agent = &expected[0]["snapshot"]["agent"];
+            assert_eq!(agent["provider"], "codex");
             if full {
-                assert_eq!(
-                    expected[0]["snapshot"]["agent"]["instructions"]
-                        .as_str()
-                        .unwrap()
-                        .len(),
-                    kib * 1024
-                );
+                assert_eq!(agent["instructions"].as_str().unwrap().len(), kib * 1024);
             } else {
-                assert!(expected[0].get("snapshot").is_none());
+                assert!(agent.get("instructions").is_none());
             }
             let encoded_bytes = serde_json::to_vec(&expected).unwrap().len();
             for cold in [false, true] {

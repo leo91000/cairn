@@ -128,7 +128,7 @@ async fn prepare_admitted(
         source.join(FROZEN_SKILLS),
     ] {
         match tokio::fs::symlink_metadata(&directory).await {
-            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+            Ok(metadata) if metadata.is_dir() => {}
             Ok(_) => return Err(Error::bad("Native runtime seed was redirected.")),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 private_dir(&directory).await?;
@@ -161,7 +161,7 @@ async fn prepare_admitted(
         }
         if metadata.is_dir() {
             match tokio::fs::symlink_metadata(&destination).await {
-                Ok(metadata) if !metadata.is_dir() || metadata.file_type().is_symlink() => {
+                Ok(metadata) if !metadata.is_dir() => {
                     return Err(Error::bad("Native runtime home was redirected."));
                 }
                 Ok(_) => {}

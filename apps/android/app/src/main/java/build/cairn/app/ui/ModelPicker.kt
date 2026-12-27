@@ -41,6 +41,7 @@ import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.addPathNodes
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
@@ -185,7 +186,7 @@ internal val ClaudeTint = Color(0xFFD97757)
 private val ModelCardShape = RoundedCornerShape(18.dp)
 
 // Simple Icons (CC0) brand marks, matching the web app's provider icons.
-private fun brandMark(name: String, path: String) =
+internal fun brandMark(name: String, path: String) =
     ImageVector.Builder(name, 24.dp, 24.dp, 24f, 24f)
         .addPath(addPathNodes(path), fill = SolidColor(Color.Black))
         .build()
@@ -340,7 +341,8 @@ internal fun ModelPicker(
     val explicitMatch = findCatalogModel(catalog.models, provider, model)
     val chosen = selectedModel(catalog, model, inheritedModel, provider)
     // A pinned route offers its own reasoning levels; Auto offers those all routes share.
-    val route = chosen?.route(model.ifBlank { inheritedModel })
+    val pinnedModel = model.ifBlank { inheritedModel }
+    val route = chosen?.route(pinnedModel)
     val selected =
         route?.let { chosen.copy(supportedReasoningEfforts = it.supportedReasoningEfforts) }
             ?: chosen
@@ -505,6 +507,9 @@ internal fun ModelPicker(
                     addAll(filtered)
                 }
             }
+            fun visibleRoutes(item: CodingAgentModel) =
+                item.routes.filter { !it.hidden || it.model == pinnedModel }
+
             fun selectedRow(item: CodingAgentModel) =
                 if (item == defaultEntry)
                     model.isBlank() ||
@@ -616,9 +621,10 @@ internal fun ModelPicker(
                     }
                     .map { value to it }
             }
-            val inheritedBadge =
-                if (field) "Défaut installation"
-                else if (conversationDefault) "Défaut conversation" else "Défaut agent"
+            val inheritedNote =
+                if (field) "défaut installation"
+                else if (conversationDefault) "défaut conversation" else "défaut agent"
+            val inheritedBadge = inheritedNote.replaceFirstChar { it.uppercase() }
             val hasInheritedModelBadge =
                 inheriting &&
                     if (field) inheritedModel.isNotBlank()
@@ -627,10 +633,8 @@ internal fun ModelPicker(
                 if (inheritedModel.isNotBlank()) "Suivre le défaut de l’installation"
                 else "Suivre le défaut ${deProvider(provider)}"
             val reasoningDefaultNote =
-                if (followsReasoningDefault && inheritedReasoning.isNotBlank()) {
-                    if (field) "défaut installation"
-                    else if (conversationDefault) "défaut conversation" else "défaut agent"
-                } else "défaut"
+                if (followsReasoningDefault && inheritedReasoning.isNotBlank()) inheritedNote
+                else "défaut"
             val reasoningFor: @Composable () -> Unit = {
                 ReasoningControl(
                     selected,
@@ -650,11 +654,7 @@ internal fun ModelPicker(
                             knownTiers,
                             speed,
                             inheritedSpeed,
-                            if (inheritedSpeed.isNotBlank()) {
-                                if (field) "défaut installation"
-                                else if (conversationDefault) "défaut conversation"
-                                else "défaut agent"
-                            } else "défaut",
+                            if (inheritedSpeed.isNotBlank()) inheritedNote else "défaut",
                             enabled,
                             changeSpeed,
                         )
@@ -925,10 +925,7 @@ internal fun ModelPicker(
                     models.forEach { item ->
                         val isDefaultChoice = item == defaultEntry
                         val isSelected = selectedRow(item)
-                        val routes =
-                            item.routes.filter {
-                                !it.hidden || it.model == model.ifBlank { inheritedModel }
-                            }
+                        val routes = visibleRoutes(item)
                         val cardTitle =
                             if (
                                 item.model == "default" &&
@@ -1022,16 +1019,8 @@ internal fun ModelPicker(
                         Text(modelLabel, style = MaterialTheme.typography.labelLarge)
                     if (item != null) {
                         val isDefaultChoice = item == defaultEntry
-                        val routes =
-                            item.routes.filter {
-                                !it.hidden || it.model == model.ifBlank { inheritedModel }
-                            }
-                        if (
-                            field &&
-                                isDefaultChoice &&
-                                defaultPinModel.isNotBlank() &&
-                                allowsDefaultModel
-                        ) {
+                        val routes = visibleRoutes(item)
+                        if (field && isDefaultChoice && defaultPinModel.isNotBlank()) {
                             Row(
                                 Modifier.fillMaxWidth()
                                     .heightIn(min = 48.dp)
@@ -1375,57 +1364,55 @@ private fun ModelCard(
         contentColor = colors.onSurface,
         modifier = Modifier.fillMaxWidth().bringIntoViewRequester(requester),
     ) {
-        Column {
-            Row(
-                Modifier.fillMaxWidth()
-                    .heightIn(min = 48.dp)
-                    .selectable(
-                        selected = selected,
-                        enabled = enabled,
-                        role = Role.RadioButton,
-                        onClick = choose,
-                    )
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.Center,
-                    ) {
-                        Text(title, style = MaterialTheme.typography.titleSmall)
-                        if (badge.isNotBlank())
-                            Text(
-                                badge,
-                                Modifier.background(colors.primary.copy(alpha = 0.12f), CircleShape)
-                                    .padding(horizontal = 8.dp, vertical = 1.dp),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = colors.primary,
-                            )
-                    }
-                    if (description.isNotBlank())
+        Row(
+            Modifier.fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .selectable(
+                    selected = selected,
+                    enabled = enabled,
+                    role = Role.RadioButton,
+                    onClick = choose,
+                )
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.Center,
+                ) {
+                    Text(title, style = MaterialTheme.typography.titleSmall)
+                    if (badge.isNotBlank())
                         Text(
-                            description,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = colors.onSurfaceVariant,
-                            maxLines = if (selected) 4 else 2,
-                            overflow = TextOverflow.Ellipsis,
+                            badge,
+                            Modifier.background(colors.primary.copy(alpha = 0.12f), CircleShape)
+                                .padding(horizontal = 8.dp, vertical = 1.dp),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.primary,
                         )
                 }
-                if (selected)
-                    Box(
-                        Modifier.size(24.dp).background(colors.primary, CircleShape),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            Icons.Default.Check,
-                            null,
-                            Modifier.size(16.dp),
-                            tint = colors.onPrimary,
-                        )
-                    }
+                if (description.isNotBlank())
+                    Text(
+                        description,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.onSurfaceVariant,
+                        maxLines = if (selected) 4 else 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
             }
+            if (selected)
+                Box(
+                    Modifier.size(24.dp).background(colors.primary, CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        Icons.Default.Check,
+                        null,
+                        Modifier.size(16.dp),
+                        tint = colors.onPrimary,
+                    )
+                }
         }
     }
 }
@@ -1489,6 +1476,35 @@ private fun RouteControl(
 }
 
 @Composable
+private fun ModelSettingHeading(label: String, value: String, defaultNote: String?) {
+    val colors = MaterialTheme.colorScheme
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(
+            label,
+            Modifier.weight(1f),
+            style = MaterialTheme.typography.labelLarge,
+            color = colors.onSurfaceVariant,
+        )
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                value,
+                style = MaterialTheme.typography.titleMedium,
+                color = colors.primary,
+            )
+            if (defaultNote != null)
+                Text(
+                    "· $defaultNote",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.onSurfaceVariant,
+                )
+        }
+    }
+}
+
+@Composable
 internal fun ReasoningControl(
     model: CodingAgentModel?,
     value: String,
@@ -1529,30 +1545,11 @@ internal fun ReasoningControl(
     val haptic = LocalHapticFeedback.current
     val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val colors = MaterialTheme.colorScheme
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Text(
-            "Raisonnement",
-            Modifier.weight(1f),
-            style = MaterialTheme.typography.labelLarge,
-            color = colors.onSurfaceVariant,
-        )
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                effortLabel(effective),
-                style = MaterialTheme.typography.titleMedium,
-                color = colors.primary,
-            )
-            if (hasKnownDefault && value.isBlank())
-                Text(
-                    "· $defaultNote",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = colors.onSurfaceVariant,
-                )
-        }
-    }
+    ModelSettingHeading(
+        "Raisonnement",
+        effortLabel(effective),
+        defaultNote.takeIf { hasKnownDefault && value.isBlank() },
+    )
     if (stops.size > 1) {
         val primary = colors.primary
         val track = colors.surfaceContainerHighest
@@ -1651,21 +1648,12 @@ internal fun ReasoningControl(
         }
     } else if (efforts.size == 1) {
         val only = efforts.single().reasoningEffort
-        EffortChip(
-            effortLabel(only),
-            value == only || (value.isBlank() && hasKnownDefault),
-            enabled,
-        ) {
-            if (hasKnownDefault && only == default) {
-                onIntent(
-                    if (hasExplicitModelSelection) ResumeReasoningIntent.ModelDefault
-                    else ResumeReasoningIntent.Untouched
-                )
-                change("")
-            } else {
-                onIntent(ResumeReasoningIntent.Effort(only))
-                change(only)
-            }
+        EffortChip(effortLabel(only), value == only || value.isBlank(), enabled) {
+            onIntent(
+                if (hasExplicitModelSelection) ResumeReasoningIntent.ModelDefault
+                else ResumeReasoningIntent.Untouched
+            )
+            change("")
         }
     }
     if (index >= 0 && stops[index].description.isNotBlank())
@@ -1742,34 +1730,26 @@ private fun SpeedControl(
         defaultSpeedValue == STANDARD_SPEED || tiers.any { it.id == defaultSpeedValue }
     val unsupportedSpeed =
         value.isNotBlank() && value != STANDARD_SPEED && tiers.none { it.id == value }
-    fun chooseSpeed(target: String) {
-        change(if (target == defaultSpeedValue) "" else target)
-    }
-    HorizontalDivider(Modifier.padding(vertical = 2.dp))
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Text(
-            "Vitesse",
-            Modifier.weight(1f),
-            style = MaterialTheme.typography.labelLarge,
-            color = colors.onSurfaceVariant,
-        )
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically,
+
+    @Composable
+    fun SpeedOption(id: String, label: String) {
+        val isDefault = id == defaultSpeedValue
+        EffortChip(
+            label,
+            value == id || (value.isBlank() && isDefault),
+            enabled,
+            if (isDefault) Modifier.testTag("speed-default") else Modifier,
         ) {
-            Text(
-                speedLabel(applied, knownTiers),
-                style = MaterialTheme.typography.titleMedium,
-                color = colors.primary,
-            )
-            if (value.isBlank() && offered)
-                Text(
-                    "· $defaultLabel",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = colors.onSurfaceVariant,
-                )
+            change(if (isDefault) "" else id)
         }
     }
+
+    HorizontalDivider(Modifier.padding(vertical = 2.dp))
+    ModelSettingHeading(
+        "Vitesse",
+        speedLabel(applied, knownTiers),
+        defaultLabel.takeIf { value.isBlank() && offered },
+    )
     FlowRow(
         Modifier.testTag("speed-options").semantics { contentDescription = "Vitesse" },
         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1783,30 +1763,8 @@ private fun SpeedControl(
             ) {
                 change("")
             }
-        EffortChip(
-            "Standard",
-            value == STANDARD_SPEED ||
-                (value.isBlank() && hasKnownDefaultSpeed && defaultSpeedValue == STANDARD_SPEED),
-            enabled,
-            if (hasKnownDefaultSpeed && defaultSpeedValue == STANDARD_SPEED)
-                Modifier.testTag("speed-default")
-            else Modifier,
-        ) {
-            chooseSpeed(STANDARD_SPEED)
-        }
-        tiers.forEach { option ->
-            EffortChip(
-                option.name.ifBlank { option.id },
-                value == option.id ||
-                    (value.isBlank() && hasKnownDefaultSpeed && defaultSpeedValue == option.id),
-                enabled,
-                if (hasKnownDefaultSpeed && defaultSpeedValue == option.id)
-                    Modifier.testTag("speed-default")
-                else Modifier,
-            ) {
-                chooseSpeed(option.id)
-            }
-        }
+        SpeedOption(STANDARD_SPEED, "Standard")
+        tiers.forEach { option -> SpeedOption(option.id, option.name.ifBlank { option.id }) }
         if (unsupportedSpeed) EffortChip(speedLabel(value, knownTiers), true, false) {}
     }
     if (!offered)
@@ -1827,19 +1785,29 @@ private fun SpeedControl(
             style = MaterialTheme.typography.bodySmall,
             color = colors.onSurfaceVariant,
         )
-        val context = androidx.compose.ui.platform.LocalContext.current
-        TextButton(
-            onClick = { runCatching { browse(context, SPEED_USAGE_URL) } },
-            contentPadding = PaddingValues(0.dp),
-        ) {
-            Text("Consommation selon votre offre", style = MaterialTheme.typography.bodySmall)
-        }
+        SpeedUsageLink()
     } else
         Text(
             "Vitesse et consommation standard de Codex.",
             style = MaterialTheme.typography.bodySmall,
             color = colors.onSurfaceVariant,
         )
+}
+
+@Composable
+internal fun SpeedUsageLink() {
+    val context = LocalContext.current
+    var failed by remember { mutableStateOf(false) }
+    TextButton(
+        onClick = { failed = runCatching { browse(context, SPEED_USAGE_URL) }.isFailure },
+        contentPadding = PaddingValues(0.dp),
+    ) {
+        Text("Consommation selon votre offre", style = MaterialTheme.typography.bodySmall)
+    }
+    if (failed) {
+        Text("Impossible d’ouvrir le navigateur.", color = MaterialTheme.colorScheme.error)
+        CopyButton("Copier le lien", SPEED_USAGE_URL)
+    }
 }
 
 @Composable

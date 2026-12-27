@@ -11,7 +11,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -19,9 +18,6 @@ import build.cairn.app.data.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.*
-
-private fun JsonObject.text(key: String): String =
-    (this[key] as? JsonPrimitive)?.contentOrNull.orEmpty()
 
 private fun JsonObject.list(key: String): List<JsonObject> =
     (this[key] as? JsonArray).orEmpty().mapNotNull { it as? JsonObject }
@@ -44,7 +40,6 @@ internal fun PluginPanel(
     state: Workspace,
     pluginId: String,
     instanceId: String,
-    name: String,
 ) {
     val path = "$pluginId/$instanceId"
     var nodes by remember(path) { mutableStateOf<JsonArray?>(null) }
@@ -120,7 +115,7 @@ internal fun PluginViewNodes(
     press: (JsonObject) -> Unit,
     act: (String, JsonElement, JsonObject) -> Unit,
 ) {
-    val context = LocalContext.current
+    val openLink = rememberExternalLinkOpener()
     nodes
         .mapNotNull { it as? JsonObject }
         .forEach { node ->
@@ -258,7 +253,7 @@ internal fun PluginViewNodes(
                         Box(Modifier.padding(10.dp)) { Code(node.text("text")) }
                     }
                 "link" ->
-                    TextButton(onClick = { runCatching { browse(context, node.text("url")) } }) {
+                    TextButton(onClick = { openLink(node.text("url")) }) {
                         Text(node.text("label"))
                     }
                 "actions" ->

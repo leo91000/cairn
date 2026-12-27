@@ -6,6 +6,7 @@ import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.test.core.app.ApplicationProvider
 import build.cairn.app.data.*
+import build.cairn.app.initializeSynchronousWorkManager
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -34,12 +35,7 @@ class OlderPagesScopeTest {
 
     private fun switchScope(changeApi: Boolean) {
         val app = ApplicationProvider.getApplicationContext<Application>()
-        androidx.work.testing.WorkManagerTestInitHelper.initializeTestWorkManager(
-            app,
-            androidx.work.Configuration.Builder()
-                .setExecutor(androidx.work.testing.SynchronousExecutor())
-                .build(),
-        )
+        initializeSynchronousWorkManager(app)
         try {
             MockWebServer().use { first ->
                 MockWebServer().use { second ->
@@ -120,22 +116,7 @@ class OlderPagesScopeTest {
                                         return MockResponse()
                                             .setSocketPolicy(SocketPolicy.NO_RESPONSE)
 
-                                    val body =
-                                        when (path) {
-                                            "/api/account/session" -> beaconAccountFixture()
-                                            "/api/installations" -> beaconInstallationsFixture()
-                                            "/api/installations/fixture/api/projects" ->
-                                                """{"projects":[]}"""
-                                            "/api/installations/fixture/api/agents" ->
-                                                """{"agents":[]}"""
-                                            "/api/installations/fixture/api/skills" -> "[]"
-                                            "/api/installations/fixture/api/mcps" ->
-                                                """{"mcps":[]}"""
-                                            else -> "{}"
-                                        }
-                                    return MockResponse()
-                                        .setHeader("Content-Type", "application/json")
-                                        .setBody(body)
+                                    return historyFallbackResponse(path)
                                 }
                             }
                         server.start()

@@ -107,6 +107,8 @@ struct Queue {
     failures: HashMap<String, Failure>,
     ranks: Ranks,
     demand_loaded: bool,
+    /// Only the latest catalogue while the worker reads saved local starts.
+    unranked_catalogue: Vec<Job>,
     demand_changed: bool,
     /// Bases whose spare was claimed and has not been replaced yet.
     claimed: HashSet<String>,
@@ -376,6 +378,11 @@ impl Warmer {
 
         {
             let mut queue = self.queue();
+            if catalogue && !queue.demand_loaded {
+                // Acknowledge without waiting for disk, but do not drop lower
+                // ranked candidates before local demand can promote them.
+                queue.unranked_catalogue = std::mem::take(&mut jobs);
+            }
             queue.accept(jobs, catalogue.then_some(archives.as_slice()));
             if queue.running {
                 self.wake.notify_one();
@@ -677,7 +684,10 @@ impl Warmer {
             for (id, start) in saved {
                 queue.ranks.demand.entry(id).or_insert(start);
             }
+            queue.trim_demand();
             queue.demand_loaded = true;
+            let catalogue = std::mem::take(&mut queue.unranked_catalogue);
+            queue.rank_jobs(catalogue, false);
         }
         let demand = {
             let mut queue = self.queue();
@@ -1221,8 +1231,12 @@ impl Queue {
             let kept = self.parked.len().saturating_sub(MAX_JOBS);
             self.parked.drain(..kept);
         }
+        self.rank_jobs(jobs, catalogue.is_none());
+    }
+
+    fn rank_jobs(&mut self, jobs: Vec<Job>, local_start: bool) {
         for job in jobs {
-            if catalogue.is_none() {
+            if local_start {
                 self.failures.remove(&job.key);
                 self.parked.retain(|parked| parked.key != job.key);
                 self.used(&job.demand, job.requested_mib);
@@ -1260,6 +1274,10 @@ impl Queue {
             .demand
             .insert(id.to_owned(), Start { at, disk_mi_b });
         self.demand_changed = true;
+        self.trim_demand();
+    }
+
+    fn trim_demand(&mut self) {
         while self.ranks.demand.len() > MAX_REMEMBERED {
             let oldest = self
                 .ranks
@@ -1414,6 +1432,7 @@ async fn isolated<T: Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::native::bases_tests::{fixture, warm_and_lookup, warm_budget};
 
     #[tokio::test]
     async fn a_stopped_build_leaves_the_cache_budget_to_the_others() {
@@ -1453,14 +1472,10 @@ mod tests {
 
     #[tokio::test]
     async fn growth_takes_no_spare_when_stopping_a_copy_can_be_enough() {
-        let (_root, bases, archive, policy) = crate::native::bases_tests::fixture().await;
+        let (_root, bases, archive, policy) = fixture().await;
         let archives = std::slice::from_ref(&archive);
         let stop = CancellationToken::new();
-        bases
-            .warm(archives, 128, 16 * 1024 * disk::MIB, &policy, &stop)
-            .await
-            .unwrap();
-        let ready = bases.lookup(archives, 128).await.unwrap().unwrap();
+        let ready = warm_and_lookup(&bases, archives, &policy, &stop).await;
         spares::record_ready(&bases.state, &ready).await;
         let warmer = Arc::new(Warmer::default());
         let relieve = async || {
@@ -1636,6 +1651,72 @@ mod tests {
                 .unwrap()
                 .unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn the_first_start_after_restart_keeps_saved_demand_bounded() {
+        let (_root, bases, _, _) = fixture().await;
+        let path = bases.state.join(DEMAND);
+        let saved: HashMap<_, _> = (0..MAX_REMEMBERED)
+            .map(|index| {
+                (
+                    index.to_string(),
+                    Start {
+                        at: index as u64 + 1,
+                        disk_mi_b: CATALOGUE_MIB,
+                    },
+                )
+            })
+            .collect();
+        std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+
+        let warmer = Warmer::default();
+        warmer.queue().accept(vec![job("new")], None);
+        warmer.synchronize_demand(&bases).await;
+
+        let merged: HashMap<String, Start> =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(merged.len(), MAX_REMEMBERED);
+        assert!(merged.contains_key(&job("new").demand));
+        assert!(!merged.contains_key("0"));
+    }
+
+    #[tokio::test]
+    async fn the_first_catalogue_after_restart_keeps_local_favourites_beyond_the_job_limit() {
+        let (_root, bases, local, _) = fixture().await;
+        let previous = Warmer::default();
+        let demand = job(&local.project_id).demand;
+        previous.queue().used(&demand, CATALOGUE_MIB);
+        previous.synchronize_demand(&bases).await;
+
+        let mut archives: Vec<_> = (0..MAX_JOBS)
+            .map(|_| Archive {
+                project_id: crate::config::id(),
+                ..local.clone()
+            })
+            .collect();
+        archives.push(local);
+        let warmer = Arc::new(Warmer::default());
+        // Inspect the queue before any worker takes the best job.
+        warmer.queue().running = true;
+        warmer
+            .enqueue(
+                bases.clone(),
+                serde_json::json!({
+                    "archives": archives,
+                    "diskMiB": CATALOGUE_MIB,
+                    "individual": true,
+                }),
+                warm_budget(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        warmer.synchronize_demand(&bases).await;
+        let queue = warmer.queue();
+        assert_eq!(queue.jobs.len(), MAX_JOBS);
+        assert_eq!(queue.jobs[queue.best()].demand, demand);
     }
 
     #[test]

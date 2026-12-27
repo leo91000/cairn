@@ -228,8 +228,11 @@ export function agentSteps(artifacts: ActivityArtifact[], membership?: Map<strin
     if (settledRead(artifact)) {
       const end = endOfStep(artifacts, index, membership)
       const group = artifacts.slice(index, end)
-      const files = [...new Set(group.flatMap(item => item.files.map(file => fileName(file.path))))]
-      steps.push(step(group, group.length > 1 ? `Read ${files.length} files` : artifact.title, files.join(' · ')))
+      const paths = [...new Set(group.flatMap(item => item.files.map(file => file.path)))]
+      const names = paths.map(fileName)
+      const labels = new Set(names).size === paths.length ? names : paths
+      const title = paths.length === 1 ? 'Read 1 file' : `Read ${paths.length} files`
+      steps.push(step(group, group.length > 1 ? title : artifact.title, labels.join(' · ')))
       index = end
       continue
     }

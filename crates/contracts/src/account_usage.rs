@@ -27,7 +27,7 @@ pub struct AccountUsage {
     pub resets: Option<AccountResets>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub use_balance: bool,
 }
 
@@ -80,10 +80,18 @@ pub struct AccountResets {
     pub available: u64,
     /// Codex's own credit objects, kept verbatim.
     #[serde(default)]
-    #[schemars(with = "Vec<crate::PluginValues>")]
+    #[schemars(with = "Vec<CreditObject>")]
     #[ts(type = "Array<Record<string, unknown>>")]
     pub credits: Vec<Value>,
 }
+
+#[derive(JsonSchema)]
+#[schemars(
+    inline,
+    with = "std::collections::BTreeMap<String, Value>",
+    extend("x-cairn-json-object" = true)
+)]
+struct CreditObject;
 
 impl AccountWindow {
     fn applies(&self, model: &str) -> bool {
@@ -109,9 +117,6 @@ impl AccountUsage {
 
     /// `None` for `null` or an unreadable value.
     pub fn parse(value: &Value) -> Option<Self> {
-        if value.is_null() {
-            return None;
-        }
         Self::deserialize(value).ok()
     }
 
@@ -191,8 +196,4 @@ impl AccountUsage {
                 })
             })
     }
-}
-
-fn is_false(value: &bool) -> bool {
-    !value
 }

@@ -178,10 +178,7 @@ export function useArtifactDetail(artifact: () => ActivityArtifact, open: () => 
     if (timer === undefined) {
       timer = setTimeout(() => {
         timer = undefined
-        if (controller)
-          again = true
-        else
-          readLatest()
+        readLatest()
       }, LIVE_DETAIL_DELAY)
     }
   }

@@ -75,12 +75,7 @@ class PerformanceDeviceTest {
             val context = InstrumentationRegistry.getInstrumentation().targetContext
             val dir = File(context.filesDir, "performance-validation").also { it.mkdirs() }
             File(dir, "report.json").writeText(report)
-            InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot().let { bitmap
-                ->
-                File(dir, "settings.png").outputStream().use {
-                    bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
-                }
-            }
+            saveDeviceScreenshot("performance-validation/settings.png")
             // Other work may record measurements at any time, so the reset is checked against
             // a ten-minute operation and frame that nothing else in the app produces.
             val markerNs = 600_000_000_000L

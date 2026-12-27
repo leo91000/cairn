@@ -84,6 +84,16 @@ it('an old acknowledgement cannot erase a newly detected source gap', () => {
   expect(next.data.gap).toBe(true)
 })
 
+it('unclassified records prevent an otherwise complete page from proving coverage', () => {
+  const result = applyLogCoverage(null, response({
+    counts: { ...counts(), records: 2, unclassified: 2 },
+  }), { since, until, at: 1 })
+  expect(result.data.readComplete).toBe(true)
+  expect(result.data.gap).toBe(false)
+  expect(result.data.unclassified).toBe(2)
+  expect(result.data.complete).toBe(false)
+})
+
 it('unknown formatter and partial errors cannot become a healthy zero', () => {
   const result = applyLogCoverage(null, response({
     complete: false,

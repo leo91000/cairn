@@ -64,9 +64,8 @@ local WORKFLOW_CONCLUSIONS = {
 
 -- A limit or an unsupported setup: the wait ends with this message.
 local Unavailable = {}
-Unavailable.__index = Unavailable
 
-local function unavailable(message: string)
+local function unavailable(message: string): never
     error(setmetatable({ message = message }, Unavailable), 0)
 end
 
@@ -316,8 +315,7 @@ local function rules(name: string, branch: string, instance: string?): any
             return required
         end
     end
-    unavailable("This PR exceeds the supported limit of branch rules.")
-    return required
+    return unavailable("This PR exceeds the supported limit of branch rules.")
 end
 
 local BUCKETS = {
@@ -431,20 +429,9 @@ local function evaluate(name: string, input: any, required: any, checks: { any }
         return a.name < b.name
     end)
     local total, missingCount = #selected, #missing
-    local shown = {}
-    for index, check in selected do
-        if index > 100 then
-            break
-        end
-        table.insert(shown, check)
-    end
-    local shownMissing = {}
-    for index, check in missing do
-        if index > 100 - #shown then
-            break
-        end
-        table.insert(shownMissing, check)
-    end
+    local shown = table.move(selected, 1, math.min(total, 100), 1, {})
+    local shownMissing = table.move(missing, 1, math.min(missingCount, 100 - #shown), 1, {})
+
     local function named(state: string): string
         local names = {}
         for _, check in selected do
@@ -612,8 +599,4 @@ return {
         end
         return result
     end,
-
-    -- For tests of the Luau port.
-    evaluate = evaluate,
-    remote = github.remote,
 }

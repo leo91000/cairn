@@ -76,45 +76,33 @@ watch([() => Boolean(challenge.value), busy], async ([coding, sending], [wasCodi
     (coding ? codeField.value : emailField.value)?.focus()
 }, { flush: 'post' })
 
-async function submit() {
-  if (busy.value || (challenge.value && !/^\d{8}$/.test(code.value)))
+async function submit(action: 'send' | 'resend' | 'verify') {
+  if (busy.value)
+    return
+  if (action === 'resend' && (resendCooldown.value > 0 || !email.value))
+    return
+  if (action === 'verify' && (!challenge.value || !/^\d{8}$/.test(code.value)))
     return
 
   busy.value = true
   error.value = ''
   try {
-    if (challenge.value) {
+    if (action === 'verify') {
       emit('signedIn', await props.request('verify', { challenge: challenge.value, code: code.value }))
       code.value = ''
       challenge.value = ''
       stopResendTimer()
     }
     else {
-      analytics.track('sign_in_started', { method: 'email' })
+      if (action === 'send')
+        analytics.track('sign_in_started', { method: 'email' })
       const value = await props.request('email-code', { email: email.value })
       challenge.value = value.challenge
+      // A resend stays on the same step, but the code field still gets focus.
+      if (action === 'resend')
+        stepChanged = true
       startResendCooldown()
     }
-  }
-  catch (cause) {
-    error.value = cause instanceof Error ? cause.message : 'Unable to reach Cairn. Please try again.'
-  }
-  finally {
-    busy.value = false
-  }
-}
-
-async function resendCode() {
-  if (busy.value || resendCooldown.value > 0 || !email.value)
-    return
-  busy.value = true
-  error.value = ''
-  try {
-    const value = await props.request('email-code', { email: email.value })
-    challenge.value = value.challenge
-    // The button waits before the next code: this one is typed now.
-    stepChanged = true
-    startResendCooldown()
   }
   catch (cause) {
     error.value = cause instanceof Error ? cause.message : 'Unable to reach Cairn. Please try again.'
@@ -146,7 +134,7 @@ function changeEmail() {
       </div>
     </div>
 
-    <form @submit.prevent="submit">
+    <form @submit.prevent="submit('send')">
       <div class="auth-field flex h-15 items-center gap-2 rounded-full border border-control bg-surface pr-2 pl-5 shadow-card">
         <input
           ref="emailField"
@@ -201,7 +189,7 @@ function changeEmail() {
       </div>
     </div>
 
-    <form class="grid min-w-0 grid-cols-1 gap-4" @submit.prevent="submit">
+    <form class="grid min-w-0 grid-cols-1 gap-4" @submit.prevent="submit('verify')">
       <OtpCodeInput
         ref="codeField"
         v-model="code"
@@ -235,7 +223,7 @@ function changeEmail() {
         size="small"
         class="-mr-2 rounded-full border-transparent disabled:border-transparent! disabled:bg-transparent!"
         :disabled="busy || resendCooldown > 0"
-        @click="resendCode"
+        @click="submit('resend')"
       >
         {{ resendCooldown > 0 ? `Try again in ${resendCooldown}s` : 'Request a code' }}
       </UiButton>

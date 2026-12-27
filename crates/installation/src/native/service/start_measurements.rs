@@ -598,7 +598,8 @@ async fn measure_first_starts_of_one_project() {
         println!(
             "{}",
             json!({
-                "shape": shape.name, "files": shape.files + shape.files / 8 + 3 + shape.packs.len(),
+                "shape": shape.name,
+                "files": shape.files + shape.files.div_ceil(8) + 3 + shape.packs.len(),
                 "logicalMiB": archive.logical_bytes >> 20, "zipMiB": archive.bytes >> 20,
             })
         );

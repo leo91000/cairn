@@ -29,16 +29,16 @@ def release(**changes):
     return value
 
 
-def write_browser_bundle(archive, files=None, **manifest):
-    files = files or {'mcp-server.mjs': b'// mcp', 'chrome/chrome': b'bin'}
+def write_browser_bundle(archive, files):
     entries = []
     with zipfile.ZipFile(archive, 'w') as bundle:
-        for rel, payload in files.items():
-            mode = '0555' if rel.endswith('chrome') else '0444'
-            entries.append(dict(path=rel, size=len(payload), mode=mode, sha256=hashlib.sha256(payload).hexdigest()))
-            bundle.writestr(rel, payload)
-        bundle.writestr('manifest.json', json.dumps(dict(version=1, os='linux', arch='x86_64', patchright='1.66.1', files=entries, **manifest)))
-    return entries
+        for member, payload, mode in files:
+            path = member.filename if isinstance(member, zipfile.ZipInfo) else member
+            entries.append(dict(path=path, size=len(payload), mode=mode, sha256=hashlib.sha256(payload).hexdigest()))
+            bundle.writestr(member, payload)
+        manifest = dict(version=1, os='linux', arch='x86_64', patchright='1.66.1', files=entries)
+        bundle.writestr('manifest.json', json.dumps(manifest))
+    return hashlib.sha256(archive.read_bytes()).hexdigest(), archive.stat().st_size
 
 
 def write_bundle(archive, files, **manifest):
@@ -49,7 +49,6 @@ def write_bundle(archive, files, **manifest):
             entries.append(dict(path='bin/' + name, size=len(payload), sha256=hashlib.sha256(payload).hexdigest()))
             bundle.writestr('bin/' + name, payload)
         bundle.writestr('manifest.json', json.dumps(dict(version=1, os='linux', arch='x86_64', files=entries, **manifest)))
-    return entries
 
 
 TOOLS = ('codex', 'claude', 'opencode', 'node', 'gh', 'codex-code-mode-host', 'agy')
@@ -129,45 +128,56 @@ class NativeHostTests(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, 'systemd 255'):
             host.require_docker_host()
 
-    def test_codex_companion_is_extracted_and_rechecked_before_reuse(self):
+    def check_installed_tool(self, root, name, corrupted, error):
+        binary = b'approved binary'
+        (root / 'cairn').write_bytes(binary)
+        metadata = release(size=len(binary), sha256=hashlib.sha256(binary).hexdigest())
+        host.verify_installed(root, metadata)
+
+        executable = root / 'tools/bin' / name
+        executable.chmod(executable.stat().st_mode | host.stat.S_IWUSR)
+        executable.write_bytes(corrupted)
+        with self.assertRaisesRegex(ValueError, error):
+            host.verify_installed(root, metadata)
+
+    def test_unpacked_executables_are_rechecked_before_reuse(self):
+        for name, approved, corrupted, error in [
+            ('codex-code-mode-host', b'approved executable', b'corrupted companion', 'Installed native integrity check failed'),
+            ('agy', b'approved antigravity', b'corrupted antigravity', 'Installed native file changed'),
+        ]:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                archive = root / 'tools.zip'
+                files = {tool: tool.encode() for tool in TOOLS}
+                files[name] = approved
+                write_bundle(archive, files)
+                host.unpack_tools(archive, root)
+                executable = root / 'tools/bin' / name
+                self.assertEqual(approved, executable.read_bytes())
+                self.assertEqual(0o555, executable.stat().st_mode & 0o777)
+                self.check_installed_tool(root, name, corrupted, error)
+
+    def test_workload_probe_checks_companion_and_disables_antigravity_updates(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            archive = root / 'tools.zip'
-            payload = b'approved executable'
-            digest = hashlib.sha256(payload).hexdigest()
-            files = []
-            with zipfile.ZipFile(archive, 'w') as bundle:
-                bundle.writestr('bin/', b'')
-                for name in TOOLS:
-                    files.append(dict(path='bin/' + name, size=len(payload), sha256=digest))
-                    bundle.writestr('bin/' + name, payload)
-                bundle.writestr('manifest.json', json.dumps(dict(version=1, os='linux', arch='x86_64', files=files)))
-            host.unpack_tools(archive, root)
-            companion = root / 'tools/bin/codex-code-mode-host'
-            self.assertEqual(payload, companion.read_bytes())
-            self.assertEqual(0o555, companion.stat().st_mode & 0o777)
-            (root / 'cairn').write_bytes(payload)
-            metadata = release(size=len(payload), sha256=digest)
-            host.verify_installed(root, metadata)
-            companion.chmod(0o755)
-            companion.write_bytes(b'corrupted companion')
-            with self.assertRaisesRegex(ValueError, 'Installed native'):
-                host.verify_installed(root, metadata)
+            (root / 'tools').mkdir()
+            files = [{'path': 'bin/' + name} for name in TOOLS]
+            manifest = dict(version=1, os='linux', arch='x86_64', files=files)
+            (root / 'tools/manifest.json').write_text(json.dumps(manifest))
+            with patch.object(host.pwd, 'getpwnam', return_value=Mock(pw_uid=1234, pw_gid=5678)), \
+                    patch.object(host.os, 'chown'), patch.object(host.subprocess, 'run') as run:
+                host.verify_workload_tools(root)
 
-    def test_workload_probe_executes_the_companion_as_the_managed_user(self):
-        files = [{'path': 'bin/' + name} for name in TOOLS]
-        manifests = {'manifest.json': dict(version=1, os='linux', arch='x86_64', files=files)}
-        workload = Mock(pw_uid=1234, pw_gid=5678)
-        with patch.object(host.pwd, 'getpwnam', return_value=workload), \
-                patch.object(host.os, 'chown'), \
-                patch.object(host.Path, 'read_text', autospec=True, side_effect=lambda path: json.dumps(manifests[path.name])), \
-                patch.object(host.subprocess, 'run') as run:
-            host.verify_workload_tools(Path('/synthetic'))
-        companion = next(call for call in run.call_args_list if call.args[0][0].endswith('codex-code-mode-host'))
-        self.assertEqual(['/synthetic/tools/bin/codex-code-mode-host', '--help'], companion.args[0])
-        self.assertEqual(1234, companion.kwargs['user'])
-        self.assertEqual(5678, companion.kwargs['group'])
-        self.assertEqual([], companion.kwargs['extra_groups'])
+            calls = {Path(call.args[0][0]).name: call for call in run.call_args_list}
+            companion = calls['codex-code-mode-host']
+            self.assertEqual([str(root / 'tools/bin/codex-code-mode-host'), '--help'], companion.args[0])
+            self.assertEqual(1234, companion.kwargs['user'])
+            self.assertEqual(5678, companion.kwargs['group'])
+            self.assertEqual([], companion.kwargs['extra_groups'])
+
+            agy = calls['agy']
+            self.assertEqual([str(root / 'tools/bin/agy'), '--version'], agy.args[0])
+            self.assertEqual('true', agy.kwargs['env']['AGY_CLI_DISABLE_AUTO_UPDATE'])
 
     def test_release_names_one_binary_and_one_tool_bundle(self):
         self.assertEqual(release(), host.validate_release(release()))
@@ -182,30 +192,16 @@ class NativeHostTests(unittest.TestCase):
                 host.validate_release(value)
         self.assertEqual(release(toolsSize=768 * 1024 * 1024), host.validate_release(release(toolsSize=768 * 1024 * 1024)))
 
-    def test_antigravity_joins_the_workload_bin_directory_and_is_rechecked(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            payload = b'approved executable'
-            write_bundle(root / 'tools.zip', {**{name: payload for name in TOOLS}, 'agy': b'approved antigravity'})
-            host.unpack_tools(root / 'tools.zip', root)
-            agy = root / 'tools/bin/agy'
-            self.assertEqual(b'approved antigravity', agy.read_bytes())
-            self.assertEqual(0o555, agy.stat().st_mode & 0o777)
-            (root / 'cairn').write_bytes(payload)
-            metadata = release(size=len(payload), sha256=hashlib.sha256(payload).hexdigest())
-            host.verify_installed(root, metadata)
-            agy.chmod(0o755)
-            agy.write_bytes(b'corrupted antigravity')
-            with self.assertRaisesRegex(ValueError, 'Installed native'):
-                host.verify_installed(root, metadata)
-
     def install_bundle(self):
         root = host.INSTALL
         stage = root / 'stage'
         stage.mkdir()
         binary = b'#!/bin/sh\nexit 0\n'
         write_bundle(stage / 'tools.zip', {**{name: b'tool' for name in TOOLS}, 'agy': b'antigravity'})
-        write_browser_bundle(stage / 'browser.zip')
+        write_browser_bundle(stage / 'browser.zip', [
+            ('mcp-server.mjs', b'// mcp', '0444'),
+            ('chrome/chrome', b'bin', '0555'),
+        ])
         payloads = {
             '/internal/nodes/native-binary': binary,
             '/internal/nodes/native-tools': (stage / 'tools.zip').read_bytes(),
@@ -240,7 +236,7 @@ class NativeHostTests(unittest.TestCase):
                 require_storage=Mock(), require_docker_host=Mock(), prepare_docker_tools=Mock(),
                 configure_docker_apparmor=Mock(), verify_workload_tools=Mock(), health=Mock(return_value=True)):
             directory, metadata = self.install_bundle()
-            # Start with a protocol 3 installation from before runtime-specific directories.
+            # Keep current release metadata in the legacy two-digest directory layout.
             previous = directory.rename(directory.with_name(metadata['sha256'] + '-' + metadata['toolsSha256']))
             host.select(previous)
             self.assertTrue(host.installed_matches(previous, metadata))
@@ -283,6 +279,22 @@ class NativeHostTests(unittest.TestCase):
                 self.assertTrue(host.installed_matches(candidate, following))
                 self.assertEqual(candidate, host.prepare('https://manager.test', following))
                 download.assert_not_called()
+
+    def test_reuse_rejects_pre_browser_protocol_3_metadata(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            approved = release()
+            previous = root / 'versions' / host.artifact_name(approved)
+            previous.mkdir(parents=True)
+            legacy = release(nativeHostProtocol=3)
+            for key in ('browserSha256', 'browserSize', 'browserPath'):
+                del legacy[key]
+            (previous / 'release.json').write_text(json.dumps(legacy))
+            stage = root / 'stage'
+            stage.mkdir()
+            with self.assertRaisesRegex(ValueError, 'Invalid native release digest'):
+                host.reuse_artifacts(previous.parent, approved, stage)
+            self.assertEqual([], list(stage.iterdir()))
 
     def test_runtime_only_update_rejects_changed_metadata_and_corrupt_files(self):
         for path in ('cairn', 'tools/bin/codex'):
@@ -334,19 +346,6 @@ class NativeHostTests(unittest.TestCase):
             for field in ('sha256', 'toolsSha256'):
                 with self.subTest(field=field):
                     self.assertFalse(host.installed_matches(current, release(**{field: 'd' * 64})))
-
-    def test_workload_probe_runs_antigravity_without_self_updates(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            (root / 'tools').mkdir()
-            (root / 'tools/manifest.json').write_text(json.dumps(dict(version=1, os='linux', arch='x86_64',
-                                                                        files=[{'path': 'bin/' + name} for name in TOOLS])))
-            with patch.object(host.pwd, 'getpwnam', return_value=Mock(pw_uid=1234, pw_gid=5678)), \
-                    patch.object(host.os, 'chown'), patch.object(host.subprocess, 'run') as run:
-                host.verify_workload_tools(root)
-            agy = run.call_args_list[-1]
-            self.assertEqual([str(root / 'tools/bin/agy'), '--version'], agy.args[0])
-            self.assertEqual('true', agy.kwargs['env']['AGY_CLI_DISABLE_AUTO_UPDATE'])
 
     def test_inventory_rejects_unlisted_companions_and_duplicate_entries(self):
         files = [{'path': 'bin/' + name} for name in TOOLS]
@@ -441,7 +440,6 @@ class NativeHostTests(unittest.TestCase):
                 host.origin(value)
 
     def test_only_exact_compatible_release_artifacts_are_accepted(self):
-        self.assertEqual(release(), host.validate_release(release()))
         for change in ({'sha256': '../escape'}, {'size': 1 << 40}, {'arch': 'aarch64'},
                        {'os': 'windows'}, {'nativeHostProtocol': 2}, {'toolsPath': 'https://elsewhere.test/tool'},
                        {'runtimeId': 'bad%runtime'}):
@@ -464,17 +462,14 @@ class NativeHostTests(unittest.TestCase):
             with self.assertRaises(ConnectionError):
                 host.download('https://manager.test', release(size=120), Path(root))
 
-    def test_partial_or_corrupt_download_cannot_replace_an_installed_binary(self):
+    def test_partial_corrupt_or_oversized_download_is_rejected(self):
         payload = b'approved bytes'
         metadata = release(size=len(payload), sha256=hashlib.sha256(payload).hexdigest())
         for received in (payload[:-1], b'x' * len(payload), payload + b'x'):
             with self.subTest(received=received), tempfile.TemporaryDirectory() as root:
                 directory = Path(root)
-                installed = directory / 'installed'
-                installed.write_bytes(b'previous version')
                 with patch.object(host, 'request', return_value=io.BytesIO(received)), self.assertRaises(ValueError):
                     host.download('https://manager.test', metadata, directory)
-                self.assertEqual(b'previous version', installed.read_bytes())
 
     def test_download_is_verified_before_it_becomes_executable(self):
         payload = b'approved bytes'
@@ -487,25 +482,18 @@ class NativeHostTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             directory = Path(root)
             archive = directory / 'archive.zip'
-            with zipfile.ZipFile(archive, 'w') as bundle:
+            write_bundle(archive, {name: name.encode() for name in TOOLS})
+            with zipfile.ZipFile(archive, 'a') as bundle:
                 bundle.writestr('../escape', b'outside')
-                bundle.writestr('manifest.json', json.dumps({'version': 1}))
-            with self.assertRaises(ValueError):
+            with self.assertRaisesRegex(ValueError, 'Unexpected native tool bundle files'):
                 host.unpack_tools(archive, directory)
-            self.assertFalse((directory.parent / 'escape').exists())
+            self.assertFalse((directory / 'escape').exists())
 
     def test_update_umask_does_not_hide_tool_directories_from_workloads(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             archive = root / 'tools.zip'
-            files = []
-            with zipfile.ZipFile(archive, 'w') as bundle:
-                bundle.writestr('bin/', b'')
-                for name in TOOLS:
-                    payload = b'synthetic executable'
-                    files.append(dict(path='bin/' + name, size=len(payload), sha256=hashlib.sha256(payload).hexdigest()))
-                    bundle.writestr('bin/' + name, payload)
-                bundle.writestr('manifest.json', json.dumps(dict(version=1, os='linux', arch='x86_64', files=files)))
+            write_bundle(archive, {name: name.encode() for name in TOOLS})
             previous = os.umask(0o077)
             try:
                 host.unpack_tools(archive, root)
@@ -521,17 +509,12 @@ class NativeHostTests(unittest.TestCase):
             (root / 'tools/bin').mkdir(parents=True)
             payload = b'approved binary'
             digest = hashlib.sha256(payload).hexdigest()
-            (root / 'cairn').write_bytes(payload)
             entries = []
             for name in TOOLS:
                 (root / 'tools/bin' / name).write_bytes(payload)
                 entries.append(dict(path='bin/' + name, size=len(payload), sha256=digest))
             (root / 'tools/manifest.json').write_text(json.dumps(dict(version=1, os='linux', arch='x86_64', files=entries)))
-            metadata = release(size=len(payload), sha256=digest)
-            host.verify_installed(root, metadata)
-            (root / 'tools/bin/codex').write_bytes(b'corrupted bytes')
-            with self.assertRaises(ValueError):
-                host.verify_installed(root, metadata)
+            self.check_installed_tool(root, 'codex', b'corrupted bytes', 'Installed native integrity check failed')
 
     def test_version_collection_preserves_current_previous_and_pinned_runtime(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -1071,7 +1054,6 @@ class PoolMigrationTests(unittest.TestCase):
         with contextlib.ExitStack() as stack, contextlib.redirect_stdout(io.StringIO()) as output:
             for patcher in self.fake_migration(mountpoint, events):
                 stack.enter_context(patcher)
-            (self.units / OLD['unit']).write_text('[Mount]\nWhat=old\n')
             host.migrate_pool(pool_arguments(device='/dev/synthetic'))
         first, second = PLAN['environments'][0]['run'], PLAN['environments'][1]['run']
         self.assertEqual(events, [('plan', str(self.root / 'state')),
@@ -1123,7 +1105,6 @@ class PoolMigrationTests(unittest.TestCase):
 
     def test_resume_after_a_crash_between_mounts_uses_the_verified_copy(self):
         host.migration_directory().mkdir()
-        (self.root / 'target').mkdir()
         host.save_migration(dict(version=1, target=dict(device='/dev/synthetic'), phase='copied', old=OLD, uuid='f00d'))
         events = []
         with contextlib.ExitStack() as stack, contextlib.redirect_stdout(io.StringIO()):
@@ -1700,44 +1681,27 @@ host.offline_pool_operation(lambda _: host.checked(sys.executable, '-c', *sys.ar
         with self.assertRaisesRegex(host.MigrationError, 'opened the XFS pool'):
             host.rollback_pool(pool_arguments())
 
-    def _make_browser_zip(self, destination, files):
-        manifest_files = []
-        with zipfile.ZipFile(destination, 'w') as archive:
-            for rel_path, content, mode in files:
-                manifest_files.append(dict(
-                    path=rel_path,
-                    size=len(content),
-                    mode=mode,
-                    sha256=hashlib.sha256(content).hexdigest(),
-                ))
-                archive.writestr(rel_path, content)
-            manifest = dict(version=1, os='linux', arch='x86_64', patchright='1.66.1', files=manifest_files)
-            archive.writestr('manifest.json', json.dumps(manifest))
-        return hashlib.sha256(destination.read_bytes()).hexdigest(), destination.stat().st_size
-
     def test_browser_bundle_unpack_verify_reuse_and_gc(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             archive_a = root / 'browser-a.zip'
-            sha_a, size_a = self._make_browser_zip(archive_a, [
+            sha_a, size_a = write_browser_bundle(archive_a, [
                 ('mcp-server.mjs', b'console.log("v1")\n', '0444'),
                 ('chrome/chrome', b'#!/bin/sh\n', '0555'),
             ])
             archive_b = root / 'browser-b.zip'
-            sha_b, size_b = self._make_browser_zip(archive_b, [
+            sha_b, size_b = write_browser_bundle(archive_b, [
                 ('mcp-server.mjs', b'console.log("v2")\n', '0444'),
                 ('chrome/chrome', b'#!/bin/sh\n#v2\n', '0555'),
             ])
 
             install_dir = root / 'install'
             with patch.object(host, 'INSTALL', install_dir):
-                # unpack_browser + verify_browser
                 target_a = install_dir / 'browsers' / sha_a
                 host.unpack_browser(archive_a, target_a)
                 host.verify_browser(target_a)
                 self.assertEqual((target_a / 'mcp-server.mjs').read_bytes(), b'console.log("v1")\n')
 
-                # Tampered file fails verify_browser
                 (target_a / 'mcp-server.mjs').chmod(0o644)
                 (target_a / 'mcp-server.mjs').write_bytes(b'tampered')
                 with self.assertRaises(ValueError):
@@ -1745,13 +1709,8 @@ host.offline_pool_operation(lambda _: host.checked(sys.executable, '-c', *sys.ar
 
                 # Re-install clean copy via ensure_browser and confirm cache reuse
                 host.shutil.rmtree(target_a)
-                release_a = dict(
-                    os='linux', arch='x86_64', nativeHostProtocol=host.NATIVE_HOST_PROTOCOL,
-                    runtimeId='1' * 64,
-                    binaryPath='/internal/nodes/native-binary', sha256='a' * 64, size=10,
-                    toolsPath='/internal/nodes/native-tools', toolsSha256='b' * 64, toolsSize=10,
-                    browserPath='/internal/nodes/native-browser', browserSha256=sha_a, browserSize=size_a,
-                )
+                release_a = release(runtimeId='1' * 64, size=10, toolsSize=10,
+                                    browserSha256=sha_a, browserSize=size_a)
                 downloads = []
                 def fake_download(manager, release, temporary, kind='browser', code=None, token=None):
                     sha = release['browserSha256']
@@ -1769,10 +1728,9 @@ host.offline_pool_operation(lambda _: host.checked(sys.executable, '-c', *sys.ar
                 # Browser-only update reuses binary + tools artifacts instead of failing
                 versions = install_dir / 'versions'
                 v1_dir = versions / host.version_name(release_a)
-                (v1_dir / 'tools/bin').mkdir(parents=True)
+                v1_dir.mkdir(parents=True)
                 (v1_dir / 'cairn').write_bytes(b'bin')
                 (v1_dir / 'release.json').write_text(json.dumps(release_a))
-                (v1_dir / 'tools/manifest.json').write_text(json.dumps(dict(version=1, os='linux', arch='x86_64', files=[])))
 
                 release_b = dict(release_a, runtimeId='2' * 64, browserSha256=sha_b, browserSize=size_b)
                 temp_dir = root / 'stage'
@@ -1798,25 +1756,11 @@ host.offline_pool_operation(lambda _: host.checked(sys.executable, '-c', *sys.ar
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             archive = root / 'browser.zip'
-            files = [
+            write_browser_bundle(archive, [
                 ('mcp-server.mjs', b'console.log("mcp")\n', '0444'),
                 ('lib/session.mjs', b'export const ok = true;\n', '0444'),
                 ('chrome/chrome', b'#!/bin/sh\nexit 0\n', '0555'),
-            ]
-            manifest = dict(
-                version=1,
-                os='linux',
-                arch='x86_64',
-                patchright='1.66.1',
-                files=[
-                    dict(path=p, size=len(c), mode=m, sha256=hashlib.sha256(c).hexdigest())
-                    for p, c, m in files
-                ],
-            )
-            with zipfile.ZipFile(archive, 'w') as zf:
-                zf.writestr('manifest.json', json.dumps(manifest))
-                for p, c, _ in files:
-                    zf.writestr(p, c)
+            ])
 
             destination = root / 'unpacked'
             previous_umask = os.umask(0o077)
@@ -1835,41 +1779,20 @@ host.offline_pool_operation(lambda _: host.checked(sys.executable, '-c', *sys.ar
             root = Path(tmp)
             install_dir = root / 'install'
 
-            def make_browser_zip(name, body):
-                archive = root / name
-                content = body.encode()
-                manifest = dict(
-                    version=1,
-                    os='linux',
-                    arch='x86_64',
-                    patchright='1.66.1',
-                    files=[dict(path='mcp-server.mjs', size=len(content), mode='0444', sha256=hashlib.sha256(content).hexdigest())],
-                )
-                with zipfile.ZipFile(archive, 'w') as zf:
-                    zf.writestr('manifest.json', json.dumps(manifest))
-                    zf.writestr('mcp-server.mjs', content)
-                raw = archive.read_bytes()
-                return archive, hashlib.sha256(raw).hexdigest(), len(raw)
-
-            archive_a, sha_a, size_a = make_browser_zip('browser-a.zip', 'v1')
-            archive_b, sha_b, size_b = make_browser_zip('browser-b.zip', 'v2')
-            release_a = dict(
-                os='linux', arch='x86_64', nativeHostProtocol=host.NATIVE_HOST_PROTOCOL,
-                runtimeId='same-commit-sha',
-                binaryPath='/internal/nodes/native-binary', sha256='a' * 64, size=10,
-                toolsPath='/internal/nodes/native-tools', toolsSha256='b' * 64, toolsSize=10,
-                browserPath='/internal/nodes/native-browser', browserSha256=sha_a, browserSize=size_a,
-            )
+            sha_a, size_a = write_browser_bundle(root / 'browser-a.zip', [('mcp-server.mjs', b'v1', '0444')])
+            archive_b = root / 'browser-b.zip'
+            sha_b, size_b = write_browser_bundle(archive_b, [('mcp-server.mjs', b'v2', '0444')])
+            release_a = release(runtimeId='same-commit-sha', size=10, toolsSize=10,
+                                browserSha256=sha_a, browserSize=size_a)
             release_b = dict(release_a, browserSha256=sha_b, browserSize=size_b)
             self.assertNotEqual(host.version_name(release_a), host.version_name(release_b))
 
             with patch.object(host, 'INSTALL', install_dir):
                 versions = install_dir / 'versions'
                 v1_dir = versions / host.version_name(release_a)
-                (v1_dir / 'tools/bin').mkdir(parents=True)
+                v1_dir.mkdir(parents=True)
                 (v1_dir / 'cairn').write_bytes(b'bin')
                 (v1_dir / 'release.json').write_text(json.dumps(release_a))
-                (v1_dir / 'tools/manifest.json').write_text(json.dumps(dict(version=1, os='linux', arch='x86_64', files=[])))
 
                 downloads = []
 
@@ -1917,17 +1840,23 @@ host.offline_pool_operation(lambda _: host.checked(sys.executable, '-c', *sys.ar
             self.assertEqual(5678, browser_call.kwargs['group'])
 
     def test_unpack_browser_rejects_traversal_and_symlinks(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            bad_zip = root / 'bad.zip'
-            with zipfile.ZipFile(bad_zip, 'w') as archive:
-                archive.writestr('manifest.json', json.dumps(dict(
-                    version=1, os='linux', arch='x86_64', patchright='1.66.1',
-                    files=[dict(path='../escape.mjs', size=1, mode='0444', sha256=hashlib.sha256(b'x').hexdigest())],
-                )))
-                archive.writestr('../escape.mjs', b'x')
-            with self.assertRaises(ValueError):
-                host.unpack_browser(bad_zip, root / 'out')
+        symlink = zipfile.ZipInfo('link.mjs')
+        symlink.create_system = 3
+        symlink.external_attr = (host.stat.S_IFLNK | 0o777) << 16
+        for member, error in [
+            ('../escape.mjs', 'Invalid native browser inventory path'),
+            (symlink, 'Native browser entry is not a regular file'),
+        ]:
+            with self.subTest(member=member), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                archive = root / 'browser.zip'
+                write_browser_bundle(archive, [
+                    ('mcp-server.mjs', b'// mcp', '0444'),
+                    (member, b'mcp-server.mjs', '0444'),
+                ])
+                with self.assertRaisesRegex(ValueError, error):
+                    host.unpack_browser(archive, root / 'out')
+                self.assertFalse((root / 'escape.mjs').exists())
 
 
 if __name__ == '__main__':

@@ -226,7 +226,7 @@ impl Checker {
         }
         if let Some(properties) = payload.and_then(|schema| schema["properties"].as_object()) {
             for field in properties.keys() {
-                if identifier(field) && !RESERVED.contains(&field.as_str()) {
+                if payload_identifier(field) {
                     scope.names.insert(field.clone());
                 }
             }
@@ -717,13 +717,14 @@ fn actions_with_paths<'a>(
 }
 
 /// A payload field readable as a variable of its own.
-fn identifier(name: &str) -> bool {
+pub(super) fn payload_identifier(name: &str) -> bool {
     let mut chars = name.chars();
-    chars
-        .next()
-        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+    name.len() <= 40
+        && chars
+            .next()
+            .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-        && name.len() <= 40
+        && !RESERVED.contains(&name)
 }
 
 /// A name the rule chooses: a value's name may start with a capital, an item's not.
@@ -757,10 +758,7 @@ impl Checker {
     }
 
     fn id(&mut self, id: &str, path: &str) {
-        let valid = id.len() <= 40
-            && id.chars().next().is_some_and(|c| c.is_ascii_lowercase())
-            && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-        if !valid {
+        if !name(id, false) {
             self.problem(
                 &format!("{path}/id"),
                 "A step name starts with a lowercase letter and has only letters, digits and _ (at most 40).",
@@ -834,10 +832,7 @@ impl Checker {
                     ..
                 } => {
                     self.value(items, &format!("{path}/items"), scope);
-                    if !name(item_name, false)
-                        || RESERVED.contains(&item_name.as_str())
-                        || scope.names.contains(item_name)
-                    {
+                    if !name(item_name, false) || scope.names.contains(item_name) {
                         self.problem(
                             &format!("{path}/itemName"),
                             "Name the item with a new word: letters, digits and _, not a variable already in use.",
@@ -1000,11 +995,9 @@ impl Checker {
 
     fn key(&mut self, key: &RuleValue, path: &str, scope: &Scope) {
         if let RuleValue::Literal { value } = key
-            && !value
-                .as_str()
-                .is_some_and(|key| !key.is_empty() && key.chars().count() <= 200)
+            && let Err(message) = super::engine::conversations::key(value)
         {
-            self.problem(path, "A conversation key is text of 1 to 200 characters.");
+            self.problem(path, &message);
         }
         self.value(key, path, scope);
     }

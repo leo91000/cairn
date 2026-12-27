@@ -19,7 +19,6 @@ import {
 import { analytics } from '../analytics'
 import { api } from '../api'
 import {
-  Check,
   LoaderCircle,
   Server,
   TriangleAlert,
@@ -99,11 +98,18 @@ const relevant = computed(() => (!!props.run.nodeId && props.run.nodeId !== LOCA
 watch(relevant, value => emit('relevance', value), { immediate: true })
 const destinations = computed(() => nodes.value.filter(candidate => candidate.id !== props.run.nodeId))
 const destinationOptions = computed(() => destinations.value.map(node => ({ value: node.id, label: `${node.name} · ${node.capabilities.backend === 'native' ? 'Native' : 'Firecracker VM'}` })))
-const canMove = computed(() => !busy.value && !!destination.value && destination.value !== props.run.nodeId)
+const destinationAvailable = computed(() => destinations.value.some(candidate => candidate.id === destination.value))
+const canMove = computed(() => loaded.value && !busy.value && destinationAvailable.value)
+watch(destinations, () => {
+  // A refresh can remove the selected machine. Let the user choose its replacement.
+  if (!destinationAvailable.value)
+    destination.value = ''
+})
+
 const changed = computed(() => mode.value !== savedPlacement.value.mode || (mode.value !== 'automatic' && selection.value !== savedPlacement.value.selection))
 const localBytes = computed(() => props.run.storage?.localBytes)
 // The chip carries one state: the most serious thing going on.
-const status = computed((): { tone: 'warn' | 'busy' | 'ok' | 'idle', label: string } => {
+const status = computed((): { tone: 'warn' | 'busy' | 'idle', label: string } => {
   const run = props.run
   const waiting = run.storage?.waitingFor
   if (waiting)
@@ -137,7 +143,6 @@ watch(showChip, async (shown) => {
 const chipTone = {
   warn: 'border-warning/40 bg-warning-surface text-warning',
   busy: 'border-line bg-inset text-accent',
-  ok: 'border-line bg-inset text-muted',
   idle: 'border-line bg-inset text-muted',
 }
 
@@ -229,6 +234,9 @@ function savePreference() {
 }
 
 function move() {
+  if (!canMove.value)
+    return
+
   return request(async () => {
     await moveConversationToNode(api, {
       chatId: props.run.chatId,
@@ -371,12 +379,6 @@ onUnmounted(() => {
         <Icon
           v-else-if="status.tone === 'warn'"
           :name="TriangleAlert"
-          :size="12"
-          class="shrink-0"
-        />
-        <Icon
-          v-else-if="status.tone === 'ok'"
-          :name="Check"
           :size="12"
           class="shrink-0"
         />

@@ -28,7 +28,6 @@ struct Slots {
     retained: VecDeque<retained::Retained>,
     preparing: Option<Preparing>,
     retry_after: Option<Instant>,
-    warm_disabled: bool,
     warm_failures: u32,
     warm_circuit_open: bool,
 }
@@ -45,7 +44,7 @@ const WARM_CIRCUIT_COOLDOWN: Duration = Duration::from_secs(3600);
 
 impl Slots {
     fn warming_allowed(&mut self, now: Instant) -> bool {
-        if self.warm_disabled || self.retry_after.is_some_and(|at| now < at) {
+        if self.retry_after.is_some_and(|at| now < at) {
             return false;
         }
 
@@ -80,6 +79,18 @@ impl Slots {
         );
     }
 
+    fn take_retained(&mut self, run: &str) -> Option<retained::Retained> {
+        let index = self.retained.iter().position(|idle| idle.run == run)?;
+        self.retained.remove(index)
+    }
+
+    fn pop_idle(&mut self) -> Option<Reservation> {
+        self.retained
+            .pop_front()
+            .map(|idle| idle.reservation)
+            .or_else(|| self.ready.pop_front())
+    }
+
     fn ready_bytes(&self) -> Option<u64> {
         self.ready.iter().try_fold(0u64, |bytes, reservation| {
             bytes.checked_add(reservation.vm.as_ref()?.resident_bytes()?)
@@ -96,11 +107,10 @@ impl Slots {
         }
         let index = match self.occupied.iter().position(|v| !v) {
             Some(index) => index,
-            None if self.occupied.len() < capacity => {
+            None => {
                 self.occupied.push(false);
                 self.occupied.len() - 1
             }
-            None => return None,
         };
         self.occupied[index] = true;
         Some(index + 1)
@@ -149,8 +159,6 @@ pub struct Reservation {
     vm_in_flight: bool,
     resumed: bool,
     retained_budget: Option<Budget>,
-    idle_control: Arc<Mutex<()>>,
-    idle_stop: CancellationToken,
 }
 
 pub struct Pool {
@@ -510,14 +518,7 @@ impl Pool {
         self.ensure_not_quarantined()?;
         timing.next("reclaim_idle");
         self.make_room(false).await?;
-        let retained = {
-            let mut slots = self.slots.lock().await;
-            let index = slots
-                .retained
-                .iter()
-                .position(|idle| idle.run == plan.run_id());
-            index.and_then(|index| slots.retained.remove(index))
-        };
+        let retained = self.slots.lock().await.take_retained(plan.run_id());
         if let Some(mut idle) = retained {
             if self
                 .budget()
@@ -570,23 +571,7 @@ impl Pool {
             .reserve(self.capacity.load(Ordering::SeqCst))
             .ok_or_else(|| Error::unavailable("All VM slots are occupied."))?;
         timing.finish();
-        Ok(Reservation {
-            pool: self.clone(),
-            released: false,
-            slot,
-            vm: None,
-            disk_reservation: None,
-            owner: None,
-            anonymous: None,
-            prepared: None,
-            completion: None,
-            physical_teardown: None,
-            vm_in_flight: false,
-            resumed: false,
-            retained_budget: None,
-            idle_control: Arc::default(),
-            idle_stop: CancellationToken::new(),
-        })
+        Ok(Reservation::new(self.clone(), slot))
     }
 
     pub async fn drain(self: &Arc<Self>) {
@@ -641,11 +626,7 @@ impl Pool {
             if !pressure && (!needs_slot || slots.available(self.capacity.load(Ordering::SeqCst))) {
                 return Ok(());
             }
-            let idle = slots
-                .retained
-                .pop_front()
-                .map(|idle| idle.reservation)
-                .or_else(|| slots.ready.pop_front());
+            let idle = slots.pop_idle();
             drop(slots);
             let Some(mut reservation) = idle else {
                 return Ok(());
@@ -678,14 +659,7 @@ impl Pool {
             {
                 Ok(reservation) => return Ok(reservation),
                 Err(error) if error.status == 507 => {
-                    let idle = {
-                        let mut slots = self.slots.lock().await;
-                        slots
-                            .retained
-                            .pop_front()
-                            .map(|idle| idle.reservation)
-                            .or_else(|| slots.ready.pop_front())
-                    };
+                    let idle = self.slots.lock().await.pop_idle();
                     let Some(mut idle) = idle else {
                         return Err(error);
                     };
@@ -700,11 +674,7 @@ impl Pool {
     /// Reap a retained VM before taking its disk lock; its local image stays owned.
     pub async fn evict_conversation(&self, run: &str) -> Result<()> {
         let _admission = self.admission.lock().await;
-        let idle = {
-            let mut slots = self.slots.lock().await;
-            let index = slots.retained.iter().position(|idle| idle.run == run);
-            index.and_then(|index| slots.retained.remove(index))
-        };
+        let idle = self.slots.lock().await.take_retained(run);
         if let Some(mut idle) = idle {
             idle.reservation.finish().await;
         }
@@ -857,23 +827,9 @@ impl Pool {
             stop: stop.clone(),
             done,
         });
-        let reservation = Reservation {
-            pool: self.clone(),
-            released: false,
-            slot,
-            vm: None,
-            disk_reservation: None,
-            owner: None,
-            anonymous: Some(self.state.join("environments").join(crate::config::id())),
-            prepared: None,
-            completion: Some(completion),
-            physical_teardown: None,
-            vm_in_flight: false,
-            resumed: false,
-            retained_budget: None,
-            idle_control: Arc::default(),
-            idle_stop: CancellationToken::new(),
-        };
+        let mut reservation = Reservation::new(self.clone(), slot);
+        reservation.anonymous = Some(self.state.join("environments").join(crate::config::id()));
+        reservation.completion = Some(completion);
         self.cleanup
             .spawn(reservation.prepare(budget, policy, stop));
         Ok(())
@@ -881,6 +837,24 @@ impl Pool {
 }
 
 impl Reservation {
+    fn new(pool: Arc<Pool>, slot: usize) -> Self {
+        Self {
+            pool,
+            released: false,
+            slot,
+            vm: None,
+            disk_reservation: None,
+            owner: None,
+            anonymous: None,
+            prepared: None,
+            completion: None,
+            physical_teardown: None,
+            vm_in_flight: false,
+            resumed: false,
+            retained_budget: None,
+        }
+    }
+
     /// Subscribe once per claimed execution, including a newly claimed retained VM.
     /// An execution panic closes its logical completion before asynchronous Drop
     /// cleanup can finish. This channel confirms the latter independently.
@@ -951,12 +925,8 @@ impl Reservation {
                 tracing::info!(target: "cairn_performance", operation = "vm_pool", event = "ready");
                 return;
             }
-            if !stop.is_cancelled() && !pool.stop.is_cancelled() {
-                if matches!(operation, Ok(false)) {
-                    slots.warm_disabled = true;
-                } else if operation.is_err() {
-                    slots.warm_failure(Instant::now());
-                }
+            if !stop.is_cancelled() && !pool.stop.is_cancelled() && operation.is_err() {
+                slots.warm_failure(Instant::now());
             }
         }
         if let Err(error) = operation
@@ -1000,9 +970,6 @@ impl Reservation {
                 .unwrap_or(DEFAULT_DISK_MIB);
             let size = disk_mib * 1024 * 1024;
             if self.resumed && self.retained_budget != budget {
-                self.idle_stop.cancel();
-                let control = self.idle_control.clone();
-                let _capture = control.lock().await;
                 self.retire_anonymous().await;
                 self.owner.take();
                 self.resumed = false;
@@ -1013,7 +980,6 @@ impl Reservation {
             if self.resumed {
                 tracing::info!(target: "cairn_performance", operation = "vm_retention", event = "claimed", run_id = crate::performance::identity(plan.run_id()));
                 let vm = self.vm.as_mut().unwrap();
-                let _capture = self.idle_control.lock().await;
                 if stop.is_cancelled() {
                     return Err(Error::unavailable("VM preparation stopped."));
                 }
@@ -1191,7 +1157,6 @@ impl Reservation {
                 // Anonymous eligibility ends permanently on assignment.
                 self.prepared = None;
                 self.resumed = false;
-                self.idle_stop = CancellationToken::new();
                 let idle = retained::Retained {
                     run: plan.run_id().to_owned(),
                     budget,
@@ -1215,9 +1180,6 @@ impl Reservation {
     }
 
     async fn finish(&mut self) -> bool {
-        self.idle_stop.cancel();
-        let control = self.idle_control.clone();
-        let _capture = control.lock().await;
         let flushed = self.retire_anonymous().await;
         if let Some(reservation) = self.disk_reservation.as_ref() {
             loop {
@@ -1269,7 +1231,6 @@ impl Drop for Reservation {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .push(owner);
             }
-            self.idle_stop.cancel();
             return;
         }
         let pool = self.pool.clone();
@@ -1279,10 +1240,7 @@ impl Drop for Reservation {
         let anonymous = self.anonymous.take();
         let completion = self.completion.take();
         let physical_teardown = self.physical_teardown.take();
-        self.idle_stop.cancel();
-        let control = self.idle_control.clone();
         self.pool.cleanup.spawn(async move {
-            let _capture = control.lock().await;
             if let Some(vm) = &mut vm {
                 vm.shutdown().await;
             }
@@ -1330,6 +1288,28 @@ mod tests {
 
     fn cold_plan(run: &str) -> Plan {
         Plan::new(serde_json::json!({ "runId": run }))
+    }
+
+    async fn test_pool(root: &Path, capacity: usize) -> Arc<Pool> {
+        Pool::new(root.into(), root.into(), CancellationToken::new(), capacity)
+            .await
+            .unwrap()
+    }
+
+    async fn wait_for_preparation(pool: &Pool) {
+        let mut done = pool
+            .slots
+            .lock()
+            .await
+            .preparing
+            .as_ref()
+            .expect("retry must start preparation")
+            .done
+            .clone();
+        tokio::time::timeout(Duration::from_secs(2), done.wait_for(|finished| *finished))
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]
@@ -1391,22 +1371,7 @@ mod tests {
         let mut now = Instant::now();
         for seconds in [10, 20, 40, 80, 160, 3600] {
             pool.maintain_ready(now).await.unwrap();
-            let mut done = pool
-                .slots
-                .lock()
-                .await
-                .preparing
-                .as_ref()
-                .expect("retry must start preparation")
-                .done
-                .clone();
-            tokio::time::timeout(Duration::from_secs(2), async {
-                while !*done.borrow() {
-                    done.changed().await.unwrap();
-                }
-            })
-            .await
-            .unwrap();
+            wait_for_preparation(&pool).await;
 
             let retry_after = pool.slots.lock().await.retry_after.unwrap();
             let remaining = retry_after.saturating_duration_since(Instant::now());
@@ -1434,22 +1399,7 @@ mod tests {
 
         // Re-enter through the production gate at the cooldown deadline.
         pool.maintain_ready(now).await.unwrap();
-        let mut done = pool
-            .slots
-            .lock()
-            .await
-            .preparing
-            .as_ref()
-            .unwrap()
-            .done
-            .clone();
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while !*done.borrow() {
-                done.changed().await.unwrap();
-            }
-        })
-        .await
-        .unwrap();
+        wait_for_preparation(&pool).await;
         let slots = pool.slots.lock().await;
         assert_eq!(slots.warm_failures, 1);
         assert!(!slots.warm_circuit_open);
@@ -1467,14 +1417,7 @@ mod tests {
     #[tokio::test]
     async fn active_admission_evicts_oldest_retained_before_the_ready_pool() {
         let root = tempfile::tempdir().unwrap();
-        let pool = Pool::new(
-            root.path().into(),
-            root.path().into(),
-            CancellationToken::new(),
-            4,
-        )
-        .await
-        .unwrap();
+        let pool = test_pool(root.path(), 4).await;
         let oldest = pool.reserve(&cold_plan("oldest")).await.unwrap();
         let newest = pool.reserve(&cold_plan("newest")).await.unwrap();
         let ready = pool.reserve(&cold_plan("anonymous")).await.unwrap();
@@ -1532,14 +1475,7 @@ mod tests {
     #[tokio::test]
     async fn live_admission_waits_for_preparation_drop_cleanup_without_blocking_health() {
         let root = tempfile::tempdir().unwrap();
-        let pool = Pool::new(
-            root.path().into(),
-            root.path().into(),
-            CancellationToken::new(),
-            1,
-        )
-        .await
-        .unwrap();
+        let pool = test_pool(root.path(), 1).await;
         let mut preparing = pool.reserve(&cold_plan("anonymous")).await.unwrap();
         let stop = CancellationToken::new();
         let (completion, done) = watch::channel(false);
@@ -1605,9 +1541,7 @@ mod tests {
         for anonymous in [true, false] {
             let root = tempfile::tempdir().unwrap();
             let state = root.path();
-            let pool = Pool::new(state.into(), state.into(), CancellationToken::new(), 4)
-                .await
-                .unwrap();
+            let pool = test_pool(state, 4).await;
             let budget = Budget {
                 slots: 4,
                 limits: crate::nodes::Resources {
@@ -1712,14 +1646,7 @@ mod tests {
     #[tokio::test]
     async fn cold_work_keeps_a_ready_spare_unless_it_needs_the_slot() {
         let root = tempfile::tempdir().unwrap();
-        let pool = Pool::new(
-            root.path().into(),
-            root.path().into(),
-            CancellationToken::new(),
-            2,
-        )
-        .await
-        .unwrap();
+        let pool = test_pool(root.path(), 2).await;
         let mut spare = pool.reserve(&cold_plan("anonymous")).await.unwrap();
         spare.prepared = Some(ready::Prepared {
             budget: Budget {
@@ -1777,14 +1704,7 @@ mod tests {
             serde_json::to_vec(&desired).unwrap(),
         )
         .unwrap();
-        let pool = Pool::new(
-            root.path().into(),
-            root.path().into(),
-            CancellationToken::new(),
-            4,
-        )
-        .await
-        .unwrap();
+        let pool = test_pool(root.path(), 4).await;
         pool.initialize(cgroup.clone()).await.unwrap();
         let hardware = pool.hardware().unwrap();
         let applied = pool.budget().await.unwrap();
@@ -1802,14 +1722,7 @@ mod tests {
         smaller.limits.memory_mi_b = 640;
         pool.configure(smaller.clone()).await.unwrap();
         drop(pool);
-        let restarted = Pool::new(
-            root.path().into(),
-            root.path().into(),
-            CancellationToken::new(),
-            4,
-        )
-        .await
-        .unwrap();
+        let restarted = test_pool(root.path(), 4).await;
         restarted.initialize(cgroup).await.unwrap();
         assert_eq!(restarted.budget().await.unwrap(), smaller);
         assert_eq!(
@@ -1850,14 +1763,7 @@ mod tests {
     #[tokio::test]
     async fn finished_execution_cancels_captures_before_releasing_its_slot() {
         let root = tempfile::tempdir().unwrap();
-        let pool = Pool::new(
-            root.path().into(),
-            root.path().into(),
-            CancellationToken::new(),
-            1,
-        )
-        .await
-        .unwrap();
+        let pool = test_pool(root.path(), 1).await;
         let stop = CancellationToken::new();
         let reservation = pool.reserve(&cold_plan("run")).await.unwrap();
 
@@ -1893,14 +1799,7 @@ mod tests {
     async fn normal_finalization_waits_for_paging_and_cancellation_can_break_the_wait() {
         for cancel in [false, true] {
             let root = tempfile::tempdir().unwrap();
-            let pool = Pool::new(
-                root.path().into(),
-                root.path().into(),
-                CancellationToken::new(),
-                1,
-            )
-            .await
-            .unwrap();
+            let pool = test_pool(root.path(), 1).await;
             let stop = CancellationToken::new();
             let reservation = pool.reserve(&cold_plan("run")).await.unwrap();
             let paging = Arc::new(Mutex::new(()));
@@ -1939,17 +1838,9 @@ mod tests {
     #[tokio::test]
     async fn physical_teardown_is_acknowledged_only_after_drop_releases_capacity() {
         let root = tempfile::tempdir().unwrap();
-        let pool = Pool::new(
-            root.path().into(),
-            root.path().into(),
-            CancellationToken::new(),
-            1,
-        )
-        .await
-        .unwrap();
+        let pool = test_pool(root.path(), 1).await;
         let mut reservation = pool.reserve(&cold_plan("run")).await.unwrap();
-        let control = reservation.idle_control.clone();
-        let held_cleanup = control.lock().await;
+        let slots = pool.slots.lock().await;
         let mut physical = reservation.subscribe_teardown();
         drop(reservation);
         assert!(
@@ -1958,9 +1849,9 @@ mod tests {
                 .is_err()
         );
         assert!(!*physical.borrow());
-        assert_eq!(pool.health().await.occupied, 1);
+        assert_eq!(slots.occupied, [true]);
 
-        drop(held_cleanup);
+        drop(slots);
         tokio::time::timeout(Duration::from_secs(1), physical.wait_for(|done| *done))
             .await
             .unwrap()
@@ -1971,14 +1862,7 @@ mod tests {
     #[tokio::test]
     async fn normal_execution_teardown_acknowledges_without_preparation_completion() {
         let root = tempfile::tempdir().unwrap();
-        let pool = Pool::new(
-            root.path().into(),
-            root.path().into(),
-            CancellationToken::new(),
-            1,
-        )
-        .await
-        .unwrap();
+        let pool = test_pool(root.path(), 1).await;
         let mut reservation = pool.reserve(&cold_plan("run")).await.unwrap();
         let mut physical = reservation.subscribe_teardown();
         let stop = CancellationToken::new();
@@ -1999,14 +1883,7 @@ mod tests {
     #[tokio::test]
     async fn interrupted_vm_ownership_never_acknowledges_physical_teardown() {
         let root = tempfile::tempdir().unwrap();
-        let pool = Pool::new(
-            root.path().into(),
-            root.path().into(),
-            CancellationToken::new(),
-            1,
-        )
-        .await
-        .unwrap();
+        let pool = test_pool(root.path(), 1).await;
         let mut reservation = pool.reserve(&cold_plan("run")).await.unwrap();
         let mut physical = reservation.subscribe_teardown();
         // A panic while boot/shutdown owns a local Vm cannot be treated as
@@ -2031,14 +1908,7 @@ mod tests {
     #[tokio::test]
     async fn unknown_preparation_preserves_slot_files_and_owner_and_blocks_all_admission() {
         let root = tempfile::tempdir().unwrap();
-        let pool = Pool::new(
-            root.path().into(),
-            root.path().into(),
-            CancellationToken::new(),
-            2,
-        )
-        .await
-        .unwrap();
+        let pool = test_pool(root.path(), 2).await;
         let run = crate::config::id();
         let mut reservation = pool.reserve(&cold_plan(&run)).await.unwrap();
         let owner = crate::storage::environment::ownership(root.path(), &run, "busy")
@@ -2085,14 +1955,7 @@ mod tests {
     #[tokio::test]
     async fn closed_preparation_completion_cannot_be_treated_as_drained() {
         let root = tempfile::tempdir().unwrap();
-        let pool = Pool::new(
-            root.path().into(),
-            root.path().into(),
-            CancellationToken::new(),
-            2,
-        )
-        .await
-        .unwrap();
+        let pool = test_pool(root.path(), 2).await;
         let (completion, receiver) = watch::channel(false);
         let mut slots = pool.slots.lock().await;
         let slot = slots.reserve(2).unwrap();
@@ -2145,14 +2008,7 @@ mod tests {
     #[tokio::test]
     async fn large_capacity_allocates_slots_on_demand_without_truncation() {
         let root = tempfile::tempdir().unwrap();
-        let pool = Pool::new(
-            root.path().into(),
-            root.path().into(),
-            CancellationToken::new(),
-            usize::MAX,
-        )
-        .await
-        .unwrap();
+        let pool = test_pool(root.path(), usize::MAX).await;
         assert!(pool.slots.lock().await.occupied.is_empty());
         let mut reservations = Vec::new();
         for slot in 1..=300 {
@@ -2186,14 +2042,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let pool = Pool::new(
-            root.path().into(),
-            root.path().into(),
-            CancellationToken::new(),
-            4,
-        )
-        .await
-        .unwrap();
+        let pool = test_pool(root.path(), 4).await;
         assert!(!root.path().join("prepared/orphan").exists());
         assert_eq!(
             tokio::fs::read(root.path().join("disks/conversation/sentinel"))

@@ -5,7 +5,6 @@ use std::{
     fs::File,
     io,
     os::{fd::AsRawFd, unix::fs::FileExt},
-    path::Path,
     time::Instant,
 };
 
@@ -29,19 +28,10 @@ fn measured(work: impl FnOnce() -> io::Result<()>) -> io::Result<Value> {
     Ok(json!({ "wallMs": at.elapsed().as_secs_f64() * 1000.0, "cpuMs": cpu_ms() - cpu }))
 }
 
-fn cold_hint(root: &Path) -> io::Result<()> {
-    for entry in std::fs::read_dir(root)? {
-        let entry = entry?;
-        if entry.file_type()?.is_dir() {
-            cold_hint(&entry.path())?;
-        } else if entry.file_type()?.is_file() {
-            let file = File::open(entry.path())?;
-            let result =
-                unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
-            if result != 0 {
-                return Err(io::Error::from_raw_os_error(result));
-            }
-        }
+fn cold_hint(file: &File) -> io::Result<()> {
+    let result = unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+    if result != 0 {
+        return Err(io::Error::from_raw_os_error(result));
     }
     Ok(())
 }
@@ -58,8 +48,7 @@ fn reads(disk: &File, asset: &[u8], text: &[u8]) -> io::Result<Value> {
     })
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = tempfile::Builder::new()
         .prefix("local-storage-measurement-")
         .tempdir_in(std::env::current_dir()?.parent().unwrap())?;
@@ -91,13 +80,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             disk.sync_all()
         })?;
         drop(disk);
-        cold_hint(&root)?;
         let disk = File::open(&path)?;
+        cold_hint(&disk)?;
         let cold = reads(&disk, &asset, &text)?;
         let warm = reads(&disk, &asset, &text)?;
+        let encoded = disk.metadata()?.len();
         drop(disk);
         let allocated = cairn_installation::microvm::budget::allocated(&root)?;
-        let encoded: u64 = walk_lengths(&root)?;
         println!(
             "{}",
             json!({ "mode": "direct-file", "sample": sample, "logicalCapacity": SIZE,
@@ -107,17 +96,4 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     Ok(())
-}
-
-fn walk_lengths(root: &Path) -> io::Result<u64> {
-    let mut total = 0;
-    for entry in std::fs::read_dir(root)? {
-        let entry = entry?;
-        if entry.file_type()?.is_dir() {
-            total += walk_lengths(&entry.path())?;
-        } else if entry.file_type()?.is_file() {
-            total += entry.metadata()?.len();
-        }
-    }
-    Ok(total)
 }

@@ -597,6 +597,8 @@ mod tests {
     fn discord_unicode_titles_and_upload_budgets_are_bounded() {
         let runtime = discord();
         let title = format!("{} support", "😀".repeat(60));
+        let thread_requested = Rc::new(Cell::new(false));
+        let requested = thread_requested.clone();
         runtime
             .dispatch(
                 "message",
@@ -604,11 +606,12 @@ mod tests {
                     "id": "500", "author": { "id": "300", "name": "Sarah" },
                     "channelId": "200", "botId": "400", "content": title,
                 }),
-                |method, args| match method {
+                move |method, args| match method {
                     "http.request" if args["url"].as_str().unwrap().ends_with("/threads") => {
                         let title = args["json"]["name"].as_str().unwrap();
                         assert!(title.encode_utf16().count() <= 100);
                         assert_eq!(title.chars().count(), 45);
+                        requested.set(true);
                         Ok(json!({ "status": 200, "json": { "id": "500" } }))
                     }
                     "http.request" => Ok(json!({ "status": 204 })),
@@ -619,11 +622,18 @@ mod tests {
                 },
             )
             .unwrap();
+        assert!(
+            thread_requested.get(),
+            "a thread with the bounded title was requested"
+        );
+
         let files = (0..6)
             .map(|n| json!({ "id": n.to_string(), "size": 10 * 1024 * 1024 }))
             .collect::<Vec<_>>();
         let deleted = Rc::new(Cell::new(false));
         let cleaned = deleted.clone();
+        let multipart_sent = Rc::new(Cell::new(false));
+        let sent = multipart_sent.clone();
         runtime.dispatch("reply", &json!({
             "deliveryId": "12345678-0000-4000-8000-000000000001", "text": "Done", "status": "completed", "files": files,
             "reply": { "channel": "200", "source": "200", "message": "500", "deferred": true },
@@ -639,13 +649,173 @@ mod tests {
                     if let Some(multipart) = args.get("multipart") {
                         assert_eq!(multipart["files"].as_array().unwrap().len(), 5);
                         assert!(multipart["json"]["content"].as_str().unwrap().contains("1 more deliverable"));
+                        sent.set(true);
                     }
                     Ok(json!({ "status": 200, "json": { "id": "900" } }))
                 }
                 _ => unreachable!("{method}"),
             }
         }).unwrap();
+        assert!(
+            multipart_sent.get(),
+            "the bounded multipart upload was requested"
+        );
         assert!(deleted.get(), "completed deferred routing is cleaned up");
+    }
+
+    #[test]
+    fn discord_form_retains_a_saved_channel_beyond_the_choice_limit() {
+        let form = discord()
+            .dispatch(
+                "form",
+                &json!({
+                    "credential": true,
+                    "values": { "guildId": "100", "channelId": "201" },
+                }),
+                |method, args| {
+                    assert_eq!(method, "http.request");
+                    let path = args["url"].as_str().unwrap().split_once("/v10/").unwrap().1;
+                    let result = match path {
+                        "users/@me" => json!({ "bot": true, "id": "400", "username": "bot" }),
+                        "oauth2/applications/@me" => json!({ "id": "400" }),
+                        "users/@me/guilds" => json!([{ "id": "100", "name": "Acme" }]),
+                        "guilds/100" => json!({ "id": "100", "owner_id": "400" }),
+                        "guilds/100/members/400" => json!({}),
+                        "guilds/100/channels" => Value::Array(
+                            (1..=201)
+                                .map(|i| {
+                                    json!({
+                                        "id": i.to_string(),
+                                        "name": format!("room-{i}"),
+                                        "type": 0,
+                                        "position": i,
+                                    })
+                                })
+                                .collect(),
+                        ),
+                        _ => unreachable!("{path}"),
+                    };
+                    Ok(json!({ "status": 200, "json": result }))
+                },
+            )
+            .unwrap();
+        assert_eq!(form["errors"], json!({}));
+        assert_eq!(form["values"]["channelName"], "room-201");
+        let choices = form["options"]["channelId"].as_array().unwrap();
+        assert_eq!(choices.len(), 200);
+        assert_eq!(choices[199]["value"], "201");
+    }
+
+    #[test]
+    fn discord_progress_does_not_cache_failed_posts_or_edits() {
+        let runtime = discord();
+        let event = json!({
+            "reply": { "channel": "200" },
+            "conversation": "chat",
+            "deliveryId": "delivery",
+            "state": "working",
+            "step": "Thinking",
+        });
+
+        for previous in [Value::Null, json!({ "id": "900", "content": "Previous" })] {
+            let attempted = Rc::new(Cell::new(false));
+            let called = attempted.clone();
+            runtime
+                .dispatch("progress", &event, move |method, args| match method {
+                    "storage.get" => Ok(previous.clone()),
+                    "http.request" if args["url"].as_str().unwrap().ends_with("/typing") => {
+                        Ok(json!({ "status": 204 }))
+                    }
+                    "http.request" => {
+                        assert_eq!(
+                            args["method"],
+                            if previous.is_null() { "POST" } else { "PATCH" }
+                        );
+                        called.set(true);
+                        Ok(json!({ "status": 429, "json": { "retry_after": 5 } }))
+                    }
+                    _ => unreachable!("{method}"),
+                })
+                .unwrap();
+            assert!(attempted.get());
+        }
+    }
+
+    #[test]
+    fn discord_large_questions_keep_their_fields_within_the_storage_limit() {
+        let fields = (1..=7)
+            .map(|i| json!({ "id": i.to_string(), "title": "a".repeat(9100), "options": [] }))
+            .collect::<Vec<_>>();
+        let event = json!({
+            "question": { "id": "a".repeat(64), "fields": fields },
+            "conversation": "chat",
+            "deliveryId": "delivery",
+            "userId": "300",
+            "reply": { "channel": "200" },
+        });
+        let saved = Rc::new(RefCell::new(Value::Null));
+        let stored = saved.clone();
+        discord()
+            .dispatch("question", &event, move |method, args| match method {
+                "http.request" => Ok(json!({ "status": 200, "json": { "id": "900" } })),
+                "storage.set" => {
+                    *stored.borrow_mut() = args["value"].clone();
+                    Ok(Value::Null)
+                }
+                _ => unreachable!("{method}"),
+            })
+            .unwrap();
+        let pending = saved.borrow();
+        assert_eq!(pending["fields"], event["question"]["fields"]);
+        assert_eq!(pending["message"], "900");
+        assert!(pending.to_string().len() <= 65_536);
+    }
+
+    #[test]
+    fn discord_silent_reply_clears_only_its_own_questions() {
+        let runtime = discord();
+        let removed = Rc::new(RefCell::new(Vec::new()));
+        let deleted = removed.clone();
+        let result = runtime
+            .dispatch(
+                "reply",
+                &json!({
+                    "deliveryId": "mine",
+                    "text": " NO_REPLY ",
+                    "reply": { "channel": "200", "message": "500", "deferred": true },
+                }),
+                move |method, args| match method {
+                    "storage.get" => Ok(match args["key"].as_str().unwrap() {
+                        "thread:500" => json!("500"),
+                        "status:mine" => json!({ "content": "Old status without an id" }),
+                        "question:500:a" => json!({ "deliveryId": "mine" }),
+                        "question:500:b" => json!({ "deliveryId": "other" }),
+                        key => unreachable!("{key}"),
+                    }),
+                    "storage.list" => {
+                        assert_eq!(args["prefix"], "question:500:");
+                        Ok(json!(["question:500:a", "question:500:b"]))
+                    }
+                    "storage.delete" => {
+                        deleted
+                            .borrow_mut()
+                            .push(args["key"].as_str().unwrap().to_owned());
+                        Ok(Value::Null)
+                    }
+                    "http.request" => {
+                        assert_eq!(args["method"], "DELETE");
+                        assert!(args["url"].as_str().unwrap().contains("/reactions/"));
+                        Ok(json!({ "status": 204 }))
+                    }
+                    _ => unreachable!("{method}"),
+                },
+            )
+            .unwrap();
+        assert_eq!(result, json!({ "done": true }));
+        assert_eq!(
+            *removed.borrow(),
+            ["status:mine", "question:500:a", "thread:500"]
+        );
     }
 
     #[test]
@@ -700,9 +870,11 @@ mod tests {
             }
         };
         let ids = ["a".repeat(64), "b".repeat(64)];
+        let options = ["Yes", "Later", "Maybe", "Usually", "Always", "No"]
+            .map(|label| json!({ "label": label }));
         for (index, id) in ids.iter().enumerate() {
             runtime.dispatch("question", &json!({
-                "question": { "id": id, "fields": [{ "id": "0", "title": "Choose?", "options": [{ "label": "Yes" }] }] },
+                "question": { "id": id, "fields": [{ "id": "0", "title": "Choose?", "options": options }] },
                 "conversation": format!("chat{index}"), "userId": "300", "deliveryId": format!("delivery{index}"),
                 "reply": { "channel": "200", "message": "500", "threaded": false },
             }), bridge()).unwrap();
@@ -720,6 +892,17 @@ mod tests {
             "content": "No", "replyToId": "9002",
         }), bridge()).unwrap();
         let calls = calls.borrow();
+        let post = &calls
+            .iter()
+            .find(|(method, _)| method == "http.request")
+            .unwrap()
+            .1["json"];
+        let buttons = post["components"][0]["components"].as_array().unwrap();
+        let content = post["content"].as_str().unwrap();
+        assert_eq!(buttons.len(), 5);
+        assert!(content.contains("• No"));
+        assert!(content.contains("Open Cairn to select options without buttons"));
+
         let answers = calls
             .iter()
             .filter(|(method, _)| method == "conversations.answer")

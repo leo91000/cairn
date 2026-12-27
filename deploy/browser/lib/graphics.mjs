@@ -128,8 +128,6 @@ export async function requireGraphicsCard(context, timeoutMs = CHECK_TIMEOUT_MS)
   }
   finally {
     clearTimeout(timer)
-    // The browser is closed after a timeout, which ends the drawing test too.
-    sample.catch(() => {})
   }
 }
 

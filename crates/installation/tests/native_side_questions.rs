@@ -4,11 +4,12 @@
 //! settles silently, the turn completes as without them, and no side question enters the
 //! conversation's history (ADR-0093). No credential or external service is used. Run
 //! through the credential-isolated backend launcher, for example:
-//! `CODEX_NATIVE_BIN=… CLAUDE_NATIVE_BIN=… pnpm test:backend -p cairn-installation --test native_side_questions -- --ignored --test-threads 1`.
-use crate::codex_model;
-use crate::common;
-
-use codex_model::{codex_exec, codex_message, codex_model, codex_reply, sse};
+//! `CODEX_NATIVE_BIN=… CLAUDE_NATIVE_BIN=… pnpm test:backend -p cairn-installation --test cli_qualification native_side_questions:: -- --ignored --test-threads 1`.
+use crate::{
+    claude_model::{claude_reply, tool_results},
+    codex_model::{codex_exec, codex_message, codex_model, codex_reply},
+    common, turn_events,
+};
 
 use axum::{Router, body::Bytes, routing::post};
 use cairn_installation::{chat_process, claude_process, config::Config, skills::atomic_write};
@@ -22,12 +23,13 @@ use std::{
     time::Duration,
 };
 use tempfile::TempDir;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
 /// The main turn's request, which the model answers once the side questions settled.
 const MAIN_REQUEST: &str = "Do the main work.";
 const MAIN_REPLY: &str = "Main work finished.";
+const NEXT_REQUEST: &str = "Continue the main work.";
 const SIDE_REPLY: &str = "Side answer from the local model.";
 
 /// Markers in each side question, which tell the model what to do with it.
@@ -46,10 +48,25 @@ fn marker(latest_user_text: &str) -> Option<&'static str> {
         .find(|marker| latest_user_text.contains(marker))
 }
 
-/// Waits until the main turn may finish.
-async fn released(release: &AtomicBool) {
-    while !release.load(Ordering::SeqCst) {
-        tokio::time::sleep(Duration::from_millis(50)).await;
+#[derive(Default)]
+struct ModelGate {
+    held: Notify,
+    release: AtomicBool,
+}
+
+impl ModelGate {
+    fn sample(&self, latest_user_text: &str) -> Option<&'static str> {
+        let question = marker(latest_user_text);
+        if question == Some(HOLD) {
+            self.held.notify_one();
+        }
+        question
+    }
+
+    async fn released(&self) {
+        while !self.release.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 }
 
@@ -110,7 +127,7 @@ fn inbox() -> Vec<Value> {
 async fn drive(
     root: &Path,
     mut rx: mpsc::Receiver<Value>,
-    release: Arc<AtomicBool>,
+    gate: &ModelGate,
     timeout: Duration,
 ) -> Vec<Value> {
     let path = root.join("inbox/messages.json");
@@ -124,16 +141,12 @@ async fn drive(
                     .await
                     .unwrap();
             }
-            let settled = |id: &str| {
-                events.iter().any(|event| {
-                    event["sideQuestionId"] == id
-                        && matches!(
-                            event["type"].as_str(),
-                            Some("chat.side.answered" | "chat.side.failed")
-                        )
-                })
-            };
-            if settled(ANSWERED) && settled(TOOL_ID) && entries.len() == 3 {
+            if entries.len() == 3
+                && settled(&events, ANSWERED).is_some()
+                && settled(&events, TOOL_ID).is_some()
+            {
+                // Withdraw an in-flight sample, even if the other two finished first.
+                gate.held.notified().await;
                 entries.push(json!({
                     "id": format!("withdraw-side-question:{WITHDRAWN}"),
                     "sideQuestionId": WITHDRAWN,
@@ -144,13 +157,13 @@ async fn drive(
                     .unwrap();
                 // The adapter polls its inbox four times a second.
                 tokio::time::sleep(Duration::from_secs(2)).await;
-                release.store(true, Ordering::SeqCst);
+                gate.release.store(true, Ordering::SeqCst);
             }
         }
     })
     .await;
     // Never leave the scripted model holding the turn after a failure.
-    release.store(true, Ordering::SeqCst);
+    gate.release.store(true, Ordering::SeqCst);
     drained.unwrap_or_else(|_| panic!("native side questions timed out: {events:#?}"));
     events
 }
@@ -186,7 +199,7 @@ fn saved_sessions(directory: &Path) -> Vec<std::path::PathBuf> {
 }
 
 /// The engine saved the turn's session, without any side question.
-fn check_sessions(sessions: &[std::path::PathBuf]) {
+fn check_sessions(sessions: &[std::path::PathBuf], turns: &[&str]) {
     let transcripts = sessions
         .iter()
         .map(|path| std::fs::read_to_string(path).unwrap())
@@ -194,8 +207,8 @@ fn check_sessions(sessions: &[std::path::PathBuf]) {
     assert!(
         transcripts
             .iter()
-            .any(|transcript| transcript.contains(MAIN_REQUEST)),
-        "no saved session was found: {sessions:?}"
+            .any(|transcript| turns.iter().all(|turn| transcript.contains(*turn))),
+        "no saved session contains every turn: {sessions:?}"
     );
     for transcript in &transcripts {
         for marker in [SIDE_REPLY, TEXT, TOOL, HOLD] {
@@ -208,22 +221,21 @@ fn check_sessions(sessions: &[std::path::PathBuf]) {
 /// carry none of them.
 fn check_turn_context(
     requests: &[Value],
-    is_sample: impl Fn(&Value) -> bool,
+    sample_marker: impl Fn(&Value) -> Option<&'static str>,
     is_turn: impl Fn(&Value) -> bool,
 ) {
-    let first = requests
-        .iter()
-        .position(&is_sample)
-        .expect("no side question reached the model");
-    let later = requests[first..]
-        .iter()
-        .filter(|request| !is_sample(request) && is_turn(request))
-        .collect::<Vec<_>>();
-    assert!(
-        !later.is_empty(),
-        "the turn sent no request after the side questions"
-    );
-    for request in later {
+    let mut markers = std::collections::BTreeSet::new();
+    let mut continued = false;
+    for request in requests {
+        if let Some(marker) = sample_marker(request) {
+            markers.insert(marker);
+            continue;
+        }
+        if markers.is_empty() || !is_turn(request) {
+            continue;
+        }
+
+        continued = true;
         let context = request.to_string();
         for marker in [SIDE_REPLY, TEXT, TOOL, HOLD] {
             assert!(
@@ -232,14 +244,25 @@ fn check_turn_context(
             );
         }
     }
+
+    for expected in [TEXT, TOOL, HOLD] {
+        assert!(
+            markers.contains(expected),
+            "{expected} never reached the model: {markers:?}"
+        );
+    }
+    assert!(
+        continued,
+        "the turn sent no request after the side questions"
+    );
 }
 
 /// What both engines must show.
 fn check(events: &[Value], workspace: &Path, output: &Path) {
-    assert!(
-        events.iter().any(|event| event["type"] == "turn.completed"),
-        "{events:#?}"
-    );
+    let completed = events
+        .iter()
+        .position(|event| event["type"] == "turn.completed")
+        .unwrap_or_else(|| panic!("turn never completed: {events:#?}"));
     // Only side-question events carry a side question or its answer: none reaches the
     // conversation's items or the reply.
     let reply = std::fs::read_to_string(output).unwrap();
@@ -292,10 +315,6 @@ fn check(events: &[Value], workspace: &Path, output: &Path) {
             .any(|event| event["sideQuestionId"] == WITHDRAWN),
         "the withdrawn side question settled"
     );
-    let completed = events
-        .iter()
-        .position(|event| event["type"] == "turn.completed")
-        .unwrap();
     let closed = events
         .iter()
         .position(|event| event["type"] == "chat.side.closed")
@@ -322,6 +341,15 @@ fn codex_shell(command: &str) -> Value {
     ))
 }
 
+fn codex_thread(events: &[Value]) -> &str {
+    events
+        .iter()
+        .find(|event| event["type"] == "thread.started")
+        .and_then(|event| event["thread_id"].as_str())
+        .filter(|id| !id.is_empty())
+        .unwrap_or_else(|| panic!("missing Codex thread ID: {events:#?}"))
+}
+
 #[tokio::test]
 #[ignore = "requires a native Codex binary"]
 async fn native_codex_answers_side_questions_without_tools_or_history() {
@@ -336,9 +364,9 @@ async fn native_codex_answers_side_questions_without_tools_or_history() {
         write("main-write"),
         write("main-after"),
     );
-    let release = Arc::new(AtomicBool::new(false));
+    let gate = Arc::new(ModelGate::default());
     let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
-    let (recorded, holding) = (requests.clone(), release.clone());
+    let (recorded, holding) = (requests.clone(), gate.clone());
     let router = Router::new().route(
         "/v1/responses",
         post(move |body: Bytes| {
@@ -357,16 +385,16 @@ async fn native_codex_answers_side_questions_without_tools_or_history() {
             async move {
                 // The main turn runs a command, waits for the side questions, then runs
                 // another one: its next request is built after them.
-                let item = match marker(&latest) {
+                let item = match holding.sample(&latest) {
                     Some(TEXT) => codex_message(SIDE_REPLY),
                     Some(TOOL) => codex_shell(&side_write),
                     None if outputs == 0 => codex_shell(&main_write),
                     None if outputs == 1 => {
-                        released(&holding).await;
+                        holding.released().await;
                         codex_shell(&main_after)
                     }
                     _ => {
-                        released(&holding).await;
+                        holding.released().await;
                         codex_message(MAIN_REPLY)
                     }
                 };
@@ -374,9 +402,7 @@ async fn native_codex_answers_side_questions_without_tools_or_history() {
             }
         }),
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let (origin, _) = common::serve_locally(router).await;
 
     let home = root.path().join("codex");
     std::fs::create_dir(&home).unwrap();
@@ -384,7 +410,7 @@ async fn native_codex_answers_side_questions_without_tools_or_history() {
     std::fs::write(
         home.join("config.toml"),
         format!(
-            "model = \"{model}\"\nmodel_provider = \"local\"\n\n[model_providers.local]\nname = \"local\"\nbase_url = \"http://{address}/v1\"\nwire_api = \"responses\"\nenv_key = \"LOCAL_PROBE_KEY\"\n"
+            "model = \"{model}\"\nmodel_provider = \"local\"\n\n[model_providers.local]\nname = \"local\"\nbase_url = \"{origin}/v1\"\nwire_api = \"responses\"\nenv_key = \"LOCAL_PROBE_KEY\"\n"
         ),
     )
     .unwrap();
@@ -418,20 +444,16 @@ async fn native_codex_answers_side_questions_without_tools_or_history() {
     let task = tokio::spawn(async move {
         chat_process::run(&run_config, &run_home, first, tx, CancellationToken::new()).await
     });
-    let events = drive(root.path(), rx, release.clone(), Duration::from_secs(180)).await;
+    let events = drive(root.path(), rx, &gate, Duration::from_secs(180)).await;
     let result = task.await.unwrap().map_err(|error| error.message);
-    let session = events
-        .iter()
-        .find(|event| event["type"] == "thread.started")
-        .map_or(Value::Null, |event| event["thread_id"].clone());
+    let session = codex_thread(&events);
 
     // The next turn's context holds no side question.
     std::fs::write(root.path().join("inbox/messages.json"), "[]").unwrap();
     let next_start = requests.lock().unwrap().len();
-    let mut next = turn("next", "Continue.");
-    next["sessionId"] = session;
-    let (tx, mut rx) = mpsc::channel(256);
-    tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    let mut next = turn("next", NEXT_REQUEST);
+    next["sessionId"] = session.into();
+    let (tx, next_events) = turn_events();
     let next_result = tokio::time::timeout(
         Duration::from_secs(120),
         chat_process::run(&config, &home, next, tx, CancellationToken::new()),
@@ -441,11 +463,11 @@ async fn native_codex_answers_side_questions_without_tools_or_history() {
     .map_err(|error| error.message);
 
     let requests = requests.lock().unwrap().clone();
-    let is_sample =
-        |request: &Value| marker(&codex_user_texts(request).pop().unwrap_or_default()).is_some();
+    let sample_marker =
+        |request: &Value| marker(&codex_user_texts(request).pop().unwrap_or_default());
     let samples = requests[..next_start]
         .iter()
-        .filter(|request| is_sample(request))
+        .filter(|request| sample_marker(request).is_some())
         .collect::<Vec<_>>();
     let side_events = side_events(&events);
     let bodies = dumped(&requests);
@@ -464,23 +486,32 @@ async fn native_codex_answers_side_questions_without_tools_or_history() {
 
     result.unwrap();
     next_result.unwrap();
+    assert_eq!(codex_thread(&next_events.await.unwrap()), session);
     check(&events, &workspace, &root.path().join("main.md"));
     let tool = settled(&events, TOOL_ID).unwrap();
     assert_eq!(tool["type"], "chat.side.failed", "{tool}");
     // Each side question saw the running turn's request.
-    assert!(samples.len() >= 3, "{}", samples.len());
     for sample in &samples {
         assert!(sample["input"].to_string().contains(MAIN_REQUEST));
     }
-    check_turn_context(&requests[..next_start], is_sample, |_| true);
-    for request in &requests[next_start..] {
+    check_turn_context(&requests[..next_start], sample_marker, |_| true);
+    let next_requests = &requests[next_start..];
+    assert!(
+        next_requests.iter().any(|request| {
+            let users = codex_user_texts(request);
+            users.iter().any(|text| text.contains(MAIN_REQUEST))
+                && users.last().is_some_and(|text| text.contains(NEXT_REQUEST))
+        }),
+        "no continuation request carried the previous turn"
+    );
+    for request in next_requests {
         let context = request["input"].to_string();
-        for marker in [TEXT, TOOL, HOLD] {
+        for marker in [SIDE_REPLY, TEXT, TOOL, HOLD] {
             assert!(!context.contains(marker), "{marker} entered the history");
         }
     }
     // Codex's saved rollouts hold no side question either.
-    check_sessions(&saved_sessions(&home));
+    check_sessions(&saved_sessions(&home), &[MAIN_REQUEST, NEXT_REQUEST]);
 }
 
 /// The text of the latest user message of a Messages API request.
@@ -503,44 +534,6 @@ fn claude_bash(agent: &str, command: &str) -> Value {
     })
 }
 
-fn claude_reply(model: &Value, block: &Value, stop: &str) -> String {
-    let (start, delta) = if block["type"] == "tool_use" {
-        let mut start = block.clone();
-        start["input"] = json!({});
-        let delta =
-            json!({ "type": "input_json_delta", "partial_json": block["input"].to_string() });
-        (start, delta)
-    } else {
-        (
-            json!({ "type": "text", "text": "" }),
-            json!({ "type": "text_delta", "text": block["text"] }),
-        )
-    };
-    sse(&[
-        json!({
-            "type": "message_start",
-            "message": {
-                "id": format!("msg_{}", uuid::Uuid::new_v4().simple()),
-                "type": "message",
-                "role": "assistant",
-                "model": model,
-                "content": [],
-                "stop_reason": null,
-                "usage": { "input_tokens": 10, "output_tokens": 0 },
-            },
-        }),
-        json!({ "type": "content_block_start", "index": 0, "content_block": start }),
-        json!({ "type": "content_block_delta", "index": 0, "delta": delta }),
-        json!({ "type": "content_block_stop", "index": 0 }),
-        json!({
-            "type": "message_delta",
-            "delta": { "stop_reason": stop },
-            "usage": { "output_tokens": 8 },
-        }),
-        json!({ "type": "message_stop" }),
-    ])
-}
-
 #[tokio::test]
 #[ignore = "requires a native Claude Code binary"]
 async fn native_claude_answers_side_questions_without_tools_or_history() {
@@ -555,9 +548,9 @@ async fn native_claude_answers_side_questions_without_tools_or_history() {
         write("main-write"),
         write("main-after"),
     );
-    let release = Arc::new(AtomicBool::new(false));
+    let gate = Arc::new(ModelGate::default());
     let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
-    let (recorded, holding) = (requests.clone(), release.clone());
+    let (recorded, holding) = (requests.clone(), gate.clone());
     let router = Router::new()
         .route(
             "/v1/messages",
@@ -582,16 +575,8 @@ async fn native_claude_answers_side_questions_without_tools_or_history() {
                         return ([("content-type", "application/json")], reply.to_string());
                     }
                     let main = request["tools"].to_string().contains("\"Bash\"");
-                    let results = request["messages"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .flat_map(|message| {
-                            message["content"].as_array().cloned().unwrap_or_default()
-                        })
-                        .filter(|block| block["type"] == "tool_result")
-                        .count();
-                    let body = match marker(&claude_latest_user_text(&request)) {
+                    let results = tool_results(&request).count();
+                    let body = match holding.sample(&claude_latest_user_text(&request)) {
                         Some(TEXT) => claude_reply(
                             model,
                             &json!({ "type": "text", "text": SIDE_REPLY }),
@@ -605,11 +590,11 @@ async fn native_claude_answers_side_questions_without_tools_or_history() {
                             claude_reply(model, &claude_bash("main", &main_write), "tool_use")
                         }
                         None if main && results == 1 => {
-                            released(&holding).await;
+                            holding.released().await;
                             claude_reply(model, &claude_bash("after", &main_after), "tool_use")
                         }
                         Some(_) => {
-                            released(&holding).await;
+                            holding.released().await;
                             claude_reply(
                                 model,
                                 &json!({ "type": "text", "text": "Late." }),
@@ -617,7 +602,7 @@ async fn native_claude_answers_side_questions_without_tools_or_history() {
                             )
                         }
                         None if main => {
-                            released(&holding).await;
+                            holding.released().await;
                             claude_reply(
                                 model,
                                 &json!({ "type": "text", "text": MAIN_REPLY }),
@@ -639,16 +624,14 @@ async fn native_claude_answers_side_questions_without_tools_or_history() {
             "/v1/messages/count_tokens",
             post(|| async { axum::Json(json!({ "input_tokens": 10 })) }),
         );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let (origin, _) = common::serve_locally(router).await;
 
     let config = Config {
         claude_bin: launcher(
             root.path(),
             "claude",
             format!(
-                "#!/bin/sh\nexport ANTHROPIC_BASE_URL=http://{address} ANTHROPIC_API_KEY=sk-ant-local-test CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1\nexec '{binary}' \"$@\"\n"
+                "#!/bin/sh\nexport ANTHROPIC_BASE_URL={origin} ANTHROPIC_API_KEY=sk-ant-local-test CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1\nexec '{binary}' \"$@\"\n"
             ),
         ),
         ..common::config(root.path())
@@ -675,7 +658,7 @@ async fn native_claude_answers_side_questions_without_tools_or_history() {
     let task = tokio::spawn(async move {
         claude_process::run(&run_config, plan, tx, CancellationToken::new()).await
     });
-    let events = drive(root.path(), rx, release.clone(), Duration::from_secs(180)).await;
+    let events = drive(root.path(), rx, &gate, Duration::from_secs(180)).await;
     let result = task.await.unwrap().map_err(|error| error.message);
 
     // Claude Code's saved session holds no side question.
@@ -697,10 +680,16 @@ async fn native_claude_answers_side_questions_without_tools_or_history() {
 
     result.unwrap();
     check(&events, &workspace, &root.path().join("result.md"));
-    check_sessions(&sessions);
-    let is_sample = |request: &Value| marker(&claude_latest_user_text(request)).is_some();
+    check_sessions(&sessions, &[MAIN_REQUEST]);
+    let sample_marker = |request: &Value| {
+        if request["stream"] == true {
+            marker(&claude_latest_user_text(request))
+        } else {
+            None
+        }
+    };
     let is_turn = |request: &Value| {
         request["stream"] == true && request["tools"].to_string().contains("\"Bash\"")
     };
-    check_turn_context(&requests, is_sample, is_turn);
+    check_turn_context(&requests, sample_marker, is_turn);
 }

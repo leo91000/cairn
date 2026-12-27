@@ -39,6 +39,17 @@ async function collectFiles(rootDir) {
   const resolvedRoot = await realpath(rootDir)
   const files = []
 
+  async function recordFile(source, relative, info) {
+    const bytes = await readFile(source)
+    files.push({
+      path: relative,
+      source,
+      size: bytes.length,
+      mode: (info.mode & 0o111) ? '0555' : '0444',
+      sha256: createHash('sha256').update(bytes).digest('hex'),
+    })
+  }
+
   async function walk(currentDir, prefix) {
     const entries = await readdir(currentDir, { withFileTypes: true })
     entries.sort((a, b) => a.name.localeCompare(b.name))
@@ -54,19 +65,10 @@ async function collectFiles(rootDir) {
         if (!target || (target !== resolvedRoot && !target.startsWith(`${resolvedRoot}${path.sep}`)))
           throw new Error(`Browser bundle symlink escapes root: ${relative}`)
         const targetInfo = await stat(target)
-        if (targetInfo.isDirectory()) {
+        if (targetInfo.isDirectory())
           await walk(target, relative)
-        }
-        else if (targetInfo.isFile()) {
-          const bytes = await readFile(target)
-          files.push({
-            path: relative,
-            source: target,
-            size: bytes.length,
-            mode: (targetInfo.mode & 0o111) ? '0555' : '0444',
-            sha256: createHash('sha256').update(bytes).digest('hex'),
-          })
-        }
+        else if (targetInfo.isFile())
+          await recordFile(target, relative, targetInfo)
 
         continue
       }
@@ -78,16 +80,8 @@ async function collectFiles(rootDir) {
         continue
       }
 
-      if (!linkInfo.isFile())
-        continue
-      const bytes = await readFile(fullPath)
-      files.push({
-        path: relative,
-        source: fullPath,
-        size: bytes.length,
-        mode: (linkInfo.mode & 0o111) ? '0555' : '0444',
-        sha256: createHash('sha256').update(bytes).digest('hex'),
-      })
+      if (linkInfo.isFile())
+        await recordFile(fullPath, relative, linkInfo)
     }
   }
 

@@ -561,12 +561,7 @@ impl<'a> Inventory<'a> {
                 Err(error) => return Err(error),
             };
             self.mounts = None;
-            let path = descriptor(&task).join("ns/mnt");
-            match File::open(&path).inspect_err(log_scan_error("open", &path)) {
-                Ok(namespace) => retain_namespace(namespace, self.known, &mut self.held)?,
-                Err(error) if vanished(&error) => {}
-                Err(error) => return Err(error),
-            }
+            self.open_namespace(&descriptor(&task).join("ns/mnt"))?;
             for (path, filesystem_reference) in descriptors {
                 self.consume(&path, filesystem_reference)?;
             }
@@ -589,6 +584,14 @@ impl<'a> Inventory<'a> {
         Ok(())
     }
 
+    fn open_namespace(&mut self, path: &Path) -> io::Result<()> {
+        match File::open(path).inspect_err(log_scan_error("open", path)) {
+            Ok(namespace) => retain_namespace(namespace, self.known, &mut self.held),
+            Err(error) if vanished(&error) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
     fn consume(&mut self, path: &Path, filesystem_reference: bool) -> io::Result<()> {
         let target = match fs::read_link(path).inspect_err(log_scan_error("readlink", path)) {
             Ok(target) => target,
@@ -596,15 +599,10 @@ impl<'a> Inventory<'a> {
             Err(error) => return Err(error),
         };
         if target.as_os_str().as_encoded_bytes().starts_with(b"mnt:[") {
-            match File::open(path).inspect_err(log_scan_error("open", path)) {
-                Ok(namespace) => retain_namespace(namespace, self.known, &mut self.held)?,
-                Err(error) if vanished(&error) => {}
-                Err(error) => return Err(error),
-            }
-            return Ok(());
+            return self.open_namespace(path);
         }
         let source = self.source;
-        if self.controller && !filesystem_reference || source.project == Some(0) {
+        if self.controller && !filesystem_reference {
             return Ok(());
         }
         let metadata = match fs::metadata(path).inspect_err(log_scan_error("stat", path)) {
@@ -1133,8 +1131,10 @@ mod tests {
             directory: directory(&path).unwrap(),
             device: "8:1".into(),
             filesystem_root: "/workload".into(),
-            project: Some(1),
+            project: None,
         };
+        source.revalidate().unwrap();
+
         fs::rename(&path, root.path().join("old")).unwrap();
         fs::create_dir(&path).unwrap();
         assert!(source.revalidate().is_err());

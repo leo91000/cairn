@@ -361,7 +361,6 @@ class HistoryCache(
         /** A saved conversation holds its own history only, so many fit the byte budget. */
         private const val MAX_COUNT = 60
 
-        /** Marks a cache whose run logs are all named apart. */
         fun encrypted(context: Context): HistoryCache {
             val cipher = DeviceCipher("cairn.history.v1")
             return HistoryCache(

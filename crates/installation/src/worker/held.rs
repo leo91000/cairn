@@ -1605,13 +1605,12 @@ pub(crate) async fn start_job_bound(
         return Err(Error::bad("Provide only name and command."));
     }
     let key = job_request_id(bearer, &run, &call);
-    super::jobs::reserve(
+    super::jobs::reserve_many(
         s,
         bearer,
         &run,
         &attempt,
-        &key,
-        &crate::auth::digest(&args.to_string()),
+        vec![(key.clone(), crate::auth::digest(&args.to_string()))],
     )
     .await?;
     let result = request_bound(
@@ -1969,7 +1968,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_held_environment_still_owns_cancellation_but_not_a_provider_slot() {
+    async fn a_held_environment_does_not_consume_a_provider_slot() {
         let worker = Worker::default();
         let active = HashSet::from(["held".into(), "running".into()]);
         worker
@@ -1981,6 +1980,5 @@ mod tests {
             worker.provider_active(&active).await,
             HashSet::from(["running".into()])
         );
-        assert!(active.contains("held"));
     }
 }

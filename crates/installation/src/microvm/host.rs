@@ -191,7 +191,7 @@ pub(super) async fn call<T: DeserializeOwned>(socket: &Path, request: &GuestRequ
 }
 
 pub(super) async fn status(socket: &Path) -> Result<GuestStatus> {
-    let value: Value = call(socket, &GuestRequest::Status).await?;
+    let value = guest_request(socket, &GuestRequest::Status).await?;
     let status: GuestStatus = serde_json::from_value(value).map_err(|_| {
         Error::bad_gateway("Unsupported guest status; deploy all components at the same version.")
     })?;

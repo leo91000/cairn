@@ -39,31 +39,14 @@ impl Drop for IdentityCheck {
 
 #[tokio::test]
 async fn session_expiry_is_not_delayed_by_a_database_revocation_check() {
-    use axum::{body::Body, routing::get};
+    use super::session_stream_tests::{stream_routes, with_frozen_time};
     use common::{RelayedInstallation, login};
     use reqwest::StatusCode;
     use sqlx_core::query::query;
     use sqlx_core::query_as::query_as;
-    use tokio::time::{Instant, advance, pause, resume};
+    use tokio::time::advance;
 
-    let (chunks, _) = tokio::sync::broadcast::channel::<&'static str>(4);
-    let subscription = chunks.clone();
-    let routes = axum::Router::new().route(
-        "/api/fixture/session/stream",
-        get(move || {
-            let receiver = subscription.subscribe();
-            async move {
-                let body = futures_util::stream::unfold(receiver, |mut receiver| async move {
-                    receiver
-                        .recv()
-                        .await
-                        .ok()
-                        .map(|chunk| (Ok::<_, std::io::Error>(chunk), receiver))
-                });
-                Body::from_stream(body)
-            }
-        }),
-    );
+    let (routes, chunks) = stream_routes();
     let tunnel_setup_started = Instant::now();
     let relay = RelayedInstallation::with_pool_size(routes, 1).await;
 
@@ -91,16 +74,7 @@ async fn session_expiry_is_not_delayed_by_a_database_revocation_check() {
         .fetch_one(&relay.app.pool)
         .await
         .unwrap();
-    let tunnel = relay
-        .app
-        .relay
-        .connections
-        .lock()
-        .unwrap()
-        .values()
-        .next()
-        .unwrap()
-        .clone();
+    let tunnel = relay.current_tunnel();
     let (stream_id, mut revoked) = {
         let access = tunnel.access.lock().unwrap();
         let (id, registered) = access
@@ -140,26 +114,9 @@ async fn session_expiry_is_not_delayed_by_a_database_revocation_check() {
         waiting.map(|(started,)| started)
     };
 
-    pause();
-    // Paused Tokio time normally jumps forward whenever no task is runnable.
-    // Keep it fixed while the real HTTP and Postgres sockets make progress.
-    let clock_guard = tokio::spawn(async {
-        loop {
-            tokio::task::yield_now().await;
-        }
-    });
-    let started = Instant::now();
-
-    // This is an infrastructure watchdog, using the original 31-second bound.
-    // Security assertions below use only explicitly advanced Tokio time.
-    let (finished, cancellation) = std::sync::mpsc::channel();
-    let (expired, watchdog) = tokio::sync::oneshot::channel();
-    let watchdog_thread = std::thread::spawn(move || {
-        if cancellation.recv_timeout(Duration::from_secs(31)).is_err() {
-            let _ = expired.send(());
-        }
-    });
-    let assertions = async {
+    // The watchdog bounds real I/O. Assertions use only explicitly advanced Tokio time.
+    with_frozen_time(Duration::from_secs(31), async {
+        let started = Instant::now();
         // The first check cannot precede tunnel setup plus 30 seconds. Use an
         // earlier bound and subtract setup time, including any host suspension.
         let before_check = tunnel_setup_started + Duration::from_secs(28);
@@ -252,18 +209,8 @@ async fn session_expiry_is_not_delayed_by_a_database_revocation_check() {
             Some(&pending_check.1)
         );
         assert_eq!(Instant::now(), observed);
-    };
-    tokio::select! {
-        biased;
-
-        _ = watchdog => panic!("real HTTP/Postgres I/O stalled while Tokio time was frozen"),
-        () = assertions => {},
-    }
-    finished.send(()).unwrap();
-    watchdog_thread.join().unwrap();
-    clock_guard.abort();
-    let _ = clock_guard.await;
-    resume();
+    })
+    .await;
 
     blocked.rollback().await.unwrap();
     drop(stream);

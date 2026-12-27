@@ -16,9 +16,31 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
+use tempfile::TempDir;
 use tokio::task::JoinHandle;
 
 pub const USER_TOKEN: &str = "gho_fixture_device_token_1234567890";
+
+pub struct Fixture {
+    pub root: TempDir,
+    pub s: Arc<Service>,
+    pub github: Github,
+}
+
+pub async fn fixture() -> Fixture {
+    let root = TempDir::new().unwrap();
+    super::managed_codex_home(&root.path().join("home"));
+    let github = Github::start(root.path()).await;
+    let s = Service::new(cairn_installation::config::Config {
+        runner_url: "http://runner:4311".into(),
+        ..super::config(root.path())
+    })
+    .await
+    .unwrap();
+    github.attach(&s);
+    super::relay_fixture::claimed(&s).await.unwrap();
+    Fixture { root, s, github }
+}
 
 pub struct Github {
     pub origin: String,
@@ -49,14 +71,7 @@ impl Github {
     /// Routes a service's plugin HTTP here and runs its workers from the built binary.
     pub fn attach(&self, s: &Service) {
         s.plugins.route_http_to(Some(self.origin.clone()));
-        s.plugins.use_worker(
-            option_env!("CARGO_BIN_EXE_cairn")
-                .map(PathBuf::from)
-                .or_else(|| std::env::var_os("CAIRN_TEST_CODE_WORKER").map(PathBuf::from))
-                .unwrap_or_else(|| {
-                    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/cairn")
-                }),
-        );
+        s.plugins.use_worker(super::plugin_worker());
     }
 
     pub fn calls(&self) -> Vec<Value> {
@@ -382,43 +397,50 @@ async fn answer(root: &Path, calls: &Mutex<Vec<Value>>, request: Request<Body>) 
         }));
         pull
     };
-    if path == "graphql" && text(&body, "query").contains("CairnMyPullRequests") {
-        let variables = &body["variables"];
-        let nodes = state["myPulls"].as_array().unwrap();
-        let start = variables["after"]
+    let pull_cursor = || {
+        body["variables"]["after"]
             .as_str()
-            .map_or(0, |cursor| cursor.parse::<usize>().unwrap());
-        if state["myPullDeferCursor"].as_u64() == Some(start as u64) {
-            return json_response(StatusCode::SERVICE_UNAVAILABLE, &json!({}));
-        }
-        let page_size = variables["first"].as_u64().unwrap() as usize;
-        let end = (start + page_size).min(nodes.len());
-        let mut errors = Vec::new();
+            .map_or(0, |cursor| cursor.parse::<usize>().unwrap())
+    };
+    let pull_page = |nodes: &[Value], start: usize, parent: &str, errors: &mut Vec<Value>| {
+        let first = body["variables"]["first"].as_u64().unwrap() as usize;
+        let end = (start + first).min(nodes.len());
         let page: Vec<_> = nodes[start..end]
             .iter()
             .enumerate()
             .map(|(index, node)| {
-                withhold(
-                    node.clone(),
-                    vec![
-                        json!("viewer"),
-                        json!("pullRequests"),
-                        json!("nodes"),
-                        json!(index),
-                    ],
-                    &mut errors,
-                )
+                let path = vec![
+                    json!(parent),
+                    json!("pullRequests"),
+                    json!("nodes"),
+                    json!(index),
+                ];
+                withhold(node.clone(), path, errors)
             })
             .collect();
+        json!({
+            "nodes": page,
+            "pageInfo": { "hasNextPage": end < nodes.len(), "endCursor": end.to_string() },
+        })
+    };
+
+    if path == "graphql" && text(&body, "query").contains("CairnMyPullRequests") {
+        let nodes = state["myPulls"].as_array().unwrap();
+        let start = pull_cursor();
+        if state["myPullDeferCursor"].as_u64() == Some(start as u64) {
+            return json_response(StatusCode::SERVICE_UNAVAILABLE, &json!({}));
+        }
+        let mut errors = Vec::new();
+        let page = pull_page(nodes, start, "viewer", &mut errors);
         return json_response(
             StatusCode::OK,
-            &json!({"data": {"viewer": {
-                "login": state["user"]["login"],
-                "pullRequests": {
-                    "nodes": page,
-                    "pageInfo": { "hasNextPage": end < nodes.len(), "endCursor": end.to_string() },
-                },
-            }}, "errors": errors }),
+            &json!({
+                "data": { "viewer": {
+                    "login": state["user"]["login"],
+                    "pullRequests": page,
+                } },
+                "errors": errors,
+            }),
         );
     }
     // Pull request reads answer from `pulls` ("owner/name#number": successive answers)
@@ -462,29 +484,9 @@ async fn answer(root: &Path, calls: &Mutex<Vec<Value>>, request: Request<Body>) 
         } else {
             let key = format!("{repository}:{}", variables["base"].as_str().unwrap_or("*"));
             answer(&state["openPulls"][key]).map(|nodes| {
-                let nodes = nodes.as_array().cloned().unwrap_or_default();
-                let start: usize = variables["after"]
-                    .as_str()
-                    .map_or(0, |cursor| cursor.parse().unwrap());
-                let first = variables["first"].as_u64().unwrap() as usize;
-                let end = (start + first).min(nodes.len());
-                let page: Vec<Value> = nodes[start..end]
-                    .iter()
-                    .enumerate()
-                    .map(|(index, node)| {
-                        let path = vec![
-                            json!("repository"),
-                            json!("pullRequests"),
-                            json!("nodes"),
-                            json!(index),
-                        ];
-                        withhold(node.clone(), path, &mut errors)
-                    })
-                    .collect();
-                json!({ "repository": { "nameWithOwner": repository, "pullRequests": {
-                    "pageInfo": { "hasNextPage": end < nodes.len(), "endCursor": end.to_string() },
-                    "nodes": page,
-                } } })
+                let nodes = nodes.as_array().map(Vec::as_slice).unwrap_or_default();
+                let page = pull_page(nodes, pull_cursor(), "repository", &mut errors);
+                json!({ "repository": { "nameWithOwner": repository, "pullRequests": page } })
             })
         };
         return match data {
@@ -523,29 +525,15 @@ async fn answer(root: &Path, calls: &Mutex<Vec<Value>>, request: Request<Body>) 
         );
     }
     if path.contains("/rules/branches/") {
-        let page = uri
-            .query()
-            .and_then(|query| {
-                query
-                    .split('&')
-                    .find_map(|pair| pair.strip_prefix("page="))
-                    .map(str::to_owned)
-            })
-            .unwrap_or_else(|| "1".into());
         let earlier = calls
             .lock()
             .unwrap()
             .iter()
             .filter(|call| text(call, "path").contains("/rules/branches/"))
             .count();
-        let rules = state["rulePages"]
-            .get(&page)
-            .cloned()
-            .or_else(|| {
-                (earlier > 1)
-                    .then(|| state["rulesAfter"].clone())
-                    .filter(|v| !v.is_null())
-            })
+        let rules = (earlier > 1)
+            .then(|| state["rulesAfter"].clone())
+            .filter(|v| !v.is_null())
             .or_else(|| state.get("rules").cloned())
             .unwrap_or_else(|| json!([]));
         return json_response(StatusCode::OK, &rules);

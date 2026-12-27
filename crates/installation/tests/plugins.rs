@@ -1,11 +1,6 @@
 use cairn_contracts::EventKind;
 use common::run_fixture::*;
-#[allow(unused_imports)]
-use common::{PluginServiceFixture as _, PluginStoreFixture as _};
-
-use common::AgentFixture;
-use common::ChatRunFixture;
-use common::ProjectFixture;
+use common::{AgentFixture, PluginStoreFixture as _, ProjectFixture};
 
 use crate::common;
 
@@ -248,6 +243,10 @@ fn context(connection: &Connection, event: &Value) -> capabilities::Context {
 
 async fn session(s: &Service, plugin: &str) -> Session {
     let package = registry::active(s, plugin).await.unwrap();
+    package_session(s, &package).await
+}
+
+async fn package_session(s: &Service, package: &registry::Package) -> Session {
     s.plugins
         .host
         .start(&worker(), &package.manifest, &package.source)
@@ -329,7 +328,7 @@ async fn record(
             return StatusCode::from_u16(status as u16).unwrap().into_response();
         }
         // Like Discord, a thread started from a message reuses the message's ID.
-        let id = source.rsplit('/').next().unwrap_or("700");
+        let id = source.rsplit('/').next().unwrap();
         return Json(json!({ "id": id })).into_response();
     }
     if path.starts_with("/attachments/") {
@@ -348,10 +347,8 @@ async fn record(
 async fn mock(s: &Service) -> (Arc<Mock>, tokio::task::JoinHandle<()>) {
     let mock = Arc::new(Mock::default());
     let app = Router::new().fallback(record).with_state(mock.clone());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    s.plugins
-        .route_http_to(Some(format!("http://{}", listener.local_addr().unwrap())));
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (origin, server) = common::serve_locally(app).await;
+    s.plugins.route_http_to(Some(origin));
     (mock, server)
 }
 
@@ -610,12 +607,7 @@ async fn handler_presentations_preserve_rejection_and_host_refusal_policies() {
             .unwrap_err();
         assert_eq!((error.status, error.message.as_str()), handler_error);
 
-        let mut session = s
-            .plugins
-            .host
-            .start(&worker(), &package.manifest, &package.source)
-            .await
-            .unwrap();
+        let mut session = package_session(&s, &package).await;
         let error = socket::deliver(
             &s,
             &connection,
@@ -713,19 +705,8 @@ async fn discord_script_runs_a_conversation_in_a_thread_end_to_end() {
     assert_eq!(stored[0].media_type, "image/png");
 
     // While the agent works: typing, a status message with Stop, then the question.
-    s.chat_tick(&std::collections::HashSet::new())
-        .await
-        .unwrap();
-    let run_id = text(&s.conversation_boundary(&chat).await.unwrap(), "id").to_owned();
-    s.store
-        .event(
-            &run_id,
-            &EventKind::ChatUser,
-            "",
-            Some(json!({ "messageId": delivery["id"] })),
-        )
-        .await
-        .unwrap();
+    let boundary = start_delivery_turn(&s, &delivery).await;
+    let run_id = text(&boundary, "id").to_owned();
     s.store
         .event(&run_id, &EventKind::ItemStarted, "", Some(json!({ "item": { "type": "command_execution", "command": "pnpm   test --filter deploy" } })))
         .await
@@ -812,19 +793,7 @@ async fn discord_script_runs_a_conversation_in_a_thread_end_to_end() {
         .await
         .unwrap();
     let answer = format!("{}{}", "é".repeat(1900), "done");
-    s.store
-        .event(
-            &run_id,
-            &EventKind::ItemCompleted,
-            &answer,
-            Some(json!({ "item": { "type": "agent_message", "text": answer } })),
-        )
-        .await
-        .unwrap();
-    s.store
-        .event(&run_id, &EventKind::TurnCompleted, "", None)
-        .await
-        .unwrap();
+    complete_turn(&s, &run_id, &answer).await;
     mock.statuses.lock().await.push(429);
     due(&s).await;
     runtime::pump(&s, &connection, &mut session).await.unwrap();
@@ -848,6 +817,9 @@ async fn discord_script_runs_a_conversation_in_a_thread_end_to_end() {
 
     let posts = mock.posts("/api/v10/channels/500/messages").await;
     let replies = &posts[posts.len() - 3..];
+    assert!(!text(&replies[0], "nonce").is_empty());
+    assert_eq!(replies[0]["enforce_nonce"], true);
+    assert_eq!(replies[1]["enforce_nonce"], true);
     assert_eq!(
         replies[0]["nonce"], replies[1]["nonce"],
         "the retry reuses its nonce"
@@ -938,8 +910,7 @@ async fn discord_script_runs_a_conversation_in_a_thread_end_to_end() {
     server.abort();
 }
 
-/// Completes the agent's turn for a delivery with `answer`, as the worker would.
-async fn finish_turn(s: &Service, delivery: &Value, answer: &str) {
+async fn start_delivery_turn(s: &Service, delivery: &Value) -> Value {
     s.chat_tick(&std::collections::HashSet::new())
         .await
         .unwrap();
@@ -947,19 +918,22 @@ async fn finish_turn(s: &Service, delivery: &Value, answer: &str) {
         .conversation_boundary(text(delivery, "chatId"))
         .await
         .unwrap();
-    let run_id = text(&chat, "id").to_owned();
     s.store
         .event(
-            &run_id,
+            text(&chat, "id"),
             &EventKind::ChatUser,
             "",
             Some(json!({ "messageId": delivery["id"] })),
         )
         .await
         .unwrap();
+    chat
+}
+
+async fn complete_turn(s: &Service, run_id: &str, answer: &str) {
     s.store
         .event(
-            &run_id,
+            run_id,
             &EventKind::ItemCompleted,
             answer,
             Some(json!({ "item": { "type": "agent_message", "text": answer } })),
@@ -967,9 +941,15 @@ async fn finish_turn(s: &Service, delivery: &Value, answer: &str) {
         .await
         .unwrap();
     s.store
-        .event(&run_id, &EventKind::TurnCompleted, "", None)
+        .event(run_id, &EventKind::TurnCompleted, "", None)
         .await
         .unwrap();
+}
+
+/// Completes the agent's turn for a delivery with `answer`, as the worker would.
+async fn finish_turn(s: &Service, delivery: &Value, answer: &str) {
+    let chat = start_delivery_turn(s, delivery).await;
+    complete_turn(s, text(&chat, "id"), answer).await;
 }
 
 #[tokio::test]
@@ -1168,9 +1148,15 @@ async fn public_support_channels_accept_any_agent_and_stay_quiet_when_nothing_is
     )
     .await
     .unwrap();
-    accept(&s, &connection, chatter("605", "303", "hello?"))
-        .await
-        .unwrap();
+    assert!(
+        accept(&s, &connection, chatter("605", "303", "hello?"))
+            .await
+            .unwrap()
+    );
+    runtime::pump(&s, &connection, &mut session).await.unwrap();
+    let deliveries = common::plugin_deliveries(&s.store).await.unwrap();
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0]["reply"]["message"], "605");
     session.stop().await;
     server.abort();
 }
@@ -1324,18 +1310,10 @@ async fn access_requests_wait_for_approval_without_storing_content() {
 async fn rate_limits_and_changed_agent_access_stop_admission() {
     let (root, s, connection) = fixture().await;
     s.plugins.fix_rate_limit_time(now());
-    let event = |id: &str| {
-        json!({
-            "name": "message",
-            "revision": connection.revision,
-            "authorId": "300",
-            "payload": { "id": id, "author": { "id": "300", "name": "Sarah" } },
-        })
-    };
     for id in ["500", "501"] {
         work::submit(
             &s,
-            &context(&connection, &event(id)),
+            &context(&connection, &plugin_message(&connection, id)),
             &json!({ "text": "hello" }),
         )
         .await
@@ -1344,7 +1322,7 @@ async fn rate_limits_and_changed_agent_access_stop_admission() {
     assert_eq!(
         work::submit(
             &s,
-            &context(&connection, &event("502")),
+            &context(&connection, &plugin_message(&connection, "502")),
             &json!({ "text": "too many" })
         )
         .await
@@ -1353,7 +1331,7 @@ async fn rate_limits_and_changed_agent_access_stop_admission() {
         429
     );
     // Scripts can't act for someone else or outside a message.
-    let mut stranger = event("503");
+    let mut stranger = plugin_message(&connection, "503");
     stranger["authorId"] = json!("999");
     assert_eq!(
         work::submit(
@@ -1366,7 +1344,7 @@ async fn rate_limits_and_changed_agent_access_stop_admission() {
         .status,
         403
     );
-    let mut timer = event("504");
+    let mut timer = plugin_message(&connection, "504");
     timer["name"] = json!("timer");
     assert_eq!(
         work::submit(&s, &context(&connection, &timer), &json!({ "text": "x" }))
@@ -1468,6 +1446,25 @@ fn plugin_message(connection: &Connection, external_id: &str) -> Value {
     })
 }
 
+async fn owner_post(s: &Arc<Service>, path: &str, body: Value) {
+    let app = cairn_installation::http::router(s.clone()).await.unwrap();
+    let request = common::request("POST", path)
+        .extension(cairn_installation::auth::InstallationIdentity::trusted(
+            cairn_installation::auth::InstallationRole::Owner,
+            "fixture-owner",
+        ))
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let response = common::send(&app, request).await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        common::read_json(response).await
+    );
+}
+
 async fn stop_plugin_turn_for_wait(
     s: &Arc<Service>,
     connection: &Connection,
@@ -1524,22 +1521,12 @@ async fn stop_plugin_turn_for_wait(
     });
     s.store.save_conversation_boundary(chat).await.unwrap();
 
-    let app = cairn_installation::http::router(s.clone()).await.unwrap();
-    let request = common::request("POST", &format!("/api/chats/{chat_id}/wait/resume"))
-        .extension(cairn_installation::auth::InstallationIdentity::trusted(
-            cairn_installation::auth::InstallationRole::Owner,
-            "fixture-owner",
-        ))
-        .header("content-type", "application/json")
-        .body(Body::from(json!({ "wakeupId": wakeup }).to_string()))
-        .unwrap();
-    let response = common::send(&app, request).await;
-    assert_eq!(
-        response.status(),
-        StatusCode::OK,
-        "{}",
-        common::read_json(response).await
-    );
+    owner_post(
+        s,
+        &format!("/api/chats/{chat_id}/wait/resume"),
+        json!({ "wakeupId": wakeup }),
+    )
+    .await;
     (chat_id.to_owned(), run_id, wakeup)
 }
 
@@ -1549,21 +1536,7 @@ async fn a_plugin_delivery_waits_for_the_explicitly_resumed_wakeup() {
     let (_, run_id, wakeup) = stop_plugin_turn_for_wait(&s, &connection).await;
     let delivery = common::plugin_deliveries(&s.store).await.unwrap().remove(0);
     // The provider flushed its reply after the durable stop was accepted.
-    s.store
-        .event(
-            &run_id,
-            &EventKind::ItemCompleted,
-            "The stopped turn's reply",
-            Some(
-                json!({ "item": { "type": "agent_message", "text": "The stopped turn's reply" } }),
-            ),
-        )
-        .await
-        .unwrap();
-    s.store
-        .event(&run_id, &EventKind::TurnCompleted, "", None)
-        .await
-        .unwrap();
+    complete_turn(&s, &run_id, "The stopped turn's reply").await;
     assert!(
         common::plugin_reply(&s, &connection, &delivery)
             .await
@@ -1606,19 +1579,7 @@ async fn a_plugin_delivery_waits_for_the_explicitly_resumed_wakeup() {
     assert_eq!(pending[0]["id"], question);
     s.question_complete(&run_id).await.unwrap();
 
-    s.store
-        .event(
-            &run_id,
-            &EventKind::ItemCompleted,
-            "The job passed",
-            Some(json!({ "item": { "type": "agent_message", "text": "The job passed" } })),
-        )
-        .await
-        .unwrap();
-    s.store
-        .event(&run_id, &EventKind::TurnCompleted, "", None)
-        .await
-        .unwrap();
+    complete_turn(&s, &run_id, "The job passed").await;
     let reply = common::plugin_reply(&s, &connection, &delivery)
         .await
         .unwrap()
@@ -1673,22 +1634,7 @@ async fn cancelling_a_queued_wait_resume_keeps_later_replies_out_of_the_plugin_d
         wakeup
     );
 
-    let app = cairn_installation::http::router(s.clone()).await.unwrap();
-    let stop = common::request("POST", &format!("/api/chats/{chat_id}/stop"))
-        .extension(cairn_installation::auth::InstallationIdentity::trusted(
-            cairn_installation::auth::InstallationRole::Owner,
-            "fixture-owner",
-        ))
-        .header("content-type", "application/json")
-        .body(Body::from("{}"))
-        .unwrap();
-    let response = common::send(&app, stop).await;
-    assert_eq!(
-        response.status(),
-        StatusCode::OK,
-        "{}",
-        common::read_json(response).await
-    );
+    owner_post(&s, &format!("/api/chats/{chat_id}/stop"), json!({})).await;
     s.worker.tick(&s).await.unwrap();
     assert_eq!(s.store.run(&run_id).await.unwrap()["status"], "cancelled");
 
@@ -1734,13 +1680,16 @@ async fn cancelling_a_queued_wait_resume_keeps_later_replies_out_of_the_plugin_d
         .await
         .unwrap();
 
-    let reply = common::plugin_reply(&s, &connection, &delivery)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(reply.status, "cancelled");
-    assert!(!reply.text.contains("Private later reply"), "{reply:?}");
-    assert!(reply.files.is_empty(), "{reply:?}");
+    let assert_cancelled_reply = async || {
+        let reply = common::plugin_reply(&s, &connection, &delivery)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply.status, "cancelled");
+        assert!(!reply.text.contains("Private later reply"), "{reply:?}");
+        assert!(reply.files.is_empty(), "{reply:?}");
+    };
+    assert_cancelled_reply().await;
 
     // The following turn still bounds the reply search if the stop event is absent.
     let stopped_run = run_id.clone();
@@ -1754,23 +1703,18 @@ async fn cancelling_a_queued_wait_resume_keeps_later_replies_out_of_the_plugin_d
         assert_eq!(changed, 1);
         Ok(())
     }).await.unwrap();
-    let reply = common::plugin_reply(&s, &connection, &delivery)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(reply.status, "cancelled");
-    assert!(!reply.text.contains("Private later reply"), "{reply:?}");
-    assert!(reply.files.is_empty(), "{reply:?}");
+    assert_cancelled_reply().await;
 }
 
-#[tokio::test]
-async fn a_queued_plugin_delivery_survives_replacing_the_stopped_turns_wait() {
-    let (_root, s, connection) = fixture().await;
-    let (chat_id, run_id, _) = stop_plugin_turn_for_wait(&s, &connection).await;
-    let event = plugin_message(&connection, "501");
+async fn submit_logs_followup(
+    s: &Service,
+    connection: &Connection,
+    chat_id: &str,
+) -> (String, Value) {
+    let event = plugin_message(connection, "501");
     let receipt = work::submit(
-        &s,
-        &context(&connection, &event),
+        s,
+        &context(connection, &event),
         &json!({ "text": "Also check the logs" }),
     )
     .await
@@ -1783,6 +1727,14 @@ async fn a_queued_plugin_delivery_survives_replacing_the_stopped_turns_wait() {
         .into_iter()
         .find(|delivery| delivery["id"] == message)
         .unwrap();
+    (message.to_owned(), delivery)
+}
+
+#[tokio::test]
+async fn a_queued_plugin_delivery_survives_replacing_the_stopped_turns_wait() {
+    let (_root, s, connection) = fixture().await;
+    let (chat_id, run_id, _) = stop_plugin_turn_for_wait(&s, &connection).await;
+    let (message, delivery) = submit_logs_followup(&s, &connection, &chat_id).await;
     let detail = s.chat_detail(&chat_id).await.unwrap();
     assert!(detail["wakeup"].is_null());
     assert_eq!(detail["execution"]["status"], "cancelled");
@@ -1814,20 +1766,8 @@ async fn a_queued_plugin_delivery_survives_replacing_the_stopped_turns_wait() {
         .unwrap();
     let next = s.store.run(&run_id).await.unwrap();
     assert_eq!(next["chatExecution"]["messageId"], message);
-    s.chat_acknowledge(&run_id, message).await.unwrap();
-    s.store
-        .event(
-            &run_id,
-            &EventKind::ItemCompleted,
-            "The logs are clean",
-            Some(json!({ "item": { "type": "agent_message", "text": "The logs are clean" } })),
-        )
-        .await
-        .unwrap();
-    s.store
-        .event(&run_id, &EventKind::TurnCompleted, "", None)
-        .await
-        .unwrap();
+    s.chat_acknowledge(&run_id, &message).await.unwrap();
+    complete_turn(&s, &run_id, "The logs are clean").await;
     let reply = common::plugin_reply(&s, &connection, &delivery)
         .await
         .unwrap()
@@ -1868,33 +1808,9 @@ async fn stopping_a_dispatched_wait_keeps_a_queued_plugins_reply_open() {
         .await
         .unwrap();
 
-    let event = plugin_message(&connection, "501");
-    let receipt = work::submit(
-        &s,
-        &context(&connection, &event),
-        &json!({ "text": "Also check the logs" }),
-    )
-    .await
-    .unwrap();
-    assert_eq!(receipt["chatId"], chat);
-    let message = text(&receipt, "messageId");
-    let delivery = common::plugin_deliveries(&s.store)
-        .await
-        .unwrap()
-        .into_iter()
-        .find(|delivery| delivery["id"] == message)
-        .unwrap();
+    let (message, delivery) = submit_logs_followup(&s, &connection, &chat).await;
 
-    let app = cairn_installation::http::router(s.clone()).await.unwrap();
-    let stop = common::request("POST", &format!("/api/chats/{chat}/stop"))
-        .extension(cairn_installation::auth::InstallationIdentity::trusted(
-            cairn_installation::auth::InstallationRole::Owner,
-            "fixture-owner",
-        ))
-        .header("content-type", "application/json")
-        .body(Body::from("{}"))
-        .unwrap();
-    assert_eq!(common::send(&app, stop).await.status(), StatusCode::OK);
+    owner_post(&s, &format!("/api/chats/{chat}/stop"), json!({})).await;
     s.chat_tick(&std::collections::HashSet::new())
         .await
         .unwrap();
@@ -1919,20 +1835,8 @@ async fn stopping_a_dispatched_wait_keeps_a_queued_plugins_reply_open() {
         s.store.run(&run).await.unwrap()["chatExecution"]["messageId"],
         message
     );
-    s.chat_acknowledge(&run, message).await.unwrap();
-    s.store
-        .event(
-            &run,
-            &EventKind::ItemCompleted,
-            "The logs are clean",
-            Some(json!({ "item": { "type": "agent_message", "text": "The logs are clean" } })),
-        )
-        .await
-        .unwrap();
-    s.store
-        .event(&run, &EventKind::TurnCompleted, "", None)
-        .await
-        .unwrap();
+    s.chat_acknowledge(&run, &message).await.unwrap();
+    complete_turn(&s, &run, "The logs are clean").await;
     let reply = common::plugin_reply(&s, &connection, &delivery)
         .await
         .unwrap()
@@ -2040,22 +1944,15 @@ const OVERLOADED: &str = "API Error: 529 Overloaded";
 async fn replies_export_only_the_correlated_completed_turn_and_revoke_immediately() {
     let (_root, s, connection) = fixture().await;
     let turn = ReplyTurn::start(&s, &connection).await;
-    let run_id = turn.run_id.as_str();
 
     let agent = |text: &str| Some(json!({ "item": { "type": "agent_message", "text": text } }));
-    s.store
-        .event(
-            run_id,
-            &EventKind::ItemCompleted,
-            "unrelated answer",
-            agent("unrelated answer"),
-        )
-        .await
-        .unwrap();
-    s.store
-        .event(run_id, &EventKind::TurnCompleted, "", None)
-        .await
-        .unwrap();
+    turn.event(
+        "item.completed",
+        "unrelated answer",
+        agent("unrelated answer"),
+    )
+    .await;
+    turn.event("turn.completed", "", None).await;
     let delivery = common::plugin_deliveries(&s.store).await.unwrap().remove(0);
     assert!(
         common::plugin_reply(&s, &connection, &delivery)
@@ -2063,42 +1960,22 @@ async fn replies_export_only_the_correlated_completed_turn_and_revoke_immediatel
             .unwrap()
             .is_none()
     );
-    s.store
-        .event(
-            run_id,
-            &EventKind::ChatUser,
-            "hello",
-            Some(json!({ "messageId": turn.receipt["messageId"] })),
-        )
-        .await
-        .unwrap();
-    s.store
-        .event(
-            run_id, &EventKind::ItemCompleted,
-            "synthetic_secret",
-            Some(json!({ "item": { "type": "command_execution", "aggregated_output": "synthetic_secret" } })),
-        )
-        .await
-        .unwrap();
-    s.store
-        .event(
-            run_id,
-            &EventKind::ItemCompleted,
-            "hello back",
-            agent("hello back"),
-        )
-        .await
-        .unwrap();
+    turn.user_message().await;
+    turn.event(
+        "item.completed",
+        "synthetic_secret",
+        Some(json!({ "item": { "type": "command_execution", "aggregated_output": "synthetic_secret" } })),
+    )
+    .await;
+    turn.event("item.completed", "hello back", agent("hello back"))
+        .await;
     assert!(
         common::plugin_reply(&s, &connection, &delivery)
             .await
             .unwrap()
             .is_none()
     );
-    s.store
-        .event(run_id, &EventKind::TurnCompleted, "", None)
-        .await
-        .unwrap();
+    turn.event("turn.completed", "", None).await;
     let reply = common::plugin_reply(&s, &connection, &delivery)
         .await
         .unwrap()
@@ -2206,81 +2083,47 @@ async fn replies_wait_for_the_turn_cairn_retries_after_a_failure() {
             .unwrap()
     };
 
-    s.store
-        .event(
-            run_id,
-            &EventKind::ChatUser,
-            "hello",
-            Some(json!({ "messageId": turn.receipt["messageId"] })),
-        )
-        .await
-        .unwrap();
+    let set_account_wait = async |reason: Option<&str>| {
+        s.store
+            .change_run(
+                run_id,
+                cairn_installation::runs::RunChanges {
+                    account_wait_reason: Some(reason.map(str::to_owned)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+    };
+
+    turn.user_message().await;
     let capacity = "Selected model is at capacity. Please try a different model.";
     let failure = json!({ "error": { "message": capacity, "codexErrorInfo": "serverOverloaded" } });
-    s.store
-        .event(run_id, &EventKind::TurnFailed, capacity, Some(failure))
-        .await
-        .unwrap();
+    turn.event("turn.failed", capacity, Some(failure)).await;
     assert!(reply().await.is_none(), "The attempt has not settled yet");
+
     // An account wait that just started continues the message.
-    s.store
-        .change_run(
-            run_id,
-            cairn_installation::runs::RunChanges {
-                account_wait_reason: Some(Some(
-                    "Usage exhausted. Waiting for an available Codex account to resume.".into(),
-                )),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+    set_account_wait(Some(
+        "Usage exhausted. Waiting for an available Codex account to resume.",
+    ))
+    .await;
     assert!(reply().await.is_none());
+
     // Waiting for an account can last hours: once it lasts, the failure answers meanwhile.
-    s.store
-        .event(
-            run_id,
-            &EventKind::Status,
-            "Usage exhausted. Saving this session and restoring capacity or switching accounts.",
-            None,
-        )
-        .await
-        .unwrap();
+    let switching =
+        "Usage exhausted. Saving this session and restoring capacity or switching accounts.";
+    turn.event("status", switching, None).await;
     age_last_event(&s, run_id, 3 * 60_000).await;
     assert_eq!(reply().await.unwrap().status, "failed");
+
     // A switch to another account that just started continues the message.
-    s.store
-        .event(
-            run_id,
-            &EventKind::Status,
-            "Usage exhausted. Saving this session and restoring capacity or switching accounts.",
-            None,
-        )
-        .await
-        .unwrap();
+    turn.event("status", switching, None).await;
     assert!(reply().await.is_none());
+
     // Recovering the controller continues the message.
-    s.store
-        .change_run(
-            run_id,
-            cairn_installation::runs::RunChanges {
-                account_wait_reason: Some(Some("Recovering after worker restart.".into())),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+    set_account_wait(Some("Recovering after worker restart.")).await;
     assert!(reply().await.is_none());
-    s.store
-        .change_run(
-            run_id,
-            cairn_installation::runs::RunChanges {
-                account_wait_reason: Some(None),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+    set_account_wait(None).await;
     assert!(reply().await.is_none());
 
     s.store
@@ -2302,64 +2145,24 @@ async fn replies_wait_for_the_turn_cairn_retries_after_a_failure() {
         .await
         .unwrap();
     let retry = json!({ "retry": { "attempt": 1, "limit": 3 } });
-    s.store
-        .event(
-            run_id,
-            &EventKind::RetryScheduled,
-            "Temporary agent error.",
-            Some(retry),
-        )
-        .await
-        .unwrap();
+    turn.event("retry.scheduled", "Temporary agent error.", Some(retry))
+        .await;
     assert!(reply().await.is_none());
+
     // The retry then waits for an account: once it lasts, the failure answers meanwhile.
     let wait = "Waiting for a Codex account with available usage.";
-    s.store
-        .change_run(
-            run_id,
-            cairn_installation::runs::RunChanges {
-                account_wait_reason: Some(Some((wait).to_owned())),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    s.store
-        .event(run_id, &EventKind::Status, wait, None)
-        .await
-        .unwrap();
+    set_account_wait(Some(wait)).await;
+    turn.event("status", wait, None).await;
     assert!(reply().await.is_none());
     age_last_event(&s, run_id, 3 * 60_000).await;
     assert_eq!(reply().await.unwrap().status, "failed");
-    s.store
-        .change_run(
-            run_id,
-            cairn_installation::runs::RunChanges {
-                account_wait_reason: Some(None),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+    set_account_wait(None).await;
     assert!(reply().await.is_none());
-    s.store
-        .event(run_id, &EventKind::TurnStarted, "", None)
-        .await
-        .unwrap();
+    turn.event("turn.started", "", None).await;
     let answer = json!({ "item": { "type": "agent_message", "text": "hello back" } });
-    s.store
-        .event(
-            run_id,
-            &EventKind::ItemCompleted,
-            "hello back",
-            Some(answer),
-        )
-        .await
-        .unwrap();
-    s.store
-        .event(run_id, &EventKind::TurnCompleted, "", None)
-        .await
-        .unwrap();
+    turn.event("item.completed", "hello back", Some(answer))
+        .await;
+    turn.event("turn.completed", "", None).await;
     let completed = reply().await.unwrap();
     assert_eq!(
         (completed.text.as_str(), completed.status),
@@ -2444,7 +2247,6 @@ async fn revoked_and_deleted_deliveries_do_not_stop_other_people() {
     let (_root, s, connection) = fixture().await;
     let (mock, server) = mock(&s).await;
     let mut saved = common::instance_configuration(&connection);
-    saved.as_object_mut().unwrap().remove("agentIds");
     saved["userIds"] = json!(["300", "301"]);
     saved["maxMessagesPerHour"] = json!(10);
     let connection: Connection = serde_json::from_value(
@@ -2505,7 +2307,6 @@ async fn public_question_partial_answers_require_the_starters_authority() {
         "access": { "projects": [], "skills": [], "mcps": [], "installation": false, "sandbox": "read-only" },
     }), None).await.unwrap();
     let mut saved = common::instance_configuration(&connection);
-    saved.as_object_mut().unwrap().remove("agentIds");
     saved["agentId"] = agent["id"].clone();
     saved["accessMode"] = json!("everyone");
     let connection: Connection = serde_json::from_value(
@@ -2521,23 +2322,8 @@ async fn public_question_partial_answers_require_the_starters_authority() {
         .unwrap();
     runtime::pump(&s, &connection, &mut session).await.unwrap();
     let delivery = common::plugin_deliveries(&s.store).await.unwrap().remove(0);
-    s.chat_tick(&std::collections::HashSet::new())
-        .await
-        .unwrap();
-    let chat = s
-        .conversation_boundary(text(&delivery, "chatId"))
-        .await
-        .unwrap();
+    let chat = start_delivery_turn(&s, &delivery).await;
     let run = text(&chat, "id");
-    s.store
-        .event(
-            run,
-            &EventKind::ChatUser,
-            "",
-            Some(json!({ "messageId": delivery["id"] })),
-        )
-        .await
-        .unwrap();
     let question = "b".repeat(64);
     s.question_receive(run, json!({
         "id": question,
@@ -2834,23 +2620,8 @@ async fn channel_fallback_questions_retry_and_controls_route_to_the_right_conver
     runtime::pump(&s, &connection, &mut session).await.unwrap();
     let delivery = common::plugin_deliveries(&s.store).await.unwrap().remove(0);
     assert_eq!(delivery["reply"]["threaded"], false);
-    s.chat_tick(&std::collections::HashSet::new())
-        .await
-        .unwrap();
-    let chat = s
-        .conversation_boundary(text(&delivery, "chatId"))
-        .await
-        .unwrap();
+    let chat = start_delivery_turn(&s, &delivery).await;
     let run = text(&chat, "id");
-    s.store
-        .event(
-            run,
-            &EventKind::ChatUser,
-            "",
-            Some(json!({ "messageId": delivery["id"] })),
-        )
-        .await
-        .unwrap();
     let question = "c".repeat(64);
     s.question_receive(run, json!({
         "id": question, "blocking": true,
@@ -2976,23 +2747,8 @@ async fn optional_questions_are_not_republished_on_later_turns() {
         .unwrap();
     runtime::pump(&s, &connection, &mut session).await.unwrap();
     let first = common::plugin_deliveries(&s.store).await.unwrap().remove(0);
-    s.chat_tick(&std::collections::HashSet::new())
-        .await
-        .unwrap();
-    let chat = s
-        .conversation_boundary(text(&first, "chatId"))
-        .await
-        .unwrap();
+    let chat = start_delivery_turn(&s, &first).await;
     let run = text(&chat, "id");
-    s.store
-        .event(
-            run,
-            &EventKind::ChatUser,
-            "",
-            Some(json!({ "messageId": first["id"] })),
-        )
-        .await
-        .unwrap();
     let question = "d".repeat(64);
     s.question_receive(
         run,
@@ -3008,24 +2764,12 @@ async fn optional_questions_are_not_republished_on_later_turns() {
     s.question_cancel(text(&chat, "id"), &question)
         .await
         .unwrap();
-    s.store
-        .event(
-            run,
-            &EventKind::ItemCompleted,
-            "Done",
-            Some(json!({ "item": { "type": "agent_message", "text": "Done" } })),
-        )
-        .await
-        .unwrap();
-    s.store
-        .event(run, &EventKind::TurnCompleted, "", None)
-        .await
-        .unwrap();
+    complete_turn(&s, run, "Done").await;
     runtime::pump(&s, &connection, &mut session).await.unwrap();
     let event = json!({ "name": "message", "revision": connection.revision, "authorId": "300", "payload": { "id": "551" } });
     let receipt = work::submit(&s, &context(&connection, &event), &json!({ "text": "Another thing", "thread": "550", "shared": true, "reply": first["reply"] })).await.unwrap();
     s.store
-        .update_run_boundary_fixture(
+        .change_run_fixture(
             run,
             json!({ "chatExecution": { "messageId": receipt["messageId"] } }),
         )
@@ -3069,8 +2813,7 @@ async fn reviewed_reduced_agent_grants_start_a_fresh_conversation() {
     s.agent_fixture(agent, Some(&connection.agent_id))
         .await
         .unwrap();
-    let mut settings = common::instance_configuration(&connection);
-    settings.as_object_mut().unwrap().remove("agentIds");
+    let settings = common::instance_configuration(&connection);
     let saved = common::save_plugin(&s, "discord", &settings, Some(&connection.id))
         .await
         .unwrap();
@@ -3173,14 +2916,17 @@ async fn installed_packages_need_approval_and_reach_only_declared_hosts() {
     }
     let package = pinger("1.0.0", &["timers", "storage", "http"]);
     common::package_install(&s, &package).await.unwrap();
-    let catalog = common::package_catalog(&s).await.unwrap();
-    let entry = catalog["packages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|item| item["id"] == "pinger")
-        .unwrap()
-        .clone();
+    let pinger_entry = async || {
+        let catalog = common::package_catalog(&s).await.unwrap();
+        catalog["packages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == "pinger")
+            .unwrap()
+            .clone()
+    };
+    let entry = pinger_entry().await;
     assert_eq!(entry["status"], "needs_approval");
     let input = json!({
         "name": "Core status",
@@ -3301,14 +3047,7 @@ async fn installed_packages_need_approval_and_reach_only_declared_hosts() {
     )
     .await
     .unwrap();
-    let catalog = common::package_catalog(&s).await.unwrap();
-    let entry = catalog["packages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|item| item["id"] == "pinger")
-        .unwrap()
-        .clone();
+    let entry = pinger_entry().await;
     assert_eq!(entry["status"], "update");
     assert_eq!(entry["active"], "1.0.0");
     assert!(registry::activate(&s, "pinger", "1.1.0").await.is_err());
@@ -3375,24 +3114,7 @@ async fn plugin_management_is_owner_only_and_mcp_never_returns_secret_reads() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
-    let (_, run) = s
-        .chat_run_fixture(MAIN_AGENT_ID, None, "Inspect")
-        .await
-        .unwrap();
-    s.store
-        .change_run(
-            text(&run, "chatId"),
-            cairn_installation::runs::RunChanges {
-                status: Some(cairn_contracts::RunStatus::Running),
-                boundary: Some(serde_json::json!({"isolated": true})),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    let run = s.store.run(text(&run, "chatId")).await.unwrap();
-    let config = s.mcps.run_configuration(&s, &run).await.unwrap();
-    let token = text(&config["env"], "CAIRN_MCP_RUN_TOKEN");
+    let token = common::bearer_for_agent(&s, MAIN_AGENT_ID, "Inspect").await;
     let response = common::send(
         &app,
         common::request("POST", "/mcp-workspace")
@@ -3552,30 +3274,8 @@ async fn installed_packages_can_be_split_into_modules_and_any_file_change_needs_
 
 #[tokio::test]
 async fn deleting_a_shared_source_during_setup_does_not_commit_its_draft_or_secrets() {
-    use axum::routing::get;
-    use tokio::sync::Notify;
-
     let (_root, s, _agent) = service().await;
-    let started = Arc::new(Notify::new());
-    let release = Arc::new(Notify::new());
-    let app = Router::new().route(
-        "/check",
-        get({
-            let started = started.clone();
-            let release = release.clone();
-            move || {
-                let started = started.clone();
-                let release = release.clone();
-                async move {
-                    started.notify_one();
-                    release.notified().await;
-                    Json(json!({}))
-                }
-            }
-        }),
-    );
-    let (origin, server) = common::serve_locally(app).await;
-    s.plugins.route_http_to(Some(origin));
+    let (started, release, server) = common::plugin_check_barrier(&s).await;
     let installed = common::package_install(&s,&json!({
         "manifest": {
             "id": "shared-fenced", "name": "Shared fenced", "version": "1", "apiVersion": 2,
@@ -3701,12 +3401,7 @@ async fn hooks_without_a_listening_rule_are_not_recorded() {
         })
         .await
         .unwrap();
-    let mut session = s
-        .plugins
-        .host
-        .start(&worker(), &package.manifest, &package.source)
-        .await
-        .unwrap();
+    let mut session = package_session(&s, &package).await;
     let (link, _commands) = socket::Link::channel();
     let emission = json!({ "name": "message", "id": "unheard", "payload": { "channel": "c" } });
     assert_eq!(
@@ -3715,6 +3410,27 @@ async fn hooks_without_a_listening_rule_are_not_recorded() {
             .unwrap(),
         false
     );
+    // It is only kept aside, so a rule on this hook can be tried before it exists.
+    cairn_installation::plugins::runtime::tidy_hooks(&s)
+        .await
+        .unwrap();
+    let kept: (i64, String) = s
+        .store
+        .read(|db| {
+            assert_eq!(
+                db.0.query_row("SELECT count(*) FROM plugin_hook_events", [], |row| row
+                    .get::<_, i64>(0))?,
+                0
+            );
+            Ok(db.0.query_row(
+                "SELECT count(*),external_id FROM plugin_hook_samples",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(kept, (1, "unheard".to_owned()));
     common::listen(&s.store, &connection.id, "message").await;
     // The ID was never recorded, so it is admitted once a rule listens.
     assert_eq!(
@@ -3729,12 +3445,7 @@ async fn hooks_without_a_listening_rule_are_not_recorded() {
 #[tokio::test]
 async fn declared_hooks_emit_from_transport_and_timers_but_not_one_shot_handlers() {
     let (_root, s, connection, package) = hooks_fixture().await;
-    let mut session = s
-        .plugins
-        .host
-        .start(&worker(), &package.manifest, &package.source)
-        .await
-        .unwrap();
+    let mut session = package_session(&s, &package).await;
     let (link, _commands) = socket::Link::channel();
     let emission = json!({ "name": "message", "id": "transport", "payload": { "channel": "c" } });
     assert_eq!(
@@ -3879,39 +3590,45 @@ async fn resource_listing_and_ancestry_reject_malformed_results_and_cross_instan
     )
     .await
     .unwrap();
-    let cross = serde_json::from_value(
-        json!({"pluginId":"github", "instanceId":other["id"], "resourceType":"channel", "id":"c"}),
-    )
+    let cross = serde_json::from_value(json!({
+        "pluginId": "discord",
+        "instanceId": other["id"],
+        "resourceType": "channel",
+        "id": "c",
+    }))
     .unwrap();
-    assert!(resources::resolve(&s, cross, None).await.is_err());
+    let error = resources::resolve(&s, cross, None).await.unwrap_err();
+    assert_eq!(error.status, 404);
+    assert_eq!(error.message, "Plugin connection not found.");
 }
 
 #[tokio::test]
 async fn hook_registry_compiles_schemas_and_binds_new_declarations_to_approval() {
     let (_root, s, _connection, package) = hooks_fixture().await;
-    let mut manifest = serde_json::to_value(&package.manifest).unwrap();
-    manifest["version"] = "2".into();
-    let original = common::package_install(
-        &s,
-        &json!({"manifest":manifest, "source":package.source.main}),
-    )
-    .await
-    .unwrap();
+    let mut manifest = package.manifest.clone();
+    manifest.version = "2".into();
+    let reviewed = package.source.digest(&manifest).unwrap();
+
+    // Only the hook description changed since review.
     let mut changed = manifest.clone();
-    changed["version"] = "3".into();
-    changed["hooks"][0]["description"] = "Changed".into();
+    changed.hooks[0].description = "Changed".into();
     let altered = common::package_install(
         &s,
-        &json!({"manifest":changed, "source":package.source.main}),
+        &json!({ "manifest": changed, "source": package.source.main }),
     )
     .await
     .unwrap();
-    assert_ne!(original["digest"], altered["digest"]);
-    assert!(
-        common::package_approve(&s, "hook-probe", "3", text(&original, "digest"))
+    assert_eq!(altered["digest"], package.source.digest(&changed).unwrap());
+    assert_ne!(altered["digest"], reviewed);
+    assert_eq!(
+        common::package_approve(&s, "hook-probe", &changed.version, &reviewed)
             .await
-            .is_err()
+            .unwrap_err()
+            .status,
+        409
     );
+
+    let mut manifest = serde_json::to_value(manifest).unwrap();
     manifest["version"] = "4".into();
     manifest["hooks"][0]["payloadSchema"]["properties"]["channel"]["minLength"] = "invalid".into();
     assert!(
@@ -3927,12 +3644,7 @@ async fn hook_registry_compiles_schemas_and_binds_new_declarations_to_approval()
 #[tokio::test]
 async fn reapproving_changed_code_fences_loaded_workers_and_invalidates_old_hooks() {
     let (root, s, connection, package) = hooks_fixture().await;
-    let mut session = s
-        .plugins
-        .host
-        .start(&worker(), &package.manifest, &package.source)
-        .await
-        .unwrap();
+    let mut session = package_session(&s, &package).await;
     let (link, _commands) = socket::Link::channel();
     let emission = json!({"name":"message","id":"first","payload":{"channel":"c"}});
     assert_eq!(

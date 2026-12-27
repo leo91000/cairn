@@ -254,7 +254,6 @@ struct Page {
     list_refresh_at: Option<Instant>,
 }
 
-#[derive(Clone)]
 struct CardRange {
     run: String,
     from: i64,
@@ -272,7 +271,6 @@ impl CardRange {
             && let Some(card) = crate::timeline::active_wait(db, &self.run)?
             && card.position < self.from
             && card.revision < self.from
-            && card.revision <= self.upto
         {
             // The normal window does not include an unchanged, older wait.
             return Ok((vec![card], true));
@@ -659,8 +657,6 @@ pub async fn http(s: Arc<Service>, id: &str, input: Input) -> Result<Response> {
         with_list: input.query.get("list").is_some_and(|v| v == "1"),
         ..Scope::new(id, account)
     };
-    // Subscribe before reading: commits during replay remain observable.
-    let changes = s.store.subscribe();
     let expected = input.query.get("history").cloned();
     if expected
         .as_ref()
@@ -678,24 +674,7 @@ pub async fn http(s: Arc<Service>, id: &str, input: Input) -> Result<Response> {
         resume: true,
     };
     let paged = input.query.get("listPages").is_some_and(|v| v == "1");
-    let mut opening = scope.clone();
-    opening.defer_list = paged && scope.with_list && scope.single_chat();
-    let first = page(&s, opening, request).await?;
-    let subscription = Subscription {
-        s,
-        scope,
-        paged,
-        window,
-        changes,
-        cursor: after,
-        pending: Some(first),
-        previous: None,
-        list: None,
-        history: None,
-        replies: Replies::default(),
-        read_at: Instant::now(),
-        list_refresh_at: None,
-    };
+    let subscription = Subscription::open(s, scope, request, paged).await?;
     let stream = futures_util::stream::try_unfold(
         (subscription, ListPages::default()),
         move |(mut subscription, mut pages)| async move {
@@ -904,6 +883,32 @@ struct Subscription {
 }
 
 impl Subscription {
+    async fn open(s: Arc<Service>, scope: Scope, request: Request, paged: bool) -> Result<Self> {
+        // Subscribe before reading: commits during replay remain observable.
+        let changes = s.store.subscribe();
+        let cursor = request.after;
+        let window = request.window;
+        let mut opening = scope.clone();
+        opening.defer_list = paged && scope.with_list && scope.single_chat();
+        let first = page(&s, opening, request).await?;
+
+        Ok(Self {
+            s,
+            scope,
+            paged,
+            window,
+            changes,
+            cursor,
+            pending: Some(first),
+            previous: None,
+            list: None,
+            history: None,
+            replies: Replies::default(),
+            read_at: Instant::now(),
+            list_refresh_at: None,
+        })
+    }
+
     async fn read(&mut self, after: i64, expected: Option<String>) -> Result<Page> {
         self.read_at = Instant::now();
         let request = Request {
@@ -932,7 +937,7 @@ impl Subscription {
                 self.changes.borrow_and_update();
             }
             let opening = self.pending.is_some();
-            if let Some((mut batch, has_backlog)) = self.poll().await? {
+            if let Some(mut batch) = self.poll().await? {
                 if self.scope.with_list
                     && self.list.is_none()
                     && let Some(state) = &mut batch.state
@@ -941,7 +946,7 @@ impl Subscription {
                 }
                 // Coalesce live updates without delaying the opening page or
                 // throttling pages already stored for replay.
-                if !opening && !has_backlog {
+                if !opening && !batch.more {
                     tokio::time::sleep(Duration::from_millis(25)).await;
                 }
                 return Ok(Some(batch));
@@ -985,7 +990,7 @@ impl Subscription {
     }
 
     /// Reads the next page; returns a batch when it carries anything new.
-    async fn poll(&mut self) -> Result<Option<(Batch, bool)>> {
+    async fn poll(&mut self) -> Result<Option<Batch>> {
         let mut current = match self.pending.take() {
             Some(first) => first,
             None => self.read(self.cursor, self.history.clone()).await?,
@@ -998,10 +1003,9 @@ impl Subscription {
         }
         if current.draining_cards
             && current.entries.is_empty()
-            && let Some(range) = current.cards.take()
+            && let Some(mut next) = current.cards.take()
         {
             let expected = current.history.clone();
-            let mut next = range.clone();
             let scope = self.scope.clone();
             let window = self.window;
             let continuation = self
@@ -1047,60 +1051,53 @@ impl Subscription {
         let (full_list, chat_changes) = self.take_list(&mut current.state)?;
         let changed = self.previous.as_ref() != Some(&current.state);
         let state = (changed || full_list.is_some()).then(|| State {
-            chats: full_list.or_else(|| current.state.chats.clone()),
+            chats: full_list,
             ..current.state.clone()
         });
-        if current.draining_cards && !current.entries.is_empty() {
-            let (entries, large_entries) = split_large(std::mem::take(&mut current.entries))?;
-            self.replies.forget(&large_entries);
-            let batch = Batch {
-                events: Vec::new(),
-                entries: self.replies.encode(entries, reset),
-                large_entries,
-                reset,
-                more: true,
-                history: current.history.clone(),
-                oldest: current.oldest,
-                has_older: current.oldest.map(|_| current.has_older),
-                state,
-                chat_changes,
-            };
+
+        let has_events = !current.events.is_empty() || !current.entries.is_empty();
+        let draining_cards = current.draining_cards && !current.entries.is_empty();
+        let (entries, large_entries) = split_large(std::mem::take(&mut current.entries))?;
+        self.replies.forget(&large_entries);
+
+        let oldest = current.oldest.take();
+        let has_older = oldest.map(|_| current.has_older);
+        let more = draining_cards || current.more;
+        let (events, history) = if draining_cards {
+            // Keep the events and their cursor together until all cards have been sent.
             current.reset = false;
-            current.oldest = None;
             current.draining_cards = current.cards.is_some();
             self.previous = Some(current.state.clone());
+            let history = current.history.clone();
             self.pending = Some(current);
-            return Ok(Some((batch, true)));
-        }
-        let has_events = !current.events.is_empty() || !current.entries.is_empty();
-        self.cursor = current.events.last().map_or(self.cursor, |e| e.id);
-        let (entries, large_entries) = split_large(current.entries)?;
-        self.replies.forget(&large_entries);
+            (Vec::new(), history)
+        } else {
+            self.cursor = current.events.last().map_or(self.cursor, |e| e.id);
+            self.previous = Some(current.state);
+            let shape = if current.fold {
+                wire::Shape::Window
+            } else {
+                wire::Shape::Live
+            };
+            (ui_events(current.events, shape), current.history)
+        };
+
         let batch = Batch {
-            events: ui_events(
-                current.events,
-                if current.fold {
-                    wire::Shape::Window
-                } else {
-                    wire::Shape::Live
-                },
-            ),
+            events,
             entries: self.replies.encode(entries, reset),
             large_entries,
             reset,
-            more: current.more,
-            history: current.history,
-            oldest: current.oldest,
-            has_older: current.oldest.map(|_| current.has_older),
+            more,
+            history,
+            oldest,
+            has_older,
             state,
             chat_changes,
         };
-        self.previous = Some(current.state);
         if !(batch.state.is_some() || batch.chat_changes.is_some() || has_events || reset) {
             return Ok(None);
         }
-        let has_backlog = batch.more;
-        Ok(Some((batch, has_backlog)))
+        Ok(Some(batch))
     }
 }
 
@@ -1119,7 +1116,6 @@ pub async fn activity(s: &Service, id: &str, input: &Input) -> Result<Value> {
                     "Conversation history changed. Reconnect before reading activity.",
                 ));
             }
-            crate::conversation_lifecycle::require_active_run(db, &chat)?;
             Ok(serde_json::to_value(activity_page(db, &args)?)?)
         })
         .await
@@ -1187,30 +1183,15 @@ pub async fn opening(s: Arc<Service>, id: &str, input: &Input) -> Result<Value> 
         recent: false,
         resume: false,
     };
-    let first = page(&s, scope.clone(), request).await?;
-    let mut subscription = Subscription {
-        changes: s.store.subscribe(),
-        s,
-        scope,
-        paged: false,
-        window: true,
-        cursor: 0,
-        pending: Some(first),
-        previous: None,
-        list: None,
-        history: None,
-        replies: Replies::default(),
-        read_at: Instant::now(),
-        list_refresh_at: None,
-    };
+    let mut subscription = Subscription::open(s, scope, request, false).await?;
     let mut batches = Vec::new();
     // Oversized windows drain their cards over several batches.
     while batches.len() < OPENING_BATCHES {
-        let Some((batch, backlog)) = subscription.poll().await? else {
+        let Some(batch) = subscription.poll().await? else {
             break;
         };
-        batches.push(serde_json::to_value(batch)?);
-        if !backlog {
+        batches.push(serde_json::to_value(&batch)?);
+        if !batch.more {
             break;
         }
     }
@@ -1253,6 +1234,15 @@ pub async fn history(s: &Service, id: &str, input: &Input) -> Result<Value> {
     Ok(serde_json::to_value(page)?)
 }
 
+fn valid_content_checksum(sha256: Option<&str>) -> bool {
+    sha256.is_none_or(|value| {
+        value.len() == 64
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
 /// Fetch a referenced oversized card in bounded, checksum-verified chunks.
 pub async fn content(s: &Service, id: &str, input: &Input) -> Result<Value> {
     uuid(id)?;
@@ -1265,12 +1255,7 @@ pub async fn content(s: &Service, id: &str, input: &Input) -> Result<Value> {
     {
         return Err(Error::bad("Invalid timeline entry."));
     }
-    if input.sha256.as_ref().is_some_and(|value| {
-        value.len() != 64
-            || !value
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    }) {
+    if !valid_content_checksum(input.sha256.as_deref()) {
         return Err(Error::bad("Invalid content checksum."));
     }
     let id = id.to_owned();
@@ -1301,12 +1286,7 @@ pub async fn event_content(s: &Service, id: &str, input: &Input) -> Result<Value
         || args.table_index.is_some()
         || args.timeline_snapshot.is_some()
         || !(0..=9_007_199_254_740_991).contains(&args.offset)
-        || args.sha256.as_ref().is_some_and(|sha| {
-            sha.len() != 64
-                || !sha
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        })
+        || !valid_content_checksum(args.sha256.as_deref())
     {
         return Err(Error::bad("Invalid event content reference."));
     }
@@ -1319,7 +1299,6 @@ pub async fn event_content(s: &Service, id: &str, input: &Input) -> Result<Value
                     "Conversation history changed. Reconnect before reading content.",
                 ));
             }
-            crate::conversation_lifecycle::require_active_run(db, &chat)?;
             crate::mcp_server::read_chat_event_content(db, &args)
         })
         .await

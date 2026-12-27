@@ -1,4 +1,5 @@
 //! Adapter for conversations on the Codex app-server.
+use super::compacting;
 use crate::{
     chat_inbox::MessageKind,
     chats::side_questions,
@@ -58,7 +59,6 @@ pub fn chat_item(mut item: Value, planning: bool) -> Value {
         "commandExecution" => "command_execution",
         "fileChange" => "file_change",
         "mcpToolCall" => "mcp_tool_call",
-        "reasoning" => "reasoning",
         // The approach a Cairn plan turn proposes, distinct from the progress checklist.
         // Elsewhere nothing guarantees it was not acted on: it shows as reasoning.
         "plan" if planning => "proposed_plan",
@@ -215,11 +215,6 @@ fn model(plan: &Value) -> Option<&Value> {
 
 fn inbox(plan: &Value) -> &Path {
     Path::new(text(plan, "inputDirectory"))
-}
-
-/// An execution that compacts the native context instead of delivering a message.
-fn compacting(plan: &Value) -> bool {
-    plan["execution"]["operation"] == "compact"
 }
 
 /// Protects against a server that keeps answering with cursors it already gave.
@@ -397,10 +392,8 @@ impl Chat<'_> {
             }
             return Ok(());
         }
-        if self.planning && item["type"] == "plan" && !text(&item, "text").is_empty() {
-            self.last_message = text(&item, "text").to_owned();
-        }
-        if item["type"] == "agentMessage" && !text(&item, "text").is_empty() {
+        let reply = item["type"] == "agentMessage" || (self.planning && item["type"] == "plan");
+        if reply && !text(&item, "text").is_empty() {
             self.last_message = text(&item, "text").to_owned();
         }
         let mut item = chat_item(item, self.planning);
@@ -835,7 +828,6 @@ impl Chat<'_> {
                 .await;
         }
         match incoming.method.as_str() {
-            "serverRequest/resolved" => {}
             "turn/started" => {
                 let turn = text(&params["turn"], "id");
                 if !turn.is_empty() && self.started_turns.insert(turn.to_owned()) {

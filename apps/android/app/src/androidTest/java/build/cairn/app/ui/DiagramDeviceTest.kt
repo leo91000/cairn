@@ -314,6 +314,15 @@ class DiagramDeviceTest {
     }
 
     @Test
+    fun onlyAsciiEntitiesConsumeSequenceSemicolons() {
+        val diagram = parseSequence("sequenceDiagram\nA->>B: #café;B->>A: yes #59;")
+        assertEquals(
+            listOf("#café", "yes ;"),
+            diagram.items.filterIsInstance<SequenceMessage>().map { it.label },
+        )
+    }
+
+    @Test
     fun allKindsAndMalformedHierarchyUseNativeCardsInBothThemes() {
         var content by mutableStateOf("")
         var theme by mutableStateOf("light")

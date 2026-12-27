@@ -316,7 +316,7 @@ fn enabled() -> bool {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct McpIdInput {
-    #[serde(deserialize_with = "mcp_id")]
+    #[serde(deserialize_with = "crate::conversations::uuid_string")]
     #[schemars(with = "Uuid")]
     pub id: String,
 }
@@ -324,7 +324,7 @@ pub struct McpIdInput {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TestMcpInput {
-    #[serde(deserialize_with = "mcp_id")]
+    #[serde(deserialize_with = "crate::conversations::uuid_string")]
     #[schemars(with = "Uuid")]
     pub id: String,
     /// Test only the configuration at this revision when provided.
@@ -341,7 +341,7 @@ pub struct TestMcpInput {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TestMcpAtRevisionInput {
-    #[serde(deserialize_with = "mcp_id")]
+    #[serde(deserialize_with = "crate::conversations::uuid_string")]
     #[schemars(with = "Uuid")]
     pub id: String,
     #[serde(deserialize_with = "mcp_revision")]
@@ -353,7 +353,7 @@ pub struct TestMcpAtRevisionInput {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UpdateMcpInput {
-    #[serde(deserialize_with = "mcp_id")]
+    #[serde(deserialize_with = "crate::conversations::uuid_string")]
     #[schemars(with = "Uuid")]
     pub id: String,
     #[serde(deserialize_with = "mcp_revision")]
@@ -391,7 +391,7 @@ pub struct McpMutationOutput {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BeginMcpInput {
-    #[serde(deserialize_with = "mcp_id")]
+    #[serde(deserialize_with = "crate::conversations::uuid_string")]
     #[schemars(with = "Uuid")]
     pub id: String,
     #[serde(default)]
@@ -463,12 +463,6 @@ pub struct McpConnectionStatus {
     pub result: Option<String>,
 }
 
-fn mcp_id<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
-    let id = String::deserialize(deserializer)?;
-    Uuid::parse_str(&id).map_err(serde::de::Error::custom)?;
-    Ok(id)
-}
-
 fn mcp_creation_id<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<String>, D::Error> {
@@ -520,12 +514,12 @@ mod tests {
                     .unwrap(),
                 wire
             );
-        }
-        for value in corpus["creates"].as_array().unwrap() {
-            let settings =
-                serde_json::to_value(serde_json::from_value::<McpInput>(value.clone()).unwrap())
-                    .unwrap();
-            let command = serde_json::json!({"id":"00000000-0000-4000-8000-000000000001","revision":1,"connection":settings});
+
+            let command = serde_json::json!({
+                "id": "00000000-0000-4000-8000-000000000001",
+                "revision": 1,
+                "connection": wire,
+            });
             assert!(serde_json::from_value::<UpdateMcpInput>(command.clone()).is_ok());
             for field in [
                 "name",

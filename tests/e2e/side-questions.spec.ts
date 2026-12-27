@@ -1,18 +1,33 @@
 import type { Locator, Page } from '@playwright/test'
+import type { Workspace } from './fixtures'
 import { randomUUID } from 'node:crypto'
 import { connectClaude } from './accounts'
 import {
-  signIn as authenticateWorkspace,
   expect,
   expectSingleScroll,
+  signIn,
   test,
   useRelayForHttpMocks,
-  workspacePath,
 } from './fixtures'
 import { expectClearScrollEdge } from './navigation'
 
 // The fixture's first reply of a turn, which side questions refer to.
 const reply = 'I’ll trace the component boundaries and keyboard handling'
+
+async function startChat(workspace: Workspace, text = 'Review. fixture:chat-hang', provider: 'claude' | 'codex' = 'claude') {
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  const messageId = randomUUID()
+  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: messageId, text, provider })
+  return { chat, messageId, text }
+}
+
+async function acknowledgeMessage(page: Page, workspace: Workspace, chatId: string, messageId: string, text: string) {
+  const message = page.locator(`[data-message-id="${messageId}"]`)
+  await expect(message).toHaveAttribute('data-sending', '')
+  workspace.service.store.event(chatId, 'chat.user', text, { messageId, text })
+  // External writes can take a full 15-second stream refresh to reach the browser.
+  await expect(message.getByTestId('message-delivered')).toBeAttached({ timeout: 20000 })
+}
 
 async function openOverview(page: Page) {
   const overview = page.getByRole('button', { name: 'Conversation panel', exact: true })
@@ -45,21 +60,13 @@ test.beforeAll(async ({ workspace }) => {
 })
 
 test('an earlier response preserves a newer reply draft', async ({ page, workspace }) => {
-  const chat = await workspace.api('/api/chats', 'POST', {})
-  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Review. fixture:chat-hang', provider: 'claude' })
+  const { chat } = await startChat(workspace)
   await useRelayForHttpMocks(page)
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${chat.id}`)
   const message = page.locator('.activity-message').filter({ hasText: reply })
   await expect(message).toBeVisible()
-  let release!: () => void
-  let received!: () => void
-  const gate = new Promise<void>((resolve) => {
-    release = resolve
-  })
-  const started = new Promise<void>((resolve) => {
-    received = resolve
-  })
+  const { promise: gate, resolve: release } = Promise.withResolvers<void>()
+  const { promise: started, resolve: received } = Promise.withResolvers<void>()
   await page.route('**/side-questions', async (route) => {
     if (route.request().method() === 'POST') {
       received()
@@ -91,10 +98,8 @@ test('an earlier response preserves a newer reply draft', async ({ page, workspa
 })
 
 test('asks before the first assistant reply appears', async ({ page, workspace }) => {
-  const chat = await workspace.api('/api/chats', 'POST', {})
-  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'fixture:side-before-reply', provider: 'claude' })
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  const { chat } = await startChat(workspace, 'fixture:side-before-reply')
+  await signIn(page, `/chats/${chat.id}`)
   const messages = page.locator('.activity-message')
   const user = page.getByText('You', { exact: true })
   const replies = messages.filter({ hasNot: user })
@@ -121,11 +126,9 @@ test('asks before the first assistant reply appears', async ({ page, workspace }
 })
 
 test('asks side questions about a running reply without steering, queuing or recording them', async ({ page, workspace }) => {
-  const chat = await workspace.api('/api/chats', 'POST', {})
-  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Review the layout. fixture:chat-hang', provider: 'claude' })
+  const { chat } = await startChat(workspace, 'Review the layout. fixture:chat-hang')
   await page.setViewportSize({ width: 1440, height: 1000 })
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${chat.id}`)
   const message = page.locator('.activity-message').filter({ hasText: reply })
   await expect(message).toBeVisible()
 
@@ -219,8 +222,7 @@ test('asks side questions about a running reply without steering, queuing or rec
 })
 
 test('an open reply panel follows later snapshots without following a reused item ID', async ({ page, workspace }) => {
-  const chat = await workspace.api('/api/chats', 'POST', {})
-  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Review. fixture:chat-hang', provider: 'claude' })
+  const { chat } = await startChat(workspace)
   try {
     await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).canAskSideQuestion).toBe(true)
     const run = chat.id
@@ -238,8 +240,7 @@ test('an open reply panel follows later snapshots without following a reused ite
     })
     await ask('Question about the first snapshot', snapshot('Streaming draft'))
     await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).sideQuestions[0]?.status).toBe('answered')
-    await page.goto(workspacePath(`/chats/${chat.id}`))
-    await authenticateWorkspace(page)
+    await signIn(page, `/chats/${chat.id}`)
     const message = page.locator('.activity-message').filter({ hasText: 'Streaming draft' })
     await message.getByRole('button', { name: 'Show 1 side question about this reply' }).click()
     const panel = page.getByRole('dialog', { name: 'Side questions' })
@@ -263,10 +264,8 @@ test('an open reply panel follows later snapshots without following a reused ite
 })
 
 test('keeps a reply filter when asking more than once', async ({ page, workspace }) => {
-  const chat = await workspace.api('/api/chats', 'POST', {})
-  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Review. fixture:chat-hang', provider: 'claude' })
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  const { chat } = await startChat(workspace)
+  await signIn(page, `/chats/${chat.id}`)
   const message = page.locator('.activity-message').filter({ hasText: reply })
   await askAboutSelection(page, message)
   const panel = page.getByRole('dialog', { name: 'Side questions' })
@@ -303,8 +302,7 @@ test('keeps a reply filter when asking more than once', async ({ page, workspace
 })
 
 test('anchors an event-less question before an item ID is reused', async ({ page, workspace }) => {
-  const chat = await workspace.api('/api/chats', 'POST', {})
-  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Review. fixture:chat-hang', provider: 'claude' })
+  const { chat } = await startChat(workspace)
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).canAskSideQuestion).toBe(true)
   const run = chat.id
   workspace.service.store.event(run, 'turn.started', '')
@@ -321,8 +319,7 @@ test('anchors an event-less question before an item ID is reused', async ({ page
     const text = `Later reply ${i}. `.repeat(50)
     return { type: 'item.completed', text, payload: { item: { id: `later-${i}`, type: 'agent_message', text } } }
   }))
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${chat.id}`)
   const first = page.locator('.activity-message').filter({ hasText: 'First distinct reply' })
   const second = page.locator('.activity-message').filter({ hasText: 'Second distinct reply' })
   await expect(first.getByRole('button', { name: 'Show 1 side question about this reply' })).toBeVisible()
@@ -339,8 +336,7 @@ test('anchors an event-less question before an item ID is reused', async ({ page
 })
 
 test('links reused native item IDs to the selected reply', async ({ page, workspace }) => {
-  const chat = await workspace.api('/api/chats', 'POST', {})
-  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Review. fixture:chat-hang', provider: 'claude' })
+  const { chat } = await startChat(workspace)
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).canAskSideQuestion).toBe(true)
   const run = chat.id
   workspace.service.store.event(run, 'turn.started', '')
@@ -355,8 +351,7 @@ test('links reused native item IDs to the selected reply', async ({ page, worksp
     text: 'Which reply?',
     itemId: 'reused-reply',
   })).rejects.toThrow(/ambiguous/)
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${chat.id}`)
   const first = page.locator('.activity-message').filter({ hasText: 'First distinct reply' })
   const second = page.locator('.activity-message').filter({ hasText: 'Second distinct reply' })
   await expect(first).toBeVisible()
@@ -388,19 +383,15 @@ test('links reused native item IDs to the selected reply', async ({ page, worksp
 
 test('retained questions without a reply stay accessible after reopening', async ({ page, workspace }) => {
   await page.setViewportSize({ width: 1280, height: 520 })
-  const chat = await workspace.api('/api/chats', 'POST', {})
-  const messageId = randomUUID()
-  const text = 'Review. fixture:chat-hang'
-  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: messageId, text, provider: 'claude' })
+  const { chat, messageId, text } = await startChat(workspace)
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).canAskSideQuestion).toBe(true)
   await workspace.api(`/api/chats/${chat.id}/side-questions`, 'POST', { id: randomUUID(), text: 'General question' })
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).sideQuestions[0]?.status).toBe('answered')
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${chat.id}`)
   const trigger = await openOverview(page)
   await expect(trigger).toHaveAccessibleName('Side question · Saved (1)')
   await trigger.focus()
-  workspace.service.store.event(chat.id, 'chat.user', text, { messageId, text })
+  await acknowledgeMessage(page, workspace, chat.id, messageId, text)
   await expect(trigger).toBeFocused()
   await page.screenshot({ path: test.info().outputPath('side-question-overview.png'), animations: 'disabled' })
   await trigger.press('Enter')
@@ -428,8 +419,7 @@ test('retained questions without a reply stay accessible after reopening', async
 })
 
 test('a saved general answer can be read by keyboard without a reply link', async ({ page, workspace }) => {
-  const chat = await workspace.api('/api/chats', 'POST', {})
-  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Review. fixture:chat-hang', provider: 'claude' })
+  const { chat } = await startChat(workspace)
   try {
     await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).canAskSideQuestion).toBe(true)
     // The fixture echoes the question in its answer. Plain paragraphs have no tab stops.
@@ -442,8 +432,7 @@ test('a saved general answer can be read by keyboard without a reply link', asyn
   }
 
   await page.setViewportSize({ width: 1440, height: 800 })
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${chat.id}`)
   await (await openOverview(page)).press('Enter')
   const panel = page.getByRole('dialog', { name: 'Side questions' })
   const history = panel.getByRole('region', { name: 'Side question history' })
@@ -456,10 +445,8 @@ test('a saved general answer can be read by keyboard without a reply link', asyn
 
 test('keyboard focus stays in the conversation panel when asking becomes unavailable', async ({ page, workspace }) => {
   for (const openDrawer of [false, true]) {
-    const chat = await workspace.api('/api/chats', 'POST', {})
-    await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Review. fixture:chat-hang', provider: 'claude' })
-    await page.goto(workspacePath(`/chats/${chat.id}`))
-    await authenticateWorkspace(page)
+    const { chat } = await startChat(workspace)
+    await signIn(page, `/chats/${chat.id}`)
     const trigger = await openOverview(page)
     const panel = page.getByRole('dialog', { name: 'Side questions' })
     await expect(trigger).toHaveAccessibleName('Ask a side question')
@@ -484,19 +471,16 @@ test('keyboard focus stays in the conversation panel when asking becomes unavail
 })
 
 test('acknowledging a message keeps the side-question row, focus and reading position in place', async ({ page, workspace }) => {
+  test.setTimeout(60000)
   await page.setViewportSize({ width: 1440, height: 900 })
   for (const follow of [false, true]) {
-    const chat = await workspace.api('/api/chats', 'POST', {})
-    const messageId = randomUUID()
-    const text = 'Review. fixture:chat-hang'
-    await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: messageId, text, provider: 'claude' })
+    const { chat, messageId, text } = await startChat(workspace)
     await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).canAskSideQuestion).toBe(true)
     try {
       workspace.service.store.event(chat.id, 'item.completed', '', {
         item: { id: 'long-reply', type: 'agent_message', text: 'A line of earlier history.\n\n'.repeat(85) },
       })
-      await page.goto(workspacePath(`/chats/${chat.id}`))
-      await authenticateWorkspace(page)
+      await signIn(page, `/chats/${chat.id}`)
 
       const scroller = page.getByRole('region', { name: 'Activity output' })
       await expect.poll(() => scroller.evaluate(element => element.scrollTop)).toBeGreaterThan(500)
@@ -514,10 +498,7 @@ test('acknowledging a message keeps the side-question row, focus and reading pos
         await expect(page.getByRole('button', { name: 'Latest messages' })).toBeVisible()
       }
 
-      workspace.service.store.event(chat.id, 'chat.user', text, { messageId, text })
-      await expect.poll(() => workspace.service.store.events(chat.id, 0, 500).some((event: { type: string }) => event.type === 'chat.user')).toBe(true)
-      // Let the live stream deliver the acknowledgement; nothing on screen may move for it.
-      await page.waitForTimeout(500)
+      await acknowledgeMessage(page, workspace, chat.id, messageId, text)
       await expect(panelButton).toHaveCount(1)
       if (follow)
         await expect(panelButton).toBeFocused()
@@ -531,8 +512,7 @@ test('acknowledging a message keeps the side-question row, focus and reading pos
 })
 
 test('a filtered panel leaves hidden answers unread', async ({ page, workspace }) => {
-  const chat = await workspace.api('/api/chats', 'POST', {})
-  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Review. fixture:chat-hang', provider: 'claude' })
+  const { chat } = await startChat(workspace)
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).canAskSideQuestion).toBe(true)
   const run = chat.id
   workspace.service.store.event(run, 'item.completed', '', { item: { id: 'reply-a', type: 'agent_message', text: 'Reply A' } })
@@ -547,8 +527,7 @@ test('a filtered panel leaves hidden answers unread', async ({ page, workspace }
     replyEventId: String(a),
   })
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).sideQuestions[0]?.status).toBe('answered')
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${chat.id}`)
   await page.locator('.activity-message').filter({ hasText: 'Reply A' }).getByRole('button', { name: 'Show 1 side question about this reply' }).click()
   const panel = page.getByRole('dialog', { name: 'Side questions' })
   await workspace.api(`/api/chats/${chat.id}/side-questions`, 'POST', {
@@ -577,12 +556,10 @@ test('a filtered panel leaves hidden answers unread', async ({ page, workspace }
 })
 
 test('a short phone viewport keeps Ask visible for a quoted multiline draft', async ({ page, workspace }) => {
-  const chat = await workspace.api('/api/chats', 'POST', {})
-  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Review. fixture:chat-hang', provider: 'claude' })
+  const { chat } = await startChat(workspace)
   try {
     await page.setViewportSize({ width: 390, height: 844 })
-    await page.goto(workspacePath(`/chats/${chat.id}`))
-    await authenticateWorkspace(page)
+    await signIn(page, `/chats/${chat.id}`)
     await askAboutSelection(page, page.locator('.activity-message').filter({ hasText: reply }), 0, 80)
     const panel = page.getByRole('dialog', { name: 'Side questions' })
     await panel.getByRole('textbox').fill('Long draft\n'.repeat(12))
@@ -603,13 +580,11 @@ test('a short phone viewport keeps Ask visible for a quoted multiline draft', as
 })
 
 test('a pending side question can be withdrawn while the reply continues', async ({ page, workspace }) => {
-  const chat = await workspace.api('/api/chats', 'POST', {})
-  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Review the layout. fixture:chat-hang', provider: 'claude' })
+  const { chat } = await startChat(workspace, 'Review the layout. fixture:chat-hang')
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).canAskSideQuestion).toBe(true)
   const asked = await workspace.api(`/api/chats/${chat.id}/side-questions`, 'POST', { id: randomUUID(), text: 'fixture:side-pending Why this order?' })
   await page.setViewportSize({ width: 390, height: 844 })
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${chat.id}`)
   await openOverview(page)
   await page.getByRole('button', { name: /^Side question · Claude Code is answering/ }).click()
   const panel = page.getByRole('dialog', { name: 'Side questions' })
@@ -664,10 +639,8 @@ test('a pending side question can be withdrawn while the reply continues', async
 })
 
 test('a Codex reply answers side questions from its running turn', async ({ page, workspace }) => {
-  const chat = await workspace.api('/api/chats', 'POST', {})
-  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Review the layout. fixture:chat-hang', provider: 'codex' })
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  const { chat } = await startChat(workspace, 'Review the layout. fixture:chat-hang', 'codex')
+  await signIn(page, `/chats/${chat.id}`)
   const message = page.locator('.activity-message').filter({ hasText: reply })
   await expect(message).toBeVisible()
   await askAboutSelection(page, message)

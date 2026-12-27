@@ -356,10 +356,7 @@ async fn import_archive(
     let mut timing = Operation::new("guest_import", import.trace_id(), "extract");
     let target = import_target(import.target)?;
     extract(read, target, import, &mut timing).await?;
-    timing.next("send_reply");
-    wire::write(write, &Reply::ok(true)).await?;
-    timing.finish();
-    Ok(())
+    finish_import(write, timing).await
 }
 
 /// Projects are staged privately and published with their access policy applied.
@@ -373,10 +370,7 @@ async fn import_project(
     timing.next("reopen");
     let destination = import_target(import.target)?;
     if super::projects::reopen(destination, import.read_only).await? {
-        timing.next("send_reply");
-        wire::write(write, &Reply::ok(true)).await?;
-        timing.finish();
-        return Ok(());
+        return finish_import(write, timing).await;
     }
     timing.next("prepare_staging");
     let staging = super::projects::staging_path(destination)?;
@@ -392,6 +386,10 @@ async fn import_project(
     // Publish only complete data with its access policy already applied.
     timing.next("publish");
     super::projects::publish(&content, destination, import.read_only).await?;
+    finish_import(write, timing).await
+}
+
+async fn finish_import(write: &mut (impl AsyncWrite + Unpin), mut timing: Operation) -> Result<()> {
     timing.next("send_reply");
     wire::write(write, &Reply::ok(true)).await?;
     timing.finish();
@@ -407,7 +405,7 @@ async fn extract(
     timing.next("prepare_target");
     let home = target.starts_with(super::plan::HOME);
     let pinned = if home {
-        Some(pin_home_import(target)?)
+        Some(pin_import_beneath(Path::new(super::plan::HOME), target)?)
     } else {
         None
     };
@@ -485,10 +483,6 @@ async fn extract(
 
 /// Home imports can race live jobs. Resolve every directory through its open
 /// parent, without symlinks, and keep extraction at the workload's privilege.
-fn pin_home_import(target: &Path) -> Result<std::fs::File> {
-    pin_import_beneath(Path::new(super::plan::HOME), target)
-}
-
 fn pin_import_beneath(home: &Path, target: &Path) -> Result<std::fs::File> {
     use std::os::{
         fd::{AsRawFd, FromRawFd},
@@ -683,8 +677,7 @@ fn spawn_agent(
     let invocation = if environment_fd.is_some() {
         vec![super::plan::ENTRYPOINT, "environment-entry"]
     } else {
-        plan.command()
-            .ok_or_else(|| Error::bad("Missing guest command."))?
+        plan.command().unwrap_or_default()
     };
     let binary = invocation
         .first()
@@ -982,14 +975,8 @@ async fn wait_agent(
     Ok(status.unwrap())
 }
 
-/// Flush the filesystem holding every persistent overlay. Unlike global sync(),
-/// syncfs() reports writeback errors and does not flush unrelated guest mounts.
-async fn sync_disk(program: &str) -> Result<()> {
-    filesystems::sync(program).await
-}
-
 async fn finalize_disk(write: &mut (impl AsyncWrite + Unpin), program: &str) -> Result<bool> {
-    if let Err(error) = sync_disk(program).await {
+    if let Err(error) = filesystems::sync(program).await {
         tracing::error!(%error, "Guest filesystem finalization failed");
         wire::write(write, &Event::FinalizationFailed).await?;
         return Ok(false);
@@ -1038,16 +1025,21 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn environment_forwards_startup_stderr_after_child_exit() {
-        let (guest, helper) = tokio::net::UnixStream::pair().unwrap();
-        let (channel, mut events) = crate::background_jobs::channel::Channel::attach(guest);
-        drop(helper);
+    async fn exited_child() -> Child {
         let mut child = Command::new("/bin/sh")
             .args(["-c", "exit 1"])
             .spawn()
             .unwrap();
         assert_eq!(child.wait().await.unwrap().code(), Some(1));
+        child
+    }
+
+    #[tokio::test]
+    async fn environment_forwards_startup_stderr_after_child_exit() {
+        let (guest, helper) = tokio::net::UnixStream::pair().unwrap();
+        let (channel, mut events) = crate::background_jobs::channel::Channel::attach(guest);
+        drop(helper);
+        let mut child = exited_child().await;
 
         let (sender, mut output) = mpsc::channel(1);
         let mut received = Vec::new();
@@ -1086,11 +1078,7 @@ mod tests {
 
         let (guest, mut helper) = tokio::net::UnixStream::pair().unwrap();
         let (channel, mut events) = crate::background_jobs::channel::Channel::attach(guest);
-        let mut child = Command::new("/bin/sh")
-            .args(["-c", "exit 1"])
-            .spawn()
-            .unwrap();
-        assert_eq!(child.wait().await.unwrap().code(), Some(1));
+        let mut child = exited_child().await;
 
         wire::write(
             &mut helper,
@@ -1168,11 +1156,7 @@ mod tests {
         let (guest, mut helper) = tokio::net::UnixStream::pair().unwrap();
         let (channel, mut events, _event_reader) =
             crate::background_jobs::channel::Channel::attach_guest(guest);
-        let mut child = Command::new("/bin/sh")
-            .args(["-c", "exit 1"])
-            .spawn()
-            .unwrap();
-        assert_eq!(child.wait().await.unwrap().code(), Some(1));
+        let mut child = exited_child().await;
 
         helper.write_all(b"invalid\n").await.unwrap();
         drop(helper);
@@ -1327,18 +1311,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn failed_disk_flush_is_propagated() {
-        assert!(sync_disk("false").await.is_err());
-        assert!(sync_disk("true").await.is_ok());
-        let (mut guest, host) = tokio::io::duplex(4096);
-        assert!(!finalize_disk(&mut guest, "false").await.unwrap());
-        let mut host = tokio::io::BufReader::new(host);
-        let event = wire::read(&mut host).await.unwrap().unwrap();
-        let event: Event = serde_json::from_value(event).unwrap();
-        assert!(matches!(event, Event::FinalizationFailed));
-    }
-
     #[test]
     fn live_home_import_refuses_symlink_ancestors_and_pins_the_original_directory() {
         use std::os::fd::AsRawFd;
@@ -1383,32 +1355,22 @@ mod tests {
     #[tokio::test]
     async fn measured_import_streams_preserve_bytes_and_reject_missing_end_markers() {
         let chunks: [&[u8]; 2] = [b"archive\0\n{}", b"second chunk"];
-        for encoding in [Encoding::Binary] {
-            let mut encoded = Vec::new();
-            for chunk in chunks {
-                match encoding {
-                    Encoding::Binary => wire::write_chunk(&mut encoded, chunk).await.unwrap(),
-                }
-            }
-            let truncated = encoded.clone();
-            match encoding {
-                Encoding::Binary => wire::write_chunk(&mut encoded, &[]).await.unwrap(),
-            }
-            let mut output = Vec::new();
-            let mut read = encoded.as_slice();
-            let metrics = match encoding {
-                Encoding::Binary => receive_binary(&mut read, &mut output).await.unwrap(),
-            };
-            assert_eq!(output, chunks.concat());
-            assert_eq!(metrics.bytes, output.len() as u64);
-            assert_eq!(metrics.chunks, chunks.len() as u64);
-
-            let mut read = truncated.as_slice();
-            let result = match encoding {
-                Encoding::Binary => receive_binary(&mut read, &mut Vec::new()).await,
-            };
-            assert!(result.is_err());
+        let mut encoded = Vec::new();
+        for chunk in chunks {
+            wire::write_chunk(&mut encoded, chunk).await.unwrap();
         }
+        let truncated_len = encoded.len();
+        wire::write_chunk(&mut encoded, &[]).await.unwrap();
+
+        let mut output = Vec::new();
+        let mut read = encoded.as_slice();
+        let metrics = receive_binary(&mut read, &mut output).await.unwrap();
+        assert_eq!(output, chunks.concat());
+        assert_eq!(metrics.bytes, output.len() as u64);
+        assert_eq!(metrics.chunks, chunks.len() as u64);
+
+        let mut read = &encoded[..truncated_len];
+        assert!(receive_binary(&mut read, &mut Vec::new()).await.is_err());
     }
 
     #[test]

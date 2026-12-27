@@ -50,22 +50,11 @@ export interface SettingField {
   default?: unknown
 }
 
-export type { InstalledProgram } from '../../../packages/contracts/generated/typescript/InstalledProgram'
-
-export type { PackageVersion } from '../../../packages/contracts/generated/typescript/PackageVersion'
-export type { PluginActivity as Activity } from '../../../packages/contracts/generated/typescript/PluginActivity'
-export type { PluginArgument } from '../../../packages/contracts/generated/typescript/PluginArgument'
 export type { PluginCatalog as Catalog } from '../../../packages/contracts/generated/typescript/PluginCatalog'
-export type { PluginCommand } from '../../../packages/contracts/generated/typescript/PluginCommand'
 export type { PluginConnection } from '../../../packages/contracts/generated/typescript/PluginConnection'
 export type { PluginEntry } from '../../../packages/contracts/generated/typescript/PluginEntry'
 export type { PluginFormResult as FormResult } from '../../../packages/contracts/generated/typescript/PluginFormResult'
-export type { PluginLabel as Label } from '../../../packages/contracts/generated/typescript/PluginLabel'
 export type { PluginManifest as Manifest } from '../../../packages/contracts/generated/typescript/PluginManifest'
-
-export type { PluginProjectSource as PluginSource } from '../../../packages/contracts/generated/typescript/PluginProjectSource'
-export type { PluginRequest as AccessRequest } from '../../../packages/contracts/generated/typescript/PluginRequest'
-export type { ProgramRelease } from '../../../packages/contracts/generated/typescript/ProgramRelease'
 export type { ProgramState } from '../../../packages/contracts/generated/typescript/ProgramState'
 
 /** How each host capability reads in the catalogue. */

@@ -167,6 +167,25 @@ async fn report_receipt_time_advances_only_with_new_web_or_android_measurements(
     app.close().await;
 }
 
+async fn assert_report_rejected(
+    app: &Fixture,
+    cookie: &str,
+    session: &Value,
+    mut input: Value,
+    path: &str,
+    value: Value,
+) {
+    let (parent, key) = path.rsplit_once('/').unwrap();
+    input.pointer_mut(parent).unwrap()[key] = value;
+
+    let response = app
+        .authenticated(cookie, session, Method::POST, PATH)
+        .json(&input)
+        .response()
+        .await;
+    assert!(response.status().is_client_error(), "accepted {path}");
+}
+
 #[tokio::test]
 async fn web_schema_rejects_unbounded_labels_content_and_inconsistent_aggregates() {
     let app = Fixture::new().await;
@@ -191,15 +210,7 @@ async fn web_schema_rejects_unbounded_labels_content_and_inconsistent_aggregates
             json!("private error"),
         ),
     ] {
-        let mut input = web_report();
-        let (parent, key) = path.rsplit_once('/').unwrap();
-        input.pointer_mut(parent).unwrap()[key] = value;
-        let response = app
-            .authenticated(&cookie, &session, Method::POST, PATH)
-            .json(&input)
-            .response()
-            .await;
-        assert!(response.status().is_client_error(), "accepted {path}");
+        assert_report_rejected(&app, &cookie, &session, web_report(), path, value).await;
     }
     app.close().await;
 }
@@ -271,36 +282,18 @@ async fn uploads_are_authenticated_private_and_idempotent_without_an_installatio
 async fn schema_and_size_limits_reject_content_and_invalid_metrics() {
     let app = Fixture::new().await;
     let (cookie, session) = login(&app, "validation@example.test").await;
-    let mut invalids = Vec::new();
-    let mut input = report();
-    input["message"] = json!("private content");
-    invalids.push(input);
-    let mut input = report();
-    input["measurements"]["frames"][0]["chatId"] = json!("private id");
-    invalids.push(input);
-    let mut input = report();
-    input["measurements"]["operations"][0]["meanMs"] = json!(-1);
-    invalids.push(input);
-    let mut input = report();
-    input["measurements"]["frames"][0]["screen"] = json!("chat/private-id");
-    invalids.push(input);
-    let mut input = report();
-    input["measurements"]["recentSlowSamples"] = json!(vec![
-            report()["measurements"]["recentSlowSamples"][0].clone();
-            41
-        ]);
-    invalids.push(input);
-    let mut input = report();
-    input["schema"] = json!(2);
-    invalids.push(input);
-    for input in invalids {
-        let response = app
-            .authenticated(&cookie, &session, Method::POST, PATH)
-            .json(&input)
-            .response()
-            .await;
-        assert!(response.status().is_client_error());
+    let sample = report()["measurements"]["recentSlowSamples"][0].clone();
+    for (path, value) in [
+        ("/message", json!("private content")),
+        ("/measurements/frames/0/chatId", json!("private id")),
+        ("/measurements/operations/0/meanMs", json!(-1)),
+        ("/measurements/frames/0/screen", json!("chat/private-id")),
+        ("/measurements/recentSlowSamples", json!(vec![sample; 41])),
+        ("/schema", json!(2)),
+    ] {
+        assert_report_rejected(&app, &cookie, &session, report(), path, value).await;
     }
+
     app.authenticated(&cookie, &session, Method::POST, PATH)
         .header("Content-Type", "application/json")
         .body(" ".repeat(65537))

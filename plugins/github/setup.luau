@@ -5,15 +5,7 @@ local github = require("./lib/github")
 
 local TOKENS = "https://github.com/settings/personal-access-tokens/new"
 
--- At most `limit` bytes, never splitting a UTF-8 character.
-local function truncate(value: string, limit: number): string
-    if #value <= limit then
-        return value
-    end
-    -- The start of the character holding the first byte past the limit.
-    local cut = utf8.offset(value, 0, limit + 1) or (limit + 1)
-    return string.sub(value, 1, cut - 1)
-end
+local truncate = github.truncate
 
 -- The account behind the token and the scopes of an OAuth token. Fine-grained tokens
 -- report no scopes: their repositories and permissions were chosen on GitHub.
@@ -40,10 +32,7 @@ local function identity(user: any)
     }
 end
 
-local function hasScope(scopes: string?, wanted: string): boolean
-    if not scopes then
-        return false
-    end
+local function hasScope(scopes: string, wanted: string): boolean
     for scope in string.gmatch(scopes, "[^,%s]+") do
         if scope == wanted then
             return true

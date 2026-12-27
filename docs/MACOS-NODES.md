@@ -109,7 +109,7 @@ sudo tail -50 /var/log/cairn-node-gateway.log
 ## Build and qualify
 
 `.github/workflows/macos-release.yaml` builds the macOS files of a release on a Mac, and
-the images include them ([ADR-0110](adr/0110-native-nodes-on-macos.md)). To qualify a
+the images include them ([ADR-0111](adr/0111-native-nodes-on-macos.md)). To qualify a
 branch on a disposable GitHub Mac, start this manual run:
 
 ```sh

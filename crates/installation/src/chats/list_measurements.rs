@@ -32,8 +32,7 @@ pub(super) fn distribution(mut samples: Vec<f64>) -> Value {
 pub(super) fn database_bytes(directory: &std::path::Path) -> u64 {
     std::fs::read_dir(directory)
         .unwrap()
-        .filter_map(|entry| entry.ok()?.metadata().ok())
-        .map(|metadata| metadata.len())
+        .map(|entry| entry.unwrap().metadata().unwrap().len())
         .sum()
 }
 

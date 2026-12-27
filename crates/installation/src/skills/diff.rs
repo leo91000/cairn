@@ -15,8 +15,9 @@ enum Kind {
 /// Unified line diff from `old` to `new`, keeping three lines of context
 /// around changes. Longer unchanged runs become one `gap` line.
 pub fn lines(old: &str, new: &str) -> Option<Vec<SkillDiffLine>> {
-    let old = old.lines().collect::<Vec<_>>();
-    let new = new.lines().collect::<Vec<_>>();
+    // Compare line endings too, then omit them from the displayed text.
+    let old = old.split_inclusive('\n').collect::<Vec<_>>();
+    let new = new.split_inclusive('\n').collect::<Vec<_>>();
     if old.len() > MAX_LINES || new.len() > MAX_LINES {
         return None;
     }
@@ -107,7 +108,7 @@ fn collapse(edits: &[(Kind, &str)]) -> Vec<SkillDiffLine> {
         };
         result.push(SkillDiffLine {
             kind: kind.to_owned(),
-            text: (*text).to_owned(),
+            text: text.lines().next().unwrap_or_default().to_owned(),
         });
     }
     if skipped > 0 {
@@ -171,6 +172,13 @@ mod tests {
                 "~2 unchanged lines",
             ]
         );
+    }
+
+    #[test]
+    fn changing_only_the_final_newline_replaces_the_last_line() {
+        for (old, new) in [("a\nb\n", "a\nb"), ("a\nb", "a\nb\r\n")] {
+            assert_eq!(render(&lines(old, new).unwrap()), [" a", "-b", "+b"]);
+        }
     }
 
     #[test]

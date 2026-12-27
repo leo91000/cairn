@@ -73,11 +73,7 @@ data class PluginGrantDraft(
     val grants: List<PluginInstanceGrant> = emptyList(),
     val runCredentialInstances: List<String> = emptyList(),
 ) {
-    fun without(instance: String) =
-        copy(
-            grants = grants.filter { it.instanceId != instance },
-            runCredentialInstances = runCredentialInstances - instance,
-        )
+    fun without(instance: String) = withAccess(instance, null)
 
     fun withAccess(instance: String, access: PluginGrantAccess?): PluginGrantDraft {
         val allowsRunCredentials =
@@ -114,21 +110,6 @@ data class PluginGrantDraft(
                 else runCredentialInstances,
         )
 
-    fun description(instance: String): String =
-        when (val access = grants.find { it.instanceId == instance }?.access) {
-            is PluginGrantAccess.A -> "Accès complet, y compris les contributions futures"
-            is PluginGrantAccess.B ->
-                access.contributions.joinToString(" ; ") { item ->
-                    "${item.kind} ${item.name} : " +
-                        if (item.resources.isEmpty()) "sans restriction"
-                        else
-                            item.resources.joinToString {
-                                "${it.resourceType} ${it.id} et descendants"
-                            }
-                }
-            null -> "Aucun accès"
-        }
-
     fun key(): String =
         wireJson.encodeToString(
             serializer(),
@@ -144,18 +125,8 @@ data class PluginGrantDraft(
                                         is PluginGrantAccess.B ->
                                             PluginGrantAccess.B(
                                                 access.contributions
-                                                    .sortedBy { it.kind + ":" + it.name }
-                                                    .map {
-                                                        it.copy(
-                                                            resources =
-                                                                it.resources.sortedWith(
-                                                                    compareBy(
-                                                                        { it.resourceType },
-                                                                        { it.id },
-                                                                    )
-                                                                )
-                                                        )
-                                                    }
+                                                    .sortedBy(::contributionKey)
+                                                    .map(::canonicalContribution)
                                             )
                                     }
                             )
@@ -216,13 +187,10 @@ private fun <T> mergeSet(
 private fun contributionKey(contribution: PluginContributionGrant) =
     "${contribution.kind}:${contribution.name}"
 
-private fun contributionValueKey(contribution: PluginContributionGrant) =
-    wireJson.encodeToString(
-        PluginContributionGrant.serializer(),
-        contribution.copy(
-            resources = contribution.resources.sortedWith(compareBy({ it.resourceType }, { it.id }))
-        ),
-    )
+private val resourceOrder = compareBy<PluginResourceRef>({ it.resourceType }, { it.id })
+
+private fun canonicalContribution(contribution: PluginContributionGrant) =
+    contribution.copy(resources = contribution.resources.sortedWith(resourceOrder))
 
 private fun mergeContributions(
     base: List<PluginContributionGrant>,
@@ -238,9 +206,9 @@ private fun mergeContributions(
         val baseItem = baseByKey[key]
         val mineItem = mineByKey[key]
         val theirsItem = theirsByKey[key]
-        val baseValue = baseItem?.let(::contributionValueKey)
-        val mineValue = mineItem?.let(::contributionValueKey)
-        val theirsValue = theirsItem?.let(::contributionValueKey)
+        val baseValue = baseItem?.let(::canonicalContribution)
+        val mineValue = mineItem?.let(::canonicalContribution)
+        val theirsValue = theirsItem?.let(::canonicalContribution)
 
         when {
             mineValue == baseValue -> theirsItem
@@ -266,8 +234,7 @@ private fun mergeContributions(
                     mineItem?.resources.orEmpty().filter {
                         it.resourceType in remoteTypes && it.resourceType !in mergedTypes
                     }
-                val resources =
-                    (merged + retained).sortedWith(compareBy({ it.resourceType }, { it.id }))
+                val resources = (merged + retained).sortedWith(resourceOrder)
                 when {
                     resources.size > 100 -> mineItem ?: theirsItem
                     else -> template.copy(resources = resources)
@@ -326,14 +293,7 @@ private fun mergeCredentialSuppliers(
     return packages.mapNotNull { packageId ->
         val baseSupplier = supplierFor(base, packageId)
         val mineSupplier = supplierFor(mine, packageId)
-        val theirsSupplier = supplierFor(theirs, packageId)
-        val supplier =
-            when {
-                mineSupplier == baseSupplier -> theirsSupplier
-                theirsSupplier == baseSupplier || mineSupplier == theirsSupplier -> mineSupplier
-                else -> mineSupplier
-            }
-        supplier
+        if (mineSupplier == baseSupplier) supplierFor(theirs, packageId) else mineSupplier
     }
 }
 
@@ -418,21 +378,6 @@ fun staleResourceRestrictions(
     return resources.filterNot { it.resourceType in selectable }
 }
 
-private fun Char.isRustWhitespace(): Boolean =
-    this in '\u0009'..'\u000D' ||
-        this == '\u0020' ||
-        this == '\u0085' ||
-        this == '\u00A0' ||
-        this == '\u1680' ||
-        this in '\u2000'..'\u200A' ||
-        this == '\u2028' ||
-        this == '\u2029' ||
-        this == '\u202F' ||
-        this == '\u205F' ||
-        this == '\u3000'
-
-private fun String.hasNonRustWhitespace(): Boolean = any { !it.isRustWhitespace() }
-
 fun PluginManifest.grantContributions(): List<GrantContribution> = buildList {
     fun add(
         kind: String,
@@ -491,7 +436,7 @@ fun PluginManifest.grantContributions(): List<GrantContribution> = buildList {
             label = pluginContributionLabel("runCredentials", ""),
             hint = "Accès direct avec ce compte de service",
         )
-    if (instructions.hasNonRustWhitespace())
+    if (instructions.isNotEmpty() && !RUST_WHITESPACE.matches(instructions))
         add(
             "instructions",
             label = pluginContributionLabel("instructions", ""),
@@ -547,10 +492,12 @@ fun pluginGrantReview(
         .map { it.instanceId }
         .distinct()
         .forEach { id ->
-            if (before.description(id) != after.description(id)) {
+            val previousGrant = before.grants.find { it.instanceId == id }
+            val nextGrant = after.grants.find { it.instanceId == id }
+            if (grantValueKey(previousGrant) != grantValueKey(nextGrant)) {
                 val title = catalog?.connectionLabel(id) ?: id
-                val previous = before.grants.find { it.instanceId == id }?.access
-                val next = after.grants.find { it.instanceId == id }?.access
+                val previous = previousGrant?.access
+                val next = nextGrant?.access
                 val change = "${grantAccessSummary(previous)} → ${grantAccessSummary(next)}"
                 val manifest = catalog?.manifestOf(id)
                 val contributions = manifest?.grantContributions().orEmpty()

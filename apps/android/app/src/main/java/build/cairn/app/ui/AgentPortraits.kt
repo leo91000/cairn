@@ -107,9 +107,6 @@ internal fun AgentPortraitEditor(vm: CairnViewModel, state: Workspace, initial: 
                                 readPortraitBytes(it, 5 * 1024 * 1024)
                             } ?: error("Cette image n’est pas accessible.")
                         }
-                    require(bytes.size <= 5 * 1024 * 1024) {
-                        "Choisissez une image de moins de 5 Mo."
-                    }
                     api.uploadAgentPortrait(agent.id, bytes)
                     refreshAgentPortraits()
                 }
@@ -122,40 +119,33 @@ internal fun AgentPortraitEditor(vm: CairnViewModel, state: Workspace, initial: 
             else "Connectez et activez un compte Codex dans Connexions pour générer des portraits.",
             style = MaterialTheme.typography.bodySmall,
         )
-        if (agent.id.isBlank()) {
-            Text(
-                if (configured) "Un portrait illustré sera créé après l’enregistrement."
-                else "Enregistrez l’agent pour importer un portrait."
-            )
-        } else {
-            if (agent.avatar?.status == "generating")
-                Text("Création du portrait… Vous pouvez continuer à travailler.")
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (configured)
-                    OutlinedButton(
-                        enabled = !state.busy && agent.avatar?.status != "generating",
-                        onClick = {
-                            vm.perform {
-                                api.generateAgentAvatar(AgentInput(agent.id))
-                                refreshAgentPortraits()
-                            }
-                        },
-                    ) {
-                        Text(if (agent.avatar?.url == null) "Générer" else "Régénérer")
-                    }
-                OutlinedButton(enabled = !state.busy, onClick = { upload.launch("image/*") }) {
-                    Text("Importer")
+        if (agent.avatar?.status == "generating")
+            Text("Création du portrait… Vous pouvez continuer à travailler.")
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (configured)
+                OutlinedButton(
+                    enabled = !state.busy && agent.avatar?.status != "generating",
+                    onClick = {
+                        vm.perform {
+                            api.generateAgentAvatar(AgentInput(agent.id))
+                            refreshAgentPortraits()
+                        }
+                    },
+                ) {
+                    Text(if (agent.avatar?.url == null) "Générer" else "Régénérer")
                 }
+            OutlinedButton(enabled = !state.busy, onClick = { upload.launch("image/*") }) {
+                Text("Importer")
             }
-            Text(
-                "PNG, JPEG ou WebP · 5 Mo maximum. Le portrait est enregistré immédiatement.",
-                style = MaterialTheme.typography.bodySmall,
-            )
-            if (agent.avatar?.status == "failed")
-                Text(
-                    "Le portrait n’a pas pu être généré. Réessayez ou importez une image.",
-                    color = MaterialTheme.colorScheme.error,
-                )
         }
+        Text(
+            "PNG, JPEG ou WebP · 5 Mo maximum. Le portrait est enregistré immédiatement.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        if (agent.avatar?.status == "failed")
+            Text(
+                "Le portrait n’a pas pu être généré. Réessayez ou importez une image.",
+                color = MaterialTheme.colorScheme.error,
+            )
     }
 }

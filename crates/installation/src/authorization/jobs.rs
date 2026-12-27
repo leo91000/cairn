@@ -17,7 +17,7 @@ impl Jobs {
     }
 
     pub(crate) fn revoke_run(&self, id: &str) {
-        self.revoke(|job| job.run_id == id || job.requesters.iter().any(|p| p.run_id == id));
+        self.revoke(|job| job.run_id == id || job.requesters.iter().any(|p| p.chat.id == id));
     }
 
     pub(crate) fn revoke_chat(&self, id: &str) {
@@ -129,7 +129,6 @@ fn cancelled_turn(run: &Value) -> Option<CancelledTurn> {
 struct Requester {
     prior_stop: Option<CancelledTurn>,
     chat: Conversation,
-    run_id: String,
     profile: Profile,
 }
 
@@ -183,7 +182,6 @@ impl Accepted {
                         Ok(Requester {
                             prior_stop: cancelled_turn(&run),
                             profile: Profile::capture(db, &parent.agent_id)?,
-                            run_id: parent.id.clone(),
                             chat: parent,
                         })
                     })
@@ -270,7 +268,7 @@ impl Accepted {
                 db.conversation(&parent.chat.id)?,
                 "Requesting conversation removed",
             )?;
-            let parent_run = required(db.run(&parent.run_id)?, "Requesting run removed")?;
+            let parent_run = required(db.run(&parent.chat.id)?, "Requesting run removed")?;
             if parent_chat.lifecycle != ConversationLifecycle::Active
                 || parent_chat.created_at != parent.chat.created_at
                 || parent_chat.requested_by != parent.chat.requested_by
@@ -319,64 +317,9 @@ impl Accepted {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plugin_grant_fixture::{Fixture, contribution, support};
+    use crate::plugin_grant_fixture::{Fixture, OperationState, contribution, support};
     use serde_json::json;
     use std::sync::atomic::{AtomicBool, Ordering};
-
-    #[derive(Clone, Copy)]
-    enum AcceptedSourceCase {
-        Complete,
-        Ancestry,
-        Grant,
-        Delete,
-        Delivery,
-    }
-
-    impl AcceptedSourceCase {
-        fn label(self) -> &'static str {
-            match self {
-                Self::Complete => "complete",
-                Self::Ancestry => "ancestry",
-                Self::Grant => "grant",
-                Self::Delete => "delete",
-                Self::Delivery => "delivery",
-            }
-        }
-    }
-
-    #[derive(Clone, Copy)]
-    enum OperationState {
-        Running,
-        Completed,
-        Failed,
-        Cancelled,
-        Missing,
-        Other,
-    }
-
-    impl OperationState {
-        fn from_value(value: &Value) -> Self {
-            match value["state"].as_str() {
-                Some("running") => Self::Running,
-                Some("completed") => Self::Completed,
-                Some("failed") => Self::Failed,
-                Some("cancelled") => Self::Cancelled,
-                None => Self::Missing,
-                Some(_) => Self::Other,
-            }
-        }
-
-        fn label(self) -> &'static str {
-            match self {
-                Self::Running => "running",
-                Self::Completed => "completed",
-                Self::Failed => "failed",
-                Self::Cancelled => "cancelled",
-                Self::Missing => "missing",
-                Self::Other => "other",
-            }
-        }
-    }
 
     async fn accepted() -> (Fixture, String, Value, Authorization) {
         let (f, bearer) = Fixture::delegated_manager().await;
@@ -460,16 +403,9 @@ mod tests {
     #[tokio::test]
     async fn explicit_stop_revokes_completed_jobs_even_if_the_chat_resumes() {
         let (f, _, run, job) = accepted().await;
-        let run_id = text(&run, "chatId").to_owned();
-        let chat =
-            f.s.store
-                .read(move |db| db.conversation(&run_id))
-                .await
-                .unwrap()
-                .unwrap();
         complete(&f, &run).await;
         f.s.worker
-            .stop_chat_live(&f.s, &chat.id, Authorization::default())
+            .stop_chat_live(&f.s, text(&run, "chatId"), Authorization::default())
             .await
             .unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(1), job.cancelled())
@@ -597,13 +533,7 @@ mod tests {
 
     #[tokio::test]
     async fn accepted_source_jobs_keep_the_original_invocation_after_normal_completion() {
-        for (change, case) in [
-            ("complete", AcceptedSourceCase::Complete),
-            ("ancestry", AcceptedSourceCase::Ancestry),
-            ("grant", AcceptedSourceCase::Grant),
-            ("delete", AcceptedSourceCase::Delete),
-            ("delivery", AcceptedSourceCase::Delivery),
-        ] {
+        for change in ["complete", "ancestry", "grant", "delete", "delivery"] {
             let (f, bearer) = Fixture::delegated_manager().await;
             let installed = crate::common::package_install(&f.s, &json!({
                 "manifest": {
@@ -704,8 +634,7 @@ mod tests {
                             OperationState::from_value(&state)
                         });
                 panic!(
-                    "case={} phase=handler_entry elapsed_ms={} timeout_ms=10000 operation_state={}",
-                    case.label(),
+                    "case={change} phase=handler_entry elapsed_ms={} timeout_ms=10000 operation_state={}",
                     elapsed_ms,
                     operation_state.label(),
                 );
@@ -753,22 +682,12 @@ mod tests {
             tokio::pin!(completion);
             if change == "complete" {
                 tokio::time::pause();
-                assert!(
-                    std::future::poll_fn(|cx| {
-                        std::task::Poll::Ready(std::future::Future::poll(completion.as_mut(), cx))
-                    })
-                    .await
-                    .is_pending()
-                );
+                assert!(futures_util::poll!(&mut completion).is_pending());
                 // A valid HTTP request can outlast the old ten-second fixture
                 // deadline while remaining inside its real fifteen-second budget.
                 tokio::time::advance(std::time::Duration::from_secs(11)).await;
                 assert!(
-                    std::future::poll_fn(|cx| {
-                        std::task::Poll::Ready(std::future::Future::poll(completion.as_mut(), cx))
-                    })
-                    .await
-                    .is_pending(),
+                    futures_util::poll!(&mut completion).is_pending(),
                     "a valid HTTP request may remain running beyond the fixture's ten seconds"
                 );
                 tokio::time::resume();
@@ -782,8 +701,7 @@ mod tests {
                 } else {
                     "failed"
                 },
-                "case={} phase=terminal_state_assertion",
-                case.label(),
+                "case={change} phase=terminal_state_assertion",
             );
             assert_eq!(
                 f.uploads.load(Ordering::SeqCst),

@@ -183,13 +183,13 @@ mod tests {
 
     #[test]
     fn threads_join_work_that_becomes_urgent() {
-        if std::thread::available_parallelism().unwrap().get() < 2 {
-            return;
-        }
+        let working = AtomicUsize::new(0);
         let pace = Limited(AtomicUsize::new(1));
         let threads = Mutex::new(HashSet::<ThreadId>::new());
         let joined = Condvar::new();
-        for_each(
+        for_each_within(
+            &working,
+            2,
             200,
             &pace,
             || (),
@@ -201,8 +201,6 @@ mod tests {
                     assert_eq!(threads.len(), 1);
                 } else {
                     pace.0.store(MAX_WORKERS, Ordering::Relaxed);
-                    // Other operations of this process can hold every extra
-                    // thread for a while, but not for this long.
                     let deadline = Instant::now() + Duration::from_secs(20);
                     while threads.len() < 2 && Instant::now() < deadline {
                         threads = joined

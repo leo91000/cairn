@@ -159,7 +159,10 @@ const defaultEffort = computed(() => (followsReasoningDefault.value ? inheritedR
 const effectiveEffort = computed(() => reasoning.value || defaultEffort.value)
 // Speeds Codex names in this catalog, to label a saved speed the selected model lacks.
 const knownTiers = computed(() => catalog.value.models.flatMap(item => item.serviceTiers ?? []))
-const tiers = computed(() => selected.value?.serviceTiers ?? [])
+const tiers = computed(() => [
+  { id: STANDARD_SPEED, name: speedLabel(STANDARD_SPEED) },
+  ...(selected.value?.serviceTiers ?? []),
+])
 const inheritedSpeed = computed(() => inheriting.value ? inheritedSpeedValue.value : '')
 const currentSpeed = computed(() => effectiveSpeed(speed.value, inheritedSpeed.value))
 const speedShown = computed(() => showsSpeed(provider.value, selected.value, speed.value || inheritedSpeed.value))
@@ -175,8 +178,8 @@ const speedDefault = computed(() => inheritedSpeed.value
   ? props.variant === 'field' ? 'Installation default' : props.defaultSource === 'conversation' ? 'Conversation default' : 'Agent default'
   : 'Default')
 const defaultSpeedValue = computed(() => effectiveSpeed('', inheritedSpeed.value))
-const hasKnownDefaultSpeed = computed(() => defaultSpeedValue.value === STANDARD_SPEED || tiers.value.some(tier => tier.id === defaultSpeedValue.value))
-const unsupportedSpeed = computed(() => !!speed.value && speed.value !== STANDARD_SPEED && !tiers.value.some(tier => tier.id === speed.value))
+const hasKnownDefaultSpeed = computed(() => tiers.value.some(tier => tier.id === defaultSpeedValue.value))
+const unsupportedSpeed = computed(() => !!speed.value && !tiers.value.some(tier => tier.id === speed.value))
 const summary = computed(() => [current.value.label, modelLabel.value, effectiveEffort.value && `${effortLabel(effectiveEffort.value)} reasoning`, speedTag.value && `${speedTag.value.replace(/( requested)?$/, ' speed$1')}`].filter(Boolean).join(' · '))
 const redundantClaudeDefault = computed(() => {
   if (provider.value !== 'claude')
@@ -494,9 +497,10 @@ function setFollowDefault(follow: boolean, pinValue: string) {
 // Switching between routes of one model keeps a reasoning level they share.
 function chooseRoute(value: string) {
   const effort = effectiveEffort.value
+  const destination = selected.value && (routeOf(selected.value, value) ?? selected.value)
   emit('reasoningChoice', { kind: 'untouched' })
   model.value = value
-  reasoning.value = efforts.value.some(option => option.reasoningEffort === effort) ? effort : ''
+  reasoning.value = destination?.supportedReasoningEfforts?.some(option => option.reasoningEffort === effort) ? effort : ''
 }
 
 function chooseDefaultReasoning() {
@@ -762,25 +766,16 @@ onBeforeUnmount(() => removeEventListener('resize', place))
           </div>
         </section>
         <section v-if="!disconnected || searching || query" class="contents" aria-label="Model">
-          <div v-if="!disconnected && provider === 'opencode'" class="flex gap-2.5 rounded-xl border border-line bg-surface px-3 py-2.5 text-2xs">
+          <div v-if="!disconnected && (provider === 'opencode' || provider === 'antigravity')" class="flex gap-2.5 rounded-xl border border-line bg-surface px-3 py-2.5 text-2xs">
             <Icon :name="Info" :size="15" class="mt-0.5 shrink-0 text-accent" />
             <div>
               <p class="font-semibold text-ink">
-                Models from your connections
+                {{ provider === 'opencode' ? 'Models from your connections' : 'Models from your Antigravity connections' }}
               </p>
               <p class="mt-1 text-muted">
-                Access depends on your provider’s plan, balance and Privacy settings. A listed model may still be blocked when you use it.
-              </p>
-            </div>
-          </div>
-          <div v-else-if="!disconnected && provider === 'antigravity'" class="flex gap-2.5 rounded-xl border border-line bg-surface px-3 py-2.5 text-2xs">
-            <Icon :name="Info" :size="15" class="mt-0.5 shrink-0 text-accent" />
-            <div>
-              <p class="font-semibold text-ink">
-                Models from your Antigravity connections
-              </p>
-              <p class="mt-1 text-muted">
-                Each model runs only on connections of the kind that offers it: Gemini API key, Google Cloud or Google account.
+                {{ provider === 'opencode'
+                  ? 'Access depends on your provider’s plan, balance and Privacy settings. A listed model may still be blocked when you use it.'
+                  : 'Each model runs only on connections of the kind that offers it: Gemini API key, Google Cloud or Google account.' }}
               </p>
             </div>
           </div>
@@ -1008,21 +1003,6 @@ onBeforeUnmount(() => removeEventListener('resize', place))
                   <Icon v-if="!speed" :name="Check" :size="12" />{{ speedDefault }} · {{ speedLabel(defaultSpeedValue, knownTiers) }}
                 </button>
                 <button
-                  type="button"
-                  role="radio"
-                  :aria-checked="speed === STANDARD_SPEED || (!speed && hasKnownDefaultSpeed && defaultSpeedValue === STANDARD_SPEED)"
-                  :title="hasKnownDefaultSpeed && defaultSpeedValue === STANDARD_SPEED ? speedDefault : undefined"
-                  class="effort-chip"
-                  :disabled="disabled"
-                  @click="chooseSpeed(STANDARD_SPEED)"
-                >
-                  <Icon v-if="speed === STANDARD_SPEED || (!speed && hasKnownDefaultSpeed && defaultSpeedValue === STANDARD_SPEED)" :name="Check" :size="12" />Standard<span
-                    v-if="hasKnownDefaultSpeed && defaultSpeedValue === STANDARD_SPEED && speed && speed !== defaultSpeedValue"
-                    class="size-1.5 rounded-full bg-accent/70"
-                    aria-hidden="true"
-                  />
-                </button>
-                <button
                   v-for="tier in tiers"
                   :key="tier.id"
                   type="button"
@@ -1033,7 +1013,7 @@ onBeforeUnmount(() => removeEventListener('resize', place))
                   :disabled="disabled"
                   @click="chooseSpeed(tier.id)"
                 >
-                  <Icon v-if="speed === tier.id || (!speed && hasKnownDefaultSpeed && defaultSpeedValue === tier.id)" :name="Check" :size="12" /><Icon :name="Gauge" :size="12" />{{ tier.name }}<span
+                  <Icon v-if="speed === tier.id || (!speed && hasKnownDefaultSpeed && defaultSpeedValue === tier.id)" :name="Check" :size="12" /><Icon v-if="tier.id !== STANDARD_SPEED" :name="Gauge" :size="12" />{{ tier.name }}<span
                     v-if="hasKnownDefaultSpeed && defaultSpeedValue === tier.id && speed && speed !== defaultSpeedValue"
                     class="size-1.5 rounded-full bg-accent/70"
                     aria-hidden="true"

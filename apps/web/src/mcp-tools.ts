@@ -29,10 +29,6 @@ function words(name: string) {
   return name.split(/[_\-.\s/]+/).filter(Boolean).map(part => part.toLowerCase())
 }
 
-function label(key: string) {
-  return key ? key[0]!.toUpperCase() + key.slice(1) : 'Other'
-}
-
 /**
  * Groups a catalogue by the word after the prefix every tool shares (`acme_blog_get` and
  * `acme_blog_delete` make « Blog »). A family needs at least two tools.
@@ -46,18 +42,14 @@ export function groupTools(tools: McpTool[]): ToolGroup[] {
   while (split.every(parts => parts.length > shared + 1 && parts[shared] === split[0]![shared]))
     shared++
 
-  const groups = new Map<string, McpTool[]>()
-  tools.forEach((tool, index) => {
-    const key = split[index]![shared] ?? ''
-    groups.set(key, [...(groups.get(key) ?? []), tool])
-  })
+  const groups = Map.groupBy(tools, (_, index) => split[index]![shared] ?? '')
   const other: McpTool[] = []
   const result: ToolGroup[] = []
   for (const [key, members] of groups) {
     if (!key || members.length < 2)
       other.push(...members)
     else
-      result.push({ key, label: label(key), tools: members })
+      result.push({ key, label: key[0]!.toUpperCase() + key.slice(1), tools: members })
   }
 
   if (result.length < 2)
@@ -103,6 +95,15 @@ export function agentsWithAccess(agents: Agent[], connection: Pick<McpView, 'id'
 }
 
 export type ConnectionHealth = 'error' | 'sign-in' | 'credentials' | 'untested' | 'connected' | 'off'
+
+export const healthLabels: Record<ConnectionHealth, string> = {
+  'error': 'Connection error',
+  'sign-in': 'Sign in required',
+  'credentials': 'Credentials required',
+  'untested': 'Not tested',
+  'connected': 'Connected',
+  'off': 'Off',
+}
 
 type HealthFields = Pick<McpView, 'enabled' | 'state' | 'auth' | 'signedIn' | 'hasToken'>
 

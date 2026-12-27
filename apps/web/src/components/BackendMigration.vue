@@ -6,13 +6,11 @@ import UiButton from './UiButton.vue'
 import VirtualSelect from './VirtualSelect.vue'
 
 interface Migration {
-  chatId: string
   required: boolean
   optional?: boolean
   fromBackend: 'native' | 'firecracker'
   toBackend: 'native' | 'firecracker'
   nodes: { id: string, name: string }[]
-  conversion?: boolean
   pending: boolean
   environmentExpired?: boolean
   reason?: string | null
@@ -24,6 +22,7 @@ const state = ref<Migration>()
 const destination = ref('')
 const confirm = ref(false)
 const busy = ref(false)
+const loading = ref(false)
 const error = ref('')
 const completed = ref(false)
 const label = computed(() => state.value?.toBackend === 'native' ? 'native execution' : 'a Firecracker VM')
@@ -36,6 +35,7 @@ onUnmounted(() => {
 })
 
 async function load() {
+  loading.value = true
   try {
     const value = await api<Migration>(`/nodes/placement/${props.chatId}/backend-migration`)
     if (stopped)
@@ -51,10 +51,10 @@ async function load() {
     error.value = ''
   }
   catch (e) {
-    // Non-owner views do not expose migration controls.
-    if (state.value)
+    if (!stopped)
       error.value = e instanceof Error ? e.message : 'Unable to read migration progress'
   }
+  finally { loading.value = false }
 
   if (!stopped && state.value?.pending)
     timer = setTimeout(load, 1500)
@@ -87,11 +87,19 @@ async function migrate() {
 </script>
 
 <template>
-  <section v-if="state?.required || state?.optional || state?.pending || completed" class="mt-3 border-t border-line pt-3" aria-label="Change execution backend">
+  <section v-if="state?.required || state?.optional || state?.pending || completed || error" class="mt-3 border-t border-line pt-3" aria-label="Change execution backend">
     <h3 class="m-0! text-xs! font-semibold text-ink">
       Change execution backend
     </h3>
-    <template v-if="completed">
+    <UiButton
+      v-if="!state"
+      size="small"
+      :disabled="loading"
+      @click="load"
+    >
+      Retry loading migration details
+    </UiButton>
+    <template v-else-if="completed">
       <p role="status">
         Execution backend changed. Continue in this conversation.
       </p>
@@ -141,7 +149,7 @@ async function migrate() {
         Authorize a destination machine on the agent's page before migrating.
       </p>
     </template>
-    <p v-if="error" role="alert" class="text-coral">
+    <p v-if="error && !confirm" role="alert" class="text-coral">
       {{ error }}
     </p>
     <Modal v-if="confirm" title="Migrate this conversation?" @close="confirm = false">
@@ -155,6 +163,9 @@ async function migrate() {
         <p>The next environment starts on the selected machine with a fresh engine session and the conversation history. It waits for capacity there while that machine stays authorized.</p>
         <p v-if="!state?.environmentExpired">
           The current turn stops and open questions close. A completed turn’s scheduled wait can resume on the destination. If a turn stops with a pending wait, Cairn keeps that wait, its recorded results and queued messages until your next message.
+        </p>
+        <p v-if="error" role="alert" class="text-coral">
+          {{ error }}
         </p>
         <div class="mt-4 flex justify-end gap-2">
           <UiButton :disabled="busy" @click="confirm = false">

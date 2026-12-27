@@ -532,13 +532,8 @@ it('moves focus from any hidden Settings panel control to its section link or th
   expect(fallback).toHaveBeenCalledOnce()
 })
 
-it('focuses the matching section when an editor Overview card hides and the matching card when a compact-only control hides', async () => {
-  const card = focusTarget()
-  const compact = focusTarget(false)
-  const projects = focusTarget()
+function captureEditorResize() {
   const changed = Promise.withResolvers<ResizeObserverCallback>()
-  vi.mocked(card.element.getAttribute).mockReturnValue('projects')
-  vi.mocked(compact.element.getAttribute).mockReturnValue('projects')
   vi.stubGlobal('CSS', { escape: (value: string) => value })
   vi.stubGlobal('ResizeObserver', class {
     constructor(callback: ResizeObserverCallback) {
@@ -548,6 +543,16 @@ it('focuses the matching section when an editor Overview card hides and the matc
     observe = vi.fn()
     disconnect = vi.fn()
   })
+  return changed.promise
+}
+
+it('focuses the matching section when an editor Overview card hides and the matching card when a compact-only control hides', async () => {
+  const card = focusTarget()
+  const compact = focusTarget(false)
+  const projects = focusTarget()
+  vi.mocked(card.element.getAttribute).mockReturnValue('projects')
+  vi.mocked(compact.element.getAttribute).mockReturnValue('projects')
+  const layoutChanged = captureEditorResize()
 
   const document = Object.assign(new EventTarget(), { activeElement: card.element })
   const scope = effectScope()
@@ -563,7 +568,7 @@ it('focuses the matching section when an editor Overview card hides and the matc
       querySelector: (selector: string) => selector === '[data-editor-overview-section="projects"]' ? card.element : null,
     } as unknown as HTMLElement
     await nextTick()
-    const resize = await changed.promise
+    const resize = await layoutChanged
 
     card.getClientRects.mockReturnValue([])
     resize([], {} as ResizeObserver)
@@ -586,16 +591,7 @@ it('focuses the editor heading when a layout change hides an Overview navigation
   const control = focusTarget()
   const overview = focusTarget(false)
   const heading = focusTarget()
-  const layoutChanged = Promise.withResolvers<ResizeObserverCallback>()
-  vi.stubGlobal('CSS', { escape: (value: string) => value })
-  vi.stubGlobal('ResizeObserver', class {
-    constructor(callback: ResizeObserverCallback) {
-      layoutChanged.resolve(callback)
-    }
-
-    observe = vi.fn()
-    disconnect = vi.fn()
-  })
+  const layoutChanged = captureEditorResize()
   const scope = effectScope()
   const { sectionList, editorHeading } = scope.run(() => useEditorSectionReturn(ref()))!
   try {
@@ -608,7 +604,7 @@ it('focuses the editor heading when a layout change hides an Overview navigation
     } as unknown as HTMLElement
     editorHeading.value = heading.element
     await nextTick()
-    const resize = await layoutChanged.promise
+    const resize = await layoutChanged
 
     resize([], {} as ResizeObserver)
     expect(heading.focus).not.toHaveBeenCalled()
@@ -624,16 +620,7 @@ it('focuses the editor heading when a layout change hides an Overview navigation
 it('restores focus to a visible counterpart when the editor layout hides the original control', async () => {
   const activeSection = focusTarget()
   const back = focusTarget(false)
-  const layoutChanged = Promise.withResolvers<ResizeObserverCallback>()
-  vi.stubGlobal('CSS', { escape: (value: string) => value })
-  vi.stubGlobal('ResizeObserver', class {
-    constructor(callback: ResizeObserverCallback) {
-      layoutChanged.resolve(callback)
-    }
-
-    observe = vi.fn()
-    disconnect = vi.fn()
-  })
+  const layoutChanged = captureEditorResize()
   const documentEvents = Object.assign(new EventTarget(), { activeElement: activeSection.element as HTMLElement | null })
   const scope = effectScope()
   const { sectionList, compactReturn } = scope.run(() => useEditorSectionReturn(ref('server')))!
@@ -645,7 +632,7 @@ it('restores focus to a visible counterpart when the editor layout hides the ori
     } as unknown as HTMLElement
     compactReturn.value = back.element as HTMLAnchorElement
     await nextTick()
-    const resize = await layoutChanged.promise
+    const resize = await layoutChanged
     const focus = (type: string, target: HTMLElement) => {
       const event = new Event(type)
       Object.defineProperty(event, 'target', { value: target })

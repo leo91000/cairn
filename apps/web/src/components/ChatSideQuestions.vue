@@ -131,25 +131,18 @@ watch([text, quote, itemId, replyEventId, focus], () => {
 
 // Answers that arrived while the panel was closed are highlighted until read.
 const seen = ref(new Set<string>())
-let known = ''
-watch(() => [props.chatId, props.questions, focusEvents.value] as const, ([chatId, questions]) => {
-  if (known !== chatId) {
-    draftRevision++
-    known = chatId
-    seen.value = new Set(questions.filter(question => question.status !== 'pending').map(question => question.id))
-    open.value = false
-    text.value = ''
-    quote.value = ''
-    itemId.value = ''
-    replyEventId.value = null
-    focus.value = ''
-    focusEvents.value = []
-    error.value = ''
-    submission = undefined
-  }
-
-  if (open.value)
-    markSeen()
+watch(() => props.chatId, () => {
+  draftRevision++
+  seen.value = new Set(props.questions.filter(question => question.status !== 'pending').map(question => question.id))
+  open.value = false
+  text.value = ''
+  quote.value = ''
+  itemId.value = ''
+  replyEventId.value = null
+  focus.value = ''
+  focusEvents.value = []
+  error.value = ''
+  submission = undefined
 }, { immediate: true })
 
 const shown = computed(() => props.questions.filter((question) => {
@@ -164,9 +157,14 @@ const shown = computed(() => props.questions.filter((question) => {
   return start !== undefined && end !== undefined && id >= start && id <= end
 }).toReversed())
 
-function markSeen() {
-  seen.value = new Set([...seen.value, ...shown.value.filter(question => question.status !== 'pending').map(question => question.id)])
-}
+watchEffect(() => {
+  if (!open.value || (props.docked && props.covered))
+    return
+  for (const question of shown.value) {
+    if (question.status !== 'pending')
+      seen.value.add(question.id)
+  }
+}, { flush: 'post' })
 
 const engine = computed(() => props.provider ? providers[props.provider].label : 'The agent')
 const indicator = computed(() => sideQuestionIndicator({
@@ -198,7 +196,6 @@ function ask(about: { itemId: string, replyEventId: number | null, quote: string
   open.value = true
   asking.value = true
   focus.value = ''
-  markSeen()
 }
 
 /** Opens the panel, on the side questions about one reply when `item` is given. */
@@ -232,8 +229,6 @@ function show(reply?: {
     explain.value = false
     resetListFocus()
   }
-
-  markSeen()
 }
 
 function resetListFocus() {
@@ -246,7 +241,6 @@ function resetListFocus() {
 
 function showAll() {
   focus.value = ''
-  markSeen()
   resetListFocus()
 }
 

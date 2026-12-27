@@ -206,7 +206,7 @@ fn zram_without_writeback(device: &Path) -> Result<bool> {
 
 fn qualify_swap() -> Result<()> {
     let swaps = parse_swaps(&fs::read_to_string("/proc/swaps")?)?;
-    if swaps.is_empty() || swaps.iter().all(|swap| swap.free_bytes == 0) {
+    if swaps.iter().all(|swap| swap.free_bytes == 0) {
         return Err(Error::unavailable(
             "Memory reclamation requires available compressed or encrypted swap.",
         ));

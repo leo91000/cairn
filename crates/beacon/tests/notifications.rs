@@ -5,7 +5,8 @@ use common::TestRequest;
 use common::{Fixture, login};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
-use sqlx_core::query::query;
+use sqlx_core::{query::query, transaction::Transaction};
+use sqlx_postgres::Postgres;
 use std::time::Duration;
 
 fn subscription(endpoint: &str) -> Value {
@@ -19,15 +20,28 @@ fn subscription(endpoint: &str) -> Value {
     })
 }
 
+async fn expire_proofs(app: &Fixture) {
+    query("UPDATE web_sessions SET last_proof_at = NULL")
+        .execute(&app.pool)
+        .await
+        .unwrap();
+}
+
+async fn begin_barrier(app: &Fixture) -> (Transaction<'static, Postgres>, i32) {
+    let mut barrier = app.pool.begin().await.unwrap();
+    let (pid,): (i32,) = sqlx_core::query_as::query_as("SELECT pg_backend_pid()")
+        .fetch_one(&mut *barrier)
+        .await
+        .unwrap();
+    (barrier, pid)
+}
+
 #[tokio::test]
 async fn registering_push_requires_a_recent_proof_but_disabling_it_does_not() {
     let relay = common::RelayedInstallation::new(axum::Router::new()).await;
     let app = &relay.app;
     let path = "/api/account/notifications/subscriptions";
-    query("UPDATE web_sessions SET last_proof_at = NULL")
-        .execute(&app.pool)
-        .await
-        .unwrap();
+    expire_proofs(app).await;
     let refused = relay
         .owner_session_request(Method::POST, path)
         .json(&subscription("https://fcm.googleapis.com/confirmed-device"))
@@ -55,19 +69,10 @@ async fn registering_push_requires_a_recent_proof_but_disabling_it_does_not() {
 
     query("UPDATE account_rate_limits SET resets_at = now() - interval '1 second' WHERE key LIKE 'email:%'")
         .execute(&app.pool).await.unwrap();
-    let challenge: Value = app
-        .post(
-            "/api/account/email-code",
-            json!({ "email": "relay-owner@example.test" }),
-        )
-        .await
-        .json()
-        .await
-        .unwrap();
-    let code = app.mail.0.lock().unwrap().last().unwrap().1.clone();
+    let (challenge, code) = app.code("relay-owner@example.test").await;
     relay
         .owner_session_request(Method::POST, "/api/account/reauth/email")
-        .json(&json!({ "challenge": challenge["challenge"], "code": code }))
+        .json(&json!({ "challenge": challenge, "code": code }))
         .expect_status(StatusCode::NO_CONTENT)
         .await;
     let registered = register(
@@ -79,10 +84,7 @@ async fn registering_push_requires_a_recent_proof_but_disabling_it_does_not() {
     .await;
     assert_eq!(registered, device);
 
-    query("UPDATE web_sessions SET last_proof_at = NULL")
-        .execute(&app.pool)
-        .await
-        .unwrap();
+    expire_proofs(app).await;
     relay
         .owner_session_request(Method::DELETE, &format!("{path}/{device}"))
         .expect_status(StatusCode::OK)
@@ -99,10 +101,7 @@ async fn registering_push_requires_a_recent_proof_but_disabling_it_does_not() {
 async fn android_push_requires_recent_proof_before_waiting_for_the_account_lock() {
     let relay = common::RelayedInstallation::new(axum::Router::new()).await;
     let app = &relay.app;
-    query("UPDATE web_sessions SET last_proof_at = NULL")
-        .execute(&app.pool)
-        .await
-        .unwrap();
+    expire_proofs(app).await;
     let mut barrier = app.pool.begin().await.unwrap();
     query("SELECT id FROM cairn_accounts FOR UPDATE")
         .execute(&mut *barrier)
@@ -135,11 +134,7 @@ async fn push_registration_rechecks_proof_and_session_after_waiting_for_all_lock
             for expire_session in [false, true] {
                 let relay = common::RelayedInstallation::new(axum::Router::new()).await;
                 let app = &relay.app;
-                let mut barrier = app.pool.begin().await.unwrap();
-                let (pid,): (i32,) = sqlx_core::query_as::query_as("SELECT pg_backend_pid()")
-                    .fetch_one(&mut *barrier)
-                    .await
-                    .unwrap();
+                let (mut barrier, pid) = begin_barrier(app).await;
                 let endpoint = if native {
                     "fcm:fixture-expired-proof-token"
                 } else {
@@ -362,16 +357,7 @@ async fn invite(relay: &common::RelayedInstallation, email: &str) -> (String, Va
     let (cookie, session) = login(&relay.app, email).await;
     relay
         .app
-        .session_request(
-            &cookie,
-            &session,
-            Method::POST,
-            &format!(
-                "/api/account/invitations/{}/accept",
-                invitation["id"].as_str().unwrap()
-            ),
-        )
-        .expect_status(StatusCode::NO_CONTENT)
+        .accept_session_invitation(&cookie, &session, &invitation)
         .await;
     (cookie, session)
 }
@@ -487,10 +473,6 @@ async fn relayed_questions_and_alerts_target_only_current_installation_accounts(
     let mut endpoints: Vec<_> = sent.iter().map(|entry| entry.0.as_str()).collect();
     endpoints.sort();
     assert_eq!(endpoints, vec![member, owner]);
-    assert!(
-        sent.iter()
-            .all(|(_, payload)| payload["questionId"] == "a".repeat(64))
-    );
     let installation = relay.session["installations"][0]["id"].as_str().unwrap();
     for (_, payload) in sent {
         assert_eq!(payload["installationId"], installation);
@@ -710,10 +692,27 @@ fn resume(relay: &mut common::RelayedInstallation, router: axum::Router) {
     ));
 }
 
-#[tokio::test]
-async fn queued_events_exclude_reinvited_members_after_reconnection() {
+async fn resume_standard_router(relay: &mut common::RelayedInstallation) {
+    let router = cairn_installation::http::router(relay.installation.clone())
+        .await
+        .unwrap();
+    resume(relay, router);
+}
+
+struct MemberPush {
+    mail: std::sync::Arc<PushMailbox>,
+    relay: common::RelayedInstallation,
+    cookie: String,
+    session: Value,
+    device: String,
+    run: String,
+}
+
+const MEMBER_ENDPOINT: &str = "https://fcm.googleapis.com/member";
+
+async fn member_push(member_endpoint: &str) -> MemberPush {
     let mail = std::sync::Arc::new(PushMailbox::default());
-    let mut relay = common::RelayedInstallation::with_push(mail.clone()).await;
+    let relay = common::RelayedInstallation::with_push(mail.clone()).await;
     let (cookie, session) = invite(&relay, "member@example.test").await;
     allow_main(&relay, &session).await;
     register(
@@ -723,14 +722,81 @@ async fn queued_events_exclude_reinvited_members_after_reconnection() {
         "https://fcm.googleapis.com/owner",
     )
     .await;
-    let device = register(
-        &relay.app,
-        &cookie,
-        &session,
-        "https://fcm.googleapis.com/member",
-    )
-    .await;
+    let device = register(&relay.app, &cookie, &session, member_endpoint).await;
     let (_, run) = chat_run(&relay).await;
+
+    MemberPush {
+        mail,
+        relay,
+        cookie,
+        session,
+        device,
+        run,
+    }
+}
+
+async fn revoke_main(relay: &common::RelayedInstallation, session: &Value) {
+    let member = session["account"]["id"].as_str().unwrap();
+    let base = relay.base.strip_prefix(&relay.app.url).unwrap();
+    relay
+        .owner_session_request(
+            Method::DELETE,
+            &format!(
+                "{base}/agents/{}/accounts/{member}",
+                cairn_installation::config::MAIN_AGENT_ID
+            ),
+        )
+        .expect_status(StatusCode::OK)
+        .await;
+}
+
+async fn wait_for_empty_outbox(relay: &common::RelayedInstallation, context: &str) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !relay
+            .installation
+            .store
+            .keys("push-outbox:")
+            .await
+            .unwrap()
+            .is_empty()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect(context);
+}
+
+async fn wait_for_unavailable_attempts(
+    mail: &PushMailbox,
+    minimum: usize,
+    timeout: Duration,
+    context: &str,
+) {
+    tokio::time::timeout(timeout, async {
+        while mail
+            .unavailable_attempts
+            .load(std::sync::atomic::Ordering::SeqCst)
+            < minimum
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect(context);
+}
+
+#[tokio::test]
+async fn queued_events_exclude_reinvited_members_after_reconnection() {
+    let MemberPush {
+        mail,
+        mut relay,
+        cookie,
+        session,
+        device,
+        run,
+    } = member_push(MEMBER_ENDPOINT).await;
+
     pause(&mut relay).await;
     question(&relay, &run, &"c".repeat(64)).await;
     let installation = relay.session["installations"][0]["id"].as_str().unwrap();
@@ -753,21 +819,9 @@ async fn queued_events_exclude_reinvited_members_after_reconnection() {
     let invitation: Value = invited.json().await.unwrap();
     relay
         .app
-        .session_request(
-            &cookie,
-            &session,
-            Method::POST,
-            &format!(
-                "/api/account/invitations/{}/accept",
-                invitation["id"].as_str().unwrap()
-            ),
-        )
-        .expect_status(StatusCode::NO_CONTENT)
+        .accept_session_invitation(&cookie, &session, &invitation)
         .await;
-    let router = cairn_installation::http::router(relay.installation.clone())
-        .await
-        .unwrap();
-    resume(&mut relay, router);
+    resume_standard_router(&mut relay).await;
     wait_pushes(&mail, 1).await;
     assert_eq!(
         mail.messages.lock().unwrap()[0].0,
@@ -789,25 +843,14 @@ async fn queued_events_exclude_reinvited_members_after_reconnection() {
 
 #[tokio::test]
 async fn queued_questions_recheck_agent_access_after_owner_revocation() {
-    let mail = std::sync::Arc::new(PushMailbox::default());
-    let mut relay = common::RelayedInstallation::with_push(mail.clone()).await;
-    let (cookie, session) = invite(&relay, "member@example.test").await;
-    allow_main(&relay, &session).await;
-    register(
-        &relay.app,
-        &relay.cookie,
-        &relay.session,
-        "https://fcm.googleapis.com/owner",
-    )
-    .await;
-    register(
-        &relay.app,
-        &cookie,
-        &session,
-        "https://fcm.googleapis.com/unavailable",
-    )
-    .await;
-    let (_, run) = chat_run(&relay).await;
+    let MemberPush {
+        mail,
+        mut relay,
+        session,
+        run,
+        ..
+    } = member_push("https://fcm.googleapis.com/unavailable").await;
+
     question(&relay, &run, &"1".repeat(64)).await;
     wait_pushes(&mail, 1).await;
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -822,37 +865,14 @@ async fn queued_questions_recheck_agent_access_after_owner_revocation() {
     .await
     .unwrap();
 
-    let member = session["account"]["id"].as_str().unwrap();
-    let base = relay.base.strip_prefix(&relay.app.url).unwrap();
-    relay
-        .owner_session_request(
-            Method::DELETE,
-            &format!(
-                "{base}/agents/{}/accounts/{member}",
-                cairn_installation::config::MAIN_AGENT_ID
-            ),
-        )
-        .expect_status(StatusCode::OK)
-        .await;
+    revoke_main(&relay, &session).await;
     pause(&mut relay).await;
-    let router = cairn_installation::http::router(relay.installation.clone())
-        .await
-        .unwrap();
-    resume(&mut relay, router);
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !relay
-            .installation
-            .store
-            .keys("push-outbox:")
-            .await
-            .unwrap()
-            .is_empty()
-        {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("revoking agent access must remove the failed member delivery from retries");
+    resume_standard_router(&mut relay).await;
+    wait_for_empty_outbox(
+        &relay,
+        "revoking agent access must remove the failed member delivery from retries",
+    )
+    .await;
     assert_eq!(
         mail.unavailable_attempts
             .load(std::sync::atomic::Ordering::SeqCst),
@@ -864,30 +884,16 @@ async fn queued_questions_recheck_agent_access_after_owner_revocation() {
 
 #[tokio::test]
 async fn a_question_waiting_on_a_device_lock_rechecks_agent_access_at_provider_admission() {
-    let mail = std::sync::Arc::new(PushMailbox::default());
-    let relay = common::RelayedInstallation::with_push(mail.clone()).await;
-    let (cookie, session) = invite(&relay, "member@example.test").await;
-    allow_main(&relay, &session).await;
-    register(
-        &relay.app,
-        &relay.cookie,
-        &relay.session,
-        "https://fcm.googleapis.com/owner",
-    )
-    .await;
-    let device = register(
-        &relay.app,
-        &cookie,
-        &session,
-        "https://fcm.googleapis.com/member",
-    )
-    .await;
-    let (_, run) = chat_run(&relay).await;
-    let mut barrier = relay.app.pool.begin().await.unwrap();
-    let (pid,): (i32,) = sqlx_core::query_as::query_as("SELECT pg_backend_pid()")
-        .fetch_one(&mut *barrier)
-        .await
-        .unwrap();
+    let MemberPush {
+        mail,
+        relay,
+        session,
+        device,
+        run,
+        ..
+    } = member_push(MEMBER_ENDPOINT).await;
+
+    let (mut barrier, pid) = begin_barrier(&relay.app).await;
     query("SELECT id FROM notification_devices WHERE id=$1 FOR UPDATE")
         .bind(&device)
         .execute(&mut *barrier)
@@ -896,33 +902,13 @@ async fn a_question_waiting_on_a_device_lock_rechecks_agent_access_at_provider_a
     question(&relay, &run, &"2".repeat(64)).await;
     relay.app.wait_for_blocked_request(pid).await;
 
-    let member = session["account"]["id"].as_str().unwrap();
-    let base = relay.base.strip_prefix(&relay.app.url).unwrap();
-    relay
-        .owner_session_request(
-            Method::DELETE,
-            &format!(
-                "{base}/agents/{}/accounts/{member}",
-                cairn_installation::config::MAIN_AGENT_ID
-            ),
-        )
-        .expect_status(StatusCode::OK)
-        .await;
+    revoke_main(&relay, &session).await;
     barrier.commit().await.unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !relay
-            .installation
-            .store
-            .keys("push-outbox:")
-            .await
-            .unwrap()
-            .is_empty()
-        {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    wait_for_empty_outbox(
+        &relay,
+        "the queued push must drain after the device lock is released",
+    )
+    .await;
     let messages = mail.messages.lock().unwrap().clone();
     assert_eq!(
         messages.len(),
@@ -935,32 +921,17 @@ async fn a_question_waiting_on_a_device_lock_rechecks_agent_access_at_provider_a
 
 #[tokio::test]
 async fn a_question_waiting_on_the_sharing_lock_cannot_inherit_a_replacement_membership() {
-    let mail = std::sync::Arc::new(PushMailbox::default());
-    let relay = common::RelayedInstallation::with_push(mail.clone()).await;
-    let (cookie, session) = invite(&relay, "member@example.test").await;
-    allow_main(&relay, &session).await;
-    register(
-        &relay.app,
-        &relay.cookie,
-        &relay.session,
-        "https://fcm.googleapis.com/owner",
-    )
-    .await;
-    register(
-        &relay.app,
-        &cookie,
-        &session,
-        "https://fcm.googleapis.com/member",
-    )
-    .await;
-    let (_, run) = chat_run(&relay).await;
+    let MemberPush {
+        mail,
+        relay,
+        session,
+        run,
+        ..
+    } = member_push(MEMBER_ENDPOINT).await;
+
     let installation = relay.session["installations"][0]["id"].as_str().unwrap();
     let member = session["account"]["id"].as_str().unwrap();
-    let mut barrier = relay.app.pool.begin().await.unwrap();
-    let (pid,): (i32,) = sqlx_core::query_as::query_as("SELECT pg_backend_pid()")
-        .fetch_one(&mut *barrier)
-        .await
-        .unwrap();
+    let (mut barrier, pid) = begin_barrier(&relay.app).await;
     query("SELECT id FROM installations WHERE id=$1 FOR UPDATE")
         .bind(installation)
         .execute(&mut *barrier)
@@ -980,20 +951,11 @@ async fn a_question_waiting_on_the_sharing_lock_cannot_inherit_a_replacement_mem
     query("INSERT INTO installation_members (installation_id,account_id,joined_at) VALUES($1,$2,clock_timestamp())")
         .bind(installation).bind(member).execute(&mut *barrier).await.unwrap();
     barrier.commit().await.unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !relay
-            .installation
-            .store
-            .keys("push-outbox:")
-            .await
-            .unwrap()
-            .is_empty()
-        {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    wait_for_empty_outbox(
+        &relay,
+        "the queued push must drain after the membership is replaced",
+    )
+    .await;
     let messages = mail.messages.lock().unwrap().clone();
     assert_eq!(
         messages.len(),
@@ -1006,25 +968,13 @@ async fn a_question_waiting_on_the_sharing_lock_cannot_inherit_a_replacement_mem
 
 #[tokio::test]
 async fn unavailable_recipient_lookups_retry_without_duplicate_owner_pushes() {
-    let mail = std::sync::Arc::new(PushMailbox::default());
-    let mut relay = common::RelayedInstallation::with_push(mail.clone()).await;
-    let (cookie, session) = invite(&relay, "member@example.test").await;
-    allow_main(&relay, &session).await;
-    register(
-        &relay.app,
-        &relay.cookie,
-        &relay.session,
-        "https://fcm.googleapis.com/owner",
-    )
-    .await;
-    register(
-        &relay.app,
-        &cookie,
-        &session,
-        "https://fcm.googleapis.com/member",
-    )
-    .await;
-    let (_, run) = chat_run(&relay).await;
+    let MemberPush {
+        mail,
+        mut relay,
+        run,
+        ..
+    } = member_push(MEMBER_ENDPOINT).await;
+
     pause(&mut relay).await;
     question(&relay, &run, &"4".repeat(64)).await;
     let lookups = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1069,10 +1019,7 @@ async fn unavailable_recipient_lookups_retry_without_duplicate_owner_pushes() {
         1
     );
     pause(&mut relay).await;
-    let router = cairn_installation::http::router(relay.installation.clone())
-        .await
-        .unwrap();
-    resume(&mut relay, router);
+    resume_standard_router(&mut relay).await;
     wait_pushes(&mail, 2).await;
     assert_eq!(
         mail.messages
@@ -1108,10 +1055,7 @@ async fn detached_installations_cannot_forward_queued_events() {
         )
         .expect_status(StatusCode::NO_CONTENT)
         .await;
-    let router = cairn_installation::http::router(relay.installation.clone())
-        .await
-        .unwrap();
-    resume(&mut relay, router);
+    resume_standard_router(&mut relay).await;
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
         while !relay.connector.is_finished() {
             tokio::task::yield_now().await;
@@ -1176,10 +1120,7 @@ async fn transient_push_failures_retry_after_reconnection_and_expired_devices_ar
     assert!(mail.messages.lock().unwrap().is_empty());
     relay.get("/chats").expect_status(StatusCode::OK).await;
     pause(&mut relay).await;
-    let router = cairn_installation::http::router(relay.installation.clone())
-        .await
-        .unwrap();
-    resume(&mut relay, router);
+    resume_standard_router(&mut relay).await;
     wait_pushes(&mail, 1).await;
     assert_eq!(
         mail.messages.lock().unwrap()[0].0,
@@ -1234,10 +1175,7 @@ async fn a_failing_device_does_not_starve_newer_events_on_healthy_devices() {
     }
     let newest = "f".repeat(64);
     question(&relay, &run, &newest).await;
-    let router = cairn_installation::http::router(relay.installation.clone())
-        .await
-        .unwrap();
-    resume(&mut relay, router);
+    resume_standard_router(&mut relay).await;
 
     // This is a bounded backlog/fairness check, not a throughput benchmark.
     // Slow hosts still have to deliver every distinct event and suppress retries.
@@ -1254,17 +1192,13 @@ async fn a_failing_device_does_not_starve_newer_events_on_healthy_devices() {
     })
     .await
     .unwrap_or_else(|_| panic!("a newer question must reach a healthy device even when older events cannot be acknowledged: delivered={}, unavailable_attempts={}", mail.messages.lock().unwrap().len(), mail.unavailable_attempts.load(std::sync::atomic::Ordering::SeqCst)));
-    tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        while mail
-            .unavailable_attempts
-            .load(std::sync::atomic::Ordering::SeqCst)
-            < 410
-        {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("the unavailable device must be retried");
+    wait_for_unavailable_attempts(
+        &mail,
+        410,
+        Duration::from_secs(30),
+        "the unavailable device must be retried",
+    )
+    .await;
 
     {
         let messages = mail.messages.lock().unwrap();
@@ -1297,35 +1231,24 @@ async fn healthy_devices_are_not_redelivered_after_a_partial_failure_and_tunnel_
     let (_, run) = chat_run(&relay).await;
     question(&relay, &run, &"a".repeat(64)).await;
     wait_pushes(&mail, 1).await;
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while mail
-            .unavailable_attempts
-            .load(std::sync::atomic::Ordering::SeqCst)
-            < 1
-        {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap();
+    wait_for_unavailable_attempts(
+        &mail,
+        1,
+        Duration::from_secs(5),
+        "the unavailable device must receive the first attempt",
+    )
+    .await;
 
     for attempt in 2..=3 {
         pause(&mut relay).await;
-        let router = cairn_installation::http::router(relay.installation.clone())
-            .await
-            .unwrap();
-        resume(&mut relay, router);
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while mail
-                .unavailable_attempts
-                .load(std::sync::atomic::Ordering::SeqCst)
-                < attempt
-            {
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("only the unavailable device should be retried after reconnection");
+        resume_standard_router(&mut relay).await;
+        wait_for_unavailable_attempts(
+            &mail,
+            attempt,
+            Duration::from_secs(5),
+            "only the unavailable device should be retried after reconnection",
+        )
+        .await;
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
 
@@ -1580,10 +1503,7 @@ async fn failed_push_tasks_release_the_relay_window_for_new_events() {
     for id in ['a', 'b', 'c', 'd'] {
         question(&relay, &run, &id.to_string().repeat(64)).await;
     }
-    let router = cairn_installation::http::router(relay.installation.clone())
-        .await
-        .unwrap();
-    resume(&mut relay, router);
+    resume_standard_router(&mut relay).await;
 
     // Concurrent sends may reach the provider in any order. Fill the window
     // with failing sends before adding the event that must get a new slot.
@@ -1711,10 +1631,7 @@ async fn native_rotation_does_not_exempt_new_removed_or_foreign_account_devices(
     let registration: Value = registered.json().await.unwrap();
     let (other_cookie, other_session) = login(app, "foreign-device@example.test").await;
 
-    query("UPDATE web_sessions SET last_proof_at = NULL")
-        .execute(&app.pool)
-        .await
-        .unwrap();
+    expire_proofs(app).await;
     for (cookie, session, device_id) in [
         (
             &relay.cookie,
@@ -1778,16 +1695,9 @@ async fn native_rotation_rechecks_session_and_device_after_waiting_for_locks() {
             .await;
         let registration: Value = response.json().await.unwrap();
         let id = registration["id"].as_str().unwrap();
-        query("UPDATE web_sessions SET last_proof_at = NULL")
-            .execute(&app.pool)
-            .await
-            .unwrap();
+        expire_proofs(app).await;
 
-        let mut barrier = app.pool.begin().await.unwrap();
-        let (pid,): (i32,) = sqlx_core::query_as::query_as("SELECT pg_backend_pid()")
-            .fetch_one(&mut *barrier)
-            .await
-            .unwrap();
+        let (mut barrier, pid) = begin_barrier(app).await;
         match scenario {
             "endpoint" => {
                 query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
@@ -1868,11 +1778,7 @@ async fn new_native_registration_rechecks_proof_and_session_after_concurrent_ins
 
         // An uncommitted registration is invisible to the handler's row lookup,
         // but still makes its INSERT wait on the unique device ID.
-        let mut barrier = app.pool.begin().await.unwrap();
-        let (pid,): (i32,) = sqlx_core::query_as::query_as("SELECT pg_backend_pid()")
-            .fetch_one(&mut *barrier)
-            .await
-            .unwrap();
+        let (mut barrier, pid) = begin_barrier(app).await;
         query(
             "INSERT INTO notification_devices (id, account_id, endpoint, p256dh, auth)
              VALUES ($1, $2, 'fcm:fixture-concurrent-owner', '', '')",

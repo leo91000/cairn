@@ -1,4 +1,5 @@
 //! The real pipe readers, worker select loop, redaction seam and durable recorder.
+use super::tests::ExecutionFixture;
 use super::*;
 use crate::run_fixture::DbRunFixture;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -74,29 +75,13 @@ async fn service_with_codex(codex: &str) -> (tempfile::TempDir, Arc<Service>) {
 
 async fn service_with_runner(codex: &str, runner_url: String) -> (tempfile::TempDir, Arc<Service>) {
     let root = tempfile::tempdir().unwrap();
-    let service = Service::new(crate::config::Config {
-        data_dir: root.path().join("data"),
-        home: root.path().join("home"),
-        workspace_roots: vec![root.path().into()],
-        public_url: if runner_url.is_empty() {
-            "http://localhost:4310".into()
-        } else {
-            runner_url.clone()
-        },
-        host: "127.0.0.1".into(),
-        port: 0,
-        codex_bin: codex.into(),
-        claude_bin: "unused".into(),
-        opencode_bin: "unused".into(),
-        opencode_go_usage_url: crate::accounts::opencode::USAGE_URL.into(),
-        antigravity_bin: "agy".into(),
-        concurrency: 1,
-        logger: false,
-        worker_enabled: false,
-        runner_url,
-    })
-    .await
-    .unwrap();
+    let mut config = crate::config::Config::for_test(root.path());
+    config.codex_bin = codex.into();
+    if !runner_url.is_empty() {
+        config.public_url = runner_url.clone();
+        config.runner_url = runner_url;
+    }
+    let service = Service::new(config).await.unwrap();
     (root, service)
 }
 
@@ -104,18 +89,16 @@ async fn service_with_runner(codex: &str, runner_url: String) -> (tempfile::Temp
 async fn shutdown_drains_an_antigravity_refusal_before_retiring_the_relay() {
     use axum::{Json, Router, routing::get};
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let server =
-        tokio::spawn(async move {
-            let app = Router::new().route("/runs/runner/turn/controller-turn", get(|| async {
+    let app = Router::new().route(
+        "/runs/runner/turn/controller-turn",
+        get(|| async {
             Json(json!({
                 "attemptId": "runner", "turnId": "controller-turn", "generation": "generation",
                 "code": 1, "logStart": 0, "logEnd": 120,
             }))
-        }));
-            axum::serve(listener, app).await.unwrap();
-        });
+        }),
+    );
+    let (url, server) = crate::common::serve_locally(app).await;
     let (root, service) = service_with_runner("unused", url).await;
     let id = crate::config::id();
     let row = json!({ "id": id, "taskId": id, "status": "running" });
@@ -142,28 +125,13 @@ async fn shutdown_drains_an_antigravity_refusal_before_retiring_the_relay() {
     saved.store(&service.store, &id).await.unwrap();
     let checkpoint = Checkpoint::new(service.store.clone(), id.clone(), saved);
     let mut run = service.store.run(&id).await.unwrap();
-    let mut account = None;
-    let cancel = CancellationToken::new();
-    let sensitive = History::default();
+    let mut fixture = ExecutionFixture::new(None);
     let mut execution = Execution {
-        s: &service,
-        id,
         admission_revision: Value::Null,
-        run: &mut run,
-        account: &mut account,
-        preparation: None,
-        cancel: &cancel,
-        checkpoint: &checkpoint,
-        sensitive: &sensitive,
-        observation: None,
         provider: Provider::Antigravity,
-        directory: root.path().into(),
         attempt_id: "execution".into(),
-        reservation: None,
-        retained: false,
-        construction: None,
         turn: "controller-turn".into(),
-        output_probe: None,
+        ..fixture.execution(&service, &checkpoint, &mut run, root.path().into())
     };
     let (sender, mut events) = mpsc::channel(32);
     service.shutdown.cancel();
@@ -215,34 +183,17 @@ async fn rpc_flood_on_service(
         RunCheckpoint::fresh(None),
     );
     let mut run = service.store.run(&id).await.unwrap();
-    let mut account = None;
-    let sensitive = History::default();
-    let cancel = CancellationToken::new();
     let probe = OutputProbe {
         refreshes: Arc::new(AtomicU64::new(0)),
         before_canonical: Arc::new(AtomicU64::new(u64::MAX)),
         history: None,
         rotate: false,
     };
+    let mut fixture = ExecutionFixture::new(None);
     let mut execution = Execution {
-        s: &service,
-        id: id.clone(),
-        admission_revision: run["environmentAdmissionRevision"].clone(),
-        run: &mut run,
-        account: &mut account,
-        preparation: None,
-        cancel: &cancel,
-        checkpoint: &checkpoint,
-        sensitive: &sensitive,
-        observation: None,
-        provider: Provider::Codex,
-        directory: root.path().into(),
         attempt_id: "fixture-attempt".into(),
-        reservation: None,
-        retained: false,
-        construction: None,
-        turn: String::new(),
         output_probe: Some(probe.clone()),
+        ..fixture.execution(&service, &checkpoint, &mut run, root.path().into())
     };
     let mut stderr = String::new();
     for request in 1..=6090 {
@@ -261,7 +212,7 @@ async fn rpc_flood_on_service(
     };
     let diagnostics_sender = sender.clone();
     let diagnostics = tokio::spawn(async move {
-        output::read_agent_diagnostics(stderr.as_bytes(), diagnostics_sender, telemetry).await;
+        output::read_diagnostics(stderr.as_bytes(), diagnostics_sender, Some(telemetry)).await;
         // A child writing stderr before its first stdout frame must not be held
         // behind manager-side credential work by stderr pipe backpressure.
         output::read_output(stdout.as_bytes(), false, sender, Vec::new()).await;
@@ -337,34 +288,16 @@ async fn canonical_refresh_preserves_account_rotations_on_retained_output_path()
         model: "fixture".into(),
     };
     let key = format!("codex-account:{}", lease.account_id);
-    let mut account = Some(lease);
-    let sensitive = History::default();
     let checkpoint = Checkpoint::new(
         service.store.clone(),
         id.clone(),
         RunCheckpoint::fresh(None),
     );
-    let cancel = CancellationToken::new();
     let mut run = json!({ "id": id });
+    let mut fixture = ExecutionFixture::new(Some(lease));
     let execution = Execution {
-        s: &service,
-        id: id.clone(),
-        admission_revision: run["environmentAdmissionRevision"].clone(),
-        run: &mut run,
-        account: &mut account,
-        preparation: None,
-        cancel: &cancel,
-        checkpoint: &checkpoint,
-        sensitive: &sensitive,
-        observation: None,
-        provider: Provider::Codex,
-        directory: root.path().into(),
         attempt_id: crate::config::id(),
-        reservation: None,
-        retained: false,
-        construction: None,
-        turn: String::new(),
-        output_probe: None,
+        ..fixture.execution(&service, &checkpoint, &mut run, root.path().into())
     };
     for value in ["8471", "17381", "19873"] {
         service
@@ -581,32 +514,22 @@ async fn actual_attempt_cleanup_precedes_same_account_refresh_and_real_account_s
         .unwrap();
     let mut run = s.store.run(&old.run_id).await.unwrap();
     run["snapshot"]["agent"]["model"] = "fixture-fast".into();
-    let mut account = Some(old.clone());
-    let cancel = CancellationToken::new();
     let checkpoint = Checkpoint::new(
         s.store.clone(),
         old.run_id.clone(),
         RunCheckpoint::fresh(None),
     );
+    let mut fixture = ExecutionFixture::new(Some(old.clone()));
     let mut execution = Execution {
-        s,
-        id: old.run_id.clone(),
-        admission_revision: run["environmentAdmissionRevision"].clone(),
-        run: &mut run,
-        account: &mut account,
-        preparation: None,
-        cancel: &cancel,
-        checkpoint: &checkpoint,
         sensitive: &active.history,
         observation: Some(active.observation),
-        provider: Provider::Codex,
-        directory: s.config.data_dir.join("fixture-run"),
         attempt_id: crate::config::id(),
-        reservation: None,
-        retained: false,
-        construction: None,
-        turn: String::new(),
-        output_probe: None,
+        ..fixture.execution(
+            s,
+            &checkpoint,
+            &mut run,
+            s.config.data_dir.join("fixture-run"),
+        )
     };
     let mut cleanup = Box::pin(execution.close_account_output(Some(active.broker)));
     assert!(pending_once(cleanup.as_mut()).await);
@@ -684,20 +607,12 @@ async fn planned_native_maintenance_signals_all_slots_before_waiting_for_one() {
     use crate::{attempt_fixture::DbAttemptFixture, config::id, node_fixture::StoreNodeFixture};
     use axum::{Router, http::StatusCode};
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let (_root, service) = service_with_runner(
-        "unused",
-        format!("http://{}", listener.local_addr().unwrap()),
-    )
-    .await;
-    let server = tokio::spawn(async move {
-        axum::serve(
-            listener,
-            Router::new().fallback(|| async { StatusCode::NO_CONTENT }),
-        )
-        .await
-        .unwrap();
-    });
+    let (listener, address) = crate::common::bind().await;
+    let (_root, service) = service_with_runner("unused", format!("http://{address}")).await;
+    let server = crate::common::serve(
+        listener,
+        Router::new().fallback(|| async { StatusCode::NO_CONTENT }),
+    );
 
     let node = id();
     service
@@ -809,12 +724,8 @@ async fn planned_pause(provider: Provider, maintenance: bool, case: PauseCase) {
     let unsent = case == PauseCase::BeforeSubmission;
     let repeated = case == PauseCase::BeforeResumedSubmission;
     let completed = case == PauseCase::CompletedDuringPause;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let (root, service) = service_with_runner(
-        "unused",
-        format!("http://{}", listener.local_addr().unwrap()),
-    )
-    .await;
+    let (listener, address) = crate::common::bind().await;
+    let (root, service) = service_with_runner("unused", format!("http://{address}")).await;
     let (run_id, node, runner, turn) = (id(), id(), id(), id());
     let agy = provider == Provider::Antigravity;
     let deadline = now() + 120_000;
@@ -888,26 +799,14 @@ async fn planned_pause(provider: Provider, maintenance: bool, case: PauseCase) {
     saved.store(&service.store, &run_id).await.unwrap();
     let checkpoint = Checkpoint::new(service.store.clone(), run_id.clone(), saved);
     let mut run = service.store.run(&run_id).await.unwrap();
-    let cancel = CancellationToken::new();
+    let mut fixture = ExecutionFixture::new(None);
     let mut execution = Execution {
-        s: &service,
-        id: run_id.clone(),
-        run: &mut run,
-        account: &mut None,
         admission_revision: Value::Null,
-        preparation: None,
-        cancel: &cancel,
-        checkpoint: &checkpoint,
-        sensitive: &History::default(),
-        observation: None,
         provider,
-        directory: root.path().into(),
         attempt_id: "execution".into(),
-        reservation: None,
         retained,
-        construction: None,
         turn: turn.clone(),
-        output_probe: None,
+        ..fixture.execution(&service, &checkpoint, &mut run, root.path().into())
     };
 
     // The local relay can exit only when the controller receives PauseTurn or
@@ -1010,7 +909,7 @@ async fn planned_pause(provider: Provider, maintenance: bool, case: PauseCase) {
             StatusCode::NOT_FOUND.into_response()
         }
     });
-    let server = tokio::spawn(async move { axum::serve(listener, peer).await.unwrap() });
+    let server = crate::common::serve(listener, peer);
     let trigger = async {
         if maintenance {
             nodes::maintenance::request(&service, &node, &json!({ "action": "drain" }))
@@ -1051,6 +950,7 @@ async fn planned_pause(provider: Provider, maintenance: bool, case: PauseCase) {
         None
     };
     let mut total = 0;
+    let cancel = execution.cancel;
     let wait = Box::pin(execution.wait(
         &mut child,
         &mut events,
@@ -1094,7 +994,7 @@ async fn planned_pause(provider: Provider, maintenance: bool, case: PauseCase) {
     crate::worker::execution::record_failure_fixture(
         &service,
         &checkpoint,
-        &cancel,
+        cancel,
         &Error::unavailable("Controller interrupted execution"),
         &[],
     )
@@ -1191,25 +1091,17 @@ async fn relay_snapshots(
 ) -> Result<()> {
     let id = checkpoint.id.clone();
     let mut run = service.store.run(&id).await?;
+    let mut fixture = ExecutionFixture::new(None);
     let mut execution = Execution {
-        s: service,
-        id,
         admission_revision: Value::Null,
-        run: &mut run,
-        account: &mut None,
-        preparation: None,
-        cancel: &CancellationToken::new(),
-        checkpoint,
-        sensitive: &History::default(),
-        observation: None,
-        provider: Provider::Codex,
-        directory: service.config.data_dir.clone(),
         attempt_id: "execution".into(),
-        reservation: None,
-        retained: false,
-        construction: None,
-        turn: String::new(),
         output_probe: probe,
+        ..fixture.execution(
+            service,
+            checkpoint,
+            &mut run,
+            service.config.data_dir.clone(),
+        )
     };
     let exit = execution
         .wait(

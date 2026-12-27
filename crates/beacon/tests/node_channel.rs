@@ -42,6 +42,25 @@ impl Gateway {
         }
     }
 
+    async fn wait_for_direct(&self) -> u64 {
+        // Connections use Beacon until the direct connection is up.
+        let client = client();
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while self.carried().0 == 0 {
+                let _ = client
+                    .post(format!("{}/internal/nodes/heartbeat", self.origin))
+                    .timeout(Duration::from_secs(5))
+                    .json(&json!({"runtimeId": "development"}))
+                    .send()
+                    .await;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        })
+        .await
+        .expect("direct connection");
+        self.carried().1
+    }
+
     fn carried(&self) -> (u64, u64) {
         (
             self.statistics.direct.load(Ordering::Relaxed),
@@ -54,20 +73,6 @@ impl Drop for Gateway {
     fn drop(&mut self) {
         self.stop.cancel();
     }
-}
-
-fn identity(relay: &RelayedInstallation) -> Value {
-    serde_json::from_slice(
-        &std::fs::read(
-            relay
-                .installation
-                .config
-                .data_dir
-                .join("installation-relay/identity.json"),
-        )
-        .unwrap(),
-    )
-    .unwrap()
 }
 
 async fn create_enrollment(relay: &RelayedInstallation, body: Value) -> Value {
@@ -117,7 +122,7 @@ async fn echoing_installation() -> (RelayedInstallation, String) {
         )
         .layer(axum::extract::DefaultBodyLimit::disable());
     let relay = RelayedInstallation::new(echo).await;
-    let installation = identity(&relay)["installationId"]
+    let installation = common::persisted_identity(&relay)["installationId"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -254,22 +259,7 @@ async fn a_node_without_a_manager_address_connects_directly_after_beacon_introdu
     assert_eq!(direct["managerUrl"], "https://manager.vpn.example");
 
     let gateway = Gateway::start(&relay.app.url, &installation, &pin, true).await;
-    // Connections use Beacon until the direct connection is up.
-    let client = client();
-    tokio::time::timeout(Duration::from_secs(60), async {
-        while gateway.carried().0 == 0 {
-            let _ = client
-                .post(format!("{}/internal/nodes/heartbeat", gateway.origin))
-                .timeout(Duration::from_secs(5))
-                .json(&json!({"runtimeId": "development"}))
-                .send()
-                .await;
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-    })
-    .await
-    .expect("direct connection");
-    let (_, relayed) = gateway.carried();
+    let relayed = gateway.wait_for_direct().await;
     exercise(&relay, &gateway).await;
     // Every connection after that went direct: Beacon carried none.
     assert_eq!(gateway.carried().1, relayed);
@@ -344,7 +334,7 @@ async fn without_a_direct_connection_beacon_carries_tls_to_the_pinned_manager() 
 #[tokio::test]
 async fn beacon_accepts_node_channels_and_offers_only_for_current_installations() {
     let relay = RelayedInstallation::new(axum::Router::new()).await;
-    let identity = identity(&relay);
+    let identity = common::persisted_identity(&relay);
     let installation = identity["installationId"].as_str().unwrap();
     let ws = relay.app.url.replace("http:", "ws:");
 
@@ -408,7 +398,11 @@ async fn beacon_accepts_node_channels_and_offers_only_for_current_installations(
     );
 
     // Only the installation's own identity may accept a channel.
-    for token in ["", "wrong"] {
+    for (token, expected) in [
+        ("", StatusCode::UNAUTHORIZED),
+        ("wrong", StatusCode::UNAUTHORIZED),
+        (identity["token"].as_str().unwrap(), StatusCode::NOT_FOUND),
+    ] {
         let mut request =
             tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(
                 format!("{ws}/api/relay/{installation}/nodes/{unknown}/accept"),
@@ -421,24 +415,8 @@ async fn beacon_accepts_node_channels_and_offers_only_for_current_installations(
         let tokio_tungstenite::tungstenite::Error::Http(response) = refused else {
             panic!("expected an HTTP refusal, got {refused:?}");
         };
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(response.status(), expected);
     }
-    let mut request =
-        tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(format!(
-            "{ws}/api/relay/{installation}/nodes/{unknown}/accept"
-        ))
-        .unwrap();
-    request.headers_mut().insert(
-        "authorization",
-        format!("Bearer {}", identity["token"].as_str().unwrap())
-            .parse()
-            .unwrap(),
-    );
-    let refused = tokio_tungstenite::connect_async(request).await.unwrap_err();
-    let tokio_tungstenite::tungstenite::Error::Http(response) = refused else {
-        panic!("expected an HTTP refusal, got {refused:?}");
-    };
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
 
     relay.close().await;
 }
@@ -510,22 +488,7 @@ async fn concurrent_direct_channels_keep_their_responses_when_streams_are_reused
     let pin =
         pin(&create_enrollment(&relay, json!({ "name": "Desktop", "backend": "native" })).await);
     let gateway = Gateway::start(&relay.app.url, &installation, &pin, true).await;
-    // Connections use Beacon until the direct connection is up.
-    let client = client();
-    tokio::time::timeout(Duration::from_secs(60), async {
-        while gateway.carried().0 == 0 {
-            let _ = client
-                .post(format!("{}/internal/nodes/heartbeat", gateway.origin))
-                .timeout(Duration::from_secs(5))
-                .json(&json!({"runtimeId": "development"}))
-                .send()
-                .await;
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-    })
-    .await
-    .expect("direct connection");
-    let (_, relayed) = gateway.carried();
+    let relayed = gateway.wait_for_direct().await;
 
     // A production gateway serves concurrent TCP connections. Closing each
     // response repeatedly reuses the finite set of SCTP wire stream IDs.

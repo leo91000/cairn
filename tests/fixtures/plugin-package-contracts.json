@@ -35,15 +35,7 @@
         "name": "Fixture",
         "version": "1",
         "apiVersion": 2,
-        "capabilities": [],
-        "settings": [
-          {
-            "key": "nested",
-            "title": "Nested",
-            "type": "text",
-            "default": "hello"
-          }
-        ]
+        "capabilities": []
       },
       "source": "return {}",
       "modules": []
@@ -54,15 +46,7 @@
         "name": "Fixture",
         "version": "1",
         "apiVersion": 2,
-        "capabilities": [],
-        "settings": [
-          {
-            "key": "nested",
-            "title": "Nested",
-            "type": "text",
-            "default": "hello"
-          }
-        ]
+        "capabilities": []
       },
       "source": "return {}",
       "modules": {},
@@ -74,15 +58,7 @@
         "name": "Fixture",
         "version": "1",
         "apiVersion": 2,
-        "capabilities": [],
-        "settings": [
-          {
-            "key": "nested",
-            "title": "Nested",
-            "type": "text",
-            "default": "hello"
-          }
-        ]
+        "capabilities": []
       },
       "source": "return {}",
       "modules": {},
@@ -94,15 +70,7 @@
         "name": "Fixture",
         "version": "1",
         "apiVersion": 2,
-        "capabilities": [],
-        "settings": [
-          {
-            "key": "nested",
-            "title": "Nested",
-            "type": "text",
-            "default": "hello"
-          }
-        ]
+        "capabilities": []
       },
       "modules": {}
     },
@@ -112,15 +80,7 @@
         "name": "Fixture",
         "version": "1",
         "apiVersion": 2,
-        "capabilities": [],
-        "settings": [
-          {
-            "key": "nested",
-            "title": "Nested",
-            "type": "text",
-            "default": "hello"
-          }
-        ]
+        "capabilities": []
       },
       "source": "return {}"
     }

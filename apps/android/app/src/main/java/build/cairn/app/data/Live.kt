@@ -2,6 +2,7 @@ package build.cairn.app.data
 
 import build.cairn.app.diagnostics.PerfOperation
 import build.cairn.app.diagnostics.Performance
+import build.cairn.contracts.ChatContentOutput
 import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -35,7 +36,6 @@ class LiveAccumulator {
 
     private var rows = listOf<ChatEvent>()
     private var cards = mapOf<String, TimelineCard>()
-    private var streamCards = mapOf<String, TimelineCard>()
 
     val events: List<ChatEvent>
         get() = rows
@@ -47,13 +47,11 @@ class LiveAccumulator {
         cursor = 0
         rows = emptyList()
         cards = emptyMap()
-        streamCards = emptyMap()
     }
 
     fun restore(events: List<ChatEvent>, accepted: Long, entries: List<TimelineCard>) {
         rows = events.toList()
         cards = entries.associateBy { it.id }
-        streamCards = cards
         cursor = accepted
     }
 
@@ -71,35 +69,30 @@ class LiveAccumulator {
             last = event.id
         }
         val updated = cards.toMutableMap()
-        val stream = streamCards.toMutableMap()
         for (change in changes) {
             when (change) {
                 is build.cairn.contracts.TimelineChange.A -> {
-                    val previous = stream[change.entry.id]
+                    val previous = updated[change.entry.id]
                     if (previous != null && previous.revision >= change.entry.revision) continue
-                    stream[change.entry.id] = change.entry
-                    upsert(updated, change.entry)
+                    updated[change.entry.id] = change.entry
                 }
                 is build.cairn.contracts.TimelineChange.B -> {
-                    val card = stream[change.id]
+                    val card = updated[change.id]
                     val reply = card?.content as? build.cairn.contracts.TimelineContent.B
                     require(card != null && reply != null) { "Texte de référence manquant." }
                     if (change.revision <= card.revision) continue
-                    val next =
+                    updated[change.id] =
                         card.copy(
                             revision = change.revision,
                             source = change.source,
                             updatedAt = change.updatedAt,
                             content = reply.copy(text = reply.text + change.text),
                         )
-                    stream[change.id] = next
-                    upsert(updated, next)
                 }
             }
         }
         rows = next
         cards = updated
-        streamCards = stream
         cursor = maxOf(last, accepted)
     }
 }
@@ -316,18 +309,58 @@ suspend fun CairnApi.readLargeEvents(path: String, events: List<ChatEvent>): Lis
     }
 }
 
-/**
- * A stored event whole, read in chunks: a large event's preview, or the details a summarized call
- * left out (its output, diff, arguments or result).
- */
-suspend fun CairnApi.readEventContent(path: String, chatId: String, eventId: Long): ChatEvent {
+private suspend fun readContentChunks(
+    changed: String,
+    invalidLength: String,
+    invalidCursor: String,
+    accepts: (ChatContentOutput) -> Boolean,
+    fetch: suspend (offset: Long, checksum: String?) -> ChatContentOutput,
+): String {
     val text = StringBuilder()
     var offset = 0L
     var checksum: String? = null
     var total: Long? = null
     while (true) {
-        val part =
-            send<build.cairn.contracts.ChatContentOutput>(
+        val part = fetch(offset, checksum)
+        require(
+            accepts(part) &&
+                part.offset == offset &&
+                (checksum == null || part.sha256 == checksum) &&
+                (total == null || part.totalBytes == total)
+        ) {
+            changed
+        }
+        checksum = part.sha256
+        total = part.totalBytes
+        text.append(part.data)
+
+        val end = offset + part.data.toByteArray(Charsets.UTF_8).size
+        require(end <= part.totalBytes && (part.nextOffset ?: part.totalBytes) == end) {
+            invalidLength
+        }
+        val next = part.nextOffset ?: return text.toString()
+        require(next > offset) { invalidCursor }
+        offset = next
+    }
+}
+
+/**
+ * A stored event whole, read in chunks: a large event's preview, or the details a summarized call
+ * left out (its output, diff, arguments or result).
+ */
+suspend fun CairnApi.readEventContent(path: String, chatId: String, eventId: Long): ChatEvent {
+    val text =
+        readContentChunks(
+            changed = "Contenu de l’événement modifié.",
+            invalidLength = "Longueur de l’événement invalide.",
+            invalidCursor = "Curseur d’événement invalide.",
+            accepts = {
+                it.eventId == eventId &&
+                    it.chatId == chatId &&
+                    it.totalBytes in 0L..(256L * 1024 * 1024)
+            },
+        ) { offset, checksum ->
+            send(
                 "POST",
                 path.removeSuffix("/stream") + "/event-content",
                 buildJsonObject {
@@ -337,28 +370,8 @@ suspend fun CairnApi.readEventContent(path: String, chatId: String, eventId: Lon
                     put("sha256", checksum?.let(::JsonPrimitive) ?: JsonNull)
                 },
             )
-        require(
-            part.eventId == eventId &&
-                part.chatId == chatId &&
-                part.offset == offset &&
-                part.totalBytes in 0L..(256L * 1024 * 1024) &&
-                (checksum == null || part.sha256 == checksum) &&
-                (total == null || part.totalBytes == total)
-        ) {
-            "Contenu de l’événement modifié."
         }
-        checksum = part.sha256
-        total = part.totalBytes
-        text.append(part.data)
-        val end = offset + part.data.toByteArray(Charsets.UTF_8).size
-        require(end <= part.totalBytes && (part.nextOffset ?: part.totalBytes) == end) {
-            "Longueur de l’événement invalide."
-        }
-        val next = part.nextOffset ?: break
-        require(next > offset) { "Curseur d’événement invalide." }
-        offset = next
-    }
-    val event = wireJson.decodeFromString<ChatEvent>(text.toString())
+    val event = wireJson.decodeFromString<ChatEvent>(text)
     require(
         event.id == eventId &&
             event.chatId == chatId &&
@@ -376,13 +389,14 @@ suspend fun CairnApi.readLargeTimeline(
     val cards = mutableListOf<TimelineCard>()
     for (preview in previews) {
         val snapshot = preview.snapshot
-        val text = StringBuilder()
-        var offset = 0L
-        var checksum: String? = null
-        var total: Long? = null
-        while (true) {
-            val part =
-                send<build.cairn.contracts.ChatContentOutput>(
+        val text =
+            readContentChunks(
+                changed = "Contenu de la chronologie modifié.",
+                invalidLength = "Longueur de la chronologie invalide.",
+                invalidCursor = "Curseur de chronologie invalide.",
+                accepts = { it.entryId == snapshot.id && it.chatId == snapshot.chatId },
+            ) { offset, checksum ->
+                send(
                     "POST",
                     path.removeSuffix("/stream") + "/timeline-content",
                     wireJson.encodeToJsonElement(
@@ -393,27 +407,8 @@ suspend fun CairnApi.readLargeTimeline(
                         )
                     ),
                 )
-            require(
-                part.entryId == snapshot.id &&
-                    part.chatId == snapshot.chatId &&
-                    part.offset == offset &&
-                    (checksum == null || part.sha256 == checksum) &&
-                    (total == null || part.totalBytes == total)
-            ) {
-                "Contenu de la chronologie modifié."
             }
-            checksum = part.sha256
-            total = part.totalBytes
-            text.append(part.data)
-            val end = offset + part.data.toByteArray(Charsets.UTF_8).size
-            require(end <= part.totalBytes && (part.nextOffset ?: part.totalBytes) == end) {
-                "Longueur de la chronologie invalide."
-            }
-            val next = part.nextOffset ?: break
-            require(next > offset) { "Curseur de chronologie invalide." }
-            offset = next
-        }
-        val card = wireJson.decodeFromString<TimelineCard>(text.toString())
+        val card = wireJson.decodeFromString<TimelineCard>(text)
         require(
             card.id == snapshot.id &&
                 card.chatId == snapshot.chatId &&

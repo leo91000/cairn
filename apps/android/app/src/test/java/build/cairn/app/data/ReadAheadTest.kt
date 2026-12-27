@@ -21,7 +21,15 @@ import org.robolectric.annotation.Config
 class ReadAheadTest {
     @get:Rule val directory = TemporaryFolder()
 
-    private fun cache() = HistoryCache(directory.root, { _, bytes -> bytes }, { _, bytes -> bytes })
+    private fun withReadAhead(test: suspend (HistoryCache, ReadAhead) -> Unit) = runBlocking {
+        val cache = HistoryCache(directory.root, { _, bytes -> bytes }, { _, bytes -> bytes })
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            test(cache, ReadAhead(cache, scope))
+        } finally {
+            scope.cancel()
+        }
+    }
 
     private fun copy(cursor: Long) =
         CachedHistory(
@@ -32,11 +40,8 @@ class ReadAheadTest {
         )
 
     @Test
-    fun `a conversation never saved is read once and saved with its cursor`() = runBlocking {
-        val cache = cache()
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-        try {
-            val ahead = ReadAhead(cache, scope)
+    fun `a conversation never saved is read once and saved with its cursor`() =
+        withReadAhead { cache, ahead ->
             val reads = AtomicInteger()
             val gate = CompletableDeferred<Unit>()
             val begun = CompletableDeferred<Unit>()
@@ -62,38 +67,31 @@ class ReadAheadTest {
             assertEquals(8L, queued.copyOrNull()?.cursor)
 
             // A saved copy, even an outdated one, resumes from its own cursor instead.
-            assertNull(ahead.start("c") { error("saved copy read") }.copyOrNull())
-            assertEquals(7L, cache.read("c")?.cursor)
-        } finally {
-            scope.cancel()
-        }
-    }
-
-    @Test
-    fun `a copy the reader saved meanwhile is kept`() = runBlocking {
-        val cache = cache()
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-        try {
-            val ahead = ReadAhead(cache, scope)
-            val read =
+            val saved =
                 ahead.start("c") {
-                    // The reader opens the conversation and saves its own copy first.
-                    cache.save("c", copy(5))
-                    copy(5).copy(events = emptyList())
+                    reads.incrementAndGet()
+                    null
                 }
-            assertNull(read.copyOrNull())
-            assertEquals(1, cache.read("c")?.events?.size)
-        } finally {
-            scope.cancel()
+            assertNull(saved.copyOrNull())
+            assertEquals(1, reads.get())
+            assertEquals(7L, cache.read("c")?.cursor)
         }
+
+    @Test
+    fun `a copy the reader saved meanwhile is kept`() = withReadAhead { cache, ahead ->
+        val read =
+            ahead.start("c") {
+                // The reader opens the conversation and saves its own copy first.
+                cache.save("c", copy(5))
+                copy(5).copy(events = emptyList())
+            }
+        assertNull(read.copyOrNull())
+        assertEquals(1, cache.read("c")?.events?.size)
     }
 
     @Test
-    fun `a later press abandons the previous one and failures leave no copy`() = runBlocking {
-        val cache = cache()
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-        try {
-            val ahead = ReadAhead(cache, scope)
+    fun `a later press abandons the previous one and failures leave no copy`() =
+        withReadAhead { cache, ahead ->
             val never = CompletableDeferred<CachedHistory?>()
             val abandoned = ahead.start("a", press = true) { never.await() }
             val next = ahead.start("b", press = true) { copy(3) }
@@ -105,8 +103,5 @@ class ReadAheadTest {
 
             assertNull(ahead.start("d") { error("offline") }.copyOrNull())
             assertNull(cache.read("d"))
-        } finally {
-            scope.cancel()
         }
-    }
 }

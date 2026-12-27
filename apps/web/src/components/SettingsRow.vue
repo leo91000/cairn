@@ -3,7 +3,6 @@ import type { IconName } from '../icons'
 import { useSectionRowFocus } from '../navigation-focus'
 import Icon from './Icon.vue'
 
-// One line of a settings card: what it is, what it is set to, and what can be done about it.
 withDefaults(defineProps<{
   label?: string
   detail?: string

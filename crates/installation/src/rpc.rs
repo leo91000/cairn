@@ -130,24 +130,16 @@ impl ReadFailure {
         (initiator, Reader { outcome, io_kind })
     }
 
-    fn into_error(self) -> Error {
+    fn into_error(self, jsonrpc: bool) -> Error {
         match self {
             Self::Io(error) => error.into(),
             Self::FrameLimit => Error::bad_gateway("MCP response exceeded the 2000000-byte limit."),
-            Self::Eof | Self::Parse | Self::IncomingClosed => unavailable(),
+            Self::Eof | Self::Parse | Self::IncomingClosed => unavailable(jsonrpc),
         }
     }
 }
 
 /// Reads one newline-terminated frame into `bytes`.
-async fn read_frame(
-    reader: &mut BufReader<impl AsyncRead + Unpin>,
-    bytes: &mut Vec<u8>,
-    jsonrpc: bool,
-) -> std::result::Result<(), ReadFailure> {
-    read_frame_with_limit(reader, bytes, jsonrpc.then_some(MCP_FRAME_LIMIT)).await
-}
-
 async fn read_frame_with_limit(
     reader: &mut BufReader<impl AsyncRead + Unpin>,
     bytes: &mut Vec<u8>,
@@ -186,7 +178,9 @@ fn response_error(jsonrpc: bool, native_disk_diagnostics: bool, error: &Value) -
     }
     let not_found = error["code"] == METHOD_NOT_FOUND;
     let status = if jsonrpc && not_found { 501 } else { 502 };
-    let message = if not_found {
+    let message = if jsonrpc {
+        "MCP server could not complete the request."
+    } else if not_found {
         "Update Codex to support this account operation."
     } else {
         "Codex could not complete this operation. Reconnect it and try again."
@@ -204,8 +198,9 @@ async fn read_frames(
 ) -> ReadFailure {
     let mut reader = BufReader::new(stdout);
     let mut bytes = Vec::new();
+    let limit = jsonrpc.then_some(MCP_FRAME_LIMIT);
     loop {
-        if let Err(failure) = read_frame(&mut reader, &mut bytes, jsonrpc).await {
+        if let Err(failure) = read_frame_with_limit(&mut reader, &mut bytes, limit).await {
             return failure;
         }
         let Ok(message) = serde_json::from_slice::<Value>(&bytes) else {
@@ -370,13 +365,12 @@ impl Session {
             ]
             .map(str::to_owned),
         );
-        let mut command = command(
+        let command = command(
             &config.codex_bin,
             &args,
             &codex_environment(config, home),
             cwd,
         );
-        command.stdin(Stdio::piped());
         let mut session = Self::spawn_process(command, false, observe_disk).await?;
         session.telemetry = telemetry;
         let initialized = tokio::select! {
@@ -393,8 +387,6 @@ impl Session {
     }
 
     async fn initialize_codex(&mut self) -> Result<()> {
-        // Initialization does not require interactive requests. Reject them while negotiating.
-        let rpc = self.rpc.clone();
         let params = json!({
             "clientInfo": {
                 "name": "cairn_installation",
@@ -402,31 +394,17 @@ impl Session {
             },
             "capabilities": { "experimentalApi": true },
         });
-        let initialize = rpc.request("initialize", params);
-        tokio::pin!(initialize);
-        loop {
-            tokio::select! {
-                result = &mut initialize => {
-                    // `{originator}/{version} ({platform})…`
-                    let agent = result?["userAgent"].as_str().unwrap_or_default().to_owned();
-                    self.release = agent
-                        .split_once('/')
-                        .and_then(|(_, rest)| rest.split_whitespace().next())
-                        .unwrap_or_default()
-                        .to_owned();
-                    break;
-                }
-                incoming = self.incoming.recv() => {
-                    let Some(incoming) = incoming else {
-                        return Err(unavailable());
-                    };
-                    if let Some(id) = incoming.id {
-                        rpc.reject(id).await?;
-                    }
-                }
-            }
-        }
-        rpc.notify("initialized", json!({})).await
+        // A new session has no auth client, so request rejects interactive requests.
+        let response = self.request("initialize", params).await?;
+
+        // `{originator}/{version} ({platform})…`
+        self.release = response["userAgent"]
+            .as_str()
+            .and_then(|agent| agent.split_once('/'))
+            .and_then(|(_, rest)| rest.split_whitespace().next())
+            .unwrap_or_default()
+            .to_owned();
+        self.rpc.notify("initialized", json!({})).await
     }
 
     pub async fn spawn(command: tokio::process::Command) -> Result<Self> {
@@ -515,7 +493,7 @@ impl Session {
                     }
                     result = reader => {
                         let (initiator, reader) = result.observation();
-                        let error = result.into_error();
+                        let error = result.into_error(jsonrpc);
                         let mut observation = Termination::new(initiator);
                         observation.reader = reader;
                         (observation, Some(error))
@@ -532,7 +510,7 @@ impl Session {
             }
             closed.cancel();
             for (_, reply) in pending.lock().await.drain() {
-                let _ = reply.send(Err(unavailable()));
+                let _ = reply.send(Err(unavailable(jsonrpc)));
             }
             terminate(&mut child, &mut observation).await;
             if let Some(scan) = disk.as_mut() {
@@ -588,7 +566,7 @@ impl Session {
                 result = &mut request => return result,
                 incoming = self.incoming.recv() => {
                     let Some(incoming) = incoming else {
-                        return Err(unavailable());
+                        return Err(unavailable(rpc.jsonrpc));
                     };
                     if !self.handle_auth(&incoming).await?
                         && let Some(id) = incoming.id
@@ -645,7 +623,7 @@ impl Rpc {
     pub async fn failure(&self) -> Error {
         match &*self.failure.lock().await {
             Some((status, message)) => Error::new(*status, message),
-            None => unavailable(),
+            None => unavailable(self.jsonrpc),
         }
     }
 
@@ -653,7 +631,7 @@ impl Rpc {
         let frame = Frame::new(message, self.jsonrpc);
         tokio::select! {
             () = self.closed.cancelled() => Err(self.failure().await),
-            result = self.outgoing.send(frame) => result.map_err(|_| unavailable()),
+            result = self.outgoing.send(frame) => result.map_err(|_| unavailable(self.jsonrpc)),
         }
     }
 
@@ -752,15 +730,16 @@ impl Rpc {
                     Ok(Ok(value)) => Ok(value),
                     _ if self.closed.is_cancelled() => Err(self.failure().await),
                     Ok(Err(error)) => Err(error),
-                    Err(_) => Err(unavailable()),
+                    Err(_) => Err(unavailable(self.jsonrpc)),
                 },
             }
         };
         let result = tokio::time::timeout(timeout, result)
             .await
             .unwrap_or_else(|_| {
+                let peer = if self.jsonrpc { "MCP" } else { "Codex" };
                 Err(Error::gateway_timeout(format!(
-                    "Codex {method} request timed out."
+                    "{peer} {method} request timed out."
                 )))
             });
         self.pending.lock().await.remove(&id);
@@ -791,8 +770,12 @@ impl Rpc {
     }
 }
 
-fn unavailable() -> Error {
-    Error::unavailable("Codex disconnected before finishing the operation.")
+fn unavailable(jsonrpc: bool) -> Error {
+    Error::unavailable(if jsonrpc {
+        "MCP server disconnected before finishing the operation."
+    } else {
+        "Codex disconnected before finishing the operation."
+    })
 }
 
 #[cfg(test)]
@@ -818,6 +801,21 @@ mod tests {
             },
             output,
         )
+    }
+
+    async fn pending_request(
+        jsonrpc: bool,
+        method: &'static str,
+    ) -> (
+        Rpc,
+        mpsc::Receiver<Frame>,
+        tokio::task::JoinHandle<Result<Value>>,
+    ) {
+        let (rpc, mut output) = rpc(jsonrpc);
+        let requesting = rpc.clone();
+        let request = tokio::spawn(async move { requesting.request(method, json!({})).await });
+        output.recv().await.unwrap();
+        (rpc, output, request)
     }
 
     /// A real AsyncRead/AsyncWrite fault boundary, rather than constructing the
@@ -926,7 +924,7 @@ mod tests {
         )
         .await;
         assert_eq!(failure.observation().1.outcome, ReaderOutcome::FrameLimit);
-        let error = failure.into_error();
+        let error = failure.into_error(true);
         assert_eq!(error.status, 502);
         assert_eq!(
             error.message,
@@ -1115,11 +1113,7 @@ exit 1
 
     #[tokio::test(start_paused = true)]
     async fn cold_native_initialization_keeps_its_reply() {
-        let (rpc, mut output) = rpc(false);
-        let requesting = rpc.clone();
-        let request =
-            tokio::spawn(async move { requesting.request("initialize", json!({})).await });
-        output.recv().await.unwrap();
+        let (rpc, _output, request) = pending_request(false, "initialize").await;
 
         tokio::time::advance(Duration::from_secs(21)).await;
         tokio::task::yield_now().await;
@@ -1137,11 +1131,7 @@ exit 1
 
     #[tokio::test(start_paused = true)]
     async fn a_slow_native_resume_keeps_its_reply_without_relaxing_account_requests() {
-        let (rpc, mut output) = rpc(false);
-        let resume_rpc = rpc.clone();
-        let resume =
-            tokio::spawn(async move { resume_rpc.request("thread/resume", json!({})).await });
-        output.recv().await.unwrap();
+        let (rpc, mut output, resume) = pending_request(false, "thread/resume").await;
         let account_rpc = rpc.clone();
         let account =
             tokio::spawn(async move { account_rpc.request("account/read", json!({})).await });
@@ -1163,11 +1153,7 @@ exit 1
 
     #[tokio::test(start_paused = true)]
     async fn a_hung_native_resume_expires_and_releases_its_pending_reply() {
-        let (rpc, mut output) = rpc(false);
-        let requesting = rpc.clone();
-        let request =
-            tokio::spawn(async move { requesting.request("thread/resume", json!({})).await });
-        output.recv().await.unwrap();
+        let (rpc, _output, request) = pending_request(false, "thread/resume").await;
 
         tokio::time::advance(Duration::from_secs(121)).await;
         let error = request.await.unwrap().unwrap_err();
@@ -1178,27 +1164,48 @@ exit 1
 
     #[tokio::test(start_paused = true)]
     async fn closing_a_session_interrupts_native_resume_immediately() {
-        let (rpc, mut output) = rpc(false);
-        let requesting = rpc.clone();
-        let request =
-            tokio::spawn(async move { requesting.request("thread/resume", json!({})).await });
-        output.recv().await.unwrap();
+        let (rpc, _output, request) = pending_request(false, "thread/resume").await;
 
         rpc.closed.cancel();
-        assert_eq!(request.await.unwrap().unwrap_err().status, 503);
+        let error = request.await.unwrap().unwrap_err();
+        assert_eq!(error.status, 503);
+        assert_eq!(
+            error.message,
+            "Codex disconnected before finishing the operation."
+        );
         assert!(rpc.pending.lock().await.is_empty());
     }
 
     #[tokio::test(start_paused = true)]
     async fn mcp_requests_keep_the_short_deadline_even_for_a_resume_named_method() {
-        let (rpc, mut output) = rpc(true);
-        let requesting = rpc.clone();
-        let request =
-            tokio::spawn(async move { requesting.request("thread/resume", json!({})).await });
-        output.recv().await.unwrap();
+        let (rpc, _output, request) = pending_request(true, "thread/resume").await;
 
         tokio::time::advance(Duration::from_secs(21)).await;
-        assert_eq!(request.await.unwrap().unwrap_err().status, 504);
+        let error = request.await.unwrap().unwrap_err();
+        assert_eq!(error.status, 504);
+        assert_eq!(error.message, "MCP thread/resume request timed out.");
         assert!(rpc.pending.lock().await.is_empty());
+    }
+
+    #[test]
+    fn mcp_errors_identify_the_server_without_exposing_its_reply() {
+        for (code, status) in [(METHOD_NOT_FOUND, 501), (-32603, 502)] {
+            let reply = json!({ "code": code, "message": "PRIVATE RPC" });
+            let error = response_error(true, false, &reply);
+            assert_eq!(error.status, status);
+            assert_eq!(error.message, "MCP server could not complete the request.");
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_disconnect_identifies_the_server() {
+        let (rpc, _output, request) = pending_request(true, "tools/list").await;
+        rpc.closed.cancel();
+        let error = request.await.unwrap().unwrap_err();
+        assert_eq!(error.status, 503);
+        assert_eq!(
+            error.message,
+            "MCP server disconnected before finishing the operation."
+        );
     }
 }

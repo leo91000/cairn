@@ -34,7 +34,6 @@ use crate::{
     validation::text,
 };
 pub(crate) use handoff::{handoff_context, manual_invocation, manual_mentions};
-use questions::{find_question, questions, save_question};
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -113,13 +112,6 @@ fn chat(db: &Db<'_>, id: &str) -> Result<Value> {
 
 pub(crate) fn conversation(db: &Db<'_>, id: &str) -> Result<Conversation> {
     required(db.conversation(id)?, "Chat not found")
-}
-
-pub(crate) fn chat_for_run(db: &Db<'_>, chat_id: &str) -> Result<Option<Value>> {
-    db.conversation(chat_id)?
-        .map(serde_json::to_value)
-        .transpose()
-        .map_err(Into::into)
 }
 
 fn require_live(chat: &Conversation) -> Result<()> {
@@ -325,8 +317,7 @@ fn conversation_view_with_run(
     let provider = run
         .as_ref()
         .and_then(|run| Provider::of_run(run).ok())
-        .map(|provider| serde_json::from_value(Value::from(provider.as_str())))
-        .transpose()?;
+        .map(Into::into);
     let mut wakeup = chat.wakeup;
     if let Some(wakeup) = &mut wakeup {
         if wait_resume.as_ref().is_some_and(|resume| {
@@ -523,13 +514,7 @@ fn compaction_blocker(
             }
         }
     }
-    let undelivered: bool = db.0.query_row(
-        "SELECT EXISTS(SELECT 1 FROM chat_messages WHERE chat_id=?
-         AND status IN ('queued','sending'))",
-        [&chat.id],
-        |row| row.get(0),
-    )?;
-    if undelivered {
+    if db.has_pending_messages(&chat.id)? {
         return Ok(Some(
             "Wait for queued messages to be delivered before compacting.".into(),
         ));
@@ -638,7 +623,7 @@ fn detail_messages(db: &Db<'_>, id: &str, undelivered: bool) -> Result<Value> {
     if !followups.is_empty() {
         result["followups"] = serde_json::to_value(followups)?;
     }
-    result["questions"] = serde_json::to_value(questions(db, id)?)?;
+    result["questions"] = serde_json::to_value(db.questions(id)?)?;
     result["sideQuestions"] = serde_json::to_value(side_questions::side_questions(db, id)?)?;
     let mut messages = if undelivered {
         db.undelivered_messages(id)?
@@ -1055,7 +1040,10 @@ fn can_steer_now(db: &Db<'_>, chat: &Conversation, message: &Message) -> Result<
     {
         return Ok(false);
     }
-    if let Some(progress) = checkpoint.and_then(|saved| saved.progress) {
+    if let Some(progress) = checkpoint
+        .as_ref()
+        .and_then(|saved| saved.progress.as_ref())
+    {
         if !progress.bound_in(db, &chat.id)? || progress.phase == Phase::Finalizing {
             return Ok(false);
         }
@@ -1073,7 +1061,7 @@ fn can_steer_now(db: &Db<'_>, chat: &Conversation, message: &Message) -> Result<
         if !started {
             return Ok(false);
         }
-    } else if never_received(db, &run)? {
+    } else if never_received(checkpoint.as_ref(), &run) {
         return Ok(false);
     }
 
@@ -1192,7 +1180,7 @@ pub(crate) fn send_with_delivery(
     if let Some((mut question, answers)) = answer {
         question.status = QuestionStatus::Answering;
         question.message_id = Some(values.id.clone());
-        save_question(db, &question)?;
+        db.save_question(&question)?;
         values.question_id = Some(question.id);
         values.answers = Some(serde_json::from_value(answers)?);
     }
@@ -1217,6 +1205,15 @@ pub(crate) fn send_with_delivery(
         // the original admission decision through later provider turns.
         db.set(&retained_followup_key(&saved.id), &Value::Bool(true), None)?;
     }
+    finish_message_write(db, chat_id, saved, origin)
+}
+
+fn finish_message_write(
+    db: &Db<'_>,
+    chat_id: &str,
+    saved: Message,
+    origin: &crate::native::policy::Origin,
+) -> Result<Value> {
     crate::conversation_writers::record_message(
         db,
         chat_id,
@@ -1474,15 +1471,7 @@ pub(crate) fn edit_as(
     let saved = db.save_message(&current)?;
     // An edit counts as an entry of whoever edits.
     crate::admission_priority::forget_plugin_person(db, &saved.id)?;
-    crate::conversation_writers::record_message(
-        db,
-        chat_id,
-        &saved.id,
-        &crate::conversation_writers::EntryWriter::of(origin),
-    )?;
-    // Cairn hooks retain the writer of the turn as well as its attestation.
-    crate::rules::engine::conversations::record_input(db, chat_id, &saved.id, origin)?;
-    Ok(serde_json::to_value(saved)?)
+    finish_message_write(db, chat_id, saved, origin)
 }
 
 mod service;

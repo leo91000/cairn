@@ -748,10 +748,10 @@ mod tests {
                         {
                             "id": "claude-opus-5-5",
                             "name": "Opus 5.5",
-                            "runtime": { "default_effort": "medium" },
+                            "runtime": { "default_effort": "high" },
                             "thinking": {
                                 "effort_options": [
-                                    { "id": "medium", "badge": { "message": "Recommended" } }
+                                    { "id": "low", "badge": { "message": "Recommended" } }
                                 ]
                             }
                         },
@@ -812,7 +812,7 @@ mod tests {
                 "cc": {
                     "model_selector_state": [{
                         "model": "claude-opus-5-5",
-                        "thinking": { "effort": "medium" },
+                        "thinking": { "effort": "low" },
                         "thinking_by_model": [
                             { "id": "claude-opus-5-5", "thinking": { "effort": "medium" } }
                         ]
@@ -821,7 +821,7 @@ mod tests {
                         "models": [{
                             "id": "claude-opus-5-5",
                             "name": "Opus 5.5",
-                            "runtime": { "default_effort": "medium" }
+                            "runtime": { "default_effort": "high" }
                         }]
                     }]
                 }

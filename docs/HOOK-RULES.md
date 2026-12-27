@@ -262,6 +262,56 @@ report the same conversation, rule list and detail include `repeatedOverlap`
 while that conversation still works. Manual runs count. This warning leaves
 the next occurrence and the rule's blocks unchanged.
 
+### Trying a rule
+
+`try_hook_rule` shows what a definition would do, without running any of its actions
+([ADR-0110](adr/0110-recent-events-to-try-rules.md)). It takes a `definition`, saved or
+not, and refuses one with a problem. Source for the legacy builder goes through
+`validate_hook_rule` first, which returns its definition.
+Up to 20 events are tried, newest first:
+
+- `recent`: the latest events of the plugin instance. Cairn keeps 20 of them for each
+  instance, for seven days, whether or not a rule listens, when they fit 64 KiB. They go
+  when the instance is disabled or saved again, and when an agent's delegation is approved
+  again. A new name alone keeps those of Gmail. A new name, or another choice of what is
+  watched, keeps those of GitHub for the repositories watched before and after, but not its
+  notifications. Those of the last seconds can be lost even then. A GitHub webhook event no rule
+  listens to is kept at most once a minute for each hook.
+- `history`: events of the triggerings that the creator's rules retain, or those of every
+  rule for a definition without `ruleId` through `cairn_installation`, among the latest 100. An event that led to
+  no action leaves none. Cairn hooks only have these.
+- `upcoming`: the next three dates of a schedule, or its single one.
+
+Each trial has an `outcome` (`nothing`, `unknown`, `acts`, `overlap` or `failed`) and the actions
+with their evaluated inputs, supposing that each one succeeds. For a creator, an action the
+conversation of its key would refuse now is `failed`: none is bound to the key, or one
+already is without `ifBound: steer`, it is paused, its last turn failed, or it has no pending
+question. A value the rule could not remember with the others fails too, as does an input its
+tool does not take, a tool whose instance is disabled, or any action once more than 20 authors
+were examined. A start that would send nothing,
+because the conversation already received its `deduplicationKey` or waits for a person, is not
+an action. This is not known anymore after an action that would change conversations, which are
+then supposed to accept the next ones.
+The trial stops where an
+expression or the code reads the result of an action that did not run, or the state of
+conversations it would have changed: `continues` then tells that the rest depends on it,
+and the outcome is `unknown` when that comes before any action. It also stops, with
+`continues`, after 50 actions.
+Code that only checks that a result exists, or its `typeof`, is not stopped: the result
+counts as an object.
+An event the execution agent may not receive, or that Cairn could not check, is only counted in
+`withheld`, as is a Cairn hook whose conversation is gone or whose agent the creator may no
+longer use. `truncated` tells that some events were left out, because time ran out before the
+oldest ones or because their answer is too large.
+Conversations, quotas and remembered values are read as they are now. Hourly limits,
+memberships, native authority and refusals of a tool are not simulated. Two rules can be tried at once, for
+15 seconds each.
+
+Only the creator of a rule, the owner and an agent with installation access can pass its
+`ruleId`, which reads its remembered values and conversations. Without it, such an agent
+has no creator yet: the trial stops, with `continues`, where a rule looks up a conversation by its key. The web and Android offer the trial in the editor
+and on the rule's page.
+
 ## Conversation keys
 
 A key is text of 1 to 200 characters, usually a template such as `discord:{{threadId}}`.
@@ -450,6 +500,7 @@ and `cairn_installation`:
 | `get_hook_rule_triggering` | `GET /hook-rule-triggerings/{triggeringId}` | read |
 | `list_hook_rule_runs` | `GET /hook-rules/runs?from&to&ruleId` | read |
 | `validate_hook_rule` | `POST /hook-rules/validate` | read |
+| `try_hook_rule` | `POST /hook-rules/try` | read |
 | `create_hook_rule` | `POST /hook-rules` | manage |
 | `replace_hook_rule` | `PUT /hook-rules/{ruleId}` | manage |
 | `set_hook_rule_enabled` | `POST /hook-rules/{ruleId}/enabled` | manage |

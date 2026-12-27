@@ -17,6 +17,7 @@ internal fun isDelegateTool(item: JsonObject?): Boolean {
 }
 
 internal enum class SubagentState(val label: String) {
+    LOADING("Chargement"),
     RUNNING("En cours"),
     DONE("Terminé"),
     FAILED("Échec"),
@@ -72,21 +73,15 @@ internal data class Subagent(
 /** Where a delegated task works, and what its conversation shows now. */
 internal data class SubagentDelegation(
     val chatId: String,
-    val agentName: String,
     val provider: String,
     val summary: String = "",
 )
 
 internal sealed interface SubagentStep {
-    val key: String
-
-    data class Action(override val key: String, val activity: ActivityPresentation) : SubagentStep
+    data class Action(val key: String, val activity: ActivityPresentation) : SubagentStep
 
     /** A subagent this subagent delegated to in turn. */
-    data class Agent(val agent: Subagent) : SubagentStep {
-        override val key
-            get() = agent.id
-    }
+    data class Agent(val agent: Subagent) : SubagentStep
 }
 
 /**
@@ -130,8 +125,7 @@ private class SubagentBuilder(val id: String, val startedAt: Long) {
         type = item.string("agent_type").ifBlank { type }
         taskId = item.string("task_id").ifBlank { taskId }
         val omitted = (item?.get("detail_omitted") as? JsonPrimitive)?.booleanOrNull == true
-        // The event holding the whole text changes only with the text, so an open sheet reads
-        // it once rather than at every update of a working subagent.
+        // Working updates repeat the prompt, so the open sheet can keep its first read.
         if (item.string("prompt").isNotBlank()) {
             if (item.string("prompt") != prompt || promptEvent == 0L)
                 promptEvent = if (omitted) event.id else 0
@@ -139,8 +133,8 @@ private class SubagentBuilder(val id: String, val startedAt: Long) {
         }
         val report = item?.get("result") as? JsonPrimitive
         if (report?.isString == true) {
-            if (report.content != result || resultEvent == 0L)
-                resultEvent = if (omitted) event.id else 0
+            // A resumed subagent's new report can have exactly the same shortened preview.
+            resultEvent = if (omitted) event.id else 0
             result = report.content
         }
         // A follow-up starts over: the previous message belongs to the previous task.
@@ -245,8 +239,7 @@ internal fun subagentTimeline(events: List<ChatEvent>): SubagentTimeline {
                 builder.prompt = data.string("task")
                 builder.model = data.string("model")
                 builder.background = true
-                builder.delegation =
-                    SubagentDelegation(chatId, data.string("agentName"), data.string("provider"))
+                builder.delegation = SubagentDelegation(chatId, data.string("provider"))
                 builders[builder.id] = builder
                 anchors[event.id] = builder
             }
@@ -364,9 +357,11 @@ internal fun Subagent.state(active: Boolean) =
     if (state == SubagentState.RUNNING && !active && delegation == null) SubagentState.STOPPED
     else state
 
-/** A delegated task as its conversation shows it now; a missing conversation was deleted. */
-internal fun Subagent.followed(chat: Chat?): Subagent {
+/** Only a loaded conversation list can tell us that a delegated task was deleted. */
+internal fun Subagent.followed(chat: Chat?, pending: Boolean = false): Subagent {
     val delegation = delegation ?: return this
+    if (chat == null && pending) return copy(state = SubagentState.LOADING)
+
     if (chat == null || chat.lifecycle != "active")
         return copy(
             state = SubagentState.STOPPED,
@@ -401,10 +396,16 @@ internal fun Subagent.followed(chat: Chat?): Subagent {
 /** Delegated tasks of a timeline, followed through the conversations [chats] lists. */
 internal fun List<TimelineEntry>.followingDelegations(chats: List<Chat>?): List<TimelineEntry> {
     if (none { entry -> entry.agents.any { it.delegation != null } }) return this
-    val byId = chats.orEmpty().associateBy { it.id }
+    val byId = chats?.associateBy { it.id }
     return map { entry ->
         if (entry.agents.none { it.delegation != null }) entry
-        else entry.copy(agents = entry.agents.map { it.followed(byId[it.delegation?.chatId]) })
+        else
+            entry.copy(
+                agents =
+                    entry.agents.map {
+                        it.followed(byId?.get(it.delegation?.chatId), pending = byId == null)
+                    }
+            )
     }
 }
 
@@ -426,11 +427,11 @@ private fun firstLine(value: String) =
 
 /** What the subagent does now, or what it reported. */
 internal fun Subagent.summary(active: Boolean): String {
-    delegation?.let {
-        return it.summary.ifBlank { "En cours" }
-    }
+    if (delegation != null && state != SubagentState.LOADING)
+        return delegation.summary.ifBlank { "En cours" }
     val report = firstLine(result).ifEmpty { firstLine(message) }
     return when (state(active)) {
+        SubagentState.LOADING -> "Vérification de l’état de la conversation…"
         SubagentState.RUNNING -> {
             val latest =
                 (latest?.takeIf { it.kind != ActivityKind.NOTICE }

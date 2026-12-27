@@ -1,5 +1,31 @@
 # Android 0.6.0 / web parity
 
+## Audit corrections (2026-12-26)
+
+- **Conversations and activity.** Both clients preserve multiline drafts and avoid
+  adding a returned attachment twice. They distinguish files with the same name,
+  count lines starting with triple signs inside diff hunks, and retire usage warnings
+  when the limit resets, even during a quiet turn. Android also announces continued
+  goals, keeps pending delegations visible and lets readers expand wrapped prompts.
+- **Diagrams and previews.** Both parsers keep quoted labels and links following
+  style declarations, count implicit sequence endings against the item limit and
+  distinguish numeric pie metadata from slices. Both layouts fit wide number badges.
+  Android handles mirrored JPEGs, sharing failures and PNG export errors through
+  native controls. The web reports PDF and clipboard failures in the browser.
+- **Machines, plugins and rules.** Both clients preserve fractional GiB budgets
+  and clear invalid machine choices. Owners see full and selected plugin access
+  together, including on an instance with only selected grants. These displays
+  use existing per-agent reads and leave the grant editor's inputs intact.
+  Reordering equivalent contributions does not change the review. Rule overviews
+  account for computed helper calls through aliases. Android restores expanded
+  rule history and lets detail polling retry independently.
+- **Editors and navigation.** Both clients protect drafts during saves and
+  imports and surface connection failures. Android enforces selection limits,
+  resets hidden filters, offers a copyable destination when a browser cannot
+  launch, and prevents duplicate notification navigation on recreation.
+  Android pauses APK downloads during an update recheck. Keyboard shortcuts,
+  URL routing and browser menu navigation are web-specific.
+
 ## Cargo build cache (2026-12-24)
 
 Web Installation and Android Storage and cleanup expose the same administrator
@@ -73,6 +99,19 @@ enforces [ADR-0102](../../../docs/adr/0102-bounded-agent-administration.md).
   everything is saved, tells a value to fix from a check that could not run, offers **Check
   again** for it, checks a pending change again when its discard fails, and offers to reload
   a configuration changed elsewhere as soon as a check finds it.
+
+## Trying a rule before enabling it (2026-12-26)
+
+- **Try it** on the web and **Essayer** on Android show what a rule would do with recent events, or
+  on its next dates, without running any action. Both are in the rule's editor, for the version last
+  checked, and on the page of a saved rule for its creator and the owner. Changing the rule clears
+  the answer. The dates of a schedule are in its own time zone.
+- Each event says in one line what would happen; opening it shows the words the rule would use and what
+  it received. Both apps say when events were left out, because the rule may not receive them or
+  because trying them all is too long or too large, and what is not foreseen.
+- `try_hook_rule` is the same for HTTP, public MCP and `cairn_installation`. An installation not
+  updated yet refuses it, and both apps then ask to update it.
+- `rule_tried` sends `is_schedule`, `event_count` and `acting_count` on both, without any content.
 
 ## A page for each project (2026-12-26)
 

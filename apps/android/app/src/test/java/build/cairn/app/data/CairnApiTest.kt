@@ -11,16 +11,6 @@ import okhttp3.mockwebserver.MockWebServer
 import org.junit.Assert.*
 import org.junit.Test
 
-class MemoryVault : SessionVault {
-    val values = mutableMapOf<String, String>()
-
-    override fun read(origin: String) = values[origin]
-
-    override fun write(origin: String, cookie: String?) {
-        if (cookie == null) values.remove(origin) else values[origin] = cookie
-    }
-}
-
 class CairnApiTest {
     @Test
     fun `transport failures are marked while local download errors remain actionable`() = runTest {

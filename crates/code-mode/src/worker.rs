@@ -36,7 +36,8 @@ fn read(reader: &mut impl BufRead) -> Result<Frame, String> {
         .take(MAX_FRAME as u64 + 1)
         .read_until(b'\n', &mut bytes)
         .map_err(|_| "Code input interrupted.")?;
-    if bytes.len() > MAX_FRAME || bytes.last() != Some(&b'\n') {
+    // The extra byte allowed by take is reserved for the delimiter.
+    if bytes.pop() != Some(b'\n') {
         return Err("Invalid code input.".into());
     }
 
@@ -192,6 +193,18 @@ pub fn run() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_frame_limit_excludes_the_line_delimiter() {
+        let mut bytes = br#"{"type":"reply","value":42}"#.to_vec();
+        bytes.resize(MAX_FRAME, b' ');
+        bytes.push(b'\n');
+        assert!(matches!(read(&mut bytes.as_slice()), Ok(Frame::Reply { value }) if value == 42));
+
+        bytes[MAX_FRAME] = b' ';
+        bytes.push(b'\n');
+        assert!(read(&mut bytes.as_slice()).is_err());
+    }
 
     #[test]
     fn manager_replies_use_the_direct_decoder_and_preserve_json_values() {

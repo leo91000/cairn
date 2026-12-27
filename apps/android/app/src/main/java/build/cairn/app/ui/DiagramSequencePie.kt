@@ -1,11 +1,13 @@
 package build.cairn.app.ui
 
+import build.cairn.contracts.DiagramSpec.Limits as DiagramLimits
+
 private val ARROWS = listOf("<<-->>", "<<->>", "-->>", "->>", "--)", "-)", "-->", "->")
 private val CROSSES = listOf("--x", "-x")
 
 /** The first arrow before any message text: its index and token. */
 private fun findArrow(line: String): Pair<Int, String>? {
-    val before = if (line.contains(':')) line.substring(0, line.indexOf(':')) else line
+    val before = line.substringBefore(':')
     for (tokens in listOf(ARROWS, CROSSES)) {
         for (index in 1 until before.length) {
             val token = tokens.find { before.startsWith(it, index) }
@@ -29,7 +31,6 @@ private val SKIPPED_SEQUENCE_KEYWORDS =
     )
 private val BLOCK_KEYWORDS =
     setOf("loop", "alt", "opt", "par", "par_over", "critical", "break", "rect")
-private val ALL_SPACE = Regex("$SPACE")
 
 private val SEQUENCE_NUMBER = Regex("[+-]?(?:[0-9]+(?:\\.[0-9]{1,2})?|\\.[0-9]{1,2})")
 private const val MAX_SEQUENCE_NUMBER = 9007199254740991L
@@ -45,7 +46,7 @@ private fun sequenceNumber(value: String): Long {
     return if (value.startsWith('-')) -cents else cents
 }
 
-private val SEQUENCE_SEPARATORS = Regex("(?:&?#|&)\\w+;|;")
+private val SEQUENCE_SEPARATORS = Regex("(?:&?#|&)[A-Za-z0-9_]+;|;")
 
 /** Sequence semicolons separate steps; entity terminators stay in their labels. */
 private fun sequenceStatements(lines: List<String>): List<String> {
@@ -74,8 +75,7 @@ internal fun parseSequence(source: String): SequenceDiagram {
     val items = mutableListOf<SequenceItem>()
     var autonumber: Long? = null
     var increment = 100L
-    // Boxes group participant columns; they open and close like blocks but draw nothing here.
-    val open = mutableListOf<Boolean>()
+    var openBlocks = 0
 
     fun participant(raw: String): String {
         val id = jsTrim(raw)
@@ -133,7 +133,7 @@ internal fun parseSequence(source: String): SequenceDiagram {
                     (properties >= 0 &&
                         declared
                             .substring(properties)
-                            .replace(ALL_SPACE, "")
+                            .replace(SPACES, "")
                             .contains("\"type\":\"actor\""))
             participant(id)
             val known = participants.getValue(id)
@@ -184,18 +184,21 @@ internal fun parseSequence(source: String): SequenceDiagram {
             }
             val block =
                 SequenceBlock(kind, if (kind == BlockKind.RECT) "" else cleanLabel(rest), color)
-            open.add(true)
+            openBlocks++
             push(block)
             continue
         }
 
-        if ((keyword == "else" || keyword == "and" || keyword == "option") && open.contains(true)) {
+        if ((keyword == "else" || keyword == "and" || keyword == "option") && openBlocks > 0) {
             push(SequenceBranch(keyword, cleanLabel(rest)))
             continue
         }
 
         if (line == "end") {
-            if (open.removeLastOrNull() == true) push(SequenceEnd)
+            if (openBlocks > 0) {
+                openBlocks--
+                push(SequenceEnd)
+            }
             continue
         }
 
@@ -242,9 +245,7 @@ internal fun parseSequence(source: String): SequenceDiagram {
         throw DiagramError("Unexpected “$line”.")
     }
 
-    for (block in open) {
-        if (block) items.add(SequenceEnd)
-    }
+    repeat(openBlocks) { push(SequenceEnd) }
 
     return SequenceDiagram(
         title?.takeIf { it.isNotEmpty() },
@@ -276,6 +277,8 @@ internal fun parsePie(source: String): PieDiagram {
             continue
         }
 
+        if (PIE_ACCESSIBILITY.containsMatchIn(line)) continue
+
         val separator = line.lastIndexOf(':')
         val value = if (separator > 0) jsTrim(line.substring(separator + 1)) else ""
         if (PIE_VALUE.matches(value)) {
@@ -288,7 +291,6 @@ internal fun parsePie(source: String): PieDiagram {
             continue
         }
 
-        if (PIE_ACCESSIBILITY.containsMatchIn(line)) continue
         throw DiagramError("Unexpected “$line”.")
     }
 

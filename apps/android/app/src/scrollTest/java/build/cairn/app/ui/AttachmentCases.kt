@@ -65,38 +65,8 @@ abstract class AttachmentCases {
         MockWebServer().use { server ->
             val app = ApplicationProvider.getApplicationContext<Application>()
             val requested = CopyOnWriteArrayList<String>()
-            val agent =
-                Agent(
-                    exclusiveNodes = emptyList(),
-                    plugins = emptyList(),
-                    revision = "",
-                    createdAt = 0,
-                    access =
-                        AccessPolicy(
-                            mcpTools = build.cairn.contracts.McpTools(emptyMap()),
-                            projects = null,
-                            skills = null,
-                            mcps = null,
-                        ),
-                    id = MAIN_AGENT_ID,
-                    name = "Agent principal",
-                )
-            val execution =
-                ConversationExecution(
-                    chatId = "6cc6efab-10af-54c7-a91b-dcff664166a1",
-                    status = "succeeded",
-                    snapshot =
-                        Snapshot(
-                            agent = agent,
-                            task =
-                                build.cairn.contracts.ConversationTaskSnapshot(
-                                    agentId = build.cairn.app.data.MAIN_AGENT_ID,
-                                    id = "00000000-0000-4000-8000-000000000003",
-                                    name = "Fixture",
-                                    prompt = "Fixture",
-                                ),
-                        ),
-                )
+            val agent = mainAgentFixture("Agent principal")
+            val execution = succeededExecutionFixture(agent)
             val chat =
                 Chat(
                     id = "6cc6efab-10af-54c7-a91b-dcff664166a1",
@@ -187,14 +157,7 @@ abstract class AttachmentCases {
                         ) {
                             val frame =
                                 "event: batch\nid: 1\ndata: ${wireJson.encodeToString(timelineBatch(events, LiveState(chat = chat, execution = execution), true, false))}\n\n"
-                            return MockResponse()
-                                .setHeader("Content-Type", "text/event-stream")
-                                .setBody(frame + ": keepalive\n\n".repeat(10000))
-                                .throttleBody(
-                                    frame.toByteArray().size.toLong(),
-                                    1,
-                                    java.util.concurrent.TimeUnit.SECONDS,
-                                )
+                            return throttledFrameResponse(frame)
                         }
                         if (path.startsWith(prefix)) {
                             val id = path.removePrefix(prefix).removeSuffix("/stream")
@@ -236,30 +199,13 @@ abstract class AttachmentCases {
                                     """{"connected":true,"models":[]}"""
                                 "/api/installations/fixture/api/overview" ->
                                     installationOverviewFixture()
-                                else ->
-                                    if (
-                                        request.requestUrl
-                                            ?.encodedPath
-                                            ?.endsWith("/api/projects") == true
-                                    )
-                                        """{"projects":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/agents") ==
-                                            true
-                                    )
-                                        """{"agents":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
-                                            true
-                                    )
-                                        """{"mcps":[]}"""
-                                    else "[]"
+                                else -> emptyCollectionBody(request.requestUrl?.encodedPath)
                             }
                         return MockResponse().setBody(body)
                     }
                 }
             server.start()
-            val vm = CairnViewModel(app, AttachmentVault(), beaconOrigin = "")
+            val vm = CairnViewModel(app, MemoryVault(), beaconOrigin = "")
             var show by mutableStateOf(true)
             compose.setContent {
                 val state by vm.state.collectAsStateWithLifecycle()
@@ -414,14 +360,4 @@ abstract class AttachmentCases {
                 }
                 ?.label == label
         }
-}
-
-private class AttachmentVault : SessionVault {
-    private val values = mutableMapOf<String, String>()
-
-    override fun read(origin: String) = values[origin]
-
-    override fun write(origin: String, cookie: String?) {
-        if (cookie == null) values.remove(origin) else values[origin] = cookie
-    }
 }

@@ -12,6 +12,7 @@ import {
   ref,
   watch,
 } from 'vue'
+import { state } from '../api'
 import { catalogHook, describeTrigger, statusTitles } from '../hook-rules'
 import {
   Bookmark,
@@ -36,6 +37,7 @@ import AgentAvatar from './AgentAvatar.vue'
 import Icon from './Icon.vue'
 import PluginMark from './PluginMark.vue'
 import RuleRunMark from './RuleRunMark.vue'
+import RuleTrial from './RuleTrial.vue'
 import UiButton from './UiButton.vue'
 
 // A rule told in one page: what happens, what it did lately, and which version runs.
@@ -44,7 +46,6 @@ const props = defineProps<{
   catalog: HookRuleCatalog | null
   agentName: (id: string) => string
   creator: string
-  heading: 'h2' | 'h3'
 }>()
 const emit = defineEmits<{ open: [tab: 'history' | 'code' | 'versions'] }>()
 
@@ -71,6 +72,8 @@ onMounted(() => {
 })
 onBeforeUnmount(() => clearInterval(timer))
 
+// Its history and remembered values are its creator's, whom the owner stands in for.
+const triable = computed(() => props.rule.allowed.edit || state.installationRole === 'owner')
 const trigger = computed(() => describeTrigger(props.rule.definition.trigger, props.catalog))
 const clock = computed(() => props.rule.definition.trigger.type === 'clock' ? props.rule.definition.trigger : undefined)
 const hook = computed(() => catalogHook(props.catalog, props.rule.definition.trigger))
@@ -137,9 +140,9 @@ watch(error, async (next) => {
 <template>
   <div class="grid grid-cols-1 gap-x-12 gap-y-9 @min-[820px]:grid-cols-[minmax(0,1fr)_19rem]">
     <section aria-labelledby="rule-flow" class="min-w-0">
-      <component :is="heading" id="rule-flow" class="mb-3 text-lg! font-bold!">
+      <h3 id="rule-flow" class="mb-3 text-lg! font-bold!">
         What happens
-      </component>
+      </h3>
       <ol ref="flow" class="flow grid grid-cols-1">
         <li class="card">
           <PluginMark
@@ -172,7 +175,6 @@ watch(error, async (next) => {
           :key="step.key"
           tabindex="-1"
           class="card focus-visible:outline-2 focus-visible:outline-accent"
-          :class="{ 'has-branch': step.branch }"
           :style="{ marginLeft: `${Math.min(step.depth, 3) * 22 + Math.max(0, step.depth - 3) * 10}px` }"
         >
           <span v-if="step.branch" class="branch">{{ step.branch }}</span>
@@ -213,21 +215,24 @@ watch(error, async (next) => {
       </p>
     </section>
 
-    <div class="grid min-w-0 content-start gap-9">
+    <div class="grid min-w-0 grid-cols-1 content-start gap-9">
+      <RuleTrial
+        v-if="triable"
+        :definition="rule.definition"
+        :rule-id="rule.id"
+        :catalog="catalog"
+        :agent-name="agentName"
+        heading="h3"
+      />
       <section
         v-if="!outdated"
         ref="lately"
         aria-labelledby="rule-lately"
         class="min-w-0"
       >
-        <component
-          :is="heading"
-          id="rule-lately"
-          tabindex="-1"
-          class="mb-3 text-lg! font-bold!"
-        >
+        <h3 id="rule-lately" tabindex="-1" class="mb-3 text-lg! font-bold!">
           Last {{ DAYS }} days
-        </component>
+        </h3>
         <div v-if="error" class="grid justify-items-start gap-2 text-[13px] text-muted" role="alert">
           The runs could not be loaded. {{ error }}
           <UiButton size="small" data-runs-retry @click="load">
@@ -280,9 +285,9 @@ watch(error, async (next) => {
       </section>
 
       <section aria-labelledby="rule-version" class="min-w-0">
-        <component :is="heading" id="rule-version" class="mb-1.5 text-lg! font-bold!">
+        <h3 id="rule-version" class="mb-1.5 text-lg! font-bold!">
           Versions
-        </component>
+        </h3>
         <p class="text-[13px] text-muted">
           Version {{ rule.version }}, by {{ creator }}, {{ relativeTime(rule.updatedAt, now) }}.
           <button type="button" class="font-semibold text-accent hover:underline phone:min-h-11" @click="emit('open', 'versions')">
@@ -307,7 +312,6 @@ watch(error, async (next) => {
   background: var(--color-surface);
   padding: 14px 16px;
 }
-/* The thread that leads from one step to the next. */
 .card + .card::before {
   content: '';
   position: absolute;

@@ -30,6 +30,7 @@ pub mod registry;
 pub mod resources;
 pub mod run_credentials;
 pub mod runtime;
+pub(crate) mod samples;
 pub mod scope;
 pub mod socket;
 pub mod state;
@@ -59,6 +60,7 @@ pub struct Plugins {
     pub host: Host,
     pub changed: Notify,
     pub(crate) conditions_changed: Notify,
+    pub(crate) samples: samples::Samples,
     pub(crate) provider_sources_changed: Notify,
     pub(crate) provider_synchronization: tokio::sync::Mutex<()>,
     pub(crate) provider_reconnected: std::sync::atomic::AtomicBool,
@@ -87,6 +89,7 @@ impl Default for Plugins {
             host: Host::default(),
             changed: Notify::new(),
             conditions_changed: Notify::new(),
+            samples: samples::Samples::default(),
             provider_sources_changed: Notify::new(),
             provider_synchronization: tokio::sync::Mutex::new(()),
             provider_reconnected: std::sync::atomic::AtomicBool::new(false),
@@ -209,11 +212,7 @@ pub(crate) async fn command_response(s: &Service, request: Request) -> Result<Re
     if request.method() != "POST" {
         return Err(Error::method_not_allowed("Method not allowed."));
     }
-    let bearer = request
-        .headers()
-        .get("authorization")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
+    let bearer = crate::nodes::bearer(request.headers())
         .unwrap_or("")
         .to_owned();
     let input = Input::read(request).await?;
@@ -363,42 +362,27 @@ pub async fn routes(s: &Arc<Service>, input: &Input) -> Result<Value> {
             .invoke(s, command, crate::capabilities::ResumeContext::http(input)?)
             .await;
     }
+    let oauth_binding = || {
+        input
+            .identity
+            .as_ref()
+            .map(crate::auth::InstallationIdentity::oauth_binding)
+            .ok_or_else(|| Error::unauthorized("Please sign in."))
+    };
     match (input.method.as_str(), parts.as_slice()) {
         ("POST", ["plugins", "oauth", "callback"]) => {
-            let identity = input
-                .identity
-                .as_ref()
-                .ok_or_else(|| Error::unauthorized("Please sign in."))?;
-            oauth::callback(s, body, identity.oauth_binding()).await
+            oauth::callback(s, body, oauth_binding()?).await
         }
         ("GET", ["plugins", id, "oauth"]) => {
             registry::active(s, id).await?;
             Ok(json!({ "callbackUrl": oauth::callback_url(s).await? }))
         }
-        ("POST", ["plugins", id, "oauth"]) => {
-            let identity = input
-                .identity
-                .as_ref()
-                .ok_or_else(|| Error::unauthorized("Please sign in."))?;
-            oauth::start(s, id, body, identity.oauth_binding()).await
-        }
+        ("POST", ["plugins", id, "oauth"]) => oauth::start(s, id, body, oauth_binding()?).await,
         ("GET", ["plugins", id, "oauth", flow]) => {
-            let identity = input
-                .identity
-                .as_ref()
-                .ok_or_else(|| Error::unauthorized("Please sign in."))?;
-            s.plugins
-                .oauth_flows
-                .status(id, flow, identity.oauth_binding())
+            s.plugins.oauth_flows.status(id, flow, oauth_binding()?)
         }
         ("DELETE", ["plugins", id, "oauth", flow]) => {
-            let identity = input
-                .identity
-                .as_ref()
-                .ok_or_else(|| Error::unauthorized("Please sign in."))?;
-            s.plugins
-                .oauth_flows
-                .cancel(id, flow, identity.oauth_binding())
+            s.plugins.oauth_flows.cancel(id, flow, oauth_binding()?)
         }
         ("POST", ["plugins", id, "device-flow"]) => device_flow::start(s, id).await,
         ("GET", ["plugins", id, "device-flow", flow]) => device_flow::status(s, id, flow),

@@ -1,5 +1,6 @@
 package build.cairn.app.ui
 
+import build.cairn.app.data.jsNumberString
 import kotlin.math.PI
 import kotlin.math.ceil
 import kotlin.math.cos
@@ -158,20 +159,7 @@ internal fun layoutPie(diagram: PieDiagram, measure: TextMeasure): Scene {
                 if (titleBlock != null) titleBlock.width + MARGIN * 2 else 0.0,
             )
         )
-    if (titleBlock != null) {
-        items.add(
-            0,
-            TextItem(
-                x = width / 2,
-                y = MARGIN + titleBlock.height / 2,
-                lines = titleBlock.lines,
-                size = TITLE_FONT,
-                weight = 600,
-                anchor = TextAnchor.MIDDLE,
-                fill = diagramTone("ink"),
-            ),
-        )
-    }
+    if (titleBlock != null) items.add(0, sceneTitle(width, titleBlock))
 
     return Scene(
         width,

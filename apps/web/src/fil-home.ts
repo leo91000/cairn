@@ -103,6 +103,24 @@ export function filBadge(fil: Fil) {
   return { count: needs.length + toRead, urgent: needs.length > 0, label: label.filter(Boolean).join(' · ') }
 }
 
+export interface CardQuestions {
+  version: string
+  questions: ChatQuestion[]
+}
+
+export function questionVersion(item: FilItem) {
+  return `${item.readAt ?? item.at}:${item.pendingQuestions}`
+}
+
+export function cardQuestion(item: FilItem, saved: CardQuestions | undefined) {
+  if (item.kind !== 'question' || saved?.version !== questionVersion(item))
+    return null
+
+  const result = quickQuestion(saved.questions)
+  // The list and the conversation can arrive in either order.
+  return result?.options.length && item.pendingQuestions !== 1 ? null : result
+}
+
 /**
  * The one question a card can settle with a single choice. Anything richer opens the conversation,
  * such as choices that come with an explanation: a card never sends an answer it has not shown whole.

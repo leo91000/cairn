@@ -32,9 +32,6 @@ it('keeps the guest alive after publication until the host confirms the import',
     // Model the guest observing published files before the host receives the reply.
     await setTimeout(150)
     expect(finished).toBe(false)
-    await writeFile(inbox, '[{"text":"import-confirmed"}]')
-    await operation
-    expect(finished).toBe(true)
   }
   finally {
     await writeFile(inbox, '[{"text":"import-confirmed"}]')

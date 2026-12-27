@@ -13,28 +13,51 @@ import okhttp3.mockwebserver.RecordedRequest
 import org.junit.Assert.*
 
 abstract class NativePushCases {
-    open fun sessionVault(context: Context): SessionVault =
-        object : SessionVault {
-            private val values = mutableMapOf<String, String>()
+    open fun sessionVault(context: Context): SessionVault = MemoryVault()
 
-            override fun read(origin: String) = values[origin]
+    private class PushFixture(
+        val receiver: NativeNotificationReceiver,
+        val manager: NotificationManager,
+        val server: MockWebServer,
+        val logout: () -> Unit,
+    )
 
-            override fun write(origin: String, cookie: String?) {
-                if (cookie == null) values.remove(origin) else values[origin] = cookie
-            }
-        }
-
-    fun bothInstallationsNotifyButRemovedMembersAndLoggedOutDevicesDoNot() = runBlocking {
+    private suspend fun withReceiver(
+        dispatcher: Dispatcher,
+        exercise: suspend PushFixture.() -> Unit,
+    ) {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val manager = context.getSystemService(NotificationManager::class.java)
         manager.cancelAll()
+        val preferences = NotificationPreferences(context)
+        try {
+            MockWebServer().use { server ->
+                server.dispatcher = dispatcher
+                server.start()
+                val origin = server.url("/").toString()
+                val vault = sessionVault(context)
+                vault.write(origin, "cairn_session=fixture; Path=/; Max-Age=3600")
+                preferences.setEnabled(true)
+                val receiver = NativeNotificationReceiver(context, vault, origin)
+                PushFixture(receiver, manager, server) { vault.write(origin, null) }.exercise()
+            }
+        } finally {
+            try {
+                preferences.setEnabled(false)
+            } finally {
+                manager.cancelAll()
+            }
+        }
+    }
+
+    fun bothInstallationsNotifyButRemovedMembersAndLoggedOutDevicesDoNot() = runBlocking {
         val account = UUID.randomUUID().toString()
         val first = UUID.randomUUID().toString()
         val second = UUID.randomUUID().toString()
         val accessible = java.util.concurrent.atomic.AtomicReference(listOf(first, second))
         val owner = java.util.concurrent.atomic.AtomicBoolean(false)
-        MockWebServer().use { server ->
-            server.dispatcher =
+        withReceiver(
+            dispatcher =
                 object : Dispatcher() {
                     override fun dispatch(request: RecordedRequest): MockResponse {
                         assertTrue(
@@ -55,13 +78,7 @@ abstract class NativePushCases {
                             )
                     }
                 }
-            server.start()
-            val origin = server.url("/").toString()
-            val vault = sessionVault(context)
-            vault.write(origin, "cairn_session=fixture; Path=/; Max-Age=3600")
-            val preferences = NotificationPreferences(context)
-            preferences.setEnabled(true)
-            val receiver = NativeNotificationReceiver(context, vault, origin)
+        ) {
             fun message(installation: String, suffix: Char) =
                 mapOf(
                     "accountId" to account,
@@ -91,25 +108,20 @@ abstract class NativePushCases {
             accessible.set(listOf(first))
             assertFalse(receiver.receive(message(second, 'c')))
             assertEquals(3, deliveredNotifications(manager).size)
-            vault.write(origin, null)
+            logout()
             assertFalse(receiver.receive(message(first, 'd')))
             assertEquals(3, deliveredNotifications(manager).size)
-            preferences.setEnabled(false)
         }
-        manager.cancelAll()
     }
 
     fun ruleBudgetAlertsReachTheirCreatorWithoutAConversation() = runBlocking {
-        val context = ApplicationProvider.getApplicationContext<Context>()
-        val manager = context.getSystemService(NotificationManager::class.java)
-        manager.cancelAll()
         val account = UUID.randomUUID().toString()
         val installation = UUID.randomUUID().toString()
         val rule = UUID.randomUUID().toString()
         val creator = java.util.concurrent.atomic.AtomicReference(account)
         val exhausted = java.util.concurrent.atomic.AtomicBoolean(true)
-        MockWebServer().use { server ->
-            server.dispatcher =
+        withReceiver(
+            dispatcher =
                 object : Dispatcher() {
                     override fun dispatch(request: RecordedRequest): MockResponse {
                         assertTrue(
@@ -130,13 +142,7 @@ abstract class NativePushCases {
                         }
                     }
                 }
-            server.start()
-            val origin = server.url("/").toString()
-            val vault = sessionVault(context)
-            vault.write(origin, "cairn_session=fixture; Path=/; Max-Age=3600")
-            val preferences = NotificationPreferences(context)
-            preferences.setEnabled(true)
-            val receiver = NativeNotificationReceiver(context, vault, origin)
+        ) {
             fun message() =
                 mapOf(
                     "accountId" to account,
@@ -168,16 +174,11 @@ abstract class NativePushCases {
             creator.set(account)
             exhausted.set(false)
             assertFalse(receiver.receive(message()))
-            preferences.setEnabled(false)
         }
-        manager.cancelAll()
     }
 
     /** Reads its content from Cairn, tells each event once, and to whoever asked for the work. */
     fun chatNotificationsSayWhatHappenedAndOfferAnAnswer() = runBlocking {
-        val context = ApplicationProvider.getApplicationContext<Context>()
-        val manager = context.getSystemService(NotificationManager::class.java)
-        manager.cancelAll()
         val account = UUID.randomUUID().toString()
         val installation = UUID.randomUUID().toString()
         val chat = UUID.randomUUID().toString()
@@ -193,8 +194,8 @@ abstract class NativePushCases {
             chat(
                 """"unread":$unread,"readAt":$finishedAt,"execution":{"chatId":"$chat","finishedAt":$finishedAt,$rest}"""
             )
-        MockWebServer().use { server ->
-            server.dispatcher =
+        withReceiver(
+            dispatcher =
                 object : Dispatcher() {
                     override fun dispatch(request: RecordedRequest) =
                         when (request.path) {
@@ -211,13 +212,7 @@ abstract class NativePushCases {
                             else -> MockResponse().setResponseCode(500)
                         }
                 }
-            server.start()
-            val origin = server.url("/").toString()
-            val vault = sessionVault(context)
-            vault.write(origin, "cairn_session=fixture; Path=/; Max-Age=3600")
-            val preferences = NotificationPreferences(context)
-            preferences.setEnabled(true)
-            val receiver = NativeNotificationReceiver(context, vault, origin)
+        ) {
             val base =
                 mapOf("accountId" to account, "installationId" to installation, "chatId" to chat)
             val asks = base + ("questionId" to question)
@@ -228,17 +223,21 @@ abstract class NativePushCases {
                         "turn" to turn,
                         "turnEndedAt" to "$endedAt",
                     )
-            suspend fun shown(id: Int, text: String): Notification {
+            suspend fun awaitNotification(id: Int, key: String, expected: String): Notification {
                 kotlinx.coroutines.withTimeoutOrNull(5000) {
                     while (
                         manager.activeNotifications.none {
-                            it.id == id && it.notification.said("android.text") == text
+                            it.id == id && it.notification.said(key) == expected
                         }
                     ) kotlinx.coroutines.delay(25)
                 }
                 val found = manager.activeNotifications.single { it.id == id }.notification
+                assertEquals(expected, found.said(key))
+                return found
+            }
+            suspend fun shown(id: Int, text: String): Notification {
+                val found = awaitNotification(id, "android.text", text)
                 assertEquals("Marius · Site vitrine", found.said("android.title"))
-                assertEquals(text, found.said("android.text"))
                 // The lock screen says neither who nor what.
                 val locked = checkNotNull(found.publicVersion)
                 assertFalse(locked.extras.toString().contains("Marius"))
@@ -333,21 +332,15 @@ abstract class NativePushCases {
             )
             assertFalse("another turn's", receiver.receive(ends("finished", 75)))
             assertTrue(receiver.receive(ends("finished", 80)))
-            assertEquals(
-                "Un agent a terminé",
-                manager.activeNotifications
-                    .single { it.id == 3 }
-                    .notification
-                    .said("android.title"),
-            )
+            awaitNotification(3, "android.title", "Un agent a terminé")
 
+            val requestsBeforeMalformedPushes = server.requestCount
             assertFalse(receiver.receive(ends("unknown", 90)))
             assertFalse(receiver.receive(ends("finished", 90) - "turnEndedAt"))
             assertFalse(receiver.receive(asks + ("turn" to "finished")))
             assertFalse(receiver.receive(base + ("turnId" to UUID.randomUUID().toString())))
-            preferences.setEnabled(false)
+            assertEquals(requestsBeforeMalformedPushes, server.requestCount)
         }
-        manager.cancelAll()
     }
 
     private fun Notification.said(key: String) = extras.getCharSequence(key)?.toString()

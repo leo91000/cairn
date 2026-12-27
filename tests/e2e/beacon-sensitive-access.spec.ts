@@ -122,25 +122,62 @@ test('personal token confirmation preserves its name and permissions without cre
   await expect(page.getByRole('heading', { name: 'Access tokens and connected apps', exact: true })).toBeFocused()
 })
 
-test('MCP confirmation preserves the only installation and waits for explicit consent', async ({ page, installation }) => {
-  const { url, installationId } = installation
+async function openMcpConsent(page: Page, url: string, options: {
+  clientName: string
+  verifier: string
+  scope: string
+  state: string
+}) {
+  const {
+    clientName,
+    verifier,
+    scope,
+    state,
+  } = options
   const callback = 'http://localhost:9594/callback'
   await page.route(`${callback}**`, route => route.fulfill({ contentType: 'text/html', body: '<p>Authorization received</p>' }))
   const client = await (await page.request.post(`${url}/oauth/register`, {
-    data: { client_name: 'Confirmed MCP client', redirect_uris: [callback] },
+    data: { client_name: clientName, redirect_uris: [callback] },
   })).json()
-  const verifier = 'a'.repeat(43)
   const parameters = new URLSearchParams({
     client_id: client.client_id,
     redirect_uri: callback,
     response_type: 'code',
     code_challenge_method: 'S256',
     code_challenge: createHash('sha256').update(verifier).digest('base64url'),
-    scope: 'read',
-    state: 'preserved-state',
+    scope,
+    state,
     resource: `${url}/mcp`,
   })
   await page.goto(`${url}/oauth/authorize?${parameters}`)
+
+  async function exchangeCode() {
+    const code = new URL(page.url()).searchParams.get('code')!
+    const exchanged = await page.request.post(`${url}/oauth/token`, {
+      form: {
+        grant_type: 'authorization_code',
+        client_id: client.client_id,
+        redirect_uri: callback,
+        code,
+        code_verifier: verifier,
+        resource: `${url}/mcp`,
+      },
+    })
+    expect(exchanged.status()).toBe(200)
+    return exchanged
+  }
+
+  return { parameters, exchangeCode }
+}
+
+test('MCP confirmation preserves the only installation and waits for explicit consent', async ({ page, installation }) => {
+  const { url, installationId } = installation
+  const { parameters, exchangeCode } = await openMcpConsent(page, url, {
+    clientName: 'Confirmed MCP client',
+    verifier: 'a'.repeat(43),
+    scope: 'read',
+    state: 'preserved-state',
+  })
   const question = page.getByRole('heading', { name: 'Let “Confirmed MCP client” into Security installation?', exact: true })
   await expect(question).toBeVisible()
   await expect(page.getByRole('combobox', { name: 'Installation', exact: true })).toHaveCount(0)
@@ -156,39 +193,16 @@ test('MCP confirmation preserves the only installation and waits for explicit co
   expect(await (await page.request.get(`${url}/api/installations/${installationId}/tokens`)).json()).toEqual([])
   await page.getByRole('button', { name: 'Allow access', exact: true }).click()
   await expect(page).toHaveURL(/callback\?state=preserved-state&code=/)
-  const code = new URL(page.url()).searchParams.get('code')!
-  const exchanged = await page.request.post(`${url}/oauth/token`, {
-    form: {
-      grant_type: 'authorization_code',
-      client_id: client.client_id,
-      redirect_uri: callback,
-      code,
-      code_verifier: verifier,
-      resource: `${url}/mcp`,
-    },
-  })
-  expect(exchanged.status()).toBe(200)
+  await exchangeCode()
 })
 
 test('an assistant receives only the rights left on', async ({ page, installation }) => {
-  const { url } = installation
-  const callback = 'http://localhost:9594/callback'
-  await page.route(`${callback}**`, route => route.fulfill({ contentType: 'text/html', body: '<p>Authorization received</p>' }))
-  const client = await (await page.request.post(`${url}/oauth/register`, {
-    data: { client_name: 'Curious client', redirect_uris: [callback] },
-  })).json()
-  const verifier = 'b'.repeat(43)
-  const parameters = new URLSearchParams({
-    client_id: client.client_id,
-    redirect_uri: callback,
-    response_type: 'code',
-    code_challenge_method: 'S256',
-    code_challenge: createHash('sha256').update(verifier).digest('base64url'),
+  const { exchangeCode } = await openMcpConsent(page, installation.url, {
+    clientName: 'Curious client',
+    verifier: 'b'.repeat(43),
     scope: 'read run manage',
     state: 'narrowed',
-    resource: `${url}/mcp`,
   })
-  await page.goto(`${url}/oauth/authorize?${parameters}`)
   const right = (name: string) => page.getByRole('switch', { name: `Allow ${name}`, exact: true })
   for (const name of ['Read', 'Full execution', 'Manage'])
     await expect(right(name)).toBeChecked()
@@ -202,17 +216,7 @@ test('an assistant receives only the rights left on', async ({ page, installatio
   await page.getByRole('button', { name: 'Allow the 1 selected', exact: true }).click()
 
   await expect(page).toHaveURL(/callback\?state=narrowed&code=/)
-  const exchanged = await page.request.post(`${url}/oauth/token`, {
-    form: {
-      grant_type: 'authorization_code',
-      client_id: client.client_id,
-      redirect_uri: callback,
-      code: new URL(page.url()).searchParams.get('code')!,
-      code_verifier: verifier,
-      resource: `${url}/mcp`,
-    },
-  })
-  expect(exchanged.status()).toBe(200)
+  const exchanged = await exchangeCode()
   expect((await exchanged.json()).scope).toBe('read')
 })
 

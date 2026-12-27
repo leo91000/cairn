@@ -1001,6 +1001,15 @@ internal fun NoInstallationScreen(vm: CairnViewModel, state: Workspace) {
     val context = LocalContext.current
     val email = state.session.account?.email.orEmpty()
     val origin = state.origin.trimEnd('/')
+    fun openBrowser(path: String) {
+        runCatching { browse(context, "$origin/$path") }
+            .onFailure {
+                vm.notify(
+                    "Impossible d’ouvrir le navigateur. Vérifiez qu’un navigateur est activé, puis réessayez."
+                )
+            }
+    }
+
     var account by rememberSaveable { mutableStateOf(false) }
     if (account) {
         BackHandler { account = false }
@@ -1095,21 +1104,21 @@ internal fun NoInstallationScreen(vm: CairnViewModel, state: Workspace) {
                 CairnIcons.Terminal,
                 advised = true,
             ) {
-                browse(context, "$origin/claim")
+                openBrowser("claim")
             }
             FirstStep(
                 "Relier une installation",
                 "Avec le code donné par cairn claim",
                 CairnIcons.Server,
             ) {
-                browse(context, "$origin/claim")
+                openBrowser("claim")
             }
             FirstStep(
                 "Rejoindre celle de quelqu’un",
                 "Une fois invité à cette adresse e-mail, acceptez dans le navigateur",
                 AuthIcons.Link,
             ) {
-                browse(context, "$origin/?invitations")
+                openBrowser("?invitations")
             }
         }
         TextButton(

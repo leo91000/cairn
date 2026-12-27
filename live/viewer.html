@@ -10,7 +10,7 @@ header,footer,form{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 header,footer{padding:10px 14px;background:#1a2025}
 strong{font-size:16px}
 #status{color:#aedfd2;margin-right:auto}
-button,input{padding:10px 12px;color:inherit;background:#30393e;border:1px solid #49545c;border-radius:10px;font:inherit;min-height:42px}
+button,input,select{padding:10px 12px;color:inherit;background:#30393e;border:1px solid #49545c;border-radius:10px;font:inherit;min-height:42px}
 button{cursor:pointer}
 button:disabled{opacity:.5}
 #control{background:#a1e4ce;color:#0b3027;font-weight:600}
@@ -37,10 +37,20 @@ main>*{grid-area:1/1;min-height:0;min-width:0;max-height:100%;max-width:100%;obj
   <button data-key="Back">Back</button>
   <button class="android" data-key="Home">Home</button>
   <button class="android" data-key="Recents">Apps</button>
-  <button class="android" id="rotate">Rotate</button>
+  <select aria-label="Rotation" class="android" id="rotate">
+    <option value="" disabled selected>Rotation</option>
+    <option value="0">0°</option><option value="1">90°</option>
+    <option value="2">180°</option><option value="3">270°</option>
+  </select>
   <button class="android" id="location">GPS</button>
-  <select aria-label="Resolution" class="android" id="size"><option value="reset">Default size</option><option>720x1280</option><option>1080x1920</option></select>
-  <button class="android" id="dark">Theme</button>
+  <select aria-label="Resolution" class="android" id="size">
+    <option value="" disabled selected>Resolution</option>
+    <option value="reset">Default size</option><option>720x1280</option><option>1080x1920</option>
+  </select>
+  <select aria-label="Theme" class="android" id="dark">
+    <option value="" disabled selected>Theme</option>
+    <option value="light">Light</option><option value="dark">Dark</option>
+  </select>
   <button data-key="Tab">Tab</button>
   <button data-key="Backspace">⌫</button>
   <button data-key="Enter">Enter</button>
@@ -51,7 +61,7 @@ const el = selector => document.querySelector(selector)
 const socket = new WebSocket('wss://' + location.host + '/events')
 const send = event => socket.send(JSON.stringify(event))
 const screen = el('img'), video = el('video'), control = el('#control')
-let active = false, android = false, previous, peer, rotation = 0, dark = false
+let active = false, android = false, previous, peer
 let currentAddress = ''
 const address = el('#url')
 function restoreAddress() {
@@ -99,14 +109,16 @@ socket.onmessage = ({data}) => {
   active = msg.state === 'control'
   android = msg.kind === 'android'
   el('#status').textContent = active ? 'You have control' : 'Watching'
-  control.disabled = msg.state === 'locked'
+  control.disabled = false
   control.textContent = active ? 'Return control' : 'Take control'
   el('footer').hidden = !active
   el('#address').hidden = android
   address.readOnly = !active
   restoreAddress()
   el('#address button').disabled = !active
-  document.querySelectorAll('.android').forEach(button => {button.hidden = !android})
+  document.querySelectorAll('.android').forEach(element => {element.hidden = !android})
+  // The emulator retains its settings, but status does not report them.
+  document.querySelectorAll('select.android').forEach(select => {select.value = ''})
   el('#note').textContent = android ? 'Use a test emulator only. The agent can still see this device.' :
     msg.kind === 'nodeBrowser' ? 'Test browser on the agent’s node. Never enter private credentials here.' :
     'While you have control, the agent cannot view or operate this browser. Closing ends the session. Returning control shares the signed-in page.'
@@ -141,12 +153,14 @@ el('#capture').onclick = () => {
 }
 el('#size').onchange = e => send({action:'resolution',size:e.target.value})
 el('#location').onclick = () => {
-  const pair = prompt('Latitude, longitude')?.split(',').map(Number)
-  if (pair?.length === 2 && Math.abs(pair[0]) <= 90 && Math.abs(pair[1]) <= 180)
-    send({action:'location',lat:pair[0],lon:pair[1]})
+  const pair = prompt('Latitude, longitude')?.split(',')
+  if (pair?.length !== 2 || pair.some(value => !value.trim())) return
+  const [lat, lon] = pair.map(Number)
+  if (Math.abs(lat) <= 90 && Math.abs(lon) <= 180)
+    send({action:'location',lat,lon})
 }
-el('#rotate').onclick = () => send({action:'rotate',rotation:++rotation % 4})
-el('#dark').onclick = () => send({action:'dark',enabled:dark = !dark})
+el('#rotate').onchange = e => send({action:'rotate',rotation:Number(e.target.value)})
+el('#dark').onchange = e => send({action:'dark',enabled:e.target.value === 'dark'})
 el('#address').onsubmit = e => {
   e.preventDefault()
   if (active) send({action:'navigate',url:address.value})
@@ -161,8 +175,10 @@ el('#type').onsubmit = e => {
 for (const button of document.querySelectorAll('[data-key]')) {
   button.onclick = () => send({action:'key',key:button.dataset.key})
 }
+const modifierKeys = new Set(['Shift', 'Control', 'Alt', 'AltGraph', 'Meta', 'CapsLock', 'NumLock', 'ScrollLock'])
 document.onkeydown = e => {
-  if (!active || e.target.closest('input,button') || e.ctrlKey || e.metaKey || e.altKey) return
+  if (!active || e.target.closest('input,button,select') || e.ctrlKey || e.metaKey || e.altKey) return
+  if (modifierKeys.has(e.key)) return
   if (e.key.length === 1) send({action:'text',text:e.key})
   else send({action:'key',key:e.key})
   e.preventDefault()

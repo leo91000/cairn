@@ -28,17 +28,8 @@ async fn deleting_an_owner_detaches_sharing_and_preserves_data_for_a_new_claim()
         .json(&json!({ "email": "member@example.test" }))
         .response_json()
         .await;
-    app.authenticated(
-        &member_cookie,
-        &member_session,
-        Method::POST,
-        &format!(
-            "/api/account/invitations/{}/accept",
-            invite["id"].as_str().unwrap()
-        ),
-    )
-    .expect_status(StatusCode::NO_CONTENT)
-    .await;
+    app.accept_browser_invitation(&member_cookie, &member_session, &invite)
+        .await;
     relay
         .owner_request(Method::POST, &format!("{sharing}/invitations"))
         .json(&json!({ "email": "pending@example.test" }))
@@ -195,17 +186,8 @@ async fn deleting_a_member_preserves_the_owners_installation_and_requires_curren
         .json(&json!({ "email": "departing@example.test" }))
         .response_json()
         .await;
-    app.authenticated(
-        &cookie,
-        &session,
-        Method::POST,
-        &format!(
-            "/api/account/invitations/{}/accept",
-            invite["id"].as_str().unwrap()
-        ),
-    )
-    .expect_status(StatusCode::NO_CONTENT)
-    .await;
+    app.accept_browser_invitation(&cookie, &session, &invite)
+        .await;
     for (origin, csrf, expected) in [
         (&app.url[..], "wrong", StatusCode::FORBIDDEN),
         (
@@ -295,17 +277,8 @@ async fn share_with(
         .json(&json!({ "email": member["account"]["email"] }))
         .response_json()
         .await;
-    app.authenticated(
-        member_cookie,
-        member,
-        Method::POST,
-        &format!(
-            "/api/account/invitations/{}/accept",
-            invitation["id"].as_str().unwrap()
-        ),
-    )
-    .expect_status(StatusCode::NO_CONTENT)
-    .await;
+    app.accept_browser_invitation(member_cookie, member, &invitation)
+        .await;
 }
 
 #[tokio::test]
@@ -314,29 +287,9 @@ async fn mutually_shared_owners_can_delete_their_accounts_concurrently() {
     let app = &relay.app;
     let first_id = relay.session["installations"][0]["id"].as_str().unwrap();
     let (cookie, session) = login(app, "second-owner@example.test").await;
-    let code: Value = app
-        .authenticated(
-            &cookie,
-            &session,
-            Method::POST,
-            "/api/installations/claim-code",
-        )
-        .response_json()
+    let second_id = app
+        .claim_installation(&cookie, &session, "Second installation")
         .await;
-    let claimed: Value = app
-        .post(
-            "/api/relay/claim",
-            json!({
-                "code": code["code"],
-                "name": "Second installation",
-                "protocol": cairn_protocol::PROTOCOL_VERSION,
-            }),
-        )
-        .await
-        .json()
-        .await
-        .unwrap();
-    let second_id = claimed["installationId"].as_str().unwrap();
     share_with(
         app,
         &relay.cookie,
@@ -350,7 +303,7 @@ async fn mutually_shared_owners_can_delete_their_accounts_concurrently() {
         app,
         &cookie,
         &session,
-        second_id,
+        &second_id,
         &relay.cookie,
         &relay.session,
     )
@@ -576,17 +529,8 @@ async fn email_confirmation_is_single_use_for_only_the_current_account_and_sessi
         .unwrap();
     query("UPDATE account_rate_limits SET resets_at = now() - interval '1 second' WHERE key LIKE 'email:%'")
         .execute(&app.pool).await.unwrap();
-    let challenge: Value = app
-        .post(
-            "/api/account/email-code",
-            json!({ "email": "relay-owner@example.test" }),
-        )
-        .await
-        .json()
-        .await
-        .unwrap();
-    let code = app.mail.0.lock().unwrap().last().unwrap().1.clone();
-    let proof = json!({ "challenge": challenge["challenge"], "code": code });
+    let (challenge, code) = app.code("relay-owner@example.test").await;
+    let proof = json!({ "challenge": challenge, "code": code });
     app.authenticated(
         &stranger_cookie,
         &stranger,
@@ -723,32 +667,10 @@ async fn deletion_revokes_other_sessions_mcp_token_families_and_inbound_invitati
     }
 
     let (inviter_cookie, inviter) = login(app, "inviter@example.test").await;
-    let claim: Value = app
-        .authenticated(
-            &inviter_cookie,
-            &inviter,
-            Method::POST,
-            "/api/installations/claim-code",
-        )
-        .response_json()
+    let installation = app
+        .claim_installation(&inviter_cookie, &inviter, "Invitation source")
         .await;
-    let installation: Value = app
-        .post(
-            "/api/relay/claim",
-            json!({
-                "code": claim["code"],
-                "name": "Invitation source",
-                "protocol": cairn_protocol::PROTOCOL_VERSION,
-            }),
-        )
-        .await
-        .json()
-        .await
-        .unwrap();
-    let invitation_route = format!(
-        "/api/installations/{}/sharing/invitations",
-        installation["installationId"].as_str().unwrap()
-    );
+    let invitation_route = format!("/api/installations/{installation}/sharing/invitations");
     app.authenticated(&inviter_cookie, &inviter, Method::POST, &invitation_route)
         .json(&json!({ "email": "relay-owner@example.test" }))
         .expect_status(StatusCode::CREATED)
@@ -789,10 +711,7 @@ async fn deletion_revokes_other_sessions_mcp_token_families_and_inbound_invitati
             &inviter_cookie,
             &inviter,
             Method::GET,
-            &format!(
-                "/api/installations/{}/sharing",
-                installation["installationId"].as_str().unwrap()
-            ),
+            &format!("/api/installations/{installation}/sharing"),
         )
         .response_json()
         .await;
@@ -850,19 +769,10 @@ async fn an_unconfirmed_deletion_neither_waits_for_account_locks_nor_spends_the_
     barrier.commit().await.unwrap();
     query("UPDATE account_rate_limits SET resets_at = now() - interval '1 second' WHERE key LIKE 'email:%'")
         .execute(&app.pool).await.unwrap();
-    let challenge: Value = app
-        .post(
-            "/api/account/email-code",
-            json!({ "email": "relay-owner@example.test" }),
-        )
-        .await
-        .json()
-        .await
-        .unwrap();
-    let code = app.mail.0.lock().unwrap().last().unwrap().1.clone();
+    let (challenge, code) = app.code("relay-owner@example.test").await;
     relay
         .owner_request(Method::POST, "/api/account/reauth/email")
-        .json(&json!({ "challenge": challenge["challenge"], "code": code }))
+        .json(&json!({ "challenge": challenge, "code": code }))
         .expect_status(StatusCode::NO_CONTENT)
         .await;
     relay

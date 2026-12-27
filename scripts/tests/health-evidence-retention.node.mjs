@@ -92,15 +92,20 @@ test('notification pins are validated before they are flattened', async (t) => {
   }
 })
 
-test('valid pending and related notification pins survive a full archive', async (t) => {
-  const { dir, oldPath } = await fixture(t)
-  const result = await retainAlert(dir, newId, {}, {
-    monitor: { maxAlertFiles: 1 },
-  }, null, [{ incidentPath: oldPath }, { incidentPath: null }, {}])
-  assert.equal(result.incidentPath, null)
-  assert.equal(result.reason, 'archive_budget')
-  assert.equal(JSON.parse(await filesystem.readFile(oldPath, 'utf8')).original, true)
-})
+for (const source of ['pending', 'related']) {
+  test(`a ${source} notification alone protects its evidence in a full archive`, async (t) => {
+    const { dir, oldPath } = await fixture(t)
+    const pin = { incidentPath: oldPath }
+    const pending = source === 'pending' ? pin : null
+    const related = source === 'related' ? [pin, { incidentPath: null }, {}] : []
+    const result = await retainAlert(dir, newId, {}, {
+      monitor: { maxAlertFiles: 1 },
+    }, pending, related)
+    assert.equal(result.incidentPath, null)
+    assert.equal(result.reason, 'archive_budget')
+    assert.equal(JSON.parse(await filesystem.readFile(oldPath, 'utf8')).original, true)
+  })
+}
 
 test('missing optional configuration uses bounded defaults', async (t) => {
   const { dir } = await fixture(t)
@@ -110,7 +115,7 @@ test('missing optional configuration uses bounded defaults', async (t) => {
   assert.deepEqual(JSON.parse(await filesystem.readFile(result.incidentPath, 'utf8')), { next: true })
 })
 
-test('count and byte budgets prune only unprotected old archives', async (t) => {
+test('the file count budget prunes only unprotected old archives', async (t) => {
   const { dir, oldPath } = await fixture(t)
   const coordinator = {
     monitor: { maxAlertFiles: 3, maxAlertBytes: 600 },
@@ -125,6 +130,24 @@ test('count and byte budgets prune only unprotected old archives', async (t) => 
 
   assert.equal(JSON.parse(await filesystem.readFile(oldPath, 'utf8')).original, true)
   assert.equal((await filesystem.readdir(dir)).length, 3)
+})
+
+test('aggregate bytes force pruning before the file count limit', async (t) => {
+  const { dir, oldPath } = await fixture(t)
+  const coordinator = {
+    monitor: { maxAlertFiles: 4, maxAlertBytes: 600 },
+    retainedAlerts: [oldPath],
+  }
+  const event = { data: 'x'.repeat(300) }
+  const first = await retainAlert(dir, newId, event, coordinator)
+  assert.equal(first.retainedFiles, 2)
+
+  const next = await retainAlert(dir, '2026-01-01T02-00-00-000Z', event, coordinator)
+  assert.equal(next.pressure, false)
+  assert.equal(next.retainedFiles, 2)
+  assert.ok(next.retainedBytes <= 600)
+  assert.deepEqual((await filesystem.readdir(dir)).sort(), [basename(oldPath), basename(next.incidentPath)])
+  assert.deepEqual(JSON.parse(await filesystem.readFile(next.incidentPath, 'utf8')), event)
 })
 
 test('invalid budgets and archive names cannot cause pruning', async (t) => {

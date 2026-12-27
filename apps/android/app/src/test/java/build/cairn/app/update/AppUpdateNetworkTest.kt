@@ -56,7 +56,11 @@ class AppUpdateNetworkTest {
             assertNull(updater.check())
             server.enqueue(MockResponse().setResponseCode(404))
             assertNull(updater.check())
-            server.enqueue(MockResponse().setBody("x".repeat(17 * 1024)))
+
+            val atLimit = Json.encodeToString(update).padEnd(16 * 1024)
+            server.enqueue(MockResponse().setBody(atLimit))
+            assertEquals(update, updater.check())
+            server.enqueue(MockResponse().setBody("$atLimit "))
             assertTrue(runCatching { updater.check() }.isFailure)
             server.enqueue(MockResponse().setResponseCode(503))
             assertTrue(runCatching { updater.check() }.isFailure)

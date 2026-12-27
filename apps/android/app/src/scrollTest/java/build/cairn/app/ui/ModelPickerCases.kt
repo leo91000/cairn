@@ -63,6 +63,14 @@ abstract class ModelPickerCases {
         }
     }
 
+    private fun selectEffort(index: Int) {
+        compose.onNodeWithTag("reasoning-slider").performSemanticsAction(
+            SemanticsActions.SetProgress
+        ) {
+            it(index.toFloat())
+        }
+    }
+
     @Test
     fun reasoningSliderRespondsToTouch() {
         var result = "high"
@@ -77,9 +85,7 @@ abstract class ModelPickerCases {
                 }
             }
         }
-        compose.onNodeWithTag("reasoning-slider").performTouchInput {
-            swipe(center, androidx.compose.ui.geometry.Offset(width - 24f, centerY))
-        }
+        selectMaximumEffort()
         compose.runOnIdle { assertEquals("ultra", result) }
     }
 
@@ -269,20 +275,12 @@ abstract class ModelPickerCases {
         restoration.emulateSavedInstanceStateRestore()
         compose.onNodeWithTag("model-picker").assertTextContains("Ultra").performClick()
         // Sliding back to the inherited default ("high", index 2) clears the override.
-        compose.onNodeWithTag("reasoning-slider").performSemanticsAction(
-            SemanticsActions.SetProgress
-        ) {
-            it(2f)
-        }
+        selectEffort(2)
         compose.runOnIdle { assertEquals("", result.second) }
         compose
             .onNodeWithTag("reasoning-slider")
             .assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "Élevé"))
-        compose.onNodeWithTag("reasoning-slider").performSemanticsAction(
-            SemanticsActions.SetProgress
-        ) {
-            it(3f)
-        }
+        selectEffort(3)
         compose.runOnIdle { assertEquals("max", result.second) }
         compose.onNodeWithText("Modèle masqué").assertDoesNotExist()
         compose.onNodeWithText("Rechercher un modèle").performTextInput("rapide")
@@ -293,7 +291,7 @@ abstract class ModelPickerCases {
         compose
             .onNodeWithTag("reasoning-slider")
             .assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "Faible"))
-            .performSemanticsAction(SemanticsActions.SetProgress) { it(1f) }
+        selectEffort(1)
         compose.runOnIdle { assertEquals("fast" to "high", result) }
         compose.onNodeWithText("Terminé").performClick()
         compose
@@ -425,22 +423,14 @@ abstract class ModelPickerCases {
         // The default model appears once (no duplicate "Modèle de l'agent" card).
         compose.onAllNodes(hasText("Grand modèle") and isSelectable()).assertCountEquals(1)
         // Picking a non-default effort ("low", index 0) sets an explicit Effort intent.
-        compose.onNodeWithTag("reasoning-slider").performSemanticsAction(
-            SemanticsActions.SetProgress
-        ) {
-            it(0f)
-        }
+        selectEffort(0)
         compose.runOnIdle {
             assertEquals("", model)
             assertEquals("low", reasoning)
             assertEquals(ResumeReasoningIntent.Effort("low"), intent)
         }
         // Sliding back to the inherited default ("high", index 2) restores Untouched.
-        compose.onNodeWithTag("reasoning-slider").performSemanticsAction(
-            SemanticsActions.SetProgress
-        ) {
-            it(2f)
-        }
+        selectEffort(2)
         compose.runOnIdle {
             assertEquals("", model)
             assertEquals("", reasoning)
@@ -450,16 +440,8 @@ abstract class ModelPickerCases {
         // Switching to another model and returning to its default effort sets ModelDefault.
         compose.onNodeWithText("Rechercher un modèle").performTextInput("rapide")
         compose.onNode(hasText("Modèle rapide") and isSelectable()).performScrollTo().performClick()
-        compose.onNodeWithTag("reasoning-slider").performSemanticsAction(
-            SemanticsActions.SetProgress
-        ) {
-            it(1f)
-        }
-        compose.onNodeWithTag("reasoning-slider").performSemanticsAction(
-            SemanticsActions.SetProgress
-        ) {
-            it(0f)
-        }
+        selectEffort(1)
+        selectEffort(0)
         compose.runOnIdle {
             assertEquals("fast", model)
             assertEquals("", reasoning)
@@ -558,6 +540,23 @@ abstract class ModelPickerCases {
         compose.runOnIdle { assertEquals("", effort) }
     }
 
+    private fun claudeModel(
+        model: String,
+        displayName: String,
+        resolvedModel: String,
+        isDefault: Boolean = false,
+        defaultEffort: String = "medium",
+        efforts: List<String> = listOf("medium"),
+    ) =
+        CodingAgentModel(
+            model = model,
+            displayName = displayName,
+            resolvedModel = resolvedModel,
+            isDefault = isDefault,
+            defaultReasoningEffort = defaultEffort,
+            supportedReasoningEfforts = efforts.map { ReasoningOption(reasoningEffort = it) },
+        )
+
     @Test
     fun distinctNonDefaultClaudeAliasesSharingResolvedModelStaySeparate() {
         val claudeCatalog =
@@ -565,31 +564,14 @@ abstract class ModelPickerCases {
                 connected = true,
                 models =
                     listOf(
-                        CodingAgentModel(
-                            model = "default",
-                            displayName = "Opus 5.5 (1M)",
-                            resolvedModel = "claude-opus-5-5[1m]",
+                        claudeModel(
+                            "default",
+                            "Opus 5.5 (1M)",
+                            "claude-opus-5-5[1m]",
                             isDefault = true,
-                            defaultReasoningEffort = "medium",
-                            supportedReasoningEfforts =
-                                listOf(ReasoningOption(reasoningEffort = "medium")),
                         ),
-                        CodingAgentModel(
-                            model = "opus",
-                            displayName = "Opus 5.5",
-                            resolvedModel = "claude-opus-5-5",
-                            defaultReasoningEffort = "medium",
-                            supportedReasoningEfforts =
-                                listOf(ReasoningOption(reasoningEffort = "medium")),
-                        ),
-                        CodingAgentModel(
-                            model = "opusplan",
-                            displayName = "Opus Plan",
-                            resolvedModel = "claude-opus-5-5",
-                            defaultReasoningEffort = "medium",
-                            supportedReasoningEfforts =
-                                listOf(ReasoningOption(reasoningEffort = "medium")),
-                        ),
+                        claudeModel("opus", "Opus 5.5", "claude-opus-5-5"),
+                        claudeModel("opusplan", "Opus Plan", "claude-opus-5-5"),
                     ),
             )
         var model by mutableStateOf("")
@@ -623,26 +605,18 @@ abstract class ModelPickerCases {
                 connected = true,
                 models =
                     listOf(
-                        CodingAgentModel(
-                            model = "default",
-                            displayName = "Opus 5.5 (1M context)",
-                            resolvedModel = "claude-opus-5-5[1m]",
+                        claudeModel(
+                            "default",
+                            "Opus 5.5 (1M context)",
+                            "claude-opus-5-5[1m]",
                             isDefault = true,
-                            defaultReasoningEffort = "medium",
-                            supportedReasoningEfforts =
-                                listOf("low", "medium", "high").map {
-                                    ReasoningOption(reasoningEffort = it)
-                                },
+                            efforts = listOf("low", "medium", "high"),
                         ),
-                        CodingAgentModel(
-                            model = "opus",
-                            displayName = "Opus 5.5",
-                            resolvedModel = "claude-opus-5-5",
-                            defaultReasoningEffort = "medium",
-                            supportedReasoningEfforts =
-                                listOf("low", "medium", "high").map {
-                                    ReasoningOption(reasoningEffort = it)
-                                },
+                        claudeModel(
+                            "opus",
+                            "Opus 5.5",
+                            "claude-opus-5-5",
+                            efforts = listOf("low", "medium", "high"),
                         ),
                     ),
             )
@@ -677,24 +651,19 @@ abstract class ModelPickerCases {
                 connected = true,
                 models =
                     listOf(
-                        CodingAgentModel(
-                            model = "default",
-                            displayName = "Opus 5.5 (1M context)",
-                            resolvedModel = "claude-opus-5-5[1m]",
+                        claudeModel(
+                            "default",
+                            "Opus 5.5 (1M context)",
+                            "claude-opus-5-5[1m]",
                             isDefault = true,
-                            defaultReasoningEffort = "medium",
-                            supportedReasoningEfforts =
-                                listOf("low", "medium", "high").map {
-                                    ReasoningOption(reasoningEffort = it)
-                                },
+                            efforts = listOf("low", "medium", "high"),
                         ),
-                        CodingAgentModel(
-                            model = "sonnet",
-                            displayName = "Sonnet 5.5",
-                            resolvedModel = "claude-sonnet-5-5",
-                            defaultReasoningEffort = "high",
-                            supportedReasoningEfforts =
-                                listOf("low", "high").map { ReasoningOption(reasoningEffort = it) },
+                        claudeModel(
+                            "sonnet",
+                            "Sonnet 5.5",
+                            "claude-sonnet-5-5",
+                            defaultEffort = "high",
+                            efforts = listOf("low", "high"),
                         ),
                     ),
             )
@@ -753,39 +722,10 @@ abstract class ModelPickerCases {
                 connected = true,
                 models =
                     listOf(
-                        CodingAgentModel(
-                            model = "default",
-                            displayName = "Opus 5.5",
-                            resolvedModel = "claude-opus-5-5",
-                            isDefault = true,
-                            defaultReasoningEffort = "medium",
-                            supportedReasoningEfforts =
-                                listOf(ReasoningOption(reasoningEffort = "medium")),
-                        ),
-                        CodingAgentModel(
-                            model = "opusplan",
-                            displayName = "Opus Plan",
-                            resolvedModel = "claude-opus-5-5",
-                            defaultReasoningEffort = "medium",
-                            supportedReasoningEfforts =
-                                listOf(ReasoningOption(reasoningEffort = "medium")),
-                        ),
-                        CodingAgentModel(
-                            model = "opus",
-                            displayName = "Opus 5.5",
-                            resolvedModel = "claude-opus-5-5",
-                            defaultReasoningEffort = "medium",
-                            supportedReasoningEfforts =
-                                listOf(ReasoningOption(reasoningEffort = "medium")),
-                        ),
-                        CodingAgentModel(
-                            model = "sonnet",
-                            displayName = "Sonnet 5.5",
-                            resolvedModel = "claude-sonnet-5-5",
-                            defaultReasoningEffort = "medium",
-                            supportedReasoningEfforts =
-                                listOf(ReasoningOption(reasoningEffort = "medium")),
-                        ),
+                        claudeModel("default", "Opus 5.5", "claude-opus-5-5", isDefault = true),
+                        claudeModel("opusplan", "Opus Plan", "claude-opus-5-5"),
+                        claudeModel("opus", "Opus 5.5", "claude-opus-5-5"),
+                        claudeModel("sonnet", "Sonnet 5.5", "claude-sonnet-5-5"),
                     ),
             )
         var model by mutableStateOf("")
@@ -886,26 +826,20 @@ abstract class ModelPickerCases {
                 connected = true,
                 models =
                     listOf(
-                        CodingAgentModel(
-                            model = "default",
-                            displayName = "Opus 5.5",
-                            resolvedModel = "claude-opus-5-5",
+                        claudeModel(
+                            "default",
+                            "Opus 5.5",
+                            "claude-opus-5-5",
                             isDefault = true,
-                            defaultReasoningEffort = "",
-                            supportedReasoningEfforts =
-                                listOf("low", "medium", "high", "max").map {
-                                    ReasoningOption(reasoningEffort = it)
-                                },
+                            defaultEffort = "",
+                            efforts = listOf("low", "medium", "high", "max"),
                         ),
-                        CodingAgentModel(
-                            model = "opus",
-                            displayName = "Opus 5.5",
-                            resolvedModel = "claude-opus-5-5",
-                            defaultReasoningEffort = "",
-                            supportedReasoningEfforts =
-                                listOf("low", "medium", "high", "max").map {
-                                    ReasoningOption(reasoningEffort = it)
-                                },
+                        claudeModel(
+                            "opus",
+                            "Opus 5.5",
+                            "claude-opus-5-5",
+                            defaultEffort = "",
+                            efforts = listOf("low", "medium", "high", "max"),
                         ),
                     ),
             )
@@ -928,17 +862,9 @@ abstract class ModelPickerCases {
                 SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "Par défaut")
             )
         // Stop 1 is "low" ("Faible"), stop 0 returns to "" ("Par défaut").
-        compose.onNodeWithTag("reasoning-slider").performSemanticsAction(
-            SemanticsActions.SetProgress
-        ) {
-            it(1f)
-        }
+        selectEffort(1)
         compose.runOnIdle { assertEquals("low", reasoning) }
-        compose.onNodeWithTag("reasoning-slider").performSemanticsAction(
-            SemanticsActions.SetProgress
-        ) {
-            it(0f)
-        }
+        selectEffort(0)
         compose.runOnIdle { assertEquals("", reasoning) }
     }
 
@@ -1306,7 +1232,6 @@ abstract class ModelPickerCases {
                 "codex" to catalog.copy(connected = true),
                 "claude" to catalog.copy(connected = true),
                 "opencode" to ModelCatalog(connected = false),
-                // An installation that predates the field still offers the agent.
                 "antigravity" to ModelCatalog(connected = true),
             )
         var provider by mutableStateOf("codex")

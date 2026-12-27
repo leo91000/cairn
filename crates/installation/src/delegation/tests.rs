@@ -49,6 +49,36 @@ fn capture(source: &Path, output: &Path, includes: &[&str]) -> i32 {
         .unwrap()
 }
 
+fn capture_with_hook(project: &Path, archive: &Path, includes: &[&str], hook: &str) -> i32 {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    let harness = format!(
+        r#"
+import runpy
+import sys
+
+script, project, archive, selection = sys.argv[1:]
+module = runpy.run_path(script)
+{hook}
+sys.argv[:] = [script, project, archive, selection]
+try:
+    module["main"]()
+except module["Refused"] as error:
+    raise SystemExit(error.args[0])
+"#
+    );
+    Command::new("python3")
+        .args(["-I", "-c", &harness])
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/delegation/capture_project.py"))
+        .arg(project)
+        .arg(archive)
+        .arg(STANDARD.encode(includes.join("\0")))
+        .status()
+        .unwrap()
+        .code()
+        .unwrap()
+}
+
 fn seed(path: &Path, format: &str) -> String {
     fs::create_dir(path).unwrap();
     git(
@@ -251,26 +281,41 @@ fn rejects_ineligible_extra_paths_and_large_files() {
 }
 
 #[tokio::test]
-async fn rejects_invalid_archive_before_creating_checkout() {
+async fn rejects_invalid_archive_path_before_publishing_checkout() {
     let directory = tempfile::tempdir().unwrap();
-    let file = tempfile::tempfile_in(directory.path()).unwrap();
-    let mut writer = zip::ZipWriter::new(file);
-    let options =
-        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
-    for (name, bytes) in [
-        ("head", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
-        ("index", ""),
-        ("history.pack", ""),
-        ("files/../escape", "bad"),
-    ] {
-        writer.start_file(name, options).unwrap();
-        writer.write_all(bytes.as_bytes()).unwrap();
-    }
-    let file = writer.finish().unwrap();
+    let parent = directory.path().join("parent");
+    seed(&parent, "sha1");
+    let archive = directory.path().join("capture");
+    assert_eq!(capture(&parent, &archive, &[]), 0);
+
+    // Keep the Git history and selected extras valid so only the path can fail.
+    let with_extra = |path: &str| {
+        let mut file = tempfile::tempfile_in(directory.path()).unwrap();
+        std::io::copy(&mut File::open(&archive).unwrap(), &mut file).unwrap();
+        let mut writer = zip::ZipWriter::new_append(file).unwrap();
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored)
+            .unix_permissions(0o644);
+        writer.start_file(format!("files/{path}"), options).unwrap();
+        writer.write_all(b"selected").unwrap();
+        writer.finish().unwrap()
+    };
+
+    let control = directory.path().join("control");
+    let valid = "ok/escape";
+    restore(with_extra(valid), &control, vec![valid.into()])
+        .await
+        .unwrap();
+    assert_eq!(fs::read(control.join(valid)).unwrap(), b"selected");
+
     let target = directory.path().join("child");
-    assert!(restore(file, &target, vec![]).await.is_err());
+    let invalid = "../escape";
+    assert!(
+        restore(with_extra(invalid), &target, vec![invalid.into()])
+            .await
+            .is_err()
+    );
     assert!(!target.exists());
-    assert!(!directory.path().join("escape").exists());
 }
 
 #[test]
@@ -290,7 +335,9 @@ fn rejects_intent_to_add_and_accepts_the_full_path_selection_envelope() {
     assert!(
         super::source::capture_command("/fixture/repo", "/tmp/file", &paths).len() < 128 * 1024
     );
-    assert!(validate_selection(&[".ENV.local".into(), ".gemini/credentials".into()]).is_err());
+    for path in [".ENV.local", ".gemini/credentials"] {
+        assert!(validate_selection(&[path.into()]).is_err(), "{path}");
+    }
 }
 
 #[tokio::test]
@@ -409,12 +456,7 @@ fn rejects_an_extra_that_becomes_ignored_during_capture() {
     let parent = directory.path().join("parent");
     seed(&parent, "sha1");
     fs::write(parent.join("extra"), "initially eligible").unwrap();
-    let harness = r#"
-import runpy
-import sys
-
-script, project, archive = sys.argv[1:]
-module = runpy.run_path(script)
+    let hook = r#"
 copy = module["Snapshot"].file
 def change_ignore_rule(snapshot, root, path):
     if path == b".gitignore":
@@ -422,20 +464,9 @@ def change_ignore_rule(snapshot, root, path):
             file.write("extra\n")
     return copy(snapshot, root, path)
 module["Snapshot"].file = change_ignore_rule
-sys.argv[:] = [script, project, archive, "ZXh0cmE="]
-try:
-    module["main"]()
-except module["Refused"] as error:
-    raise SystemExit(error.args[0])
 "#;
-    let result = Command::new("python3")
-        .args(["-I", "-c", harness])
-        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/delegation/capture_project.py"))
-        .arg(&parent)
-        .arg(directory.path().join("changed-ignore"))
-        .status()
-        .unwrap();
-    assert_eq!(result.code(), Some(24));
+    let archive = directory.path().join("changed-ignore");
+    assert_eq!(capture_with_hook(&parent, &archive, &["extra"], hook), 24);
 }
 
 #[test]
@@ -483,27 +514,9 @@ fn rejects_excessive_directory_count_before_publication() {
         fs::write(nested.join("file"), "tracked").unwrap();
     }
     git(&parent, &["add", "first", "second"]);
-    let harness = r#"
-import runpy
-import sys
-
-script, project, archive = sys.argv[1:]
-module = runpy.run_path(script)
-module["Snapshot"].file.__globals__["MAX_DIRECTORIES"] = 6
-sys.argv[:] = [script, project, archive, ""]
-try:
-    module["main"]()
-except module["Refused"] as error:
-    raise SystemExit(error.args[0])
-"#;
-    let result = Command::new("python3")
-        .args(["-I", "-c", harness])
-        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/delegation/capture_project.py"))
-        .arg(&parent)
-        .arg(directory.path().join("too-many-directories"))
-        .status()
-        .unwrap();
-    assert_eq!(result.code(), Some(29));
+    let hook = r#"module["Snapshot"].file.__globals__["MAX_DIRECTORIES"] = 6"#;
+    let archive = directory.path().join("too-many-directories");
+    assert_eq!(capture_with_hook(&parent, &archive, &[], hook), 29);
 }
 
 #[test]

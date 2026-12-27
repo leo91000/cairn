@@ -1,22 +1,77 @@
 use super::*;
 use crate::{capabilities::plugin_packages::Authority, plugins::run_credentials::RunCredentials};
 
+pub(super) struct ExecutionFixture {
+    account: Option<Lease>,
+    cancel: CancellationToken,
+    sensitive: History,
+}
+
+impl ExecutionFixture {
+    pub(super) fn new(account: Option<Lease>) -> Self {
+        Self {
+            account,
+            cancel: CancellationToken::new(),
+            sensitive: History::default(),
+        }
+    }
+
+    pub(super) fn execution<'a>(
+        &'a mut self,
+        service: &'a Arc<Service>,
+        checkpoint: &'a Checkpoint,
+        run: &'a mut Value,
+        directory: PathBuf,
+    ) -> Execution<'a> {
+        Execution {
+            s: service,
+            id: checkpoint.id.clone(),
+            admission_revision: run["environmentAdmissionRevision"].clone(),
+            run,
+            account: &mut self.account,
+            preparation: None,
+            cancel: &self.cancel,
+            checkpoint,
+            sensitive: &self.sensitive,
+            observation: None,
+            provider: Provider::Codex,
+            directory,
+            attempt_id: String::new(),
+            reservation: None,
+            retained: false,
+            construction: None,
+            turn: String::new(),
+            output_probe: None,
+        }
+    }
+}
+
+fn workspace_fixture(
+    service: &Service,
+    home: &Path,
+    prepared: Value,
+    authority: Authority,
+) -> Workspace {
+    Workspace {
+        prepared,
+        state_home: home.into(),
+        env: Environment::new(),
+        mcp: json!({}),
+        authorization: crate::plugins::run_credentials::Authorization::new(
+            service,
+            authority,
+            &RunCredentials::default(),
+        ),
+    }
+}
+
 pub(super) async fn preparation_fixture(root: &Path) -> (Arc<Service>, Value) {
     use crate::run_fixture::DbRunFixture;
-    let config = serde_json::from_value(json!({
-        "dataDir": root.join("data"),
-        "home": root.join("home"),
-        "workspaceRoots": [root],
-        "publicUrl": "http://localhost:4310",
-        "host": "127.0.0.1",
-        "port": 0,
-        "codexBin": "false",
-        "concurrency": 1,
-        "logger": false,
-        "workerEnabled": false,
-        "runnerUrl": "http://runner.invalid",
-    }))
-    .unwrap();
+    let config = crate::config::Config {
+        codex_bin: "false".into(),
+        runner_url: "http://runner.invalid".into(),
+        ..crate::common::config(root)
+    };
     let service = Service::new(config).await.unwrap();
     let agent = service
         .agent_snapshot(crate::config::MAIN_AGENT_ID)
@@ -99,28 +154,8 @@ async fn disk_wait_survives_remeasurement_and_preparation_until_controller_start
     });
     previous.last_error = Some(Some("No authorized node can accept this execution right now. The native execution slot is occupied.".into()));
     let checkpoint = Checkpoint::new(service.store.clone(), id.clone(), previous);
-    let cancel = CancellationToken::new();
-    let sensitive = History::default();
-    let mut execution = Execution {
-        s: &service,
-        id: id.clone(),
-        admission_revision: run["environmentAdmissionRevision"].clone(),
-        run: &mut run,
-        account: &mut None,
-        preparation: None,
-        cancel: &cancel,
-        checkpoint: &checkpoint,
-        sensitive: &sensitive,
-        observation: None,
-        provider: Provider::Codex,
-        directory,
-        attempt_id: String::new(),
-        reservation: None,
-        retained: false,
-        construction: None,
-        turn: String::new(),
-        output_probe: None,
-    };
+    let mut fixture = ExecutionFixture::new(None);
+    let mut execution = fixture.execution(&service, &checkpoint, &mut run, directory);
     execution.mark_running().await.unwrap();
     assert_eq!(execution.run["diskWait"]["shortfallGb"], "2.15");
     let preparing = service.store.run(&id).await.unwrap();
@@ -178,7 +213,7 @@ async fn disk_wait_survives_remeasurement_and_preparation_until_controller_start
     super::super::execution::record_failure_fixture(
         &interrupted,
         &checkpoint,
-        &cancel,
+        execution.cancel,
         &Error::unavailable("Worker stopped."),
         &[],
     )
@@ -258,28 +293,8 @@ async fn disk_wait_clears_when_live_access_selects_a_shared_workspace() {
         id.clone(),
         RunCheckpoint::fresh(None),
     );
-    let cancel = CancellationToken::new();
-    let sensitive = History::default();
-    let mut execution = Execution {
-        s: &service,
-        id: id.clone(),
-        admission_revision: run["environmentAdmissionRevision"].clone(),
-        run: &mut run,
-        account: &mut None,
-        preparation: None,
-        cancel: &cancel,
-        checkpoint: &checkpoint,
-        sensitive: &sensitive,
-        observation: None,
-        provider: Provider::Codex,
-        directory,
-        attempt_id: String::new(),
-        reservation: None,
-        retained: false,
-        construction: None,
-        turn: String::new(),
-        output_probe: None,
-    };
+    let mut fixture = ExecutionFixture::new(None);
+    let mut execution = fixture.execution(&service, &checkpoint, &mut run, directory);
     execution.mark_running().await.unwrap();
     assert!(execution.run["diskWait"].is_object());
     let workspace = execution
@@ -298,9 +313,7 @@ async fn a_seed_prepared_before_placement_can_reopen_on_the_selected_native_back
 
     let root = tempfile::tempdir().unwrap();
     let (service, mut run) = preparation_fixture(root.path()).await;
-    let codex_home = service.config.home.join(".codex");
-    std::fs::create_dir_all(&codex_home).unwrap();
-    std::fs::write(codex_home.join("cairn-managed-auth"), b"1").unwrap();
+    crate::common::managed_codex_home(&service.config.home);
     let id = text(&run, "chatId").to_owned();
     let mut agent = service
         .agent_snapshot(crate::config::MAIN_AGENT_ID)
@@ -325,28 +338,8 @@ async fn a_seed_prepared_before_placement_can_reopen_on_the_selected_native_back
         id.clone(),
         RunCheckpoint::fresh(None),
     );
-    let cancel = CancellationToken::new();
-    let sensitive = History::default();
-    let mut execution = Execution {
-        s: &service,
-        id: id.clone(),
-        admission_revision: run["environmentAdmissionRevision"].clone(),
-        run: &mut run,
-        account: &mut None,
-        preparation: None,
-        cancel: &cancel,
-        checkpoint: &checkpoint,
-        sensitive: &sensitive,
-        observation: None,
-        provider: Provider::Codex,
-        directory,
-        attempt_id: String::new(),
-        reservation: None,
-        retained: false,
-        construction: None,
-        turn: String::new(),
-        output_probe: None,
-    };
+    let mut fixture = ExecutionFixture::new(None);
+    let mut execution = fixture.execution(&service, &checkpoint, &mut run, directory);
     let staged = execution.stage_workspace(false, true).await.unwrap();
     let source = Path::new(staged.prepared["projectRoot"].as_str().unwrap());
     let seed = source.join("prepared-before-admission");
@@ -405,9 +398,7 @@ async fn an_unplaced_archive_seed_is_expanded_unless_a_remote_native_node_takes_
     });
 
     let (service, fixture) = preparation_fixture(root.path()).await;
-    let codex_home = service.config.home.join(".codex");
-    std::fs::create_dir_all(&codex_home).unwrap();
-    std::fs::write(codex_home.join("cairn-managed-auth"), b"1").unwrap();
+    crate::common::managed_codex_home(&service.config.home);
     let mut snapshot = fixture["snapshot"].clone();
     snapshot["projects"] = json!([project]);
     snapshot["task"]["projectId"] = project["id"].clone();
@@ -438,28 +429,13 @@ async fn an_unplaced_archive_seed_is_expanded_unless_a_remote_native_node_takes_
             id.clone(),
             RunCheckpoint::fresh(None),
         );
-        let cancel = CancellationToken::new();
-        let sensitive = History::default();
-        let mut execution = Execution {
-            s: &service,
-            id: id.clone(),
-            admission_revision: run["environmentAdmissionRevision"].clone(),
-            run: &mut run,
-            account: &mut None,
-            preparation: None,
-            cancel: &cancel,
-            checkpoint: &checkpoint,
-            sensitive: &sensitive,
-            observation: None,
-            provider: Provider::Codex,
-            directory: service.config.data_dir.join("runs").join(&id),
-            attempt_id: String::new(),
-            reservation: None,
-            retained: false,
-            construction: None,
-            turn: String::new(),
-            output_probe: None,
-        };
+        let mut fixture = ExecutionFixture::new(None);
+        let mut execution = fixture.execution(
+            &service,
+            &checkpoint,
+            &mut run,
+            service.config.data_dir.join("runs").join(&id),
+        );
         let staged = execution.stage_workspace(false, true).await.unwrap();
         let tree = PathBuf::from(text(&staged.prepared, "cwd"));
         assert_eq!(tree.exists(), !pinned);
@@ -493,28 +469,18 @@ async fn an_unplaced_archive_seed_is_expanded_unless_a_remote_native_node_takes_
                 &json!({ "nodeId": node }),
                 None,
                 json!({}),
-                &Launch {
-                    delivery: None,
-                    native: None,
-                    binary: String::new(),
-                    args: vec![],
-                    prompt: String::new(),
-                    wait_input: None,
-                },
+                &Launch::default(),
             )
             .await;
         assert_eq!(tree.join("file").exists(), expanded, "{backend} on {node}");
 
         // The relay itself must start without the project directory. Stopping
         // is only reported once its process exists.
-        cancel.cancel();
+        execution.cancel.cancel();
         let launch = Launch {
-            delivery: None,
             native: Some(NativeTurn::register(&service, &crate::config::id()).await),
             binary: "true".into(),
-            args: vec![],
-            prompt: String::new(),
-            wait_input: None,
+            ..Default::default()
         };
         let error = execution
             .supervise(
@@ -628,8 +594,6 @@ async fn assert_retirement_keeps_unstarted_wait(case: RetiringWaitLaunch) {
     let root = tempfile::tempdir().unwrap();
     let (service, run) = preparation_fixture(root.path()).await;
     let fence_requests = Arc::new(AtomicUsize::new(0));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
     let app = Router::new().route("/runs/{attempt}", delete({
         let fence_requests = fence_requests.clone();
         move |RoutePath(attempt): RoutePath<String>| {
@@ -645,9 +609,9 @@ async fn assert_retirement_keeps_unstarted_wait(case: RetiringWaitLaunch) {
             }
         }
     }));
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (url, server) = crate::common::serve_locally(app).await;
     let mut service = (*service).clone();
-    service.config.runner_url = format!("http://{address}");
+    service.config.runner_url = url;
     let run_id = text(&run, "chatId").to_owned();
     let fixture_run = run_id.clone();
     service.store.transaction(move |db| {
@@ -911,36 +875,11 @@ async fn check_retained_resume(scenarios: impl IntoIterator<Item = RetainedResum
         let stop_during_native = planned
             || matches!(scenario, Scenario::StopDuringNativeRequest)
             || stop_during_native_antigravity;
-        let native = matches!(
+        let native = !matches!(
             scenario,
-            Scenario::StopDuringNativeRequest
-                | Scenario::MaintenanceBeforeNativeRequest
-                | Scenario::ShutdownDuringNativeRequest
-                | Scenario::MaintenanceDuringNativeRequest
-                | Scenario::StopDuringNativeAntigravityRequest
-                | Scenario::ResumeAfterThaw
-                | Scenario::ResumeAfterQuotaGrowth
-                | Scenario::SaveDuringQuotaWait
-                | Scenario::TimelyStartWithLateAcknowledgement
-                | Scenario::AcknowledgementLostAfterQuotaGrowth
-                | Scenario::AttachmentRefused
-                | Scenario::FirstAcknowledgementLost
-                | Scenario::WakeupAcknowledgementLost
-                | Scenario::ShutdownDuringQuotaWait
-                | Scenario::ShutdownDuringFreeze
-                | Scenario::ShutdownDuringDispatchCommit
-                | Scenario::WaitDispatchCommitAfterDeadline
-                | Scenario::RevokeDuringPause
-                | Scenario::AuthorityUnavailableDuringQuotaWait
-                | Scenario::HoldReplacedDuringQuotaWait
-                | Scenario::ReadinessLostThenRecovered
-                | Scenario::ReadinessLostUntilExpiry
-                | Scenario::ReadinessRefused
-                | Scenario::ReadinessLostDuringQuotaWait
-                | Scenario::ReadinessPendingAtExpiry
-                | Scenario::ReadinessLostBeyondGrace
-                | Scenario::ShutdownDuringReadinessOutage
-                | Scenario::MaintenanceDuringReadinessOutage
+            Scenario::StopBeforeDispatch
+                | Scenario::StopAfterDispatch
+                | Scenario::ShutdownDuringWaitDispatchCommit
         );
         let revoke_after_refusal = matches!(scenario, Scenario::RevokeDuringPause);
         let authority_unavailable =
@@ -983,16 +922,13 @@ async fn check_retained_resume(scenarios: impl IntoIterator<Item = RetainedResum
         let quota_refusal = matches!(
             scenario,
             Scenario::ResumeAfterQuotaGrowth | Scenario::AcknowledgementLostAfterQuotaGrowth
-        ) || save_during_quota
-            || quota_shutdown
+        ) || quota_shutdown
             || authority_unavailable
             || hold_replaced
             || readiness_lost_in_quota_wait
             || late_ack;
         let root = tempfile::tempdir().unwrap();
         let (original, mut run) = preparation_fixture(root.path()).await;
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
         let requested = CancellationToken::new();
         let revoked = Arc::new(AtomicBool::new(false));
         let requests = Arc::new(AtomicUsize::new(0));
@@ -1182,9 +1118,9 @@ async fn check_retained_resume(scenarios: impl IntoIterator<Item = RetainedResum
                     }
                 }),
             );
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (url, server) = crate::common::serve_locally(app).await;
         let mut service = (*original).clone();
-        service.config.runner_url = format!("http://{address}");
+        service.config.runner_url = url;
         let service = Arc::new(service);
         let secret_path = service.config.data_dir.join("runner-secret");
         if hold_preparation {
@@ -1290,32 +1226,18 @@ async fn check_retained_resume(scenarios: impl IntoIterator<Item = RetainedResum
         )
         .await
         .unwrap();
-        let cancel = CancellationToken::new();
-        let sensitive = History::default();
+        let mut fixture = ExecutionFixture::new(None);
         let mut execution = Execution {
-            s: &service,
-            id,
-            admission_revision: run["environmentAdmissionRevision"].clone(),
-            run: &mut run,
-            account: &mut None,
-            preparation: None,
-            cancel: &cancel,
-            checkpoint: &checkpoint,
-            sensitive: &sensitive,
-            observation: None,
             provider: if (stop_during_native && !stop_during_native_antigravity) || dispatches_wait
             {
                 Provider::Claude
             } else {
                 Provider::Antigravity
             },
-            directory: root.path().into(),
             attempt_id: crate::config::id(),
-            reservation: None,
             retained: true,
-            construction: None,
             turn: turn.clone(),
-            output_probe: None,
+            ..fixture.execution(&service, &checkpoint, &mut run, root.path().into())
         };
         let mut workspace = Workspace {
             prepared: json!({ "isolated": true }),
@@ -1366,13 +1288,10 @@ async fn check_retained_resume(scenarios: impl IntoIterator<Item = RetainedResum
             );
         }
         let mut launch = Launch {
-            delivery: None,
-            native: None,
-            binary: String::new(),
-            args: Vec::new(),
-            prompt: String::new(),
             wait_input,
+            ..Default::default()
         };
+        let cancel = execution.cancel;
         let stop = async {
             if shutdown_while_waiting {
                 loop {
@@ -1490,7 +1409,7 @@ async fn check_retained_resume(scenarios: impl IntoIterator<Item = RetainedResum
             super::super::execution::record_failure_fixture(
                 &service,
                 &checkpoint,
-                &cancel,
+                cancel,
                 &error,
                 &[],
             )
@@ -1566,7 +1485,7 @@ async fn check_retained_resume(scenarios: impl IntoIterator<Item = RetainedResum
                 super::super::execution::record_failure_fixture(
                     &service,
                     &checkpoint,
-                    &cancel,
+                    cancel,
                     &error,
                     &[],
                 )
@@ -1679,7 +1598,7 @@ async fn check_retained_resume(scenarios: impl IntoIterator<Item = RetainedResum
             super::super::execution::record_failure_fixture(
                 &service,
                 &checkpoint,
-                &cancel,
+                cancel,
                 &error,
                 &[],
             )
@@ -1773,29 +1692,8 @@ async fn queued_turn_wins_over_an_idle_environment_close() {
         })
         .await
         .unwrap();
-    let mut account = None;
-    let cancel = CancellationToken::new();
-    let sensitive = History::default();
-    let execution = Execution {
-        s: &service,
-        id: text(&run, "chatId").into(),
-        admission_revision: run["environmentAdmissionRevision"].clone(),
-        run: &mut run,
-        account: &mut account,
-        preparation: None,
-        cancel: &cancel,
-        checkpoint: &checkpoint,
-        sensitive: &sensitive,
-        observation: None,
-        provider: Provider::Codex,
-        directory: root.path().join("run"),
-        attempt_id: String::new(),
-        reservation: None,
-        retained: false,
-        construction: None,
-        turn: String::new(),
-        output_probe: None,
-    };
+    let mut fixture = ExecutionFixture::new(None);
+    let execution = fixture.execution(&service, &checkpoint, &mut run, root.path().join("run"));
     assert!(execution.close_idle_environment().await.unwrap().is_none());
     let saved = checkpoint.snapshot().await;
     assert!(!saved.completed());
@@ -1829,9 +1727,9 @@ async fn verify_native_foreground_diagnosis(fencing: bool) {
 
     let root = tempfile::tempdir().unwrap();
     let (original, run) = preparation_fixture(root.path()).await;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (listener, address) = crate::common::bind().await;
     let mut service = (*original).clone();
-    service.config.runner_url = format!("http://{}", listener.local_addr().unwrap());
+    service.config.runner_url = format!("http://{address}");
     let run_id = text(&run, "chatId").to_owned();
     let attempt = crate::config::id();
     let notice = crate::config::id();
@@ -1877,7 +1775,7 @@ async fn verify_native_foreground_diagnosis(fencing: bool) {
                 }
             }),
         );
-    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let server = crate::common::serve(listener, router);
 
     let id = run_id.clone();
     let owner = attempt.clone();
@@ -1990,9 +1888,9 @@ async fn verify_native_job_receipt(case: NativeJobReceipt) {
     let cancelling = matches!(case, NativeJobReceipt::CancelHeld);
     let root = tempfile::tempdir().unwrap();
     let (original, mut run) = preparation_fixture(root.path()).await;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (listener, address) = crate::common::bind().await;
     let mut service = (*original).clone();
-    service.config.public_url = format!("http://{}", listener.local_addr().unwrap());
+    service.config.public_url = format!("http://{address}");
     let service = Arc::new(service);
     let run_id = text(&run, "chatId").to_owned();
     run["snapshot"]["agent"]["access"]["backend"] = "native".into();
@@ -2066,7 +1964,7 @@ async fn verify_native_job_receipt(case: NativeJobReceipt) {
             }),
         )
     };
-    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let server = crate::common::serve(listener, router);
     let tracked_job = job.clone();
     let retiring_attempt = attempt.clone();
     service
@@ -2114,38 +2012,18 @@ async fn verify_native_job_receipt(case: NativeJobReceipt) {
             .unwrap()
             .unwrap();
         let checkpoint = Checkpoint::new(service.store.clone(), id.clone(), saved);
-        let cancel = CancellationToken::new();
-        cancel.cancel();
-        let mut workspace = Workspace {
-            prepared: json!({ "backend": "native" }),
-            state_home: root.path().into(),
-            env: Environment::new(),
-            mcp: json!({}),
-            authorization: crate::plugins::run_credentials::Authorization::new(
-                &service,
-                Authority::default(),
-                &RunCredentials::default(),
-            ),
-        };
+        let mut fixture = ExecutionFixture::new(None);
+        fixture.cancel.cancel();
+        let mut workspace = workspace_fixture(
+            &service,
+            root.path(),
+            json!({ "backend": "native" }),
+            Authority::default(),
+        );
         let mut execution = Execution {
-            s: &service,
-            id,
-            admission_revision: current["environmentAdmissionRevision"].clone(),
-            run: &mut current,
-            account: &mut None,
-            preparation: None,
-            cancel: &cancel,
-            checkpoint: &checkpoint,
-            sensitive: &History::default(),
-            observation: None,
-            provider: Provider::Codex,
-            directory: root.path().to_owned(),
             attempt_id: retiring_attempt,
-            reservation: None,
             retained: true,
-            construction: None,
-            turn: String::new(),
-            output_probe: None,
+            ..fixture.execution(&service, &checkpoint, &mut current, root.path().to_owned())
         };
         assert!(
             !execution
@@ -2326,29 +2204,8 @@ async fn ready_job_wakeup_prevents_idle_close_before_scheduler_adoption() {
     });
     let checkpoint = Checkpoint::new(service.store.clone(), id.clone(), saved);
     checkpoint.persist().await.unwrap();
-    let mut account = None;
-    let cancel = CancellationToken::new();
-    let sensitive = History::default();
-    let execution = Execution {
-        s: &service,
-        id: id.clone(),
-        admission_revision: run["environmentAdmissionRevision"].clone(),
-        run: &mut run,
-        account: &mut account,
-        preparation: None,
-        cancel: &cancel,
-        checkpoint: &checkpoint,
-        sensitive: &sensitive,
-        observation: None,
-        provider: Provider::Codex,
-        directory: root.path().join("run"),
-        attempt_id: String::new(),
-        reservation: None,
-        retained: false,
-        construction: None,
-        turn: String::new(),
-        output_probe: None,
-    };
+    let mut fixture = ExecutionFixture::new(None);
+    let execution = fixture.execution(&service, &checkpoint, &mut run, root.path().join("run"));
     assert!(execution.close_idle_environment().await.unwrap().is_none());
     assert!(checkpoint.snapshot().await.held_environment.is_some());
     service
@@ -2423,17 +2280,7 @@ async fn held_deadline_failure_survives_successful_physical_close() {
         let authority = crate::capabilities::plugin_packages::Authority::for_run(&service, &run)
             .await
             .unwrap();
-        let mut workspace = Workspace {
-            prepared: json!({}),
-            state_home: root.path().into(),
-            env: Environment::new(),
-            mcp: json!({}),
-            authorization: crate::plugins::run_credentials::Authorization::new(
-                &service,
-                authority,
-                &RunCredentials::default(),
-            ),
-        };
+        let mut workspace = workspace_fixture(&service, root.path(), json!({}), authority);
         let mut saved = RunCheckpoint::fresh(None);
         saved.completed = Some(true);
         saved.runner_id = Some(Some("attempt".into()));
@@ -2444,7 +2291,7 @@ async fn held_deadline_failure_survives_successful_physical_close() {
         });
         let checkpoint = Checkpoint::new(service.store.clone(), id.clone(), saved);
         checkpoint.persist().await.unwrap();
-        let mut account = if credential_clear_failure {
+        let account = if credential_clear_failure {
             let home = root.path().join("account");
             tokio::fs::create_dir_all(home.join("auth.json"))
                 .await
@@ -2459,28 +2306,9 @@ async fn held_deadline_failure_survives_successful_physical_close() {
         } else {
             None
         };
-        let cancel = CancellationToken::new();
-        let sensitive = History::default();
-        let mut execution = Execution {
-            s: &service,
-            id: id.clone(),
-            admission_revision: run["environmentAdmissionRevision"].clone(),
-            run: &mut run,
-            account: &mut account,
-            preparation: None,
-            cancel: &cancel,
-            checkpoint: &checkpoint,
-            sensitive: &sensitive,
-            observation: None,
-            provider: Provider::Codex,
-            directory: root.path().join("run"),
-            attempt_id: String::new(),
-            reservation: None,
-            retained: false,
-            construction: None,
-            turn: String::new(),
-            output_probe: None,
-        };
+        let mut fixture = ExecutionFixture::new(account);
+        let mut execution =
+            fixture.execution(&service, &checkpoint, &mut run, root.path().join("run"));
         assert!(
             !execution
                 .wait_for_next_turn(&mut workspace, &mut ResumeWindow::default())
@@ -2528,17 +2356,7 @@ async fn confirmed_turn_keeps_success_when_finish_crosses_the_budget() {
         let id = text(&run, "chatId").to_owned();
         let authority = Authority::for_run(&service, &run).await.unwrap();
         run["chatExecution"] = json!({ "messageId": "turn" });
-        let workspace = Workspace {
-            prepared: json!({}),
-            state_home: root.path().into(),
-            env: Environment::new(),
-            mcp: json!({}),
-            authorization: crate::plugins::run_credentials::Authorization::new(
-                &service,
-                authority,
-                &RunCredentials::default(),
-            ),
-        };
+        let workspace = workspace_fixture(&service, root.path(), json!({}), authority);
         let mut saved = RunCheckpoint::fresh(Some(0));
         let finished_at = now() - 1_000;
         saved.runner_id = Some(Some("attempt".into()));
@@ -2556,27 +2374,12 @@ async fn confirmed_turn_keeps_success_when_finish_crosses_the_budget() {
         });
         let checkpoint = Checkpoint::new(service.store.clone(), id.clone(), saved.clone());
         assert!(checkpoint.expired());
-        let cancel = CancellationToken::new();
-        let sensitive = History::default();
+        let mut fixture = ExecutionFixture::new(None);
         let execution = Execution {
-            s: &service,
-            id: id.clone(),
             admission_revision: Value::Null,
-            run: &mut run,
-            account: &mut None,
-            preparation: None,
-            cancel: &cancel,
-            checkpoint: &checkpoint,
-            sensitive: &sensitive,
-            observation: None,
-            provider: Provider::Codex,
-            directory: root.path().join("run"),
             attempt_id: "attempt".into(),
-            reservation: None,
             retained: true,
-            construction: None,
-            turn: String::new(),
-            output_probe: None,
+            ..fixture.execution(&service, &checkpoint, &mut run, root.path().join("run"))
         };
         let exit = Exit {
             native: None,
@@ -2680,9 +2483,7 @@ async fn check_ambiguous_native_relay_exit(case: NativeFence) {
                 }
             }),
         );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (url, server) = crate::common::serve_locally(app).await;
     let timed_out = case == NativeFence::TimedOut;
     let deadline_during_fence = case == NativeFence::DeadlineDuringFence;
     let expects_wait = case == NativeFence::Refused || reread_after_stop;
@@ -2707,17 +2508,12 @@ async fn check_ambiguous_native_relay_exit(case: NativeFence) {
         );
     }
     let prepared = json!({ "backend": "native", "isolated": true });
-    let workspace = Workspace {
-        prepared: prepared.clone(),
-        state_home: root.path().into(),
-        env: Environment::new(),
-        mcp: json!({}),
-        authorization: crate::plugins::run_credentials::Authorization::new(
-            &service,
-            Authority::for_run(&service, &run).await.unwrap(),
-            &RunCredentials::default(),
-        ),
-    };
+    let workspace = workspace_fixture(
+        &service,
+        root.path(),
+        prepared.clone(),
+        Authority::for_run(&service, &run).await.unwrap(),
+    );
     let count = super::super::execution::MAX_CONTROLLER_RECOVERIES;
     let mut saved = RunCheckpoint::from_value(json!({
             "prepared": prepared, "runnerId": attempt, "remainingMs": null, "launched": true,
@@ -2738,30 +2534,13 @@ async fn check_ambiguous_native_relay_exit(case: NativeFence) {
     saved.record_relay_exit(Some(STOPPED), false);
     saved.store(&service.store, &id).await.unwrap();
     let checkpoint = Checkpoint::new(service.store.clone(), id.clone(), saved);
-    let cancel = CancellationToken::new();
-    let sensitive = History::default();
-    super::super::execution::reconcile(&service, &checkpoint, &cancel)
+    let mut fixture = ExecutionFixture::new(None);
+    super::super::execution::reconcile(&service, &checkpoint, &fixture.cancel)
         .await
         .unwrap();
     let execution = Execution {
-        s: &service,
-        id: id.clone(),
-        admission_revision: run["environmentAdmissionRevision"].clone(),
-        run: &mut run,
-        account: &mut None,
-        preparation: None,
-        cancel: &cancel,
-        checkpoint: &checkpoint,
-        sensitive: &sensitive,
-        observation: None,
-        provider: Provider::Codex,
-        directory: root.path().join("run"),
         attempt_id: attempt.clone(),
-        reservation: None,
-        retained: false,
-        construction: None,
-        turn: String::new(),
-        output_probe: None,
+        ..fixture.execution(&service, &checkpoint, &mut run, root.path().join("run"))
     };
     execution
         .finish(
@@ -2880,24 +2659,19 @@ async fn stopping_a_live_wait_continuation_does_not_expose_a_replay() {
         .await
         .unwrap();
     let mut run = service.store.run(&id).await.unwrap();
-    let workspace = Workspace {
-        prepared: json!({}),
-        state_home: root.path().into(),
-        env: Environment::new(),
-        mcp: json!({}),
-        authorization: crate::plugins::run_credentials::Authorization::new(
-            &service,
-            Authority::for_run(&service, &run).await.unwrap(),
-            &RunCredentials::default(),
-        ),
-    };
+    let workspace = workspace_fixture(
+        &service,
+        root.path(),
+        json!({}),
+        Authority::for_run(&service, &run).await.unwrap(),
+    );
     let saved = RunCheckpoint::from_value(json!({
         "prepared": { "cwd": "/saved" }, "launched": true, "launchedTurn": "wake",
     }))
     .unwrap();
     saved.store(&service.store, &id).await.unwrap();
     let checkpoint = Checkpoint::new(service.store.clone(), id.clone(), saved.clone());
-    let cancel = CancellationToken::new();
+    let mut fixture = ExecutionFixture::new(None);
     service
         .store
         .change_run(
@@ -2906,26 +2680,11 @@ async fn stopping_a_live_wait_continuation_does_not_expose_a_replay() {
         )
         .await
         .unwrap();
-    cancel.cancel();
+    fixture.cancel.cancel();
     let execution = Execution {
-        s: &service,
-        id: id.clone(),
-        admission_revision: run["environmentAdmissionRevision"].clone(),
-        run: &mut run,
-        account: &mut None,
-        preparation: None,
-        cancel: &cancel,
-        checkpoint: &checkpoint,
-        sensitive: &History::default(),
-        observation: None,
         provider: Provider::Claude,
-        directory: root.path().into(),
         attempt_id: crate::config::id(),
-        reservation: None,
-        retained: false,
-        construction: None,
-        turn: String::new(),
-        output_probe: None,
+        ..fixture.execution(&service, &checkpoint, &mut run, root.path().into())
     };
     execution
         .finish(
@@ -2961,17 +2720,7 @@ async fn confirmed_native_failure_survives_diagnostic_wait_without_hiding_a_real
         let (service, mut run) = preparation_fixture(root.path()).await;
         let id = text(&run, "chatId").to_owned();
         let authority = Authority::for_run(&service, &run).await.unwrap();
-        let workspace = Workspace {
-            prepared: json!({}),
-            state_home: root.path().into(),
-            env: Environment::new(),
-            mcp: json!({}),
-            authorization: crate::plugins::run_credentials::Authorization::new(
-                &service,
-                authority,
-                &RunCredentials::default(),
-            ),
-        };
+        let workspace = workspace_fixture(&service, root.path(), json!({}), authority);
         let mut checkpoint_value = json!({
             "prepared": { "backend": "native", "isolated": true },
             "runnerId": "attempt",
@@ -2988,27 +2737,10 @@ async fn confirmed_native_failure_survives_diagnostic_wait_without_hiding_a_real
         let saved = RunCheckpoint::from_value(checkpoint_value).unwrap();
         let checkpoint = Checkpoint::new(service.store.clone(), id.clone(), saved.clone());
         assert!(checkpoint.expired());
-        let cancel = CancellationToken::new();
-        let sensitive = History::default();
+        let mut fixture = ExecutionFixture::new(None);
         let execution = Execution {
-            s: &service,
-            id: id.clone(),
-            admission_revision: run["environmentAdmissionRevision"].clone(),
-            run: &mut run,
-            account: &mut None,
-            preparation: None,
-            cancel: &cancel,
-            checkpoint: &checkpoint,
-            sensitive: &sensitive,
-            observation: None,
-            provider: Provider::Codex,
-            directory: root.path().join("run"),
             attempt_id: "attempt".into(),
-            reservation: None,
-            retained: false,
-            construction: None,
-            turn: String::new(),
-            output_probe: None,
+            ..fixture.execution(&service, &checkpoint, &mut run, root.path().join("run"))
         };
         let exit = Exit {
             native: None,
@@ -3045,33 +2777,15 @@ async fn confirmed_native_failure_survives_diagnostic_wait_without_hiding_a_real
 async fn unmanaged_account_selection_completes_without_a_lease() {
     let root = tempfile::tempdir().unwrap();
     let (service, mut run) = preparation_fixture(root.path()).await;
-    let mut account = None;
-    let cancel = CancellationToken::new();
     let checkpoint = Checkpoint::new(
         service.store.clone(),
         text(&run, "chatId").into(),
         RunCheckpoint::fresh(None),
     );
-    let sensitive = History::default();
+    let mut fixture = ExecutionFixture::new(None);
     let mut execution = Execution {
-        s: &service,
-        id: text(&run, "chatId").into(),
-        admission_revision: run["environmentAdmissionRevision"].clone(),
-        run: &mut run,
-        account: &mut account,
-        preparation: None,
-        cancel: &cancel,
-        checkpoint: &checkpoint,
-        sensitive: &sensitive,
-        observation: None,
-        provider: Provider::Codex,
-        directory: root.path().join("run"),
-        attempt_id: String::new(),
-        reservation: None,
         retained: true,
-        construction: None,
-        turn: String::new(),
-        output_probe: None,
+        ..fixture.execution(&service, &checkpoint, &mut run, root.path().join("run"))
     };
     tokio::time::timeout(Duration::from_secs(2), execution.wait_for_account("", None))
         .await
@@ -3107,8 +2821,6 @@ async fn expiration_retires_materialized_admission_rejected_before_checkpoint_pu
     use std::sync::atomic::{AtomicUsize, Ordering};
     let root = tempfile::tempdir().unwrap();
     let (original, mut run) = preparation_fixture(root.path()).await;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
     let deleted = Arc::new(AtomicUsize::new(0));
     let calls = deleted.clone();
     let router = Router::new().fallback(move |request: axum::extract::Request| {
@@ -3121,10 +2833,10 @@ async fn expiration_retires_materialized_admission_rejected_before_checkpoint_pu
             StatusCode::NOT_FOUND.into_response()
         }
     });
-    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let (url, server) = crate::common::serve_locally(router).await;
     let mut cloned = (*original).clone();
-    cloned.config.public_url = format!("http://{address}");
-    cloned.config.runner_url = format!("http://{address}");
+    cloned.config.public_url = url.clone();
+    cloned.config.runner_url = url;
     let service = Arc::new(cloned);
     let (node, replacement, attempt) = (
         crate::config::id(),
@@ -3269,28 +2981,10 @@ async fn a_stale_preparation_cannot_overwrite_a_new_backend_selection() {
         id.clone(),
         RunCheckpoint::fresh(Some(60_000)),
     );
-    let cancel = CancellationToken::new();
-    let mut account = None;
-    let sensitive = History::default();
+    let mut fixture = ExecutionFixture::new(None);
     let mut execution = Execution {
-        s: &service,
-        id: id.clone(),
         admission_revision: "old-selection".into(),
-        run: &mut run,
-        account: &mut account,
-        preparation: None,
-        cancel: &cancel,
-        checkpoint: &checkpoint,
-        sensitive: &sensitive,
-        observation: None,
-        provider: Provider::Codex,
-        directory: root.path().into(),
-        attempt_id: String::new(),
-        reservation: None,
-        retained: false,
-        construction: None,
-        turn: String::new(),
-        output_probe: None,
+        ..fixture.execution(&service, &checkpoint, &mut run, root.path().into())
     };
     let error = execution.refresh_access().await.unwrap_err();
     assert!(placement::is_no_capacity(&error), "{error:?}");
@@ -3323,9 +3017,7 @@ async fn check_remote_lookup(case: Lookup) {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     let root = tempfile::tempdir().unwrap();
     let (service, mut run) = preparation_fixture(root.path()).await;
-    let codex_home = service.config.home.join(".codex");
-    std::fs::create_dir_all(&codex_home).unwrap();
-    std::fs::write(codex_home.join("cairn-managed-auth"), b"1").unwrap();
+    crate::common::managed_codex_home(&service.config.home);
     let authority = crate::capabilities::plugin_packages::Authority::for_run(&service, &run)
         .await
         .unwrap();
@@ -3346,8 +3038,6 @@ async fn check_remote_lookup(case: Lookup) {
     let count = requests.clone();
     let revoked = service.clone();
     let run_id = text(&run, "chatId").to_owned();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
     let app = Router::new()
         .route(
             "/repo/info/refs",
@@ -3385,7 +3075,7 @@ async fn check_remote_lookup(case: Lookup) {
             }),
         )
         .route("/repo/HEAD", get(|| async { "ref: refs/heads/main\n" }));
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (url, server) = crate::common::serve_locally(app).await;
     let source = root.path().join("source");
     std::fs::create_dir(&source).unwrap();
     for args in [
@@ -3394,7 +3084,7 @@ async fn check_remote_lookup(case: Lookup) {
             "remote".into(),
             "add".into(),
             "origin".into(),
-            format!("http://{address}/repo"),
+            format!("{url}/repo"),
         ],
     ] {
         assert!(
@@ -3464,8 +3154,6 @@ async fn remote_native_preparation_queues_only_a_proven_staging_capacity_refusal
         &RunCredentials::default(),
     );
     run["snapshot"]["agent"]["access"]["backend"] = "native".into();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
     let app = Router::new()
         .route(
             "/plain/prepare/attempt",
@@ -3480,43 +3168,17 @@ async fn remote_native_preparation_queues_only_a_proven_staging_capacity_refusal
                 )
             }),
         );
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (url, server) = crate::common::serve_locally(app).await;
     let id = text(&run, "chatId").to_owned();
     let mut saved = RunCheckpoint::fresh(Some(60_000));
     saved.runner_id = Some(Some("attempt".into()));
     saved.node_id = Some(Some("remote".into()));
     saved.store(&service.store, &id).await.unwrap();
     let checkpoint = Checkpoint::new(service.store.clone(), id.clone(), saved);
-    let cancel = CancellationToken::new();
-    let mut account = None;
-    let sensitive = History::default();
-    let execution = Execution {
-        s: &service,
-        id,
-        admission_revision: run["environmentAdmissionRevision"].clone(),
-        run: &mut run,
-        account: &mut account,
-        preparation: None,
-        cancel: &cancel,
-        checkpoint: &checkpoint,
-        sensitive: &sensitive,
-        observation: None,
-        provider: Provider::Codex,
-        directory: root.path().into(),
-        attempt_id: String::new(),
-        reservation: None,
-        retained: false,
-        construction: None,
-        turn: String::new(),
-        output_probe: None,
-    };
+    let mut fixture = ExecutionFixture::new(None);
+    let execution = fixture.execution(&service, &checkpoint, &mut run, root.path().into());
     let error = execution
-        .prepare_remote(
-            &format!("http://{address}/plain"),
-            "attempt",
-            "remote",
-            &authorization,
-        )
+        .prepare_remote(&format!("{url}/plain"), "attempt", "remote", &authorization)
         .await
         .unwrap_err();
     assert_eq!(error.status, 507);
@@ -3528,12 +3190,7 @@ async fn remote_native_preparation_queues_only_a_proven_staging_capacity_refusal
             .is_none()
     );
     let error = execution
-        .prepare_remote(
-            &format!("http://{address}"),
-            "attempt",
-            "remote",
-            &authorization,
-        )
+        .prepare_remote(&url, "attempt", "remote", &authorization)
         .await
         .unwrap_err();
     assert!(placement::is_no_capacity(&error), "{error:?}");
@@ -3559,12 +3216,7 @@ async fn remote_native_preparation_queues_only_a_proven_staging_capacity_refusal
         .await
         .unwrap();
     let error = execution
-        .prepare_remote(
-            &format!("http://{address}"),
-            "attempt",
-            "remote",
-            &authorization,
-        )
+        .prepare_remote(&url, "attempt", "remote", &authorization)
         .await
         .unwrap_err();
     assert!(placement::is_no_capacity(&error));
@@ -3572,9 +3224,15 @@ async fn remote_native_preparation_queues_only_a_proven_staging_capacity_refusal
     assert!(recovered.launched());
     assert!(recovered.start_rejected.is_none());
     assert!(recovered.native_preparation_refused_at.is_none());
-    crate::worker::execution::record_failure_fixture(&service, &checkpoint, &cancel, &error, &[])
-        .await
-        .unwrap();
+    crate::worker::execution::record_failure_fixture(
+        &service,
+        &checkpoint,
+        execution.cancel,
+        &error,
+        &[],
+    )
+    .await
+    .unwrap();
     let queued = service.store.run_state(&execution.id).await.unwrap();
     assert_eq!(queued.status, crate::run_status::RunStatus::Queued);
     let notice = queued.account_wait_reason.unwrap();
@@ -3644,36 +3302,18 @@ async fn native_initial_admission_binds_the_wire_turn_without_codex_metadata() {
         .unwrap();
     let checkpoint = Checkpoint::new(service.store.clone(), id.clone(), saved);
     checkpoint.persist().await.unwrap();
-    let workspace = Workspace {
-        prepared: json!({ "backend": "native", "isolated": true }),
-        state_home: root.path().into(),
-        env: Environment::new(),
-        mcp: json!({}),
-        authorization: crate::plugins::run_credentials::Authorization::new(
-            &service,
-            Authority::for_run(&service, &run).await.unwrap(),
-            &RunCredentials::default(),
-        ),
-    };
+    let workspace = workspace_fixture(
+        &service,
+        root.path(),
+        json!({ "backend": "native", "isolated": true }),
+        Authority::for_run(&service, &run).await.unwrap(),
+    );
+    let mut fixture = ExecutionFixture::new(None);
     let mut execution = Execution {
-        s: &service,
-        id: id.clone(),
-        admission_revision: run["environmentAdmissionRevision"].clone(),
-        run: &mut run,
-        account: &mut None,
-        preparation: None,
-        cancel: &CancellationToken::new(),
-        checkpoint: &checkpoint,
-        sensitive: &History::default(),
-        observation: None,
         provider: Provider::Claude,
-        directory: root.path().into(),
         attempt_id: crate::config::id(),
-        reservation: None,
-        retained: false,
-        construction: None,
         turn: "wire".into(),
-        output_probe: None,
+        ..fixture.execution(&service, &checkpoint, &mut run, root.path().into())
     };
     execution
         .publish_launch(
@@ -3782,44 +3422,20 @@ async fn a_native_turn_offers_the_graphics_card_of_the_node_it_was_placed_on() {
             .unwrap();
         let chat = provider.adapter().chat_mcp(&mcp);
         assert!(!chat.to_string().contains("CAIRN_BROWSER_GPU"));
-        let mut workspace = Workspace {
-            prepared: json!({ "backend": "native", "isolated": true, "mounts": [] }),
-            state_home: root.path().into(),
-            env: Environment::new(),
-            mcp,
-            authorization: crate::plugins::run_credentials::Authorization::new(
-                &service,
-                Authority::default(),
-                &RunCredentials::default(),
-            ),
-        };
-        let mut launch = Launch {
-            delivery: None,
-            native: None,
-            binary: String::new(),
-            args: vec![],
-            prompt: String::new(),
-            wait_input: None,
-        };
+        let mut workspace = workspace_fixture(
+            &service,
+            root.path(),
+            json!({ "backend": "native", "isolated": true, "mounts": [] }),
+            Authority::default(),
+        );
+        workspace.mcp = mcp;
+        let mut launch = Launch::default();
+        let mut fixture = ExecutionFixture::new(None);
         let mut execution = Execution {
-            s: &service,
-            id: id.clone(),
-            admission_revision: run["environmentAdmissionRevision"].clone(),
-            run: &mut run,
-            account: &mut None,
-            preparation: None,
-            cancel: &CancellationToken::new(),
-            checkpoint: &checkpoint,
-            sensitive: &History::default(),
-            observation: None,
             provider,
-            directory: root.path().into(),
             attempt_id: crate::config::id(),
-            reservation: None,
-            retained: false,
-            construction: None,
             turn: crate::config::id(),
-            output_probe: None,
+            ..fixture.execution(&service, &checkpoint, &mut run, root.path().into())
         };
         let offered = async || {
             let path = nodes::workspace::runner_plan_path(&service, &runner);
@@ -3934,8 +3550,6 @@ async fn planned_native_staging_stops_on_maintenance_cancel_or_deadline() {
 
     let stage_started = Arc::new(Notify::new());
     let stage = stage_started.clone();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
     let app = Router::new().route(
         "/prepare/attempt",
         post(move || async move {
@@ -3943,7 +3557,7 @@ async fn planned_native_staging_stops_on_maintenance_cancel_or_deadline() {
             std::future::pending::<axum::Json<Value>>().await
         }),
     );
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (url, server) = crate::common::serve_locally(app).await;
 
     for (stop, maintenance, retained, fresh, reconciling) in [
         (true, false, true, false, false),
@@ -3984,29 +3598,8 @@ async fn planned_native_staging_stops_on_maintenance_cancel_or_deadline() {
         }))
         .unwrap();
         let checkpoint = Checkpoint::new(service.store.clone(), id.clone(), saved);
-        let cancel = CancellationToken::new();
-        let mut account = None;
-        let sensitive = History::default();
-        let execution = Execution {
-            s: &service,
-            id,
-            admission_revision: run["environmentAdmissionRevision"].clone(),
-            run: &mut run,
-            account: &mut account,
-            preparation: None,
-            cancel: &cancel,
-            checkpoint: &checkpoint,
-            sensitive: &sensitive,
-            observation: None,
-            provider: Provider::Codex,
-            directory: root.path().into(),
-            attempt_id: String::new(),
-            reservation: None,
-            retained: false,
-            construction: None,
-            turn: String::new(),
-            output_probe: None,
-        };
+        let mut fixture = ExecutionFixture::new(None);
+        let execution = fixture.execution(&service, &checkpoint, &mut run, root.path().into());
         let preparation = execution.guard_native_preparation(
             Some(&native),
             execution.prepare_remote(&url, "attempt", "remote", &authorization),
@@ -4018,7 +3611,7 @@ async fn planned_native_staging_stops_on_maintenance_cancel_or_deadline() {
             () = tokio::time::sleep(Duration::from_secs(30)) => panic!("transfer never began"),
         }
         if stop {
-            cancel.cancel();
+            execution.cancel.cancel();
         } else if maintenance {
             service.worker.pause_native_turn("attempt").await.unwrap();
         }
@@ -4031,7 +3624,7 @@ async fn planned_native_staging_stops_on_maintenance_cancel_or_deadline() {
                 error.code.as_deref(),
                 Some(crate::worker::held::PAUSE_DURING_ADMISSION)
             );
-            record_failure_fixture(&service, &checkpoint, &cancel, &error, &[])
+            record_failure_fixture(&service, &checkpoint, execution.cancel, &error, &[])
                 .await
                 .unwrap();
             let id = execution.id.clone();
@@ -4088,8 +3681,6 @@ async fn remote_preparation_revocation_blocks_publication_and_every_launch() {
     );
     let revoked = service.clone();
     let run_id = text(&run, "chatId").to_owned();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
     let app = Router::new().route(
         "/prepare/attempt",
         post(move || {
@@ -4106,43 +3697,17 @@ async fn remote_preparation_revocation_blocks_publication_and_every_launch() {
             }
         }),
     );
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (url, server) = crate::common::serve_locally(app).await;
     let id = text(&run, "chatId").to_owned();
     let checkpoint = Checkpoint::new(
         service.store.clone(),
         id.clone(),
         RunCheckpoint::fresh(Some(60_000)),
     );
-    let cancel = CancellationToken::new();
-    let mut account = None;
-    let sensitive = History::default();
-    let mut execution = Execution {
-        s: &service,
-        id,
-        admission_revision: run["environmentAdmissionRevision"].clone(),
-        run: &mut run,
-        account: &mut account,
-        preparation: None,
-        cancel: &cancel,
-        checkpoint: &checkpoint,
-        sensitive: &sensitive,
-        observation: None,
-        provider: Provider::Codex,
-        directory: root.path().into(),
-        attempt_id: String::new(),
-        reservation: None,
-        retained: false,
-        construction: None,
-        turn: String::new(),
-        output_probe: None,
-    };
+    let mut fixture = ExecutionFixture::new(None);
+    let mut execution = fixture.execution(&service, &checkpoint, &mut run, root.path().into());
     let error = execution
-        .prepare_remote(
-            &format!("http://{address}"),
-            "attempt",
-            "remote",
-            &authorization,
-        )
+        .prepare_remote(&url, "attempt", "remote", &authorization)
         .await
         .unwrap_err();
     assert_eq!(error.status, 403);
@@ -4157,12 +3722,8 @@ async fn remote_preparation_revocation_blocks_publication_and_every_launch() {
     // prepared a workspace. The nonexistent binary must never be spawned.
     for _ in 0..2 {
         let launch = Launch {
-            delivery: None,
-            native: None,
             binary: "/nonexistent-revoked-agent".into(),
-            args: vec![],
-            prompt: String::new(),
-            wait_input: None,
+            ..Default::default()
         };
         let error = execution
             .supervise(
@@ -4186,14 +3747,9 @@ async fn remote_preparation_revocation_blocks_publication_and_every_launch() {
 async fn active_clean_exit_requires_managed_provider_completion() {
     use crate::run_fixture::DbRunFixture;
     let root = tempfile::tempdir().unwrap();
-    let service = Service::new(crate::config::Config {
-        codex_bin: "codex".into(),
-        claude_bin: "claude".into(),
-        opencode_bin: "opencode".into(),
-        ..crate::config::Config::for_test(root.path())
-    })
-    .await
-    .unwrap();
+    let service = Service::new(crate::common::config(root.path()))
+        .await
+        .unwrap();
     for backend in ["native", "firecracker", "shared"] {
         for completed in [false, true] {
             let id = crate::config::id();
@@ -4210,40 +3766,14 @@ async fn active_clean_exit_requires_managed_provider_completion() {
             .unwrap();
             let checkpoint = Checkpoint::new(service.store.clone(), id.clone(), saved.clone());
             let mut run = service.store.run(&id).await.unwrap();
-            let mut account = None;
-            let cancel = CancellationToken::new();
-            let sensitive = History::default();
-            let execution = Execution {
-                s: &service,
-                id: id.clone(),
-                admission_revision: run["environmentAdmissionRevision"].clone(),
-                run: &mut run,
-                account: &mut account,
-                preparation: None,
-                cancel: &cancel,
-                checkpoint: &checkpoint,
-                sensitive: &sensitive,
-                observation: None,
-                provider: Provider::Codex,
-                directory: root.path().into(),
-                attempt_id: String::new(),
-                reservation: None,
-                retained: false,
-                construction: None,
-                turn: String::new(),
-                output_probe: None,
-            };
-            let workspace = Workspace {
-                prepared: json!({ "output": root.path().join("missing-result").to_string_lossy() }),
-                state_home: root.path().into(),
-                env: Environment::new(),
-                mcp: json!({}),
-                authorization: crate::plugins::run_credentials::Authorization::new(
-                    &service,
-                    Authority::default(),
-                    &RunCredentials::default(),
-                ),
-            };
+            let mut fixture = ExecutionFixture::new(None);
+            let execution = fixture.execution(&service, &checkpoint, &mut run, root.path().into());
+            let workspace = workspace_fixture(
+                &service,
+                root.path(),
+                json!({ "output": root.path().join("missing-result").to_string_lossy() }),
+                Authority::default(),
+            );
             execution
                 .finish(
                     &workspace,
@@ -4323,27 +3853,11 @@ async fn antigravity_preparation_preserves_retry_authorization_until_handoff() {
         id.clone(),
         RunCheckpoint::fresh(None),
     );
-    let cancel = CancellationToken::new();
-    let sensitive = History::default();
+    let mut fixture = ExecutionFixture::new(None);
     let mut execution = Execution {
-        s: &service,
-        id: id.clone(),
-        admission_revision: run["environmentAdmissionRevision"].clone(),
-        run: &mut run,
-        account: &mut None,
-        preparation: None,
-        cancel: &cancel,
-        checkpoint: &checkpoint,
-        sensitive: &sensitive,
-        observation: None,
         provider: Provider::Antigravity,
-        directory: root.path().join("run"),
         attempt_id: crate::config::id(),
-        reservation: None,
-        retained: false,
-        construction: None,
-        turn: String::new(),
-        output_probe: None,
+        ..fixture.execution(&service, &checkpoint, &mut run, root.path().join("run"))
     };
     execution.mark_running().await.unwrap();
     assert_eq!(
@@ -4355,17 +3869,7 @@ async fn antigravity_preparation_preserves_retry_authorization_until_handoff() {
             .read(|saved| saved.antigravity_replay_refused(Some(&id)))
             .await
     );
-    let workspace = Workspace {
-        prepared: json!({}),
-        state_home: root.path().into(),
-        env: Environment::new(),
-        mcp: json!({}),
-        authorization: crate::plugins::run_credentials::Authorization::new(
-            &service,
-            Authority::default(),
-            &RunCredentials::default(),
-        ),
-    };
+    let workspace = workspace_fixture(&service, root.path(), json!({}), Authority::default());
     execution
         .publish_launch(
             &workspace,
@@ -4391,7 +3895,7 @@ async fn antigravity_preparation_preserves_retry_authorization_until_handoff() {
 
     // Stop wins while the supervisor is still idle. The automatic retry
     // stays spent, but the owner may resume the saved session manually.
-    cancel.cancel();
+    execution.cancel.cancel();
     execution
         .record_unstarted_relay(
             output::Attempt {
@@ -4424,17 +3928,12 @@ async fn antigravity_recovery_preserves_a_saved_first_session_after_no_send() {
         let session = crate::config::id();
         run["sessionId"] = json!(saved_after_open.then_some(session.as_str()));
         run["chatExecution"] = json!({ "messageId": "first-turn" });
-        let workspace = Workspace {
-            prepared: json!({ "cwd": root.path() }),
-            state_home: root.path().into(),
-            env: Environment::new(),
-            mcp: json!({}),
-            authorization: crate::plugins::run_credentials::Authorization::new(
-                &service,
-                authority,
-                &RunCredentials::default(),
-            ),
-        };
+        let workspace = workspace_fixture(
+            &service,
+            root.path(),
+            json!({ "cwd": root.path() }),
+            authority,
+        );
         let id = text(&run, "chatId").to_owned();
         let mut saved = RunCheckpoint::fresh(None);
         if saved_after_open {
@@ -4448,27 +3947,10 @@ async fn antigravity_recovery_preserves_a_saved_first_session_after_no_send() {
             saved.record_launch(Some("first-turn".into()));
         }
         let checkpoint = Checkpoint::new(service.store.clone(), id.clone(), saved);
-        let cancel = CancellationToken::new();
-        let sensitive = History::default();
+        let mut fixture = ExecutionFixture::new(None);
         let execution = Execution {
-            s: &service,
-            id,
-            admission_revision: run["environmentAdmissionRevision"].clone(),
-            run: &mut run,
-            account: &mut None,
-            preparation: None,
-            cancel: &cancel,
-            checkpoint: &checkpoint,
-            sensitive: &sensitive,
-            observation: None,
             provider: Provider::Antigravity,
-            directory: root.path().join("run"),
-            attempt_id: String::new(),
-            reservation: None,
-            retained: false,
-            construction: None,
-            turn: String::new(),
-            output_probe: None,
+            ..fixture.execution(&service, &checkpoint, &mut run, root.path().join("run"))
         };
         let result = execution.resume_session(&workspace).await;
         if saved_after_open {
@@ -4489,24 +3971,10 @@ async fn antigravity_recovery_preserves_a_saved_first_session_after_no_send() {
 async fn mode_restart_before_first_session_preserves_available_sessions_and_other_recovery_rules() {
     let root = tempfile::tempdir().unwrap();
     let s = Service::new(crate::config::Config {
-        data_dir: root.path().join("data"),
-        home: root.path().join("home"),
-        workspace_roots: vec![root.path().into()],
-        public_url: "http://localhost:4310".into(),
-        host: "127.0.0.1".into(),
-        port: 0,
-        codex_bin: Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/fixtures/codex.mjs")
-            .to_string_lossy()
-            .into_owned(),
+        codex_bin: crate::common::fixture("codex.mjs"),
         claude_bin: "/bin/false".into(),
         opencode_bin: "/bin/false".into(),
-        opencode_go_usage_url: crate::accounts::opencode::USAGE_URL.into(),
-        antigravity_bin: "agy".into(),
-        concurrency: 1,
-        logger: false,
-        worker_enabled: false,
-        runner_url: String::new(),
+        ..crate::common::config(root.path())
     })
     .await
     .unwrap();
@@ -4609,8 +4077,8 @@ async fn check_held_wait_after_save(shutdown: bool) {
     let root = tempfile::tempdir().unwrap();
     let (original, mut run) = preparation_fixture(root.path()).await;
     let mut service = (*original).clone();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    service.config.runner_url = format!("http://{}", listener.local_addr().unwrap());
+    let (listener, address) = crate::common::bind().await;
+    service.config.runner_url = format!("http://{address}");
     let service = Arc::new(service);
     let observed = Arc::new(tokio::sync::Notify::new());
     let signal = observed.clone();
@@ -4631,7 +4099,7 @@ async fn check_held_wait_after_save(shutdown: bool) {
             }
         }),
     );
-    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let server = crate::common::serve(listener, router);
     let id = text(&run, "chatId").to_owned();
     let fixture_id = id.clone();
     service
@@ -4681,36 +4149,17 @@ async fn check_held_wait_after_save(shutdown: bool) {
     });
     let checkpoint = Checkpoint::new(service.store.clone(), id.clone(), saved);
     checkpoint.persist().await.unwrap();
-    let mut workspace = Workspace {
-        prepared: json!({ "backend": "native" }),
-        state_home: root.path().into(),
-        env: Environment::new(),
-        mcp: json!({}),
-        authorization: crate::plugins::run_credentials::Authorization::new(
-            &service,
-            Authority::default(),
-            &RunCredentials::default(),
-        ),
-    };
+    let mut workspace = workspace_fixture(
+        &service,
+        root.path(),
+        json!({ "backend": "native" }),
+        Authority::default(),
+    );
+    let mut fixture = ExecutionFixture::new(None);
     let mut execution = Execution {
-        s: &service,
-        id: id.clone(),
-        admission_revision: run["environmentAdmissionRevision"].clone(),
-        run: &mut run,
-        account: &mut None,
-        preparation: None,
-        cancel: &CancellationToken::new(),
-        checkpoint: &checkpoint,
-        sensitive: &History::default(),
-        observation: None,
-        provider: Provider::Codex,
-        directory: root.path().join("run"),
         attempt_id: "attempt".into(),
-        reservation: None,
         retained: true,
-        construction: None,
-        turn: String::new(),
-        output_probe: None,
+        ..fixture.execution(&service, &checkpoint, &mut run, root.path().join("run"))
     };
     let mut window = ResumeWindow::default();
     let hook = save_during_fetch(service.clone(), false);
@@ -4770,9 +4219,7 @@ async fn agent_save_during_fetch_rebuilds_launch_authority_and_refuses_reduced_a
     use crate::{agent_fixture::AgentFixture, plugins::run_credentials::AFTER_REVISION};
     let root = tempfile::tempdir().unwrap();
     let (service, mut run) = preparation_fixture(root.path()).await;
-    let codex_home = service.config.home.join(".codex");
-    std::fs::create_dir_all(&codex_home).unwrap();
-    std::fs::write(codex_home.join("cairn-managed-auth"), b"1").unwrap();
+    crate::common::managed_codex_home(&service.config.home);
     let id = text(&run, "chatId").to_owned();
     let requester = service
         .agent_fixture(
@@ -4807,26 +4254,13 @@ async fn agent_save_during_fetch_rebuilds_launch_authority_and_refuses_reduced_a
         id.clone(),
         RunCheckpoint::fresh(None),
     );
-    let mut execution = Execution {
-        s: &service,
-        id: id.clone(),
-        admission_revision: run["environmentAdmissionRevision"].clone(),
-        run: &mut run,
-        account: &mut None,
-        preparation: None,
-        cancel: &CancellationToken::new(),
-        checkpoint: &checkpoint,
-        sensitive: &History::default(),
-        observation: None,
-        provider: Provider::Codex,
-        directory: service.config.data_dir.join("runs").join(&id),
-        attempt_id: String::new(),
-        reservation: None,
-        retained: false,
-        construction: None,
-        turn: String::new(),
-        output_probe: None,
-    };
+    let mut fixture = ExecutionFixture::new(None);
+    let mut execution = fixture.execution(
+        &service,
+        &checkpoint,
+        &mut run,
+        service.config.data_dir.join("runs").join(&id),
+    );
     execution.mark_running().await.unwrap();
     let mut workspace = AFTER_REVISION
         .scope(
@@ -4968,8 +4402,6 @@ async fn check_stale_admission(provider: bool) {
     // must fence that copy, even though no provider launch was attempted.
     let retired = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let receipt = retired.clone();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
     let remote = service.clone();
     let runner = crate::config::id();
     let router = axum::Router::new()
@@ -4990,7 +4422,7 @@ async fn check_stale_admission(provider: bool) {
                 axum::http::StatusCode::NO_CONTENT
             }),
         );
-    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let (url, server) = crate::common::serve_locally(router).await;
     let mut local = (*service).clone();
     local.config.runner_url = url.clone();
     let service = Arc::new(local);
@@ -5000,26 +4432,13 @@ async fn check_stale_admission(provider: bool) {
         id.clone(),
         RunCheckpoint::fresh(None),
     );
-    let execution = Execution {
-        s: &service,
-        id: id.clone(),
-        admission_revision: run["environmentAdmissionRevision"].clone(),
-        run: &mut run,
-        account: &mut None,
-        preparation: None,
-        cancel: &CancellationToken::new(),
-        checkpoint: &checkpoint,
-        sensitive: &History::default(),
-        observation: None,
-        provider: Provider::Codex,
-        directory: service.config.data_dir.join("runs").join(&id),
-        attempt_id: String::new(),
-        reservation: None,
-        retained: false,
-        construction: None,
-        turn: String::new(),
-        output_probe: None,
-    };
+    let mut fixture = ExecutionFixture::new(None);
+    let execution = fixture.execution(
+        &service,
+        &checkpoint,
+        &mut run,
+        service.config.data_dir.join("runs").join(&id),
+    );
 
     let authority = Authority::for_run(&service, execution.run).await.unwrap();
     let initial = crate::plugins::run_credentials::Authorization::new(
@@ -5187,9 +4606,9 @@ async fn check_accepted_relay(backend: &str) {
 
     let root = tempfile::tempdir().unwrap();
     let (original, mut run) = preparation_fixture(root.path()).await;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (listener, address) = crate::common::bind().await;
     let mut service = (*original).clone();
-    service.config.runner_url = format!("http://{}", listener.local_addr().unwrap());
+    service.config.runner_url = format!("http://{address}");
     let service = Arc::new(service);
     let id = text(&run, "chatId").to_owned();
     let runner = crate::config::id();
@@ -5220,7 +4639,7 @@ async fn check_accepted_relay(backend: &str) {
                 Json(Event::Accepted { request_id })
             }),
         );
-    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let server = crate::common::serve(listener, router);
 
     let mut saved = RunCheckpoint::fresh(None);
     saved.runner_id = Some(Some(runner.clone()));
@@ -5235,49 +4654,24 @@ async fn check_accepted_relay(backend: &str) {
     let plans = service.config.data_dir.join("runner-plans");
     std::fs::create_dir_all(&plans).unwrap();
     std::fs::write(plans.join(format!("{runner}.json")), prepared.to_string()).unwrap();
-    let mut workspace = Workspace {
-        prepared,
-        state_home: root.path().into(),
-        env: Environment::new(),
-        mcp: json!({}),
-        authorization: crate::plugins::run_credentials::Authorization::new(
-            &service,
-            Authority::default(),
-            &RunCredentials::default(),
-        ),
-    };
+    let mut workspace = workspace_fixture(&service, root.path(), prepared, Authority::default());
+    let mut fixture = ExecutionFixture::new(None);
     let mut execution = Execution {
-        s: &service,
-        id: id.clone(),
-        admission_revision: run["environmentAdmissionRevision"].clone(),
-        run: &mut run,
-        account: &mut None,
-        preparation: None,
-        cancel: &CancellationToken::new(),
-        checkpoint: &checkpoint,
-        sensitive: &History::default(),
-        observation: None,
-        provider: Provider::Codex,
-        directory: service.config.data_dir.join("runs").join(&id),
         attempt_id: crate::config::id(),
-        reservation: None,
         retained: true,
-        construction: None,
         turn: turn.clone(),
-        output_probe: None,
+        ..fixture.execution(
+            &service,
+            &checkpoint,
+            &mut run,
+            service.config.data_dir.join("runs").join(&id),
+        )
     };
     execution
         .prepare_retained_turn(&mut workspace)
         .await
         .unwrap();
-    let mut launch = Launch {
-        delivery: None,
-        native: None,
-        binary: String::new(),
-        args: vec![],
-        prompt: String::new(),
-        wait_input: None,
-    };
+    let mut launch = Launch::default();
     execution
         .resume_environment(
             &mut workspace,
@@ -5434,20 +4828,15 @@ async fn check_rotated_credential(next: AfterRotation) {
         )
     };
     let stale = authority().await;
-    let error = oauth::access_token_managed(&service, &connection, Some(&stale))
-        .await
-        .unwrap_err();
-    assert_eq!(error.stale_agent_revision, !reduced, "{error}");
-    assert_eq!(error.status, 403);
-    assert!(service.vault.get(&key).await.unwrap().as_ref() == Some(&expired));
-
-    // A caller with only stale proof may neither consume nor publish the rotation.
-    let error = oauth::access_token_managed(&service, &connection, Some(&stale))
-        .await
-        .unwrap_err();
-    assert_eq!(error.stale_agent_revision, !reduced);
-    assert_eq!(error.status, 403);
-    assert!(service.vault.get(&key).await.unwrap().as_ref() == Some(&expired));
+    // A caller with only stale proof may neither consume nor publish the rotation, even on retry.
+    for _ in 0..2 {
+        let error = oauth::access_token_managed(&service, &connection, Some(&stale))
+            .await
+            .unwrap_err();
+        assert_eq!(error.stale_agent_revision, !reduced, "{error}");
+        assert_eq!(error.status, 403);
+        assert!(service.vault.get(&key).await.unwrap().as_ref() == Some(&expired));
+    }
 
     if matches!(
         next,
@@ -5552,45 +4941,25 @@ async fn native_initial_stop_and_run_timeout_restore_unsent_input_without_retry(
             .await
             .unwrap();
         let checkpoint = Checkpoint::new(service.store.clone(), id.clone(), saved.clone());
-        let cancel = CancellationToken::new();
+        let mut fixture = ExecutionFixture::new(None);
         if stopped {
-            cancel.cancel();
+            fixture.cancel.cancel();
         }
         let execution = Execution {
-            s: &service,
-            id: id.clone(),
-            admission_revision: run["environmentAdmissionRevision"].clone(),
-            run: &mut run,
-            account: &mut None,
-            preparation: None,
-            cancel: &cancel,
-            checkpoint: &checkpoint,
-            sensitive: &History::default(),
-            observation: None,
             provider: if stopped {
                 Provider::Antigravity
             } else {
                 Provider::Codex
             },
-            directory: root.path().into(),
-            attempt_id: String::new(),
-            reservation: None,
-            retained: false,
-            construction: None,
             turn: "turn".into(),
-            output_probe: None,
+            ..fixture.execution(&service, &checkpoint, &mut run, root.path().into())
         };
-        let workspace = Workspace {
-            prepared: json!({ "backend": "native" }),
-            state_home: root.path().into(),
-            env: Environment::new(),
-            mcp: json!({}),
-            authorization: crate::plugins::run_credentials::Authorization::new(
-                &service,
-                Authority::default(),
-                &RunCredentials::default(),
-            ),
-        };
+        let workspace = workspace_fixture(
+            &service,
+            root.path(),
+            json!({ "backend": "native" }),
+            Authority::default(),
+        );
         let exit = Exit {
             timed_out: !stopped,
             code: Some(143),

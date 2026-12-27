@@ -233,10 +233,8 @@ fn revision_profile_path(data_dir: &Path, agent_id: &str, revision: &str) -> Res
 }
 
 fn is_agent_profile_filename(name: &str, agent_id: &str) -> bool {
-    let legacy = format!("{agent_id}.enc");
-    let prefix = format!("{agent_id}.");
-    name == legacy
-        || (name.starts_with(&prefix) && (name.ends_with(".enc") || name.ends_with(".deleting")))
+    name.starts_with(&format!("{agent_id}."))
+        && (name.ends_with(".enc") || name.ends_with(".deleting"))
 }
 
 fn remove_agent_profile_files_sync(
@@ -427,6 +425,25 @@ fn remove_stale_staged_files_sync(
 
 fn prune_expired(leases: &mut HashMap<String, ProfileLease>, timestamp: i64) {
     leases.retain(|_, lease| lease.expires_at > timestamp);
+}
+
+impl LeaseState {
+    fn renew_lease(
+        &mut self,
+        agent_id: &str,
+        chat_id: &str,
+        lease_id: &str,
+    ) -> Result<&mut ProfileLease> {
+        let timestamp = now();
+        prune_expired(&mut self.leases, timestamp);
+        let lease = self
+            .leases
+            .get_mut(agent_id)
+            .filter(|lease| lease.chat_id == chat_id && safe_equal(&lease.lease_id, lease_id))
+            .ok_or_else(|| Error::conflict("Browser profile lease expired or invalid."))?;
+        lease.expires_at = timestamp + LEASE_TTL_MS;
+        Ok(lease)
+    }
 }
 
 fn lease_run_if_live(
@@ -874,56 +891,51 @@ impl BrowserProfiles {
             armed: true,
         };
 
-        let load_result: Result<(Option<ProfileRow>, Option<Vec<u8>>)> = async {
-            let agent_for_db = agent_id.to_owned();
-            let row = s
-                .store
-                .read(move |db| db.browser_profile_row(&agent_for_db))
-                .await?;
-            let plain = if let Some(ref existing) = row {
-                let rev_path = revision_profile_path(&s.config.data_dir, agent_id, &existing.revision)?;
-                let rev_deleting = PathBuf::from(format!("{}.deleting", rev_path.display()));
-                let legacy_deleting = PathBuf::from(format!("{}.deleting", path.display()));
-                let chosen = if tokio::fs::try_exists(&rev_path).await? {
-                    rev_path
-                } else if tokio::fs::try_exists(&rev_deleting).await? {
-                    // Recover from a crash/restart that occurred between staging `.deleting`
-                    // and committing the SQLite row deletion.
-                    tokio::fs::rename(&rev_deleting, &rev_path)
-                        .await
-                        .map_err(Error::io_at(
-                            "recover staged browser profile ciphertext",
-                            &rev_path,
-                        ))?;
-                    rev_path
-                } else if tokio::fs::try_exists(&path).await? {
-                    path.clone()
-                } else if tokio::fs::try_exists(&legacy_deleting).await? {
-                    tokio::fs::rename(&legacy_deleting, &path)
-                        .await
-                        .map_err(Error::io_at(
-                            "recover legacy staged browser profile ciphertext",
-                            &path,
-                        ))?;
-                    path.clone()
-                } else {
-                    return Err(Error::internal(
-                        "Encrypted browser profile ciphertext is missing for the recorded revision.",
-                    ));
-                };
-                let ciphertext = tokio::fs::read(&chosen)
-                    .await
-                    .map_err(Error::io_at("read encrypted browser profile", &chosen))?;
-                Some(s.vault.decrypt_bytes(&aad(agent_id), &ciphertext)?)
-            } else {
-                None
-            };
-            Ok((row, plain))
-        }
-        .await;
-
         // On error the reservation guard releases the lease.
-        let (row, plain) = load_result?;
+        let agent_for_db = agent_id.to_owned();
+        let row = s
+            .store
+            .read(move |db| db.browser_profile_row(&agent_for_db))
+            .await?;
+        let plain = if let Some(ref existing) = row {
+            let rev_path = revision_profile_path(&s.config.data_dir, agent_id, &existing.revision)?;
+            let rev_deleting = PathBuf::from(format!("{}.deleting", rev_path.display()));
+            let legacy_deleting = PathBuf::from(format!("{}.deleting", path.display()));
+            let chosen = if tokio::fs::try_exists(&rev_path).await? {
+                rev_path
+            } else if tokio::fs::try_exists(&rev_deleting).await? {
+                // Recover from a crash/restart that occurred between staging `.deleting`
+                // and committing the SQLite row deletion.
+                tokio::fs::rename(&rev_deleting, &rev_path)
+                    .await
+                    .map_err(Error::io_at(
+                        "recover staged browser profile ciphertext",
+                        &rev_path,
+                    ))?;
+                rev_path
+            } else if tokio::fs::try_exists(&path).await? {
+                path.clone()
+            } else if tokio::fs::try_exists(&legacy_deleting).await? {
+                tokio::fs::rename(&legacy_deleting, &path)
+                    .await
+                    .map_err(Error::io_at(
+                        "recover legacy staged browser profile ciphertext",
+                        &path,
+                    ))?;
+                path.clone()
+            } else {
+                return Err(Error::internal(
+                    "Encrypted browser profile ciphertext is missing for the recorded revision.",
+                ));
+            };
+            let ciphertext = tokio::fs::read(&chosen)
+                .await
+                .map_err(Error::io_at("read encrypted browser profile", &chosen))?;
+            Some(s.vault.decrypt_bytes(&aad(agent_id), &ciphertext)?)
+        } else {
+            None
+        };
+
         // Access may have been revoked while the profile was read and decrypted: drop
         // the lease of a run that is no longer live before publishing anything.
         self.prune_stale_lease(s, agent_id).await?;
@@ -981,14 +993,7 @@ impl BrowserProfiles {
             .and_then(|v| usize::try_from(v).ok())
             .ok_or_else(|| Error::bad("Invalid browser profile offset."))?;
         let mut state = self.state.lock().unwrap();
-        let timestamp = now();
-        prune_expired(&mut state.leases, timestamp);
-        let lease = state
-            .leases
-            .get_mut(agent_id)
-            .filter(|lease| lease.chat_id == chat_id && safe_equal(&lease.lease_id, lease_id))
-            .ok_or_else(|| Error::conflict("Browser profile lease expired or invalid."))?;
-        lease.expires_at = timestamp + LEASE_TTL_MS;
+        let lease = state.renew_lease(agent_id, chat_id, lease_id)?;
         let bytes = lease
             .download
             .as_ref()
@@ -1027,14 +1032,7 @@ impl BrowserProfiles {
 
         let upload_id = id();
         let mut state = self.state.lock().unwrap();
-        let timestamp = now();
-        prune_expired(&mut state.leases, timestamp);
-        let lease = state
-            .leases
-            .get_mut(agent_id)
-            .filter(|lease| lease.chat_id == chat_id && safe_equal(&lease.lease_id, lease_id))
-            .ok_or_else(|| Error::conflict("Browser profile lease expired or invalid."))?;
-        lease.expires_at = timestamp + LEASE_TTL_MS;
+        let lease = state.renew_lease(agent_id, chat_id, lease_id)?;
         lease.upload = Some(StagedUpload {
             upload_id: upload_id.clone(),
             expected_bytes: total_bytes,
@@ -1062,14 +1060,7 @@ impl BrowserProfiles {
             .map_err(|_| Error::bad("Invalid base64 browser profile chunk."))?;
 
         let mut state = self.state.lock().unwrap();
-        let timestamp = now();
-        prune_expired(&mut state.leases, timestamp);
-        let lease = state
-            .leases
-            .get_mut(agent_id)
-            .filter(|lease| lease.chat_id == chat_id && safe_equal(&lease.lease_id, lease_id))
-            .ok_or_else(|| Error::conflict("Browser profile lease expired or invalid."))?;
-        lease.expires_at = timestamp + LEASE_TTL_MS;
+        let lease = state.renew_lease(agent_id, chat_id, lease_id)?;
         let upload = lease
             .upload
             .as_mut()
@@ -1097,9 +1088,7 @@ impl BrowserProfiles {
     ) -> Result<Value> {
         let lease_id = text(body, "leaseId");
         let release = body["release"] == true;
-        let inline = body.get("data").and_then(Value::as_str);
-
-        let (payload, _commit_guard) = if let Some(encoded) = inline {
+        let inline = if let Some(encoded) = body.get("data").and_then(Value::as_str) {
             let expected_bytes = body["totalBytes"]
                 .as_u64()
                 .and_then(|v| usize::try_from(v).ok())
@@ -1116,30 +1105,12 @@ impl BrowserProfiles {
             if !safe_equal(&actual_sha256, &expected_sha256) {
                 return Err(Error::bad("Browser profile checksum mismatch."));
             }
-            let mut state = self.state.lock().unwrap();
-            let timestamp = now();
-            prune_expired(&mut state.leases, timestamp);
-            if state.deleting.contains(agent_id) || state.committing.contains(agent_id) {
-                return Err(Error::conflict(
-                    "Browser profile update is already in progress.",
-                ));
-            }
-            let lease = state
-                .leases
-                .get_mut(agent_id)
-                .filter(|lease| lease.chat_id == chat_id && safe_equal(&lease.lease_id, lease_id))
-                .ok_or_else(|| Error::conflict("Browser profile lease expired or invalid."))?;
-            lease.expires_at = timestamp + LEASE_TTL_MS;
-            state.committing.insert(agent_id.to_owned());
-            (
-                bytes,
-                CommitGuard {
-                    profiles: Arc::clone(&s.browser_profiles),
-                    agent_id: agent_id.to_owned(),
-                },
-            )
+            Some(bytes)
         } else {
-            let upload_id = text(body, "uploadId");
+            None
+        };
+
+        let (payload, _commit_guard) = {
             let mut state = self.state.lock().unwrap();
             let timestamp = now();
             prune_expired(&mut state.leases, timestamp);
@@ -1153,22 +1124,30 @@ impl BrowserProfiles {
                 .get_mut(agent_id)
                 .filter(|lease| lease.chat_id == chat_id && safe_equal(&lease.lease_id, lease_id))
                 .ok_or_else(|| Error::conflict("Browser profile lease expired or invalid."))?;
-            let upload = lease
-                .upload
-                .take()
-                .filter(|upload| safe_equal(&upload.upload_id, upload_id))
-                .ok_or_else(|| Error::bad("Unknown browser profile upload."))?;
-            if upload.bytes.len() != upload.expected_bytes {
-                return Err(Error::bad("Incomplete browser profile upload."));
-            }
-            let actual_sha256 = hex::encode(Sha256::digest(&upload.bytes));
-            if !safe_equal(&actual_sha256, &upload.expected_sha256) {
-                return Err(Error::bad("Browser profile checksum mismatch."));
-            }
+
+            let payload = if let Some(bytes) = inline {
+                bytes
+            } else {
+                let upload_id = text(body, "uploadId");
+                let upload = lease
+                    .upload
+                    .take()
+                    .filter(|upload| safe_equal(&upload.upload_id, upload_id))
+                    .ok_or_else(|| Error::bad("Unknown browser profile upload."))?;
+                if upload.bytes.len() != upload.expected_bytes {
+                    return Err(Error::bad("Incomplete browser profile upload."));
+                }
+                let actual_sha256 = hex::encode(Sha256::digest(&upload.bytes));
+                if !safe_equal(&actual_sha256, &upload.expected_sha256) {
+                    return Err(Error::bad("Browser profile checksum mismatch."));
+                }
+                upload.bytes
+            };
+
             lease.expires_at = timestamp + LEASE_TTL_MS;
             state.committing.insert(agent_id.to_owned());
             (
-                upload.bytes,
+                payload,
                 CommitGuard {
                     profiles: Arc::clone(&s.browser_profiles),
                     agent_id: agent_id.to_owned(),
@@ -1274,14 +1253,7 @@ impl BrowserProfiles {
     fn heartbeat(&self, agent_id: &str, chat_id: &str, body: &Value) -> Result<Value> {
         let lease_id = text(body, "leaseId");
         let mut state = self.state.lock().unwrap();
-        let timestamp = now();
-        prune_expired(&mut state.leases, timestamp);
-        let lease = state
-            .leases
-            .get_mut(agent_id)
-            .filter(|lease| lease.chat_id == chat_id && safe_equal(&lease.lease_id, lease_id))
-            .ok_or_else(|| Error::conflict("Browser profile lease expired or invalid."))?;
-        lease.expires_at = timestamp + LEASE_TTL_MS;
+        let lease = state.renew_lease(agent_id, chat_id, lease_id)?;
         Ok(json!({
             "ok": true,
             "expiresAt": lease.expires_at,
@@ -1394,11 +1366,7 @@ pub(crate) async fn channel_response(s: &Service, request: Request) -> Result<Re
     if request.method() != "POST" {
         return Err(Error::method_not_allowed("Method not allowed."));
     }
-    let bearer = request
-        .headers()
-        .get("authorization")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
+    let bearer = crate::nodes::bearer(request.headers())
         .unwrap_or("")
         .to_owned();
     let input = Input::read(request).await?;

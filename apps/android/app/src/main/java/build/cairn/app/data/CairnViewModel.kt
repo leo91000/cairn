@@ -56,7 +56,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.put
@@ -328,7 +327,7 @@ internal constructor(
         http: okhttp3.OkHttpClient,
     ) {
         if (options?.apiKey?.isNotBlank() != true) {
-            Analytics.client.close()
+            Analytics.close()
             return
         }
         Analytics.setEnabled(preferences.analyticsEnabled.first(), recordChange = false)
@@ -821,7 +820,6 @@ internal constructor(
             configureAnalytics(next.origin, session.posthog, next.http)
             if (session.authenticated) openAccount(session)
             else {
-                Analytics.setContext(installationRole = "none", transportRoute = "none")
                 transitionScope(forgetSession = true, scheduleNotifications = false)
                 connection = null
                 mutable.update {
@@ -1485,22 +1483,6 @@ internal constructor(
             }
             null
         }
-    }
-
-    suspend fun save(kind: String, id: String, value: JsonElement) {
-        api.request(
-            if (id.isEmpty()) "POST" else "PUT",
-            "/$kind" + if (id.isEmpty()) "" else "/${segment(id)}",
-            value,
-        )
-        refresh()
-        mutable.update { it.copy(notice = "Modifications enregistrées") }
-    }
-
-    suspend fun delete(path: String) {
-        api.request("DELETE", path)
-        refresh()
-        mutable.update { it.copy(notice = "Suppression effectuée") }
     }
 }
 

@@ -107,6 +107,19 @@ describe('agent plan', () => {
     expect(continuesPlan(before, planSteps({ items: [{ text: 'Unrelated', status: 'pending' }] }))).toBe(false)
   })
 
+  it('tracks changes and omissions by occurrence when step labels repeat', () => {
+    const done = { text: 'Check', status: 'completed' }
+    const before = planSteps({ items: [done, { text: 'Check', status: 'pending' }] })
+    const after = planSteps({ items: [done, { text: 'Check', status: 'in_progress' }] })
+    expect(planChange(before, after)).toEqual({
+      done: [],
+      started: ['Check'],
+      added: [],
+      cancelled: [],
+    })
+    expect(planChange(after, after.slice(0, 1))?.cancelled).toEqual(['Check'])
+  })
+
   it('shows the plan once where the agent wrote it, then each change where it happened', () => {
     const entries = fixtureEntries([
       user('Add session expiry'),

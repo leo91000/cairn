@@ -3,16 +3,15 @@
 //! base UI reads that carried every reply snapshot. The candidate writes each event
 //! with its timeline card and reads windows of UI events plus their cards.
 use super::{allocation_delta, allocations, connection, cpu, distribution, measured};
-use cairn_contracts::{EventKind, ExecutionState};
+use cairn_contracts::EventKind;
 use cairn_installation::store::{Db, Store};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 
-use super::event_measurement::frozen;
+use super::event_measurement::{RUN, frozen, reference_events, seed_run};
 
-const RUN: &str = "00000000-0000-4000-8000-000000000001";
 const BYTES: usize = 256 * 1024;
 
 /// A deterministic conversation of fixed-size frames: messages, the run cycle,
@@ -190,16 +189,13 @@ async fn timeline_storage_layouts() {
                 drop(Store::open(root.path()).unwrap());
                 let path = root.path().join("manager.db");
                 let db = connection(&path);
+                seed_run(&db);
                 if reference {
+                    reference_events(&db);
                     db.execute_batch("DROP TABLE timeline_entries; DROP TABLE timeline_state;")
                         .unwrap();
                 }
-                Db(&db)
-                    .save_conversation_boundary(&json!({"id": RUN}))
-                    .unwrap();
-                let state: ExecutionState =
-                    serde_json::from_value(json!({"chatId":RUN,"status":"running"})).unwrap();
-                Db(&db).admit_run(&state, None, &json!({})).unwrap();
+
                 let tx = db.unchecked_transaction().unwrap();
                 let allocated_before = allocations();
                 let start_cpu = cpu();

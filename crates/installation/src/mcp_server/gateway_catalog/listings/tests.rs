@@ -243,6 +243,16 @@ impl Fixture {
         listings.requests.callers(&self.id, "prompts/list") > prepared
     }
 
+    async fn wait_for_prompt_request(&self) {
+        tokio::time::timeout(WAIT, async {
+            while !self.waits_for_prompts() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
     fn stored(&self, change: impl FnOnce(&mut Entry)) {
         let mut state = self.s.mcps.gateway_catalogs.listings.state.lock().unwrap();
         change(
@@ -509,13 +519,7 @@ async fn an_engine_shares_a_prepared_request_that_cannot_be_stored() {
         let request = fixture.request("prompts/list", json!({}));
         let release = async {
             // The engine's request must be waiting before the held one answers.
-            tokio::time::timeout(WAIT, async {
-                while !fixture.waits_for_prompts() {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            })
-            .await
-            .unwrap();
+            fixture.wait_for_prompt_request().await;
             fixture.upstream.release.notify_one();
         };
         let (listing, ()) = tokio::join!(request, release);
@@ -534,13 +538,7 @@ async fn a_renewal_that_fails_keeps_the_tools_found_while_it_waited() {
     let guard = fixture.s.mcps.lock(&fixture.id).await;
     let request = fixture.request("prompts/list", json!({}));
     let discovered = async {
-        tokio::time::timeout(WAIT, async {
-            while !fixture.waits_for_prompts() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .unwrap();
+        fixture.wait_for_prompt_request().await;
         // Let the request reach the connection's lock.
         tokio::time::sleep(Duration::from_millis(100)).await;
         let server = fixture

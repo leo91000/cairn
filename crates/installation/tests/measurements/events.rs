@@ -8,8 +8,40 @@ use serde_json::{Value, json};
 #[path = "events_reference.rs"]
 pub(super) mod frozen;
 
-const RUN: &str = "00000000-0000-4000-8000-000000000001";
+pub(super) const RUN: &str = "00000000-0000-4000-8000-000000000001";
 const BYTES: usize = 256 * 1024;
+
+pub(super) fn seed_run(db: &Connection) {
+    let store = Db(db);
+    store
+        .save_conversation_boundary(&json!({"id": RUN}))
+        .unwrap();
+    let state: ExecutionState = serde_json::from_value(json!({
+        "chatId": RUN,
+        "status": "running",
+    }))
+    .unwrap();
+    store.admit_run(&state, None, &json!({})).unwrap();
+}
+
+pub(super) fn reference_events(db: &Connection) {
+    // The frozen writer checks the parent run's trigger when pruning every 256 events.
+    db.execute_batch(include_str!("../fixtures/v12-runs.sql"))
+        .unwrap();
+    db.execute(
+        "INSERT INTO runs(id,task_id,status,trigger,created_at,recovery_pending,resume_available,resume_count,boundary)
+         VALUES(?1,?1,'running','chat',0,0,0,0,'{}')",
+        [RUN],
+    ).unwrap();
+    db.execute_batch(
+        "DROP TABLE events;
+         CREATE TABLE events(id INTEGER PRIMARY KEY AUTOINCREMENT,run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,created_at INTEGER NOT NULL,type TEXT NOT NULL,text TEXT NOT NULL,payload TEXT);
+         CREATE INDEX events_run ON events(run_id,id);
+         CREATE INDEX events_turns ON events(run_id,id) WHERE type='turn.started';
+         CREATE INDEX events_user_input ON events(run_id,id) WHERE type='chat.user';
+         CREATE INDEX events_messages ON events(run_id,json_extract(payload,'$.item.id'),id) WHERE json_extract(payload,'$.item.type')='agent_message';",
+    ).unwrap();
+}
 
 fn frame(n: usize) -> (&'static str, Value) {
     match n % 20 {
@@ -81,6 +113,33 @@ fn read(db: &Connection, reference: bool, after: i64, window: bool) -> Vec<u8> {
     }
 }
 
+fn prepare_events(db: &Connection, reference: bool) {
+    seed_run(db);
+    if reference {
+        reference_events(db);
+        db.execute_batch("DROP TABLE conversation_checkpoints;")
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn frozen_event_layout_supports_checkpoint_writes_and_pruning() {
+    let root = tempfile::tempdir().unwrap();
+    drop(Store::open(root.path()).unwrap());
+    let db = connection(&root.path().join("manager.db"));
+    prepare_events(&db, true);
+
+    let tx = db.unchecked_transaction().unwrap();
+    for n in 0..256 {
+        write(&tx, true, n);
+    }
+    tx.commit().unwrap();
+    let events = frozen::Reference(&db)
+        .event_batch(RUN, 255, 1, BYTES)
+        .unwrap();
+    assert_eq!(events[0].id, 256);
+}
+
 #[tokio::test]
 #[ignore = "local A6 measurement; run alone with --ignored --nocapture --test-threads=1"]
 async fn event_storage_layouts() {
@@ -93,38 +152,11 @@ async fn event_storage_layouts() {
                 [false, true]
             } {
                 let root = tempfile::tempdir().unwrap();
-                let store = Store::open(root.path()).unwrap();
-                drop(store);
-                let path = root.path().join("cairn.sqlite");
-                // Store's actual filename is deliberately discovered once rather
-                // than creating a parallel database or a separate Cargo build.
-                let path = if path.exists() {
-                    path
-                } else {
-                    std::fs::read_dir(root.path())
-                        .unwrap()
-                        .map(|p| p.unwrap().path())
-                        .find(|p| {
-                            p.extension()
-                                .is_some_and(|ext| ext == "sqlite" || ext == "db")
-                        })
-                        .unwrap()
-                };
+                drop(Store::open(root.path()).unwrap());
+                let path = root.path().join("manager.db");
                 let db = connection(&path);
-                if reference {
-                    db.execute_batch("DROP TABLE events; CREATE TABLE events(id INTEGER PRIMARY KEY AUTOINCREMENT,run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,created_at INTEGER NOT NULL,type TEXT NOT NULL,text TEXT NOT NULL,payload TEXT);
-CREATE INDEX events_run ON events(run_id,id);
-CREATE INDEX events_turns ON events(run_id,id) WHERE type='turn.started';
-CREATE INDEX events_user_input ON events(run_id,id) WHERE type='chat.user';
-CREATE INDEX events_messages ON events(run_id,json_extract(payload,'$.item.id'),id) WHERE json_extract(payload,'$.item.type')='agent_message';
-DROP TABLE run_checkpoints; DROP TABLE kv; CREATE TABLE kv(key TEXT PRIMARY KEY,data TEXT NOT NULL,expires INTEGER);").unwrap();
-                }
-                Db(&db)
-                    .save_conversation_boundary(&json!({"id": RUN}))
-                    .unwrap();
-                let state: ExecutionState =
-                    serde_json::from_value(json!({"chatId":RUN,"status":"running"})).unwrap();
-                Db(&db).admit_run(&state, None, &json!({})).unwrap();
+                prepare_events(&db, reference);
+
                 let tx = db.unchecked_transaction().unwrap();
                 for n in 0..count {
                     write(&tx, reference, n);
@@ -133,10 +165,17 @@ DROP TABLE run_checkpoints; DROP TABLE kv; CREATE TABLE kv(key TEXT PRIMARY KEY,
                 let mut encoded = read(&db, reference, i64::MAX, true);
                 let opening_wire_bytes = encoded.len();
                 let mut value: Value = serde_json::from_slice(&encoded).unwrap();
-                // Both mappings write real timestamps; compare the deterministic
-                // corpus separately from wall-clock append time.
+                // Compare the stored corpus independently of wall time, the parent
+                // identifier rename and the current reader's derived display ID.
                 for event in value.as_array_mut().unwrap() {
-                    event.as_object_mut().unwrap().remove("createdAt");
+                    let fields = event.as_object_mut().unwrap();
+                    fields.remove("createdAt");
+                    if reference {
+                        let run = fields.remove("runId").unwrap();
+                        fields.insert("chatId".into(), run);
+                    } else {
+                        fields.remove("displayId");
+                    }
                 }
                 if let Some(previous) = &content {
                     let shared = previous
@@ -237,12 +276,8 @@ async fn compressed_history_budget_measurement() {
             drop(store);
             let path = root.path().join("manager.db");
             let db = connection(&path);
-            Db(&db)
-                .save_conversation_boundary(&json!({"id": RUN}))
-                .unwrap();
-            let run: ExecutionState =
-                serde_json::from_value(json!({"chatId":RUN,"status":"running"})).unwrap();
-            Db(&db).admit_run(&run, None, &json!({})).unwrap();
+            seed_run(&db);
+
             let tx = db.unchecked_transaction().unwrap();
             for payload in &corpus {
                 Db(&tx)

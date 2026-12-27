@@ -143,6 +143,15 @@ async fn exhausting_an_attackers_challenge_preserves_the_recipients_attempts() {
     app.close().await;
 }
 
+async fn expire_email_code_and_cooldown(app: &Fixture) {
+    query("UPDATE account_rate_limits SET resets_at = now() - interval '1 second' WHERE key LIKE 'email:%' OR key LIKE 'delivery:%'")
+        .execute(&app.pool).await.unwrap();
+    query("UPDATE email_codes SET expires_at = now() - interval '1 second'")
+        .execute(&app.pool)
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn a_globally_exhausted_code_is_replaced_within_the_address_delivery_caps() {
     let app = Fixture::with_network(
@@ -245,12 +254,7 @@ async fn a_globally_exhausted_code_is_replaced_within_the_address_delivery_caps(
     // Renewal spent the same hourly delivery budget as any other new code.
     // The first two deliveries leave four, rather than resetting that budget.
     for _ in 0..4 {
-        query("UPDATE account_rate_limits SET resets_at = now() - interval '1 second' WHERE key LIKE 'email:%' OR key LIKE 'delivery:%'")
-            .execute(&app.pool).await.unwrap();
-        query("UPDATE email_codes SET expires_at = now() - interval '1 second'")
-            .execute(&app.pool)
-            .await
-            .unwrap();
+        expire_email_code_and_cooldown(&app).await;
         assert_eq!(
             app.post("/api/account/email-code", json!({ "email": email }))
                 .await
@@ -258,12 +262,7 @@ async fn a_globally_exhausted_code_is_replaced_within_the_address_delivery_caps(
             StatusCode::ACCEPTED
         );
     }
-    query("UPDATE account_rate_limits SET resets_at = now() - interval '1 second' WHERE key LIKE 'email:%' OR key LIKE 'delivery:%'")
-        .execute(&app.pool).await.unwrap();
-    query("UPDATE email_codes SET expires_at = now() - interval '1 second'")
-        .execute(&app.pool)
-        .await
-        .unwrap();
+    expire_email_code_and_cooldown(&app).await;
     assert_eq!(
         app.post("/api/account/email-code", json!({ "email": email }))
             .await
@@ -325,12 +324,7 @@ async fn an_address_has_hourly_and_daily_delivery_caps_beyond_the_minute_cooldow
     for delivered in 0..20 {
         // Advance the delivery cooldown and the previous proof's lifetime.
         // Hour/day buckets keep their real persisted counts.
-        query("UPDATE account_rate_limits SET resets_at = now() - interval '1 second' WHERE key LIKE 'delivery:%' OR key LIKE 'email:%'")
-            .execute(&app.pool).await.unwrap();
-        query("UPDATE email_codes SET expires_at = now() - interval '1 second'")
-            .execute(&app.pool)
-            .await
-            .unwrap();
+        expire_email_code_and_cooldown(&app).await;
         if delivered > 0 && delivered % 6 == 0 {
             let blocked = app
                 .post(

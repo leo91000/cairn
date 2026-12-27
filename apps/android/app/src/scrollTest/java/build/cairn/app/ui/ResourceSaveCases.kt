@@ -7,7 +7,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
-import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModelStore
@@ -33,33 +32,39 @@ abstract class ResourceSaveCases {
 
     protected open fun captureFailure(name: String) = Unit
 
-    @Test fun projectRefreshFailureKeepsTheCreatedProject() = saveAfterFailure("projects", false)
+    @Test fun projectRefreshFailureKeepsTheCreatedProject() = saveAfterFailure("projects-reload")
 
     @Test
-    fun pluginImportRefreshFailureKeepsTheImportedProject() = saveAfterFailure("import", false)
+    fun pluginImportRefreshFailureKeepsTheImportedProject() =
+        saveAfterFailure("import-reload", importing = true)
 
     @Test
     fun lostPluginImportResponseRecoversTheProjectBeforeUpdatingEdits() =
-        saveAfterFailure("import", true)
+        saveAfterFailure("import-uncertain", importing = true, loseResponse = true)
 
     @Test
     fun lostProjectResponseReplaysTheOriginalCreationThenUpdatesTheEditedProject() =
-        saveAfterFailure("projects", true)
+        saveAfterFailure("projects-uncertain", loseResponse = true)
 
     @Test
     fun lateProjectCatalogKeepsTheUncertainCreationSourceDisabled() =
-        saveAfterFailure("projects", true, delayCatalog = true)
+        saveAfterFailure(
+            "projects-uncertain-late-catalog",
+            loseResponse = true,
+            delayCatalog = true,
+        )
 
     @Test
     fun malformedResponseThenRejectedReplayKeepsTheProjectSourceAndIdentity() =
-        saveAfterFailure("projects", false, rejectReplay = true, malformedResponse = true)
+        saveAfterFailure("projects-malformed", rejectReplay = true, malformedResponse = true)
 
     @Test
     fun rejectedUpdateAfterRefreshFailureNamesTheCreatedProject() =
-        saveAfterFailure("projects", false, rejectReplay = true)
+        saveAfterFailure("projects-reload-before-rejected-update", rejectReplay = true)
 
     @Test
-    fun projectBaseBranchCanBeReplaced() = saveAfterFailure("projects", false, editBranch = true)
+    fun projectBaseBranchCanBeReplaced() =
+        saveAfterFailure("projects-reload-branch", editBranch = true)
 
     @Test
     fun editorRevealsTheSameErrorOnRetry() {
@@ -94,17 +99,18 @@ abstract class ResourceSaveCases {
     }
 
     private fun saveAfterFailure(
-        kind: String,
-        loseResponse: Boolean,
+        captureName: String,
+        importing: Boolean = false,
+        loseResponse: Boolean = false,
         rejectReplay: Boolean = false,
-        restore: Boolean = false,
         malformedResponse: Boolean = false,
         editBranch: Boolean = false,
         delayCatalog: Boolean = false,
     ) {
         val savedId = "00000000-0000-4000-8000-000000000005"
         val uncertainResponse = loseResponse || malformedResponse
-        val resourceKind = if (kind == "import") "projects" else kind
+        val projectsPath = "/api/installations/fixture/api/projects"
+        val createPath = if (importing) "$projectsPath/import" else projectsPath
         val mutations = CopyOnWriteArrayList<Pair<String, JsonObject>>()
         val failRefresh = AtomicBoolean(false)
         val closed = AtomicBoolean(false)
@@ -128,12 +134,9 @@ abstract class ResourceSaveCases {
                 object : Dispatcher() {
                     override fun dispatch(request: RecordedRequest): MockResponse {
                         val path = request.path!!.substringBefore('?')
-                        val resourcePath = "/api/installations/fixture/api/$resourceKind"
                         if (
-                            request.method in listOf("POST", "PUT") &&
-                                (path == resourcePath ||
-                                    path == "$resourcePath/$savedId" ||
-                                    path == "$resourcePath/import")
+                            (request.method == "POST" && path == createPath) ||
+                                (request.method == "PUT" && path == "$projectsPath/$savedId")
                         ) {
                             val value =
                                 wireJson.parseToJsonElement(request.body.readUtf8()).jsonObject
@@ -152,16 +155,11 @@ abstract class ResourceSaveCases {
                             failRefresh.set(first)
                             val stored = if (request.method == "POST") committed!! else value
                             val projectPath =
-                                if (kind == "import")
-                                    mapOf("path" to JsonPrimitive("/fixtures/imported"))
+                                if (importing) mapOf("path" to JsonPrimitive("/fixtures/imported"))
                                 else emptyMap()
                             val settings =
-                                if (
-                                    kind == "projects" ||
-                                        request.method == "PUT" && resourceKind == "projects"
-                                )
-                                    stored["settings"]!!.jsonObject
-                                else stored
+                                if (importing && request.method == "POST") stored
+                                else stored["settings"]!!.jsonObject
                             val output =
                                 JsonObject(
                                     settings.filterKeys {
@@ -223,24 +221,7 @@ abstract class ResourceSaveCases {
                                 path.endsWith("/models") -> """{"connected":true,"models":[]}"""
                                 path.endsWith("/agents") ->
                                     """{"agents":[{"access":{"backend":"firecracker","delegation":false,"installation":false,"mcpTools":{},"mcps":null,"nodes":["00000000-0000-4000-8000-000000000002"],"projects":null,"sandbox":"yolo","skills":null},"createdAt":0,"description":"","exclusiveNodes":[],"id":"d3153f9f-724b-59c3-9614-ab78f231c4d3","instructions":"","model":"","name":"Agent","plugins":[],"provider":"codex","reasoning":"high","revision":"fixture-revision","timeoutMinutes":0}]}"""
-                                else ->
-                                    if (
-                                        request.requestUrl
-                                            ?.encodedPath
-                                            ?.endsWith("/api/projects") == true
-                                    )
-                                        """{"projects":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/agents") ==
-                                            true
-                                    )
-                                        """{"agents":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
-                                            true
-                                    )
-                                        """{"mcps":[]}"""
-                                    else "[]"
+                                else -> emptyCollectionBody(request.requestUrl?.encodedPath)
                             },
                             delayBody = path.endsWith("/api/plugins") && delayCatalog,
                         )
@@ -249,19 +230,14 @@ abstract class ResourceSaveCases {
             val vm =
                 CairnViewModel(
                     ApplicationProvider.getApplicationContext<Application>(),
-                    object : SessionVault {
-                        override fun read(origin: String): String? = null
-
-                        override fun write(origin: String, cookie: String?) {}
-                    },
+                    NoOpSessionVault(),
                     beaconOrigin = "",
                 )
             // Resolving the URL starts the server; StrictMode rejects that on the device main
             // thread.
             val origin = server.url("/").toString()
             val models = ViewModelStore().apply { put("fixture", vm) }
-            val restoration = StateRestorationTester(compose)
-            restoration.setContent {
+            compose.setContent {
                 LaunchedEffect(Unit) {
                     vm.state.first { it.ready }
                     if (vm.state.value.installation == null) vm.connect(origin)
@@ -269,21 +245,16 @@ abstract class ResourceSaveCases {
                 val state = vm.state.collectAsState().value
                 CairnTheme {
                     if (state.installation != null && !closed.get()) {
-                        when (kind) {
-                            "projects",
-                            "import" ->
-                                ProjectEditor(
-                                    vm,
-                                    state,
-                                    Project(
-                                        name = "Original",
-                                        path = "/fixtures/project",
-                                        sourceMode = if (kind == "import") "local" else "remote",
-                                    ),
-                                    close = { closed.set(true) },
-                                )
-                            else -> error("Unknown editor: $kind")
-                        }
+                        ProjectEditor(
+                            vm,
+                            state,
+                            Project(
+                                name = "Original",
+                                path = "/fixtures/project",
+                                sourceMode = if (importing) "local" else "remote",
+                            ),
+                            close = { closed.set(true) },
+                        )
                     }
                 }
             }
@@ -294,7 +265,7 @@ abstract class ResourceSaveCases {
                 }
             try {
                 waitFor { vm.state.value.installation != null && !vm.state.value.busy }
-                if (kind == "import") {
+                if (importing) {
                     compose.waitUntil(20000) {
                         compose
                             .onAllNodesWithText("Dossier sur le serveur")
@@ -348,8 +319,8 @@ abstract class ResourceSaveCases {
                 if (editBranch) compose.onNodeWithText("Branche de base").assertIsNotFocused()
                 if (uncertainResponse)
                     compose.onNodeWithText("Sauvegarde", substring = true).assertIsDisplayed()
-                captureFailure("$kind-${if (uncertainResponse) "uncertain" else "reload"}")
-                if (uncertainResponse && kind == "projects") {
+                captureFailure(captureName)
+                if (uncertainResponse && !importing) {
                     if (delayCatalog) {
                         waitFor { catalogRequested.count == 0L }
                         compose.onNodeWithText("Dossier sur le serveur").assertDoesNotExist()
@@ -375,6 +346,13 @@ abstract class ResourceSaveCases {
                     allowRecoveryProbe.countDown()
                     waitFor { recoveryRefreshStarted.count == 0L && vm.state.value.busy }
                     compose.onNodeWithText("Enregistrer").assertIsNotEnabled()
+                    compose.onNodeWithText("Nom").assertIsNotEnabled()
+                    compose.onNodeWithText("Description").assertIsNotEnabled()
+                    compose.onNodeWithText("Branche de base").assertIsNotEnabled()
+                    if (!importing) {
+                        compose.onNodeWithText("Chemin sur le serveur").assertIsNotEnabled()
+                        compose.onNodeWithText("Dernière branche distante").assertIsNotEnabled()
+                    }
                     compose.onNodeWithText("Enregistrer").performTouchInput { click() }
                     compose.runOnIdle {
                         assertEquals("Recovery must not replay the creation", 1, mutations.size)
@@ -386,19 +364,11 @@ abstract class ResourceSaveCases {
                     allowRecoveryRefresh.countDown()
                     waitFor { !vm.state.value.connectionLost && !vm.state.value.busy }
                     compose.onNodeWithText("Enregistrer").assertIsEnabled()
+                    compose.onNodeWithText("Nom").assertIsEnabled()
                     assertEquals(1, mutations.size)
                     traceRecovery(
                         "Recovery complete: busy=${vm.state.value.busy}; connectionLost=${vm.state.value.connectionLost}; mutations=${mutations.size}"
                     )
-                }
-                if (restore) {
-                    restoration.emulateSavedInstanceStateRestore()
-                    if (!uncertainResponse)
-                        compose
-                            .onNodeWithText(
-                                "Mission enregistrée, mais le rechargement a échoué. Réessayez."
-                            )
-                            .assertExists()
                 }
                 if (rejectReplay) {
                     compose.onNodeWithText("Enregistrer").performClick()
@@ -409,9 +379,9 @@ abstract class ResourceSaveCases {
                                 "Projet enregistré, mais les dernières modifications n’ont pas été enregistrées. Réessayez."
                             )
                             .assertIsDisplayed()
-                        captureFailure("$kind-update")
+                        captureFailure("projects-update")
                     }
-                    if (kind == "projects" && uncertainResponse)
+                    if (!importing && uncertainResponse)
                         compose.onNodeWithText("Dossier sur le serveur").assertIsNotEnabled()
                 }
                 compose.onNodeWithText("Nom").performScrollTo().performTextReplacement("Modifié")
@@ -427,9 +397,10 @@ abstract class ResourceSaveCases {
                 assertEquals(expected, mutations.map { it.first })
                 assertEquals(
                     "Modifié",
-                    (if (resourceKind == "projects")
-                            mutations.last().second["settings"]!!.jsonObject
-                        else mutations.last().second)["name"]!!
+                    mutations
+                        .last()
+                        .second["settings"]!!
+                        .jsonObject["name"]!!
                         .jsonPrimitive
                         .content,
                 )
@@ -453,8 +424,9 @@ abstract class ResourceSaveCases {
                             .content,
                     )
                 }
-                if (kind == "import") {
+                if (importing) {
                     val import = mutations.first().second
+                    assertFalse("creationId" in import)
                     assertEquals("github", import["pluginId"]!!.jsonPrimitive.content)
                     assertEquals("repositories", import["source"]!!.jsonPrimitive.content)
                     assertEquals("acct", import["instance"]!!.jsonPrimitive.content)
@@ -478,13 +450,16 @@ abstract class ResourceSaveCases {
                             .jsonPrimitive
                             .content,
                     )
+                } else {
+                    val creationId = mutations.first().second.getValue("creationId").jsonPrimitive
+                    assertTrue(creationId.isString && creationId.content.isNotBlank())
+
+                    // A rejected replay permits corrected settings, but keeps the creation ID.
+                    for ((method, body) in mutations.drop(1)) {
+                        if (method == "POST") assertEquals(creationId, body["creationId"])
+                    }
                 }
-                if (kind == "import") assertFalse("creationId" in mutations.first().second)
-                else
-                    assertTrue(
-                        mutations.first().second["creationId"]!!.jsonPrimitive.content.isNotBlank()
-                    )
-                if (loseResponse) assertEquals(mutations[0].second, mutations[1].second)
+                if (uncertainResponse) assertEquals(mutations[0].second, mutations[1].second)
             } finally {
                 allowCatalog.countDown()
                 allowRecoveryProbe.countDown()

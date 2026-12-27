@@ -292,7 +292,7 @@ async fn historical_rotation_fixture(aggregate: bool) {
         publisher.accepted_fixture(accepted.clone());
         let err = tokio::spawn(async move {
             if aggregate {
-                output::read_agent_diagnostics(stderr_reader, sender, publisher).await;
+                output::read_diagnostics(stderr_reader, sender, Some(publisher)).await;
             } else {
                 // Exact original diagnostic reader + consumer refresh path.
                 output::read_output(stderr_reader, true, sender, Vec::new()).await;

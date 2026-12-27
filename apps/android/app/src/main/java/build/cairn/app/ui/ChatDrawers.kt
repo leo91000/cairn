@@ -38,7 +38,6 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
 import kotlin.math.abs
 import kotlin.math.roundToInt
-import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 
 private const val BLUR_STEPS = 6
@@ -206,7 +205,6 @@ internal fun ChatDrawer(
         if (window != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S)
             LaunchedEffect(window) {
                 snapshotFlow { if (width == 0) 0 else ((1f - offset()) * BLUR_STEPS).roundToInt() }
-                    .distinctUntilChanged()
                     .collect { step ->
                         if (step == 0) window.clearFlags(FLAG_BLUR_BEHIND)
                         else window.addFlags(FLAG_BLUR_BEHIND)

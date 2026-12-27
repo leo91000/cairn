@@ -26,7 +26,7 @@ local function sha(value: any): string?
 end
 
 -- `owner/name`, or a GitHub address with an optional `/tree/<ref>/<folder>`.
-local function parse(raw: string): (string?, string?, string?)
+local function parse(raw: string, explicitRef: string?): (string?, string?, string?)
     local value = string.gsub(string.gsub(raw, "^%s+", ""), "%s+$", "")
     local path = string.match(value, "^https://github%.com/(.+)$") or string.match(value, "^github%.com/(.+)$")
     if not path then
@@ -38,13 +38,21 @@ local function parse(raw: string): (string?, string?, string?)
         return nil, nil, nil
     end
     local repository = github.repository(owner .. "/" .. name)
-    local ref, folder = string.match(rest, "^/tree/([^/]+)/?(.*)$")
-    if not ref then
-        ref, folder = string.match(rest, "^/blob/([^/]+)/?(.*)$")
+    local kind, linked = string.match(rest, "^/([^/]+)/(.+)$")
+    if kind ~= "tree" and kind ~= "blob" then
+        return repository, nil, nil
+    end
+    local ref, folder = string.match(linked, "^([^/]+)/?(.*)$")
+    -- An explicit ref can disambiguate a branch containing slashes.
+    if explicitRef and explicitRef ~= ""
+        and (linked == explicitRef or string.find(linked, explicitRef .. "/", 1, true) == 1)
+    then
+        ref = explicitRef
+        folder = string.sub(linked, #ref + 2)
+    end
+    if kind == "blob" and folder then
         -- A link to SKILL.md names its folder.
-        if folder then
-            folder = string.match(folder, "^(.*)/[^/]*$") or ""
-        end
+        folder = string.match(folder, "^(.*)/[^/]*$") or ""
     end
     return repository, ref, folder
 end
@@ -69,7 +77,7 @@ end
 
 local function resolve(event: any): any
     local location = event.location or {}
-    local repository, linkedRef, folder = parse(location.repository or "")
+    local repository, linkedRef, folder = parse(location.repository or "", location.ref)
     if not repository then
         cairn.fail("Choose a GitHub repository using owner/name or its address.")
     end
@@ -126,9 +134,11 @@ local function files(event: any): any
         tree = found
     end
     -- A recursive listing larger than Cairn reads at once is partial.
-    local listing = github.get("/repos/" .. repository .. "/git/trees/" .. tree .. "?recursive=1")
-    if not listing then
+    local listing, failure = github.get("/repos/" .. repository .. "/git/trees/" .. tree .. "?recursive=1")
+    if failure == github.TOO_LARGE then
         return { files = cairn.array(), truncated = true }
+    elseif not listing then
+        cairn.fail(failure or "GitHub is unavailable.")
     end
     local result = {}
     local truncated = listing.truncated == true
@@ -165,7 +175,6 @@ return {
         elseif event.op == "files" then
             return files(event)
         end
-        cairn.fail("Unknown skill source request.")
-        return nil
+        return cairn.fail("Unknown skill source request.")
     end,
 }

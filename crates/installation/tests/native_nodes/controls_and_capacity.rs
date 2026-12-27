@@ -1,5 +1,50 @@
 use super::*;
 
+impl Fixture {
+    async fn assert_provenance_unchanged(
+        &self,
+        chat: &Value,
+        run: &Value,
+        keys: &[&str],
+        label: &str,
+    ) -> Value {
+        let current_chat = self
+            .service
+            .conversation_boundary(text(chat, "id"))
+            .await
+            .unwrap();
+        let current_run = self.service.store.run(text(run, "chatId")).await.unwrap();
+        for &key in keys {
+            assert_eq!(current_chat[key], chat[key], "{label} chat {key}");
+            assert_eq!(current_run[key], run[key], "{label} run {key}");
+        }
+        current_run
+    }
+
+    async fn other_director_configuration(&self, name: &str) -> Value {
+        let director = self
+            .service
+            .agent_fixture(
+                json!({ "name": name, "access": { "installation": true } }),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let mut parent = self.run();
+        parent["snapshot"]["agent"] = director;
+        parent["status"] = "running".into();
+        parent["nativePrincipals"] = json!([OTHER]);
+        add_conversation_run_fixture(&self.service.store, &mut parent).await;
+
+        self.service
+            .mcps
+            .run_configuration(&self.service, &parent)
+            .await
+            .unwrap()
+    }
+}
+
 #[tokio::test]
 async fn delegated_native_administration_requires_the_requesters_current_review() {
     let mut f = Fixture::with_workspace(true).await;
@@ -195,7 +240,7 @@ async fn task_delegation_has_its_own_revocable_native_authority() {
     assert!(check(child.clone()).await.unwrap());
     f.service
         .store
-        .update_run_boundary_fixture(
+        .change_run_fixture(
             text(&parent, "chatId"),
             json!({ "nativeAuthorityNodes": [] }),
         )
@@ -250,39 +295,18 @@ async fn side_questions_check_native_access_without_changing_execution_provenanc
         .owner_call("POST", &format!("{path}/{question_id}/cancel"), json!({}))
         .await;
     assert_eq!(status, StatusCode::OK, "{response}");
-    let after_chat = f.service.conversation_boundary(chat_id).await.unwrap();
-    let after_run = f.service.store.run(run_id).await.unwrap();
-    for key in [
+    let keys = [
         "nativePrincipals",
         "nativeAuthorityNodes",
         "nativeParentChatId",
         "nativeParentAccess",
         "nativePluginGrants",
         "nativeProvenanceUnknown",
-    ] {
-        assert_eq!(after_chat[key], before_chat[key], "chat {key}");
-        assert_eq!(after_run[key], before_run[key], "run {key}");
-    }
+    ];
+    f.assert_provenance_unchanged(&before_chat, &before_run, &keys, "owner")
+        .await;
 
-    let director = f
-        .service
-        .agent_fixture(
-            json!({ "name": "Side question caller", "access": { "installation": true } }),
-            None,
-        )
-        .await
-        .unwrap();
-    let mut parent = f.run();
-    parent["snapshot"]["agent"] = director;
-    parent["status"] = "running".into();
-    parent["nativePrincipals"] = json!([OTHER]);
-    add_conversation_run_fixture(&f.service.store, &mut parent).await;
-    let configuration = f
-        .service
-        .mcps
-        .run_configuration(&f.service, &parent)
-        .await
-        .unwrap();
+    let configuration = f.other_director_configuration("Side question caller").await;
     let delegated_id = id();
     let asked = delegated_call(
         &f,
@@ -304,22 +328,8 @@ async fn side_questions_check_native_access_without_changing_execution_provenanc
     )
     .await;
     assert_ne!(cancelled["result"]["isError"], true, "{cancelled}");
-    let delegated_chat = f.service.conversation_boundary(chat_id).await.unwrap();
-    let delegated_run = f.service.store.run(run_id).await.unwrap();
-    for key in [
-        "nativePrincipals",
-        "nativeAuthorityNodes",
-        "nativeParentChatId",
-        "nativeParentAccess",
-        "nativePluginGrants",
-        "nativeProvenanceUnknown",
-    ] {
-        assert_eq!(
-            delegated_chat[key], before_chat[key],
-            "delegated chat {key}"
-        );
-        assert_eq!(delegated_run[key], before_run[key], "delegated run {key}");
-    }
+    f.assert_provenance_unchanged(&before_chat, &before_run, &keys, "delegated")
+        .await;
 
     node["nativeAccounts"] = json!([TRUSTED]);
     f.service.store.put_node_fixture(node).await.unwrap();
@@ -394,42 +404,21 @@ async fn rejected_native_mutations_do_not_become_historical_directors() {
             StatusCode::BAD_REQUEST,
         ),
     ];
+    let keys = [
+        "nativePrincipals",
+        "nativeAuthorityNodes",
+        "nativeParentChatId",
+        "nativeProvenanceUnknown",
+    ];
     for (method, path, body, expected) in mutations {
         let (status, response) = f.owner_call(method, &path, body).await;
         assert_eq!(status, expected, "{method} {path}: {response}");
-        let current_chat = f.service.conversation_boundary(chat_id).await.unwrap();
-        let current_run = f.service.store.run(run_id).await.unwrap();
-        for key in [
-            "nativePrincipals",
-            "nativeAuthorityNodes",
-            "nativeParentChatId",
-            "nativeProvenanceUnknown",
-        ] {
-            assert_eq!(current_chat[key], chat[key], "{path}: chat {key}");
-            assert_eq!(current_run[key], run[key], "{path}: run {key}");
-        }
+        f.assert_provenance_unchanged(&chat, &run, &keys, &path)
+            .await;
     }
 
     // The MCP control path must also keep rejected resumes out of provenance.
-    let director = f
-        .service
-        .agent_fixture(
-            json!({ "name": "Other director", "access": { "installation": true } }),
-            None,
-        )
-        .await
-        .unwrap();
-    let mut parent = f.run();
-    parent["snapshot"]["agent"] = director;
-    parent["status"] = "running".into();
-    parent["nativePrincipals"] = json!([OTHER]);
-    add_conversation_run_fixture(&f.service.store, &mut parent).await;
-    let configuration = f
-        .service
-        .mcps
-        .run_configuration(&f.service, &parent)
-        .await
-        .unwrap();
+    let configuration = f.other_director_configuration("Other director").await;
     let response = delegated_call(
         &f,
         &configuration,
@@ -438,17 +427,9 @@ async fn rejected_native_mutations_do_not_become_historical_directors() {
     )
     .await;
     assert_eq!(response["result"]["isError"], true, "{response}");
-    let current_chat = f.service.conversation_boundary(chat_id).await.unwrap();
-    let current_run = f.service.store.run(run_id).await.unwrap();
-    for key in [
-        "nativePrincipals",
-        "nativeAuthorityNodes",
-        "nativeParentChatId",
-        "nativeProvenanceUnknown",
-    ] {
-        assert_eq!(current_chat[key], chat[key], "MCP chat {key}");
-        assert_eq!(current_run[key], run[key], "MCP run {key}");
-    }
+    let current_run = f
+        .assert_provenance_unchanged(&chat, &run, &keys, "MCP")
+        .await;
 
     // Revoking a rejected caller must leave the original person's work authorized.
     node["nativeAccounts"] = json!([TRUSTED]);
@@ -457,15 +438,7 @@ async fn rejected_native_mutations_do_not_become_historical_directors() {
         .put_node_fixture(node.clone())
         .await
         .unwrap();
-    let record = current_run;
-    let target = node.clone();
-    assert!(
-        f.service
-            .store
-            .read(move |db| policy::allows(db, &record, &target))
-            .await
-            .unwrap()
-    );
+    assert!(f.allows(&current_run, &node).await);
 
     // A successful unpause records the accepted director in the same effect.
     node["nativeAccounts"] = json!([TRUSTED, OTHER]);
@@ -494,13 +467,7 @@ async fn rejected_native_mutations_do_not_become_historical_directors() {
         .put_node_fixture(node.clone())
         .await
         .unwrap();
-    assert!(
-        !f.service
-            .store
-            .read(move |db| policy::allows(db, &directed, &node))
-            .await
-            .unwrap()
-    );
+    assert!(!f.allows(&directed, &node).await);
 }
 
 #[tokio::test]
@@ -692,14 +659,7 @@ async fn accepted_native_run_controls_retain_the_director_on_the_chat_and_run() 
             .put_node_fixture(node.clone())
             .await
             .unwrap();
-        assert!(
-            !f.service
-                .store
-                .read(move |db| policy::allows(db, &run, &node))
-                .await
-                .unwrap(),
-            "{action}"
-        );
+        assert!(!f.allows(&run, &node).await, "{action}");
     }
 }
 
@@ -921,16 +881,7 @@ async fn native_disk_growth_is_idempotent_and_competes_atomically_with_admission
         .put_node_fixture(node.clone())
         .await
         .unwrap();
-    let token = auth::token();
-    f.service
-        .store
-        .set(
-            &format!("node-token:{}", auth::digest(&token)),
-            node["id"].clone(),
-            None,
-        )
-        .await
-        .unwrap();
+    let token = f.node_token(&node["id"]).await;
     let mut attempts = Vec::new();
     let mut runs = Vec::new();
     for _ in 0..2 {
@@ -971,15 +922,9 @@ async fn native_disk_growth_is_idempotent_and_competes_atomically_with_admission
             ] },
     });
     for _ in 0..2 {
-        let request = Request::builder()
-            .method("POST")
-            .uri("/internal/nodes/heartbeat")
-            .header("host", common::HOST)
-            .header("authorization", format!("Bearer {token}"))
-            .header("content-type", "application/json")
-            .body(Body::from(body.to_string()))
-            .unwrap();
-        let response = common::send(&f.router, request).await;
+        let response = f
+            .node_post(&token, "/internal/nodes/heartbeat", &body)
+            .await;
         assert_eq!(response.status(), StatusCode::OK);
         let reply = read_json(response).await;
         assert_eq!(
@@ -1023,36 +968,53 @@ async fn native_disk_growth_is_idempotent_and_competes_atomically_with_admission
     );
 }
 
+struct GrowthReservation {
+    node: Value,
+    token: String,
+    run_id: String,
+    attempt: String,
+}
+
+impl Fixture {
+    async fn reserve_disk_growth(&self) -> GrowthReservation {
+        let mut node = self.node.clone();
+        node["limits"]["diskMiB"] = (96 * 1024).into();
+        self.service
+            .store
+            .put_node_fixture(node.clone())
+            .await
+            .unwrap();
+        let token = self.node_token(&node["id"]).await;
+
+        let mut run = self.run();
+        run["status"] = "running".into();
+        run["resources"] = json!({ "cpu": 2, "memoryMiB": 4096, "diskMiB": 32768 });
+        add_conversation_run_fixture(&self.service.store, &mut run).await;
+        let run_id = text(&run, "chatId").to_owned();
+        let attempt = id();
+        placement::reserve(&self.service, &run, &attempt)
+            .await
+            .unwrap();
+
+        GrowthReservation {
+            node,
+            token,
+            run_id,
+            attempt,
+        }
+    }
+}
+
 #[tokio::test]
 async fn reactive_native_disk_growth_respects_current_project_access() {
     let f = Fixture::new().await;
     let gib = 1u64 << 30;
-    let mut node = f.node.clone();
-    node["limits"]["diskMiB"] = (96 * 1024).into();
-    f.service
-        .store
-        .put_node_fixture(node.clone())
-        .await
-        .unwrap();
-    let token = auth::token();
-    f.service
-        .store
-        .set(
-            &format!("node-token:{}", auth::digest(&token)),
-            node["id"].clone(),
-            None,
-        )
-        .await
-        .unwrap();
-    let mut run = f.run();
-    run["status"] = "running".into();
-    run["resources"] = json!({ "cpu": 2, "memoryMiB": 4096, "diskMiB": 32768 });
-    add_conversation_run_fixture(&f.service.store, &mut run).await;
-    let run_id = text(&run, "chatId").to_owned();
-    let attempt = id();
-    placement::reserve(&f.service, &run, &attempt)
-        .await
-        .unwrap();
+    let GrowthReservation {
+        node,
+        token,
+        run_id,
+        attempt,
+    } = f.reserve_disk_growth().await;
     common::set_checkpoint(&f.service.store, &run_id, json!({
         "nodeId": node["id"], "runnerId": attempt,
         "heldEnvironment": { "attempt": attempt, "generation": id(), "expiresAt": now() + 60_000 },
@@ -1093,15 +1055,9 @@ async fn reactive_native_disk_growth_respects_current_project_access() {
                 "reactiveGrowthAttempts": [attempt],
             },
         });
-        let request = Request::builder()
-            .method("POST")
-            .uri("/internal/nodes/heartbeat")
-            .header("host", common::HOST)
-            .header("authorization", format!("Bearer {token}"))
-            .header("content-type", "application/json")
-            .body(Body::from(body.to_string()))
-            .unwrap();
-        let response = common::send(&f.router, request).await;
+        let response = f
+            .node_post(&token, "/internal/nodes/heartbeat", &body)
+            .await;
         assert_eq!(response.status(), StatusCode::OK);
         read_json(response).await
     };
@@ -1172,32 +1128,12 @@ async fn held_background_job_receives_ordinary_native_disk_growth() {
         AttemptReleased,
     ] {
         let f = Fixture::new().await;
-        let mut node = f.node.clone();
-        node["limits"]["diskMiB"] = (96 * 1024).into();
-        f.service
-            .store
-            .put_node_fixture(node.clone())
-            .await
-            .unwrap();
-        let token = auth::token();
-        f.service
-            .store
-            .set(
-                &format!("node-token:{}", auth::digest(&token)),
-                node["id"].clone(),
-                None,
-            )
-            .await
-            .unwrap();
-        let mut run = f.run();
-        run["status"] = "running".into();
-        run["resources"] = json!({ "cpu": 2, "memoryMiB": 4096, "diskMiB": 32768 });
-        add_conversation_run_fixture(&f.service.store, &mut run).await;
-        let run_id = text(&run, "chatId").to_owned();
-        let attempt = id();
-        placement::reserve(&f.service, &run, &attempt)
-            .await
-            .unwrap();
+        let GrowthReservation {
+            node,
+            token,
+            run_id,
+            attempt,
+        } = f.reserve_disk_growth().await;
         let generation = id();
         let mut checkpoint = json!({
             "nodeId": node["id"], "runnerId": attempt,
@@ -1286,15 +1222,9 @@ async fn held_background_job_receives_ordinary_native_disk_growth() {
                 "requests": [{ "attemptId": attempt, "currentMiB": 32768 }],
             },
         });
-        let request = Request::builder()
-            .method("POST")
-            .uri("/internal/nodes/heartbeat")
-            .header("host", common::HOST)
-            .header("authorization", format!("Bearer {token}"))
-            .header("content-type", "application/json")
-            .body(Body::from(body.to_string()))
-            .unwrap();
-        let response = common::send(&f.router, request).await;
+        let response = f
+            .node_post(&token, "/internal/nodes/heartbeat", &body)
+            .await;
         assert_eq!(response.status(), StatusCode::OK, "{case:?}");
         let reply = read_json(response).await;
         let granted = matches!(case, Waiting | Succeeded | RecentDiskFailure);
@@ -1359,16 +1289,7 @@ async fn native_disk_growth_stops_at_the_task_limit_and_preserves_older_allowanc
             .put_node_fixture(node.clone())
             .await
             .unwrap();
-        let token = auth::token();
-        f.service
-            .store
-            .set(
-                &format!("node-token:{}", auth::digest(&token)),
-                node["id"].clone(),
-                None,
-            )
-            .await
-            .unwrap();
+        let token = f.node_token(&node["id"]).await;
 
         let mut run = f.run();
         run["status"] = "running".into();
@@ -1432,15 +1353,9 @@ async fn native_disk_growth_stops_at_the_task_limit_and_preserves_older_allowanc
                     "requests": [{ "attemptId": attempt, "currentMiB": current_mib }],
                 },
             });
-            let request = Request::builder()
-                .method("POST")
-                .uri("/internal/nodes/heartbeat")
-                .header("host", common::HOST)
-                .header("authorization", format!("Bearer {token}"))
-                .header("content-type", "application/json")
-                .body(Body::from(body.to_string()))
-                .unwrap();
-            let response = common::send(&f.router, request).await;
+            let response = f
+                .node_post(&token, "/internal/nodes/heartbeat", &body)
+                .await;
             assert_eq!(response.status(), StatusCode::OK);
             let reply = read_json(response).await;
             let grant = &reply["diskGrowth"]["grants"][0];
@@ -1496,16 +1411,7 @@ async fn native_growth_counts_only_active_allowances() {
         .put_node_fixture(node.clone())
         .await
         .unwrap();
-    let token = auth::token();
-    f.service
-        .store
-        .set(
-            &format!("node-token:{}", auth::digest(&token)),
-            node["id"].clone(),
-            None,
-        )
-        .await
-        .unwrap();
+    let token = f.node_token(&node["id"]).await;
 
     let mut running = f.run();
     running["status"] = "running".into();
@@ -1638,15 +1544,9 @@ async fn native_growth_counts_only_active_allowances() {
             body["diskGrowth"]["reclaimable"] = footprints.into();
             assert!(body.to_string().len() > 150_000);
         }
-        let request = Request::builder()
-            .method("POST")
-            .uri("/internal/nodes/heartbeat")
-            .header("host", common::HOST)
-            .header("authorization", format!("Bearer {token}"))
-            .header("content-type", "application/json")
-            .body(Body::from(body.to_string()))
-            .unwrap();
-        let response = common::send(&f.router, request).await;
+        let response = f
+            .node_post(&token, "/internal/nodes/heartbeat", &body)
+            .await;
         assert_eq!(response.status(), StatusCode::OK);
         let reply = read_json(response).await;
         assert!(reply["projectCatalogGeneration"].is_u64());
@@ -1696,24 +1596,9 @@ async fn wildcard_node_access_still_requires_trusted_contributors() {
         .unwrap();
     assert!(agent["access"]["nodes"].is_null());
     let mut run = f.run();
-    let trusted = run.clone();
-    let node = f.node.clone();
-    assert!(
-        f.service
-            .store
-            .read(move |db| policy::allows(db, &trusted, &node))
-            .await
-            .unwrap()
-    );
+    assert!(f.allows(&run, &f.node).await);
     run["nativePrincipals"] = json!([TRUSTED, OTHER]);
-    let node = f.node.clone();
-    assert!(
-        !f.service
-            .store
-            .read(move |db| policy::allows(db, &run, &node))
-            .await
-            .unwrap()
-    );
+    assert!(!f.allows(&run, &f.node).await);
 }
 
 #[tokio::test]
@@ -1730,17 +1615,8 @@ async fn native_nodes_admit_six_attempts_only_after_the_configured_budget_is_app
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{configured}");
-    let token = auth::token();
-    f.service
-        .store
-        .set(
-            &format!("node-token:{}", auth::digest(&token)),
-            f.node["id"].clone(),
-            None,
-        )
-        .await
-        .unwrap();
-    let send = |slots| {
+    let token = f.node_token(&f.node["id"]).await;
+    let send = async |slots| {
         let body = json!({
             "runtimeId": "development",
             "capabilities": f.node["capabilities"], "dataRoot": "/private/native-node/data",
@@ -1754,17 +1630,8 @@ async fn native_nodes_admit_six_attempts_only_after_the_configured_budget_is_app
                 "stamp": { "bootId": f.node["id"], "bootMs": slots },
             },
         });
-        common::send(
-            &f.router,
-            Request::builder()
-                .method("POST")
-                .uri("/internal/nodes/heartbeat")
-                .header("host", common::HOST)
-                .header("authorization", format!("Bearer {token}"))
-                .header("content-type", "application/json")
-                .body(Body::from(body.to_string()))
-                .unwrap(),
-        )
+        f.node_post(&token, "/internal/nodes/heartbeat", &body)
+            .await
     };
     assert_eq!(send(1).await.status(), StatusCode::OK);
     let run = f.run();
@@ -1809,16 +1676,7 @@ async fn native_nodes_admit_six_attempts_only_after_the_configured_budget_is_app
 #[tokio::test]
 async fn native_mode_default_protected_failure_is_observable_without_a_saved_request() {
     let f = Fixture::new().await;
-    let token = auth::token();
-    f.service
-        .store
-        .set(
-            &format!("node-token:{}", auth::digest(&token)),
-            f.node["id"].clone(),
-            None,
-        )
-        .await
-        .unwrap();
+    let token = f.node_token(&f.node["id"]).await;
     let capabilities = f.node["capabilities"].clone();
     for state in ["failed", "pending", "applied"] {
         let body = json!({
@@ -1828,15 +1686,9 @@ async fn native_mode_default_protected_failure_is_observable_without_a_saved_req
             "pool": { "capacity": 1 },
             "nativeMode": { "mode": "protected", "generation": null, "status": state },
         });
-        let request = Request::builder()
-            .method("POST")
-            .uri("/internal/nodes/heartbeat")
-            .header("host", common::HOST)
-            .header("authorization", format!("Bearer {token}"))
-            .header("content-type", "application/json")
-            .body(Body::from(body.to_string()))
-            .unwrap();
-        let response = common::send(&f.router, request).await;
+        let response = f
+            .node_post(&token, "/internal/nodes/heartbeat", &body)
+            .await;
         assert_eq!(response.status(), StatusCode::OK);
         let node = f.service.node_boundary(text(&f.node, "id")).await.unwrap();
         assert!(
@@ -1881,16 +1733,7 @@ async fn revoking_a_native_person_stops_lease_renewals_and_workspace_access() {
         }))
         .await
         .unwrap();
-    let token = auth::token();
-    f.service
-        .store
-        .set(
-            &format!("node-token:{}", auth::digest(&token)),
-            f.node["id"].clone(),
-            None,
-        )
-        .await
-        .unwrap();
+    let token = f.node_token(&f.node["id"]).await;
     let heartbeat = json!({
         "runtimeId": "development",
         "capabilities": f.node["capabilities"],
@@ -1901,17 +1744,7 @@ async fn revoking_a_native_person_stops_lease_renewals_and_workspace_access() {
         "budget": { "slots": 1, "limits": f.node["limits"] },
         "pool": { "capacity": 1 },
     });
-    let send = |path: &str, body: Value| {
-        let request = Request::builder()
-            .method("POST")
-            .uri(path)
-            .header("host", common::HOST)
-            .header("authorization", format!("Bearer {token}"))
-            .header("content-type", "application/json")
-            .body(Body::from(body.to_string()))
-            .unwrap();
-        common::send(&f.router, request)
-    };
+    let send = async |path: &str, body: Value| f.node_post(&token, path, &body).await;
     let plans = f.service.config.data_dir.join("runner-plans");
     std::fs::create_dir_all(&plans).unwrap();
     let plan_file = plans.join(format!("{attempt}.json"));
@@ -2005,14 +1838,7 @@ async fn expired_authority_and_removed_members_fail_closed() {
         )
         .await
         .unwrap();
-    let (run, node) = (f.run(), f.node.clone());
-    assert!(
-        !f.service
-            .store
-            .read(move |db| policy::allows(db, &run, &node))
-            .await
-            .unwrap()
-    );
+    assert!(!f.allows(&f.run(), &f.node).await);
     f.service
         .store
         .set(
@@ -2022,42 +1848,17 @@ async fn expired_authority_and_removed_members_fail_closed() {
         )
         .await
         .unwrap();
-    let (run, node) = (f.run(), f.node.clone());
-    assert!(
-        !f.service
-            .store
-            .read(move |db| policy::allows(db, &run, &node))
-            .await
-            .unwrap()
-    );
+    assert!(!f.allows(&f.run(), &f.node).await);
 }
 
 #[tokio::test]
 async fn an_outdated_native_supervisor_is_reported_until_it_is_refreshed() {
     let f = Fixture::new().await;
     let node = text(&f.node, "id").to_owned();
-    let token = auth::token();
-    f.service
-        .store
-        .set(
-            &format!("node-token:{}", auth::digest(&token)),
-            f.node["id"].clone(),
-            None,
-        )
-        .await
-        .unwrap();
-    let release = |body: Value| {
-        common::send(
-            &f.router,
-            Request::builder()
-                .method("POST")
-                .uri("/internal/nodes/native-release")
-                .header("host", common::HOST)
-                .header("authorization", format!("Bearer {token}"))
-                .header("content-type", "application/json")
-                .body(Body::from(body.to_string()))
-                .unwrap(),
-        )
+    let token = f.node_token(&f.node["id"]).await;
+    let release = async |body: Value| {
+        f.node_post(&token, "/internal/nodes/native-release", &body)
+            .await
     };
     let update_error = || async {
         f.service
@@ -2069,20 +1870,13 @@ async fn an_outdated_native_supervisor_is_reported_until_it_is_refreshed() {
             .update_error
     };
 
-    let heartbeat = || {
-        common::send(
-            &f.router,
-            Request::builder()
-                .method("POST")
-                .uri("/internal/nodes/heartbeat")
-                .header("host", common::HOST)
-                .header("authorization", format!("Bearer {token}"))
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    json!({ "runtimeId": "previous-release" }).to_string(),
-                ))
-                .unwrap(),
+    let heartbeat = async || {
+        f.node_post(
+            &token,
+            "/internal/nodes/heartbeat",
+            &json!({ "runtimeId": "previous-release" }),
         )
+        .await
     };
     let recovery = "The native supervisor on this node cannot install this Cairn release. Rerun the installation command shown by the manager. On Linux, then restart cairn-native-node when the node is idle.";
 

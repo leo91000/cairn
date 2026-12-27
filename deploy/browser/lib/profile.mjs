@@ -10,7 +10,6 @@ import {
   mkdir,
   readdir,
   readFile,
-  rm,
   writeFile,
 } from 'node:fs/promises'
 import path from 'node:path'
@@ -355,15 +354,12 @@ export async function pullProfile({
   }
   catch (error) {
     // Release the exclusive lease if chunked download or digest verification fails.
-    if (leaseId) {
-      await releaseProfileLease({
-        leaseId,
-        origin,
-        token,
-        fetchImpl,
-      }).catch(() => {})
-    }
-
+    await releaseProfileLease({
+      leaseId,
+      origin,
+      token,
+      fetchImpl,
+    })
     throw error
   }
 }
@@ -474,8 +470,4 @@ export async function releaseProfileLease({
   }).catch(() => {})
 }
 
-export async function wipeProfileDirectory(userDataDir) {
-  if (!userDataDir)
-    return
-  await rm(userDataDir, { recursive: true, force: true }).catch(() => {})
-}
+export { removeDirectory as wipeProfileDirectory } from './files.mjs'

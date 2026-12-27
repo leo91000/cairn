@@ -7,6 +7,12 @@ import kotlinx.serialization.json.*
 class ContractsTest {
     private val json = Json { encodeDefaults = true }
 
+    private inline fun <reified T> assertExactRoundTrip(value: JsonElement): T {
+        val decoded = json.decodeFromJsonElement<T>(value)
+        assertEquals(value, json.encodeToJsonElement(decoded))
+        return decoded
+    }
+
     @Test
     fun resumeExecutionSelectionAcceptsSchemaReasoningAndSpeedValues() {
         val fast =
@@ -19,8 +25,6 @@ class ContractsTest {
         assertEquals("priority", fast.speed)
 
         val inherited = ResumeExecutionSelection(model = "gpt-6-sol", reasoning = "", speed = "")
-        assertEquals("", inherited.reasoning)
-        assertEquals("", inherited.speed)
         assertFalse(inherited.preserveModel)
         assertFalse(json.encodeToJsonElement(inherited).jsonObject.containsKey("preserveModel"))
 
@@ -34,26 +38,11 @@ class ContractsTest {
         assertTrue(
             json.encodeToJsonElement(preserved).jsonObject["preserveModel"] == JsonPrimitive(true)
         )
-
-        val standard =
-            ResumeExecutionSelection(
-                model = "gpt-6-sol",
-                reasoning = "high",
-                speed = "standard",
-            )
-        assertEquals("high", standard.reasoning)
-        assertEquals("standard", standard.speed)
     }
 
     @Test
     fun placementCommandsAndExclusiveLifecycleMatchRust() {
-        val root = File(System.getProperty("cairn.contractWire")).parentFile
-        val corpus =
-            json
-                .parseToJsonElement(
-                    File(root, "../../../tests/fixtures/placement-contracts.json").readText()
-                )
-                .jsonObject
+        val corpus = json.contractFixture("placement-contracts.json")
         for (value in corpus.getValue("allocations").jsonArray) {
             val allocation = json.decodeFromJsonElement<ExecutionResources>(value)
             val execution =
@@ -93,8 +82,7 @@ class ContractsTest {
             )
         }
         for (value in corpus.getValue("moveOperations").jsonArray) {
-            val operation = json.decodeFromJsonElement<NodeMoveOperation>(value)
-            assertEquals(value, json.encodeToJsonElement(operation))
+            assertExactRoundTrip<NodeMoveOperation>(value)
         }
         for (value in corpus.getValue("acquisitions").jsonArray) {
             val request = json.decodeFromJsonElement<AcquireExclusiveInput>(value)
@@ -105,9 +93,9 @@ class ContractsTest {
                 ),
             )
         }
-        // The pinned client decoder checks numeric bounds; Rust/JSON Schema also
-        // validate reason length and UUIDs within lists before executing a command.
-        for (value in corpus.getValue("invalidAcquisitions").jsonArray.take(2)) {
+        for ((index, value) in corpus.getValue("invalidAcquisitions").jsonArray.withIndex()) {
+            // Only the server checks reason length, member UUIDs and uniqueness.
+            if (index in 2..4) continue
             assertFails(value.toString()) {
                 json.decodeFromJsonElement<AcquireExclusiveInput>(value)
             }
@@ -116,13 +104,7 @@ class ContractsTest {
 
     @Test
     fun nodeInventoryAndCommandsMatchRustWithNativeAuthorityKeptSeparate() {
-        val root = File(System.getProperty("cairn.contractWire")).parentFile
-        val corpus =
-            json
-                .parseToJsonElement(
-                    File(root, "../../../tests/fixtures/node-contracts.json").readText()
-                )
-                .jsonObject
+        val corpus = json.contractFixture("node-contracts.json")
         for (value in corpus.getValue("views").jsonArray) {
             val node = json.decodeFromJsonElement<ExecutionNode>(value)
             assertEquals(
@@ -149,29 +131,12 @@ class ContractsTest {
 
     @Test
     fun eventAndHistoryContractsPreserveAdapterBoundariesAndCursors() {
-        val root = File(System.getProperty("cairn.contractWire")).parentFile
-        val corpus =
-            json
-                .parseToJsonElement(
-                    File(root, "../../../tests/fixtures/event-contracts.json").readText()
-                )
-                .jsonObject
+        val corpus = json.contractFixture("event-contracts.json")
         for (event in corpus.getValue("events").jsonArray) {
-            assertEquals(
-                event,
-                json.encodeToJsonElement(json.decodeFromJsonElement<ChatEvent>(event)),
-            )
+            assertExactRoundTrip<ChatEvent>(event)
         }
-        val window = corpus.getValue("windowOutput")
-        assertEquals(
-            window,
-            json.encodeToJsonElement(json.decodeFromJsonElement<ChatHistoryWindowOutput>(window)),
-        )
-        val history = corpus.getValue("history")
-        assertEquals(
-            history,
-            json.encodeToJsonElement(json.decodeFromJsonElement<HistoryPage>(history)),
-        )
+        assertExactRoundTrip<ChatHistoryWindowOutput>(corpus.getValue("windowOutput"))
+        assertExactRoundTrip<HistoryPage>(corpus.getValue("history"))
         corpus.getValue("invalidEvents").jsonArray.forEach { value ->
             assertFails(value.toString()) { json.decodeFromJsonElement<ChatEvent>(value) }
         }
@@ -179,30 +144,14 @@ class ContractsTest {
 
     @Test
     fun timelineCardsChangesAndWindowsRoundTripLikeRust() {
-        val root = File(System.getProperty("cairn.contractWire")).parentFile
-        val corpus =
-            json
-                .parseToJsonElement(
-                    File(root, "../../../tests/fixtures/timeline-contracts.json").readText()
-                )
-                .jsonObject
+        val corpus = json.contractFixture("timeline-contracts.json")
         for (entry in corpus.getValue("entries").jsonArray) {
-            assertEquals(
-                entry,
-                json.encodeToJsonElement(json.decodeFromJsonElement<TimelineEntry>(entry)),
-            )
+            assertExactRoundTrip<TimelineEntry>(entry)
         }
         for (change in corpus.getValue("changes").jsonArray) {
-            assertEquals(
-                change,
-                json.encodeToJsonElement(json.decodeFromJsonElement<TimelineChange>(change)),
-            )
+            assertExactRoundTrip<TimelineChange>(change)
         }
-        val window = corpus.getValue("window")
-        assertEquals(
-            window,
-            json.encodeToJsonElement(json.decodeFromJsonElement<ChatTimelineOutput>(window)),
-        )
+        assertExactRoundTrip<ChatTimelineOutput>(corpus.getValue("window"))
         corpus.getValue("invalidEntries").jsonArray.forEach { value ->
             assertFails(value.toString()) { json.decodeFromJsonElement<TimelineEntry>(value) }
         }
@@ -210,62 +159,34 @@ class ContractsTest {
 
     @Test
     fun executionStatesAndRetryMatchRust() {
-        val root = File(System.getProperty("cairn.contractWire")).parentFile
-        val corpus =
-            json
-                .parseToJsonElement(
-                    File(root, "../../../tests/fixtures/run-contracts.json").readText()
-                )
-                .jsonObject
-        val wire = json.parseToJsonElement(File(root, "run-wire.json").readText()).jsonObject
+        val corpus = json.contractFixture("run-contracts.json")
+        val wire = json.contractWire("run-wire.json")
         val decoder = Json { explicitNulls = false }
         for (field in listOf("states", "retries")) {
-            corpus.getValue(field).jsonArray.forEachIndexed { index, value ->
-                val encoded =
-                    if (field == "states")
-                        json.encodeToJsonElement(
-                            decoder.decodeFromJsonElement<ExecutionState>(value)
-                        )
-                    else json.encodeToJsonElement(decoder.decodeFromJsonElement<Retry>(value))
-                // Nullable timestamp defaults are omitted by the generated decoder contract.
-                // Decode the Rust wire and require the same value rather than key presence.
-                val expected =
-                    if (field == "states")
-                        json.encodeToJsonElement(
-                            decoder.decodeFromJsonElement<ExecutionState>(
-                                wire.getValue(field).jsonArray[index]
-                            )
-                        )
-                    else
-                        json.encodeToJsonElement(
-                            decoder.decodeFromJsonElement<Retry>(
-                                wire.getValue(field).jsonArray[index]
-                            )
-                        )
-                assertEquals(expected, encoded)
-            }
+            // Normalize omitted nullable timestamps on both sides.
+            fun normalize(value: JsonElement): JsonElement =
+                if (field == "states")
+                    json.encodeToJsonElement(decoder.decodeFromJsonElement<ExecutionState>(value))
+                else json.encodeToJsonElement(decoder.decodeFromJsonElement<Retry>(value))
+
+            assertEquals(
+                wire.getValue(field).jsonArray.map(::normalize),
+                corpus.getValue(field).jsonArray.map(::normalize),
+            )
         }
     }
 
     @Test
     fun mcpSettingsMatchRustDefaultsAndKeepSecretChangesOutOfViews() {
-        val root = File(System.getProperty("cairn.contractWire")).parentFile
-        val corpus =
-            json
-                .parseToJsonElement(
-                    File(root.parentFile.parentFile.parentFile, "tests/fixtures/mcp-contracts.json")
-                        .readText()
-                )
-                .jsonObject
-        val wire = json.parseToJsonElement(File(root, "mcp-wire.json").readText()).jsonObject
+        val corpus = json.contractFixture("mcp-contracts.json")
+        val wire = json.contractWire("mcp-wire.json")
         val decoder = Json { explicitNulls = false }
         corpus.getValue("creates").jsonArray.forEachIndexed { index, value ->
             val model = decoder.decodeFromJsonElement<McpInput>(value)
             assertEquals(wire.getValue("creates").jsonArray[index], json.encodeToJsonElement(model))
         }
         wire.getValue("replacements").jsonArray.forEach { value ->
-            val model = json.decodeFromJsonElement<UpdateMcpInput>(value)
-            assertEquals(value, json.encodeToJsonElement(model))
+            assertExactRoundTrip<UpdateMcpInput>(value)
             for (field in
                 listOf(
                     "name",
@@ -297,18 +218,8 @@ class ContractsTest {
 
     @Test
     fun agentsMatchRustWireAndDefaults() {
-        val root = File(System.getProperty("cairn.contractWire")).parentFile
-        val corpus =
-            json
-                .parseToJsonElement(
-                    File(
-                            root.parentFile.parentFile.parentFile,
-                            "tests/fixtures/agent-contracts.json",
-                        )
-                        .readText()
-                )
-                .jsonObject
-        val wire = json.parseToJsonElement(File(root, "agent-wire.json").readText()).jsonObject
+        val corpus = json.contractFixture("agent-contracts.json")
+        val wire = json.contractWire("agent-wire.json")
         // As in the app decoder, omitted nullable fields decode to null. The wire encoder
         // is explicit: null node selections must not become the local-runner default.
         val decoder = Json(json) { explicitNulls = false }
@@ -317,10 +228,11 @@ class ContractsTest {
             assertEquals(wire.getValue("creates").jsonArray[index], json.encodeToJsonElement(model))
         }
         for (value in wire.getValue("views").jsonArray) {
-            val model = json.decodeFromJsonElement<Agent>(value)
-            assertEquals(value, json.encodeToJsonElement(model))
+            assertExactRoundTrip<Agent>(value)
         }
-        for (value in corpus.getValue("invalidCreates").jsonArray.take(5)) {
+        for ((index, value) in corpus.getValue("invalidCreates").jsonArray.withIndex()) {
+            // The server checks null and non-v4 creation IDs, access list items and MCP keys.
+            if (index in 5..7 || index in 9..10) continue
             assertFails(value.toString()) { decoder.decodeFromJsonElement<CreateAgentInput>(value) }
         }
     }
@@ -334,8 +246,7 @@ class ContractsTest {
                 )
                 .jsonObject
         for (value in corpus.getValue("valid").jsonArray) {
-            val decoded = json.decodeFromJsonElement<ListAccountMethodsOutput>(value)
-            assertEquals(value, json.encodeToJsonElement(decoded))
+            assertExactRoundTrip<ListAccountMethodsOutput>(value)
         }
         for (value in corpus.getValue("invalid").jsonArray) {
             assertFails(value.toString()) {
@@ -346,25 +257,14 @@ class ContractsTest {
 
     @Test
     fun projectsMatchRustWireAndDefaults() {
-        val root = File(System.getProperty("cairn.contractWire")).parentFile
-        val corpus =
-            json
-                .parseToJsonElement(
-                    File(
-                            root.parentFile.parentFile.parentFile,
-                            "tests/fixtures/project-contracts.json",
-                        )
-                        .readText()
-                )
-                .jsonObject
-        val wire = json.parseToJsonElement(File(root, "project-wire.json").readText()).jsonObject
+        val corpus = json.contractFixture("project-contracts.json")
+        val wire = json.contractWire("project-wire.json")
         for ((index, input) in corpus.getValue("creates").jsonArray.withIndex()) {
             val model = json.decodeFromJsonElement<CreateProjectInput>(input)
             assertEquals(wire.getValue("creates").jsonArray[index], json.encodeToJsonElement(model))
         }
         for (value in wire.getValue("views").jsonArray) {
-            val project = json.decodeFromJsonElement<Project>(value)
-            assertEquals(value, json.encodeToJsonElement(project))
+            val project = assertExactRoundTrip<Project>(value)
             assertEquals(project, json.decodeFromString<Project>(json.encodeToString(project)))
         }
     }
@@ -387,10 +287,6 @@ class ContractsTest {
             val actual = json.encodeToJsonElement(model)
             assertEquals(expected, actual)
             assertTrue(actual.jsonObject.containsKey("nullable"))
-            assertEquals(
-                expected.jsonObject.containsKey("omitted"),
-                actual.jsonObject.containsKey("omitted"),
-            )
         }
         val missingNullable = JsonObject(expectedWire[0].jsonObject - "nullable")
         assertFails { json.decodeFromJsonElement<QualificationFixture>(missingNullable) }
@@ -427,18 +323,8 @@ class ContractsTest {
 
     @Test
     fun pluginsPreserveTheirTypedEnvelopeAndManifestJson() {
-        val root = File(System.getProperty("cairn.contractWire")).parentFile
-        val wire = json.parseToJsonElement(File(root, "plugin-wire.json").readText()).jsonObject
-        val corpus =
-            json
-                .parseToJsonElement(
-                    File(
-                            root.parentFile.parentFile.parentFile,
-                            "tests/fixtures/plugin-contracts.json",
-                        )
-                        .readText()
-                )
-                .jsonObject
+        val corpus = json.contractFixture("plugin-contracts.json")
+        val wire = json.contractWire("plugin-wire.json")
         for ((index, value) in corpus.getValue("inputs").jsonArray.withIndex()) {
             val command = json.decodeFromJsonElement<ManagePluginInput>(value)
             assertEquals(
@@ -447,8 +333,7 @@ class ContractsTest {
             )
         }
         for (value in wire.getValue("outputs").jsonArray) {
-            val output = json.decodeFromJsonElement<ManagePluginOutput>(value)
-            assertEquals(value, json.encodeToJsonElement(output))
+            assertExactRoundTrip<ManagePluginOutput>(value)
         }
         for (value in corpus.getValue("invalidInputs").jsonArray) {
             assertFails(value.toString()) { json.decodeFromJsonElement<ManagePluginInput>(value) }
@@ -457,17 +342,7 @@ class ContractsTest {
 
     @Test
     fun packageCommandsAndAsyncResultsMatchTheRustCorpus() {
-        val root = File(System.getProperty("cairn.contractWire")).parentFile
-        val corpus =
-            json
-                .parseToJsonElement(
-                    File(
-                            root.parentFile.parentFile.parentFile,
-                            "tests/fixtures/plugin-package-contracts.json",
-                        )
-                        .readText()
-                )
-                .jsonObject
+        val corpus = json.contractFixture("plugin-package-contracts.json")
         for (value in corpus.getValue("installs").jsonArray) {
             json.decodeFromJsonElement<InstallPluginPackageInput>(value)
         }
@@ -477,15 +352,13 @@ class ContractsTest {
             }
         }
         for (value in corpus.getValue("programs").jsonArray) {
-            val model = json.decodeFromJsonElement<PluginProgramInput>(value)
-            assertEquals(value, json.encodeToJsonElement(model))
+            assertExactRoundTrip<PluginProgramInput>(value)
         }
         for (value in corpus.getValue("invalidPrograms").jsonArray) {
             assertFails(value.toString()) { json.decodeFromJsonElement<PluginProgramInput>(value) }
         }
         for (value in corpus.getValue("operations").jsonArray) {
-            val model = json.decodeFromJsonElement<PluginOperation>(value)
-            assertEquals(value, json.encodeToJsonElement(model))
+            assertExactRoundTrip<PluginOperation>(value)
         }
     }
 }

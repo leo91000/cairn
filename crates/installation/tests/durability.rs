@@ -2,13 +2,14 @@ use crate::common::run_fixture::DbRunFixture;
 use cairn_contracts::EventKind;
 use common::AgentFixture;
 use common::ChatRunFixture;
+use common::McpFixture;
 use common::ProjectFixture;
 
 use crate::common;
 
 use cairn_installation::plugins::run_credentials::RunCredentials;
 use cairn_installation::{
-    config::{Config, MAIN_AGENT_ID, id, now},
+    config::{MAIN_AGENT_ID, id, now},
     error::{Error, Result},
     execution,
     run_status::RunStatus,
@@ -22,10 +23,6 @@ use std::collections::HashSet;
 use tempfile::TempDir;
 
 const COMPLETE: &str = "The requested work is complete.";
-
-fn config(root: &TempDir) -> Config {
-    common::config(root.path())
-}
 
 /// A finished chat run of case `index`, whose summary may be missing from its events.
 fn summarized_run(index: usize, run: &str) -> Value {
@@ -52,7 +49,7 @@ fn summarized_run(index: usize, run: &str) -> Value {
 #[tokio::test]
 async fn restart_restores_missing_chat_summaries_once_without_repeating_existing_answers() {
     let root = TempDir::new().unwrap();
-    let config = config(&root);
+    let config = common::config(root.path());
     let service = Service::new(config.clone()).await.unwrap();
     let ids = [id(), id(), id(), id(), id(), id(), id()];
     let fixtures = ids.clone();
@@ -108,7 +105,7 @@ async fn restart_restores_missing_chat_summaries_once_without_repeating_existing
 #[tokio::test]
 async fn restart_checks_the_whole_latest_turn_when_the_last_item_is_not_the_answer() {
     let root = TempDir::new().unwrap();
-    let config = config(&root);
+    let config = common::config(root.path());
     let service = Service::new(config.clone()).await.unwrap();
     let ids = [id(), id(), id()];
     let fixtures = ids.clone();
@@ -251,11 +248,23 @@ fn weekly_schedules_dst_leap_days_and_day_union_have_explicit_calendar_results()
 #[tokio::test]
 async fn restricted_agents_cannot_escalate_projects_skills_or_the_main_policy() {
     let root = TempDir::new().unwrap();
-    let config = config(&root);
+    let config = common::config(root.path());
     tokio::fs::create_dir(&config.home).await.unwrap();
     let s = Service::new(config).await.unwrap();
+    let allowed_path = tempfile::tempdir_in(root.path()).unwrap();
+    let foreign_path = tempfile::tempdir_in(root.path()).unwrap();
     let project = s
-        .project_fixture(json!({ "name": "Allowed", "path": root.path() }), None)
+        .project_fixture(
+            json!({ "name": "Allowed", "path": allowed_path.path() }),
+            None,
+        )
+        .await
+        .unwrap();
+    let foreign = s
+        .project_fixture(
+            json!({ "name": "Foreign", "path": foreign_path.path() }),
+            None,
+        )
         .await
         .unwrap();
     let restricted = json!({
@@ -271,11 +280,10 @@ async fn restricted_agents_cannot_escalate_projects_skills_or_the_main_policy() 
     assert!(service::isolated(&agent));
     let main = json!({ "name": "Main", "access": { "projects": [] } });
     assert!(s.agent_fixture(main, Some(MAIN_AGENT_ID)).await.is_err());
-    let foreign = json!({
-        "agentId": agent["id"],
-        "projectId": id(),
-    });
-    assert!(s.chat_create(foreign).await.is_err());
+    let chat = |project: &Value| json!({ "agentId": agent["id"], "projectId": project["id"] });
+    let allowed = s.chat_create(chat(&project)).await.unwrap();
+    assert_eq!(allowed["projectId"], project["id"]);
+    assert_eq!(s.chat_create(chat(&foreign)).await.unwrap_err().status, 400);
     let (_chat, run) = s
         .chat_run_fixture(agent["id"].as_str().unwrap(), None, "inspect")
         .await
@@ -464,28 +472,39 @@ async fn binary_vault_records_preserve_bytes_and_reject_wrong_scope_or_damage() 
     }
 }
 
-#[test]
-fn schemas_apply_defaults_but_reject_ambiguous_questions_and_bad_mcp() {
-    assert!(
-        parse(
-            "questions",
-            json!([{ "id": "q", "title": "One" }, { "id": "q", "title": "Two" }])
-        )
-        .is_err()
-    );
-    assert!(
-        parse(
-            "mcp",
-            json!({ "name": "Bad", "transport": "http", "url": "https://secret@example.com/mcp" })
-        )
-        .is_err()
-    );
+#[tokio::test]
+async fn schemas_apply_defaults_but_reject_ambiguous_questions_and_bad_mcp() {
+    let search = parse("mcp:search", json!({})).unwrap();
+    assert_eq!(search["detail"], "summary");
+    assert_eq!(search["limit"], 10);
+
+    let mut fields: Vec<cairn_contracts::QuestionField> = serde_json::from_value(json!([
+        { "id": "q", "title": "One" },
+        { "id": "other", "title": "Two" },
+    ]))
+    .unwrap();
+    assert_eq!(fields[0].mode, "single");
+    cairn_contracts::validate_question_fields(&fields).unwrap();
+    fields[1].id = "q".into();
+    assert!(cairn_contracts::validate_question_fields(&fields).is_err());
+
+    let root = TempDir::new().unwrap();
+    let s = Service::new(common::config(root.path())).await.unwrap();
+    let server = |url: &str| json!({ "name": "Example", "transport": "http", "url": url });
+    let error = s
+        .mcp_fixture(server("https://secret@example.com/mcp"), None)
+        .await
+        .unwrap_err();
+    assert_eq!(error.status, 400);
+    s.mcp_fixture(server("https://example.com/mcp"), None)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
 async fn concurrent_messages_and_answers_are_idempotent_and_survive_restart() {
     let root = TempDir::new().unwrap();
-    let config = config(&root);
+    let config = common::config(root.path());
     let service = Service::new(config.clone()).await.unwrap();
     let chat = service
         .chat_create(json!({ "agentId": MAIN_AGENT_ID }))

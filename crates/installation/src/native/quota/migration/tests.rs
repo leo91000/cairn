@@ -61,18 +61,7 @@ fn base_initialization_pin_must_settle_even_before_allocating_a_workload() {
 use std::{collections::BTreeMap, io::Write};
 
 fn ownership(control: &Path, workload: &Path, project: u32) -> Ownership {
-    let control_file = open(control).unwrap();
-    let workload_file = open(workload).unwrap();
-    Ownership {
-        project,
-        filesystem: pool_identity(&workload_file).unwrap(),
-        control_device: control_file.metadata().unwrap().dev(),
-        control_inode: control_file.metadata().unwrap().ino(),
-        control_filesystem: super::super::filesystem_identity(&control_file).unwrap(),
-        workload_device: workload_file.metadata().unwrap().dev(),
-        workload_inode: workload_file.metadata().unwrap().ino(),
-        migrated_limits: None,
-    }
+    Ownership::bind(control, &open(workload).unwrap(), project).unwrap()
 }
 
 /// Simulates the mount switch with directory renames on one filesystem: the
@@ -106,8 +95,15 @@ async fn records_switch_only_onto_the_verified_copy_and_roll_back() {
     .await
     .unwrap();
 
-    // The copy is not mounted at the pool path yet: nothing is replaced.
-    assert!(switch(&state, &work).await.is_err());
+    let error = switch(&state, &work).await.unwrap_err();
+    assert!(error.message.contains("inventory is missing"));
+    assert_eq!(std::fs::read(control.join(OWNER)).unwrap(), original);
+
+    // With a valid inventory, the original mount still fails identity validation.
+    let sealed = ExpectedRecords::from([(run.clone(), vec![OWNER.to_owned()])]);
+    seal_records(&work, &sealed).await.unwrap();
+    let error = switch(&state, &work).await.unwrap_err();
+    assert!(error.message.contains("not the verified copy"));
     assert_eq!(std::fs::read(control.join(OWNER)).unwrap(), original);
 
     let original_pool = root.path().join("original");
@@ -121,8 +117,7 @@ async fn records_switch_only_onto_the_verified_copy_and_roll_back() {
         "missing sealed receipts must refuse cutover"
     );
     assert_eq!(std::fs::read(control.join(OWNER)).unwrap(), original);
-    let expected = ExpectedRecords::from([(run.clone(), vec![OWNER.to_owned()])]);
-    seal_records(&work, &expected).await.unwrap();
+    seal_records(&work, &sealed).await.unwrap();
     assert_eq!(switch(&state, &work).await.unwrap()["switchedRecords"], 1);
     assert_eq!(switch(&state, &work).await.unwrap()["switchedRecords"], 0);
     assert_eq!(std::fs::read(control.join(OWNER)).unwrap(), migrated);

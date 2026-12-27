@@ -1,13 +1,3 @@
-.device-flow p {
-  color: light-dark(#76739b, var(--dark-muted));
-  font-size: 12px;
-  margin: 12px 0;
-}
-
-.device-flow .button {
-  margin-right: 10px;
-}
-
 /* Fields inside a settings card, whichever page or window shows it. */
 .settings-card label {
   font-size: 13px;

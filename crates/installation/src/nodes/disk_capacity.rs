@@ -1345,25 +1345,7 @@ pub(super) fn save_observation(
             "staging": sample.staging.take(),
         }),
     )?;
-    sample.deduplicated_bytes = None;
-    sample.reclaimable.clear();
-    sample.observed_free_bytes = None;
-    sample.retained_quota.clear();
-    sample.measuring_reclaimable = false;
-    sample.can_measure_reclaimable = false;
-    sample.reflink_pool = false;
-    sample.reflink_pool_verified = false;
-    sample.exclusive_pool_usage = None;
     sample.retained_inventory_busy = false;
-    sample.preparation_bytes.clear();
-    sample.staging_attempts.clear();
-    sample.control_staging_attempts.clear();
-    sample.pool_staging_bytes = 0;
-    sample.other_preparation_bytes = 0;
-    sample.prepared_work_attempts.clear();
-    sample.staging = None;
-    sample.independent_storage_generation = None;
-    sample.allowance_release_ack = None;
     node["diskCapacity"] = serde_json::to_value(sample)?;
     Ok(())
 }
@@ -1482,6 +1464,16 @@ impl AdmissionCapacity<'_> {
     }
 }
 
+fn retain_common_bytes(baseline: &mut HashMap<String, u64>, current: &HashMap<String, u64>) {
+    baseline.retain(|key, bytes| {
+        let Some(&latest) = current.get(key) else {
+            return false;
+        };
+        *bytes = (*bytes).min(latest);
+        true
+    });
+}
+
 pub(super) fn admission_capacity<'a>(
     db: &Db<'_>,
     node: &'a Value,
@@ -1549,28 +1541,13 @@ pub(super) fn admission_capacity<'a>(
 
     baseline.free_bytes = baseline.free_bytes.min(current.free_bytes);
     baseline.used_bytes = baseline.used_bytes.max(current.used_bytes);
-    baseline.owned_bytes.retain(|attempt, owned| {
-        current.owned_bytes.get(attempt).is_some_and(|current| {
-            *owned = (*owned).min(*current);
-            true
-        })
-    });
-    baseline.retained_bytes.retain(|run, retained| {
-        current.retained_bytes.get(run).is_some_and(|current| {
-            *retained = (*retained).min(*current);
-            true
-        })
-    });
+    retain_common_bytes(&mut baseline.owned_bytes, &current.owned_bytes);
+    retain_common_bytes(&mut baseline.retained_bytes, &current.retained_bytes);
     old.retain_larger_staging_commitments(&details);
-    old.control_staging_attempts.retain(|attempt, bytes| {
-        details
-            .control_staging_attempts
-            .get(attempt)
-            .is_some_and(|current| {
-                *bytes = (*bytes).min(*current);
-                true
-            })
-    });
+    retain_common_bytes(
+        &mut old.control_staging_attempts,
+        &details.control_staging_attempts,
+    );
     old.reconcile_pending_staging(db, id)?;
     for (attempt, committed) in details.preparation_bytes {
         let previous = old.preparation_bytes.entry(attempt).or_default();
@@ -1844,22 +1821,6 @@ fn shortfall(
             .saturating_sub(limit),
         physical: physical.saturating_sub(free_bytes),
     }
-}
-
-/// A stopped conversation can reuse its exclusively owned, currently measured
-/// backing. Credit shares the same total-usage cap as active promises.
-#[cfg(test)]
-fn admission_fits(
-    node: &Value,
-    attempts: &[super::attempts::Attempt],
-    run: &str,
-    allowance: u64,
-    reuse: bool,
-    model: Model,
-) -> bool {
-    observation(node).is_some_and(|sample| {
-        admission_shortfall(node, attempts, &sample, run, allowance, reuse, model) == 0
-    })
 }
 
 pub(super) fn admission_shortfall(
@@ -2171,9 +2132,18 @@ fn persist_grant(
 }
 
 #[cfg(test)]
+pub(super) async fn test_transaction(
+    test: impl FnOnce(&mut Db<'_>) -> Result<()> + Send + 'static,
+) {
+    let directory = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(directory.path()).unwrap();
+    store.transaction(test).await.unwrap();
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::common::run_fixture::DbRunFixture;
+    use crate::{common::run_fixture::DbRunFixture, nodes::attempts::Attempt};
 
     #[test]
     fn titan_resume_bounds_xfs_inode_growth_by_the_live_and_incoming_grants() {
@@ -2262,373 +2232,345 @@ mod tests {
 
     #[tokio::test]
     async fn background_measurement_hints_yield_to_admission_and_survive_it() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = crate::store::Store::open(directory.path()).unwrap();
-        store
-            .transaction(|db| {
-                let node = "node";
-                db.add_run_fixture(
-                    &json!({ "id": "queued", "taskId": crate::config::id(), "status": "queued" }),
-                )?;
-                request_headroom_measurement(db, node, &["background".into()])?;
-                assert_eq!(
-                    growth_reply_without_grants(db, node)?["reclaimableMeasurementRuns"],
-                    json!(["background"])
-                );
-                assert!(wait_for_measurement(
-                    db,
-                    node,
-                    "queued",
-                    false,
-                    &["admission"],
-                    1
-                )?);
-                assert_eq!(
-                    growth_reply_without_grants(db, node)?["reclaimableMeasurementRuns"],
-                    json!(["admission"])
-                );
-                db.remove(PRESSURE_MEASUREMENTS, &measurement_key(node))?;
-                assert_eq!(
-                    growth_reply_without_grants(db, node)?["reclaimableMeasurementRuns"],
-                    json!(["background"])
-                );
-                Ok(())
-            })
-            .await
-            .unwrap();
+        test_transaction(|db| {
+            let node = "node";
+            db.add_run_fixture(
+                &json!({ "id": "queued", "taskId": crate::config::id(), "status": "queued" }),
+            )?;
+            request_headroom_measurement(db, node, &["background".into()])?;
+            assert_eq!(
+                growth_reply_without_grants(db, node)?["reclaimableMeasurementRuns"],
+                json!(["background"])
+            );
+            assert!(wait_for_measurement(
+                db,
+                node,
+                "queued",
+                false,
+                &["admission"],
+                1
+            )?);
+            assert_eq!(
+                growth_reply_without_grants(db, node)?["reclaimableMeasurementRuns"],
+                json!(["admission"])
+            );
+            db.remove(PRESSURE_MEASUREMENTS, &measurement_key(node))?;
+            assert_eq!(
+                growth_reply_without_grants(db, node)?["reclaimableMeasurementRuns"],
+                json!(["background"])
+            );
+            Ok(())
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn active_resume_renews_its_scan_without_starving_background_work_after_expiry() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = crate::store::Store::open(directory.path()).unwrap();
-        store
-            .transaction(|db| {
-                let node = "node";
-                db.add_run_fixture(&json!({
-                    "id": "queued", "taskId": crate::config::id(), "status": "queued",
-                }))?;
-                wait_for_measurement(db, node, "queued", true, &["queued"], 1)?;
-                let key = measurement_key(node);
-                let mut record = db.get(PRESSURE_MEASUREMENTS, &key)?.unwrap();
-                record["requests"]["resume:queued"]["refreshedAt"] =
-                    (now() - MEASUREMENT_WAIT_MS / 2 + 1000).into();
-                db.put(PRESSURE_MEASUREMENTS, &record)?;
-                request_headroom_measurement(db, node, &["oldest".into()])?;
-                assert_eq!(
-                    growth_reply_without_grants(db, node)?["reclaimableMeasurementRuns"],
-                    json!(["queued"])
-                );
-                let refreshed_at = now();
-                wait_for_measurement(db, node, "queued", true, &["queued"], 1)?;
-                let mut record = db.get(PRESSURE_MEASUREMENTS, &key)?.unwrap();
-                let timestamp = &mut record["requests"]["resume:queued"]["refreshedAt"];
-                assert!(timestamp.as_i64().unwrap() >= refreshed_at);
-                *timestamp = (now() - MEASUREMENT_WAIT_MS).into();
-                db.put(PRESSURE_MEASUREMENTS, &record)?;
-                assert_eq!(
-                    growth_reply_without_grants(db, node)?["reclaimableMeasurementRuns"],
-                    json!(["oldest"])
-                );
-                Ok(())
-            })
-            .await
-            .unwrap();
+        test_transaction(|db| {
+            let node = "node";
+            db.add_run_fixture(&json!({
+                "id": "queued", "taskId": crate::config::id(), "status": "queued",
+            }))?;
+            wait_for_measurement(db, node, "queued", true, &["queued"], 1)?;
+            let key = measurement_key(node);
+            let mut record = db.get(PRESSURE_MEASUREMENTS, &key)?.unwrap();
+            record["requests"]["resume:queued"]["refreshedAt"] =
+                (now() - MEASUREMENT_WAIT_MS / 2 + 1000).into();
+            db.put(PRESSURE_MEASUREMENTS, &record)?;
+            request_headroom_measurement(db, node, &["oldest".into()])?;
+            assert_eq!(
+                growth_reply_without_grants(db, node)?["reclaimableMeasurementRuns"],
+                json!(["queued"])
+            );
+            let refreshed_at = now();
+            wait_for_measurement(db, node, "queued", true, &["queued"], 1)?;
+            let mut record = db.get(PRESSURE_MEASUREMENTS, &key)?.unwrap();
+            let timestamp = &mut record["requests"]["resume:queued"]["refreshedAt"];
+            assert!(timestamp.as_i64().unwrap() >= refreshed_at);
+            *timestamp = (now() - MEASUREMENT_WAIT_MS).into();
+            db.put(PRESSURE_MEASUREMENTS, &record)?;
+            assert_eq!(
+                growth_reply_without_grants(db, node)?["reclaimableMeasurementRuns"],
+                json!(["oldest"])
+            );
+            Ok(())
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn measurement_deadlines_follow_admissions_and_hints_follow_nodes() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = crate::store::Store::open(directory.path()).unwrap();
-        store
-            .transaction(|db| {
-                use crate::{run_status::RunStatus, runs::RunChanges};
-                let node = "node";
-                let key = measurement_key(node);
-                let fixture =
-                    |id| json!({"id": id, "taskId": crate::config::id(), "status": "queued"});
-                for run in ["first", "second", "later", "same", "upgrade"] {
-                    db.add_run_fixture(&fixture(run))?;
+        test_transaction(|db| {
+            use crate::{run_status::RunStatus, runs::RunChanges};
+            let node = "node";
+            let key = measurement_key(node);
+            let fixture = |id| json!({"id": id, "taskId": crate::config::id(), "status": "queued"});
+            for run in ["first", "second", "later", "same", "upgrade"] {
+                db.add_run_fixture(&fixture(run))?;
+            }
+            let expire_deadline = |run: &str| -> Result<()> {
+                let mut admission = db.run(run)?.unwrap()[MEASUREMENT_ADMISSION].clone();
+                admission["waitUntil"] = 0.into();
+                db.update_run_boundary(run, &json!({ (MEASUREMENT_ADMISSION): admission }))
+            };
+            assert!(wait_for_measurement(
+                db,
+                node,
+                "first",
+                false,
+                &["oldest", "shared"],
+                2
+            )?);
+            let mut record = db.get(PRESSURE_MEASUREMENTS, &key)?.unwrap();
+            expire_deadline("first")?;
+            record["requests"]["first"]["refreshedAt"] = (now() - MEASUREMENT_WAIT_MS).into();
+            db.put(PRESSURE_MEASUREMENTS, &record)?;
+            assert_eq!(
+                growth_reply_without_grants(db, node)?["measureReclaimable"],
+                false
+            );
+            let mut controller = json!({"id": node, "capabilities": {"backend": "native"}});
+            let mut sample = json!({
+                "capturedAt": now(), "usedBytes": 64, "freeBytes": 16,
+                "ownedBytes": {}, "requests": [], "stamp": {"bootId": "fixture", "bootMs": 1},
+                "retainedBytes": {"oldest": 32, "shared": 32},
+                "reclaimable": {
+                    "oldest": {"bytes": 16, "attemptId": "old"},
+                    "shared": {"bytes": 16, "attemptId": "new"}
                 }
-                let expire_deadline = |run: &str| -> Result<()> {
-                    let mut admission = db.run(run)?.unwrap()[MEASUREMENT_ADMISSION].clone();
-                    admission["waitUntil"] = 0.into();
-                    db.update_run_boundary(run, &json!({ (MEASUREMENT_ADMISSION): admission }))
-                };
-                assert!(wait_for_measurement(
-                    db,
-                    node,
-                    "first",
-                    false,
-                    &["oldest", "shared"],
-                    2
-                )?);
-                let mut record = db.get(PRESSURE_MEASUREMENTS, &key)?.unwrap();
-                expire_deadline("first")?;
-                record["requests"]["first"]["refreshedAt"] = (now() - MEASUREMENT_WAIT_MS).into();
-                db.put(PRESSURE_MEASUREMENTS, &record)?;
-                assert_eq!(
-                    growth_reply_without_grants(db, node)?["measureReclaimable"],
-                    false
-                );
-                let mut controller = json!({"id": node, "capabilities": {"backend": "native"}});
-                let mut sample = json!({
-                    "capturedAt": now(), "usedBytes": 64, "freeBytes": 16,
-                    "ownedBytes": {}, "requests": [], "stamp": {"bootId": "fixture", "bootMs": 1},
-                    "retainedBytes": {"oldest": 32, "shared": 32},
-                    "reclaimable": {
-                        "oldest": {"bytes": 16, "attemptId": "old"},
-                        "shared": {"bytes": 16, "attemptId": "new"}
-                    }
-                });
-                report(db, &mut controller, &sample)?;
-                sample["stamp"]["bootMs"] = 2.into();
-                sample["reclaimable"] = json!({});
-                sample["canMeasureReclaimable"] = true.into();
-                report(db, &mut controller, &sample)?;
-                // Expired hints do not let an existing requester start a fresh wait or shrink its plan.
-                assert!(!wait_for_measurement(
-                    db,
-                    node,
-                    "first",
-                    false,
-                    &["oldest", "shared"],
-                    1
-                )?);
-                assert!(wait_for_measurement(
-                    db,
-                    node,
-                    "second",
-                    false,
-                    &["shared", "own"],
-                    2
-                )?);
-                let reply = growth_reply_without_grants(db, node)?;
-                assert_eq!(
-                    reply["reclaimableMeasurementRuns"],
-                    json!(["oldest", "shared", "own"])
-                );
-                // A refreshed self measurement cannot overwrite the same run's victim plan.
-                expire_deadline("second")?;
-                assert!(!wait_for_measurement(
-                    db,
-                    node,
-                    "second",
-                    true,
-                    &["resume"],
-                    1
-                )?);
-                let reply = growth_reply_without_grants(db, node)?;
-                let requested = reply["reclaimableMeasurementRuns"].as_array().unwrap();
-                assert_eq!(requested.len(), 4);
-                assert!(requested.contains(&json!("resume")));
-                assert!(requested.contains(&json!("own")));
-                assert_eq!(
-                    db.run("second")?.unwrap()[MEASUREMENT_ADMISSION]["waitUntil"],
-                    0
-                );
-                // A different automatic destination keeps the same deadline and gets its own plan.
-                let other = "other-node";
-                assert!(!wait_for_measurement(
-                    db,
-                    other,
-                    "second",
-                    false,
-                    &["other"],
-                    1
-                )?);
-                assert_eq!(
-                    growth_reply_without_grants(db, other)?["reclaimableMeasurementRuns"],
-                    json!(["other"])
-                );
-                assert_eq!(
-                    growth_reply_without_grants(db, node)?["reclaimableMeasurementRuns"],
-                    reply["reclaimableMeasurementRuns"]
-                );
+            });
+            report(db, &mut controller, &sample)?;
+            sample["stamp"]["bootMs"] = 2.into();
+            sample["reclaimable"] = json!({});
+            sample["canMeasureReclaimable"] = true.into();
+            report(db, &mut controller, &sample)?;
+            // Expired hints do not let an existing requester start a fresh wait or shrink its plan.
+            assert!(!wait_for_measurement(
+                db,
+                node,
+                "first",
+                false,
+                &["oldest", "shared"],
+                1
+            )?);
+            assert!(wait_for_measurement(
+                db,
+                node,
+                "second",
+                false,
+                &["shared", "own"],
+                2
+            )?);
+            let reply = growth_reply_without_grants(db, node)?;
+            assert_eq!(
+                reply["reclaimableMeasurementRuns"],
+                json!(["oldest", "shared", "own"])
+            );
+            // A refreshed self measurement cannot overwrite the same run's victim plan.
+            expire_deadline("second")?;
+            assert!(!wait_for_measurement(
+                db,
+                node,
+                "second",
+                true,
+                &["resume"],
+                1
+            )?);
+            let reply = growth_reply_without_grants(db, node)?;
+            let requested = reply["reclaimableMeasurementRuns"].as_array().unwrap();
+            assert_eq!(requested.len(), 4);
+            assert!(requested.contains(&json!("resume")));
+            assert!(requested.contains(&json!("own")));
+            assert_eq!(
+                db.run("second")?.unwrap()[MEASUREMENT_ADMISSION]["waitUntil"],
+                0
+            );
+            // A different automatic destination keeps the same deadline and gets its own plan.
+            let other = "other-node";
+            assert!(!wait_for_measurement(
+                db,
+                other,
+                "second",
+                false,
+                &["other"],
+                1
+            )?);
+            assert_eq!(
+                growth_reply_without_grants(db, other)?["reclaimableMeasurementRuns"],
+                json!(["other"])
+            );
+            assert_eq!(
+                growth_reply_without_grants(db, node)?["reclaimableMeasurementRuns"],
+                reply["reclaimableMeasurementRuns"]
+            );
 
-                // An account wait withdraws fresh hints immediately and leaves the admission deadline intact.
-                pause_reclamation_measurement_for_account(db, "first")?;
+            // An account wait withdraws fresh hints immediately and leaves the admission deadline intact.
+            pause_reclamation_measurement_for_account(db, "first")?;
+            let reply = growth_reply_without_grants(db, node)?;
+            assert!(
+                !reply["reclaimableMeasurementRuns"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("oldest"))
+            );
+            assert!(!wait_for_measurement(
+                db,
+                node,
+                "first",
+                false,
+                &["oldest", "shared"],
+                2
+            )?);
+            assert!(
+                growth_reply_without_grants(db, node)?["reclaimableMeasurementRuns"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("oldest"))
+            );
+
+            // A preference change invalidates both phases of the original request.
+            db.update_run_placement(
+                "second",
+                super::super::run_placement::PlacementChanges {
+                    preferred_node_id: Some(Some(crate::config::id())),
+                    ..Default::default()
+                },
+            )?;
+            let reply = growth_reply_without_grants(db, node)?;
+            assert_eq!(
+                reply["reclaimableMeasurementRuns"],
+                json!(["oldest", "shared"])
+            );
+
+            for owner in ["first", "second"] {
+                db.change_run(owner, RunChanges::status(RunStatus::Succeeded))?;
                 let reply = growth_reply_without_grants(db, node)?;
-                assert!(
-                    !reply["reclaimableMeasurementRuns"]
-                        .as_array()
-                        .unwrap()
-                        .contains(&json!("oldest"))
-                );
-                assert!(!wait_for_measurement(
-                    db,
-                    node,
-                    "first",
-                    false,
-                    &["oldest", "shared"],
-                    2
-                )?);
-                assert!(
-                    growth_reply_without_grants(db, node)?["reclaimableMeasurementRuns"]
-                        .as_array()
-                        .unwrap()
-                        .contains(&json!("oldest"))
-                );
+                let targets = reply["reclaimableMeasurementRuns"].as_array().unwrap();
+                assert!(!targets.contains(&json!("oldest")));
+                assert!(!targets.contains(&json!("own")));
+            }
+            assert!(wait_for_measurement(db, node, "same", false, &["own"], 1)?);
+            db.change_run("same", RunChanges::status(RunStatus::Succeeded))?;
+            assert!(wait_for_measurement(
+                db,
+                node,
+                "later",
+                false,
+                &["different"],
+                1
+            )?);
+            assert_eq!(
+                growth_reply_without_grants(db, node)?["reclaimableMeasurementRuns"],
+                json!(["different"])
+            );
 
-                // A preference change invalidates both phases of the original request.
-                db.update_run_placement(
-                    "second",
-                    super::super::run_placement::PlacementChanges {
-                        preferred_node_id: Some(Some(crate::config::id())),
-                        ..Default::default()
-                    },
-                )?;
-                let reply = growth_reply_without_grants(db, node)?;
-                assert_eq!(
-                    reply["reclaimableMeasurementRuns"],
-                    json!(["oldest", "shared"])
-                );
-
-                for owner in ["first", "second"] {
-                    db.change_run(owner, RunChanges::status(RunStatus::Succeeded))?;
-                    let reply = growth_reply_without_grants(db, node)?;
-                    let targets = reply["reclaimableMeasurementRuns"].as_array().unwrap();
-                    assert!(!targets.contains(&json!("oldest")));
-                    assert!(!targets.contains(&json!("own")));
-                }
-                assert!(wait_for_measurement(db, node, "same", false, &["own"], 1)?);
-                db.change_run("same", RunChanges::status(RunStatus::Succeeded))?;
-                assert!(wait_for_measurement(
-                    db,
-                    node,
-                    "later",
-                    false,
-                    &["different"],
-                    1
-                )?);
-                assert_eq!(
-                    growth_reply_without_grants(db, node)?["reclaimableMeasurementRuns"],
-                    json!(["different"])
-                );
-
-                Ok(())
-            })
-            .await
-            .unwrap();
+            Ok(())
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn manual_resume_refreshes_the_deadline_and_fences_old_scan_hints() {
-        let root = tempfile::tempdir().unwrap();
-        let store = crate::store::Store::open(root.path()).unwrap();
-        store
-            .transaction(|db| {
-                db.add_run_fixture(&json!({
-                    "id": "run", "taskId": "chat", "status": "queued",
-                    "resumeAvailable": true, "chatExecution": { "messageId": "saved-turn" },
-                }))?;
-                assert!(wait_for_measurement(
-                    db,
-                    "first",
-                    "run",
-                    false,
-                    &["old"],
-                    1
-                )?);
-                assert_eq!(
-                    growth_reply_without_grants(db, "first")?["reclaimableMeasurementRuns"],
-                    json!(["old"])
-                );
-                let mut previous = db.run("run")?.unwrap()[MEASUREMENT_ADMISSION].clone();
-                previous["waitUntil"] = 0.into();
-                db.update_run_boundary("run", &json!({ (MEASUREMENT_ADMISSION): previous }))?;
-                db.change_run(
-                    "run",
-                    crate::runs::RunChanges::status(crate::run_status::RunStatus::Cancelled),
-                )?;
-                db.save_checkpoint_boundary(
-                    "run",
-                    &json!({
-                        "completed": false, "outputInterrupted": true, "launched": true,
-                        "prepared": { "cwd": "/workspace" },
-                    }),
-                )?;
-                let resumed = crate::worker::control::requeue(
-                    db,
-                    "run",
-                    Some("saved-turn"),
-                    None,
-                    None,
-                    None,
-                )?;
-                assert_eq!(resumed["chatExecution"]["messageId"], "saved-turn");
-                assert_eq!(
-                    growth_reply_without_grants(db, "first")?["reclaimableMeasurementRuns"],
-                    json!([])
-                );
-                assert!(wait_for_measurement(
-                    db,
-                    "second",
-                    "run",
-                    false,
-                    &["new"],
-                    1
-                )?);
-                assert_eq!(
-                    growth_reply_without_grants(db, "second")?["reclaimableMeasurementRuns"],
-                    json!(["new"])
-                );
-                assert_eq!(
-                    growth_reply_without_grants(db, "first")?["reclaimableMeasurementRuns"],
-                    json!([])
-                );
-                Ok(())
-            })
-            .await
-            .unwrap();
+        test_transaction(|db| {
+            db.add_run_fixture(&json!({
+                "id": "run", "taskId": "chat", "status": "queued",
+                "resumeAvailable": true, "chatExecution": { "messageId": "saved-turn" },
+            }))?;
+            assert!(wait_for_measurement(
+                db,
+                "first",
+                "run",
+                false,
+                &["old"],
+                1
+            )?);
+            assert_eq!(
+                growth_reply_without_grants(db, "first")?["reclaimableMeasurementRuns"],
+                json!(["old"])
+            );
+            let mut previous = db.run("run")?.unwrap()[MEASUREMENT_ADMISSION].clone();
+            previous["waitUntil"] = 0.into();
+            db.update_run_boundary("run", &json!({ (MEASUREMENT_ADMISSION): previous }))?;
+            db.change_run(
+                "run",
+                crate::runs::RunChanges::status(crate::run_status::RunStatus::Cancelled),
+            )?;
+            db.save_checkpoint_boundary(
+                "run",
+                &json!({
+                    "completed": false, "outputInterrupted": true, "launched": true,
+                    "prepared": { "cwd": "/workspace" },
+                }),
+            )?;
+            let resumed =
+                crate::worker::control::requeue(db, "run", Some("saved-turn"), None, None, None)?;
+            assert_eq!(resumed["chatExecution"]["messageId"], "saved-turn");
+            assert_eq!(
+                growth_reply_without_grants(db, "first")?["reclaimableMeasurementRuns"],
+                json!([])
+            );
+            assert!(wait_for_measurement(
+                db,
+                "second",
+                "run",
+                false,
+                &["new"],
+                1
+            )?);
+            assert_eq!(
+                growth_reply_without_grants(db, "second")?["reclaimableMeasurementRuns"],
+                json!(["new"])
+            );
+            assert_eq!(
+                growth_reply_without_grants(db, "first")?["reclaimableMeasurementRuns"],
+                json!([])
+            );
+            Ok(())
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn aged_capacity_remains_usable_without_crediting_old_footprints() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = crate::store::Store::open(directory.path()).unwrap();
-        store
-            .transaction(|db| {
-                let mut node = json!({"id":"node","capabilities":{"backend":"native"}});
-                let mut sample = json!({
-                    "capturedAt":now(),"usedBytes":10,"freeBytes":20,
-                    "ownedBytes":{},"requests":[],"stamp":{"bootId":"fixture","bootMs":1},
-                    "reclaimable":{"retained":{"bytes":8,"attemptId":"finished"}},
-                });
-                report(db, &mut node, &sample)?;
-                assert_eq!(
-                    pressure_sample(db, &node, &observation(&node).unwrap())?
-                        .unwrap()
-                        .reclaimable["retained"]
-                        .bytes,
-                    8
-                );
-                let aged = now() - i64::from(RECLAIMABLE_FRESH_MS) - 1;
-                sample["capturedAt"] = aged.into();
-                // Persist a second node's older heartbeat without rolling back the first.
-                node["id"] = "older-node".into();
-                node["diskCapacity"] = Value::Null;
-                report(db, &mut node, &sample)?;
-                let observation = observation(&node).unwrap();
-                assert_eq!(observation.free_bytes, 20);
-                assert!(
-                    pressure_sample(db, &node, &observation)?
-                        .unwrap()
-                        .reclaimable
-                        .is_empty()
-                );
-                Ok(())
-            })
-            .await
-            .unwrap();
+        test_transaction(|db| {
+            let mut node = json!({"id":"node","capabilities":{"backend":"native"}});
+            let mut sample = json!({
+                "capturedAt":now(),"usedBytes":10,"freeBytes":20,
+                "ownedBytes":{},"requests":[],"stamp":{"bootId":"fixture","bootMs":1},
+                "reclaimable":{"retained":{"bytes":8,"attemptId":"finished"}},
+            });
+            report(db, &mut node, &sample)?;
+            assert_eq!(
+                pressure_sample(db, &node, &observation(&node).unwrap())?
+                    .unwrap()
+                    .reclaimable["retained"]
+                    .bytes,
+                8
+            );
+            let aged = now() - i64::from(RECLAIMABLE_FRESH_MS) - 1;
+            sample["capturedAt"] = aged.into();
+            // Persist a second node's older heartbeat without rolling back the first.
+            node["id"] = "older-node".into();
+            node["diskCapacity"] = Value::Null;
+            report(db, &mut node, &sample)?;
+            let observation = observation(&node).unwrap();
+            assert_eq!(observation.free_bytes, 20);
+            assert!(
+                pressure_sample(db, &node, &observation)?
+                    .unwrap()
+                    .reclaimable
+                    .is_empty()
+            );
+            Ok(())
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn staging_receipts_count_once_without_hiding_unrelated_copies() {
         use crate::{attempt_fixture::DbAttemptFixture, node_fixture::DbNodeFixture};
-        let directory = tempfile::tempdir().unwrap();
-        let store = crate::store::Store::open(directory.path()).unwrap();
-        store.transaction(|db| {
+
+        test_transaction(|db| {
             let gib = 1024 * MIB;
             for shares_pool in [true, false] {
                 let node_id = crate::config::id();
@@ -2684,29 +2626,35 @@ mod tests {
                 assert!(!fits(&node, &attempts, 34*gib, details.model(&node, &attempts)));
             }
             Ok(())
-        }).await.unwrap();
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn deletion_keeps_the_verified_growth_budget_through_newer_heartbeats() {
         use crate::{node_fixture::DbNodeFixture, nodes::capacity_release as release};
 
-        let directory = tempfile::tempdir().unwrap();
-        let store = crate::store::Store::open(directory.path()).unwrap();
-        store.transaction(|db| {
+        test_transaction(|db| {
             let gib = 1024 * MIB;
             let id = crate::config::id();
             let mut node = json!({
                 "id": id, "capabilities": {"backend":"native"}, "limits": {"diskMiB": 128 * 1024},
             });
-            let stamp = |boot_ms| PoolStamp { boot_id: "node".into(), boot_ms };
+            let stamp = |boot_ms| PoolStamp {
+                boot_id: "node".into(),
+                boot_ms,
+            };
             let report_free = |node: &mut Value, boot_ms, free_gib, copying_gib| {
-                report(db, node, &json!({
-                    "capturedAt":now(), "usedBytes":(128 - free_gib) * gib,
-                    "freeBytes":free_gib * gib, "ownedBytes":{}, "requests":[],
-                    "stamp":stamp(boot_ms), "poolStagingBytes":copying_gib * gib,
-                    "independentStorageGeneration":"",
-                }))?;
+                report(
+                    db,
+                    node,
+                    &json!({
+                        "capturedAt":now(), "usedBytes":(128 - free_gib) * gib,
+                        "freeBytes":free_gib * gib, "ownedBytes":{}, "requests":[],
+                        "stamp":stamp(boot_ms), "poolStagingBytes":copying_gib * gib,
+                        "independentStorageGeneration":"",
+                    }),
+                )?;
                 db.put_node_fixture(node)?;
                 Ok::<_, crate::error::Error>(())
             };
@@ -2737,21 +2685,24 @@ mod tests {
             // cache allocation in both the raw used and free counters.
             report_free(&mut node, 7, 34, 0)?;
             release::begin_disk_deletion(db, "masked", &id, None)?;
-            report(db, &mut node, &json!({
-                "capturedAt":now(),"usedBytes":88*gib,"freeBytes":40*gib,
-                "ownedBytes":{},"requests":[],"stamp":stamp(8),
-                "independentStorageGeneration":crate::config::id(),
-            }))?;
+            report(
+                db,
+                &mut node,
+                &json!({
+                    "capturedAt":now(),"usedBytes":88*gib,"freeBytes":40*gib,
+                    "ownedBytes":{},"requests":[],"stamp":stamp(8),
+                    "independentStorageGeneration":crate::config::id(),
+                }),
+            )?;
             assert!(!admits(&node, 32)?);
             Ok(())
-        }).await.unwrap();
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn elastic_growth_preserves_small_pool_capacity() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = crate::store::Store::open(directory.path()).unwrap();
-        store.transaction(|db| {
+        test_transaction(|db| {
             let gib = 1024 * MIB;
             let id = crate::config::id();
             let mut node = json!({
@@ -2760,16 +2711,21 @@ mod tests {
             let attempts = [crate::attempt_fixture::attempt(&json!({
                 "id": "live", "nodeId": id, "resources": { "diskMiB": 4096 }
             }))?];
-            report(db, &mut node, &json!({
-                "capturedAt": now(), "usedBytes": gib, "freeBytes": 20 * gib,
-                "ownedBytes": {}, "requests": [],
-                "stamp": {"bootId": "node", "bootMs": 1},
-                "independentStorageGeneration": "",
-            }))?;
+            report(
+                db,
+                &mut node,
+                &json!({
+                    "capturedAt": now(), "usedBytes": gib, "freeBytes": 20 * gib,
+                    "ownedBytes": {}, "requests": [],
+                    "stamp": {"bootId": "node", "bootMs": 1},
+                    "independentStorageGeneration": "",
+                }),
+            )?;
             let capacity = admission_capacity(db, &node)?.unwrap();
             assert_eq!(capacity.growth_step(&attempts, 4096, STEP_MIB), 5 * 1024);
             Ok(())
-        }).await.unwrap();
+        })
+        .await;
     }
 
     #[tokio::test]
@@ -2881,9 +2837,7 @@ mod tests {
     async fn partial_deletion_keeps_reflink_credit_on_the_pre_delete_budget() {
         use crate::{node_fixture::DbNodeFixture, nodes::capacity_release as release};
 
-        let directory = tempfile::tempdir().unwrap();
-        let store = crate::store::Store::open(directory.path()).unwrap();
-        store.transaction(|db| {
+        test_transaction(|db| {
             let gib = 1024 * MIB;
             let id = crate::config::id();
             let mut node = json!({
@@ -2920,7 +2874,8 @@ mod tests {
                 assert!(estimated_starts(db, &visible, &attempts)? <= 2);
             }
             Ok(())
-        }).await.unwrap();
+        })
+        .await;
     }
 
     #[tokio::test]
@@ -2929,9 +2884,8 @@ mod tests {
             attempt_fixture::DbAttemptFixture, node_fixture::DbNodeFixture,
             nodes::capacity_release as release,
         };
-        let directory = tempfile::tempdir().unwrap();
-        let store = crate::store::Store::open(directory.path()).unwrap();
-        store.transaction(|db| {
+
+        test_transaction(|db| {
             let gib = 1024 * MIB;
             let id = crate::config::id();
             let peer = crate::config::id();
@@ -2972,85 +2926,82 @@ mod tests {
             report_free(&mut node, 5, 38, Some(&release_ack))?;
             assert!(admission_capacity(db, &node)?.is_some());
             Ok(())
-        }).await.unwrap();
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn a_cached_capacity_report_requires_a_causal_allowance_release_ack() {
         use crate::{node_fixture::DbNodeFixture, nodes::capacity_release as release};
 
-        let directory = tempfile::tempdir().unwrap();
-        let store = crate::store::Store::open(directory.path()).unwrap();
-        store
-            .transaction(|db| {
-                let at = now() - 5000;
-                let stamp = |boot_ms| PoolStamp {
-                    boot_id: "node".into(),
-                    boot_ms,
-                };
-                for previously_reported in [false, true] {
-                    let id = crate::config::id();
-                    let mut node = json!({"id":id, "capabilities":{"backend":"native"}});
-                    db.put_node_fixture(&node)?;
-                    let report_sample =
-                        |node: &mut Value, boot_ms, ack: Option<AllowanceReleaseAck>| {
-                            report(
-                                db,
-                                node,
-                                &json!({
-                                    "capturedAt":at + 2000, "usedBytes":1, "freeBytes":2,
-                                    "ownedBytes":{}, "requests":[], "stamp":stamp(boot_ms),
-                                    "independentStorageGeneration":"", "allowanceReleaseAck":ack,
-                                }),
-                            )
-                        };
-                    if previously_reported {
-                        report_sample(&mut node, 1, None)?;
-                    }
-                    release::finish_purge_release(db, "old", &id, Some(&stamp(2)))?;
-                    note_reservation_release(db, &id)?;
-                    let epoch = allowance_release_epoch(db, &id)?.unwrap();
-                    let current = AllowanceReleaseAck {
-                        epoch: epoch.clone(),
-                        seen_at: stamp(4),
-                    };
-                    let old = AllowanceReleaseAck {
-                        epoch: crate::config::id(),
-                        seen_at: stamp(4),
-                    };
-                    let other_boot = AllowanceReleaseAck {
-                        epoch,
-                        seen_at: PoolStamp {
-                            boot_id: "old-boot".into(),
-                            boot_ms: 4,
-                        },
-                    };
-                    for (boot_ms, ack) in [
-                        (3, None),
-                        (4, Some(current.clone())),
-                        (5, Some(old)),
-                        (6, Some(other_boot)),
-                    ] {
-                        report_sample(&mut node, boot_ms, ack)?;
-                        assert!(!release::usable_capacity_sample(
+        test_transaction(|db| {
+            let at = now() - 5000;
+            let stamp = |boot_ms| PoolStamp {
+                boot_id: "node".into(),
+                boot_ms,
+            };
+            for previously_reported in [false, true] {
+                let id = crate::config::id();
+                let mut node = json!({"id":id, "capabilities":{"backend":"native"}});
+                db.put_node_fixture(&node)?;
+                let report_sample =
+                    |node: &mut Value, boot_ms, ack: Option<AllowanceReleaseAck>| {
+                        report(
                             db,
-                            &id,
-                            Some(&stamp(boot_ms)),
-                            at + 2000
-                        )?);
-                    }
-                    report_sample(&mut node, 7, Some(current))?;
-                    assert!(release::usable_capacity_sample(
+                            node,
+                            &json!({
+                                "capturedAt":at + 2000, "usedBytes":1, "freeBytes":2,
+                                "ownedBytes":{}, "requests":[], "stamp":stamp(boot_ms),
+                                "independentStorageGeneration":"", "allowanceReleaseAck":ack,
+                            }),
+                        )
+                    };
+                if previously_reported {
+                    report_sample(&mut node, 1, None)?;
+                }
+                release::finish_purge_release(db, "old", &id, Some(&stamp(2)))?;
+                note_reservation_release(db, &id)?;
+                let epoch = allowance_release_epoch(db, &id)?.unwrap();
+                let current = AllowanceReleaseAck {
+                    epoch: epoch.clone(),
+                    seen_at: stamp(4),
+                };
+                let old = AllowanceReleaseAck {
+                    epoch: crate::config::id(),
+                    seen_at: stamp(4),
+                };
+                let other_boot = AllowanceReleaseAck {
+                    epoch,
+                    seen_at: PoolStamp {
+                        boot_id: "old-boot".into(),
+                        boot_ms: 4,
+                    },
+                };
+                for (boot_ms, ack) in [
+                    (3, None),
+                    (4, Some(current.clone())),
+                    (5, Some(old)),
+                    (6, Some(other_boot)),
+                ] {
+                    report_sample(&mut node, boot_ms, ack)?;
+                    assert!(!release::usable_capacity_sample(
                         db,
                         &id,
-                        Some(&stamp(7)),
+                        Some(&stamp(boot_ms)),
                         at + 2000
                     )?);
                 }
-                Ok(())
-            })
-            .await
-            .unwrap();
+                report_sample(&mut node, 7, Some(current))?;
+                assert!(release::usable_capacity_sample(
+                    db,
+                    &id,
+                    Some(&stamp(7)),
+                    at + 2000
+                )?);
+            }
+            Ok(())
+        })
+        .await;
     }
 
     fn node() -> Value {
@@ -3133,21 +3084,24 @@ mod tests {
         assert!(measured(&basis) == fallback);
     }
 
-    #[test]
-    fn reflink_credit_survives_neither_a_free_between_reads_nor_independent_staging() {
+    fn single_attempt_reflink(
+        grant_gib: u64,
+        pool_gib: u64,
+        unowned_gib: u64,
+    ) -> (Value, [Attempt; 1], ExclusivePoolUsage, Model) {
         let gib = 1024 * MIB;
         let mut node = node();
-        node["limits"]["diskMiB"] = (100 * 1024).into();
+        node["limits"]["diskMiB"] = (pool_gib * 1024).into();
         let attempts = [crate::attempt_fixture::attempt(&json!({
-            "id": "one", "nodeId": "node", "resources": { "diskMiB": 40 * 1024 }
+            "id": "one", "nodeId": "node", "resources": { "diskMiB": grant_gib * 1024 }
         }))
         .unwrap()];
         let basis = ExclusivePoolUsage {
             xfs_start: None,
             matched_attempts: HashSet::from(["one".into()]),
-            unowned_pool_bytes: 30 * gib,
+            unowned_pool_bytes: unowned_gib * gib,
             outside_pool_bytes: 0,
-            usable_pool_bytes: 100 * gib,
+            usable_pool_bytes: pool_gib * gib,
         };
         let conservative = model(
             true,
@@ -3156,6 +3110,13 @@ mod tests {
             &node,
             &attempts,
         );
+        (node, attempts, basis, conservative)
+    }
+
+    #[test]
+    fn reflink_credit_survives_neither_a_free_between_reads_nor_independent_staging() {
+        let gib = 1024 * MIB;
+        let (mut node, attempts, basis, conservative) = single_attempt_reflink(40, 100, 30);
         node["diskCapacity"]["ownedBytes"] = json!({"one": 40 * gib});
         for (used, free) in [(70, 70), (30, 30)] {
             node["diskCapacity"]["usedBytes"] = (used * gib).into();
@@ -3187,30 +3148,11 @@ mod tests {
     #[test]
     fn reconciled_reflink_pressure_preserves_an_empty_active_grant() {
         let gib = 1024 * MIB;
-        let mut node = node();
-        node["limits"]["diskMiB"] = (128 * 1024).into();
+        let (mut node, attempts, basis, conservative) = single_attempt_reflink(32, 128, 80);
         node["diskCapacity"]["usedBytes"] = (80 * gib).into();
         node["diskCapacity"]["freeBytes"] = (48 * gib).into();
         node["diskCapacity"]["ownedBytes"] = json!({"one": 0});
-        let attempts = [crate::attempt_fixture::attempt(&json!({
-            "id": "one", "nodeId": "node", "resources": { "diskMiB": 32 * 1024 }
-        }))
-        .unwrap()];
-        let basis = ExclusivePoolUsage {
-            xfs_start: None,
-            matched_attempts: HashSet::from(["one".into()]),
-            unowned_pool_bytes: 80 * gib,
-            outside_pool_bytes: 0,
-            usable_pool_bytes: 128 * gib,
-        };
-        let model = model(
-            true,
-            &HashMap::new(),
-            PreparationCharges::default(),
-            &node,
-            &attempts,
-        )
-        .with_distinct_usage(Some(&basis), &node, &attempts);
+        let model = conservative.with_distinct_usage(Some(&basis), &node, &attempts);
         let sample = observation(&node).unwrap();
         let proof = model.reserve_pressure_floor(sample.free_bytes, true);
         assert_eq!(
@@ -3222,30 +3164,12 @@ mod tests {
     #[test]
     fn late_writes_cannot_trigger_expiry_against_an_earlier_empty_quota() {
         let gib = 1024 * MIB;
-        let mut node = node();
-        node["limits"]["diskMiB"] = (128 * 1024).into();
+        // Unowned space includes 7 GiB of conservative overhead.
+        let (mut node, attempts, basis, conservative) = single_attempt_reflink(32, 128, 67);
         node["diskCapacity"]["usedBytes"] = (85 * gib).into();
         node["diskCapacity"]["freeBytes"] = (43 * gib).into();
         node["diskCapacity"]["ownedBytes"] = json!({"one": 0});
-        let attempts = [crate::attempt_fixture::attempt(&json!({
-            "id": "one", "nodeId": "node", "resources": { "diskMiB": 32 * 1024 }
-        }))
-        .unwrap()];
-        let basis = ExclusivePoolUsage {
-            xfs_start: None,
-            matched_attempts: HashSet::from(["one".into()]),
-            unowned_pool_bytes: 67 * gib, // Includes 7 GiB of conservative overhead.
-            outside_pool_bytes: 0,
-            usable_pool_bytes: 128 * gib,
-        };
-        let model = model(
-            true,
-            &HashMap::new(),
-            PreparationCharges::default(),
-            &node,
-            &attempts,
-        )
-        .with_distinct_usage(Some(&basis), &node, &attempts);
+        let model = conservative.with_distinct_usage(Some(&basis), &node, &attempts);
         assert!(!fits(&node, &attempts, 32 * gib, model));
         assert!(fits(
             &node,
@@ -3350,30 +3274,18 @@ mod tests {
         for reflink in [false, true] {
             let covered = HashMap::from([("one".to_owned(), 10 * gib)]);
             let independent = HashMap::from([("staging".to_owned(), 15 * gib)]);
-            assert!(fits(
-                &node,
-                &attempts,
-                32 * gib,
-                model(
+            let fits_with = |preparations| {
+                let capacity = model(
                     reflink,
-                    &covered,
+                    preparations,
                     PreparationCharges::default(),
                     &node,
                     &attempts,
-                )
-            ));
-            assert!(!fits(
-                &node,
-                &attempts,
-                32 * gib,
-                model(
-                    reflink,
-                    &independent,
-                    PreparationCharges::default(),
-                    &node,
-                    &attempts,
-                )
-            ));
+                );
+                fits(&node, &attempts, 32 * gib, capacity)
+            };
+            assert!(fits_with(&covered));
+            assert!(!fits_with(&independent));
         }
     }
 
@@ -3381,112 +3293,75 @@ mod tests {
     async fn an_active_native_stage_is_charged_until_a_post_publication_sample() {
         use crate::{attempt_fixture::DbAttemptFixture, node_fixture::DbNodeFixture};
 
-        let root = tempfile::tempdir().unwrap();
-        let store = crate::store::Store::open(root.path()).unwrap();
-        store
-            .transaction(|db| {
-                let attempt = crate::config::id();
-                let node_id = crate::config::id();
-                let gib = 1024 * MIB;
-                let mut node = node();
-                node["id"] = node_id.clone().into();
-                node["limits"]["diskMiB"] = (200 * 1024).into();
-                node["diskCapacity"]["freeBytes"] = (66 * gib).into();
-                db.put_node_fixture(&json!({ "id": node_id }))?;
-                db.put_attempt_fixture(&json!({
-                    "id": attempt, "nodeId": node_id, "resources": {"diskMiB": 32768}
-                }))?;
-                let attempts = db.attempts()?;
-                let stamp = |boot_ms| PoolStamp {
-                    boot_id: "boot".into(),
-                    boot_ms,
-                };
-                reserve_stage(
+        test_transaction(|db| {
+            let attempt = crate::config::id();
+            let node_id = crate::config::id();
+            let gib = 1024 * MIB;
+            let mut node = node();
+            node["id"] = node_id.clone().into();
+            node["limits"]["diskMiB"] = (200 * 1024).into();
+            node["diskCapacity"]["freeBytes"] = (66 * gib).into();
+            db.put_node_fixture(&json!({ "id": node_id }))?;
+            db.put_attempt_fixture(&json!({
+                "id": attempt, "nodeId": node_id, "resources": {"diskMiB": 32768}
+            }))?;
+            let attempts = db.attempts()?;
+            let stamp = |boot_ms| PoolStamp {
+                boot_id: "boot".into(),
+                boot_ms,
+            };
+            reserve_stage(
+                db,
+                &attempt,
+                &node_id,
+                StagingCharge {
+                    bytes: 8 * gib,
+                    inodes: 1024,
+                    work_inodes: 4096,
+                    shares_pool: true,
+                },
+            )?;
+            let stages = |at, prepared: &HashSet<String>| {
+                pending_stages(
                     db,
-                    &attempt,
                     &node_id,
-                    StagingCharge {
-                        bytes: 8 * gib,
-                        inodes: 1024,
-                        work_inodes: 4096,
-                        shares_pool: true,
-                    },
-                )?;
-                let estimate = |at| -> Result<_> {
-                    Ok(model(
-                        false,
-                        &HashMap::new(),
-                        pending_stages(
-                            db,
-                            &node_id,
-                            &stamp(at),
-                            &HashSet::new(),
-                            &HashMap::new(),
-                            &HashMap::new(),
-                        )?,
-                        &node,
-                        &attempts,
-                    ))
-                };
-                let pending = estimate(5)?;
-                assert_eq!(
-                    pending_stages(
-                        db,
-                        &node_id,
-                        &stamp(5),
-                        &HashSet::new(),
-                        &HashMap::new(),
-                        &HashMap::new()
-                    )?
-                    .pending_inodes,
-                    1024
-                );
-                assert!(!fits(&node, &attempts, 32 * gib, pending));
-                assert!(fits(
+                    &stamp(at),
+                    prepared,
+                    &HashMap::new(),
+                    &HashMap::new(),
+                )
+            };
+            let estimate = |at| -> Result<_> {
+                Ok(model(
+                    false,
+                    &HashMap::new(),
+                    stages(at, &HashSet::new())?,
                     &node,
                     &attempts,
-                    32 * gib,
-                    Model::pressure_floor(35 * gib)
-                ));
-                confirm_stage(db, &attempt, &stamp(6))?;
-                assert!(!fits(&node, &attempts, 32 * gib, estimate(6)?));
-                assert!(fits(&node, &attempts, 32 * gib, estimate(7)?));
-                assert_eq!(
-                    pending_stages(
-                        db,
-                        &node_id,
-                        &stamp(7),
-                        &HashSet::new(),
-                        &HashMap::new(),
-                        &HashMap::new()
-                    )?
-                    .pending_inodes,
-                    0
-                );
-                let complete_stage = pending_stages(
-                    db,
-                    &node_id,
-                    &stamp(7),
-                    &HashSet::new(),
-                    &HashMap::new(),
-                    &HashMap::new(),
-                )?;
-                assert_eq!(complete_stage.pending_work_inodes, 4096);
-                let complete = pending_stages(
-                    db,
-                    &node_id,
-                    &stamp(7),
-                    &HashSet::from([attempt.clone()]),
-                    &HashMap::new(),
-                    &HashMap::new(),
-                )?;
-                assert_eq!(complete.pending_work_inodes, 0);
-                release_stage(db, &attempt)?;
-                assert!(fits(&node, &attempts, 32 * gib, estimate(5)?));
-                Ok(())
-            })
-            .await
-            .unwrap();
+                ))
+            };
+            let pending = estimate(5)?;
+            assert_eq!(pending.preparations.pending_inodes, 1024);
+            assert!(!fits(&node, &attempts, 32 * gib, pending));
+            assert!(fits(
+                &node,
+                &attempts,
+                32 * gib,
+                Model::pressure_floor(35 * gib)
+            ));
+            confirm_stage(db, &attempt, &stamp(6))?;
+            assert!(!fits(&node, &attempts, 32 * gib, estimate(6)?));
+            let complete = estimate(7)?;
+            assert!(fits(&node, &attempts, 32 * gib, complete));
+            assert_eq!(complete.preparations.pending_inodes, 0);
+            assert_eq!(complete.preparations.pending_work_inodes, 4096);
+            let prepared = stages(7, &HashSet::from([attempt.clone()]))?;
+            assert_eq!(prepared.pending_work_inodes, 0);
+            release_stage(db, &attempt)?;
+            assert!(fits(&node, &attempts, 32 * gib, estimate(5)?));
+            Ok(())
+        })
+        .await;
     }
 
     #[test]
@@ -3522,40 +3397,39 @@ mod tests {
 
     #[test]
     fn same_node_resume_reuses_retained_backing_without_double_crediting_other_attempts() {
+        const ALLOWANCE: u64 = 32_768 * MIB;
+
+        // A stopped conversation can reuse its exclusively owned, currently measured
+        // backing. Credit shares the same total-usage cap as active promises.
+        fn admits(
+            node: &Value,
+            attempts: &[Attempt],
+            run: &str,
+            reuse: bool,
+            model: Model,
+        ) -> bool {
+            observation(node).is_some_and(|sample| {
+                admission_shortfall(node, attempts, &sample, run, ALLOWANCE, reuse, model) == 0
+            })
+        }
+
         let mut node = node();
         node["limits"]["diskMiB"] = 32768.into();
         node["diskCapacity"]["usedBytes"] = (256 * MIB).into();
         node["diskCapacity"]["freeBytes"] = (32_512 * MIB).into();
         node["diskCapacity"]["retainedBytes"] = json!({ "resuming": 256 * MIB });
-        assert!(!fits(
-            &node,
-            &[],
-            32_768 * MIB,
-            Model::exclusive(PreparationCharges::default())
-        ));
-        assert!(admission_fits(
-            &node,
-            &[],
-            "resuming",
-            32_768 * MIB,
+        let exclusive = Model::exclusive(PreparationCharges::default());
+        let reflink = model(
             true,
-            Model::exclusive(PreparationCharges::default())
-        ));
-        assert!(!admission_fits(
+            &HashMap::new(),
+            PreparationCharges::default(),
             &node,
             &[],
-            "resuming",
-            32_768 * MIB,
-            true,
-            Model {
-                preparations: PreparationCharges::default(),
-                basis: Basis::Reflink {
-                    reusable_bytes: 0,
-                    backing: None,
-                    observed_free_bytes: None,
-                },
-            }
-        ));
+        );
+        assert!(!fits(&node, &[], ALLOWANCE, exclusive));
+        assert!(admits(&node, &[], "resuming", true, exclusive));
+        assert!(!admits(&node, &[], "resuming", true, reflink));
+
         let sample = observation(&node).unwrap();
         let proofs = HashMap::from([(
             "resuming".into(),
@@ -3604,87 +3478,42 @@ mod tests {
             256 * MIB,
             "a confirmed preflight refusal did not replace the retained data",
         );
-        let reflink = Model {
-            preparations: PreparationCharges::default(),
-            basis: Basis::Reflink {
-                reusable_bytes: credit,
-                backing: None,
-                observed_free_bytes: None,
-            },
-        };
-        assert!(admission_fits(
-            &node,
-            &[],
-            "resuming",
-            32_768 * MIB,
-            true,
-            reflink
-        ));
-        assert!(!admission_fits(
-            &node,
-            &[],
-            "resuming",
-            32_768 * MIB,
-            false,
-            reflink
-        ));
+        let credited = reflink.with_reusable_bytes(credit);
+        assert!(admits(&node, &[], "resuming", true, credited));
+        assert!(!admits(&node, &[], "resuming", false, credited));
         previous.released_at = Some(sample.captured_at);
         assert_eq!(
             reusable_bytes(&proofs, &node, &[previous], &sample, "resuming"),
             0
         );
-        assert!(!admission_fits(
-            &node,
-            &[],
-            "different-run",
-            32_768 * MIB,
-            true,
-            Model::exclusive(PreparationCharges::default())
-        ));
-        assert!(!admission_fits(
-            &node,
-            &[],
-            "resuming",
-            32_768 * MIB,
-            false,
-            Model::exclusive(PreparationCharges::default())
-        ));
+        assert!(!admits(&node, &[], "different-run", true, exclusive));
+        assert!(!admits(&node, &[], "resuming", false, exclusive));
+
         let attempts = [crate::attempt_fixture::attempt(
             &json!({ "id": "one", "nodeId": "node", "resources": { "diskMiB": 256 } }),
         )
         .unwrap()];
         node["diskCapacity"]["ownedBytes"] = json!({ "one": 256 * MIB });
-        assert!(!admission_fits(
-            &node,
-            &attempts,
-            "resuming",
-            32_768 * MIB,
-            true,
-            Model::exclusive(PreparationCharges::default())
-        ));
+        assert!(!admits(&node, &attempts, "resuming", true, exclusive));
     }
 
     #[tokio::test]
     async fn missing_report_withholds_native_admission() {
-        let root = tempfile::tempdir().unwrap();
-        let store = crate::store::Store::open(root.path()).unwrap();
-        store
-            .transaction(|db| {
-                let mut node = node();
-                node["capabilities"]["backend"] = "native".into();
-                let reply = report(db, &mut node, &Value::Null)?;
-                assert_eq!(reply["grants"], json!([]));
-                assert!(admission_capacity(db, &node)?.is_none());
-                assert!(!fits(
-                    &node,
-                    &[],
-                    MIB,
-                    Model::exclusive(PreparationCharges::default())
-                ));
-                Ok(())
-            })
-            .await
-            .unwrap();
+        test_transaction(|db| {
+            let mut node = node();
+            node["capabilities"]["backend"] = "native".into();
+            let reply = report(db, &mut node, &Value::Null)?;
+            assert_eq!(reply["grants"], json!([]));
+            assert!(admission_capacity(db, &node)?.is_none());
+            assert!(!fits(
+                &node,
+                &[],
+                MIB,
+                Model::exclusive(PreparationCharges::default())
+            ));
+            Ok(())
+        })
+        .await;
     }
 
     #[test]

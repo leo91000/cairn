@@ -59,7 +59,7 @@ def instrument(source, role):
         if restored.count(addition) != 1:
             raise ValueError('Ambiguous native diagnostic insertion')
         restored = restored.replace(addition, '', 1)
-    if restored != source or ast.dump(ast.parse(restored), include_attributes=False) != ast.dump(ast.parse(source), include_attributes=False):
+    if restored != source:
         raise ValueError('Native diagnostic overlay changed qualification behavior')
     return observed
 

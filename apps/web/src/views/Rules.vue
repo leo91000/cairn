@@ -87,6 +87,8 @@ let timer: ReturnType<typeof setInterval>
 let disposed = false
 let listRequest = 0
 let detailRequest = 0
+let pendingList: number | undefined
+let pendingDetail: number | undefined
 
 const listInput = computed(() => ({
   ...(typeof route.query.agent === 'string' ? { agentId: route.query.agent } : {}),
@@ -191,6 +193,7 @@ function sheetReturnFocus() {
 
 async function load() {
   const request = ++listRequest
+  pendingList = request
   const scope = listScope.value
   const current = () => !disposed && request === listRequest && scope === listScope.value
   try {
@@ -207,8 +210,10 @@ async function load() {
       error.value = (e as Error).message
   }
   finally {
-    if (current())
+    if (current()) {
+      pendingList = undefined
       loading.value = false
+    }
   }
 }
 
@@ -222,6 +227,7 @@ async function loadShown() {
     return
   }
 
+  pendingDetail = request
   try {
     const rule = await getHookRule(api, { ruleId: id })
     if (!current())
@@ -232,6 +238,10 @@ async function loadShown() {
   catch (e) {
     if (current())
       shownError.value = (e as Error).message
+  }
+  finally {
+    if (current())
+      pendingDetail = undefined
   }
 }
 
@@ -476,8 +486,9 @@ onMounted(() => {
     if (document.hidden)
       return
     now.value = Date.now()
-    void load()
-    if (chosenId.value)
+    if (pendingList !== listRequest)
+      void load()
+    if (chosenId.value && pendingDetail !== detailRequest)
       void loadShown()
     // The runs weigh more than the list, and change less often.
     if (++turn % 3 === 0)

@@ -1,18 +1,10 @@
 //! Instance forms driven by the package: the `form` handler's result while the owner
 //! edits an instance. Dynamic choices, derived values, field errors and guidance.
-use super::Manifest;
+use super::{Manifest, settings::optional_text};
 use serde_json::Value;
 
 const MAX_BYTES: usize = 262_144;
 const MAX_OPTIONS: usize = 200;
-
-fn short(value: &Value, key: &str, max: usize) -> bool {
-    match value.get(key) {
-        None | Some(Value::Null) => true,
-        Some(Value::String(text)) => super::short(text, max),
-        Some(_) => false,
-    }
-}
 
 fn option(value: &Value) -> bool {
     value["value"]
@@ -21,7 +13,7 @@ fn option(value: &Value) -> bool {
         && value["label"]
             .as_str()
             .is_some_and(|label| !label.trim().is_empty() && super::short(label, 100))
-        && short(value, "description", 200)
+        && optional_text(value, "description", 200)
         && value.get("disabled").is_none_or(Value::is_boolean)
         && value.as_object().is_some_and(|map| {
             map.keys()

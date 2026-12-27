@@ -168,8 +168,7 @@ async fn snapshot_to(
         output.write_all(&buffer[..count]).await?;
     }
     let after = source.metadata().await?;
-    if size > maximum
-        || size != before.len()
+    if size != before.len()
         || before.mtime() != after.mtime()
         || before.mtime_nsec() != after.mtime_nsec()
         || before.ctime() != after.ctime()
@@ -246,18 +245,25 @@ const CODE_EXTENSIONS: &[&str] = &[
     "gradle",
 ];
 
-pub fn classify(name: &str, bytes: &[u8]) -> (&'static str, &'static str) {
+pub(crate) fn image_media_type(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return ("image", "image/png");
+        return Some("image/png");
     }
     if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
-        return ("image", "image/jpeg");
+        return Some("image/jpeg");
     }
     if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        return ("image", "image/gif");
+        return Some("image/gif");
     }
     if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
-        return ("image", "image/webp");
+        return Some("image/webp");
+    }
+    None
+}
+
+pub fn classify(name: &str, bytes: &[u8]) -> (&'static str, &'static str) {
+    if let Some(media_type) = image_media_type(bytes) {
+        return ("image", media_type);
     }
     if bytes.starts_with(b"%PDF-") {
         return ("pdf", "application/pdf");

@@ -3,7 +3,6 @@
 //! manager only. Runs receive access-only credential snapshots.
 use super::{
     Account, Driver, Lease, Login, PastedCodeCli, broker, lenient, remove_directory, remove_file,
-    save,
     usage::{self, Usage},
 };
 use crate::platform::libc;
@@ -334,7 +333,6 @@ struct Limits {
 
 #[derive(Debug, Default, Deserialize)]
 struct Limit {
-    #[serde(default)]
     utilization: Option<Value>,
     #[serde(default, deserialize_with = "lenient::optional_string")]
     resets_at: Option<String>,
@@ -615,7 +613,7 @@ impl Driver for Claude {
         account.plan = current.subscription_type;
         account.mark_ready();
         account.usage = Some(usage);
-        save(s, &account).await
+        s.store.save_coding_account(&account).await
     }
 
     async fn due(&self, _s: &Service, _account: &Account, attempted: i64) -> Result<bool> {
@@ -798,7 +796,7 @@ mod tests {
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     fn window(models: &[&str]) -> usage::Window {
         serde_json::from_value(json!({ "models": models })).unwrap()
@@ -1011,11 +1009,10 @@ mod tests {
         let serve = tokio::spawn(async move {
             for token in ["first", "second"] {
                 let (mut stream, _) = listener.accept().await.unwrap();
-                let mut request = Vec::new();
-                let mut byte = [0u8; 1];
-                while stream.read_exact(&mut byte).await.is_ok() && byte[0] != b'\n' {
-                    request.push(byte[0]);
-                }
+                BufReader::new(&mut stream)
+                    .read_until(b'\n', &mut Vec::new())
+                    .await
+                    .unwrap();
                 value["claudeAiOauth"]["accessToken"] = token.into();
                 stream
                     .write_all(format!("{value}\n").as_bytes())

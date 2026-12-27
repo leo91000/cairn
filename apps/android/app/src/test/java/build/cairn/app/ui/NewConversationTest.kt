@@ -2,15 +2,12 @@ package build.cairn.app.ui
 
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
-import build.cairn.app.data.AccessPolicy
-import build.cairn.app.data.Agent
 import build.cairn.app.data.Chat
 import build.cairn.app.data.ChatDraft
 import build.cairn.app.data.ConversationTarget
 import build.cairn.app.data.Project
 import build.cairn.contracts.ChatRequester
 import build.cairn.contracts.ChatRuleOrigin
-import build.cairn.contracts.McpTools
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -23,28 +20,11 @@ class NewConversationTest {
     private val api = "00000000-0000-4000-8000-000000000004"
     private val agents =
         listOf(
-            agent(main, null),
-            agent(site, listOf(web)),
+            testAgent(main, revision = "r"),
+            testAgent(site, revision = "r", allowedProjects = listOf(web)),
         )
     private val projects = listOf(Project(id = web, name = "Web"), Project(id = api, name = "API"))
     private val nowhere = ConversationTarget("", "")
-
-    private fun agent(id: String, allowed: List<String>?) =
-        Agent(
-            id = id,
-            name = id,
-            revision = "r",
-            createdAt = 0,
-            exclusiveNodes = emptyList(),
-            plugins = emptyList(),
-            access =
-                AccessPolicy(
-                    mcpTools = McpTools(emptyMap()),
-                    projects = allowed,
-                    skills = null,
-                    mcps = null,
-                ),
-        )
 
     private fun chat(id: String, agent: String, project: String?, updatedAt: Long) =
         Chat(id = id, agentId = agent, projectId = project, updatedAt = updatedAt)
@@ -91,6 +71,10 @@ class NewConversationTest {
                 chat("other member's agent", main, web, 4),
             )
 
+        assertEquals(
+            listOf(ConversationTarget(site, web), ConversationTarget(main, web)),
+            recentTargets(chats, agents, projects, null, nowhere),
+        )
         assertEquals(
             listOf(ConversationTarget(site, web)),
             recentTargets(chats, agents, projects, listOf(site), nowhere),
@@ -167,7 +151,11 @@ class NewConversationTest {
     fun `a project starts with an agent allowed in it`() {
         assertEquals(main, agentFor(agents, null, web))
         assertEquals(site, agentFor(agents, listOf(site), web))
-        val restricted = listOf(agent(main, listOf(api)), agent(site, listOf(web)))
+        val restricted =
+            listOf(
+                testAgent(main, revision = "r", allowedProjects = listOf(api)),
+                testAgent(site, revision = "r", allowedProjects = listOf(web)),
+            )
         assertEquals(site, agentFor(restricted, listOf(main, site), web))
         assertEquals(main, agentFor(restricted, listOf(main), web))
     }

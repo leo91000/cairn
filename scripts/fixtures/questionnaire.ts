@@ -147,7 +147,6 @@ createApp({
     task: 'Questionnaire',
     more: false,
     loading: false,
-    trimmed: 0,
     chat: true,
   })]),
 }).mount('#app')

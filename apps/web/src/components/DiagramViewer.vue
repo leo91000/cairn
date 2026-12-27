@@ -33,6 +33,7 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{ close: [], openLink: [event: MouseEvent] }>()
 
+const exportFormats = ['svg', 'png'] as const
 const TITLES = {
   flowchart: 'Flowchart',
   state: 'State diagram',
@@ -50,6 +51,7 @@ const scale = ref(1)
 const x = ref(0)
 const y = ref(0)
 const copied = ref(false)
+const copyFailed = ref(false)
 const exporting = ref(false)
 const exportError = ref('')
 const percent = computed(() => `${Math.round(scale.value * 100)}%`)
@@ -207,10 +209,17 @@ function onKey(event: KeyboardEvent) {
 }
 
 async function copySource() {
-  await navigator.clipboard?.writeText(props.source)
-  copied.value = true
-  clearTimeout(copiedTimer)
-  copiedTimer = setTimeout(() => copied.value = false, 1500)
+  try {
+    await navigator.clipboard.writeText(props.source)
+    copyFailed.value = false
+    copied.value = true
+    clearTimeout(copiedTimer)
+    copiedTimer = setTimeout(() => copied.value = false, 1500)
+  }
+  catch {
+    copied.value = false
+    copyFailed.value = true
+  }
 }
 
 /** Capture colors before awaiting font resources, including when the viewer closes meanwhile. */
@@ -365,20 +374,18 @@ onBeforeUnmount(() => {
           <Icon :name="copied ? Check : Copy" />
         </button>
         <button
+          v-for="format in exportFormats"
+          :key="format"
           class="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold text-muted hover:bg-hover hover:text-ink"
           :disabled="!scene || exporting"
-          @click="download('svg')"
+          @click="download(format)"
         >
-          <Icon :name="Download" :size="16" /> SVG
-        </button>
-        <button
-          class="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold text-muted hover:bg-hover hover:text-ink"
-          :disabled="!scene || exporting"
-          @click="download('png')"
-        >
-          <Icon :name="Download" :size="16" /> PNG
+          <Icon :name="Download" :size="16" /> {{ format.toUpperCase() }}
         </button>
       </div>
+      <p v-if="copyFailed" role="alert" class="border-b border-line px-4 py-2 text-sm text-danger">
+        Clipboard unavailable. Close the viewer and use Show source to select the text.
+      </p>
       <p v-if="exporting" role="status" class="border-b border-line px-4 py-2 text-sm text-muted">
         Preparing export…
       </p>

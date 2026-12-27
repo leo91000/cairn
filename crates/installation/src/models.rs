@@ -4,6 +4,7 @@ use crate::{
     provider::Provider,
     rpc::Session,
     service::Service,
+    store::Store,
     validation::text,
 };
 use serde::Serialize;
@@ -184,29 +185,45 @@ async fn discover_pages(session: &mut Session) -> Result<Value> {
     ))
 }
 
-fn due(cached: &Value) -> bool {
-    due_within(cached, TTL)
+fn recent(timestamp: &Value, max_age: i64) -> bool {
+    timestamp
+        .as_i64()
+        .and_then(|at| now().checked_sub(at))
+        .is_some_and(|age| (0..=max_age).contains(&age))
 }
 
 fn due_within(cached: &Value, age: i64) -> bool {
-    cached["checkedAt"]
-        .as_i64()
-        .is_none_or(|at| now() - at > age)
-        && cached["attemptedAt"]
-            .as_i64()
-            .is_none_or(|at| now() - at > 30_000)
+    !recent(&cached["checkedAt"], age) && !recent(&cached["attemptedAt"], 30_000)
 }
 
-async fn record(s: &Service, key: &str, mut cached: Value, result: Result<Value>) -> Result<Value> {
-    if cached.is_null() {
-        cached = json!({});
-    }
-    cached["attemptedAt"] = now().into();
-    if let Ok(data) = result {
-        cached["models"] = data;
-        cached["checkedAt"] = now().into();
-    }
-    s.store.set(key, cached.clone(), None).await?;
+async fn record(
+    store: &Store,
+    key: String,
+    mut cached: Value,
+    result: Result<Value>,
+) -> Result<Value> {
+    let time = now();
+    let Ok(data) = result else {
+        // A usage poll may have refreshed the catalog while discovery waited for the
+        // account. Apply backoff only to the snapshot that prompted this attempt.
+        return store
+            .transaction(move |db| {
+                let current = db.kv(&key)?.unwrap_or(Value::Null);
+                if current != cached {
+                    return Ok(current);
+                }
+
+                cached["attemptedAt"] = time.into();
+                db.set(&key, &cached, None)?;
+                Ok(cached)
+            })
+            .await;
+    };
+
+    cached["attemptedAt"] = time.into();
+    cached["models"] = data;
+    cached["checkedAt"] = time.into();
+    store.set(&key, cached.clone(), None).await?;
     Ok(cached)
 }
 
@@ -214,15 +231,15 @@ pub async fn refresh_from_session(s: &Service, source: &str, session: &mut Sessi
     let key = format!("codex-models:{source}");
     let cached = s.store.kv(&key).await?.unwrap_or(Value::Null);
     if due_within(&cached, TTL - REFRESH_AHEAD) {
-        record(s, &key, cached, discover(session).await).await?;
+        record(&s.store, key, cached, discover(session).await).await?;
     }
     Ok(())
 }
 
 /// Combines one model listed by several accounts: only effort levels supported by
 /// every account, hidden only when hidden everywhere, default when default anywhere.
-/// Speeds are offered when any account offers them, since runs prefer an account that
-/// does; `limited` marks a speed that some of these accounts lack or do not confirm.
+/// Speeds are offered when any account offers them. Routing determines which ones
+/// are limited after the catalogs have been merged.
 fn intersect(existing: &mut Value, model: &Value) {
     let supported = model["supportedReasoningEfforts"]
         .as_array()
@@ -251,16 +268,9 @@ fn merge_tiers(existing: &mut Value, model: &Value) {
         return;
     };
 
-    for tier in tiers.iter_mut() {
-        if !offered.iter().any(|other| other["id"] == tier["id"]) {
-            tier["limited"] = true.into();
-        }
-    }
     for tier in offered {
         if !tiers.iter().any(|known| known["id"] == tier["id"]) {
-            let mut tier = tier.clone();
-            tier["limited"] = true.into();
-            tiers.push(tier);
+            tiers.push(tier.clone());
         }
     }
 
@@ -304,10 +314,7 @@ fn mark_unconfirmed(model: &mut Value, catalogs: &[Value]) {
 
 /// Whether a catalog is recent enough to route models, as the picker's own freshness.
 fn fresh(catalog: &Value) -> bool {
-    catalog["checkedAt"]
-        .as_i64()
-        .and_then(|at| now().checked_sub(at))
-        .is_some_and(|age| (0..=TTL).contains(&age))
+    recent(&catalog["checkedAt"], TTL)
 }
 
 async fn discover_local(s: &Service) -> Result<Value> {
@@ -342,16 +349,16 @@ impl Models {
         for source in &sources {
             let key = format!("codex-models:{source}");
             let mut cached = s.store.kv(&key).await?.unwrap_or(Value::Null);
-            if due(&cached) {
+            if due_within(&cached, TTL) {
                 let result = if source.is_empty() {
                     discover_local(s).await
                 } else {
                     crate::accounts::codex::discover_models(s, source).await
                 };
-                cached = record(s, &key, cached, result).await?;
+                cached = record(&s.store, key, cached, result).await?;
             }
             let checked = cached["checkedAt"].as_i64();
-            stale |= checked.is_none_or(|at| now() - at > TTL);
+            stale |= !fresh(&cached);
             if let Some(at) = checked {
                 checked_at = Some(checked_at.map_or(at, |old| old.min(at)));
             }
@@ -412,10 +419,7 @@ pub async fn account_supports(
 }
 
 fn speeds_known(cached: &Value) -> bool {
-    cached["checkedAt"]
-        .as_i64()
-        .and_then(|at| now().checked_sub(at))
-        .is_some_and(|age| (0..=SPEEDS_TTL).contains(&age))
+    recent(&cached["checkedAt"], SPEEDS_TTL)
 }
 
 /// The catalog row a run of `model` uses; an empty model is the catalog default.
@@ -550,10 +554,7 @@ async fn account_offers_model(s: &Service, account: &str, model: &str) -> Result
     let Some(cached) = s.store.kv(&format!("codex-models:{account}")).await? else {
         return Ok(true);
     };
-    if cached["checkedAt"]
-        .as_i64()
-        .is_none_or(|at| now() - at > TTL)
-    {
+    if !fresh(&cached) {
         return Ok(true);
     }
     if cached["models"]
@@ -572,12 +573,8 @@ async fn account_offers_model(s: &Service, account: &str, model: &str) -> Result
             .store
             .kv(&format!("codex-models:{}", source.id.as_str()))
             .await?
-            && catalog["checkedAt"]
-                .as_i64()
-                .is_some_and(|at| now() - at <= TTL)
-            && catalog["models"]
-                .as_array()
-                .is_some_and(|models| models.iter().any(|m| m["model"] == model))
+            && fresh(&catalog)
+            && catalog_row(&catalog, model).is_some()
         {
             return Ok(false);
         }
@@ -600,17 +597,10 @@ pub async fn cached_defaults(
 }
 
 fn defaults<'a>(cached: &'a Value, model: &str) -> Option<(&'a str, &'a str)> {
-    let age = now().checked_sub(cached["checkedAt"].as_i64()?)?;
-    if !(0..=TTL).contains(&age) {
+    if !fresh(cached) {
         return None;
     }
-    let selected = cached["models"].as_array()?.iter().find(|row| {
-        if model.is_empty() {
-            row["isDefault"] == true
-        } else {
-            row["model"] == model
-        }
-    })?;
+    let selected = catalog_row(cached, model)?;
     let effort = text(selected, "defaultReasoningEffort");
     if text(selected, "model").is_empty()
         || effort.is_empty()
@@ -627,6 +617,54 @@ fn defaults<'a>(cached: &'a Value, model: &str) -> Option<(&'a str, &'a str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn failed_discovery_keeps_a_catalog_refreshed_by_a_poll() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path()).unwrap();
+        let key = "codex-models:account";
+        let stale = json!({
+            "checkedAt": 1,
+            "models": [{ "model": "old" }]
+        });
+        let failed = || Err(Error::bad_gateway("Discovery failed."));
+        store.set(key, stale.clone(), None).await.unwrap();
+        let fallback = record(&store, key.into(), stale.clone(), failed())
+            .await
+            .unwrap();
+        assert_eq!(fallback["models"], stale["models"]);
+        assert_eq!(fallback["checkedAt"], stale["checkedAt"]);
+        assert!(!due_within(&fallback, TTL));
+        assert_eq!(store.kv(key).await.unwrap(), Some(fallback));
+
+        let polled = json!({
+            "checkedAt": now() - 1_000,
+            "attemptedAt": now() - 1_000,
+            "models": [{ "model": "new" }]
+        });
+        store.set(key, polled.clone(), None).await.unwrap();
+
+        let listed = record(&store, key.into(), stale, failed()).await.unwrap();
+        assert_eq!(listed, polled);
+        assert_eq!(store.kv(key).await.unwrap(), Some(polled));
+    }
+
+    #[test]
+    fn future_timestamps_do_not_confirm_or_defer_catalog_refreshes() {
+        let future = now() + 60_000;
+        let mut cached = json!({ "checkedAt": future, "attemptedAt": future });
+        assert!(!fresh(&cached));
+        assert!(!speeds_known(&cached));
+        assert!(due_within(&cached, TTL));
+        assert!(due_within(&cached, TTL - REFRESH_AHEAD));
+
+        cached["attemptedAt"] = now().into();
+        assert!(!due_within(&cached, TTL));
+        cached["attemptedAt"] = future.into();
+        cached["checkedAt"] = (now() - TTL + REFRESH_AHEAD / 2).into();
+        assert!(!due_within(&cached, TTL));
+        assert!(due_within(&cached, TTL - REFRESH_AHEAD));
+    }
 
     #[test]
     fn cached_efforts_require_fresh_matching_capabilities() {
@@ -694,7 +732,7 @@ mod tests {
     }
 
     #[test]
-    fn merged_catalogs_offer_any_account_speed_and_mark_the_limited_ones() {
+    fn merged_catalogs_offer_any_account_speed_and_clear_disputed_defaults() {
         let tier = |id: &str| json!({ "id": id, "name": id, "description": "" });
         let mut merged = json!({
             "model": "gpt-6-astra",
@@ -709,19 +747,18 @@ mod tests {
                 "defaultServiceTier": null,
             }),
         );
-        assert_eq!(merged["serviceTiers"][0]["limited"], Value::Null);
-        assert_eq!(merged["serviceTiers"][1]["id"], "ultrafast");
-        assert_eq!(merged["serviceTiers"][1]["limited"], true);
+        let speeds = json!([tier("priority"), tier("ultrafast")]);
+        assert_eq!(merged["serviceTiers"], speeds);
         assert_eq!(merged["defaultServiceTier"], Value::Null);
 
         // A row cached before speeds were listed says nothing about them.
         intersect(&mut merged, &json!({ "model": "gpt-6-astra" }));
-        assert_eq!(merged["serviceTiers"][0]["limited"], Value::Null);
+        assert_eq!(merged["serviceTiers"], speeds);
         intersect(
             &mut merged,
             &json!({ "model": "gpt-6-astra", "serviceTiers": [] }),
         );
-        assert_eq!(merged["serviceTiers"][0]["limited"], true);
+        assert_eq!(merged["serviceTiers"], speeds);
 
         let mut unknown = json!({ "model": "gpt-6-astra" });
         intersect(

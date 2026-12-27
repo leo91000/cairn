@@ -9,7 +9,7 @@ mod session_expiry_tests;
 #[cfg(test)]
 mod session_stream_tests;
 #[cfg(test)]
-#[path = "../tests/common/mod.rs"]
+#[path = "../tests/common/fixture.rs"]
 pub(crate) mod test_common;
 
 use super::{ApiError, Service, digest, installations};

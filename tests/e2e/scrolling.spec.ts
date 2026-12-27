@@ -14,14 +14,14 @@ test('keeps activity scrolling inside the workspace', async ({ page, workspace }
   for (const chat of workspace.service.store.list('chats')) {
     if (!workspace.service.chats.detail(chat.id).execution)
       continue
-    for (let index = 0; index < 100; index++) {
+    const events = Array.from({ length: 100 }, (_, index) => {
       const text = `Review step ${index + 1}: the checks passed and the next change is ready to inspect.`
-      workspace.service.store.event(chat.id, 'item.completed', text, { item: { id: `layout-${index}`, type: 'agent_message', text } })
-    }
+      return { type: 'item.completed', text, payload: { item: { id: `layout-${index}`, type: 'agent_message', text } } }
+    })
+    workspace.service.store.seedEvents(chat.id, events)
   }
 
-  await page.goto(workspacePath('/rules'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/rules')
   await expect(page.getByRole('heading', { name: 'Rules', exact: true })).toBeVisible()
   const chats = await page.request.get(`/api/installations/${workspace.installationId}/api/chats`).then(response => response.json())
   const target = chats.find((chat: { status: string }) => chat.status === 'succeeded') ?? chats[0]
@@ -92,7 +92,7 @@ test('keeps activity scrolling inside the workspace', async ({ page, workspace }
         if (element instanceof HTMLElement)
           element.blur()
       })
-      await page.screenshot({ path: testInfo.outputPath(`${theme}-${viewport.width}-chat.png`), animations: 'disabled' })
+      await page.screenshot({ path: testInfo.outputPath(`${theme}-${viewport.width}x${viewport.height}-chat.png`), animations: 'disabled' })
     }
   }
 })

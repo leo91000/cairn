@@ -41,7 +41,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -175,13 +175,14 @@ class FollowService : Service() {
             var waiting: Long? = null
             val end =
                 api.live("/chats/${segment(address.chat)}/stream")
-                    .onEach { live ->
+                    .map { live ->
                         // A question asked meanwhile is told here too: pushes may be off.
                         val chat = live.state?.withChatExecution()?.chat?.takeIf { live.synced }
                         val pending = chat?.questions.orEmpty().filter { it.status == "pending" }
                         pending.forEach { notifier.question(it.id, chat, mayAnswer) }
                         if (chat != null && scheduledWakeup(chat) != null && turnEnd(chat) == null)
                             waiting = turnEndedAt(chat)
+
                         val next = following(live)
                         if (next is Following.Working && next != shown) {
                             manager.notify(FOLLOW_NOTIFICATION, notification(address, next))
@@ -189,12 +190,9 @@ class FollowService : Service() {
                             // Android drops notifications updated more often than this.
                             delay(1_000)
                         }
+                        next
                     }
-                    .first {
-                        val next = following(it)
-                        next is Following.Ended || next is Following.Lost
-                    }
-                    .let(::following)
+                    .first { it is Following.Ended || it is Following.Lost }
             val chat = (end as? Following.Ended)?.chat
             val outcome = chat?.let(::turnEnd)
             // Not an end of its own: a question has its notification, a compaction that succeeds

@@ -49,10 +49,7 @@ class DirectTransportTest {
             channel =
                 DirectChannel(
                     { packet, _, _ ->
-                        val request =
-                            wireJson
-                                .parseToJsonElement(String(packet.copyOfRange(13, packet.size)))
-                                .jsonObject
+                        val request = decodeFrame(packet)
                         assertTrue(
                             request["headers"]!!.jsonArray.any {
                                 it.jsonArray[0].jsonPrimitive.content == "accept-encoding" &&
@@ -65,26 +62,11 @@ class DirectTransportTest {
                             put("status", 200)
                             put(
                                 "headers",
-                                buildJsonArray {
-                                    add(
-                                        buildJsonArray {
-                                            add("content-type")
-                                            add("application/json")
-                                        }
-                                    )
-                                    add(
-                                        buildJsonArray {
-                                            add("content-encoding")
-                                            add("gzip")
-                                        }
-                                    )
-                                    add(
-                                        buildJsonArray {
-                                            add("content-length")
-                                            add(compressed.size.toString())
-                                        }
-                                    )
-                                },
+                                frameHeaders(
+                                    "content-type" to "application/json",
+                                    "content-encoding" to "gzip",
+                                    "content-length" to compressed.size.toString(),
+                                ),
                             )
                             put(
                                 "body",
@@ -151,10 +133,7 @@ class DirectTransportTest {
                 channel =
                     DirectChannel(
                         { packet, _, _ ->
-                            val request =
-                                wireJson
-                                    .parseToJsonElement(String(packet.copyOfRange(13, packet.size)))
-                                    .jsonObject
+                            val request = decodeFrame(packet)
                             val type = request["type"]!!.jsonPrimitive.content
                             if (type == "request") {
                                 assertTrue(
@@ -172,14 +151,7 @@ class DirectTransportTest {
                                             put("status", 400)
                                             put(
                                                 "headers",
-                                                buildJsonArray {
-                                                    add(
-                                                        buildJsonArray {
-                                                            add("content-type")
-                                                            add("application/json")
-                                                        }
-                                                    )
-                                                },
+                                                frameHeaders("content-type" to "application/json"),
                                             )
                                             put(
                                                 "body",
@@ -246,10 +218,7 @@ class DirectTransportTest {
             channel =
                 DirectChannel(
                     { packet, _, _ ->
-                        val request =
-                            wireJson
-                                .parseToJsonElement(String(packet.copyOfRange(13, packet.size)))
-                                .jsonObject
+                        val request = decodeFrame(packet)
                         val id = request["id"]!!
                         when (request["type"]!!.jsonPrimitive.content) {
                             "request" -> {
@@ -267,20 +236,10 @@ class DirectTransportTest {
                                         put("status", 200)
                                         put(
                                             "headers",
-                                            buildJsonArray {
-                                                add(
-                                                    buildJsonArray {
-                                                        add("content-type")
-                                                        add("text/event-stream")
-                                                    }
-                                                )
-                                                add(
-                                                    buildJsonArray {
-                                                        add("content-encoding")
-                                                        add("gzip")
-                                                    }
-                                                )
-                                            },
+                                            frameHeaders(
+                                                "content-type" to "text/event-stream",
+                                                "content-encoding" to "gzip",
+                                            ),
                                         )
                                         put("body", "")
                                     }
@@ -411,23 +370,8 @@ class DirectTransportTest {
                         "Server's 30 s response must precede the client deadline: $remaining",
                         remaining in 34000..35000,
                     )
-                    val request =
-                        wireJson
-                            .parseToJsonElement(String(packet.copyOfRange(13, packet.size)))
-                            .jsonObject
-                    channel.receive(
-                        singleFramePacket(
-                            buildJsonObject {
-                                put("type", "response")
-                                put("id", request["id"]!!)
-                                put("status", 504)
-                                put("headers", buildJsonArray {})
-                                put("body", "e30=")
-                            }
-                                .toString()
-                                .toByteArray()
-                        )
-                    )
+                    val request = decodeFrame(packet)
+                    channel.receive(responsePacket(request["id"]!!, status = 504))
                 },
                 {},
             )
@@ -486,25 +430,10 @@ class DirectTransportTest {
                 channel =
                     DirectChannel(
                         { packet, _, _ ->
-                            val frame =
-                                wireJson
-                                    .parseToJsonElement(String(packet.copyOfRange(13, packet.size)))
-                                    .jsonObject
+                            val frame = decodeFrame(packet)
                             if (frame["type"]!!.jsonPrimitive.content == "request") {
                                 if (pressured) throw DirectRequestTimeout()
-                                channel.receive(
-                                    singleFramePacket(
-                                        buildJsonObject {
-                                            put("type", "response")
-                                            put("id", frame["id"]!!)
-                                            put("status", 200)
-                                            put("headers", buildJsonArray {})
-                                            put("body", "e30=")
-                                        }
-                                            .toString()
-                                            .toByteArray()
-                                    )
-                                )
+                                channel.receive(responsePacket(frame["id"]!!))
                             }
                         },
                         { disposed = true },
@@ -587,23 +516,10 @@ class DirectTransportTest {
                                 throw DirectRequestTimeout()
                             }
                         } else {
-                            val request =
-                                wireJson
-                                    .parseToJsonElement(String(packet.copyOfRange(13, packet.size)))
-                                    .jsonObject
+                            val request = decodeFrame(packet)
                             if (request["type"]!!.jsonPrimitive.content == "request")
                                 channel.receive(
-                                    singleFramePacket(
-                                        buildJsonObject {
-                                            put("type", "response")
-                                            put("id", request["id"]!!)
-                                            put("status", 200)
-                                            put("headers", buildJsonArray {})
-                                            put("body", "W10=")
-                                        }
-                                            .toString()
-                                            .toByteArray()
-                                    )
+                                    responsePacket(request["id"]!!, encodedBody = "W10=")
                                 )
                         }
                     },
@@ -659,24 +575,9 @@ class DirectTransportTest {
                 channel =
                     DirectChannel(
                         { packet, _, _ ->
-                            val frame =
-                                wireJson
-                                    .parseToJsonElement(String(packet.copyOfRange(13, packet.size)))
-                                    .jsonObject
+                            val frame = decodeFrame(packet)
                             if (frame["type"]!!.jsonPrimitive.content == "request" && ++reads > 1) {
-                                channel.receive(
-                                    singleFramePacket(
-                                        buildJsonObject {
-                                            put("type", "response")
-                                            put("id", frame["id"]!!)
-                                            put("status", 200)
-                                            put("headers", buildJsonArray {})
-                                            put("body", "e30=")
-                                        }
-                                            .toString()
-                                            .toByteArray()
-                                    )
-                                )
+                                channel.receive(responsePacket(frame["id"]!!))
                             }
                         },
                         { disposed = true },
@@ -802,12 +703,7 @@ class DirectTransportTest {
                     channel =
                         DirectChannel(
                             { packet, _, _ ->
-                                val request =
-                                    wireJson
-                                        .parseToJsonElement(
-                                            String(packet.copyOfRange(13, packet.size))
-                                        )
-                                        .jsonObject
+                                val request = decodeFrame(packet)
                                 if (request["type"]!!.jsonPrimitive.content == "request") {
                                     channel.receive(
                                         singleFramePacket(
@@ -881,25 +777,10 @@ class DirectTransportTest {
                 channel =
                     DirectChannel(
                         { packet, _, _ ->
-                            val frame =
-                                wireJson
-                                    .parseToJsonElement(String(packet.copyOfRange(13, packet.size)))
-                                    .jsonObject
+                            val frame = decodeFrame(packet)
                             if (frame["type"]!!.jsonPrimitive.content == "request") {
                                 if (respond.get()) {
-                                    channel.receive(
-                                        singleFramePacket(
-                                            buildJsonObject {
-                                                put("type", "response")
-                                                put("id", frame["id"]!!)
-                                                put("status", 200)
-                                                put("headers", buildJsonArray {})
-                                                put("body", "e30=")
-                                            }
-                                                .toString()
-                                                .toByteArray()
-                                        )
-                                    )
+                                    channel.receive(responsePacket(frame["id"]!!))
                                 } else accepted.countDown()
                             }
                         },
@@ -965,10 +846,7 @@ class DirectTransportTest {
                 channel =
                     DirectChannel(
                         { packet, _, _ ->
-                            val request =
-                                wireJson
-                                    .parseToJsonElement(String(packet.copyOfRange(13, packet.size)))
-                                    .jsonObject
+                            val request = decodeFrame(packet)
                             if (request["type"]!!.jsonPrimitive.content == "request") {
                                 val response = buildJsonObject {
                                     put("type", "response")
@@ -1027,7 +905,7 @@ class DirectTransportTest {
                     server.enqueue(MockResponse().setBody("[]"))
                     server.start()
                     val api = CairnApi(server.url("/"), MemoryVault(), installationId = "test")
-                    var disposed = false
+                    val disposed = CompletableDeferred<Unit>()
                     lateinit var channel: DirectChannel
                     channel =
                         DirectChannel(
@@ -1067,11 +945,11 @@ class DirectTransportTest {
                                         )
                                 }
                             },
-                            { disposed = true },
+                            { disposed.complete(Unit) },
                         )
                     api.transport.attach(channel)
                     assertEquals("[]", withTimeout(5000) { api.request("GET", "/chats") })
-                    assertTrue(disposed)
+                    withTimeout(5000) { disposed.await() }
                     assertEquals("relay", api.transport.route.value)
                     assertEquals(1, server.requestCount)
                 }
@@ -1095,26 +973,9 @@ class DirectTransportTest {
                             packets.add(packet)
                             if (!respond && packet.size == 16384) canceled = true
                             if (respond) {
-                                val frame =
-                                    wireJson
-                                        .parseToJsonElement(
-                                            String(packet.copyOfRange(13, packet.size))
-                                        )
-                                        .jsonObject
+                                val frame = decodeFrame(packet)
                                 if (frame["type"]!!.jsonPrimitive.content == "request")
-                                    channel.receive(
-                                        singleFramePacket(
-                                            buildJsonObject {
-                                                put("type", "response")
-                                                put("id", frame["id"]!!)
-                                                put("status", 200)
-                                                put("headers", buildJsonArray {})
-                                                put("body", "e30=")
-                                            }
-                                                .toString()
-                                                .toByteArray()
-                                        )
-                                    )
+                                    channel.receive(responsePacket(frame["id"]!!))
                             }
                         },
                         { disposed = true },
@@ -1175,36 +1036,41 @@ class DirectTransportTest {
 
     @Test
     fun `immutable timeline snapshot reads replay on relay after direct loss`() = runTest {
-        MockWebServer().use { server ->
-            server.enqueue(MockResponse().setBody("{}"))
-            server.start()
-            val api = CairnApi(server.url("/"), MemoryVault(), installationId = "test")
-            api.transport.attach(
-                DirectChannel({ _, _, _ -> throw IOException("acknowledgement lost") }, {})
-            )
-            val payload = body("offset" to "0")
-            assertEquals("{}", api.request("POST", "/chats/chat/timeline-content", payload))
-            assertEquals(payload.toString(), server.takeRequest().body.readUtf8())
-            assertEquals("relay", api.transport.route.value)
-        }
+        assertImmutableReadReplay("/chats/chat/timeline-content", body("offset" to "0"))
     }
 
     @Test
     fun `immutable event content reads replay on relay after direct loss`() = runTest {
+        val payload = buildJsonObject {
+            put("chatId", "chat")
+            put("eventId", "event-1")
+            put("offset", 0)
+            put("sha256", JsonNull)
+        }
+        assertImmutableReadReplay("/chats/chat/event-content", payload)
+    }
+
+    private suspend fun assertImmutableReadReplay(path: String, payload: JsonObject) {
         MockWebServer().use { server ->
             server.enqueue(MockResponse().setBody("{}"))
             server.start()
             val api = CairnApi(server.url("/"), MemoryVault(), installationId = "test")
+            val attempts = ConcurrentLinkedQueue<String>()
             api.transport.attach(
-                DirectChannel({ _, _, _ -> throw IOException("acknowledgement lost") }, {})
+                DirectChannel(
+                    { packet, _, _ ->
+                        val frame = decodeFrame(packet)
+                        if (frame["type"]!!.jsonPrimitive.content == "request")
+                            attempts.add(frame["path"]!!.jsonPrimitive.content)
+                        throw IOException("acknowledgement lost")
+                    },
+                    {},
+                )
             )
-            val payload = buildJsonObject {
-                put("chatId", "chat")
-                put("eventId", "event-1")
-                put("offset", 0)
-                put("sha256", JsonNull)
-            }
-            assertEquals("{}", api.request("POST", "/chats/chat/event-content", payload))
+
+            assertEquals("{}", api.request("POST", path, payload))
+            assertEquals(listOf("/api$path"), attempts.toList())
+            assertEquals(1, server.requestCount)
             assertEquals(payload.toString(), server.takeRequest().body.readUtf8())
             assertEquals("relay", api.transport.route.value)
         }
@@ -1240,23 +1106,11 @@ class DirectTransportTest {
             channel =
                 DirectChannel(
                     { packet, _, _ ->
-                        val frame =
-                            wireJson
-                                .parseToJsonElement(String(packet.copyOfRange(13, packet.size)))
-                                .jsonObject
+                        val frame = decodeFrame(packet)
                         if (frame["type"]!!.jsonPrimitive.content == "request") {
                             sent.countDown()
                             if (respond) {
-                                val response = buildJsonObject {
-                                    put("type", "response")
-                                    put("id", frame["id"]!!)
-                                    put("status", 200)
-                                    put("headers", buildJsonArray {})
-                                    put("body", "e30=")
-                                }
-                                    .toString()
-                                    .toByteArray()
-                                channel.receive(singleFramePacket(response))
+                                channel.receive(responsePacket(frame["id"]!!))
                             }
                         }
                     },
@@ -1351,12 +1205,7 @@ class DirectTransportTest {
                     channel =
                         DirectChannel(
                             { packet, _, _ ->
-                                val frame =
-                                    wireJson
-                                        .parseToJsonElement(
-                                            String(packet.copyOfRange(13, packet.size))
-                                        )
-                                        .jsonObject
+                                val frame = decodeFrame(packet)
                                 when (frame["type"]!!.jsonPrimitive.content) {
                                     "request" -> {
                                         id = frame["id"]!!.jsonPrimitive.content
@@ -1368,14 +1217,9 @@ class DirectTransportTest {
                                                 put("body", "")
                                                 put(
                                                     "headers",
-                                                    buildJsonArray {
-                                                        add(
-                                                            buildJsonArray {
-                                                                add("content-type")
-                                                                add("text/event-stream")
-                                                            }
-                                                        )
-                                                    },
+                                                    frameHeaders(
+                                                        "content-type" to "text/event-stream"
+                                                    ),
                                                 )
                                             }
                                         )
@@ -1459,10 +1303,7 @@ class DirectTransportTest {
             channel =
                 DirectChannel(
                     { packet, _, _ ->
-                        val request =
-                            wireJson
-                                .parseToJsonElement(String(packet.copyOfRange(13, packet.size)))
-                                .jsonObject
+                        val request = decodeFrame(packet)
                         assertEquals(
                             message.toString(),
                             String(
@@ -1476,16 +1317,7 @@ class DirectTransportTest {
                                         "application/json"
                             }
                         )
-                        val response = buildJsonObject {
-                            put("type", "response")
-                            put("id", request["id"]!!)
-                            put("status", 200)
-                            put("headers", buildJsonArray {})
-                            put("body", "e30=")
-                        }
-                            .toString()
-                            .toByteArray()
-                        channel.receive(singleFramePacket(response))
+                        channel.receive(responsePacket(request["id"]!!))
                     },
                     {},
                 )
@@ -1537,10 +1369,7 @@ class DirectTransportTest {
             channel =
                 DirectChannel(
                     { packet, _, _ ->
-                        val request =
-                            wireJson
-                                .parseToJsonElement(String(packet.copyOfRange(13, packet.size)))
-                                .jsonObject
+                        val request = decodeFrame(packet)
                         val response = buildJsonObject {
                             put("type", "response")
                             put("id", request["id"]!!)
@@ -1583,10 +1412,7 @@ class DirectTransportTest {
             channel =
                 DirectChannel(
                     { packet, _, _ ->
-                        val request =
-                            wireJson
-                                .parseToJsonElement(String(packet.copyOfRange(13, packet.size)))
-                                .jsonObject
+                        val request = decodeFrame(packet)
                         assertEquals("/api/chats?after=7", request["path"]!!.jsonPrimitive.content)
                         assertEquals("GET", request["method"]!!.jsonPrimitive.content)
                         val response = buildJsonObject {
@@ -1595,14 +1421,7 @@ class DirectTransportTest {
                             put("status", 200)
                             put(
                                 "headers",
-                                buildJsonArray {
-                                    add(
-                                        buildJsonArray {
-                                            add("content-type")
-                                            add("application/json")
-                                        }
-                                    )
-                                },
+                                frameHeaders("content-type" to "application/json"),
                             )
                             put(
                                 "body",
@@ -1647,6 +1466,35 @@ class DirectTransportTest {
             assertTrue("The direct route must have carried the failed read", attempted)
             assertEquals(2, server.requestCount)
         }
+    }
+
+    private fun decodeFrame(packet: ByteArray): JsonObject =
+        wireJson.parseToJsonElement(packet.decodeToString(startIndex = 13)).jsonObject
+
+    private fun frameHeaders(vararg headers: Pair<String, String>) = buildJsonArray {
+        for ((name, value) in headers) {
+            add(
+                buildJsonArray {
+                    add(name)
+                    add(value)
+                }
+            )
+        }
+    }
+
+    private fun responsePacket(
+        id: JsonElement,
+        status: Int = 200,
+        encodedBody: String = "e30=",
+    ): ByteArray {
+        val frame = buildJsonObject {
+            put("type", "response")
+            put("id", id)
+            put("status", status)
+            put("headers", buildJsonArray {})
+            put("body", encodedBody)
+        }
+        return singleFramePacket(frame.toString().toByteArray())
     }
 
     private fun singleFramePacket(frame: ByteArray): ByteArray =

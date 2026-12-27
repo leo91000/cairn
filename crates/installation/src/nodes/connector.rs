@@ -479,6 +479,25 @@ async fn configure_controller(
     }
 }
 
+async fn post_configuration(
+    controller: &reqwest::Client,
+    runner: &str,
+    credential: &str,
+    endpoint: &str,
+    body: &impl Serialize,
+) -> Result<()> {
+    controller
+        .post(format!("{}/{endpoint}", runner.trim_end_matches('/')))
+        .bearer_auth(credential)
+        .json(body)
+        .send()
+        .await
+        .map_err(|_| Error::unavailable("Controller configuration transport failed."))?
+        .error_for_status()
+        .map_err(|_| Error::unavailable("Controller configuration was rejected."))?;
+    Ok(())
+}
+
 async fn apply_configuration(
     controller: &reqwest::Client,
     runner: &str,
@@ -491,15 +510,14 @@ async fn apply_configuration(
         && value["nativeMode"].is_object()
         && !crate::native::mode_matches(&health["nativeMode"], &value["nativeMode"])
     {
-        controller
-            .post(format!("{}/native-mode", runner.trim_end_matches('/')))
-            .bearer_auth(&credential)
-            .json(&value["nativeMode"])
-            .send()
-            .await
-            .map_err(|_| Error::unavailable("Controller configuration transport failed."))?
-            .error_for_status()
-            .map_err(|_| Error::unavailable("Controller configuration was rejected."))?;
+        post_configuration(
+            controller,
+            runner,
+            &credential,
+            "native-mode",
+            &value["nativeMode"],
+        )
+        .await?;
     }
     if !controller_ready(health) {
         return Ok(());
@@ -507,28 +525,19 @@ async fn apply_configuration(
     let storage: crate::storage::policy::Configuration =
         serde_json::from_value(value["storagePolicy"].clone())?;
     if health["storagePolicy"] != value["storagePolicy"] {
-        controller
-            .post(format!("{}/storage-policy", runner.trim_end_matches('/')))
-            .bearer_auth(&credential)
-            .json(&storage)
-            .send()
-            .await
-            .map_err(|_| Error::unavailable("Controller configuration transport failed."))?
-            .error_for_status()
-            .map_err(|_| Error::unavailable("Controller configuration was rejected."))?;
+        post_configuration(controller, runner, &credential, "storage-policy", &storage).await?;
     }
     // Only native controllers measure disk growth, and only for native nodes
     // does the manager reply with grants.
     if health["diskGrowth"].is_object() && value["diskGrowth"].is_object() {
-        controller
-            .post(format!("{}/disk-growth", runner.trim_end_matches('/')))
-            .bearer_auth(&credential)
-            .json(&value["diskGrowth"])
-            .send()
-            .await
-            .map_err(|_| Error::unavailable("Controller configuration transport failed."))?
-            .error_for_status()
-            .map_err(|_| Error::unavailable("Controller configuration was rejected."))?;
+        post_configuration(
+            controller,
+            runner,
+            &credential,
+            "disk-growth",
+            &value["diskGrowth"],
+        )
+        .await?;
     }
     let budget = json!({ "slots": value["slots"], "limits": value["limits"] });
     if health["budget"].is_object() && health["budget"] != budget {
@@ -685,6 +694,3 @@ mod capacity_tests {
         assert!(!controller_ready(&health));
     }
 }
-
-#[cfg(test)]
-mod origin_tests {}

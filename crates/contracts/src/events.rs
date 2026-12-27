@@ -272,10 +272,7 @@ mod tests {
         let corpus: serde_json::Value =
             serde_json::from_str(include_str!("../../../tests/fixtures/event-contracts.json"))
                 .unwrap();
-        for value in corpus["events"].as_array().unwrap() {
-            let event: ChatEvent = serde_json::from_value(value.clone()).unwrap();
-            assert_eq!(serde_json::to_value(event).unwrap(), *value);
-        }
+        fixtures::round_trip::<ChatEvent>(&corpus["events"]);
         let window: ChatHistoryWindowOutput =
             serde_json::from_value(corpus["windowOutput"].clone()).unwrap();
         assert_eq!(
@@ -286,8 +283,6 @@ mod tests {
         assert_eq!(serde_json::to_value(history).unwrap(), corpus["history"]);
         let input: ReadChatHistoryInput = serde_json::from_value(corpus["window"].clone()).unwrap();
         input.validate().unwrap();
-        for value in corpus["invalidEvents"].as_array().unwrap() {
-            assert!(serde_json::from_value::<ChatEvent>(value.clone()).is_err());
-        }
+        fixtures::rejected::<ChatEvent>(&corpus["invalidEvents"]);
     }
 }

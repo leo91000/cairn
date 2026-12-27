@@ -283,6 +283,18 @@ async fn insert(
     Ok(())
 }
 
+// Device claims deliberately have no FK: fresh requests do not reserve an installation row.
+async fn delete_device_claims(
+    connection: &mut sqlx_postgres::PgConnection,
+    installation: &str,
+) -> Result<(), ApiError> {
+    query("DELETE FROM installation_device_claims WHERE installation_id = $1")
+        .bind(installation)
+        .execute(connection)
+        .await?;
+    Ok(())
+}
+
 /// Forget permanently revokes machine proofs and removes only the beacon record.
 pub(super) async fn forget(
     State(service): State<Service>,
@@ -304,11 +316,7 @@ pub(super) async fn forget(
             "Installation not found",
         ));
     }
-    // Device claims deliberately have no FK: fresh requests do not reserve an installation row.
-    query("DELETE FROM installation_device_claims WHERE installation_id = $1")
-        .bind(&installation)
-        .execute(&mut *transaction)
-        .await?;
+    delete_device_claims(&mut transaction, &installation).await?;
     super::audit::record(
         &mut transaction,
         super::audit::Event {
@@ -409,10 +417,7 @@ pub(super) async fn detach_on(
         .bind(installation)
         .execute(&mut *connection)
         .await?;
-    query("DELETE FROM installation_device_claims WHERE installation_id = $1")
-        .bind(installation)
-        .execute(&mut *connection)
-        .await?;
+    delete_device_claims(connection, installation).await?;
     super::audit::record(
         connection,
         super::audit::Event {
@@ -499,10 +504,7 @@ pub(super) async fn rotate_token(
             .bind(&installation)
             .execute(&mut *transaction)
             .await?;
-        query("DELETE FROM installation_device_claims WHERE installation_id = $1")
-            .bind(&installation)
-            .execute(&mut *transaction)
-            .await?;
+        delete_device_claims(&mut transaction, &installation).await?;
     }
 
     transaction.commit().await?;
@@ -572,10 +574,7 @@ pub(super) async fn start_device(
         (uuid::Uuid::new_v4().to_string(), requested_name.to_owned())
     };
 
-    query("DELETE FROM installation_device_claims WHERE installation_id = $1")
-        .bind(&installation)
-        .execute(&mut *transaction)
-        .await?;
+    delete_device_claims(&mut transaction, &installation).await?;
     let device = random_token();
     let code = random_token()[..12].to_uppercase();
     query("INSERT INTO installation_device_claims (device_digest, user_digest, installation_id, installation_name, recovering, expires_at) VALUES ($1, $2, $3, $4, $5, now() + interval '10 minutes')")

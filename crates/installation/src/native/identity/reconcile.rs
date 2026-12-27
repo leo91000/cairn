@@ -9,12 +9,12 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    ffi::{CString, OsString},
+    ffi::{CString, OsStr},
     os::unix::{
-        ffi::{OsStrExt, OsStringExt},
+        ffi::OsStrExt,
         fs::{MetadataExt, PermissionsExt},
     },
-    path::{Component, Path, PathBuf},
+    path::{Component, Path},
 };
 
 const MARKER: &str = ".cairn-identity.json";
@@ -66,6 +66,19 @@ struct Entry {
     symlink: bool,
     attributes: Vec<(String, Vec<u8>)>,
     needs_apply: bool,
+}
+
+impl Entry {
+    fn relative_path(&self) -> Result<&Path> {
+        let relative = Path::new(OsStr::from_bytes(&self.relative));
+        if relative
+            .components()
+            .any(|part| !matches!(part, Component::Normal(_)))
+        {
+            return Err(Error::conflict("Invalid ownership journal path."));
+        }
+        Ok(relative)
+    }
 }
 
 fn cpath(path: &Path) -> Result<CString> {
@@ -204,13 +217,7 @@ fn capture(data: &Path, path: &Path, transition: &Transition, scratch: &mut [u8]
 }
 
 fn apply(data: &Path, entry: &Entry) -> Result<()> {
-    let relative = PathBuf::from(OsString::from_vec(entry.relative.clone()));
-    if relative
-        .components()
-        .any(|part| !matches!(part, Component::Normal(_)))
-    {
-        return Err(Error::conflict("Invalid ownership journal path."));
-    }
+    let relative = entry.relative_path()?;
     let path = data.join(relative);
     let metadata = std::fs::symlink_metadata(&path)?;
     if metadata.ino() != entry.inode || metadata.file_type().is_symlink() != entry.symlink {
@@ -403,15 +410,9 @@ pub(in crate::native) async fn rebind_pending(source: &Path, copy: &Path) -> Res
     };
     let mut entries: Vec<Entry> = serde_json::from_slice(&bytes)?;
     for entry in &mut entries {
-        let relative = PathBuf::from(OsString::from_vec(entry.relative.clone()));
-        if relative
-            .components()
-            .any(|part| !matches!(part, Component::Normal(_)))
-        {
-            return Err(Error::conflict("Invalid ownership journal path."));
-        }
-        let original = std::fs::symlink_metadata(source.join(&relative))?;
-        let copied = std::fs::symlink_metadata(copy.join(&relative))?;
+        let relative = entry.relative_path()?;
+        let original = std::fs::symlink_metadata(source.join(relative))?;
+        let copied = std::fs::symlink_metadata(copy.join(relative))?;
         if original.ino() != entry.inode
             || copied.file_type().is_symlink() != entry.symlink
             || original.file_type().is_symlink() != entry.symlink
@@ -717,6 +718,17 @@ mod tests {
         assert_eq!(count(&fast, Counter::SyncfsCompleted), 0);
     }
 
+    fn target_identity() -> Identity {
+        Identity {
+            user: "new".into(),
+            root_uid: 902,
+            root_gid: 903,
+            subuid: 300000,
+            subgid: 400000,
+            host_engine: None,
+        }
+    }
+
     #[test]
     fn capability_and_acl_ids_follow_the_namespace_mapping() {
         let old = Identity {
@@ -727,14 +739,7 @@ mod tests {
             subgid: 200000,
             host_engine: None,
         };
-        let target = Identity {
-            user: "new".into(),
-            root_uid: 902,
-            root_gid: 903,
-            subuid: 300000,
-            subgid: 400000,
-            host_engine: None,
-        };
+        let target = target_identity();
         let mut capability = vec![0; 24];
         capability[..4].copy_from_slice(&0x03000001u32.to_le_bytes());
         capability[20..].copy_from_slice(&900u32.to_le_bytes());
@@ -750,14 +755,7 @@ mod tests {
 
     #[test]
     fn unmapped_acl_qualifiers_are_preserved_without_collapsing_distinct_users() {
-        let target = Identity {
-            user: "new".into(),
-            root_uid: 902,
-            root_gid: 903,
-            subuid: 300000,
-            subgid: 400000,
-            host_engine: None,
-        };
+        let target = target_identity();
         let mut acl = vec![0; 20];
         acl[..4].copy_from_slice(&2u32.to_le_bytes());
         for (entry, id) in acl[4..].chunks_exact_mut(8).zip([800u32, 801]) {

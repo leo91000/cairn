@@ -3,11 +3,11 @@ import { execFileSync, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { readFile, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
 import process from 'node:process'
 import { chromium, expect, test } from '@playwright/test'
 import { closeNetworkFixture, networkPhaseDiagnostics } from '../../scripts/ci/network-phase-diagnostics.mjs'
 import { beaconRelayFixture } from './beacon-relay-fixture'
+import { bootstrapNetworkInstallation } from './network-bootstrap'
 import { captureNetworkTransport, networkTransportDiagnostics } from './network-transport-diagnostics'
 
 test('authenticated browser and Rust client keep using the observed route under network constraints', async () => {
@@ -15,13 +15,7 @@ test('authenticated browser and Rust client keep using the observed route under 
   const phases = networkPhaseDiagnostics(process.env.CAIRN_NETWORK_OUTPUT)
   phases.enter('fixture-start')
   const fixture = await beaconRelayFixture(4398, '198.18.103.1', process.env.CAIRN_NETWORK_FIXTURE_DIRECTORY)
-  const {
-    root,
-    url,
-    messages,
-    start,
-    beacon,
-  } = fixture
+  const { url, messages, beacon } = fixture
   let browser: Browser | undefined
   const evidence: {
     route: string
@@ -46,9 +40,9 @@ test('authenticated browser and Rust client keep using the observed route under 
     let diagnostic = ''
     child.stdout.on('data', chunk => output += chunk)
     child.stderr.on('data', chunk => diagnostic += chunk)
-    const exited = once(child, 'exit')
+    const closed = once(child, 'close')
     child.stdin.end(cookie)
-    const [code] = await exited
+    const [code] = await closed
     expect(code, diagnostic).toBe(0)
     return JSON.parse(output)
   }
@@ -156,37 +150,12 @@ test('authenticated browser and Rust client keep using the observed route under 
     phases.enter('page-navigate')
     await page.goto(url)
     const ownerEmail = `network-${process.env.CAIRN_NETWORK_SCENARIO}-${Date.now()}@example.test`
-    phases.enter('login-email')
-    await page.getByLabel('Email address').fill(ownerEmail)
-    await page.getByRole('button', { name: 'Send code', exact: true }).click()
-    await expect.poll(() => messages.length).toBe(1)
-    phases.enter('login-code')
-    await page.getByLabel('Email code').fill(messages[0]!.match(/\b\d{8}\b/)![0])
-    phases.enter('login-submit')
-    await page.getByRole('button', { name: 'Sign in', exact: true }).click()
-    phases.enter('claim-open')
-    await page.getByRole('button', { name: 'Add an installation', exact: true }).click()
-    const code = await page.getByLabel('Installation claim code').inputValue()
-    phases.enter('installation-start')
-    const installation = start('target/debug/cairn', {
-      DATA_DIR: join(root, 'data'),
-      AGENT_HOME: join(root, 'home'),
-      WORKSPACE_ROOTS: root,
-      NODE_ENV: 'test',
-      WORKER_ENABLED: 'false',
-      HOST: '127.0.0.1',
-      PORT: '4399',
-      CAIRN_BEACON_ORIGIN: url,
-      CAIRN_INSTALLATION_CLAIM_CODE: code,
-      CAIRN_INSTALLATION_NAME: 'Network bench installation',
+    const bootstrapStart = await bootstrapNetworkInstallation(page, fixture, phases, {
+      ownerEmail,
+      installationName: 'Network bench installation',
+      loginCodePhase: 'after-poll',
     })
-    const bootstrapStart = performance.now()
-    phases.enter('installation-bootstrap')
-    await expect(async () => {
-      expect(installation.exitCode).toBeNull()
-      await page.getByRole('button', { name: 'Refresh installations', exact: true }).click()
-      await expect(page).toHaveURL(/\/installations\/[^/]+\/$/)
-    }).toPass({ timeout: 30000 })
+
     phases.enter('route-bootstrap')
     await expect(page.getByRole('link', { name: 'New conversation', exact: true }).first()).toBeVisible()
     await expect(page.getByRole('status', { name: 'Connection route' })).toHaveAttribute('data-transport-route', 'relay')
@@ -205,10 +174,9 @@ test('authenticated browser and Rust client keep using the observed route under 
     if (packetLoss) {
       // Chat creation is not safely replayable after transport loss. Prepare it
       // on the authenticated relay, then exercise the idempotent message below.
-      const setupSession = await (await page.request.get(`${url}/api/account/session`)).json()
       const creationStarted = performance.now()
       const created = await page.request.post(`${url}${chatsPath}`, {
-        headers: { 'origin': url, 'x-csrf-token': setupSession.csrf },
+        headers: { 'origin': url, 'x-csrf-token': account.csrf },
         data: {},
       })
       expect(created.ok()).toBe(true)

@@ -364,7 +364,7 @@ internal fun MachinePage(
             SignalSection("Droits sur la machine")
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Note("Processus natif · GPU partagé · personnes de confiance")
-                NativeNodeMode(vm, node, actions.changed)
+                NativeNodeMode(vm, node, state.busy, actions.changed)
                 if (administrator)
                     TextButton(onClick = actions.reviewAgents) {
                         Text("Examiner l’accès administrateur des agents")

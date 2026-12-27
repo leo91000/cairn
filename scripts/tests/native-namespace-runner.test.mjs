@@ -14,10 +14,9 @@ import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
 
 const launcher = fileURLToPath(new URL('../ci/test-native-namespace.mjs', import.meta.url))
-const installationTests = [
+const namespaceTests = [
   { target: 'cairn_installation', name: 'native::systemd::directory_consumers::tests::persistent_mount_namespace_keeps_directory_ownership_without_tasks' },
 ]
-const namespaceTests = installationTests
 
 function invoke(args, overrides = {}) {
   const directory = mkdtempSync(path.join(os.tmpdir(), 'cairn-namespace-runner-'))
@@ -44,10 +43,8 @@ if (name === 'cargo') {
 }
 else if (name === 'installation-test') {
   const tests = ${JSON.stringify(testsByBinary)}[name];
-  if (!process.env.CAIRN_NAMESPACE_ABSENT) {
-    for (const test of tests) {
-      if (test !== process.env.CAIRN_NAMESPACE_MISSING_TEST) console.log(test + ': test');
-    }
+  for (const test of tests) {
+    if (test !== process.env.CAIRN_NAMESPACE_MISSING_TEST) console.log(test + ': test');
   }
 }
 else process.exit(Number(process.env.CAIRN_NAMESPACE_QUALIFICATION_STATUS || '0'));
@@ -108,13 +105,6 @@ describe('native namespace qualification launcher', () => {
     expect(result.calls.map(call => call.name)).toEqual(['cargo'])
   })
 
-  it('refuses namespace entry when the exact ignored case is absent', () => {
-    const result = invoke(['--sudo'], { CAIRN_NAMESPACE_ABSENT: '1' })
-    expect(result.status).not.toBe(0)
-    expect(result.stderr).toContain('Namespace qualification test is absent')
-    expect(result.calls.map(call => call.name)).toEqual(['cargo', 'installation-test'])
-  })
-
   it('propagates qualification failure', () => {
     const result = invoke(['--sudo'], { CAIRN_NAMESPACE_QUALIFICATION_STATUS: '19' })
     expect(result.status).toBe(19)
@@ -125,8 +115,8 @@ describe('native namespace qualification launcher', () => {
     for (const missing of namespaceTests) {
       const result = invoke(['--sudo'], { CAIRN_NAMESPACE_MISSING_TEST: missing.name })
       expect(result.status).not.toBe(0)
-      expect(result.calls.filter(call => call.name === 'sudo')).toEqual([])
-      expect(result.calls.filter(call => call.name === 'unshare')).toEqual([])
+      expect(result.stderr).toContain('Namespace qualification test is absent')
+      expect(result.calls.map(call => call.name)).toEqual(['cargo', 'installation-test'])
     }
   })
 })

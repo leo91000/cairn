@@ -190,13 +190,70 @@ async fn pending_vm_measurements_credit_only_the_owner_without_publishing_a_disk
     s.shutdown.cancel();
 }
 
+async fn seed_cancelled_native_run(
+    s: &Service,
+    run_id: &str,
+    availability: &str,
+    runner_id: Option<String>,
+) -> Value {
+    use crate::run_fixture::DbRunFixture;
+
+    let mut storage = json!({
+        "mode": "native",
+        "availability": availability,
+        "localBytes": 8192
+    });
+    if availability == "unavailable" {
+        storage["availabilityReason"] = "missing_native_directory".into();
+        storage["metricsAvailability"] = "stale".into();
+    }
+
+    let saved_run = run_id.to_owned();
+    let node_id = crate::nodes::LOCAL_NODE_ID;
+    s.store
+        .transaction(move |db| {
+            db.add_run_fixture(&json!({
+                "id": saved_run,
+                "taskId": id(),
+                "status": "cancelled",
+                "createdAt": 0,
+                "nodeId": node_id,
+                "isolated": true,
+                "snapshot": { "agent": { "id": crate::config::MAIN_AGENT_ID } },
+                "storage": storage
+            }))?;
+            if let Some(runner_id) = runner_id {
+                db.save_checkpoint_boundary(
+                    &saved_run,
+                    &json!({
+                        "nodeId": node_id,
+                        "runnerId": runner_id
+                    }),
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    s.store.run(run_id).await.unwrap()
+}
+
+fn assert_recovered_native_metrics(recovered: &Value) {
+    assert_eq!(recovered["storage"]["localBytes"], 16384);
+    assert_eq!(recovered["storage"]["activeLocalBytes"], 16384);
+    assert_eq!(recovered["storage"]["storage"], "local-directory-v1");
+    assert_eq!(recovered["storage"]["availability"], "available");
+    assert!(recovered["storage"].get("metricsAvailability").is_none());
+    assert!(recovered["storage"].get("availabilityReason").is_none());
+}
+
 #[tokio::test]
 async fn native_storage_refresh_marks_missing_metrics_stale_then_clears_on_recovery() {
-    use crate::{node_fixture::StoreNodeFixture, run_fixture::DbRunFixture};
+    use crate::node_fixture::StoreNodeFixture;
 
     let root = tempfile::tempdir().unwrap();
     let run_id = id();
-    let runner_id = id();
     let node_id = crate::nodes::LOCAL_NODE_ID;
     let missing_journal = Arc::new(AtomicBool::new(true));
     let controller = Router::new().fallback({
@@ -234,45 +291,11 @@ async fn native_storage_refresh_marks_missing_metrics_stale_then_clears_on_recov
         .await
         .unwrap();
 
-    let (saved_run, saved_checkpoint_run, saved_node, saved_runner) = (
-        run_id.clone(),
-        run_id.clone(),
-        node_id.to_owned(),
-        runner_id.clone(),
-    );
-    s.store
-        .transaction(move |db| {
-            db.add_run_fixture(&json!({
-                "id": saved_run,
-                "taskId": id(),
-                "status": "cancelled",
-                "createdAt": 0,
-                "nodeId": saved_node,
-                "isolated": true,
-                "snapshot": { "agent": { "id": crate::config::MAIN_AGENT_ID } },
-                "storage": {
-                    "mode": "native",
-                    "availability": "unavailable",
-                    "availabilityReason": "missing_native_directory",
-                    "metricsAvailability": "stale",
-                    "localBytes": 8192
-                }
-            }))?;
-            db.save_checkpoint_boundary(
-                &saved_checkpoint_run,
-                &json!({
-                    "nodeId": saved_node,
-                    "runnerId": saved_runner
-                }),
-            )?;
-            Ok(())
-        })
-        .await
-        .unwrap();
-
-    let missing = s.store.run(&run_id).await.unwrap();
-    refresh(&s, &missing).await.unwrap();
+    let available = seed_cancelled_native_run(&s, &run_id, "available", Some(id())).await;
+    assert_eq!(available["storage"]["availability"], "available");
+    refresh(&s, &available).await.unwrap();
     let recorded = s.store.run(&run_id).await.unwrap();
+    assert_eq!(recorded["storage"]["availability"], "unavailable");
     assert_eq!(recorded["storage"]["localBytes"], 8192);
     assert_eq!(recorded["storage"]["metricsAvailability"], "stale");
     assert_eq!(
@@ -283,11 +306,7 @@ async fn native_storage_refresh_marks_missing_metrics_stale_then_clears_on_recov
     missing_journal.store(false, Ordering::Relaxed);
     refresh(&s, &recorded).await.unwrap();
     let recovered = s.store.run(&run_id).await.unwrap();
-    assert_eq!(recovered["storage"]["localBytes"], 16384);
-    assert_eq!(recovered["storage"]["activeLocalBytes"], 16384);
-    assert_eq!(recovered["storage"]["storage"], "local-directory-v1");
-    assert_eq!(recovered["storage"]["availability"], "available");
-    assert!(recovered["storage"].get("metricsAvailability").is_none());
+    assert_recovered_native_metrics(&recovered);
 
     server.abort();
     s.shutdown.cancel();
@@ -338,36 +357,10 @@ async fn apply_delayed_storage_refresh_pair(
 
 #[tokio::test]
 async fn concurrent_native_storage_refreshes_preserve_observation_order() {
-    use crate::run_fixture::DbRunFixture;
-
     let root = tempfile::tempdir().unwrap();
     let s = service(root.path()).await;
     let run_id = id();
-    let saved_run = run_id.clone();
-    let node_id = crate::nodes::LOCAL_NODE_ID;
-    s.store
-        .transaction(move |db| {
-            db.add_run_fixture(&json!({
-                "id": saved_run,
-                "taskId": id(),
-                "status": "cancelled",
-                "createdAt": 0,
-                "nodeId": node_id,
-                "isolated": true,
-                "snapshot": { "agent": { "id": crate::config::MAIN_AGENT_ID } },
-                "storage": {
-                    "mode": "native",
-                    "availability": "unavailable",
-                    "availabilityReason": "missing_native_directory",
-                    "metricsAvailability": "stale",
-                    "localBytes": 8192
-                }
-            }))?;
-            Ok(())
-        })
-        .await
-        .unwrap();
-    let run = s.store.run(&run_id).await.unwrap();
+    let run = seed_cancelled_native_run(&s, &run_id, "unavailable", None).await;
 
     apply_delayed_storage_refresh_pair(
         &s,
@@ -386,11 +379,7 @@ async fn concurrent_native_storage_refreshes_preserve_observation_order() {
     )
     .await;
     let recovered = s.store.run(&run_id).await.unwrap();
-    assert_eq!(recovered["storage"]["localBytes"], 16384);
-    assert_eq!(recovered["storage"]["activeLocalBytes"], 16384);
-    assert_eq!(recovered["storage"]["storage"], "local-directory-v1");
-    assert_eq!(recovered["storage"]["availability"], "available");
-    assert!(recovered["storage"].get("metricsAvailability").is_none());
+    assert_recovered_native_metrics(&recovered);
 
     apply_delayed_storage_refresh_pair(
         &s,

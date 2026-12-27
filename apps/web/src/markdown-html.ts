@@ -69,6 +69,11 @@ const ROW_ARRIVAL: Keyframe[] = [
 
 // Fade only the characters after the words the reader has already seen.
 function revealAfter(node: Node, seen: number) {
+  if (node instanceof Text) {
+    revealText(node, seen)
+    return
+  }
+
   const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT)
   for (let text = walker.nextNode() as Text | null; text; text = walker.nextNode() as Text | null) {
     if (seen < text.length)

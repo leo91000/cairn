@@ -30,7 +30,7 @@ pub fn directory(state: &Path, run: &str) -> Result<PathBuf> {
 
 /// The directory of all workloads. A Linux node mounts its data pool here. A
 /// Mac has no bind mounts, so this links to the path that workloads see.
-pub(super) fn data_root(state: &Path) -> PathBuf {
+pub(crate) fn data_root(state: &Path) -> PathBuf {
     let pool = state.join("native-data");
     if cfg!(target_os = "macos")
         && let Ok(target) = std::fs::read_link(&pool)

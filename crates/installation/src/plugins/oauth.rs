@@ -414,7 +414,9 @@ async fn post(
 
 fn credentials(
     response: &Value,
-    flow: &Flow,
+    client_id: &str,
+    client_secret: Option<&str>,
+    scopes: &[String],
     oauth: &OAuth,
     previous: Option<&Value>,
 ) -> Result<Value> {
@@ -443,8 +445,7 @@ fn credentials(
     }
     if let Some(granted) = response["scope"].as_str() {
         let granted = granted.split_whitespace().collect::<Vec<_>>();
-        if flow
-            .scopes
+        if scopes
             .iter()
             .any(|scope| !granted.contains(&scope.as_str()))
         {
@@ -456,10 +457,12 @@ fn credentials(
     Ok(json!({
         "token": access,
         "oauth": {
-            "tokenUrl": oauth.token_url, "clientId": flow.client_id,
-            "clientSecret": flow.client_secret, "refreshToken": refresh,
+            "tokenUrl": oauth.token_url,
+            "clientId": client_id,
+            "clientSecret": client_secret,
+            "refreshToken": refresh,
             "expiresAt": now() + response["expires_in"].as_i64().unwrap_or(3600).clamp(1, 31_536_000) * 1000,
-            "scope": response["scope"].as_str().map_or_else(|| flow.scopes.join(" "), str::to_owned),
+            "scope": response["scope"].as_str().map_or_else(|| scopes.join(" "), str::to_owned),
         },
     }))
 }
@@ -512,7 +515,14 @@ pub async fn callback(s: &Service, parameters: &Value, binding: &str) -> Result<
             fields.push(("client_secret".into(), secret.clone()));
         }
         let response = post(s, &package.manifest, &oauth.token_url, &fields).await?;
-        credentials(&response, &flow, oauth, None)
+        credentials(
+            &response,
+            &flow.client_id,
+            flow.client_secret.as_deref(),
+            &flow.scopes,
+            oauth,
+            None,
+        )
     }
     .await;
     let mut flows = s.plugins.oauth_flows.flows.lock().unwrap();
@@ -637,12 +647,14 @@ async fn access_token_with(
         .as_str()
         .filter(|v| !v.is_empty())
         .ok_or_else(|| Error::unauthorized("This account needs to be reconnected."))?;
+    let client_id = text(metadata, "clientId");
+    let client_secret = metadata["clientSecret"].as_str();
     let mut fields = vec![
         ("grant_type".into(), "refresh_token".into()),
         ("refresh_token".into(), refresh.to_owned()),
-        ("client_id".into(), text(metadata, "clientId").to_owned()),
+        ("client_id".into(), client_id.to_owned()),
     ];
-    if let Some(secret) = metadata["clientSecret"].as_str() {
+    if let Some(secret) = client_secret {
         fields.push(("client_secret".into(), secret.to_owned()));
     }
     let expected = connection.clone();
@@ -693,29 +705,18 @@ async fn access_token_with(
         saved.clone()
     } else {
         let response = post(s, &package.manifest, &oauth.token_url, &fields).await?;
-        let flow = Flow {
-            id: id(),
-            plugin: connection.plugin_id.clone(),
-            package_digest: package.digest.clone(),
-            binding: String::new(),
-            instance: Some(connection.id.clone()),
-            revision: Some(connection.revision.clone()),
-            settings: connection.settings.clone(),
-            url: String::new(),
-            redirect: String::new(),
-            verifier: String::new(),
-            client_id: text(metadata, "clientId").to_owned(),
-            client_secret: metadata["clientSecret"].as_str().map(str::to_owned),
-            scopes: text(metadata, "scope")
-                .split_whitespace()
-                .map(str::to_owned)
-                .collect(),
-            expires: 0,
-            state: "completed",
-            credential: None,
-            message: None,
-        };
-        credentials(&response, &flow, oauth, Some(&saved))?
+        let scopes = text(metadata, "scope")
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        credentials(
+            &response,
+            client_id,
+            client_secret,
+            &scopes,
+            oauth,
+            Some(&saved),
+        )?
     };
     let encrypted = s.vault.encrypt(&key, &refreshed)?;
     if let Some(authority) = management {

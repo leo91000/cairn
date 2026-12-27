@@ -25,15 +25,23 @@ DOCKER = shutil.which('docker')
 BASE = 'python:3.13-slim-trixie@sha256:3dd7cc108ec1493442514f5c2a871af6af0ec31d768ff6e378a93340c3b3db5f'
 
 
-def command(args, timeout=180, **kwargs):
+def command(args, timeout=180, expected_failure_phase=None, **kwargs):
     # The supervisor discards Docker's stderr. The fixture's Docker seam
     # records the real failed commands, with fixture secrets redacted.
     installation = kwargs.get('env', {}).get('CAIRN_INSTALLATION_ROOT')
     failures = Path(installation) / 'docker-failures.jsonl' if installation else None
     seen = failures.stat().st_size if failures and failures.exists() else 0
     try:
-        return subprocess.check_output(args, stderr=subprocess.PIPE, timeout=timeout, **kwargs)
+        output = subprocess.check_output(args, stderr=subprocess.PIPE, timeout=timeout, **kwargs)
     except subprocess.CalledProcessError as error:
+        if expected_failure_phase:
+            for line in error.stderr.splitlines():
+                if not line.startswith(b'{'):
+                    continue
+                event = json.loads(line)
+                if event.get('event') == 'installation_update_failed' and event.get('phase') == expected_failure_phase:
+                    return
+
         details = [f'$ {shlex.join(map(str, args))}', f'exit {error.returncode}',
                    error.stderr.decode(errors='replace').rstrip()]
 
@@ -45,6 +53,10 @@ def command(args, timeout=180, **kwargs):
                                 f'exit {record["exit"]}', record['stderr'].rstrip()]
 
         raise RuntimeError('Container fixture command failed:\n' + '\n'.join(details)) from error
+
+    if expected_failure_phase:
+        raise AssertionError(f'An unhealthy candidate must fail during {expected_failure_phase}')
+    return output
 
 
 def reserve_port(reservation):
@@ -300,7 +312,7 @@ fetch('http://127.0.0.1:%d/internal/deployment-lease', {
                 rows = json.loads(command([DOCKER, 'inspect', *identifiers]))
                 return sorted((row['Id'], row['State']['StartedAt']) for row in rows)
 
-            for image, interrupted in ((approved, False), (failed, False), (failed_http, True)):
+            for image in (approved, failed, failed_http):
                 if image in (failed, failed_http):
                     beacon.terminate()
                     beacon.wait(timeout=15)
@@ -310,7 +322,7 @@ fetch('http://127.0.0.1:%d/internal/deployment-lease', {
                 committed = json.loads((root / 'installation.json').read_text())['image']
                 repaired = root / 'candidate-repaired'
                 repaired.unlink(missing_ok=True)
-                if interrupted:
+                if image == failed_http:
                     owner = str(uuid.uuid4())
                     acquire(owner)
                     journal = json.loads((root / 'installation.json').read_text())
@@ -322,16 +334,10 @@ fetch('http://127.0.0.1:%d/internal/deployment-lease', {
                     deployment['services']['runner']['image'] = image
                     (root / 'compose.json').write_text(json.dumps(deployment))
                     command([str(root / 'bin/docker'), 'compose', '-f', str(root / 'compose.json'), 'up', '-d'], env=env)
-                    expected_state = 'running' if image == failed_http else 'restarting'
-                    wait(lambda: json.loads(command(docker + ['ps', '--all', '--format', 'json', 'manager']))['State'] == expected_state)
+                    wait(lambda: json.loads(command(docker + ['ps', '--all', '--format', 'json', 'manager']))['State'] == 'running')
                 update = ['python3', str(REPO / 'deploy/installations/host.py'), origin, '--update']
                 if image in (failed, failed_http):
-                    try:
-                        command(update, env=env, timeout=300)
-                    except RuntimeError:
-                        pass
-                    else:
-                        raise AssertionError('An unhealthy candidate must fail without committing or rolling back')
+                    command(update, env=env, timeout=300, expected_failure_phase='compose_up')
                     pending = json.loads((root / 'installation.json').read_text())
                     assert pending['image'] == committed and pending['pendingImage'] == image
                     assert pending['leaseAcquired'] and pending.get('leaseOwner')

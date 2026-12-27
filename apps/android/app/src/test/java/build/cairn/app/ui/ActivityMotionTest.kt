@@ -2,17 +2,13 @@ package build.cairn.app.ui
 
 import android.provider.Settings
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
-import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshots.Snapshot
-import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.SemanticsNodeInteraction
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
@@ -56,7 +52,7 @@ class ActivityMotionTest {
 
     private fun showSteps(vararg items: ActivityPresentation) {
         steps = items.toList()
-        compose.setContent { Fixture { AgentActions("group", steps, hideRunning = false) } }
+        compose.setContent { ActivityFixture { AgentActions("group", steps, hideRunning = false) } }
     }
 
     /** Changes what is shown, as the stream would, without waiting for the next frame. */
@@ -184,7 +180,7 @@ class ActivityMotionTest {
         steps = listOf(command(1), command(2))
         compose.setContent {
             CompositionLocalProvider(LocalLiveMoments provides opening::live) {
-                Fixture { AgentActions("group", steps, hideRunning = false) }
+                ActivityFixture { AgentActions("group", steps, hideRunning = false) }
             }
         }
         open()
@@ -194,13 +190,7 @@ class ActivityMotionTest {
         compose.mainClock.autoAdvance = false
         change { steps = steps + command(3) }
         compose.mainClock.advanceTimeBy(300)
-        assertEquals(
-            2,
-            compose
-                .onAllNodesWithTag("agent-step", useUnmergedTree = true)
-                .fetchSemanticsNodes()
-                .size,
-        )
+        compose.onAllNodesWithTag("agent-step", useUnmergedTree = true).assertCountEquals(2)
         // No intervening render after the opening grace period. The tap is the first live update.
         now = OPENING_GRACE_MS
         compose.onNodeWithText("Suivantes (1)").performClick()
@@ -250,20 +240,14 @@ class ActivityMotionTest {
     @Test
     fun aPinnedPageDoesNotReplayHiddenCompletionsWhenRevealed() {
         steps = listOf(command(1), command(2, "En cours"), command(3, "En cours"))
-        compose.setContent { Fixture { AgentActions("group", steps, hideRunning = true) } }
+        compose.setContent { ActivityFixture { AgentActions("group", steps, hideRunning = true) } }
         open()
         val rest = node("agent-step-mark", 0).right()
         compose.mainClock.autoAdvance = false
         change { steps = listOf(command(1), command(2, "Échec", failed = true), command(3)) }
         compose.mainClock.advanceTimeByFrame()
         compose.mainClock.advanceTimeBy(40)
-        assertEquals(
-            1,
-            compose
-                .onAllNodesWithTag("agent-step", useUnmergedTree = true)
-                .fetchSemanticsNodes()
-                .size,
-        )
+        compose.onAllNodesWithTag("agent-step", useUnmergedTree = true).assertCountEquals(1)
         compose.onNodeWithText("Suivantes (2)").performClick()
         compose.mainClock.advanceTimeBy(48)
         assertEquals(rest, node("agent-step-mark", 1).right())
@@ -283,23 +267,15 @@ class ActivityMotionTest {
         change { steps = steps + command(3) }
         compose.mainClock.advanceTimeByFrame()
         compose.mainClock.advanceTimeBy(48)
-        assertEquals(
-            2,
-            compose
-                .onAllNodesWithTag("agent-actions-summary", useUnmergedTree = true)
-                .fetchSemanticsNodes()
-                .size,
-        )
+        compose
+            .onAllNodesWithTag("agent-actions-summary", useUnmergedTree = true)
+            .assertCountEquals(2)
         assertEquals(header, compose.onNodeWithTag("agent-actions").getBoundsInRoot())
 
         compose.mainClock.advanceTimeBy(QUICK_MS + 100L)
-        assertEquals(
-            1,
-            compose
-                .onAllNodesWithTag("agent-actions-summary", useUnmergedTree = true)
-                .fetchSemanticsNodes()
-                .size,
-        )
+        compose
+            .onAllNodesWithTag("agent-actions-summary", useUnmergedTree = true)
+            .assertCountEquals(1)
     }
 
     @Test
@@ -323,13 +299,9 @@ class ActivityMotionTest {
         compose.mainClock.advanceTimeBy(32)
         assertTrue(node("agent-step-connector", 1).height() > 4.dp)
         assertTrue(compose.onNodeWithTag("agent-timeline", useUnmergedTree = true).height() > open)
-        assertEquals(
-            1,
-            compose
-                .onAllNodesWithTag("agent-actions-summary", useUnmergedTree = true)
-                .fetchSemanticsNodes()
-                .size,
-        )
+        compose
+            .onAllNodesWithTag("agent-actions-summary", useUnmergedTree = true)
+            .assertCountEquals(1)
     }
 
     private var added by mutableStateOf(3)
@@ -338,7 +310,7 @@ class ActivityMotionTest {
     @Test
     fun theDiffShareShowsAtRestThenMovesWhenItsCountsChange() {
         compose.mainClock.autoAdvance = false
-        compose.setContent { Fixture { Row { DiffBar(added, removed) } } }
+        compose.setContent { ActivityFixture { Row { DiffBar(added, removed) } } }
         compose.mainClock.advanceTimeByFrame()
         assertEquals(32.dp, compose.onNodeWithTag("diff-bar").width())
         assertEquals(24.dp, compose.onNodeWithTag("diff-bar-added").width())
@@ -358,7 +330,7 @@ class ActivityMotionTest {
         compose.mainClock.autoAdvance = false
         compose.setContent {
             CompositionLocalProvider(LocalLiveMoments provides { false }) {
-                Fixture { Row { DiffBar(added, removed) } }
+                ActivityFixture { Row { DiffBar(added, removed) } }
             }
         }
         compose.mainClock.advanceTimeByFrame()
@@ -372,7 +344,7 @@ class ActivityMotionTest {
     fun animationsOffSetTheDiffShareAtOnce() {
         setAnimatorScale(0f)
         compose.mainClock.autoAdvance = false
-        compose.setContent { Fixture { Row { DiffBar(added, removed) } } }
+        compose.setContent { ActivityFixture { Row { DiffBar(added, removed) } } }
         compose.mainClock.advanceTimeByFrame()
         change { added = 1 }
         compose.mainClock.advanceTimeByFrame()
@@ -398,7 +370,7 @@ class ActivityMotionTest {
                         )
                     ),
             )
-        compose.setContent { Fixture { ActivityCard(event) } }
+        compose.setContent { ActivityFixture { ActivityCard(event) } }
         compose.mainClock.autoAdvance = false
         compose.onNodeWithTag("activity-details", useUnmergedTree = true).assertDoesNotExist()
         compose.onNodeWithTag("activity-card-toggle").performClick()
@@ -413,12 +385,5 @@ class ActivityMotionTest {
             "the details open their height: $opening of $open",
             opening.bottom - opening.top < open.bottom - open.top - 4.dp,
         )
-    }
-}
-
-@Composable
-private fun Fixture(content: @Composable () -> Unit) {
-    CairnTheme("dark") {
-        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) { content() }
     }
 }

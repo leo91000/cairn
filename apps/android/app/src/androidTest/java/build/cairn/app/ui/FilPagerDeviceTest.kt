@@ -10,7 +10,6 @@ import androidx.test.platform.app.InstrumentationRegistry
 import build.cairn.app.data.*
 import build.cairn.app.diagnostics.PerfScreen
 import build.cairn.app.diagnostics.Performance
-import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 import kotlinx.coroutines.flow.first
 import okhttp3.mockwebserver.*
@@ -25,22 +24,7 @@ class FilPagerDeviceTest {
     @get:Rule val compose = createComposeRule()
 
     private val now = System.currentTimeMillis()
-    private val main =
-        Agent(
-            exclusiveNodes = emptyList(),
-            plugins = emptyList(),
-            revision = "",
-            createdAt = 0,
-            access =
-                AccessPolicy(
-                    mcpTools = build.cairn.contracts.McpTools(emptyMap()),
-                    projects = null,
-                    skills = null,
-                    mcps = null,
-                ),
-            id = MAIN_AGENT_ID,
-            name = "Agent principal",
-        )
+    private val main = mainAgentFixture("Agent principal")
     private val chats =
         listOf(
             Chat(
@@ -76,15 +60,6 @@ class FilPagerDeviceTest {
         InstrumentationRegistry.getInstrumentation().uiAutomation.executeShellCommand(command).use {
             android.os.ParcelFileDescriptor.AutoCloseInputStream(it).bufferedReader().readText()
         }
-
-    private fun stream(state: LiveState): MockResponse {
-        val frame =
-            "event: batch\nid: 1\ndata: ${wireJson.encodeToString(LiveBatch(emptyList(), state, true, false))}\n\n"
-        return MockResponse()
-            .setHeader("Content-Type", "text/event-stream")
-            .setBody(frame + ": keepalive\n\n".repeat(100000))
-            .throttleBody(frame.toByteArray().size.toLong(), 1, TimeUnit.SECONDS)
-    }
 
     private fun swipe(from: Int, to: Int) {
         val y =
@@ -129,10 +104,10 @@ class FilPagerDeviceTest {
                                     )
                                 )
                             path == "/api/installations/fixture/api/chats/stream" ->
-                                stream(LiveState(chats = chats))
+                                stateBatchResponse(LiveState(chats = chats))
                             path.startsWith("/api/installations/fixture/api/chats/") &&
                                 path.endsWith("/stream") ->
-                                stream(
+                                stateBatchResponse(
                                     LiveState(
                                         chat =
                                             chats.first {
@@ -143,33 +118,14 @@ class FilPagerDeviceTest {
                             path == "/api/installations/fixture/api/overview" ||
                                 path.endsWith("/models") ||
                                 path == "/api/installations/fixture/api/accounts" -> json("{}")
-                            else ->
-                                json(
-                                    if (
-                                        request.requestUrl
-                                            ?.encodedPath
-                                            ?.endsWith("/api/projects") == true
-                                    )
-                                        """{"projects":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/agents") ==
-                                            true
-                                    )
-                                        """{"agents":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
-                                            true
-                                    )
-                                        """{"mcps":[]}"""
-                                    else "[]"
-                                )
+                            else -> json(emptyCollectionBody(request.requestUrl?.encodedPath))
                         }
                     }
                 }
             val origin = server.url("/").toString()
             val app = ApplicationProvider.getApplicationContext<Application>()
 
-            val vm = CairnViewModel(app, FilPagerVault(), beaconOrigin = "")
+            val vm = CairnViewModel(app, MemoryVault(), beaconOrigin = "")
             compose.setContent {
                 LaunchedEffect(Unit) {
                     vm.state.first { it.ready }
@@ -210,15 +166,5 @@ class FilPagerDeviceTest {
                 vm.api.closeStreams()
             }
         }
-    }
-}
-
-private class FilPagerVault : SessionVault {
-    private val values = mutableMapOf<String, String>()
-
-    override fun read(origin: String) = values[origin]
-
-    override fun write(origin: String, cookie: String?) {
-        if (cookie == null) values.remove(origin) else values[origin] = cookie
     }
 }

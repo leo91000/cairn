@@ -111,9 +111,6 @@
 /* The working indicator's detail line opens under its centred title. */
 .souffle-detail { grid-template-rows: 0fr; opacity: 0; transition: grid-template-rows 0.22s var(--ease-signal), opacity 0.18s var(--ease-signal); }
 .souffle-detail.open { grid-template-rows: 1fr; opacity: 1; }
-@media (prefers-reduced-motion: reduce) {
-  .working-slot-enter-active, .working-slot-leave-active, .souffle-detail { transition: none; }
-}
 
 /* « Veille »: an idle agent waiting for its background tasks. A slow dashed ring and a calm dot,
    never the breath, so a long wait reads as a process running rather than an agent thinking. */
@@ -201,11 +198,9 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .souffle-halo::after, .souffle-halo > .souffle-core, .veille-ring::before, .veille-dot, .live-dot, .side-question-spin, .avatar-orbit, .avatar-orbit::before { animation: none; }
   .souffle-sweep { color: var(--color-ink); background: none; }
   .avatar-orbit { background: none; }
   .avatar-orbit::before { opacity: 0.35; }
-  .lift, .press, .signal-pop-enter-active, .signal-pop-leave-active { transition: none; }
   .lift:hover { transform: none; }
 }
 

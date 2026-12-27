@@ -149,6 +149,5 @@ export function useDeviceSignIn(plugin: () => string, onCompleted: (flow: Device
     start,
     cancel,
     consumed,
-    stop,
   }
 }

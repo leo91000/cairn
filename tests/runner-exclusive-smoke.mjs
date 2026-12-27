@@ -13,6 +13,7 @@ import {
 import path from 'node:path'
 import process from 'node:process'
 import { setTimeout } from 'node:timers/promises'
+import { runnerPoll } from './runner-probe.mjs'
 import { inspectLocalDisk, prepareLocalStorage } from './runner-storage-smoke.mjs'
 
 async function main() {
@@ -25,19 +26,7 @@ async function main() {
   const android = process.env.CAIRN_EXCLUSIVE_ANDROID === 'true'
   const envelopeMiB = android ? 12288 : 4096
   let url
-  const entries = []
-
-  async function until(operation, timeout = 180000) {
-    const deadline = Date.now() + timeout
-    while (Date.now() < deadline) {
-      const result = await operation()
-      if (result)
-        return result
-      await setTimeout(100)
-    }
-
-    throw new Error('Exclusive VM qualification timed out')
-  }
+  const until = runnerPoll('Exclusive VM qualification')
 
   async function request(route, method = 'GET', body) {
     return fetch(url + route, {
@@ -93,7 +82,7 @@ for(const pid of fs.readdirSync('/proc').filter(v=>/^\\d+$/.test(v))){
     for (const directory of ['workspace', 'home', 'output', 'chat-input'])
       await mkdir(path.join(source, directory), { recursive: true })
     await writeFile(path.join(source, 'chat-input/messages.json'), '[]')
-    await copyFile(new URL('./fixtures/nested-kvm-resume.c', import.meta.url), path.join(source, 'workspace/nested-kvm-resume.c'))
+    await copyFile(new URL('./fixtures/nested-kvm.c', import.meta.url), path.join(source, 'workspace/nested-kvm.c'))
     await copyFile(new URL('./fixtures/exclusive-inbox.mjs', import.meta.url), path.join(source, 'workspace/exclusive-inbox.mjs'))
     const fixture = `
 import assert from 'node:assert/strict';
@@ -112,8 +101,8 @@ let nested;
 let androidBoot;
 let env;
 if(mode==='victim'){
-  execFileSync('cc',['-Wall','-Wextra','-Werror','-O2',root+'/workspace/nested-kvm-resume.c','-o',root+'/workspace/nested-live'],{timeout:30000});
-  nested=spawn(root+'/workspace/nested-live',[],{stdio:['ignore','pipe','pipe']});
+  execFileSync('cc',['-Wall','-Wextra','-Werror','-O2',root+'/workspace/nested-kvm.c','-o',root+'/workspace/nested-live'],{timeout:30000});
+  nested=spawn(root+'/workspace/nested-live',['--retained'],{stdio:['ignore','pipe','pipe']});
   nested.stdout.pipe(process.stdout);nested.stderr.pipe(process.stderr);
 }
 if(android){
@@ -158,14 +147,12 @@ console.log('exclusive-live-ok '+mode+' pid='+process.pid);
       ],
     }
     await writeFile(path.join(root, 'data/runner-plans', `${id}.json`), JSON.stringify(plan))
-    const entry = {
+    return {
       id,
       runId,
       source,
       mode,
     }
-    entries.push(entry)
-    return entry
   }
 
   try {
@@ -176,12 +163,7 @@ console.log('exclusive-live-ok '+mode+' pid='+process.pid);
     docker('run', '-d', '--name', name, '--user', '0:0', '--read-only', '--cap-drop', 'ALL', ...capabilities.flatMap(cap => ['--cap-add', cap]), '--security-opt', 'apparmor=unconfined', '--security-opt', 'seccomp=unconfined', '--device', '/dev/kvm', '--device', '/dev/net/tun', '--sysctl', 'net.ipv4.ip_forward=1', '--sysctl', 'net.ipv6.conf.all.disable_ipv6=1', '--tmpfs', '/run', '--tmpfs', '/tmp', '-v', `${root}/data:/data`, '-v', `${root}/state:/runner-state`, '-p', '127.0.0.1::4311', '--memory', `${envelopeMiB}m`, '--cpus', '3', '-e', 'CONCURRENCY=4', '-e', 'CAIRN_READY_VM_POOL=false', '-e', 'RUST_LOG=warn,cairn_performance=info', '--entrypoint', '/usr/local/bin/cairn', image, 'runner-broker')
     url = `http://${docker('port', name, '4311/tcp')}`
     await until(() => fetch(`${url}/health`).then(response => response.ok).catch(() => false))
-    const fixture = await prepareLocalStorage({
-      root,
-      docker,
-      name,
-      api,
-    })
+    const fixture = await prepareLocalStorage({ api })
     const owner = await makeEntry(fixture.storage, 'owner')
     const victim = await makeEntry(fixture.storage, 'victim')
     const waiting = await makeEntry(fixture.storage, 'waiting')
@@ -227,7 +209,7 @@ console.log('exclusive-live-ok '+mode+' pid='+process.pid);
     await api('/exclusive/release', 'POST', { id: held.id, epoch: held.epoch })
     await requireNestedProgress(pausedNestedCounter)
     assert.equal(snapshot(victim).pid, before.pid, 'The same live VMM resumes')
-    assert.ok(logs(victim).includes(`tick victim pid=${guestPid}`))
+    await until(() => logs(victim).slice(paused.length).includes(`tick victim pid=${guestPid} count=`), 180000, 'Resumed guest tick')
 
     const health = await (await api('/health')).json()
     const hostMemoryBefore = hostAvailableMemoryMiB()

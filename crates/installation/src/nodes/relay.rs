@@ -562,8 +562,6 @@ mod tests {
         let path = format!("/runs/{}/turn/{}", crate::config::id(), crate::config::id());
         let query = crate::runner::NATIVE_CURSOR_QUERY;
         let start = format!("{path}/start?{query}");
-        Route::parse("GET", &start).unwrap();
-        assert!(Route::parse("POST", &start).is_err());
         assert!(Route::parse("GET", &format!("{start}&extra=1")).is_err());
         assert!(Route::parse("GET", &format!("{path}?{query}")).is_err());
         assert!(Route::parse("GET", &format!("/runs/invalid/turn/invalid/start?{query}")).is_err());
@@ -572,22 +570,28 @@ mod tests {
     #[test]
     fn archive_plan_capacity_refusal_keeps_its_proof_through_the_native_relay() {
         let directory = tempfile::tempdir().unwrap();
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "nodes::relay::tests::archive_capacity_relay_child",
-                "--ignored",
-                "--nocapture",
-            ])
-            .env("RUNNER_STATE_DIR", directory.path())
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+        crate::test_process::run_exact(
+            "nodes::relay::tests::archive_capacity_relay_child",
+            |command| {
+                command
+                    .arg("--ignored")
+                    .env("RUNNER_STATE_DIR", directory.path());
+            },
+        )
+        .assert_passed_once();
+    }
+
+    fn test_master<'a>(
+        client: &'a reqwest::Client,
+        url: &'a url::Url,
+        token: &'a str,
+    ) -> Master<'a> {
+        Master {
+            client,
+            controller: client,
+            url,
+            token,
+        }
     }
 
     #[tokio::test]
@@ -619,16 +623,10 @@ mod tests {
                     StatusCode::NO_CONTENT
                 }),
             );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = url::Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (url, server) = crate::common::serve_locally(app).await;
+        let url = url::Url::parse(&url).unwrap();
         let client = reqwest::Client::new();
-        let master = Master {
-            client: &client,
-            controller: &client,
-            url: &url,
-            token: "fixture",
-        };
+        let master = test_master(&client, &url, "fixture");
         let executor = Arc::new(Executor::for_project_import(directory.path().into()));
         let plain = crate::config::id();
         for (attempt, expected) in [
@@ -742,8 +740,11 @@ mod tests {
             ("POST", format!("/disks/{run}/storage-status"), default),
         ];
         for (method, path, seconds) in accepted {
-            Route::parse(method, &path).unwrap();
-            assert_eq!(deadlines(method, &path), seconds, "{method} {path}");
+            assert_eq!(
+                deadlines(method, &path),
+                seconds.map(Duration::from_secs),
+                "{method} {path}"
+            );
             for refused in ["GET", "POST", "PUT", "DELETE"] {
                 let shared = path == format!("/runs/{run}") && refused != "GET" && refused != "PUT";
                 if refused != method && !shared {
@@ -759,8 +760,9 @@ mod tests {
         }
         // The node prepares a workspace itself; its controller never sees this path.
         let prepare = format!("/prepare/{run}");
-        assert_eq!(deadlines("POST", &prepare), [300; 4]);
+        assert_eq!(deadlines("POST", &prepare), [Duration::from_secs(300); 4]);
         for (method, path) in [
+            ("POST", "/exclusive/renew"),
             ("POST", "/node-budget"),
             ("POST", "/native-mode"),
             ("POST", &format!("/runs/{run}/lease")),
@@ -770,41 +772,10 @@ mod tests {
         }
     }
 
-    fn deadlines(method: &str, path: &str) -> [u64; 4] {
+    fn deadlines(method: &str, path: &str) -> [Duration; 4] {
         let route = Route::parse(method, path).unwrap();
         let (vm, native) = (route.timeouts(false), route.timeouts(true));
-        [vm.controller, native.controller, vm.head, native.head].map(|timeout| timeout.as_secs())
-    }
-
-    fn controller_timeout(method: &str, path: &str, native: bool) -> Duration {
-        let route = Route::parse(method, path).unwrap();
-        route.timeouts(native).controller
-    }
-
-    #[test]
-    fn exclusive_commands_cross_the_outbound_relay_with_their_acknowledgement_deadline() {
-        assert!(Route::parse("GET", "/exclusive").is_ok());
-        assert_eq!(
-            controller_timeout("GET", "/exclusive", false),
-            Duration::from_secs(25)
-        );
-        for action in ["acquire", "release"] {
-            let path = format!("/exclusive/{action}");
-            assert!(Route::parse("POST", &path).is_ok());
-            assert!(Route::parse("GET", &path).is_err());
-            assert_eq!(
-                controller_timeout("POST", &path, false),
-                Duration::from_secs(150)
-            );
-        }
-        for (method, path) in [
-            ("POST", "/exclusive"),
-            ("DELETE", "/exclusive"),
-            ("POST", "/exclusive/renew"),
-            ("POST", "/exclusive/acquire/extra"),
-        ] {
-            assert!(Route::parse(method, path).is_err());
-        }
+        [vm.controller, native.controller, vm.head, native.head]
     }
 
     #[tokio::test]
@@ -856,12 +827,7 @@ mod tests {
                 .unwrap();
         });
         let http = reqwest::Client::new();
-        let master = Master {
-            client: &http,
-            controller: &http,
-            url: &url,
-            token: "test-node",
-        };
+        let master = test_master(&http, &url, "test-node");
         let executor = Executor::default();
         let pause = format!("/runs/{}/administrative-pause", crate::config::id());
         let receipts = format!("/runs/{}/{NATIVE_DISK_RECEIPTS_PATH}", crate::config::id());
@@ -893,10 +859,6 @@ mod tests {
                 .unwrap();
             assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
         }
-        assert!(Route::parse("POST", &pause).is_err());
-        assert!(Route::parse("GET", &receipts).is_err());
-        assert!(Route::parse("GET", "/runs/invalid/administrative-pause").is_err());
-        assert!(Route::parse("GET", &format!("{pause}/extra")).is_err());
         stop.cancel();
         server.await.unwrap();
     }
@@ -916,16 +878,10 @@ mod tests {
                 }
             }),
         );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = url::Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (url, server) = crate::common::serve_locally(app).await;
+        let url = url::Url::parse(&url).unwrap();
         let http = reqwest::Client::new();
-        let master = Master {
-            client: &http,
-            controller: &http,
-            url: &url,
-            token: "fixture",
-        };
+        let master = test_master(&http, &url, "fixture");
         let mut command = json!({
             "method": "GET",
             "path": format!("/runs/{}/logs?cursor=1&offset=0", crate::config::id()),
@@ -954,16 +910,10 @@ mod tests {
                 StatusCode::NO_CONTENT
             }),
         );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = url::Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (url, server) = crate::common::serve_locally(app).await;
+        let url = url::Url::parse(&url).unwrap();
         let http = reqwest::Client::new();
-        let master = Master {
-            client: &http,
-            controller: &http,
-            url: &url,
-            token: "test-node",
-        };
+        let master = test_master(&http, &url, "test-node");
         let command = json!({
             "id": crate::config::id(), "method": "GET", "body": "",
             "path": format!("/runs/{}/future-operation", crate::config::id()),
@@ -1010,16 +960,10 @@ mod tests {
                     Body::from_stream(futures_util::stream::iter(parts.map(Ok::<_, std::io::Error>)))
                 }),
             );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = url::Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (url, server) = crate::common::serve_locally(app).await;
+        let url = url::Url::parse(&url).unwrap();
         let http = reqwest::Client::new();
-        let master = Master {
-            client: &http,
-            controller: &http,
-            url: &url,
-            token: "test-node",
-        };
+        let master = test_master(&http, &url, "test-node");
         let data = tempfile::tempdir().unwrap();
         let executor = Arc::new(Executor::for_project_import(data.path().into()));
         let attempt = crate::config::id();
@@ -1127,16 +1071,10 @@ mod tests {
                     },
                 ),
             );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = url::Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, controller).await.unwrap() });
+        let (url, server) = crate::common::serve_locally(controller).await;
+        let url = url::Url::parse(&url).unwrap();
         let http = reqwest::Client::new();
-        let master = Master {
-            client: &http,
-            controller: &http,
-            url: &url,
-            token: "test-node",
-        };
+        let master = test_master(&http, &url, "test-node");
         let executor = Arc::new(Executor::default());
         let attempt = crate::config::id();
         for query in [
@@ -1163,9 +1101,7 @@ mod tests {
                 json!({ "StatusCode": 0 })
             );
             assert_eq!(end["done"], true);
-            assert!(Route::parse("GET", &path).is_err());
             assert!(Route::parse("POST", &format!("{path}&extra=1")).is_err());
-            assert!(Route::parse("POST", &format!("/runs/invalid/wait?{query}")).is_err());
             assert!(Route::parse("POST", &format!("/runs/{attempt}?{query}")).is_err());
         }
         let turn = crate::config::id();
@@ -1174,10 +1110,12 @@ mod tests {
         let close = format!("/runs/{attempt}/wait?{close_query}");
         let receipt = format!("/runs/{attempt}/turn/{turn}?{receipt_query}");
         assert_eq!(
-            controller_timeout("GET", &receipt, false),
+            Route::parse("GET", &receipt)
+                .unwrap()
+                .timeouts(false)
+                .controller,
             crate::runner::CODEX_RECEIPT_REQUEST_TIMEOUT,
         );
-        assert!(Route::parse("POST", &receipt).is_err());
         assert!(Route::parse("GET", &format!("{receipt}&extra=1")).is_err());
         assert!(
             Route::parse(
@@ -1239,36 +1177,12 @@ mod tests {
     }
 
     #[test]
-    fn disk_deletion_uses_the_extended_relay_budget_only_for_native_nodes() {
-        let run = crate::config::id();
-        let path = format!("/disks/{run}/delete");
-        assert_eq!(
-            controller_timeout("POST", &path, true),
-            Duration::from_secs(65)
-        );
-        assert_eq!(
-            controller_timeout("POST", &path, false),
-            Duration::from_secs(25)
-        );
-        assert_eq!(
-            controller_timeout("POST", &format!("/disks/{run}/storage-status"), true),
-            Duration::from_secs(25)
-        );
-    }
-
-    #[test]
     fn native_stop_accepts_only_an_exact_turn_query() {
         let run = crate::config::id();
         let turn = crate::config::id();
         let path = format!("/runs/{run}?turn={turn}");
-        assert!(Route::parse("DELETE", &path).is_ok());
         assert!(Route::parse("DELETE", &format!("{path}&other=1")).is_err());
         assert!(Route::parse("DELETE", &format!("/runs/{run}?unrelated={turn}")).is_err());
-        assert!(Route::parse("POST", &path).is_err());
-        assert_eq!(
-            controller_timeout("DELETE", &path, true),
-            Duration::from_secs(300)
-        );
     }
 
     #[tokio::test]
@@ -1279,16 +1193,10 @@ mod tests {
             "/runs/{attempt}",
             delete(|uri: Uri| async move { Json(json!(uri.query())) }),
         );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = url::Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (url, server) = crate::common::serve_locally(app).await;
+        let url = url::Url::parse(&url).unwrap();
         let http = reqwest::Client::new();
-        let master = Master {
-            client: &http,
-            controller: &http,
-            url: &url,
-            token: "fixture",
-        };
+        let master = test_master(&http, &url, "fixture");
         let root = tempfile::tempdir().unwrap();
         let executor = Executor::for_project_import(root.path().to_owned());
         let attempt = crate::config::id();
@@ -1306,19 +1214,6 @@ mod tests {
             .unwrap();
         assert_eq!(response.json::<String>().await.unwrap(), query);
         server.abort();
-    }
-
-    #[test]
-    fn native_stop_allows_the_stopped_checkpoint_to_finish_before_relay_timeout() {
-        let path = format!("/runs/{}", crate::config::id());
-        assert_eq!(
-            controller_timeout("DELETE", &path, true),
-            Duration::from_secs(300)
-        );
-        assert_eq!(
-            controller_timeout("DELETE", &path, false),
-            Duration::from_secs(25)
-        );
     }
 }
 

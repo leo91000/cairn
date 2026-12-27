@@ -5,7 +5,6 @@ package build.cairn.app.ui
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.border
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
@@ -25,6 +24,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.*
 import build.cairn.contracts.ImportSkillInput
 import build.cairn.contracts.ListPluginPackagesInput
@@ -120,6 +120,12 @@ internal fun SkillImportSheet(
             }
         }
 
+    fun pickArchive() {
+        picker.launch(
+            arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream")
+        )
+    }
+
     fun submit() {
         scope.launch {
             working = "Import en cours…"
@@ -149,13 +155,19 @@ internal fun SkillImportSheet(
                     if (result.candidates.isEmpty()) error = "Aucun SKILL.md trouvé."
                     return@launch
                 }
+
+                val target = SkillTarget(bundle.scope.ifBlank { skillScope }, bundle.name)
+                Analytics.track(
+                    "skill_imported",
+                    mapOf("scope" to if (target.scope == "global") "global" else "project"),
+                )
                 vm.notify("Skill « ${bundle.name} » importé")
                 try {
                     vm.refresh()
                 } catch (e: Exception) {
                     if (e is CancellationException) throw e
                 }
-                imported(SkillTarget(bundle.scope.ifBlank { skillScope }, bundle.name))
+                imported(target)
                 close()
             } catch (e: Exception) {
                 fail(e)
@@ -210,6 +222,7 @@ internal fun SkillImportSheet(
                         },
                         SegmentedButtonDefaults.itemShape(index, 2),
                         Modifier.testTag("skill-import-$key"),
+                        enabled = working == null,
                         icon = {
                             Icon(
                                 if (key == "archive") CairnIcons.Upload else CairnIcons.Plug,
@@ -224,35 +237,15 @@ internal fun SkillImportSheet(
             }
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Eyebrow("Portée")
-                Row(
-                    Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    (listOf("global" to "Global") + state.projects.map { it.id to it.name })
-                        .forEach { (key, label) ->
-                            SignalChip(
-                                label,
-                                skillScope == key,
-                                leading = if (key == "global") null else identityColor(key),
-                            ) {
-                                skillScope = key
-                            }
-                        }
+                SkillScopeChips(state.projects, skillScope) {
+                    if (working == null) skillScope = it
                 }
             }
             if (source == "archive") {
                 val name = archiveName
                 if (name == null)
                     Surface(
-                        onClick = {
-                            picker.launch(
-                                arrayOf(
-                                    "application/zip",
-                                    "application/x-zip-compressed",
-                                    "application/octet-stream",
-                                )
-                            )
-                        },
+                        onClick = ::pickArchive,
                         enabled = working == null,
                         shape = RoundedCornerShape(20.dp),
                         color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
@@ -305,15 +298,7 @@ internal fun SkillImportSheet(
                                 )
                             }
                             TextButton(
-                                onClick = {
-                                    picker.launch(
-                                        arrayOf(
-                                            "application/zip",
-                                            "application/x-zip-compressed",
-                                            "application/octet-stream",
-                                        )
-                                    )
-                                },
+                                onClick = ::pickArchive,
                                 enabled = working == null,
                             ) {
                                 Text("Changer")
@@ -389,6 +374,7 @@ internal fun SkillImportSheet(
                         changed()
                     },
                     Modifier.fillMaxWidth().testTag("skill-import-path"),
+                    enabled = working == null,
                     label = { Text("Dossier") },
                     placeholder = { Text("facultatif") },
                     singleLine = true,
@@ -414,14 +400,18 @@ internal fun SkillImportSheet(
                             Modifier.fillMaxWidth()
                                 .heightIn(min = 48.dp)
                                 .clip(RoundedCornerShape(12.dp))
-                                .selectable(chosen == candidate, role = Role.RadioButton) {
+                                .selectable(
+                                    chosen == candidate,
+                                    enabled = working == null,
+                                    role = Role.RadioButton,
+                                ) {
                                     chosen = candidate
                                 }
                                 .testTag("skill-candidate-$candidate")
                                 .padding(horizontal = 4.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            RadioButton(chosen == candidate, null)
+                            RadioButton(chosen == candidate, null, enabled = working == null)
                             Spacer(Modifier.width(8.dp))
                             Icon(
                                 CairnIcons.Folder,

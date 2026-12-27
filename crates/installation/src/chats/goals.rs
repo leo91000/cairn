@@ -729,12 +729,7 @@ mod tests {
             assert!(continuation(db).is_none());
 
             std::thread::sleep(std::time::Duration::from_millis(2));
-            let resumed = update(
-                db,
-                "chat",
-                ChatGoalAction::Resume,
-                &crate::native::policy::Origin::default(),
-            )?;
+            let resumed = resume(db)?;
             assert!(!resumed.resume_chat);
             advance(db, "chat")?;
             assert_eq!(
@@ -758,12 +753,7 @@ mod tests {
             assert_eq!(status(db), ChatGoalStatus::Limited);
             assert!(continuation(db).is_none());
 
-            update(
-                db,
-                "chat",
-                ChatGoalAction::Resume,
-                &crate::native::policy::Origin::default(),
-            )?;
+            resume(db)?;
             assert_eq!(view(db, "chat")?.unwrap().turns, 0);
             advance(db, "chat")?;
             assert!(continuation(db).is_some());
@@ -805,15 +795,7 @@ mod tests {
             )?;
             assert!(view(db, "chat")?.is_none());
             assert_eq!(continuation(db).unwrap().id, "wait");
-            assert!(
-                update(
-                    db,
-                    "chat",
-                    ChatGoalAction::Resume,
-                    &crate::native::policy::Origin::default()
-                )
-                .is_err()
-            );
+            assert!(resume(db).is_err());
             Ok(())
         })
         .await;

@@ -266,7 +266,7 @@ describe('summarized calls', () => {
       status: 'completed',
       duration_ms: 12000,
     }
-    const done = event(2, item)
+    const done = event(2, { ...item })
     expect(artifacts([done])[0]?.durationMs).toBe(12000)
     expect(artifacts([event(2, { ...item, started_at: 500 })])[0]?.durationMs).toBe(1500)
     const start = event(1, { ...item, status: 'in_progress' }, 'item.started')

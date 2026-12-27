@@ -2,45 +2,22 @@
 local github = require("./lib/github")
 
 local API, HEADERS = github.API, github.HEADERS
+local text, sha = github.text, github.sha
 
 local INTERVAL = 60
 local MAX_INTERVAL = 3600
 local MAX_REPOSITORIES = 40
-local MAX_TEXT = 4000
 -- How soon to read again after Cairn's queue was full.
 local FULL_RETRY = 15
 -- Requests left in the token's hour below which watching waits for the reset: agents'
 -- git, gh and CI waits share the same limit.
 local RESERVE = 1000
 
--- Host calls a handler makes before leaving the rest for a second later: the host stops a
--- handler at 99, and storage, timers, requests and emits each count.
-local CALL_BUDGET = 80
-
 local settings: any = {}
 local generation = 0
-local spent = 0
 -- When the rate limit resets, once its reserve is reached: no poll runs before.
 local slowUntil = 0
 local accessValidators: any = {}
-
--- Whether `calls` more host calls still fit this handler's budget.
-local function spare(calls: number): boolean
-    return spent + calls <= CALL_BUDGET
-end
-
--- At most `limit` bytes, never splitting a UTF-8 character.
-local function text(value: any, limit: number?): string?
-    if type(value) ~= "string" then
-        return nil
-    end
-    local max = limit or MAX_TEXT
-    if #value <= max then
-        return value
-    end
-    local cut = utf8.offset(value, 0, max + 1) or (max + 1)
-    return string.sub(value, 1, cut - 1)
-end
 
 local function integer(value: any): number?
     return if type(value) == "number" and value == math.floor(value) and value >= 0 then value else nil
@@ -54,7 +31,6 @@ end
 -- caller keeps its place and retries it. An invalid payload is skipped rather than
 -- blocking every later event.
 local function emit(name: string, id: string, payload: any): boolean
-    spent += 1
     local ok, problem = pcall(cairn.hooks.emit, { name = name, id = id, payload = payload })
     return ok or string.find(tostring(problem), "invalid", 1, true) ~= nil
 end
@@ -79,7 +55,6 @@ local function conditionalGet(path: string, validators: any): any
     elseif validators.modified then
         headers["if-modified-since"] = validators.modified
     end
-    spent += 1
     local ok, response = pcall(cairn.http.request, { method = "GET", url = API .. path, headers = headers, auth = true })
     if not ok then
         return nil
@@ -117,7 +92,6 @@ local function poll(path: string, validators: any): (any, number)
         end
         return nil, math.min(delay, MAX_INTERVAL)
     end
-    validators.etag = response.headers.etag
     validators.modified = response.headers["last-modified"]
     return response.json, delay
 end
@@ -172,11 +146,6 @@ local function labels(value: any): any
         end
     end
     return cairn.array(names)
-end
-
--- A full commit SHA, or nil.
-local function sha(value: any): string?
-    return if type(value) == "string" and #value == 40 and string.match(value, "^%x+$") then string.lower(value) else nil
 end
 
 local function pull(value: any, repository: string, number: number?): any
@@ -281,7 +250,7 @@ local function translate(event: any, repository: string): (string?, any?)
         local review = if type(payload.review) == "table" then payload.review else {}
         local values = pull(payload.pull_request, repository, nil)
         local state = if type(review.state) == "string" then string.lower(review.state) else nil
-        if not values.number or not state then
+        if action ~= "submitted" or not values.number or not state then
             return nil, nil
         end
         return "pull-request-reviewed", with(common, {
@@ -371,13 +340,11 @@ local function translate(event: any, repository: string): (string?, any?)
 end
 
 local function load(key: string): any
-    spent += 1
     local ok, value = pcall(cairn.storage.get, key)
     return if ok and type(value) == "table" then value else {}
 end
 
 local function save(key: string, value: any)
-    spent += 1
     pcall(cairn.storage.set, key, value)
 end
 
@@ -446,6 +413,9 @@ local function notifications(state: any): number
         end
         handled[id] = true
     end
+    -- Of the 80-call budget, four went to storage and the GET. Reserve four
+    -- more for saving the cursor, rearming the timer and saving the schedule.
+    local remaining = 80 - 4 - 4
     for index = #list, 1, -1 do
         local thread = list[index]
         local subject = if type(thread) == "table" and type(thread.subject) == "table" then thread.subject else nil
@@ -455,12 +425,13 @@ local function notifications(state: any): number
         local fresh = updated and id
             and (not state.since or updated > state.since or (updated == state.since and not handled[id]))
         if fresh and not first and repository and type(thread.reason) == "string" then
-            if not spare(5) then
+            if remaining == 0 then
                 -- Out of calls: asked again a second later, without the validator.
                 state.modified = nil
                 state.handled = cairn.array(table_keys(handled))
                 return 1
             end
+            remaining -= 1
             local url = page(subject.url)
             local delivered = emit("notification", "notification:" .. id .. ":" .. updated, {
                 threadId = id,
@@ -521,6 +492,28 @@ local function eventTime(name: string, payload: any): string?
     return nil
 end
 
+-- A hook no rule listens to only serves to try rules: one a minute is enough, and a
+-- failure loses it.
+local sampled = {}
+local unsampledUntil = 0
+
+local function deliver(name: string, listeners: { string }, send: () -> ())
+    if table.find(listeners, name) then
+        send()
+        return
+    end
+    if math.max(slowUntil, unsampledUntil) > os.time() or (sampled[name] or 0) + 60 > os.time() then
+        return
+    end
+    sampled[name] = os.time()
+    -- When GitHub asks to wait here, only samples do: an event a rule listens to makes
+    -- its own request.
+    local slow = slowUntil
+    pcall(send)
+    unsampledUntil = slowUntil
+    slowUntil = slow
+end
+
 local function webhook(event: any)
     local repository = github.repository(event.repository)
     local payload = event.payload
@@ -543,25 +536,23 @@ local function webhook(event: any)
         or run.status ~= "completed" or type(run.head_sha) ~= "string" or type(run.conclusion) ~= "string") then
         return
     end
-    spent = 0
     local listeners = event.listeningHooks or {}
     if event.name == "workflow_run" then
-        if not table.find(listeners, "workflow-run-completed") then
-            return
-        end
-        if slowUntil > os.time() then
-            cairn.fail("GitHub asked Cairn to wait before checking workflow access.")
-        end
-        local path = string.format("/repos/%s/actions/runs/%d", repository, run.id)
-        local access = conditionalGet(path, {})
-        if not access or access.status ~= 200 or type(access.json) ~= "table" or integer(access.json.id) ~= run.id then
-            cairn.fail("GitHub workflow access could not be verified.")
-        end
-        run.actor = run.actor or payload.sender
-        local key = string.format("%d:%d", run.id, integer(run.run_attempt) or 1)
-        if not completed(repository, run, key) then
-            cairn.fail("The workflow event could not enter the hook queue.")
-        end
+        deliver("workflow-run-completed", listeners, function()
+            if slowUntil > os.time() then
+                cairn.fail("GitHub asked Cairn to wait before checking workflow access.")
+            end
+            local path = string.format("/repos/%s/actions/runs/%d", repository, run.id)
+            local access = conditionalGet(path, {})
+            if not access or access.status ~= 200 or type(access.json) ~= "table" or integer(access.json.id) ~= run.id then
+                cairn.fail("GitHub workflow access could not be verified.")
+            end
+            run.actor = run.actor or payload.sender
+            local key = string.format("%d:%d", run.id, integer(run.run_attempt) or 1)
+            if not completed(repository, run, key) then
+                cairn.fail("The workflow event could not enter the hook queue.")
+            end
+        end)
         return
     end
     if event.name == "push" then
@@ -572,13 +563,15 @@ local function webhook(event: any)
     end
     local name, hook = translate({ type = kind, repo = { name = repository }, actor = payload.sender,
         created_at = eventTime(event.name, payload), payload = payload }, repository)
-    if not name or not table.find(listeners, name) then
+    if not name then
         return
     end
-    ensureRepositoryAccess(repository)
-    if not emit(name, event.id, hook) then
-        cairn.fail("The repository event could not enter the hook queue.")
-    end
+    deliver(name, listeners, function()
+        ensureRepositoryAccess(repository)
+        if not emit(name, event.id, hook) then
+            cairn.fail("The repository event could not enter the hook queue.")
+        end
+    end)
 end
 
 local function arm(schedule: any, delay: number)
@@ -595,7 +588,6 @@ return {
     start = function(event: any)
         settings = event.settings or {}
         accessValidators = {}
-        spent = 0
         local previous = load("watch")
         generation = (integer(previous.generation) or 0) + 1
         save("watch", { generation = generation })
@@ -617,7 +609,6 @@ return {
         if event.name ~= "watch" or payload.generation ~= generation or settings.watchNotifications ~= true then
             return
         end
-        spent = 0
         local schedule = load("schedule")
         schedule.timer = nil
         arm(schedule, INTERVAL)

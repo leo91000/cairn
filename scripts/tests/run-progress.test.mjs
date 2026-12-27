@@ -69,13 +69,16 @@ describe('writer progress → safe SQLite projection → policy', () => {
     db.close()
   })
 
-  it('keeps mismatched attempts, missing turns and pending resume unknown', () => {
+  it.each([
+    [{ runnerId: 'new' }, {}],
+    [{ turnPending: true }, {}],
+    [{}, { turnId: 'previous' }],
+    [{}, { turnId: null }],
+    [{}, { version: 2 }],
+  ])('keeps invalid checkpoint %j or progress %j unknown', (checkpoint, progress) => {
     const { db, read, write } = fixture()
-    for (const [checkpoint, progress] of [[{ runnerId: 'new' }, {}], [{ runnerId: 'attempt', turnPending: true }, {}], [{ turnPending: false }, { turnId: 'previous' }], [{}, { turnId: null }], [{}, { version: 2 }]]) {
-      write(checkpoint, progress)
-      expect(observeRunProgress(read(), now).status).toBe('unknown')
-    }
-
+    write(checkpoint, progress)
+    expect(observeRunProgress(read(), now).status).toBe('unknown')
     db.close()
   })
 

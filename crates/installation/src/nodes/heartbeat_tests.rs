@@ -5,6 +5,44 @@ use crate::{
 };
 
 #[tokio::test]
+async fn remote_heartbeats_refresh_detected_tags_without_changing_operator_tags() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(root.path()).unwrap();
+    store
+        .transaction(|db| {
+            let node = id();
+            db.put_node_fixture(&json!({
+                "id": node,
+                "tags": ["lab"],
+                "systemTags": ["linux", "x86_64", "kvm"],
+            }))?;
+            let key = "node-token:fixture";
+            db.set(key, &json!(node), None)?;
+            let body = json!({ "runtimeId": component_runtime() });
+            let expected = Expectations {
+                data_root: String::new(),
+                image: None,
+                lease_ms: 60_000,
+                catalog_generation: 0,
+            };
+
+            for kvm in [false, true] {
+                let mut capabilities = db.node(&node)?.unwrap().capabilities;
+                capabilities.kvm = kvm;
+                let tags = capabilities.tags();
+                record_heartbeat(db, key, &body, Some(capabilities), &expected, None)??;
+                let saved = db.node(&node)?.unwrap();
+                assert_eq!(saved.capabilities.kvm, kvm);
+                assert_eq!(saved.system_tags, tags);
+                assert_eq!(saved.tags, ["lab"]);
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn remote_codex_close_recovery_caps_the_lease_even_with_a_held_generation() {
     let root = tempfile::tempdir().unwrap();
     let store = Store::open(root.path()).unwrap();

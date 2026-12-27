@@ -21,7 +21,7 @@ use uuid::Uuid;
 
 struct ProxiedRequest {
     uri: String,
-    headers: Vec<(String, String)>,
+    headers: HeaderMap,
 }
 
 #[derive(Default)]
@@ -43,13 +43,9 @@ async fn spawn_mock_posthog() -> (String, Arc<CapturedUpstream>, tokio::task::Jo
                     if let Ok(value) = serde_json::from_slice::<Value>(&body) {
                         captured.batches.lock().unwrap().push(value);
                     }
-                    let header_list = headers
-                        .iter()
-                        .map(|(k, v)| (k.as_str().to_owned(), v.to_str().unwrap_or("").to_owned()))
-                        .collect();
                     captured.proxied.lock().unwrap().push(ProxiedRequest {
                         uri: uri.to_string(),
-                        headers: header_list,
+                        headers,
                     });
                     (StatusCode::OK, Json(json!({ "status": 1 })))
                 },
@@ -62,13 +58,9 @@ async fn spawn_mock_posthog() -> (String, Arc<CapturedUpstream>, tokio::task::Jo
                  OriginalUri(uri): OriginalUri,
                  headers: HeaderMap,
                  _body: Bytes| async move {
-                    let header_list = headers
-                        .iter()
-                        .map(|(k, v)| (k.as_str().to_owned(), v.to_str().unwrap_or("").to_owned()))
-                        .collect();
                     captured.proxied.lock().unwrap().push(ProxiedRequest {
                         uri: uri.to_string(),
-                        headers: header_list,
+                        headers,
                     });
                     (StatusCode::OK, Json(json!({ "status": 1 })))
                 },
@@ -216,12 +208,8 @@ async fn posthog_events_config_opt_out_and_first_party_proxy() {
         let proxied = captured.proxied.lock().unwrap();
         let last = proxied.last().unwrap();
         assert_eq!(last.uri, "/i/v0/e/?ver=1.467.1&ip=0");
-        assert!(
-            !last
-                .headers
-                .iter()
-                .any(|(name, _)| name == "cookie" || name == "x-csrf-token")
-        );
+        assert!(!last.headers.contains_key("cookie"));
+        assert!(!last.headers.contains_key("x-csrf-token"));
     }
 
     // 4. Disallowed paths are rejected with 404; missing/bad origin is rejected with 403.
@@ -331,19 +319,12 @@ async fn posthog_events_config_opt_out_and_first_party_proxy() {
         .await
         .unwrap();
     });
-    let disabled_client = Client::builder()
-        .resolve(
-            "localhost",
-            std::net::SocketAddr::new(disabled_addr.ip(), 0),
-        )
-        .build()
-        .unwrap();
-    let disabled_options: Value = disabled_client
+    let disabled_options: Value = client
         .get(format!("{disabled_origin}/api/account/options"))
         .response_json()
         .await;
     assert!(disabled_options.get("posthog").is_none());
-    disabled_client
+    client
         .post(format!(
             "{disabled_origin}/api/account/analytics/posthog/i/v0/e/"
         ))

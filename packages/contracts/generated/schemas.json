@@ -257,7 +257,6 @@
           "description": "Codex's own credit objects, kept verbatim.",
           "items": {
             "additionalProperties": true,
-            "description": "Validated against the selected package's manifest, never used for Cairn policy.",
             "type": "object",
             "x-cairn-json-object": true
           },
@@ -2094,7 +2093,7 @@
         "model": {
           "default": "",
           "maxLength": 120,
-          "pattern": "^[\\w./:\\[\\]-]*$",
+          "pattern": "^(?:[\\w./:\\[\\]-]*|[\\w-]+/[\\w./:\\[\\]@+-]+)$",
           "type": "string"
         },
         "plan": {
@@ -3954,7 +3953,7 @@
         },
         "model": {
           "maxLength": 120,
-          "pattern": "^[\\w./:\\[\\]-]*$",
+          "pattern": "^(?:[\\w./:\\[\\]-]*|[\\w-]+/[\\w./:\\[\\]@+-]+)$",
           "type": [
             "string",
             "null"
@@ -4489,7 +4488,7 @@
         "model": {
           "default": "",
           "maxLength": 120,
-          "pattern": "^[\\w./:\\[\\]-]*$",
+          "pattern": "^(?:[\\w./:\\[\\]-]*|[\\w-]+/[\\w./:\\[\\]@+-]+)$",
           "type": "string"
         },
         "plan": {
@@ -11675,6 +11674,31 @@
       ],
       "type": "object"
     },
+    "TryHookRuleInput": {
+      "additionalProperties": false,
+      "properties": {
+        "definition": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/HookRuleDefinition"
+            }
+          ],
+          "description": "The definition to try, saved or not. It must have no problem."
+        },
+        "ruleId": {
+          "description": "The rule being edited, whose remembered values the trial reads. Its creator, the owner or an agent with installation access only.",
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "definition"
+      ],
+      "type": "object"
+    },
     "TurnTiming": {
       "description": "Server observations for one completed execution of a composer message.\nQueue and total start at acceptance. Activity, text and execution start at dispatch.",
       "properties": {
@@ -12914,6 +12938,8 @@
     "TimeCondition": "deserialize",
     "TimelineChange": "serialize",
     "TimelineEntry": "serialize",
+    "TryHookRuleInput": "deserialize",
+    "TryHookRuleOutput": "serialize",
     "TurnTiming": "serialize",
     "UpdateChatFollowupInput": "deserialize",
     "UpdateChatGoalInput": "deserialize",
@@ -16245,6 +16271,98 @@
         "pluginId",
         "pluginVersion",
         "template"
+      ],
+      "type": "object"
+    },
+    "HookRuleTrial": {
+      "additionalProperties": false,
+      "description": "What a rule would do with one event.",
+      "properties": {
+        "actions": {
+          "items": {
+            "$ref": "#/definitions/HookRuleTrialAction"
+          },
+          "type": "array"
+        },
+        "continues": {
+          "description": "More may follow the last action: it depends on a real result, or the trial stopped at its 50th action.",
+          "type": "boolean"
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "event": {
+          "$ref": "#/definitions/HookRuleTriggeringEvent"
+        },
+        "outcome": {
+          "pattern": "^(nothing|unknown|acts|overlap|failed)$",
+          "type": "string"
+        },
+        "source": {
+          "pattern": "^(recent|history|upcoming)$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "source",
+        "event",
+        "outcome",
+        "actions",
+        "continues"
+      ],
+      "type": "object"
+    },
+    "HookRuleTrialAction": {
+      "additionalProperties": false,
+      "description": "An action the rule would run, with its evaluated input.",
+      "properties": {
+        "agentId": {
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "input": true,
+        "instanceId": {
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "description": "The action kind, such as `callTool`.",
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "nodeId": {
+          "type": "string"
+        },
+        "projectId": {
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tool": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "nodeId",
+        "label",
+        "kind",
+        "input"
       ],
       "type": "object"
     },
@@ -22542,6 +22660,34 @@
       "required": [
         "inputTokens",
         "outputTokens"
+      ],
+      "type": "object"
+    },
+    "TryHookRuleOutput": {
+      "additionalProperties": false,
+      "properties": {
+        "trials": {
+          "description": "Newest event first; for a schedule, its next occurrences in order.",
+          "items": {
+            "$ref": "#/definitions/HookRuleTrial"
+          },
+          "type": "array"
+        },
+        "truncated": {
+          "description": "Some events were left out, for lack of time or because their answer is too large.",
+          "type": "boolean"
+        },
+        "withheld": {
+          "description": "Kept events left out because the rule may not receive them, or Cairn could not check it.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "trials",
+        "withheld",
+        "truncated"
       ],
       "type": "object"
     },

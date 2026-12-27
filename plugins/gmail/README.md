@@ -192,7 +192,8 @@ Headers come from a metadata read of at most 15 new messages per read (a backlog
 in several reads a second apart, each with its own 15); beyond that, a
 hook carries only identifiers and labels. Reading the history needs only the read-only
 scope. The worker renews the watch while the setting is on, whether or not a rule
-listens; the host records only the hooks a rule listens to.
+listens; the host queues only the hooks a rule listens to, and keeps the latest events
+aside to try rules.
 
 `from` and `fromEmail` repeat the message's From header, which any sender can forge:
 they are no proof of who wrote the mail. Gmail therefore declares no resources, so a

@@ -95,7 +95,6 @@ pub(super) async fn remove(
             "Sign-in method not found",
         ));
     };
-    let kind = kind.clone();
     if rows.len() == 1 {
         return Err(ApiError::Http(
             StatusCode::CONFLICT,

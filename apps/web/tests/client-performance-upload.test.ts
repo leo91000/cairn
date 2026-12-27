@@ -86,56 +86,56 @@ it('waits ten seconds after late login and each foreground entry while preservin
   f.uploader.stop()
 })
 
-it('aborts at five seconds, drops stale success and retries only after the minute', async () => {
-  let complete: ((success: boolean) => void) | undefined
-  let signal: AbortSignal | undefined
-  const send = vi.fn((_report, _csrf, next: AbortSignal) => {
-    signal = next
-    return new Promise<boolean>((resolve) => {
-      complete = resolve
-    })
+function pendingUpload() {
+  let pending: PromiseWithResolvers<boolean>
+  const send = vi.fn<UploadEnvironment['send']>(() => {
+    pending = Promise.withResolvers<boolean>()
+    return pending.promise
   })
-  const f = fixture(send)
+
+  return {
+    ...fixture(send),
+    get signal() { return send.mock.lastCall![2] },
+    complete: (success: boolean) => pending.resolve(success),
+  }
+}
+
+it('aborts at five seconds, drops stale success and retries only after the minute', async () => {
+  const f = pendingUpload()
   await vi.advanceTimersByTimeAsync(10_000)
-  expect(signal?.aborted).toBe(false)
+  expect(f.signal.aborted).toBe(false)
   await vi.advanceTimersByTimeAsync(5000)
-  expect(signal?.aborted).toBe(true)
-  complete!(true)
+  expect(f.signal.aborted).toBe(true)
+  f.complete(true)
   await vi.advanceTimersByTimeAsync(54_999)
-  expect(send).toHaveBeenCalledTimes(1)
+  expect(f.send).toHaveBeenCalledTimes(1)
   await vi.advanceTimersByTimeAsync(1)
-  expect(send).toHaveBeenCalledTimes(2)
+  expect(f.send).toHaveBeenCalledTimes(2)
+  expect(f.signal.aborted).toBe(false)
   f.uploader.stop()
-  complete!(false)
+  expect(f.signal.aborted).toBe(true)
+  f.complete(false)
   await vi.advanceTimersByTimeAsync(60_000)
-  expect(send).toHaveBeenCalledTimes(2)
+  expect(f.send).toHaveBeenCalledTimes(2)
 })
 
 it('cancels background, opt-out and logout uploads and rechecks preferences from other origins', async () => {
-  let complete: ((success: boolean) => void) | undefined
-  let signal: AbortSignal | undefined
-  const send = vi.fn((_report, _csrf, next: AbortSignal) => {
-    signal = next
-    return new Promise<boolean>((resolve) => {
-      complete = resolve
-    })
-  })
-  const f = fixture(send)
+  const f = pendingUpload()
   await vi.advanceTimersByTimeAsync(10_000)
   f.uploader.update({ ...f.context, foreground: false })
-  expect(signal?.aborted).toBe(true)
-  complete!(true)
+  expect(f.signal.aborted).toBe(true)
+  f.complete(true)
   await vi.advanceTimersByTimeAsync(60_000)
-  expect(send).toHaveBeenCalledTimes(1)
+  expect(f.send).toHaveBeenCalledTimes(1)
   f.uploader.update({ ...f.context, enabled: false })
   await vi.advanceTimersByTimeAsync(60_000)
-  expect(send).toHaveBeenCalledTimes(1)
+  expect(f.send).toHaveBeenCalledTimes(1)
   f.uploader.update({ ...f.context, accountId: '' })
   await vi.advanceTimersByTimeAsync(60_000)
-  expect(send).toHaveBeenCalledTimes(1)
+  expect(f.send).toHaveBeenCalledTimes(1)
   f.disableElsewhere()
   f.uploader.update(f.context)
   await vi.advanceTimersByTimeAsync(60_000)
-  expect(send).toHaveBeenCalledTimes(1)
+  expect(f.send).toHaveBeenCalledTimes(1)
   f.uploader.stop()
 })

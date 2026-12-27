@@ -6,7 +6,7 @@ use cairn_installation::{
     store::Db,
 };
 use rusqlite::{Connection, params};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 fn legacy_schema(db: &Connection) {
@@ -27,18 +27,22 @@ CREATE INDEX chat_messages_chat ON chat_messages(chat_id,created_at);").unwrap()
 // The frozen path returns Values; the candidate returns typed state. Keep the
 // conversion used only for equality outside the measured read itself.
 #[derive(Clone, Debug)]
-struct MeasuredConversation {
-    typed: Option<Conversation>,
+struct Measured<T> {
+    typed: Option<T>,
     wire: Value,
 }
 
-impl Serialize for MeasuredConversation {
+type MeasuredConversation = Measured<Conversation>;
+
+type MeasuredMessage = Measured<Message>;
+
+impl<T> Serialize for Measured<T> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         self.wire.serialize(serializer)
     }
 }
 
-impl<'de> Deserialize<'de> for MeasuredConversation {
+impl<'de, T: DeserializeOwned> Deserialize<'de> for Measured<T> {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let wire = Value::deserialize(deserializer)?;
         let typed = serde_json::from_value(wire.clone()).map_err(serde::de::Error::custom)?;
@@ -49,7 +53,7 @@ impl<'de> Deserialize<'de> for MeasuredConversation {
     }
 }
 
-impl MeasuredConversation {
+impl<T: DeserializeOwned + Serialize> Measured<T> {
     fn fixture(wire: Value) -> Self {
         Self {
             typed: Some(serde_json::from_value(wire.clone()).unwrap()),
@@ -57,7 +61,7 @@ impl MeasuredConversation {
         }
     }
 
-    fn typed(value: Conversation) -> Self {
+    fn typed(value: T) -> Self {
         Self {
             typed: Some(value),
             wire: Value::Null,
@@ -149,14 +153,22 @@ impl StorageEntity for MeasuredConversation {
     }
 
     fn encoded_bytes(db: &Db<'_>) -> Option<i64> {
-        Some(db.0.query_row("SELECT coalesce(sum(payload),0) FROM dbstat WHERE name='conversations' OR name LIKE 'conversations_%' OR name LIKE 'sqlite_autoindex_conversations_%' OR name='records' OR name='records_kind' OR name='records_chat_slug' OR name LIKE 'sqlite_autoindex_records_%'", [], |row| row.get(0)).unwrap())
+        Some(
+            db.0.query_row(
+                "SELECT coalesce(sum(payload),0) FROM dbstat
+                 WHERE name IN (SELECT name FROM sqlite_schema WHERE tbl_name IN (
+                    'conversations', 'conversation_lineage', 'records'
+                 ))",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap(),
+        )
     }
 }
 
-#[tokio::test]
-#[ignore = "local A7 measurement; run alone with --ignored --nocapture --test-threads=1"]
-async fn conversation_storage_layouts() {
-    let corpus: Vec<_> = (0..1000).map(|n| MeasuredConversation::fixture(json!({
+fn conversation_corpus(count: i64) -> Vec<MeasuredConversation> {
+    (0..count).map(|n| MeasuredConversation::fixture(json!({
         "id": format!("00000000-0000-4000-8000-{n:012}"),
         "slug": format!("quiet-cedar-{n:08x}"),
         "revision": "00000000-0000-4000-9000-000000000001",
@@ -169,64 +181,23 @@ async fn conversation_storage_layouts() {
         "lastActivityAt": 1700000000100_i64,
         "lifecycle": if n % 5 == 0 { "deleted" } else { "active" },
         "cancelledByDeletion": false,
+        "environmentExpired": false,
         "nativePrincipals": ["owner-account"],
         "nativeAuthorityNodes": [],
         "nativeProvenanceUnknown": false,
         "requestedBy": if n % 4 == 0 {
             Some(json!({
-                "runId": "parent-run",
                 "chatId": "parent-chat",
                 "requestId": format!("request-{n}"),
             }))
         } else { None },
-    }))).collect();
-    measure(&corpus);
+    }))).collect()
 }
 
-#[derive(Clone, Debug)]
-struct MeasuredMessage {
-    typed: Option<Message>,
-    wire: Value,
-}
-
-impl Serialize for MeasuredMessage {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.wire.serialize(serializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for MeasuredMessage {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let wire = Value::deserialize(deserializer)?;
-        let typed = serde_json::from_value(wire.clone()).map_err(serde::de::Error::custom)?;
-        Ok(Self {
-            typed: Some(typed),
-            wire,
-        })
-    }
-}
-
-impl MeasuredMessage {
-    fn fixture(wire: Value) -> Self {
-        Self {
-            typed: Some(serde_json::from_value(wire.clone()).unwrap()),
-            wire,
-        }
-    }
-
-    fn typed(value: Message) -> Self {
-        Self {
-            typed: Some(value),
-            wire: Value::Null,
-        }
-    }
-
-    fn serialized(&self) -> Value {
-        self.typed.as_ref().map_or_else(
-            || self.wire.clone(),
-            |value| serde_json::to_value(value).unwrap(),
-        )
-    }
+#[tokio::test]
+#[ignore = "local A7 measurement; run alone with --ignored --nocapture --test-threads=1"]
+async fn conversation_storage_layouts() {
+    measure(&conversation_corpus(1000));
 }
 
 impl PartialEq for MeasuredMessage {
@@ -317,17 +288,23 @@ impl StorageEntity for MeasuredMessage {
     }
 
     fn encoded_bytes(db: &Db<'_>) -> Option<i64> {
-        Some(db.0.query_row(
-            "SELECT coalesce(sum(payload),0) FROM dbstat WHERE name='chat_messages' OR name LIKE 'chat_messages_%' OR name LIKE 'sqlite_autoindex_chat_messages_%' OR name='message_attachments' OR name LIKE 'sqlite_autoindex_message_attachments_%'",
-            [], |row| row.get(0),
-        ).unwrap())
+        Some(
+            db.0.query_row(
+                "SELECT coalesce(sum(payload),0) FROM dbstat
+                 WHERE name IN (SELECT name FROM sqlite_schema WHERE tbl_name IN (
+                    'chat_messages', 'message_attachments', 'question_answers',
+                    'question_answer_choices', 'question_answer_deliveries'
+                 ))",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap(),
+        )
     }
 }
 
-#[tokio::test]
-#[ignore = "local A7 measurement; run alone with --ignored --nocapture --test-threads=1"]
-async fn message_storage_layouts() {
-    let corpus: Vec<_> = (0..1000)
+fn message_corpus(count: i64) -> Vec<MeasuredMessage> {
+    (0..count)
         .map(|n| {
             MeasuredMessage::fixture(json!({
                 "id": format!("00000000-0000-4000-8000-{n:012}"),
@@ -341,13 +318,16 @@ async fn message_storage_layouts() {
                 "reasoning": "high",
                 "speed": "standard",
                 "answers": if n % 2 == 0 {
-                    json!({"field": ["Free text", "second choice", "Free text"]})
+                    json!({"field": {
+                        "selected": ["Free text", "second choice", "Free text"],
+                        "comment": "",
+                    }})
                 } else {
                     json!({"field": {"selected": ["b", "a"], "comment": "Separate comment"}})
                 },
                 "attachments": if n % 4 == 0 { vec![json!({
                     "id": format!("00000000-0000-4000-9000-{n:012}"),
-                "chatId": CHAT,
+                    "chatId": CHAT,
                     "name": format!("file-{n}.txt"),
                     "size": 1024,
                     "kind": "file",
@@ -357,6 +337,35 @@ async fn message_storage_layouts() {
                 })] } else { Vec::<Value>::new() },
             }))
         })
-        .collect();
-    measure(&corpus);
+        .collect()
+}
+
+#[tokio::test]
+#[ignore = "local A7 measurement; run alone with --ignored --nocapture --test-threads=1"]
+async fn message_storage_layouts() {
+    measure(&message_corpus(1000));
+}
+
+#[tokio::test]
+async fn measurement_samples_round_trip_in_both_layouts() {
+    fn check<E: StorageEntity>(samples: &[E]) {
+        for reference in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            drop(super::Store::open(root.path()).unwrap());
+            let db = super::connection(&root.path().join("manager.db"));
+            E::prepare(&Db(&db));
+            if reference {
+                E::reference_schema(&db);
+            }
+
+            for sample in samples {
+                super::write(&db, reference, sample, false);
+                assert_eq!(super::read::<E>(&db, reference, &sample.id()), *sample);
+            }
+        }
+    }
+
+    // Include a requester, a standalone conversation and both answer shapes.
+    check(&conversation_corpus(2));
+    check(&message_corpus(2));
 }

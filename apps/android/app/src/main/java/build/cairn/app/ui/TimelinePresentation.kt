@@ -40,6 +40,9 @@ internal fun retriedFailureTitle(retries: Long): String =
 internal fun TimelineNotice.shown(now: Long = System.currentTimeMillis()): Boolean =
     prominent && (code != "usageLimit" || usageLimit?.let { limitApplies(it, now) } != false)
 
+internal fun TimelineNotice.usageResetAt(now: Long): Long? =
+    if (code == "usageLimit" && shown(now)) usageLimit?.resetsAt else null
+
 internal val TimelineNotice.failed: Boolean
     get() = state == "error"
 

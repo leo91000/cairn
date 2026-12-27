@@ -3,6 +3,7 @@ package build.cairn.app.ui
 import build.cairn.app.data.ChatEvent
 import build.cairn.app.data.ChatWakeup
 import build.cairn.app.data.TimelineCard
+import build.cairn.app.data.timelineOrder
 import build.cairn.contracts.TimelineContent
 import build.cairn.contracts.TimelineNotice
 import kotlinx.serialization.json.JsonObject
@@ -179,9 +180,6 @@ internal fun fixtureEntries(
     val (events, cards) = withTimeline(input)
     return timelineEntries(events, chat, pendingWakeup, cards)
 }
-
-private fun timelineOrder(cards: Collection<TimelineCard>) =
-    build.cairn.app.data.timelineOrder(cards)
 
 /** A live batch as the server sends it: the given events with the cards they produce. */
 internal fun timelineBatch(

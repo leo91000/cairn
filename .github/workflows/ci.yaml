@@ -250,7 +250,7 @@ jobs:
       contents: read
       actions: read
     services:
-      postgres:
+      postgres: &host-postgres
         image: postgres:17-alpine@sha256:b0f9560a2de083e2cc7382e75f808c7381a32852a7ec49117deedb300e552b24
         env:
           POSTGRES_USER: cairn
@@ -382,7 +382,6 @@ jobs:
         with:
           key: cli-qualification
       - name: Qualify the resolved OpenCode release against its native adapter
-        if: inputs.backend-only != true
         env:
           OPENCODE_VERSION: ${{ needs.resolve.outputs.opencode }}
           SERVED_OPENCODE: ${{ needs.resolve.outputs.served-opencode }}
@@ -429,7 +428,6 @@ jobs:
             qualify "$resolved" "$served"
           fi
       - name: Qualify the resolved Claude Code release against its native adapter
-        if: inputs.backend-only != true
         env:
           CLAUDE_VERSION: ${{ needs.resolve.outputs.claude }}
           SERVED_CLAUDE: ${{ needs.resolve.outputs.served-claude }}
@@ -468,7 +466,6 @@ jobs:
             qualify "$resolved" "$served"
           fi
       - name: Qualify the resolved Antigravity release against its native adapter
-        if: inputs.backend-only != true
         env:
           ANTIGRAVITY_VERSION: ${{ needs.resolve.outputs.antigravity }}
           ANTIGRAVITY_URL: ${{ needs.resolve.outputs.antigravity-url }}
@@ -489,8 +486,6 @@ jobs:
           ANTIGRAVITY_NATIVE_BIN="$directory/bin/agy" \
             node scripts/dev/test-backend.mjs -p cairn-installation --test cli_qualification antigravity:: -- --ignored
       - name: Qualify plan turns of the resolved Claude Code and Codex releases
-        # Backend-only runs resolve no engine release; full runs qualify the ones they ship.
-        if: inputs.backend-only != true
         env:
           CLAUDE_VERSION: ${{ needs.resolve.outputs.claude }}
           CODEX_VERSION: ${{ needs.resolve.outputs.codex }}
@@ -512,7 +507,6 @@ jobs:
           CLAUDE_NATIVE_BIN="$claude" CODEX_NATIVE_BIN="$codex" \
             node scripts/dev/test-backend.mjs -p cairn-installation --test cli_qualification native_plan_turns:: -- --ignored --test-threads 1
       - name: Qualify side questions of the resolved Claude Code and Codex releases
-        if: inputs.backend-only != true
         env:
           CLAUDE_VERSION: ${{ needs.resolve.outputs.claude }}
           CODEX_VERSION: ${{ needs.resolve.outputs.codex }}
@@ -527,7 +521,6 @@ jobs:
           CLAUDE_NATIVE_BIN="$claude" CODEX_NATIVE_BIN="$codex" \
             node scripts/dev/test-backend.mjs -p cairn-installation --test cli_qualification native_side_questions:: -- --ignored --test-threads 1
       - name: Qualify the resolved Codex release against its native adapter
-        if: inputs.backend-only != true
         env:
           CODEX_VERSION: ${{ needs.resolve.outputs.codex }}
           SERVED_CODEX: ${{ needs.resolve.outputs.served-codex }}
@@ -590,16 +583,7 @@ jobs:
           PYTHON
   node-checks:
     services:
-      postgres:
-        image: postgres:17-alpine@sha256:b0f9560a2de083e2cc7382e75f808c7381a32852a7ec49117deedb300e552b24
-        env:
-          POSTGRES_USER: cairn
-          POSTGRES_PASSWORD: test-only
-          POSTGRES_DB: cairn_beacon_test
-        ports: ['5432:5432']
-        options: >-
-          --health-cmd "pg_isready -U cairn -d cairn_beacon_test"
-          --health-interval 5s --health-timeout 5s --health-retries 10
+      postgres: *host-postgres
     needs: resolve
     runs-on: ubuntu-24.04
     # Hosted Ubuntu package downloads can consume over 20 minutes before fixtures run.
@@ -974,16 +958,7 @@ jobs:
           - group: qualification
             scenarios: qualification
     services:
-      postgres:
-        image: postgres:17-alpine@sha256:b0f9560a2de083e2cc7382e75f808c7381a32852a7ec49117deedb300e552b24
-        env:
-          POSTGRES_USER: cairn
-          POSTGRES_PASSWORD: test-only
-          POSTGRES_DB: cairn_beacon_test
-        ports: ['5432:5432']
-        options: >-
-          --health-cmd "pg_isready -U cairn -d cairn_beacon_test"
-          --health-interval 5s --health-timeout 5s --health-retries 10
+      postgres: *host-postgres
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_BUILD_JOBS: '4'
@@ -1066,16 +1041,7 @@ jobs:
       matrix:
         scenario: [same-lan, udp-blocked, network-change]
     services:
-      postgres:
-        image: postgres:17-alpine@sha256:b0f9560a2de083e2cc7382e75f808c7381a32852a7ec49117deedb300e552b24
-        env:
-          POSTGRES_USER: cairn
-          POSTGRES_PASSWORD: test-only
-          POSTGRES_DB: cairn_beacon_test
-        ports: ['5432:5432']
-        options: >-
-          --health-cmd "pg_isready -U cairn -d cairn_beacon_test"
-          --health-interval 5s --health-timeout 5s --health-retries 10
+      postgres: *host-postgres
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_BUILD_JOBS: '4'
@@ -1339,7 +1305,6 @@ jobs:
       - uses: actions/checkout@v7.0.1
       - uses: docker/setup-buildx-action@v4.3.0
       - uses: docker/login-action@v4.6.0
-        if: env.PUBLISH == 'true'
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -1352,14 +1317,6 @@ jobs:
         with:
           images: ghcr.io/${{ github.repository_owner }}/cairn-beacon
           labels: org.opencontainers.image.version=${{ steps.package.outputs.version }}
-      - name: Choose the beacon image destination
-        id: target
-        run: |
-          if [[ "$PUBLISH" == true ]]; then
-            echo "destination=type=image,name=ghcr.io/${GITHUB_REPOSITORY_OWNER}/cairn-beacon,push-by-digest=true,name-canonical=true,push=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "destination=type=docker,name=cairn-beacon:test" >> "$GITHUB_OUTPUT"
-          fi
       - uses: actions/download-artifact@v8.0.1
         if: env.PUBLISH == 'true'
         with:
@@ -1370,28 +1327,22 @@ jobs:
         with:
           context: .
           target: beacon
-          outputs: ${{ steps.target.outputs.destination }}
+          outputs: type=image,name=ghcr.io/${{ github.repository_owner }}/cairn-beacon,push-by-digest=true,name-canonical=true,push=true
           labels: ${{ steps.meta.outputs.labels }}
           build-args: VCS_REF=${{ github.sha }}
           cache-from: |
             type=registry,ref=ghcr.io/${{ github.repository_owner }}/cairn-beacon:buildcache
             type=gha,scope=beacon
           cache-to: ${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && format('type=registry,ref=ghcr.io/{0}/cairn-beacon:buildcache,mode=max,compression=zstd,compression-level=3,ignore-error=true', github.repository_owner) || '' }}
-          provenance: ${{ env.PUBLISH == 'true' && 'mode=max' || 'false' }}
-          sbom: ${{ env.PUBLISH == 'true' }}
+          provenance: mode=max
+          sbom: true
       - uses: ./.github/actions/setup-pnpm
         with:
           install: false
       - name: Smoke-test the exact beacon image with disposable Postgres
         env:
           IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
-        run: |
-          if [[ "$PUBLISH" == true ]]; then
-            image="ghcr.io/${GITHUB_REPOSITORY_OWNER}/cairn-beacon@${IMAGE_DIGEST}"
-          else
-            image=cairn-beacon:test
-          fi
-          node tests/beacon-container-smoke.mjs "$image"
+        run: node tests/beacon-container-smoke.mjs "ghcr.io/${GITHUB_REPOSITORY_OWNER}/cairn-beacon@${IMAGE_DIGEST}"
   publish:
     # The Intel nested Android test needs hardware GitHub does not provide; it runs locally
     # before releases when Android or runner changes need it (docs/DEPLOYMENT.md) and does not gate CI.

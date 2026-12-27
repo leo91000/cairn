@@ -475,14 +475,8 @@ mod tests {
             "../../../tests/fixtures/timeline-contracts.json"
         ))
         .unwrap();
-        for value in corpus["entries"].as_array().unwrap() {
-            let entry: TimelineEntry = serde_json::from_value(value.clone()).unwrap();
-            assert_eq!(serde_json::to_value(entry).unwrap(), *value);
-        }
-        for value in corpus["changes"].as_array().unwrap() {
-            let change: TimelineChange = serde_json::from_value(value.clone()).unwrap();
-            assert_eq!(serde_json::to_value(change).unwrap(), *value);
-        }
+        fixtures::round_trip::<TimelineEntry>(&corpus["entries"]);
+        fixtures::round_trip::<TimelineChange>(&corpus["changes"]);
         let window: ChatTimelineOutput = serde_json::from_value(corpus["window"].clone()).unwrap();
         assert_eq!(serde_json::to_value(window).unwrap(), corpus["window"]);
         let input: ReadChatTimelineInput = serde_json::from_value(corpus["input"].clone()).unwrap();
@@ -490,11 +484,6 @@ mod tests {
         let defaulted: ReadChatTimelineInput =
             serde_json::from_value(serde_json::json!({"chatId": input.chat_id})).unwrap();
         assert_eq!(defaulted.before, timeline_end());
-        for value in corpus["invalidEntries"].as_array().unwrap() {
-            assert!(
-                serde_json::from_value::<TimelineEntry>(value.clone()).is_err(),
-                "{value}"
-            );
-        }
+        fixtures::rejected::<TimelineEntry>(&corpus["invalidEntries"]);
     }
 }

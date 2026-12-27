@@ -10,7 +10,6 @@ import { useListSearch } from '../list-search'
 import AgentAvatar from './AgentAvatar.vue'
 import Icon from './Icon.vue'
 
-// The list beside an agent's page: who they are and what each one is doing now.
 const props = defineProps<{ fil: Fil, disabled?: boolean }>()
 const route = useRoute()
 const owner = computed(() => state.installationRole === 'owner')

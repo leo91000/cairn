@@ -344,6 +344,11 @@
       "reasoning": "high",
       "model": "gpt-6",
       "requestId": "00000000-0000-4000-8000-000000000001"
+    },
+    {
+      "task": "Describe this image",
+      "provider": "opencode",
+      "model": "openrouter/model@revision+vision"
     }
   ],
   "invalidDelegates": [

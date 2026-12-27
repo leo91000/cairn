@@ -45,6 +45,13 @@ const shownQuota = computed(() => props.quota || (switching.value
     }
   : null))
 
+watch(() => !!shownQuota.value, (visible) => {
+  if (!visible) {
+    error.value = ''
+    loadError.value = ''
+  }
+})
+
 async function load(epoch: number) {
   clearTimeout(timer)
   controller?.abort()
@@ -126,22 +133,18 @@ async function choose(provider: Provider) {
       turnId: selected.turnId,
       provider,
     })
-    if (operation !== lifetime)
-      return
-    sending.value = false
-    await load(generation)
   }
   catch (cause) {
     if (operation !== lifetime)
       return
     pending.value = undefined
     error.value = (cause as Error).message
-    sending.value = false
-    await load(generation)
   }
   finally {
-    if (operation === lifetime)
+    if (operation === lifetime) {
       sending.value = false
+      await load(generation)
+    }
   }
 }
 

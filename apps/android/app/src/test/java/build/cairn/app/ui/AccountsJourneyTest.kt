@@ -7,9 +7,9 @@ import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.test.core.app.ApplicationProvider
-import androidx.work.Configuration
 import androidx.work.testing.*
 import build.cairn.app.data.*
+import build.cairn.app.initializeSynchronousWorkManager
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
@@ -36,10 +36,7 @@ class AccountsJourneyTest {
 
     @Before
     fun setup() {
-        WorkManagerTestInitHelper.initializeTestWorkManager(
-            ApplicationProvider.getApplicationContext<Application>(),
-            Configuration.Builder().setExecutor(SynchronousExecutor()).build(),
-        )
+        initializeSynchronousWorkManager(ApplicationProvider.getApplicationContext<Application>())
     }
 
     @After
@@ -86,26 +83,7 @@ class AccountsJourneyTest {
                                     "/api/installations/fixture/api/codex/models",
                                     "/api/installations/fixture/api/claude/models" ->
                                         """{"connected":true,"models":[]}"""
-                                    else ->
-                                        if (
-                                            request.requestUrl
-                                                ?.encodedPath
-                                                ?.endsWith("/api/projects") == true
-                                        )
-                                            """{"projects":[]}"""
-                                        else if (
-                                            request.requestUrl
-                                                ?.encodedPath
-                                                ?.endsWith("/api/agents") == true
-                                        )
-                                            """{"agents":[]}"""
-                                        else if (
-                                            request.requestUrl
-                                                ?.encodedPath
-                                                ?.endsWith("/api/mcps") == true
-                                        )
-                                            """{"mcps":[]}"""
-                                        else "[]"
+                                    else -> emptyCollectionBody(request.requestUrl?.encodedPath)
                                 }
                         return MockResponse().setBody(result)
                     }
@@ -145,15 +123,10 @@ class AccountsJourneyTest {
         val dir = System.getProperty("cairn.screenshots.dir") ?: return
         compose.waitForIdle()
         File(dir).mkdirs()
-        compose
-            .onRoot()
-            .captureToImage()
-            .asAndroidBitmap()
-            .compress(
-                android.graphics.Bitmap.CompressFormat.PNG,
-                100,
-                File(dir, "$name.png").outputStream(),
-            )
+        val bitmap = compose.onRoot().captureToImage().asAndroidBitmap()
+        File(dir, "$name.png").outputStream().use {
+            assertTrue(bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it))
+        }
     }
 
     @Test
@@ -200,14 +173,7 @@ class AccountsJourneyTest {
                     it.first == "POST /api/installations/fixture/api/accounts/sign-in/code"
                 }
             }
-            val added =
-                wireJson
-                    .parseToJsonElement(
-                        server.requests
-                            .first { it.first == "POST /api/installations/fixture/api/accounts" }
-                            .second
-                    )
-                    .jsonObject
+            val added = savedAccount(server)
             assertEquals("claude", added["provider"]?.jsonPrimitive?.content)
             assertEquals("Studio", added["name"]?.jsonPrimitive?.content)
             assertEquals(
@@ -226,6 +192,21 @@ class AccountsJourneyTest {
             }
             waitText("studio@example.test")
             compose.onNodeWithText("Studio", substring = true).assertExists()
+        }
+    }
+
+    private fun waitForSettings(
+        server: Accounts,
+        matchesCount: (Int) -> Boolean,
+    ): List<JsonObject> {
+        val path = "PUT /api/installations/fixture/api/accounts/$WORK_ACCOUNT_ID"
+        var bodies = emptyList<String>()
+        compose.waitUntil(10000) {
+            bodies = server.requests.filter { it.first == path }.map { it.second }
+            matchesCount(bodies.size)
+        }
+        return bodies.map {
+            wireJson.parseToJsonElement(it).jsonObject.getValue("settings").jsonObject
         }
     }
 
@@ -294,57 +275,15 @@ class AccountsJourneyTest {
                 .onNodeWithContentDescription("Plus d’exécutions parallèles")
                 .performScrollTo()
                 .performClick()
-            compose.waitUntil(10000) {
-                server.requests.any {
-                    it.first == "PUT /api/installations/fixture/api/accounts/$WORK_ACCOUNT_ID"
-                }
-            }
-            assertEquals(
-                5,
-                wireJson
-                    .parseToJsonElement(
-                        server.requests
-                            .first {
-                                it.first ==
-                                    "PUT /api/installations/fixture/api/accounts/$WORK_ACCOUNT_ID"
-                            }
-                            .second
-                    )
-                    .jsonObject
-                    .getValue("settings")
-                    .jsonObject
-                    .getValue("maxConcurrentRuns")
-                    .jsonPrimitive
-                    .int,
-            )
+            val first = waitForSettings(server) { it > 0 }.first()
+            assertEquals(5, first.getValue("maxConcurrentRuns").jsonPrimitive.int)
             waitText("1 en cours sur 5")
             compose
                 .onNodeWithText("Utiliser pour les nouvelles exécutions")
                 .performScrollTo()
                 .performClick()
-            compose.waitUntil(10000) {
-                server.requests.count {
-                    it.first == "PUT /api/installations/fixture/api/accounts/$WORK_ACCOUNT_ID"
-                } == 2
-            }
-            assertEquals(
-                false,
-                wireJson
-                    .parseToJsonElement(
-                        server.requests
-                            .last {
-                                it.first ==
-                                    "PUT /api/installations/fixture/api/accounts/$WORK_ACCOUNT_ID"
-                            }
-                            .second
-                    )
-                    .jsonObject
-                    .getValue("settings")
-                    .jsonObject
-                    .getValue("enabled")
-                    .jsonPrimitive
-                    .boolean,
-            )
+            val second = waitForSettings(server) { it == 2 }.last()
+            assertEquals(false, second.getValue("enabled").jsonPrimitive.boolean)
             waitText("En pause")
         }
     }
@@ -360,8 +299,7 @@ class AccountsJourneyTest {
         val server =
             Accounts().apply {
                 accounts += work
-                signIn =
-                    """{"accountId":"$WORK_ACCOUNT_ID","provider":"codex","state":"pending","phase":"authorizing","code":"ABCD-12345","url":"https://auth.openai.com/codex/device"}"""
+                signIn = elsewhere
             }
         journey(
             server,
@@ -485,6 +423,7 @@ class AccountsJourneyTest {
         ) {
             waitText("Work")
             waitText("Indisponible pour l’instant.")
+            compose.onNodeWithText("Aucun service installé.").assertDoesNotExist()
             compose.onNodeWithContentDescription("Rechercher").performClick()
             compose.onNode(hasSetTextAction()).assertIsFocused().performTextInput("github")
             compose.waitForIdle()
@@ -517,22 +456,7 @@ class AccountsJourneyTest {
                 }
             },
         ) {
-            waitText("Ajouter votre premier compte")
-            compose.waitUntil(15000) {
-                compose
-                    .onAllNodes(hasContentDescription("Ajouter un compte") and isEnabled())
-                    .fetchSemanticsNodes()
-                    .isNotEmpty()
-            }
-            compose.onNodeWithContentDescription("Ajouter un compte").performClick()
-            waitText("Ajouter un compte")
-            compose
-                .onNode(
-                    hasText("OpenCode") and
-                        hasClickAction() and
-                        hasAnyAncestor(hasTestTag("account-sign-in"))
-                )
-                .performClick()
+            openProvider("OpenCode")
             waitText("Une clé API par fournisseur de modèles.")
             waitText("OpenCode Zen")
             compose.onNodeWithText("Nom").performTextInput("Zen")
@@ -544,20 +468,11 @@ class AccountsJourneyTest {
             compose.waitUntil(15000) {
                 server.requests.any { it.first == "POST /api/installations/fixture/api/accounts" }
             }
-            val saved =
-                wireJson
-                    .parseToJsonElement(
-                        server.requests
-                            .first { it.first == "POST /api/installations/fixture/api/accounts" }
-                            .second
-                    )
-                    .jsonObject
+            val saved = savedAccount(server)
             assertEquals("opencode", saved["provider"]?.jsonPrimitive?.content)
             assertEquals("opencode", saved["modelProvider"]?.jsonPrimitive?.content)
             assertEquals("synthetic-android-zen-key", saved["apiKey"]?.jsonPrimitive?.content)
-            compose.waitUntil(15000) {
-                compose.onAllNodesWithTag("account-sign-in").fetchSemanticsNodes().isEmpty()
-            }
+            waitForSignInDismissal()
             waitText("Zen")
             waitText("Usage non consulté")
             compose.onNodeWithText("Usage non consulté", substring = true).assertExists()
@@ -565,7 +480,7 @@ class AccountsJourneyTest {
         }
     }
 
-    private fun openAntigravity() {
+    private fun openProvider(provider: String) {
         waitText("Ajouter votre premier compte")
         compose.waitUntil(15000) {
             compose
@@ -577,12 +492,22 @@ class AccountsJourneyTest {
         waitText("Ajouter un compte")
         compose
             .onNode(
-                hasText("Antigravity") and
+                hasText(provider) and
                     hasClickAction() and
                     hasAnyAncestor(hasTestTag("account-sign-in"))
             )
             .performClick()
+    }
+
+    private fun openAntigravity() {
+        openProvider("Antigravity")
         waitText("Une clé API Gemini, des identifiants Google Cloud ou un compte Google.")
+    }
+
+    private fun waitForSignInDismissal() {
+        compose.waitUntil(15000) {
+            compose.onAllNodesWithTag("account-sign-in").fetchSemanticsNodes().isEmpty()
+        }
     }
 
     private fun openMenu() = compose.onNodeWithContentDescription("Plus d’actions").performClick()
@@ -629,9 +554,7 @@ class AccountsJourneyTest {
             assertEquals("synthetic-android-gemini-key", saved["apiKey"]?.jsonPrimitive?.content)
             // The providers endpoint is not needed: Antigravity's connection kinds are fixed.
             assertTrue(server.requests.none { it.first.contains("/providers/") })
-            compose.waitUntil(15000) {
-                compose.onAllNodesWithTag("account-sign-in").fetchSemanticsNodes().isEmpty()
-            }
+            waitForSignInDismissal()
             waitText("Usage non consulté")
             compose.onNode(hasContentDescription("Gemini, ", substring = true)).performClick()
             waitText("Consultez l’usage de votre projet dans le tableau de bord Google.")
@@ -687,9 +610,7 @@ class AccountsJourneyTest {
             assertEquals("cairn-test", key.jsonObject["project"]?.jsonPrimitive?.content)
             // A blank region is left to the server, which defaults to global.
             assertFalse("location" in key.jsonObject)
-            compose.waitUntil(15000) {
-                compose.onAllNodesWithTag("account-sign-in").fetchSemanticsNodes().isEmpty()
-            }
+            waitForSignInDismissal()
             compose.onNode(hasContentDescription("Cloud, ", substring = true)).performClick()
             openMenu()
             waitText("Remplacer les identifiants")
@@ -747,9 +668,7 @@ class AccountsJourneyTest {
                 }
             }
             waitText("perso@example.test")
-            compose.waitUntil(15000) {
-                compose.onAllNodesWithTag("account-sign-in").fetchSemanticsNodes().isEmpty()
-            }
+            waitForSignInDismissal()
             // Reconnecting a Google account signs in again directly.
             compose.onNode(hasContentDescription("Perso, ", substring = true)).performClick()
             waitText(
@@ -841,22 +760,6 @@ class AccountsJourneyTest {
             compose.onNodeWithText("Serveur MCP").performScrollTo().performClick()
             compose.onNodeWithTag("add-connection").assertDoesNotExist()
             waitText("Ajouter un MCP")
-        }
-    }
-
-    @Test
-    fun `a kind that cannot be read says so instead of looking empty`() {
-        val server = Accounts().apply { accounts += work }
-        journey(
-            server,
-            { request, _ ->
-                "not json".takeIf { request.path!!.endsWith("/api/plugins") }
-            },
-            start = ConnectionKind.All,
-        ) {
-            waitText("Work")
-            waitText("Indisponible pour l’instant.")
-            compose.onNodeWithText("Aucun service installé.").assertDoesNotExist()
         }
     }
 }

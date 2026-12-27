@@ -7,8 +7,6 @@ import AttachmentCard from './AttachmentCard.vue'
 import AttachmentThumb from './AttachmentThumb.vue'
 import AttachmentViewer from './AttachmentViewer.vue'
 
-// B2/B3: a sent message's attachments, drawn above its bubble and right-aligned: an image mosaic,
-// document cards for previewable files, then compact cards. Every item opens the viewer (C).
 const props = defineProps<{ attachments: ChatAttachment[] }>()
 const groups = computed(() => arrange(props.attachments))
 const layout = computed(() => mosaic(groups.value.images.length))

@@ -196,12 +196,10 @@ async fn run() -> Result<(), String> {
         _ => return Err("CAIRN_BEACON_INSTALLATION_SUBDOMAINS must be true or false".into()),
     };
     let mut hosts = cairn_beacon::InstallationHosts::new(&origin, subdomains)?;
-    let usercontent = match env::var("CAIRN_BEACON_USERCONTENT_ORIGIN") {
-        Ok(value) if !value.is_empty() => {
-            Some(cairn_beacon::UserContent::new(&value, &origin, subdomains)?)
-        }
-        _ => None,
-    };
+    let setting = |name| env::var(name).ok().filter(|value| !value.is_empty());
+    let usercontent = setting("CAIRN_BEACON_USERCONTENT_ORIGIN")
+        .map(|value| cairn_beacon::UserContent::new(&value, &origin, subdomains))
+        .transpose()?;
 
     let endpoint = env::var("CAIRN_BEACON_EMAIL_ENDPOINT")
         .unwrap_or_else(|_| "https://api.resend.com/emails".into());
@@ -265,12 +263,8 @@ async fn run() -> Result<(), String> {
         .parse()
         .map_err(str::to_owned)?;
     let web_push = match (
-        env::var("CAIRN_BEACON_VAPID_PRIVATE_KEY")
-            .ok()
-            .filter(|value| !value.is_empty()),
-        env::var("CAIRN_BEACON_VAPID_SUBJECT")
-            .ok()
-            .filter(|value| !value.is_empty()),
+        setting("CAIRN_BEACON_VAPID_PRIVATE_KEY"),
+        setting("CAIRN_BEACON_VAPID_SUBJECT"),
     ) {
         (None, None) => None,
         (Some(private), Some(subject)) => {
@@ -283,12 +277,8 @@ async fn run() -> Result<(), String> {
             );
         }
     };
-    let fcm_json = env::var("CAIRN_BEACON_FCM_SERVICE_ACCOUNT_JSON")
-        .ok()
-        .filter(|value| !value.is_empty());
-    let fcm_file = env::var("CAIRN_BEACON_FCM_SERVICE_ACCOUNT")
-        .ok()
-        .filter(|value| !value.is_empty());
+    let fcm_json = setting("CAIRN_BEACON_FCM_SERVICE_ACCOUNT_JSON");
+    let fcm_file = setting("CAIRN_BEACON_FCM_SERVICE_ACCOUNT");
     let android_push = match (fcm_json, fcm_file) {
         (None, None) => None,
         (Some(account), None) => Some(FcmPushSender::new(&account)?),
@@ -311,14 +301,11 @@ async fn run() -> Result<(), String> {
             None
         };
     let mut relay = Relay::default();
-    if let Ok(value) = env::var("CAIRN_BEACON_WEBHOOK_KEY")
-        && !value.is_empty()
-    {
+    if let Some(value) = setting("CAIRN_BEACON_WEBHOOK_KEY") {
         let mut key = [0; 32];
         hex::decode_to_slice(value, &mut key).map_err(|_| "Invalid CAIRN_BEACON_WEBHOOK_KEY")?;
         relay = relay.with_webhook_key(key);
     }
-    let setting = |name| env::var(name).ok().filter(|value| !value.is_empty());
     match (
         setting("CAIRN_BEACON_LIVE_DOMAIN"),
         setting("CAIRN_BEACON_LIVE_ORIGIN"),
@@ -354,9 +341,6 @@ async fn run() -> Result<(), String> {
     let readiness = Arc::new(AtomicBool::new(false));
     let health_readiness = readiness.clone();
     let posthog = PostHog::from_env(loopback)?;
-    if let Some(host) = posthog.host() {
-        hosts.reserve_endpoint(host);
-    }
 
     let commit = env::var("APP_COMMIT").unwrap_or_else(|_| "development".into());
     let runtime_id = env::var("APP_RUNTIME_ID").unwrap_or_else(|_| commit.clone());

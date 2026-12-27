@@ -12,15 +12,7 @@ COPY apps/web ./apps/web
 COPY packages/contracts ./packages/contracts
 RUN pnpm build
 
-# The manager also serves the Windows build of the same release to its nodes.
-FROM rust:1.97.1-bookworm AS backend
-RUN apt-get update && apt-get install -y --no-install-recommends clang libclang-dev g++-mingw-w64-x86-64-posix \
-    && rm -rf /var/lib/apt/lists/* \
-    && rustup target add x86_64-pc-windows-gnu \
-    && mkdir /opt/mingw-static \
-    && ln -s "$(x86_64-w64-mingw32-g++ -print-file-name=libstdc++.a)" "$(x86_64-w64-mingw32-g++ -print-file-name=libwinpthread.a)" /opt/mingw-static/
-# Windows has no GNU C++ runtime. The linker finds only its static library here.
-ENV CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS="-L native=/opt/mingw-static"
+FROM debian:bookworm-slim AS cargo-workspace
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY crates/code-mode/Cargo.toml ./crates/code-mode/Cargo.toml
@@ -37,12 +29,7 @@ COPY crates/plugin-runtime/Cargo.toml ./crates/plugin-runtime/Cargo.toml
 COPY crates/node-gateway/Cargo.toml ./crates/node-gateway/Cargo.toml
 COPY crates/node-transport/Cargo.toml ./crates/node-transport/Cargo.toml
 COPY crates/rules-eval/Cargo.toml ./crates/rules-eval/Cargo.toml
-# A separate dependency layer survives application edits in remote BuildKit
-# caches. Cargo cache mounts alone do not persist on fresh GitHub runners.
-# Cargo's package lock lives outside this mount. Serialize registry writers
-# across build stages, including the independently pinned Firecracker toolchain.
-RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
-    mkdir -p crates/code-mode/src crates/contracts/src crates/direct-peer/src crates/installation/src crates/installation/examples crates/installation/tests crates/installation-core/src crates/beacon/src crates/beacon/tests crates/protocol/src crates/plugin-api/src crates/plugin-host/src crates/plugin-runtime/src crates/node-gateway/src crates/node-transport/src crates/rules-eval/src \
+RUN mkdir -p crates/code-mode/src crates/contracts/src crates/direct-peer/src crates/installation/src crates/installation/examples crates/installation/tests crates/installation-core/src crates/beacon/src crates/beacon/tests crates/protocol/src crates/plugin-api/src crates/plugin-host/src crates/plugin-runtime/src crates/node-gateway/src crates/node-transport/src crates/rules-eval/src \
     && printf '' > crates/code-mode/src/lib.rs \
     && printf '' > crates/contracts/src/lib.rs \
     && printf '' > crates/direct-peer/src/lib.rs \
@@ -64,8 +51,25 @@ RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharin
     && printf 'fn main() {}\n' > crates/beacon/src/main.rs \
     && printf '' > crates/beacon/tests/integration.rs \
     && printf '' > crates/protocol/src/lib.rs \
-    && printf '' > crates/beacon/src/lib.rs \
-    && cargo build --locked --release --bin cairn \
+    && printf '' > crates/beacon/src/lib.rs
+
+# The manager also serves the Windows build of the same release to its nodes.
+FROM rust:1.97.1-bookworm AS backend
+RUN apt-get update && apt-get install -y --no-install-recommends clang libclang-dev g++-mingw-w64-x86-64-posix \
+    && rm -rf /var/lib/apt/lists/* \
+    && rustup target add x86_64-pc-windows-gnu \
+    && mkdir /opt/mingw-static \
+    && ln -s "$(x86_64-w64-mingw32-g++ -print-file-name=libstdc++.a)" "$(x86_64-w64-mingw32-g++ -print-file-name=libwinpthread.a)" /opt/mingw-static/
+# Windows has no GNU C++ runtime. The linker finds only its static library here.
+ENV CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS="-L native=/opt/mingw-static"
+WORKDIR /build
+COPY --from=cargo-workspace /build/ ./
+# A separate dependency layer survives application edits in remote BuildKit
+# caches. Cargo cache mounts alone do not persist on fresh GitHub runners.
+# Cargo's package lock lives outside this mount. Serialize registry writers
+# across build stages, including the independently pinned Firecracker toolchain.
+RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
+    cargo build --locked --release --bin cairn \
     && cargo build --locked --release --target x86_64-pc-windows-gnu --bin cairn
 COPY crates/code-mode/src ./crates/code-mode/src
 COPY crates/contracts/src ./crates/contracts/src
@@ -103,46 +107,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends musl-tools g++-
     && ln -s /usr/include/x86_64-linux-gnu/asm /usr/include/x86_64-linux-musl/asm \
     && rustup target add x86_64-unknown-linux-musl x86_64-pc-windows-gnu
 WORKDIR /build
-COPY Cargo.toml Cargo.lock ./
-COPY crates/code-mode/Cargo.toml ./crates/code-mode/Cargo.toml
-COPY crates/contracts/Cargo.toml ./crates/contracts/Cargo.toml
-COPY crates/direct-peer/Cargo.toml ./crates/direct-peer/Cargo.toml
-COPY vendor ./vendor
-COPY crates/installation/Cargo.toml ./crates/installation/Cargo.toml
-COPY crates/installation-core/Cargo.toml ./crates/installation-core/Cargo.toml
-COPY crates/beacon/Cargo.toml ./crates/beacon/Cargo.toml
-COPY crates/protocol/Cargo.toml ./crates/protocol/Cargo.toml
-COPY crates/plugin-api/Cargo.toml ./crates/plugin-api/Cargo.toml
-COPY crates/plugin-host/Cargo.toml ./crates/plugin-host/Cargo.toml
-COPY crates/plugin-runtime/Cargo.toml ./crates/plugin-runtime/Cargo.toml
-COPY crates/node-gateway/Cargo.toml ./crates/node-gateway/Cargo.toml
-COPY crates/node-transport/Cargo.toml ./crates/node-transport/Cargo.toml
-COPY crates/rules-eval/Cargo.toml ./crates/rules-eval/Cargo.toml
+COPY --from=cargo-workspace /build/ ./
 RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
-    mkdir -p crates/code-mode/src crates/contracts/src crates/direct-peer/src crates/installation/src crates/installation/examples crates/installation/tests crates/installation-core/src crates/beacon/src crates/beacon/tests crates/protocol/src crates/plugin-api/src crates/plugin-host/src crates/plugin-runtime/src crates/node-gateway/src crates/node-transport/src crates/rules-eval/src \
-    && printf '' > crates/code-mode/src/lib.rs \
-    && printf '' > crates/contracts/src/lib.rs \
-    && printf '' > crates/direct-peer/src/lib.rs \
-    && printf '' > crates/installation-core/src/lib.rs \
-    && printf '' > crates/node-gateway/src/lib.rs \
-    && printf '' > crates/node-transport/src/lib.rs \
-    && printf 'fn main() {}\n' > crates/node-gateway/src/main.rs \
-    && printf '' > crates/plugin-api/src/lib.rs \
-    && printf '' > crates/plugin-host/src/lib.rs \
-    && printf '' > crates/plugin-runtime/src/lib.rs \
-    && printf '' > crates/rules-eval/src/lib.rs \
-    && printf 'fn main() {}\n' > crates/installation/src/main.rs \
-    && printf '' > crates/installation/src/lib.rs \
-    && printf 'fn main() {}\n' > crates/installation/examples/native_storage_qualifier.rs \
-    && printf '' > crates/installation/tests/integration.rs \
-    && printf '' > crates/installation/tests/cli_qualification.rs \
-    && printf '' > crates/installation/tests/worker.rs \
-    && printf '' > crates/installation/tests/project_measurement.rs \
-    && printf 'fn main() {}\n' > crates/beacon/src/main.rs \
-    && printf '' > crates/beacon/src/lib.rs \
-    && printf '' > crates/beacon/tests/integration.rs \
-    && printf '' > crates/protocol/src/lib.rs \
-    && cargo build --locked --release --bin cairn-beacon \
+    cargo build --locked --release --bin cairn-beacon \
     && cargo build --locked --release --target x86_64-unknown-linux-musl --bin cairn-node-gateway \
     && cargo build --locked --release --target x86_64-pc-windows-gnu --bin cairn-node-gateway
 COPY crates/contracts/src ./crates/contracts/src

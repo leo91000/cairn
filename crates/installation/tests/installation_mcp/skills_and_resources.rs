@@ -1,4 +1,7 @@
 use super::*;
+use common::github::{self, Github};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use tokio::sync::Notify;
 
 #[tokio::test]
 async fn skill_lifecycle_matches_http_public_and_installation_without_granting_access() {
@@ -43,8 +46,23 @@ async fn skill_lifecycle_matches_http_public_and_installation_without_granting_a
         .await;
         let chunk = result(&chunk);
         assert_eq!(STANDARD.decode(text(chunk, "content")).unwrap(), archive);
-        let stale = invoke("edit_skill_files", json!({"scope": "global", "name": "review", "base": "stale", "changes": [{"op":"delete", "path":"SKILL.md"}]})).await;
-        assert_eq!(stale["result"]["isError"], true);
+        let stale = invoke(
+            "edit_skill_files",
+            json!({
+                "scope": "global",
+                "name": "review",
+                "base": "stale",
+                "changes": [{ "op": "write", "path": "notes.md", "content": "Review notes" }],
+            }),
+        )
+        .await;
+        assert_eq!(stale["result"]["isError"], true, "{stale}");
+        assert!(
+            text(&stale["result"]["content"][0], "text")
+                .contains("skill changed since you opened it"),
+            "{stale}"
+        );
+
         let missing = invoke(
             "get_skill_source_status",
             json!({"scope": "global", "name": "review"}),
@@ -82,7 +100,6 @@ async fn skill_lifecycle_matches_http_public_and_installation_without_granting_a
 
 #[tokio::test]
 async fn resource_sources_require_the_calling_agents_existing_instance_grant() {
-    use common::github::{self, Github};
     let root = TempDir::new().unwrap();
     let s = service(&root).await;
     let github = Github::start(root.path()).await;
@@ -116,11 +133,45 @@ async fn resource_sources_require_the_calling_agents_existing_instance_grant() {
     assert!(s.store.projects().await.unwrap().is_empty());
 }
 
+fn skill_commit(github: &Github, reference: &str, version: &str, tree: &str) {
+    github.respond(
+        &format!("repos/fixture/skills/commits/{reference}"),
+        &json!({
+            "sha": version,
+            "commit": {
+                "tree": { "sha": tree },
+                "message": "Release",
+                "committer": { "date": "2026-10-01" },
+            },
+        }),
+    );
+}
+
+fn skill_blob(github: &Github, path: &str, blob: &str, content: &str) -> Value {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    github.respond(
+        &format!("repos/fixture/skills/git/blobs/{blob}"),
+        &json!({ "content": STANDARD.encode(content), "encoding": "base64" }),
+    );
+    json!({
+        "path": path,
+        "type": "blob",
+        "mode": "100644",
+        "sha": blob,
+        "size": content.len(),
+    })
+}
+
+fn skill_tree(github: &Github, tree: &str, files: &[Value]) {
+    github.respond(
+        &format!("repos/fixture/skills/git/trees/{tree}?recursive=1"),
+        &json!({ "tree": files, "truncated": false }),
+    );
+}
+
 #[tokio::test]
 async fn skill_source_without_instance_uses_an_instance_granted_for_that_source() {
-    use base64::{Engine, engine::general_purpose::STANDARD};
-    use common::github::{self, Github};
-
     let root = TempDir::new().unwrap();
     let s = service(&root).await;
     let github = Github::start(root.path()).await;
@@ -174,18 +225,8 @@ async fn skill_source_without_instance_uses_an_instance_granted_for_that_source(
     let version = "1".repeat(40);
     let tree = "2".repeat(40);
     let blob = "a".repeat(40);
-    let manifest = b"---\nname: review\ndescription: Review source\n---\nReview.";
-    github.respond(
-        "repos/fixture/skills/commits/main",
-        &json!({
-            "sha": version,
-            "commit": {
-                "tree": { "sha": tree },
-                "message": "Release",
-                "committer": { "date": "2026-10-01" },
-            },
-        }),
-    );
+    let manifest = "---\nname: review\ndescription: Review source\n---\nReview.";
+    skill_commit(&github, "main", &version, &tree);
     github.respond(
         &format!("repos/fixture/skills/commits/{version}"),
         &json!({
@@ -195,26 +236,8 @@ async fn skill_source_without_instance_uses_an_instance_granted_for_that_source(
             },
         }),
     );
-    github.respond(
-        &format!("repos/fixture/skills/git/trees/{tree}?recursive=1"),
-        &json!({
-            "tree": [{
-                "path": "SKILL.md",
-                "type": "blob",
-                "mode": "100644",
-                "sha": blob,
-                "size": manifest.len(),
-            }],
-            "truncated": false,
-        }),
-    );
-    github.respond(
-        &format!("repos/fixture/skills/git/blobs/{blob}"),
-        &json!({
-            "content": STANDARD.encode(manifest),
-            "encoding": "base64",
-        }),
-    );
+    let file = skill_blob(&github, "SKILL.md", &blob, manifest);
+    skill_tree(&github, &tree, &[file]);
 
     let (_, client) = active_run(&s, &main).await;
     let imported = client
@@ -230,15 +253,12 @@ async fn skill_source_without_instance_uses_an_instance_granted_for_that_source(
         )
         .await;
 
-    assert_ne!(imported["result"]["isError"], true, "{imported}");
     assert_eq!(result(&imported)["imported"]["name"], "review");
     assert!(!imported.to_string().contains("synthetic-source-secret"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn source_tools_share_status_updates_and_fence_instance_revocation_during_download() {
-    use base64::{Engine, engine::general_purpose::STANDARD};
-    use common::github::{self, Github};
     for internal in [false, true] {
         let root = TempDir::new().unwrap();
         let s = service(&root).await;
@@ -267,18 +287,15 @@ async fn source_tools_share_status_updates_and_fence_instance_revocation_during_
                 format!("{manifest}\nUpdated."),
             ),
         ] {
-            github.respond(&format!("repos/fixture/skills/commits/{version}"), &json!({"sha":version,"commit":{"tree":{"sha":tree},"message":"Release","committer":{"date":"2026-10-01"}}}));
-            github.respond(&format!("repos/fixture/skills/git/trees/{tree}?recursive=1"), &json!({"tree":[{"path":"SKILL.md","type":"blob","mode":"100644","sha":blob,"size":content.len()}],"truncated":false}));
-            github.respond(
-                &format!("repos/fixture/skills/git/blobs/{blob}"),
-                &json!({"content":STANDARD.encode(content),"encoding":"base64"}),
-            );
+            skill_commit(&github, version, version, &tree);
+            let file = skill_blob(&github, "SKILL.md", &blob, &content);
+            skill_tree(&github, &tree, &[file]);
         }
-        github.respond("repos/fixture/skills/commits/main", &json!({"sha":first,"commit":{"tree":{"sha":"3".repeat(40)},"message":"Release","committer":{"date":"2026-10-01"}}}));
+        skill_commit(&github, "main", &first, &"3".repeat(40));
         let imported = invoke("import_skill", json!({"source":"plugin","scope":"global","pluginId":"github","skillSource":"repository","instance":instance,"location":{"repository":"fixture/skills","ref":"main"}})).await;
         let base = result(&imported)["imported"]["revision"].clone();
         assert!(!imported.to_string().contains("synthetic-source-credential"));
-        github.respond("repos/fixture/skills/commits/main", &json!({"sha":second,"commit":{"tree":{"sha":"4".repeat(40)},"message":"Release","committer":{"date":"2026-10-01"}}}));
+        skill_commit(&github, "main", &second, &"4".repeat(40));
         let status = invoke(
             "get_skill_source_status",
             json!({"scope":"global","name":"review"}),
@@ -362,8 +379,6 @@ async fn source_tools_share_status_updates_and_fence_instance_revocation_during_
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn slow_resource_imports_complete_through_both_tools_without_extending_code_deadlines() {
     async fn scenario(internal: bool) {
-        use base64::{Engine, engine::general_purpose::STANDARD};
-        use common::github::{self, Github};
         let root = TempDir::new().unwrap();
         let s = service(&root).await;
         let github = Github::start(root.path()).await;
@@ -382,16 +397,8 @@ async fn slow_resource_imports_complete_through_both_tools_without_extending_cod
         };
         let version = "1".repeat(40);
         let tree = "2".repeat(40);
-        let commit = json!({
-            "sha": version,
-            "commit": {
-                "tree": { "sha": tree },
-                "message": "Release",
-                "committer": { "date": "2026-10-01" },
-            },
-        });
-        github.respond("repos/fixture/skills/commits/main", &commit);
-        github.respond(&format!("repos/fixture/skills/commits/{version}"), &commit);
+        skill_commit(&github, "main", &version, &tree);
+        skill_commit(&github, &version, &version, &tree);
         let mut files = Vec::new();
         for index in 0..7 {
             let blob = format!("{:040x}", index + 100);
@@ -405,18 +412,9 @@ async fn slow_resource_imports_complete_through_both_tools_without_extending_cod
             } else {
                 "reference"
             };
-            files.push(
-                json!({"path":path,"type":"blob","mode":"100644","sha":blob,"size":content.len()}),
-            );
-            github.respond(
-                &format!("repos/fixture/skills/git/blobs/{blob}"),
-                &json!({"content":STANDARD.encode(content),"encoding":"base64"}),
-            );
+            files.push(skill_blob(&github, &path, &blob, content));
         }
-        github.respond(
-            &format!("repos/fixture/skills/git/trees/{tree}?recursive=1"),
-            &json!({"tree":files,"truncated":false}),
-        );
+        skill_tree(&github, &tree, &files);
         // Seven individually valid 17 s downloads exceed 30 s with six workers.
         github.state(&json!({"blobDelay":17000}));
         let app = common::relay_fixture::router(s.clone()).await.unwrap();
@@ -537,40 +535,59 @@ async fn both_mcp_endpoints_bind_approval_to_the_latest_root_lifecycle() {
     }
 }
 
+async fn install_resource_plugin(
+    s: &Service,
+    mut manifest: Value,
+    source: &str,
+    agents: &[&str],
+) -> Value {
+    manifest["version"] = "1".into();
+    manifest["apiVersion"] = 2.into();
+    manifest["agentAccess"] = json!({});
+
+    let id = manifest["id"].as_str().unwrap();
+    let installed = common::package_install(
+        s,
+        &json!({
+            "manifest": manifest,
+            "source": source,
+        }),
+    )
+    .await
+    .unwrap();
+    common::package_approve(s, id, "1", text(&installed, "digest"))
+        .await
+        .unwrap();
+
+    let mut instance = json!({ "name": "Private", "enabled": true });
+    if !agents.is_empty() {
+        instance["agentIds"] = json!(agents);
+    }
+    common::save_plugin(s, id, &instance, None).await.unwrap()
+}
+
 #[tokio::test]
 async fn resource_reads_match_http_public_mcp_and_installation_with_live_grants() {
     let root = TempDir::new().unwrap();
     let s = service(&root).await;
     s.plugins
         .use_worker(std::path::PathBuf::from(env!("CARGO_BIN_EXE_cairn")));
-    let installed = common::package_install(
+    let saved = install_resource_plugin(
         &s,
-        &json!({
-            "manifest": {
-                "id":"resource-probe", "name":"Resources", "version":"1", "apiVersion":2,
-                "capabilities":[], "agentAccess":{},
-                "resources":[{"name":"repository","description":"A repository"}]
-            },
-            "source": r#"return { resources = function(input)
+        json!({
+            "id": "resource-probe",
+            "name": "Resources",
+            "capabilities": [],
+            "resources": [{ "name": "repository", "description": "A repository" }],
+        }),
+        r#"return { resources = function(input)
             local item = {resourceType = "repository", id = "repo", name = "Repository"}
             if input.op == "list" then return {items = cairn.array({item})} end
             return item
-        end }"#
-        }),
+        end }"#,
+        &[],
     )
-    .await
-    .unwrap();
-    common::package_approve(&s, "resource-probe", "1", text(&installed, "digest"))
-        .await
-        .unwrap();
-    let saved = common::save_plugin(
-        &s,
-        "resource-probe",
-        &json!({"name":"Private","enabled":true}),
-        None,
-    )
-    .await
-    .unwrap();
+    .await;
     let instance = text(&saved, "id");
     let main = enabled_main(&s).await;
     let (_, ungranted) = active_run(&s, &main).await;
@@ -772,12 +789,57 @@ async fn resource_reads_match_http_public_mcp_and_installation_with_live_grants(
     assert_eq!(refused["result"]["isError"], true, "{refused}");
 }
 
+#[derive(Clone, Default)]
+struct RequestGate {
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+impl RequestGate {
+    async fn hold(&self) {
+        self.entered.notify_one();
+        self.release.notified().await;
+    }
+
+    fn get(&self) -> axum::routing::MethodRouter {
+        let gate = self.clone();
+        axum::routing::get(move || {
+            let gate = gate.clone();
+            async move {
+                gate.hold().await;
+                axum::Json(json!({}))
+            }
+        })
+    }
+}
+
+fn counted_get(calls: &Arc<AtomicUsize>) -> axum::routing::MethodRouter {
+    let calls = calls.clone();
+    axum::routing::get(move || {
+        calls.fetch_add(1, Ordering::SeqCst);
+        async { axum::Json(json!({})) }
+    })
+}
+
+// A new HTTP or MCP request can be refused while the worker is still running.
+async fn resource_terminal_state(s: &Service, operation_id: &str) -> Value {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let state = s.plugins.operations.get(operation_id).unwrap();
+            if matches!(text(&state, "state"), "completed" | "failed" | "cancelled") {
+                break state;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("Resource worker did not finish")
+}
+
 #[tokio::test]
 async fn http_resource_handlers_retain_the_originating_owner_authority() {
     use axum::{Json, Router, http::HeaderMap, routing::get};
     use cairn_protocol::{TaskAuthorGrant, TaskAuthorPolicy};
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use tokio::sync::Notify;
 
     for resolve in [false, true] {
         for replace_access in [false, true] {
@@ -785,38 +847,26 @@ async fn http_resource_handlers_retain_the_originating_owner_authority() {
             let s = service(&root).await;
             s.plugins
                 .use_worker(std::path::PathBuf::from(env!("CARGO_BIN_EXE_cairn")));
-            let installed = common::package_install(&s, &json!({
-                "manifest": {
-                    "id":"resource-owner",
-                    "name":"Owner resources",
-                    "version":"1",
-                    "apiVersion":2,
-                    "capabilities":["http"],
-                    "hosts":["api.example.test"],
-                    "agentAccess":{},
-                    "resources":[{"name":"repository","description":"Repository"}]
-                },
-                "source": r#"return {resources = function(input)
+            let saved = install_resource_plugin(
+                &s,
+                json!({
+                    "id": "resource-owner",
+                    "name": "Owner resources",
+                    "capabilities": ["http"],
+                    "hosts": ["api.example.test"],
+                    "resources": [{ "name": "repository", "description": "Repository" }],
+                }),
+                r#"return {resources = function(input)
                     pcall(function() cairn.http.request({url = "https://api.example.test/hold"}) end)
                     pcall(function() cairn.http.request({url = "https://api.example.test/second"}) end)
                     local item = {resourceType = "repository", id = "repo", name = "Repository"}
                     if input.op == "list" then return {items = cairn.array({item})} end
                     return item
                 end}"#,
-            })).await.unwrap();
-            common::package_approve(&s, "resource-owner", "1", text(&installed, "digest"))
-                .await
-                .unwrap();
-            let saved = common::save_plugin(
-                &s,
-                "resource-owner",
-                &json!({"name":"Private","enabled":true}),
-                None,
+                &[],
             )
-            .await
-            .unwrap();
-            let entered = Arc::new(Notify::new());
-            let release = Arc::new(Notify::new());
+            .await;
+            let gate = RequestGate::default();
             let replaced = Arc::new(AtomicBool::new(false));
             let second_calls = Arc::new(AtomicUsize::new(0));
             let gateway = Router::new()
@@ -848,32 +898,8 @@ async fn http_resource_handlers_retain_the_originating_owner_authority() {
                         }
                     }),
                 )
-                .route(
-                    "/hold",
-                    get({
-                        let entered = entered.clone();
-                        let release = release.clone();
-                        move || {
-                            let entered = entered.clone();
-                            let release = release.clone();
-                            async move {
-                                entered.notify_one();
-                                release.notified().await;
-                                Json(json!({}))
-                            }
-                        }
-                    }),
-                )
-                .route(
-                    "/second",
-                    get({
-                        let second_calls = second_calls.clone();
-                        move || {
-                            second_calls.fetch_add(1, Ordering::SeqCst);
-                            async { Json(json!({})) }
-                        }
-                    }),
-                );
+                .route("/hold", gate.get())
+                .route("/second", counted_get(&second_calls));
             let (origin, server) = common::serve_locally(gateway).await;
             s.plugins.route_http_to(Some(origin.clone()));
             let identity_path = s.config.data_dir.join("installation-relay/identity.json");
@@ -904,7 +930,7 @@ async fn http_resource_handlers_retain_the_originating_owner_authority() {
             .await;
             assert_eq!(response.status(), StatusCode::OK);
             let started = common::read_json(response).await;
-            tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+            tokio::time::timeout(std::time::Duration::from_secs(5), gate.entered.notified())
                 .await
                 .unwrap();
             if replace_access {
@@ -913,24 +939,8 @@ async fn http_resource_handlers_retain_the_originating_owner_authority() {
                 identity["token"] = "revoked-fixture-identity".into();
                 std::fs::write(&identity_path, serde_json::to_vec(&identity).unwrap()).unwrap();
             }
-            release.notify_one();
-            let state = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                loop {
-                    // Inspect the worker's terminal state directly so a new HTTP
-                    // request cannot mask missing authority in the handler itself.
-                    let state = s
-                        .plugins
-                        .operations
-                        .get(text(&started, "operation"))
-                        .unwrap();
-                    if matches!(text(&state, "state"), "completed" | "failed" | "cancelled") {
-                        break state;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-                }
-            })
-            .await
-            .unwrap();
+            gate.release.notify_one();
+            let state = resource_terminal_state(&s, text(&started, "operation")).await;
             assert_eq!(
                 second_calls.load(Ordering::SeqCst),
                 0,
@@ -945,9 +955,7 @@ async fn http_resource_handlers_retain_the_originating_owner_authority() {
 
 #[tokio::test]
 async fn resource_handlers_stop_service_effects_when_the_initiating_authority_is_revoked() {
-    use axum::{Json, Router, routing::get};
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use tokio::sync::Notify;
+    use axum::Router;
 
     for internal in [false, true] {
         let root = TempDir::new().unwrap();
@@ -956,63 +964,30 @@ async fn resource_handlers_stop_service_effects_when_the_initiating_authority_is
             .use_worker(std::path::PathBuf::from(env!("CARGO_BIN_EXE_cairn")));
         let main = enabled_main(&s).await;
         let (run, client) = active_run(&s, &main).await;
-        let started = Arc::new(Notify::new());
-        let release = Arc::new(Notify::new());
+        let gate = RequestGate::default();
         let second_calls = Arc::new(AtomicUsize::new(0));
         let upstream = Router::new()
-            .route(
-                "/hold",
-                get({
-                    let started = started.clone();
-                    let release = release.clone();
-                    move || {
-                        let started = started.clone();
-                        let release = release.clone();
-                        async move {
-                            started.notify_one();
-                            release.notified().await;
-                            Json(json!({}))
-                        }
-                    }
-                }),
-            )
-            .route(
-                "/second",
-                get({
-                    let calls = second_calls.clone();
-                    move || {
-                        calls.fetch_add(1, Ordering::SeqCst);
-                        async { Json(json!({})) }
-                    }
-                }),
-            );
+            .route("/hold", gate.get())
+            .route("/second", counted_get(&second_calls));
         let (origin, server) = common::serve_locally(upstream).await;
         s.plugins.route_http_to(Some(origin));
-        let installed = common::package_install(&s, &json!({
-            "manifest": {
-                "id": "resource-fence", "name": "Resource fence", "version": "1", "apiVersion": 2,
-                "capabilities": ["http"], "hosts": ["api.example.test"], "agentAccess": {},
+        let saved = install_resource_plugin(
+            &s,
+            json!({
+                "id": "resource-fence",
+                "name": "Resource fence",
+                "capabilities": ["http"],
+                "hosts": ["api.example.test"],
                 "resources": [{ "name": "repository", "description": "Repository" }],
-            },
-            "source": r#"return {resources = function(input)
+            }),
+            r#"return {resources = function(input)
                 pcall(function() cairn.http.request({url = "https://api.example.test/hold"}) end)
                 pcall(function() cairn.http.request({url = "https://api.example.test/second"}) end)
                 return {items = cairn.array({})}
             end}"#,
-        })).await.unwrap();
-        common::package_approve(&s, "resource-fence", "1", text(&installed, "digest"))
-            .await
-            .unwrap();
-        let saved = common::save_plugin(
-            &s,
-            "resource-fence",
-            &json!({
-                "name": "Private", "enabled": true, "agentIds": [MAIN_AGENT_ID],
-            }),
-            None,
+            &[MAIN_AGENT_ID],
         )
-        .await
-        .unwrap();
+        .await;
         // The run's prior plugin snapshot need not grant this account: installation
         // resource reads check the agent's current instance grant on every effect.
         let token = common::relay_fixture::grant(&s, &["read"]).await;
@@ -1021,31 +996,22 @@ async fn resource_handlers_stop_service_effects_when_the_initiating_authority_is
             "pluginId": "resource-fence", "instanceId": saved["id"], "resourceType": "repository",
         });
         let invoke = async {
-            if internal {
+            let (started, endpoint, bearer) = if internal {
                 let started = client.call("list_plugin_resources", args).await;
-                finish_plugin_resource_call(&s, "/mcp-installation", client.token(), started).await
+                (started, "/mcp-installation", client.token())
             } else {
-                let response = common::send(
-                    &app,
-                    common::request("POST", "/mcp")
-                        .header("authorization", format!("Bearer {token}"))
-                        .body(Body::from(
-                            json!({
-                                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                                "params": common::mcp_arguments("list_plugin_resources", &args),
-                            })
-                            .to_string(),
-                        ))
-                        .unwrap(),
-                )
-                .await;
-                assert_eq!(response.status(), StatusCode::OK);
-                let started = common::read_json(response).await;
-                finish_plugin_resource_call(&s, "/mcp", &token, started).await
-            }
+                let (status, started) = McpEndpoint::public(&app, &token)
+                    .call("list_plugin_resources", args)
+                    .await;
+                assert_eq!(status, StatusCode::OK);
+                (started, "/mcp", token.as_str())
+            };
+            let id = text(result(&started), "operation").to_owned();
+            let response = finish_plugin_resource_call(&s, endpoint, bearer, started).await;
+            (response, id)
         };
         let revoke = async {
-            started.notified().await;
+            gate.entered.notified().await;
             if internal {
                 s.mcps.revoke_run(&s, text(&run, "chatId")).await.unwrap();
             } else {
@@ -1057,14 +1023,17 @@ async fn resource_handlers_stop_service_effects_when_the_initiating_authority_is
                     .await
                     .unwrap();
             }
-            release.notify_one();
+            gate.release.notify_one();
         };
-        let (response, ()) = tokio::time::timeout(std::time::Duration::from_secs(15), async {
-            tokio::join!(Box::pin(invoke), Box::pin(revoke))
-        })
-        .await
-        .unwrap();
+        let ((response, id), ()) =
+            tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                tokio::join!(Box::pin(invoke), Box::pin(revoke))
+            })
+            .await
+            .unwrap();
         assert_eq!(response["result"]["isError"], true, "{response}");
+        let state = resource_terminal_state(&s, &id).await;
+        assert_eq!(state["state"], "failed", "internal={internal}: {state}");
         assert_eq!(
             second_calls.load(Ordering::SeqCst),
             0,
@@ -1080,8 +1049,6 @@ async fn resource_handlers_do_not_send_after_grant_revocation_during_oauth_refre
         Json, Router,
         routing::{get, post},
     };
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use tokio::sync::Notify;
 
     for operation in [
         "list_plugin_resources",
@@ -1368,8 +1335,7 @@ async fn resource_handlers_do_not_send_after_grant_revocation_during_oauth_refre
 
 #[tokio::test]
 async fn resource_reads_return_pollable_operations_before_the_service_replies() {
-    use axum::{Json, Router, routing::get};
-    use tokio::sync::Notify;
+    use axum::Router;
 
     for operation in ["list_plugin_resources", "resolve_plugin_resource"] {
         let root = TempDir::new().unwrap();
@@ -1378,55 +1344,28 @@ async fn resource_reads_return_pollable_operations_before_the_service_replies() 
             .use_worker(std::path::PathBuf::from(env!("CARGO_BIN_EXE_cairn")));
         let main = enabled_main(&s).await;
         let (_, client) = active_run(&s, &main).await;
-        let entered = Arc::new(Notify::new());
-        let release = Arc::new(Notify::new());
-        let upstream = Router::new().route(
-            "/resources",
-            get({
-                let entered = entered.clone();
-                let release = release.clone();
-                move || {
-                    let entered = entered.clone();
-                    let release = release.clone();
-                    async move {
-                        entered.notify_one();
-                        release.notified().await;
-                        Json(json!({}))
-                    }
-                }
-            }),
-        );
+        let gate = RequestGate::default();
+        let upstream = Router::new().route("/resources", gate.get());
         let (origin, server) = common::serve_locally(upstream).await;
         s.plugins.route_http_to(Some(origin));
-        let installed = common::package_install(
+        let saved = install_resource_plugin(
             &s,
-            &json!({
-                "manifest": {
-                    "id":"resource-delay", "name":"Resource delay", "version":"1", "apiVersion":2,
-                    "capabilities":["http"], "hosts":["api.example.test"], "agentAccess":{},
-                    "resources":[{"name":"repository","description":"Repository"}],
-                },
-                "source": r#"return {resources = function(input)
+            json!({
+                "id": "resource-delay",
+                "name": "Resource delay",
+                "capabilities": ["http"],
+                "hosts": ["api.example.test"],
+                "resources": [{ "name": "repository", "description": "Repository" }],
+            }),
+            r#"return {resources = function(input)
                 cairn.http.request({url = "https://api.example.test/resources"})
                 local item = {resourceType = "repository", id = "repo", name = "Repository"}
                 if input.op == "list" then return {items = cairn.array({item})} end
                 return item
             end}"#,
-            }),
+            &[],
         )
-        .await
-        .unwrap();
-        common::package_approve(&s, "resource-delay", "1", text(&installed, "digest"))
-            .await
-            .unwrap();
-        let saved = common::save_plugin(
-            &s,
-            "resource-delay",
-            &json!({"name":"Private","enabled":true}),
-            None,
-        )
-        .await
-        .unwrap();
+        .await;
         s.agent_fixture(json!({"plugins":[saved["id"]]}), Some(MAIN_AGENT_ID))
             .await
             .unwrap();
@@ -1435,12 +1374,12 @@ async fn resource_reads_return_pollable_operations_before_the_service_replies() 
             args["id"] = json!("repo");
         }
         let mut pending = tokio::spawn(async move { client.call(operation, args).await });
-        tokio::time::timeout(std::time::Duration::from_secs(10), entered.notified())
+        tokio::time::timeout(std::time::Duration::from_secs(10), gate.entered.notified())
             .await
             .unwrap();
         let response = tokio::time::timeout(std::time::Duration::from_secs(2), &mut pending).await;
         let returned_early = response.is_ok();
-        release.notify_one();
+        gate.release.notify_one();
         let response = match response {
             Ok(response) => response.unwrap(),
             Err(_) => pending.await.unwrap(),
@@ -1471,19 +1410,20 @@ async fn resource_ancestry_completes_through_read_only_mcp_beyond_the_relay_dead
     );
     let (origin, server) = common::serve_locally(upstream).await;
     s.plugins.route_http_to(Some(origin));
-    let installed = common::package_install(
+    let saved = install_resource_plugin(
         &s,
-        &json!({
-            "manifest": {
-                "id":"resource-tree", "name":"Resource tree", "version":"1", "apiVersion":2,
-                "capabilities":["http"], "hosts":["api.example.test"], "agentAccess":{},
-                "resources":[
-                    {"name":"organization","description":"Organization"},
-                    {"name":"team","description":"Team","parentType":"organization"},
-                    {"name":"repository","description":"Repository","parentType":"team"},
-                ],
-            },
-            "source": r#"return {resources = function(input)
+        json!({
+            "id": "resource-tree",
+            "name": "Resource tree",
+            "capabilities": ["http"],
+            "hosts": ["api.example.test"],
+            "resources": [
+                { "name": "organization", "description": "Organization" },
+                { "name": "team", "description": "Team", "parentType": "organization" },
+                { "name": "repository", "description": "Repository", "parentType": "team" },
+            ],
+        }),
+        r#"return {resources = function(input)
             cairn.http.request({url = "https://api.example.test/lookup"})
             local item = {resourceType = input.resourceType, id = input.id, name = "Resource"}
             if input.resourceType == "repository" then
@@ -1493,21 +1433,9 @@ async fn resource_ancestry_completes_through_read_only_mcp_beyond_the_relay_dead
             end
             return item
         end}"#,
-        }),
+        &[],
     )
-    .await
-    .unwrap();
-    common::package_approve(&s, "resource-tree", "1", text(&installed, "digest"))
-        .await
-        .unwrap();
-    let saved = common::save_plugin(
-        &s,
-        "resource-tree",
-        &json!({"name":"Private","enabled":true}),
-        None,
-    )
-    .await
-    .unwrap();
+    .await;
     let token = common::relay_fixture::grant(&s, &["read"]).await;
     let app = common::relay_fixture::router(s.clone()).await.unwrap();
     let beginning = std::time::Instant::now();
@@ -1525,65 +1453,31 @@ async fn resource_ancestry_completes_through_read_only_mcp_beyond_the_relay_dead
     s.shutdown.cancel();
 }
 
-#[tokio::test]
-async fn resource_poll_rechecks_its_requester_after_the_originating_authority() {
+async fn resource_authorization_gateway(
+    s: &Arc<Service>,
+    origin_token: &str,
+) -> (RequestGate, Arc<AtomicBool>, tokio::task::JoinHandle<()>) {
     use axum::{Json, Router, routing::post};
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use tokio::sync::Notify;
 
-    let root = TempDir::new().unwrap();
-    let s = service(&root).await;
-    s.plugins
-        .use_worker(std::path::PathBuf::from(env!("CARGO_BIN_EXE_cairn")));
-    let installed = common::package_install(&s, &json!({
-        "manifest": {"id":"resource-poll","name":"Resource poll","version":"1","apiVersion":2,
-            "capabilities":[],"agentAccess":{},"resources":[{"name":"repository","description":"Repository"}]},
-        "source": "return {resources = function() return {items = cairn.array({})} end}",
-    })).await.unwrap();
-    common::package_approve(&s, "resource-poll", "1", text(&installed, "digest"))
-        .await
-        .unwrap();
-    let saved = common::save_plugin(
-        &s,
-        "resource-poll",
-        &json!({"name":"Private","enabled":true}),
-        None,
-    )
-    .await
-    .unwrap();
-    let origin_token = common::relay_fixture::grant(&s, &["read"]).await;
-    let origin_digest = cairn_installation::auth::digest(&origin_token);
-    let app = common::relay_fixture::router(s.clone()).await.unwrap();
-    let (_, started) = McpEndpoint::public(&app, &origin_token).call("list_plugin_resources",
-        json!({"pluginId":"resource-poll","instanceId":saved["id"],"resourceType":"repository"}),
-    )
-    .await;
-    let id = text(result(&started), "operation").to_owned();
-    let completed = finish_plugin_resource_call(&s, "/mcp", &origin_token, started).await;
-    assert_eq!(result(&completed)["items"], json!([]));
-
-    let entered = Arc::new(Notify::new());
-    let release = Arc::new(Notify::new());
+    let origin_digest = cairn_installation::auth::digest(origin_token);
+    let gate = RequestGate::default();
     let armed = Arc::new(AtomicBool::new(false));
     let gateway = Router::new().route(
         "/api/relay/00000000-0000-4000-8000-000000000055/plugin-mcp-authorization",
         post({
             let s = s.clone();
-            let entered = entered.clone();
-            let release = release.clone();
+            let gate = gate.clone();
             let armed = armed.clone();
             move |Json(input): Json<Value>| {
                 let s = s.clone();
-                let entered = entered.clone();
-                let release = release.clone();
+                let gate = gate.clone();
                 let armed = armed.clone();
                 let origin_digest = origin_digest.clone();
                 async move {
                     if input["credentialDigest"] == origin_digest
                         && armed.swap(false, Ordering::SeqCst)
                     {
-                        entered.notify_one();
-                        release.notified().await;
+                        gate.hold().await;
                     }
                     let current = s
                         .store
@@ -1609,6 +1503,38 @@ async fn resource_poll_rechecks_its_requester_after_the_originating_authority() 
     tokio::fs::write(&identity_path, serde_json::to_vec(&identity).unwrap())
         .await
         .unwrap();
+    (gate, armed, server)
+}
+
+#[tokio::test]
+async fn resource_poll_rechecks_its_requester_after_the_originating_authority() {
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    s.plugins
+        .use_worker(std::path::PathBuf::from(env!("CARGO_BIN_EXE_cairn")));
+    let saved = install_resource_plugin(
+        &s,
+        json!({
+            "id": "resource-poll",
+            "name": "Resource poll",
+            "capabilities": [],
+            "resources": [{ "name": "repository", "description": "Repository" }],
+        }),
+        "return {resources = function() return {items = cairn.array({})} end}",
+        &[],
+    )
+    .await;
+    let origin_token = common::relay_fixture::grant(&s, &["read"]).await;
+    let app = common::relay_fixture::router(s.clone()).await.unwrap();
+    let (_, started) = McpEndpoint::public(&app, &origin_token).call("list_plugin_resources",
+        json!({"pluginId":"resource-poll","instanceId":saved["id"],"resourceType":"repository"}),
+    )
+    .await;
+    let id = text(result(&started), "operation").to_owned();
+    let completed = finish_plugin_resource_call(&s, "/mcp", &origin_token, started).await;
+    assert_eq!(result(&completed)["items"], json!([]));
+
+    let (gate, armed, server) = resource_authorization_gateway(&s, &origin_token).await;
 
     for (tool, revoke_all) in [
         ("get_plugin_resource_operation", true),
@@ -1627,7 +1553,7 @@ async fn resource_poll_rechecks_its_requester_after_the_originating_authority() 
                     .await
             }
         });
-        tokio::time::timeout(std::time::Duration::from_secs(10), entered.notified())
+        tokio::time::timeout(std::time::Duration::from_secs(10), gate.entered.notified())
             .await
             .unwrap();
         let key = format!("test-relay:{}", cairn_installation::auth::digest(&token));
@@ -1641,7 +1567,7 @@ async fn resource_poll_rechecks_its_requester_after_the_originating_authority() 
                 .await
                 .unwrap();
         }
-        release.notify_one();
+        gate.release.notify_one();
         let (status, response) = tokio::time::timeout(std::time::Duration::from_secs(10), poll)
             .await
             .unwrap()
@@ -1657,10 +1583,6 @@ async fn resource_poll_rechecks_its_requester_after_the_originating_authority() 
 
 #[tokio::test]
 async fn resource_poll_fences_package_activation_during_remote_authorization() {
-    use axum::{Json, Router, routing::post};
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use tokio::sync::Notify;
-
     let root = TempDir::new().unwrap();
     let s = service(&root).await;
     s.plugins
@@ -1690,7 +1612,6 @@ async fn resource_poll_fences_package_activation_during_remote_authorization() {
     .await
     .unwrap();
     let origin_token = common::relay_fixture::grant(&s, &["read", "manage"]).await;
-    let origin_digest = cairn_installation::auth::digest(&origin_token);
     let app = common::relay_fixture::router(s.clone()).await.unwrap();
     let (_, started) = McpEndpoint::public(&app, &origin_token).call("list_plugin_resources",
         json!({"pluginId":"resource-package","instanceId":saved["id"],"resourceType":"repository"}),
@@ -1699,53 +1620,7 @@ async fn resource_poll_fences_package_activation_during_remote_authorization() {
     let id = text(result(&started), "operation").to_owned();
     let completed = finish_plugin_resource_call(&s, "/mcp", &origin_token, started).await;
     assert_eq!(result(&completed)["items"][0]["name"], "Old");
-    let entered = Arc::new(Notify::new());
-    let release = Arc::new(Notify::new());
-    let armed = Arc::new(AtomicBool::new(false));
-    let gateway = Router::new().route(
-        "/api/relay/00000000-0000-4000-8000-000000000055/plugin-mcp-authorization",
-        post({
-            let s = s.clone();
-            let entered = entered.clone();
-            let release = release.clone();
-            let armed = armed.clone();
-            move |Json(input): Json<Value>| {
-                let s = s.clone();
-                let entered = entered.clone();
-                let release = release.clone();
-                let armed = armed.clone();
-                let origin_digest = origin_digest.clone();
-                async move {
-                    if input["credentialDigest"] == origin_digest
-                        && armed.swap(false, Ordering::SeqCst)
-                    {
-                        entered.notify_one();
-                        release.notified().await;
-                    }
-                    let current = s
-                        .store
-                        .kv(&format!("test-relay:{}", text(&input, "credentialDigest")))
-                        .await
-                        .unwrap();
-                    Json(current.is_some_and(|current| {
-                        current["scopes"]
-                            .as_array()
-                            .unwrap()
-                            .iter()
-                            .any(|scope| scope == &input["scope"])
-                    }))
-                }
-            }
-        }),
-    );
-    let (origin, server) = common::serve_locally(gateway).await;
-    let identity_path = s.config.data_dir.join("installation-relay/identity.json");
-    let mut identity: Value =
-        serde_json::from_slice(&tokio::fs::read(&identity_path).await.unwrap()).unwrap();
-    identity["origin"] = json!(origin);
-    tokio::fs::write(&identity_path, serde_json::to_vec(&identity).unwrap())
-        .await
-        .unwrap();
+    let (gate, armed, server) = resource_authorization_gateway(&s, &origin_token).await;
 
     for tool in ["get_plugin_resource_operation", "get_plugin_operation"] {
         cairn_installation::plugins::registry::activate(&s, "resource-package", "1")
@@ -1762,7 +1637,7 @@ async fn resource_poll_fences_package_activation_during_remote_authorization() {
                     .await
             }
         });
-        tokio::time::timeout(std::time::Duration::from_secs(10), entered.notified())
+        tokio::time::timeout(std::time::Duration::from_secs(10), gate.entered.notified())
             .await
             .unwrap();
         cairn_installation::plugins::registry::activate(&s, "resource-package", "2")
@@ -1775,7 +1650,7 @@ async fn resource_poll_fences_package_activation_during_remote_authorization() {
             .unwrap()
             .unwrap();
         assert_eq!(current.revision, text(&saved, "revision"));
-        release.notify_one();
+        gate.release.notify_one();
         let (_, response) = tokio::time::timeout(std::time::Duration::from_secs(10), poll)
             .await
             .unwrap()
@@ -1855,17 +1730,20 @@ async fn placement_capabilities_share_their_commands_scopes_and_live_installatio
             .await;
         assert_eq!(missing["result"]["isError"], true);
     }
-    for (name, args) in [
+    for (name, scope, args) in [
         (
             "configure_conversation_placement",
+            "manage",
             json!({"chatId":run["chatId"],"selection":{"pinnedNodeId":null,"preferredNodeId":null}}),
         ),
         (
             "move_to_node",
+            "run",
             json!({"chatId":run["chatId"],"nodeId":cairn_installation::nodes::LOCAL_NODE_ID}),
         ),
         (
             "release_node_reservation",
+            "manage",
             json!({"reservationId":uuid::Uuid::new_v4()}),
         ),
     ] {
@@ -1873,6 +1751,13 @@ async fn placement_capabilities_share_their_commands_scopes_and_live_installatio
             .call(name, args)
             .await;
         assert_eq!(denied["result"]["isError"], true, "{denied}");
+        assert!(
+            denied["result"]["_meta"]["mcp/www_authenticate"]
+                .as_str()
+                .unwrap()
+                .contains(&format!(r#"error="insufficient_scope", scope="{scope}""#)),
+            "{name}: {denied}"
+        );
     }
     s.agent_fixture(
         json!({"access":{"installation":false}}),
@@ -1940,13 +1825,7 @@ async fn conversation_deliverables_are_paginated_and_shared_on_both_management_t
         tokio::fs::write(s.config.data_dir.join("artifacts").join(&id), &bytes)
             .await
             .unwrap();
-        let invoke = async |name: &str, args: Value| {
-            if internal {
-                client.call(name, args).await
-            } else {
-                public_call(&s, &["read", "manage"], name, args).await
-            }
-        };
+        let invoke = client.caller(internal, &["read", "manage"]);
         let first = invoke(
             "list_chat_artifacts",
             json!({
@@ -2193,7 +2072,6 @@ async fn installation_tools_manage_expiring_conversation_links() {
     let chat = s.chat_create(json!({})).await.unwrap();
     let input = json!({ "chatId": chat["id"] });
     let created = client.call("set_chat_share", input.clone()).await;
-    assert!(created["result"]["isError"] != true, "{created}");
     let share = result(&created);
     assert!(
         share["publicUrl"]

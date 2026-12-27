@@ -1,11 +1,9 @@
 package build.cairn.app.ui
 
-import android.app.Application
 import androidx.compose.runtime.*
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.test.core.app.ApplicationProvider
 import build.cairn.app.data.*
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -291,50 +289,14 @@ abstract class SubagentCases {
                                 "/api/installations/fixture/api/agents" ->
                                     wireJson.encodeToString(
                                         build.cairn.contracts.ListAgentsOutput(
-                                            listOf(
-                                                Agent(
-                                                    exclusiveNodes = emptyList(),
-                                                    plugins = emptyList(),
-                                                    revision = "",
-                                                    createdAt = 0,
-                                                    access =
-                                                        AccessPolicy(
-                                                            mcpTools =
-                                                                build.cairn.contracts.McpTools(
-                                                                    emptyMap()
-                                                                ),
-                                                            projects = null,
-                                                            skills = null,
-                                                            mcps = null,
-                                                        ),
-                                                    id = MAIN_AGENT_ID,
-                                                    name = "Agent principal",
-                                                )
-                                            )
+                                            listOf(mainAgentFixture("Agent principal"))
                                         )
                                     )
                                 "/api/installations/fixture/api/chats/6cc6efab-10af-54c7-a91b-dcff664166a1" ->
                                     wireJson.encodeToString(chat)
                                 "/api/installations/fixture/api/overview" ->
                                     installationOverviewFixture()
-                                else ->
-                                    if (
-                                        request.requestUrl
-                                            ?.encodedPath
-                                            ?.endsWith("/api/projects") == true
-                                    )
-                                        """{"projects":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/agents") ==
-                                            true
-                                    )
-                                        """{"agents":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
-                                            true
-                                    )
-                                        """{"mcps":[]}"""
-                                    else "[]"
+                                else -> emptyCollectionBody(request.requestUrl?.encodedPath)
                             }
                         return MockResponse()
                             .setHeader("Content-Type", "application/json")
@@ -342,12 +304,7 @@ abstract class SubagentCases {
                     }
                 }
             server.start()
-            val vm =
-                CairnViewModel(
-                    ApplicationProvider.getApplicationContext<Application>(),
-                    SubagentVault(),
-                    beaconOrigin = "",
-                )
+            val vm = noOpVaultViewModel()
             compose.setContent {
                 val state by vm.state.collectAsStateWithLifecycle()
                 LaunchedEffect(Unit) {
@@ -384,10 +341,4 @@ abstract class SubagentCases {
             }
         }
     }
-}
-
-private class SubagentVault : SessionVault {
-    override fun read(origin: String): String? = null
-
-    override fun write(origin: String, cookie: String?) = Unit
 }

@@ -74,7 +74,7 @@ fn unsupported_version() -> Error {
 pub(crate) use crate::authorization::Authorization;
 
 pub struct Client {
-    authorization: Option<Authorization>,
+    authorization: Authorization,
     transport: Transport,
     pub capabilities: Value,
     /// Set on a successful negotiation response, even if it omitted `serverInfo`.
@@ -166,7 +166,6 @@ impl Client {
         timeout_at(deadline, async {
             authorize.recheck().await?;
             let secrets = s.mcps.server_secrets(s, &server.id).await?;
-            let authorize = Some(authorize);
             let mut transport = Self::transport(s, server, &secrets, &authorize).await?;
             if let Transport::Http(http) = &mut transport {
                 http.response_budget = Some(response_budget);
@@ -269,7 +268,7 @@ impl Client {
         })
     }
 
-    fn new(transport: Transport, protocol: &str, authorization: Option<Authorization>) -> Self {
+    fn new(transport: Transport, protocol: &str, authorization: Authorization) -> Self {
         Self {
             authorization,
             transport,
@@ -289,9 +288,8 @@ impl Client {
         server: &McpServer,
         secrets: &McpSecrets,
         credentials: Option<blake3::Hash>,
-        authorize: Authorization,
+        authorization: Authorization,
     ) -> Result<Self> {
-        let authorization = Some(authorize);
         let mut transport = Self::transport(s, server, secrets, &authorization).await?;
         if let Transport::Http(http) = &mut transport {
             http.catalogue_credential = Some(CatalogueCredential {
@@ -323,7 +321,7 @@ impl Client {
         let mut http = HttpTransport::new(server, "");
         http.auth_challenge = Some(HeaderMap::new());
         http.response_budget = Some(MAX_CATALOG_BYTES);
-        Ok(Self::new(Transport::Http(http), MODERN, Some(authorize)))
+        Ok(Self::new(Transport::Http(http), MODERN, authorize))
     }
 
     pub(crate) fn auth_challenge(&self) -> Option<&HeaderMap> {
@@ -438,7 +436,7 @@ impl Client {
         s: &Service,
         server: &McpServer,
         secrets: &McpSecrets,
-        authorization: &Option<Authorization>,
+        authorization: &Authorization,
     ) -> Result<Transport> {
         if server.is_http() {
             let bearer = match server.auth {
@@ -458,9 +456,7 @@ impl Client {
             env.extend(secrets.clone());
         }
         let command = command(&server.command, &server.args, &env, Some(&s.config.home));
-        if let Some(authorize) = authorization {
-            authorize.recheck().await?;
-        }
+        authorization.recheck().await?;
         Ok(Transport::Stdio(
             Session::spawn_with_protocol(command, true).await?,
         ))
@@ -497,9 +493,7 @@ impl Client {
     }
 
     pub async fn request(&mut self, method: &str, params: Value) -> Result<Value> {
-        if let Some(authorize) = &self.authorization {
-            authorize.recheck().await?;
-        }
+        self.authorization.recheck().await?;
         let params = self.with_meta(params);
         let result = match &mut self.transport {
             Transport::Stdio(session) => session.request(method, params).await,
@@ -509,16 +503,12 @@ impl Client {
                     .await
             }
         };
-        if let Some(authorize) = &self.authorization {
-            authorize.recheck().await?;
-        }
+        self.authorization.recheck().await?;
         result
     }
 
     async fn notify(&mut self, method: &str, params: Value) -> Result<()> {
-        if let Some(authorize) = &self.authorization {
-            authorize.recheck().await?;
-        }
+        self.authorization.recheck().await?;
         match &mut self.transport {
             Transport::Stdio(session) => session.rpc.notify(method, params).await,
             Transport::Http(http) => http.notify(&self.protocol, method, params).await,
@@ -589,10 +579,7 @@ impl Client {
         match self.transport {
             Transport::Stdio(session) => session.close().await,
             Transport::Http(http) => {
-                if http.session.is_some()
-                    && let Some(authorize) = self.authorization
-                    && authorize.recheck().await.is_err()
-                {
+                if http.session.is_some() && self.authorization.recheck().await.is_err() {
                     // Revocation also fences best-effort remote session cleanup.
                     return;
                 }
@@ -1060,7 +1047,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stdio_probe_stops_on_revocation() {
+        check_stdio_revocation(Revocation::DuringProbe).await;
+    }
+
+    #[tokio::test]
     async fn stdio_fallback_revalidates_before_restarting_after_revocation() {
+        check_stdio_revocation(Revocation::BeforeRestart).await;
+    }
+
+    #[derive(Clone, Copy)]
+    enum Revocation {
+        DuringProbe,
+        BeforeRestart,
+    }
+
+    async fn check_stdio_revocation(when: Revocation) {
         let root = TempDir::new().unwrap();
         let home = root.path().join("home");
         std::fs::create_dir(&home).unwrap();
@@ -1116,7 +1118,10 @@ createInterface({ input: process.stdin }).on('line', async line => {
             let revoked = revoked.clone();
             let starts = starts.clone();
             move |_: &Db<'_>| {
-                if revoked.load(Ordering::SeqCst) {
+                if !revoked.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
+                if matches!(when, Revocation::BeforeRestart) {
                     // A slow denial lets an incorrectly spawned child run its startup
                     // effects before the caller drops it. A pre-spawn check cannot.
                     let deadline = std::time::Instant::now() + Duration::from_secs(2);
@@ -1125,38 +1130,46 @@ createInterface({ input: process.stdin }).on('line', async line => {
                     {
                         std::thread::sleep(Duration::from_millis(5));
                     }
-                    Err(Error::forbidden("Fixture grant revoked"))
-                } else {
-                    Ok(())
                 }
+                Err(Error::forbidden("Fixture grant revoked"))
             }
         };
         let authorization = Authorization::new(&service, authorization);
-        let pending = tokio::spawn(async move {
-            Client::open(
-                &service,
-                &server,
-                &McpSecrets::default(),
-                None,
-                authorization,
-            )
-            .await
-        });
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while !tokio::fs::try_exists(&probing).await.unwrap() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+        let secrets = McpSecrets::default();
+        let error = tokio::time::timeout(Duration::from_secs(10), async {
+            let release_probe = async {
+                while !tokio::fs::try_exists(&probing).await.unwrap() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                if matches!(when, Revocation::DuringProbe) {
+                    revoked.store(true, Ordering::SeqCst);
+                }
+                tokio::fs::write(&release, "").await.unwrap();
+            };
+            match when {
+                Revocation::DuringProbe => {
+                    let opening = Client::open(&service, &server, &secrets, None, authorization);
+                    let (result, ()) = tokio::join!(opening, release_probe);
+                    result.err().expect("the probe must report revocation")
+                }
+                Revocation::BeforeRestart => {
+                    let transport = Client::transport(&service, &server, &secrets, &authorization)
+                        .await
+                        .unwrap();
+                    let mut client = Client::new(transport, MODERN, authorization);
+                    let (probe, ()) = tokio::join!(client.probe_modern(), release_probe);
+                    assert!(!probe.unwrap(), "the command requires a legacy restart");
+                    revoked.store(true, Ordering::SeqCst);
+                    client
+                        .initialize_legacy(&service, &server, &secrets)
+                        .await
+                        .err()
+                        .expect("restart must report revocation")
+                }
             }
         })
         .await
         .unwrap();
-        revoked.store(true, Ordering::SeqCst);
-        tokio::fs::write(&release, "").await.unwrap();
-        let error = tokio::time::timeout(Duration::from_secs(10), pending)
-            .await
-            .unwrap()
-            .unwrap()
-            .err()
-            .expect("revoked authorization");
         assert_eq!(error.status, 403);
         assert_eq!(
             tokio::fs::read_to_string(starts).await.unwrap(),

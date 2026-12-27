@@ -138,7 +138,7 @@ internal fun spaceAlerts(
     }
     plugins?.packages.orEmpty().forEach { entry ->
         val summary = entry.summary(plugins?.connections.orEmpty())
-        if (summary.requests == 0 && summary.badge.tone !in PluginNeedsOwner) return@forEach
+        if (!summary.needsOwner()) return@forEach
         add(
             SpaceAlert(
                 "plugins/${segment(entry.id)}",
@@ -170,20 +170,16 @@ internal fun spaceAlerts(
     }
 }
 
-/** A plugin that failed, or whose files or update wait for approval. */
-private val PluginNeedsOwner = setOf(PluginTone.ATTENTION, PluginTone.WARNING)
-
 /** Machines that take work now, and how much more they can take. */
 internal fun nodesSummary(observed: ObservedNodes): String {
     val listed = observed.nodes.filter { !it.revoked }
     if (listed.isEmpty()) return "Aucune machine"
     val states = listed.groupBy { observed.health(it).state }
-    fun of(vararg state: NodeHealthState) = state.flatMap { states[it].orEmpty() }
-    val open = of(NodeHealthState.READY)
-    val ready = open.size + of(NodeHealthState.FULL).size
+    val open = states[NodeHealthState.READY].orEmpty()
+    val ready = open.size + states[NodeHealthState.FULL].orEmpty().size
     // Short of memory or disk: new work waits, whatever slots are left.
-    val loaded = of(NodeHealthState.BUSY).size
-    val offline = of(NodeHealthState.OFFLINE).size
+    val loaded = states[NodeHealthState.BUSY].orEmpty().size
+    val offline = states[NodeHealthState.OFFLINE].orEmpty().size
     val free = open.sumOf(::freeSlots).toInt()
     return listOfNotNull(
             when (ready) {

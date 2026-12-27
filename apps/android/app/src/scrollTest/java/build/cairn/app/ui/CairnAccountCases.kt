@@ -24,6 +24,19 @@ abstract class CairnAccountCases {
 
     protected open fun captureRevokedAccess() {}
 
+    private fun FixtureUi.connectAccount(origin: String): CairnViewModel {
+        val application = ApplicationProvider.getApplicationContext<Application>()
+        val vm = CairnViewModel(application, sessionVault(application), beaconOrigin = "")
+        setContent(vm) {
+            LaunchedEffect(Unit) {
+                vm.state.first { it.ready }
+                vm.perform { connect(origin) }
+            }
+            CairnTheme { CairnApp(vm = vm) }
+        }
+        return vm
+    }
+
     fun ownerChangesTheWebAddressThroughBeacon() {
         MockWebServer().use { server ->
             val saves = java.util.concurrent.CopyOnWriteArrayList<RecordedRequest>()
@@ -71,21 +84,10 @@ abstract class CairnAccountCases {
                     }
                 }
             server.start()
-            val application = ApplicationProvider.getApplicationContext<Application>()
             val origin = server.url("/").toString()
-            val vm = CairnViewModel(application, sessionVault(application), beaconOrigin = "")
-            val models = androidx.lifecycle.ViewModelStore().apply { put("fixture", vm) }
-            val mounted = mutableStateOf(true)
+            val ui = FixtureUi(compose)
             try {
-                compose.setContent {
-                    if (mounted.value) {
-                        LaunchedEffect(Unit) {
-                            vm.state.first { it.ready }
-                            vm.perform { connect(origin) }
-                        }
-                        CairnTheme { CairnApp(vm = vm) }
-                    }
-                }
+                val vm = ui.connectAccount(origin)
                 compose.waitUntil(30000) {
                     compose.onAllNodesWithText("Sous-domaine").fetchSemanticsNodes().isNotEmpty() &&
                         !vm.state.value.busy
@@ -153,11 +155,7 @@ abstract class CairnAccountCases {
                 assertNull(vm.state.value.installation)
             } finally {
                 releasePoll.countDown()
-                compose.runOnIdle {
-                    mounted.value = false
-                    models.clear()
-                }
-                compose.waitForIdle()
+                ui.close()
             }
         }
     }
@@ -202,20 +200,9 @@ abstract class CairnAccountCases {
                     }
                 }
             server.start()
-            val application = ApplicationProvider.getApplicationContext<Application>()
-            val vm = CairnViewModel(application, sessionVault(application), beaconOrigin = "")
-            val models = androidx.lifecycle.ViewModelStore().apply { put("fixture", vm) }
-            val mounted = mutableStateOf(true)
+            val ui = FixtureUi(compose)
             try {
-                compose.setContent {
-                    if (mounted.value) {
-                        LaunchedEffect(Unit) {
-                            vm.state.first { it.ready }
-                            vm.perform { connect(server.url("/").toString()) }
-                        }
-                        CairnTheme { CairnApp(vm = vm) }
-                    }
-                }
+                val vm = ui.connectAccount(server.url("/").toString())
                 compose.waitUntil(30000) {
                     compose
                         .onAllNodes(installationHeader("Maison", "Hors ligne"))
@@ -245,11 +232,7 @@ abstract class CairnAccountCases {
                 captureRevokedAccess()
             } finally {
                 releasePoll.countDown()
-                compose.runOnIdle {
-                    mounted.value = false
-                    models.clear()
-                }
-                compose.waitForIdle()
+                ui.close()
             }
         }
     }
@@ -317,26 +300,7 @@ abstract class CairnAccountCases {
                                                 .setBody(
                                                     "event: batch\ndata: {\"state\":{\"chats\":[]},\"events\":[],\"cursor\":0}\n\n"
                                                 )
-                                        else ->
-                                            if (
-                                                request.requestUrl
-                                                    ?.encodedPath
-                                                    ?.endsWith("/api/projects") == true
-                                            )
-                                                """{"projects":[]}"""
-                                            else if (
-                                                request.requestUrl
-                                                    ?.encodedPath
-                                                    ?.endsWith("/api/agents") == true
-                                            )
-                                                """{"agents":[]}"""
-                                            else if (
-                                                request.requestUrl
-                                                    ?.encodedPath
-                                                    ?.endsWith("/api/mcps") == true
-                                            )
-                                                """{"mcps":[]}"""
-                                            else "[]"
+                                        else -> emptyCollectionBody(request.requestUrl?.encodedPath)
                                     }
                                 }
                             }
@@ -591,26 +555,7 @@ abstract class CairnAccountCases {
                                                 .setBody(
                                                     "event: snapshot\ndata: {\"state\":{\"chats\":[]},\"cursor\":0}\n\n"
                                                 )
-                                        else ->
-                                            if (
-                                                request.requestUrl
-                                                    ?.encodedPath
-                                                    ?.endsWith("/api/projects") == true
-                                            )
-                                                """{"projects":[]}"""
-                                            else if (
-                                                request.requestUrl
-                                                    ?.encodedPath
-                                                    ?.endsWith("/api/agents") == true
-                                            )
-                                                """{"agents":[]}"""
-                                            else if (
-                                                request.requestUrl
-                                                    ?.encodedPath
-                                                    ?.endsWith("/api/mcps") == true
-                                            )
-                                                """{"mcps":[]}"""
-                                            else "[]"
+                                        else -> emptyCollectionBody(request.requestUrl?.encodedPath)
                                     }
                                 }
                             }

@@ -21,7 +21,7 @@ test.beforeAll(async () => {
           const html = await server.transformIndexHtml('/assistant-picker-fixture', `
             <div id="app"></div>
             <script type="module">
-              import { createApp, h, nextTick } from 'vue'
+              import { createApp, h, nextTick, ref } from 'vue'
               import AssistantPicker from '/apps/web/src/components/AssistantPicker.vue'
               import { modelCatalogs } from '/apps/web/src/models.ts'
               // Control catalog completion independently of the pointer sequence. The picker
@@ -29,22 +29,30 @@ test.beforeAll(async () => {
               for (const catalog of Object.values(modelCatalogs))
                 catalog.load = async () => {}
               window.populateCatalog = async () => {
+                const shared = [{ reasoningEffort: 'low' }, { reasoningEffort: 'high' }]
                 Object.assign(modelCatalogs.opencode.catalog, {
                   loaded: true,
                   models: [{
                     model: 'auto/ling-3-1-flash-free',
                     displayName: 'Ling 3.1 Flash Free',
+                    defaultReasoningEffort: 'low',
+                    supportedReasoningEfforts: shared,
                     routes: [
-                      { model: 'opencode-go/ling-3.1-flash-free', providerName: 'OpenCode Go' },
-                      { model: 'opencode/ling-3.1-flash-free', providerName: 'OpenCode Zen' }
+                      { model: 'opencode-go/ling-3.1-flash-free', providerName: 'OpenCode Go', supportedReasoningEfforts: [...shared, { reasoningEffort: 'max' }] },
+                      { model: 'opencode/ling-3.1-flash-free', providerName: 'OpenCode Zen', supportedReasoningEfforts: shared }
                     ]
                   }]
                 })
                 await nextTick()
               }
+              const model = ref('auto/ling-3-1-flash-free')
+              const reasoning = ref('')
               createApp({ render: () => h(AssistantPicker, {
                 provider: 'opencode',
-                model: 'auto/ling-3-1-flash-free',
+                model: model.value,
+                'onUpdate:model': value => model.value = value,
+                reasoning: reasoning.value,
+                'onUpdate:reasoning': value => reasoning.value = value,
                 variant: new URLSearchParams(location.search).get('variant')
               }) }).mount('#app')
             </script>`)
@@ -87,3 +95,24 @@ for (const variant of ['pill', 'field']) {
     await expect(dialog).toBeVisible()
   })
 }
+
+test('switching OpenCode routes keeps only reasoning levels supported by the destination', async ({ page }) => {
+  await page.goto(`${origin}assistant-picker-fixture?variant=pill`)
+  await page.evaluate('populateCatalog()')
+  await page.getByRole('button', { name: /^Agent, model, reasoning and speed/ }).click()
+  const connection = page.getByRole('radiogroup', { name: 'Connection' })
+  const reasoning = page.getByRole('radiogroup', { name: 'Reasoning' })
+  const go = connection.getByRole('radio', { name: /^OpenCode Go/ })
+
+  for (const destination of [/^OpenCode Zen/, /^Auto$/]) {
+    await go.click()
+    await reasoning.getByRole('radio', { name: 'Max' }).click()
+    await connection.getByRole('radio', { name: destination }).click()
+    await expect(reasoning.getByRole('radio', { name: 'Low' })).toHaveAttribute('aria-checked', 'true')
+    await expect(reasoning.getByRole('radio', { name: 'Max' })).toHaveCount(0)
+  }
+
+  await reasoning.getByRole('radio', { name: 'High' }).click()
+  await go.click()
+  await expect(reasoning.getByRole('radio', { name: 'High' })).toHaveAttribute('aria-checked', 'true')
+})

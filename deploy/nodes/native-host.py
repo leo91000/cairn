@@ -466,6 +466,18 @@ def tool_inventory(manifest):
     return entries
 
 
+def extract_verified_file(bundle, record, target, entry, label):
+    hasher = hashlib.sha256()
+    with bundle.open(record) as source, target.open('xb') as output:
+        for chunk in iter(lambda: source.read(65536), b''):
+            hasher.update(chunk)
+            output.write(chunk)
+        output.flush()
+        os.fsync(output.fileno())
+    if hasher.hexdigest() != entry.get('sha256'):
+        raise ValueError(f'{label} integrity check failed.')
+
+
 def unpack_tools(archive, directory):
     destination = directory / 'tools'
     destination.mkdir(mode=0o755)
@@ -488,37 +500,28 @@ def unpack_tools(archive, directory):
             record = bundle.getinfo(entry['path'])
             if stat.S_ISLNK(record.external_attr >> 16) or record.is_dir() or record.file_size != entry.get('size'):
                 raise ValueError('Native tool is not a regular executable.')
-            hasher = hashlib.sha256()
-            with bundle.open(record) as source, (destination / entry['path']).open('xb') as output:
-                while True:
-                    chunk = source.read(65536)
-                    if not chunk:
-                        break
-                    hasher.update(chunk)
-                    output.write(chunk)
-                output.flush()
-                os.fsync(output.fileno())
-            if hasher.hexdigest() != entry.get('sha256'):
-                raise ValueError('Native tool integrity check failed.')
-            (destination / entry['path']).chmod(0o555)
+            target = destination / entry['path']
+            extract_verified_file(bundle, record, target, entry, 'Native tool')
+            target.chmod(0o555)
         atomic_json(destination / 'manifest.json', manifest)
 
 
-def verify_installed(directory, release):
-    def verified(path, size, digest):
-        if path.is_symlink() or not path.is_file() or path.stat().st_size != size:
-            raise ValueError('Installed native file changed.')
-        hasher = hashlib.sha256()
-        with path.open('rb') as source:
-            for chunk in iter(lambda: source.read(65536), b''):
-                hasher.update(chunk)
-        if hasher.hexdigest() != digest:
-            raise ValueError('Installed native integrity check failed.')
+def verify_file(path, entry, label):
+    if path.is_symlink() or not path.is_file() or path.stat().st_size != entry['size']:
+        raise ValueError(f'{label} file changed.')
+    hasher = hashlib.sha256()
+    with path.open('rb') as source:
+        for chunk in iter(lambda: source.read(65536), b''):
+            hasher.update(chunk)
+    if hasher.hexdigest() != entry['sha256']:
+        raise ValueError(f'{label} integrity check failed.')
 
-    verified(directory / 'cairn', release['size'], release['sha256'])
+
+def verify_installed(directory, release):
+    verify_file(directory / 'cairn', release, 'Installed native')
     manifest = json.loads((directory / 'tools/manifest.json').read_text())
     for entry in tool_inventory(manifest):
-        verified(directory / 'tools' / entry['path'], entry['size'], entry['sha256'])
+        verify_file(directory / 'tools' / entry['path'], entry, 'Installed native')
     return manifest
 
 
@@ -570,18 +573,7 @@ def unpack_browser(archive, destination):
             for directory in reversed(ancestors):
                 directory.mkdir(mode=0o755, exist_ok=True)
                 directory.chmod(0o755)
-            hasher = hashlib.sha256()
-            with bundle.open(record) as source, target.open('xb') as output:
-                while True:
-                    chunk = source.read(65536)
-                    if not chunk:
-                        break
-                    hasher.update(chunk)
-                    output.write(chunk)
-                output.flush()
-                os.fsync(output.fileno())
-            if hasher.hexdigest() != entry.get('sha256'):
-                raise ValueError('Native browser integrity check failed.')
+            extract_verified_file(bundle, record, target, entry, 'Native browser')
             target.chmod(0o555 if entry.get('mode') == '0555' else 0o444)
         atomic_json(destination / 'manifest.json', manifest)
 
@@ -589,16 +581,7 @@ def unpack_browser(archive, destination):
 def verify_browser(directory):
     manifest = json.loads((directory / 'manifest.json').read_text())
     for entry in browser_inventory(manifest):
-        path = directory / entry['path']
-        if path.is_symlink() or not path.is_file() or path.stat().st_size != entry['size']:
-            raise ValueError('Installed native browser file changed.')
-        hasher = hashlib.sha256()
-        with path.open('rb') as source:
-            for chunk in iter(lambda: source.read(65536), b''):
-                hasher.update(chunk)
-        if hasher.hexdigest() != entry['sha256']:
-            raise ValueError('Installed native browser integrity check failed.')
-    return manifest
+        verify_file(directory / entry['path'], entry, 'Installed native browser')
 
 
 def ensure_browser(manager, release, code=None, token=None):
@@ -766,11 +749,7 @@ def select(directory):
     temporary.unlink(missing_ok=True)
     temporary.symlink_to(directory)
     os.replace(temporary, INSTALL / 'current')
-    descriptor = os.open(INSTALL, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
+    sync_directory(INSTALL)
 
 
 def environment(directory):
@@ -1075,7 +1054,6 @@ def run():
 # can write the old pool, which stays untouched as the rollback source.
 XFS_ACL_MIRRORS = ['--filter=-x trusted.SGI_ACL_FILE', '--filter=-x trusted.SGI_ACL_DEFAULT']
 SAFE_PATH = re.compile(r'/[A-Za-z0-9._/-]+')
-PHASES = ('planned', 'formatted', 'copied', 'switched', 'complete')
 OFFLINE_LOCK_FDS = ()
 CONTROLLER_RECEIPT_RESERVE = 64 * 1024 ** 2
 MOUNT_RESTRICTIONS = ('nosuid', 'nodev', 'noexec', 'nosymfollow')
@@ -1846,6 +1824,17 @@ def check_migration_image(record, image, force, plan=None):
     return identity
 
 
+def remove_staged_image(staged, created):
+    if staged.exists():
+        descriptor = os.open(staged, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+        try:
+            check_image_inode(descriptor, created)
+        finally:
+            os.close(descriptor)
+        staged.unlink()
+        sync_directory(staged.parent)
+
+
 def prepare_image(record, image, force):
     identity = check_migration_image(record, image, force)
     created = record.get('createdImage')
@@ -1885,14 +1874,7 @@ def prepare_image(record, image, force):
     if not published:
         os.link(staged, image, follow_symlinks=False)
         sync_directory(image.parent)
-    if staged.exists():
-        descriptor = os.open(staged, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
-        try:
-            check_image_inode(descriptor, created)
-        finally:
-            os.close(descriptor)
-        staged.unlink()
-        sync_directory(image.parent)
+    remove_staged_image(staged, created)
     return created
 
 
@@ -2279,16 +2261,8 @@ def rollback_pool(arguments):
         if loop:
             checked('losetup', '--detach', str(loop))
         if image and record.get('createdImage'):
-            image_path = Path(image)
-            staged = staged_image_path(image_path, record['createdImage'])
-            if staged.exists():
-                descriptor = os.open(staged, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
-                try:
-                    check_image_inode(descriptor, record['createdImage'])
-                finally:
-                    os.close(descriptor)
-                staged.unlink()
-                sync_directory(image_path.parent)
+            staged = staged_image_path(Path(image), record['createdImage'])
+            remove_staged_image(staged, record['createdImage'])
         finish_rollback(record)
         return
     original_unit = back_up_unit(old)
@@ -2329,12 +2303,7 @@ def rollback_pool(arguments):
         unit.unlink()
     sync_directory(UNIT_DIRECTORY)
     checked('systemctl', 'daemon-reload')
-    mounted = mount_of(pool)
-    if mounted is None:
-        if original_unit is not None:
-            checked('systemctl', 'start', old['unit'], timeout=300)
-        else:
-            checked('mount', '-t', old['type'], '-o', old['options'], old['what'], str(pool), timeout=300)
+    remount_old_pool(old, pool)
     mounted = mount_of(pool)
     verify_restored_pool(old, mounted)
     pool_tool('rollback', state, migration_directory())

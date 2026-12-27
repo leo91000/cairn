@@ -120,7 +120,6 @@ async function measure(scenario: Scenario) {
             task: 'Measurement',
             more: false,
             loading: false,
-            trimmed: 0,
             chat: true,
             compactToolbar: true,
           }),
@@ -198,7 +197,6 @@ async function scroll(history: number) {
       task: 'Scroll',
       more: false,
       loading: false,
-      trimmed: 0,
       chat: true,
     }),
   })
@@ -363,7 +361,6 @@ function startConversation(question: string, reportOutcome = false) {
       task: question,
       more: false,
       loading: false,
-      trimmed: 0,
       chat: true,
       chatId: 'measurement',
       compactToolbar: !reportOutcome,
@@ -620,7 +617,6 @@ async function foldedTail(mixed = false) {
         task: 'Report',
         more: false,
         loading: false,
-        trimmed: 0,
         chat: true,
         compactToolbar: true,
       })

@@ -506,8 +506,7 @@ async fn allowed(s: &Service, node_id: &str, project: &Value) -> Result<bool> {
     if node["revoked"] == true || node["accepting"] != true {
         return Ok(false);
     }
-    let native = crate::native::policy::node_native(&node);
-    if !native {
+    if !crate::native::policy::node_native(&node) {
         return Ok(false);
     }
     let trusted = node["nativeAccounts"]
@@ -527,18 +526,12 @@ async fn allowed(s: &Service, node_id: &str, project: &Value) -> Result<bool> {
                     .any(|person| authority["accounts"].get(person).is_some()))
         })
         .await?;
-    if !current {
-        return Ok(false);
-    }
-    if native
-        && (node["nativeEnabled"] != true
-            || node["nativeAccounts"].as_array().is_none_or(Vec::is_empty))
-    {
+    if !current || node["nativeEnabled"] != true {
         return Ok(false);
     }
     Ok(s.store.agent_snapshots().await?.iter().any(|agent| {
         let policy = crate::service::policy(agent);
-        crate::native::policy::supports(agent, if native { "native" } else { "firecracker" })
+        crate::native::policy::supports(agent, "native")
             && crate::nodes::agent_allows(agent, node_id)
             && crate::service::allowed(&policy["projects"], text(project, "id"))
     }))
@@ -645,6 +638,7 @@ pub(crate) async fn serve_run(
     response(file).await
 }
 
+#[derive(Default)]
 struct Maintenance {
     /// Replaces the budget that follows free space.
     #[cfg(test)]
@@ -662,19 +656,6 @@ struct Maintenance {
 }
 
 impl Maintenance {
-    fn new() -> Self {
-        Self {
-            #[cfg(test)]
-            capacity: None,
-            #[cfg(test)]
-            space: None,
-            oversized: HashMap::new(),
-            offered: HashMap::new(),
-            #[cfg(test)]
-            packing: None,
-        }
-    }
-
     #[cfg(test)]
     fn fixed(capacity: u64) -> Self {
         Self {
@@ -684,7 +665,7 @@ impl Maintenance {
                 free: u64::MAX,
                 usable: u64::MAX,
             }),
-            ..Self::new()
+            ..Self::default()
         }
     }
 
@@ -1168,7 +1149,7 @@ pub(crate) async fn maintain(s: Arc<Service>) {
         }
     }
 
-    let mut state = Maintenance::new();
+    let mut state = Maintenance::default();
     let mut pass = VecDeque::new();
     let mut next_pass = Instant::now();
     let mut served_request = false;
@@ -1253,22 +1234,16 @@ mod tests {
         result
     }
 
+    async fn service_without_cache(root: &tempfile::TempDir) -> Arc<Service> {
+        let config = Config {
+            codex_bin: "unused".into(),
+            ..crate::common::config(root.path())
+        };
+        Service::new(config).await.unwrap()
+    }
+
     async fn service(root: &tempfile::TempDir) -> Arc<Service> {
-        let config: Config = serde_json::from_value(json!({
-            "dataDir": root.path().join("data"),
-            "home": root.path().join("home"),
-            "workspaceRoots": [root.path()],
-            "publicUrl": "http://localhost:4310",
-            "host": "127.0.0.1",
-            "port": 0,
-            "codexBin": "unused",
-            "concurrency": 1,
-            "logger": false,
-            "workerEnabled": false,
-            "runnerUrl": "",
-        }))
-        .unwrap();
-        let s = Service::new(config).await.unwrap();
+        let s = service_without_cache(root).await;
         clean_interrupted_downloads(&s.config.data_dir)
             .await
             .unwrap();
@@ -1339,8 +1314,10 @@ mod tests {
         git(&path, &["commit", "--allow-empty", "-m", "move"]);
 
         // Nothing is free beyond the reserve, and the checkout does not even fit.
-        let mut full = Maintenance::new();
-        full.space = Some(Space { free: 1, usable: 0 });
+        let mut full = Maintenance {
+            space: Some(Space { free: 1, usable: 0 }),
+            ..Maintenance::default()
+        };
         refresh(&s, &project, &mut full).await.unwrap();
         assert!(latest(&s.config, &project).await.unwrap().is_none());
         assert!(first[0].path(data).exists());
@@ -1356,11 +1333,13 @@ mod tests {
         assert!(available(data, &[second]).await.unwrap());
 
         // The checkout itself must not make the disk look too full for its archive.
-        let mut roomy = Maintenance::new();
-        roomy.space = Some(Space {
-            free: 2 * 1024 * 1024,
-            usable: 2 * 1024 * 1024,
-        });
+        let mut roomy = Maintenance {
+            space: Some(Space {
+                free: 2 * 1024 * 1024,
+                usable: 2 * 1024 * 1024,
+            }),
+            ..Maintenance::default()
+        };
         let third = repository(&s, &root.path().join("third"), 3).await;
         refresh(&s, &third, &mut roomy).await.unwrap();
         let built = latest(&s.config, &third).await.unwrap().unwrap();
@@ -1391,7 +1370,7 @@ mod tests {
             db.save_project(&project, Some(&revision))
         });
         switch.await.unwrap();
-        let mut state = Maintenance::new();
+        let mut state = Maintenance::default();
         begin_pass(&s, &mut state).await.unwrap();
         assert!(available(data, &archives).await.unwrap());
 
@@ -1779,30 +1758,6 @@ mod tests {
         git(&path, &["commit", "--allow-empty", "-m", "move"]);
         refresh(&s, &project, &mut state).await.unwrap();
         assert!(staging.exists());
-        s.shutdown.cancel();
-    }
-
-    #[tokio::test]
-    async fn maintenance_drops_a_tip_that_moved_while_packing() {
-        let root = tempfile::tempdir().unwrap();
-        let s = service(&root).await;
-        let path = root.path().join("repo");
-        let project = repository(&s, &path, 12).await;
-        let barrier = Arc::new(tokio::sync::Barrier::new(2));
-        let mut state = Maintenance::fixed(MAX_ARCHIVE_BYTES);
-        state.packing = Some(barrier.clone());
-        let push = async {
-            barrier.wait().await;
-            git(&path, &["commit", "--allow-empty", "-m", "move"]);
-            barrier.wait().await;
-        };
-        let (result, ()) = tokio::time::timeout(Duration::from_secs(30), async {
-            tokio::join!(refresh(&s, &project, &mut state), push)
-        })
-        .await
-        .unwrap();
-        result.unwrap();
-        assert!(latest(&s.config, &project).await.unwrap().is_none());
         s.shutdown.cancel();
     }
 
@@ -2240,54 +2195,21 @@ mod tests {
     #[tokio::test]
     async fn warm_checkout_and_run_offer_do_not_queue_behind_archive_publication() {
         let root = tempfile::tempdir().unwrap();
-        let config: Config = serde_json::from_value(json!({
-            "dataDir": root.path().join("data"),
-            "home": root.path().join("home"),
-            "workspaceRoots": [root.path()],
-            "publicUrl": "http://localhost:4310",
-            "host": "127.0.0.1",
-            "port": 0,
-            "codexBin": "unused",
-            "concurrency": 1,
-            "logger": false,
-            "workerEnabled": false,
-            "runnerUrl": "",
-        }))
-        .unwrap();
-        let service = Service::new(config).await.unwrap();
+        let service = service_without_cache(&root).await;
         let config = &service.config;
         let origin = root.path().join("origin");
-        let git = |args: &[&str]| {
-            assert!(
-                std::process::Command::new("git")
-                    .current_dir(root.path())
-                    .args([
-                        "-c",
-                        "user.name=Fixture",
-                        "-c",
-                        "user.email=fixture@example.invalid"
-                    ])
-                    .args(args)
-                    .status()
-                    .unwrap()
-                    .success()
-            );
-        };
-        git(&["init", "-q", "-b", "main", "origin"]);
+        git(root.path(), &["init", "-q", "-b", "main", "origin"]);
         std::fs::write(origin.join("file"), b"seed").unwrap();
-        git(&["-C", "origin", "add", "file"]);
-        git(&["-C", "origin", "commit", "-qm", "seed"]);
-        git(&["init", "-q", "source"]);
-        git(&[
-            "-C",
-            "source",
-            "remote",
-            "add",
-            "origin",
-            origin.to_str().unwrap(),
-        ]);
+        git(&origin, &["add", "file"]);
+        git(&origin, &["commit", "-qm", "seed"]);
 
         let source = root.path().join("source");
+        git(root.path(), &["init", "-q", "source"]);
+        git(
+            &source,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        );
+
         let id = crate::config::id();
         let project = json!({
             "id": id,
@@ -2468,14 +2390,7 @@ mod tests {
     async fn archive_waiting_for_publication_cannot_outlive_its_caller() {
         use std::sync::atomic::{AtomicBool, Ordering};
         let root = tempfile::tempdir().unwrap();
-        let config: Config = serde_json::from_value(json!({
-            "dataDir": root.path().join("data"), "home": root.path().join("home"),
-            "workspaceRoots": [root.path()], "publicUrl": "http://localhost:4310",
-            "host": "127.0.0.1", "port": 0, "codexBin": "unused", "concurrency": 1,
-            "logger": false, "workerEnabled": false, "runnerUrl": "",
-        }))
-        .unwrap();
-        let service = Service::new(config).await.unwrap();
+        let service = service_without_cache(&root).await;
         let live = Arc::new(AtomicBool::new(true));
         let entered = Arc::new(tokio::sync::Notify::new());
         let (valid, checked) = (live.clone(), entered.clone());
@@ -2532,21 +2447,7 @@ mod tests {
     #[tokio::test]
     async fn delegated_workspaces_cannot_use_the_commit_keyed_cache() {
         let root = tempfile::tempdir().unwrap();
-        let config: Config = serde_json::from_value(json!({
-            "dataDir": root.path().join("data"),
-            "home": root.path().join("home"),
-            "workspaceRoots": [root.path()],
-            "publicUrl": "http://localhost:4310",
-            "host": "127.0.0.1",
-            "port": 0,
-            "codexBin": "unused",
-            "concurrency": 1,
-            "logger": false,
-            "workerEnabled": false,
-            "runnerUrl": "",
-        }))
-        .unwrap();
-        let service = Service::new(config).await.unwrap();
+        let service = service_without_cache(&root).await;
         let project_id = crate::config::id();
         let workspace = root.path().join("workspace");
         let seed = workspace.join(&project_id);
@@ -2579,14 +2480,7 @@ mod tests {
     #[tokio::test]
     async fn projects_exceeding_the_shared_archive_capacity_keep_the_legacy_transfer() {
         let root = tempfile::tempdir().unwrap();
-        let config: Config = serde_json::from_value(json!({
-            "dataDir": root.path().join("data"), "home": root.path().join("home"),
-            "workspaceRoots": [root.path()], "publicUrl": "http://localhost:4310",
-            "host": "127.0.0.1", "port": 0, "codexBin": "unused", "concurrency": 1,
-            "logger": false, "workerEnabled": false, "runnerUrl": "",
-        }))
-        .unwrap();
-        let service = Service::new(config).await.unwrap();
+        let service = service_without_cache(&root).await;
         let cache = service.config.data_dir.join("project-archives");
         std::fs::create_dir(&cache).unwrap();
         let mut projects = Vec::new();

@@ -32,6 +32,13 @@ import org.junit.Test
 
 private const val CHAT_ID = "a1b2c3d4-0000-4000-8000-0000000000c1"
 
+internal fun noOpVaultViewModel() =
+    CairnViewModel(
+        ApplicationProvider.getApplicationContext<Application>(),
+        NoOpSessionVault(),
+        beaconOrigin = "",
+    )
+
 /** The same native side-question interactions run on the JVM and an Android device. */
 abstract class SideQuestionCases {
     @get:Rule val compose = createComposeRule()
@@ -111,20 +118,30 @@ abstract class SideQuestionCases {
             start()
         }
 
-    private fun viewModel() =
-        CairnViewModel(
-            ApplicationProvider.getApplicationContext<Application>(),
-            object : SessionVault {
-                override fun read(origin: String): String? = null
-
-                override fun write(origin: String, cookie: String?) {}
-            },
-            beaconOrigin = "",
-        )
+    private fun mountPanel(
+        vm: CairnViewModel,
+        server: MockWebServer,
+        side: SideQuestionState,
+        onlyWhenOpen: Boolean = false,
+        panelChat: () -> Chat = { chat(canAsk = true) },
+        reveal: (String, Long?) -> Unit = { _, _ -> },
+    ) {
+        compose.setContent {
+            val state by vm.state.collectAsState()
+            LaunchedEffect(Unit) {
+                vm.state.first { it.ready }
+                vm.connect(server.url("/").toString())
+            }
+            CairnTheme {
+                if (state.installation != null && (!onlyWhenOpen || side.open))
+                    Column { SideQuestionPanel(vm, state, panelChat(), side, reveal = reveal) }
+            }
+        }
+    }
 
     @Test
     fun shortWindowKeepsAQuotedDraftAndSendVisible() {
-        val vm = viewModel()
+        val vm = noOpVaultViewModel()
         val models = ViewModelStore().apply { put("fixture", vm) }
         val side =
             SideQuestionState().apply {
@@ -156,23 +173,11 @@ abstract class SideQuestionCases {
         val writes = CopyOnWriteArrayList<Pair<String, String>>()
         val release = CountDownLatch(1)
         server(writes, release).use { server ->
-            val vm = viewModel()
+            val vm = noOpVaultViewModel()
             val models = ViewModelStore().apply { put("fixture", vm) }
             val side = SideQuestionState().apply { ask("reply-1", "ancien passage", 11) }
             try {
-                compose.setContent {
-                    val state by vm.state.collectAsState()
-                    LaunchedEffect(Unit) {
-                        vm.state.first { it.ready }
-                        vm.connect(server.url("/").toString())
-                    }
-                    CairnTheme {
-                        if (state.installation != null)
-                            Column() {
-                                SideQuestionPanel(vm, state, chat(canAsk = true), side) { _, _ -> }
-                            }
-                    }
-                }
+                mountPanel(vm, server, side)
                 compose.waitUntil(20000) {
                     vm.state.value.installation != null && !vm.state.value.busy
                 }
@@ -213,29 +218,15 @@ abstract class SideQuestionCases {
     fun aQuotedSideQuestionIsSentWithItsReplyAndAPendingOneCanBeWithdrawn() {
         val writes = CopyOnWriteArrayList<Pair<String, String>>()
         server(writes).use { server ->
-            val vm = viewModel()
+            val vm = noOpVaultViewModel()
             val models = ViewModelStore().apply { put("fixture", vm) }
             val side = SideQuestionState().apply { ask("reply-1", "  la migration d’abord  ") }
             val revealed = mutableListOf<String>()
             // Asking clears the passage from the form.
             fun cleared() =
                 compose.onAllNodesWithText("la migration d’abord").fetchSemanticsNodes().isEmpty()
-            compose.setContent {
-                val state by vm.state.collectAsState()
-                LaunchedEffect(Unit) {
-                    vm.state.first { it.ready }
-                    vm.connect(server.url("/").toString())
-                }
-                CairnTheme {
-                    if (state.installation != null && side.open)
-                        Column() {
-                            SideQuestionPanel(vm, state, chat(canAsk = true), side) { item, _ ->
-                                revealed += item
-                            }
-                        }
-                }
-            }
             try {
+                mountPanel(vm, server, side, onlyWhenOpen = true) { item, _ -> revealed += item }
                 compose.waitUntil(20000) {
                     compose
                         .onAllNodesWithText("Votre question sur ce passage")
@@ -293,32 +284,19 @@ abstract class SideQuestionCases {
     fun anEngineThatCannotAnswerExplainsWhyWithoutAForm() {
         val writes = CopyOnWriteArrayList<Pair<String, String>>()
         server(writes).use { server ->
-            val vm = viewModel()
+            val vm = noOpVaultViewModel()
             val models = ViewModelStore().apply { put("fixture", vm) }
             val side = SideQuestionState().apply { show("reply-2") }
             var provider by mutableStateOf("codex")
             var unavailable by
                 mutableStateOf<SideQuestionUnavailable?>(SideQuestionUnavailable.CODEX_RELEASE)
-            compose.setContent {
-                val state by vm.state.collectAsState()
-                LaunchedEffect(Unit) {
-                    vm.state.first { it.ready }
-                    vm.connect(server.url("/").toString())
-                }
-                CairnTheme {
-                    if (state.installation != null)
-                        Column() {
-                            SideQuestionPanel(
-                                vm,
-                                state,
-                                chat(canAsk = false, provider, unavailable),
-                                side,
-                            ) { _, _ ->
-                            }
-                        }
-                }
-            }
             try {
+                mountPanel(
+                    vm,
+                    server,
+                    side,
+                    panelChat = { chat(canAsk = false, provider, unavailable) },
+                )
                 // Selection renders the panel before connect finishes refreshing its lists.
                 compose.waitUntil(20000) {
                     compose
@@ -341,7 +319,6 @@ abstract class SideQuestionCases {
                 compose.onNodeWithText("Tout afficher").performClick()
                 compose.onNodeWithText("Pourquoi cet ordre ?").assertExists()
                 // A Codex release too old for side questions says so.
-                unavailable = SideQuestionUnavailable.CODEX_RELEASE
                 compose
                     .onNodeWithText(
                         "Cette version de Codex ne peut pas répondre aux questions à côté dans Cairn : il faut une version stable, 0.172.0 ou plus récente. Posez-la dans la conversation."
@@ -589,7 +566,7 @@ abstract class SideQuestionCases {
         val asked = mutableListOf<Triple<String, String, Long?>>()
         val shown = mutableListOf<Triple<String, Long?, Long?>>()
         var canAsk by mutableStateOf(true)
-        val vm = viewModel()
+        val vm = noOpVaultViewModel()
         val models = ViewModelStore().apply { put("fixture", vm) }
         val card =
             TimelineCard(

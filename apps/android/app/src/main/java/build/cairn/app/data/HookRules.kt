@@ -15,8 +15,6 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.encodeToJsonElement
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
 
 val cairnHookTitles =
     mapOf(
@@ -115,7 +113,7 @@ fun relativeStamp(at: Long, now: Long = System.currentTimeMillis()): String {
     val seconds = (now - at) / 1000
     return when {
         seconds < 45 -> "à l’instant"
-        seconds < 3_600 -> "il y a ${seconds / 60} min"
+        seconds < 3_600 -> "il y a ${(seconds / 60).coerceAtLeast(1)} min"
         seconds < 86_400 -> "il y a ${seconds / 3_600} h"
         else ->
             java.text.DateFormat.getDateInstance(
@@ -127,10 +125,6 @@ fun relativeStamp(at: Long, now: Long = System.currentTimeMillis()): String {
 }
 
 internal fun JsonObject?.orEmpty(): JsonObject = this ?: JsonObject(emptyMap())
-
-internal fun JsonElement.asObject(): JsonObject = jsonObject
-
-internal fun JsonElement.asArray(): JsonArray = jsonArray
 
 private fun presentRuleFields(value: JsonObject): JsonObject =
     JsonObject(value.filterValues { it != JsonNull })

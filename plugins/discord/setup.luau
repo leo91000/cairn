@@ -14,6 +14,7 @@ local READ_MESSAGE_HISTORY, THREADS = permissions.READ_MESSAGE_HISTORY, permissi
 -- its own thread. The invite never asks for more.
 local INVITE_PERMISSIONS = "309237746752"
 local PORTAL = "https://discord.com/developers/applications"
+local MAX_CHOICES = 200
 
 -- A GET with the bot's token, and the sentence to show when it fails.
 local function fetch(path: string): (any, string?)
@@ -55,14 +56,15 @@ local function channels(values: any, bot: any, options: any, derived: any, error
     local choices = {}
     local chosen = if derived.channelId == "" then nil else values.channelId
     for index, channel in usable do
-        if index > 200 then
-            break
+        if index > MAX_CHOICES and channel.id ~= chosen then
+            continue
         end
         local allowed = permissions.resolve(guild, member, bot.id, channel)
         local read = band(allowed, VIEW_CHANNEL) ~= 0
         local reply = read and band(allowed, SEND_MESSAGES + READ_MESSAGE_HISTORY) == SEND_MESSAGES + READ_MESSAGE_HISTORY
         local threads = read and band(allowed, THREADS) == THREADS
-        table.insert(choices, {
+        -- Keep a saved channel visible even if a reorder moved it past the form limit.
+        choices[math.min(index, MAX_CHOICES)] = {
             value = channel.id,
             label = truncate("#" .. (channel.name or channel.id), 100),
             disabled = not reply,
@@ -70,7 +72,7 @@ local function channels(values: any, bot: any, options: any, derived: any, error
                 elseif not reply then "The bot can’t send messages here"
                 elseif not threads then "No threads · replies in the channel"
                 else "Can reply",
-        })
+        }
         if channel.id == chosen then
             derived.channelName = truncate(channel.name or "", 100)
             if not reply then
@@ -123,7 +125,7 @@ local function form(event: any): any
     end
     local servers, chosen = {}, nil
     for _, guild in guilds do
-        if snowflake(guild.id) and #servers < 200 then
+        if snowflake(guild.id) and #servers < MAX_CHOICES then
             table.insert(servers, { value = guild.id, label = truncate(guild.name or guild.id, 100) })
             if guild.id == values.guildId then
                 chosen = guild

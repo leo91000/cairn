@@ -59,9 +59,7 @@ impl Db<'_> {
         Ok(self
             .0
             .prepare_cached("SELECT 1 FROM agent_account_access WHERE agent_id=? AND account_id=?")?
-            .query_row([agent, account], |_| Ok(()))
-            .optional()?
-            .is_some())
+            .exists([agent, account])?)
     }
 
     pub(crate) fn membership_uses_agent(
@@ -75,9 +73,7 @@ impl Db<'_> {
             .prepare_cached(
                 "SELECT 1 FROM agent_account_access WHERE agent_id=? AND account_id=? AND access_id=?",
             )?
-            .query_row([agent, account, access], |_| Ok(()))
-            .optional()?
-            .is_some())
+            .exists([agent, account, access])?)
     }
 
     /// The membership that holds a member's access to the agent.
@@ -301,10 +297,8 @@ where
             "Your access to this agent could not be confirmed right now. Try again in a moment.",
         ));
     }
-    match run().await? {
-        Admission::Denied => Err(Error::forbidden(DENIED)),
-        Admission::Unrestricted | Admission::Granted => Ok(()),
-    }
+
+    authorize_admission(run().await?)
 }
 
 /// The agents a person may use now. A member's list first confirms their membership when
@@ -426,15 +420,12 @@ pub(crate) fn list(db: &Db<'_>, agent: AgentId) -> Result<ListAgentAccountsOutpu
 
 /// Agents the caller may use, for choosing an agent and showing what they may direct.
 pub(crate) fn usable(db: &Db<'_>, identity: &InstallationIdentity) -> Result<Vec<AgentId>> {
-    let ids = if identity.role == InstallationRole::Owner || identity.mcp_scopes.is_some() {
-        db.agents()?
-            .into_iter()
-            .map(|agent| agent.id.to_string())
-            .collect()
-    } else {
-        db.member_agents(&identity.account_id)?
-    };
-    ids.iter()
+    if identity.role == InstallationRole::Owner || identity.mcp_scopes.is_some() {
+        return Ok(db.agents()?.into_iter().map(|agent| agent.id).collect());
+    }
+
+    db.member_agents(&identity.account_id)?
+        .iter()
         .map(|id| {
             uuid::Uuid::parse_str(id)
                 .map(AgentId)
@@ -465,7 +456,6 @@ impl Service {
         account: &str,
     ) -> Result<ListAgentAccountsOutput> {
         require_owner(identity)?;
-        crate::validation::uuid(&agent.to_string())?;
         if account.is_empty() || account.len() > 100 {
             return Err(Error::bad("Choose a member of the installation."));
         }
@@ -547,9 +537,7 @@ impl Service {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        agent_fixture::AgentFixture, relay_fixture, run_fixture::DbRunFixture, validation::text,
-    };
+    use crate::{agent_fixture::AgentFixture, relay_fixture, validation::text};
 
     const MEMBER: &str = "member-account";
 
@@ -575,14 +563,19 @@ mod tests {
     }
 
     async fn service(root: &tempfile::TempDir) -> Arc<Service> {
-        Service::new(crate::config::Config {
-            codex_bin: "codex".into(),
-            claude_bin: "claude".into(),
-            opencode_bin: "opencode".into(),
-            ..crate::config::Config::for_test(root.path())
-        })
-        .await
-        .unwrap()
+        Service::new(crate::common::config(root.path()))
+            .await
+            .unwrap()
+    }
+
+    async fn granted_reviewer(s: &Arc<Service>) -> String {
+        let reviewer = s
+            .agent_fixture(json!({ "name": "Reviewer" }), None)
+            .await
+            .unwrap();
+        let reviewer = text(&reviewer, "id").to_owned();
+        relay_fixture::allow_member(s, MEMBER, &reviewer).await;
+        reviewer
     }
 
     #[tokio::test]
@@ -590,12 +583,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let s = service(&root).await;
         relay_fixture::claimed(&s).await.unwrap();
-        let reviewer = s
-            .agent_fixture(json!({ "name": "Reviewer" }), None)
-            .await
-            .unwrap();
-        let reviewer = text(&reviewer, "id").to_owned();
-        relay_fixture::allow_member(&s, MEMBER, &reviewer).await;
+        let reviewer = granted_reviewer(&s).await;
         relay_fixture::allow_member(&s, "main-member", crate::config::MAIN_AGENT_ID).await;
 
         let requesting =
@@ -644,12 +632,7 @@ mod tests {
         let s = service(&root).await;
         std::fs::create_dir_all(&s.config.home).unwrap();
         relay_fixture::claimed(&s).await.unwrap();
-        let reviewer = s
-            .agent_fixture(json!({ "name": "Reviewer" }), None)
-            .await
-            .unwrap();
-        let reviewer = text(&reviewer, "id").to_owned();
-        relay_fixture::allow_member(&s, MEMBER, &reviewer).await;
+        let reviewer = granted_reviewer(&s).await;
         let start = json!({ "agentId": reviewer });
 
         // While the Beacon cannot confirm the membership, the entry allows nothing.
@@ -678,12 +661,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let s = service(&root).await;
         relay_fixture::claimed(&s).await.unwrap();
-        let reviewer = s
-            .agent_fixture(json!({ "name": "Reviewer" }), None)
-            .await
-            .unwrap();
-        let reviewer = text(&reviewer, "id").to_owned();
-        relay_fixture::allow_member(&s, MEMBER, &reviewer).await;
+        let reviewer = granted_reviewer(&s).await;
         let chat = crate::config::id();
         let (chat_id, member_identity, reviewer_id) = (
             chat.clone(),
@@ -697,12 +675,6 @@ mod tests {
                     "agentId": reviewer_id,
                     "lifecycle": "active",
                 }))?)?;
-                db.add_run_fixture(&json!({
-                    "id": "run",
-                    "taskId": "task",
-                    "status": "succeeded",
-                    "snapshot": { "agent": { "id": reviewer_id } },
-                }))?;
                 assert!(matches!(
                     gate(
                         db,
@@ -786,12 +758,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let s = service(&root).await;
         relay_fixture::claimed(&s).await.unwrap();
-        let reviewer = s
-            .agent_fixture(json!({ "name": "Reviewer" }), None)
-            .await
-            .unwrap();
-        let reviewer = text(&reviewer, "id").to_owned();
-        relay_fixture::allow_member(&s, MEMBER, &reviewer).await;
+        let reviewer = granted_reviewer(&s).await;
         let listed = || {
             let (s, reviewer) = (s.clone(), reviewer.clone());
             async move {

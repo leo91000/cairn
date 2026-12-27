@@ -1,5 +1,5 @@
 use crate::common::run_fixture::DbRunFixture;
-use cairn_contracts::EventKind;
+use cairn_contracts::{ChatEvent, EventKind};
 use common::ChatRunFixture;
 
 use crate::common;
@@ -9,7 +9,7 @@ use common::relay_fixture::router;
 use axum::http::StatusCode;
 use cairn_installation::{
     auth::hex_digest,
-    config::{Config, MAIN_AGENT_ID, id, now},
+    config::{MAIN_AGENT_ID, id, now},
     error::Error,
     run_status::RunStatus,
     service::Service,
@@ -38,10 +38,7 @@ impl Fixture {
     async fn new() -> Self {
         let root = TempDir::new().unwrap();
         common::managed_codex_home(&root.path().join("home"));
-        let config = Config {
-            ..common::config(root.path())
-        };
-        let service = Service::new(config).await.unwrap();
+        let service = Service::new(common::config(root.path())).await.unwrap();
         let token = text(&common::relay_fixture::context(&service).await, "value").to_owned();
         let (chat, run) = service
             .chat_run_fixture(MAIN_AGENT_ID, None, "Test")
@@ -92,12 +89,7 @@ impl Fixture {
                 .starts_with("text/event-stream")
         );
         assert!(!response.headers().contains_key("content-encoding"));
-        Stream {
-            response,
-            pending: String::new(),
-            received: 0,
-            list_pages: Vec::new(),
-        }
+        Stream::new(response)
     }
 
     /// Requests one page of the run history, as the owner.
@@ -147,6 +139,109 @@ impl Fixture {
         card
     }
 
+    async fn event_content(
+        &self,
+        client: &reqwest::Client,
+        url: &str,
+        token: &str,
+        event_id: i64,
+    ) -> Value {
+        let mut restored = String::new();
+        let mut offset = 0;
+        let mut sha = Value::Null;
+        let mut total_bytes = None;
+        loop {
+            let response = client
+                .post(url)
+                .header("x-test-relay-token", token)
+                .json(&json!({
+                    "chatId": self.run,
+                    "eventId": event_id,
+                    "offset": offset,
+                    "sha256": sha,
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = response.bytes().await.unwrap();
+            assert!(bytes.len() < 256 * 1024);
+            let part: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(part["chatId"], self.run);
+            assert_eq!(part["encoding"], "utf-8");
+            assert_eq!(part["format"], "json");
+            let total = part["totalBytes"].as_u64().unwrap();
+            if let Some(previous) = total_bytes {
+                assert_eq!(total, previous);
+            }
+            total_bytes = Some(total);
+            if !sha.is_null() {
+                assert_eq!(part["sha256"], sha);
+            }
+            sha = part["sha256"].clone();
+            assert_eq!(part["eventId"], event_id);
+            assert_eq!(part["offset"], offset);
+            restored.push_str(part["data"].as_str().unwrap());
+            if part["nextOffset"].is_null() {
+                break;
+            }
+            let next = part["nextOffset"].as_u64().unwrap();
+            assert!(next > offset);
+            assert_eq!(next, restored.len() as u64);
+            offset = next;
+        }
+        assert_eq!(Some(restored.len() as u64), total_bytes);
+        assert_eq!(sha.as_str().unwrap(), hex_digest(&restored));
+        let restored: Value = serde_json::from_str(&restored).unwrap();
+        assert_eq!(restored["id"], event_id);
+        restored
+    }
+
+    async fn update_messages(&self, prefix: &'static str, text: String) {
+        let run = self.run.clone();
+        self.service
+            .store
+            .transaction(move |db| {
+                for index in 0..40 {
+                    let payload = json!({
+                        "item": {
+                            "id": format!("{prefix}-{index}"),
+                            "type": "agent_message",
+                            "text": text,
+                        },
+                    });
+                    db.event(&run, &EventKind::ItemUpdated, "", Some(&payload))?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn publish_message(&self, item_id: &str, content: &str) {
+        self.service
+            .store
+            .event(
+                &self.run,
+                &EventKind::ItemUpdated,
+                content,
+                Some(json!({
+                    "item": { "id": item_id, "type": "agent_message", "text": content },
+                })),
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn events_before(&self, before: i64) -> (Vec<ChatEvent>, bool) {
+        let run = self.run.clone();
+        self.service
+            .store
+            .read(move |db| db.events_before(&run, before))
+            .await
+            .unwrap()
+    }
+
     /// Appends `count` output events to the run in one transaction.
     async fn append(&self, count: usize) {
         let run = self.run.clone();
@@ -179,14 +274,7 @@ async fn many_updated_cards_are_delivered_in_bounded_batches_after_reconnect() {
     let history = first["history"].as_str().unwrap().to_owned();
     drop(initial);
 
-    let run = f.run.clone();
-    f.service.store.transaction(move |db| {
-        for index in 0..40 {
-            let payload = json!({"item": {"id": format!("message-{index}"), "type": "agent_message", "text": "x".repeat(16 * 1024)}});
-            db.event(&run, &EventKind::ItemUpdated, "", Some(&payload))?;
-        }
-        Ok(())
-    }).await.unwrap();
+    f.update_messages("message", "x".repeat(16 * 1024)).await;
     let before = *ids(&f).await.last().unwrap();
     f.service
         .store
@@ -245,23 +333,9 @@ async fn older_history_pages_bound_hydrated_cards_without_losing_positions() {
     let (_, first) = initial.batch().await;
     let history = first["history"].as_str().unwrap().to_owned();
     drop(initial);
-    let run = f.run.clone();
-    f.service.store.transaction(move |db| {
-        for index in 0..40 {
-            let payload = json!({"item": {"id": format!("history-{index}"), "type": "agent_message", "text": "start"}});
-            db.event(&run, &EventKind::ItemUpdated, "", Some(&payload))?;
-        }
-        Ok(())
-    }).await.unwrap();
+    f.update_messages("history", "start".to_owned()).await;
     let mut before = *ids(&f).await.last().unwrap() + 1;
-    let run = f.run.clone();
-    f.service.store.transaction(move |db| {
-        for index in 0..40 {
-            let payload = json!({"item": {"id": format!("history-{index}"), "type": "agent_message", "text": "x".repeat(16 * 1024)}});
-            db.event(&run, &EventKind::ItemUpdated, "", Some(&payload))?;
-        }
-        Ok(())
-    }).await.unwrap();
+    f.update_messages("history", "x".repeat(16 * 1024)).await;
     let mut received = std::collections::BTreeSet::new();
     loop {
         let response = f
@@ -298,16 +372,7 @@ async fn oversized_card_chunks_remain_stable_when_the_reply_changes() {
         .await
         .unwrap();
     let mut stream = f.open(0).await;
-    let preview = loop {
-        let (_, batch) = stream.batch().await;
-        assert!(serde_json::to_vec(&batch).unwrap().len() < 256 * 1024);
-        if let Some(preview) = batch["largeEntries"]
-            .as_array()
-            .and_then(|entries| entries.first())
-        {
-            break preview.clone();
-        }
-    };
+    let preview = stream.first_large_entry().await;
     assert_eq!(preview["snapshot"]["content"]["kind"], "agentMessage");
     let url = format!("{}/api/chats/{}/timeline-content", f.url, f.run);
     let client = reqwest::Client::new();
@@ -376,22 +441,12 @@ async fn oversized_notice_arguments_are_recovered_from_their_source() {
     assert!(stored.len() < 4096);
     assert!(!stored.contains("long task"));
     let mut stream = f.open(0).await;
-    let reference = loop {
-        let (_, batch) = stream.batch().await;
-        assert!(serde_json::to_vec(&batch).unwrap().len() < 256 * 1024);
-        if let Some(reference) = batch["largeEntries"]
-            .as_array()
-            .and_then(|entries| entries.first())
-        {
-            break reference.clone();
-        }
-    };
+    let reference = stream.first_large_entry().await;
     assert_eq!(
         reference["snapshot"]["content"]["notice"]["code"],
         "backgroundTasks"
     );
     let card = f.large_card(&reference).await;
-    let task = "long task ".repeat(30_000);
     assert_eq!(
         card["content"]["notice"]["tasks"][0].as_str(),
         Some(task.trim())
@@ -415,13 +470,22 @@ fn event_ids(events: &Value) -> Vec<i64> {
 /// A server-sent event stream that yields its `batch` frames.
 struct Stream {
     response: reqwest::Response,
-    pending: String,
+    pending: bytes::BytesMut,
     /// Bytes read from the response body so far.
     received: usize,
     list_pages: Vec<usize>,
 }
 
 impl Stream {
+    fn new(response: reqwest::Response) -> Self {
+        Self {
+            response,
+            pending: bytes::BytesMut::new(),
+            received: 0,
+            list_pages: Vec::new(),
+        }
+    }
+
     async fn batch(&mut self) -> (i64, Value) {
         self.batch_with_timeout(Duration::from_secs(4)).await
     }
@@ -429,8 +493,9 @@ impl Stream {
     async fn batch_with_timeout(&mut self, timeout: Duration) -> (i64, Value) {
         tokio::time::timeout(timeout, async {
             loop {
-                if let Some(end) = self.pending.find("\n\n") {
-                    let frame: String = self.pending.drain(..end + 2).collect();
+                if let Some(end) = memchr::memmem::find(&self.pending, b"\n\n") {
+                    let bytes = self.pending.split_to(end + 2);
+                    let frame = std::str::from_utf8(&bytes).unwrap();
                     if frame.lines().any(|l| l == "event: list-page") {
                         assert!(!frame.lines().any(|l| l.starts_with("id: ")));
                         let data = frame
@@ -463,11 +528,24 @@ impl Stream {
                     .unwrap()
                     .expect("unexpected EOF");
                 self.received += chunk.len();
-                self.pending.push_str(std::str::from_utf8(&chunk).unwrap());
+                self.pending.extend_from_slice(&chunk);
             }
         })
         .await
         .expect("stream stalled")
+    }
+
+    async fn first_large_entry(&mut self) -> Value {
+        loop {
+            let (_, batch) = self.batch().await;
+            assert!(serde_json::to_vec(&batch).unwrap().len() < 256 * 1024);
+            if let Some(preview) = batch["largeEntries"]
+                .as_array()
+                .and_then(|entries| entries.first())
+            {
+                return preview.clone();
+            }
+        }
     }
 
     async fn through(&mut self, end: i64) -> Vec<i64> {
@@ -482,13 +560,30 @@ impl Stream {
     }
 }
 
+#[tokio::test]
+async fn stream_decodes_utf8_and_frame_boundaries_split_across_chunks() {
+    let frame = "event: batch\nid: 42\ndata: {\"text\":\"👋\"}\n\n";
+    let chunks = frame
+        .bytes()
+        .map(|byte| Ok::<_, std::io::Error>(vec![byte]));
+    let body = reqwest::Body::wrap_stream(futures_util::stream::iter(chunks));
+    let mut stream = Stream::new(axum::http::Response::new(body).into());
+
+    assert_eq!(stream.batch().await, (42, json!({ "text": "👋" })));
+    assert_eq!(stream.received, frame.len());
+}
+
 async fn ids(f: &Fixture) -> Vec<i64> {
+    ids_after(f, 0, 10_000).await
+}
+
+async fn ids_after(f: &Fixture, cursor: i64, limit: i64) -> Vec<i64> {
     let run = f.run.clone();
     f.service
         .store
         .read(move |db| {
             Ok(db
-                .events_fixture(&run, 0, 10000)?
+                .events_fixture(&run, cursor, limit)?
                 .iter()
                 .map(|e| e["id"].as_i64().unwrap())
                 .collect())
@@ -508,19 +603,7 @@ async fn cached_resume_drains_backlog_without_waiting_between_live_batches() {
     drop(initial);
 
     f.append(24000).await;
-    let run = f.run.clone();
-    let expected: Vec<i64> = f
-        .service
-        .store
-        .read(move |db| {
-            Ok(db
-                .events_fixture(&run, cursor, 25000)?
-                .iter()
-                .map(|event| event["id"].as_i64().unwrap())
-                .collect())
-        })
-        .await
-        .unwrap();
+    let expected = ids_after(&f, cursor, 25_000).await;
     assert_eq!(expected.len(), 24000);
 
     let started = Instant::now();
@@ -582,19 +665,7 @@ async fn following_viewer_resumes_a_long_backlog_on_the_recent_window() {
 
     // Small enough to run beside the 24,000-event replay test without contention.
     f.append(2400).await;
-    let run = f.run.clone();
-    let backlog: Vec<i64> = f
-        .service
-        .store
-        .read(move |db| {
-            Ok(db
-                .events_fixture(&run, cursor, 2500)?
-                .iter()
-                .map(|event| event["id"].as_i64().unwrap())
-                .collect())
-        })
-        .await
-        .unwrap();
+    let backlog = ids_after(&f, cursor, 2_500).await;
     let latest = *backlog.last().unwrap();
 
     // A reader of older messages keeps the complete replay, so its position stays valid.
@@ -628,15 +699,9 @@ async fn following_viewer_resumes_a_long_backlog_on_the_recent_window() {
     assert_eq!(window["oldest"], events[0]);
 
     // Older messages remain available from the window's boundary.
-    let older: Value = reqwest::Client::new()
-        .get(format!(
-            "{}/api/chats/{chat_id}/history?before={}&history={history}",
-            f.url, events[0]
-        ))
-        .header("x-test-relay-token", &f.token)
-        .send()
+    let older: Value = f
+        .history(&format!("before={}&history={history}", events[0]))
         .await
-        .unwrap()
         .json()
         .await
         .unwrap();
@@ -1285,21 +1350,7 @@ async fn wire_deltas_reestablish_baselines_after_reconnect_and_keep_rest_compati
     let f = Fixture::new().await;
     let mut stream = f.open(0).await;
     stream.batch().await;
-    let publish = async |content: &str| {
-        f.service
-            .store
-            .event(
-                &f.run,
-                &EventKind::ItemUpdated,
-                content,
-                Some(json!({
-                    "item": { "id": "message", "type": "agent_message", "text": content },
-                })),
-            )
-            .await
-            .unwrap();
-    };
-    publish("Bonjour 👋").await;
+    f.publish_message("message", "Bonjour 👋").await;
     // The reply crosses the wire as its timeline card, never as raw snapshots.
     let (cursor, first) = stream.batch().await;
     assert!(first["events"].as_array().unwrap().is_empty());
@@ -1308,7 +1359,7 @@ async fn wire_deltas_reestablish_baselines_after_reconnect_and_keep_rest_compati
         first["entries"][0]["entry"]["content"]["text"],
         "Bonjour 👋"
     );
-    publish("Bonjour 👋 café").await;
+    f.publish_message("message", "Bonjour 👋 café").await;
     let (_, second) = stream.batch().await;
     assert_eq!(second["entries"][0]["kind"], "append");
     assert_eq!(second["entries"][0]["text"], " café");
@@ -1320,7 +1371,7 @@ async fn wire_deltas_reestablish_baselines_after_reconnect_and_keep_rest_compati
         resumed["entries"][0]["entry"]["content"]["text"],
         "Bonjour 👋 café"
     );
-    publish("Corrected message").await;
+    f.publish_message("message", "Corrected message").await;
     let corrected = stream.batch().await.1;
     assert_eq!(corrected["entries"][0]["kind"], "upsert");
     assert_eq!(
@@ -1473,13 +1524,7 @@ async fn compressed_history_budget_keeps_repetitive_output_and_preserves_trimmed
         .await
         .unwrap();
     let before_noise = ids(&f).await;
-    let run = f.run.clone();
-    let window = f
-        .service
-        .store
-        .read(move |db| db.events_before(&run, i64::MAX))
-        .await
-        .unwrap();
+    let window = f.events_before(i64::MAX).await;
     assert!(!window.1);
     assert_eq!(window.0.len(), before_noise.len());
     assert!(serde_json::to_vec(&window.0).unwrap().len() > 256 * 1024);
@@ -1508,13 +1553,7 @@ async fn compressed_history_budget_keeps_repetitive_output_and_preserves_trimmed
     let mut collected = Vec::new();
     let mut pages = 0;
     loop {
-        let run = f.run.clone();
-        let (events, more) = f
-            .service
-            .store
-            .read(move |db| db.events_before(&run, before))
-            .await
-            .unwrap();
+        let (events, more) = f.events_before(before).await;
         assert!(!events.is_empty());
         let bytes = serde_json::to_vec(&events).unwrap();
         let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
@@ -1558,13 +1597,7 @@ async fn compressed_history_bounds_decoded_json_and_advances_past_oversized_even
         .await
         .unwrap();
     let expected = ids(&f).await;
-    let run = f.run.clone();
-    let (events, more) = f
-        .service
-        .store
-        .read(move |db| db.events_before(&run, i64::MAX))
-        .await
-        .unwrap();
+    let (events, more) = f.events_before(i64::MAX).await;
     assert!(more);
     assert_eq!(events.len(), 2);
     assert!(serde_json::to_vec(&events).unwrap().len() <= 4 * 1024 * 1024);
@@ -1599,13 +1632,7 @@ async fn compressed_history_bounds_decoded_json_and_advances_past_oversized_even
         .unwrap();
     let mut before = i64::MAX;
     for text in ["gzip oversized", "decoded oversized"] {
-        let run = f.run.clone();
-        let (events, more) = f
-            .service
-            .store
-            .read(move |db| db.events_before(&run, before))
-            .await
-            .unwrap();
+        let (events, more) = f.events_before(before).await;
         assert!(more);
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].text, text);
@@ -1614,13 +1641,7 @@ async fn compressed_history_bounds_decoded_json_and_advances_past_oversized_even
     }
     let mut collected = Vec::new();
     loop {
-        let run = f.run.clone();
-        let (events, more) = f
-            .service
-            .store
-            .read(move |db| db.events_before(&run, before))
-            .await
-            .unwrap();
+        let (events, more) = f.events_before(before).await;
         assert!(!events.is_empty());
         assert!(events[0].id < before);
         before = events[0].id;
@@ -1681,21 +1702,7 @@ async fn profile_long_answer_delivery_with_small_wire_deltas() {
     stream.batch().await;
     for length in [2000, 20000, 100000] {
         let mut content = "a".repeat(length);
-        let publish = async |value: &str| {
-            f.service
-                .store
-                .event(
-                    &f.run,
-                    &EventKind::ItemUpdated,
-                    value,
-                    Some(json!({
-                        "item": { "id": "profile", "type": "agent_message", "text": value },
-                    })),
-                )
-                .await
-                .unwrap();
-        };
-        publish(&content).await;
+        f.publish_message("profile", &content).await;
         stream.batch().await;
         let mut times = Vec::new();
         let mut bytes = Vec::new();
@@ -1703,7 +1710,7 @@ async fn profile_long_answer_delivery_with_small_wire_deltas() {
             let suffix = " more text".repeat(20);
             content.push_str(&suffix);
             let start = Instant::now();
-            publish(&content).await;
+            f.publish_message("profile", &content).await;
             let (_, batch) = stream.batch().await;
             times.push(start.elapsed().as_secs_f64() * 1000.0);
             assert_eq!(batch["entries"][0]["kind"], "append");
@@ -1815,19 +1822,6 @@ async fn backwards_pages_skip_superseded_long_answers_but_keep_reused_ids_in_old
     );
 }
 
-/// Process CPU time, including the SQLite actor threads, in milliseconds.
-fn cpu_ms() -> f64 {
-    let mut time = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    assert_eq!(
-        unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut time) },
-        0
-    );
-    time.tv_sec as f64 * 1000.0 + time.tv_nsec as f64 / 1_000_000.0
-}
-
 /// Percentile of sorted samples, in milliseconds.
 fn percentile(sorted: &[f64], fraction: f64) -> f64 {
     let index = ((sorted.len() - 1) as f64 * fraction).round() as usize;
@@ -1843,10 +1837,24 @@ fn summary(mut samples: Vec<f64>) -> Value {
     })
 }
 
-/// Opt-in: `CAIRN_PROFILE_OPENING=1 cargo test --release --test live profile_conversation_opening -- --nocapture`.
-/// Seeds a Fil with 80 active conversations and 200 deleted ones, one of them a
-/// 40-turn conversation with tool calls and streamed answers, then measures what
-/// opening, paging and resuming that conversation costs the installation.
+async fn opening_samples(f: &Fixture, path: &str) -> (Vec<f64>, usize, Value) {
+    let mut samples = Vec::new();
+    let mut bytes = 0;
+    let mut batch = Value::Null;
+    for _ in 0..15 {
+        let start = Instant::now();
+        let mut stream = f.open_path(path, None).await;
+        let (_, first) = stream.batch().await;
+        samples.push(start.elapsed().as_secs_f64() * 1000.0);
+        bytes = stream.received;
+        batch = first;
+    }
+    (samples, bytes, batch)
+}
+
+/// Opt-in: `CAIRN_PROFILE_OPENING=1 cargo test --release -p cairn-installation --test integration live::profile_conversation_opening -- --nocapture`.
+/// Measures opening, paging and resuming a 40-turn conversation with tool calls
+/// and streamed answers alongside 80 other active conversations and 200 deleted ones.
 #[tokio::test]
 async fn profile_conversation_opening() {
     if std::env::var_os("CAIRN_PROFILE_OPENING").is_none() {
@@ -1918,58 +1926,24 @@ async fn profile_conversation_opening() {
     // Cold opening: the first batch carries the recent window and its metadata. A browser
     // tab asks its conversation stream to carry the list as well (`list=1`); a reference
     // without that parameter carries the list on every conversation stream.
-    let mut cold = Vec::new();
-    let mut cold_bytes = 0;
-    let mut history = String::new();
-    let mut oldest = 0;
-    for _ in 0..15 {
-        let start = Instant::now();
-        let mut stream = f
-            .open_path(&format!("{stream_path}?after=0&window=1"), None)
-            .await;
-        let (_, batch) = stream.batch().await;
-        cold.push(start.elapsed().as_secs_f64() * 1000.0);
-        cold_bytes = stream.received;
-        history = batch["history"].as_str().unwrap().to_owned();
-        oldest = batch["oldest"].as_i64().unwrap();
-    }
-    let mut listed = Vec::new();
-    let mut listed_bytes = 0;
-    for _ in 0..15 {
-        let start = Instant::now();
-        let mut stream = f
-            .open_path(&format!("{stream_path}?after=0&window=1&list=1"), None)
-            .await;
-        stream.batch().await;
-        listed.push(start.elapsed().as_secs_f64() * 1000.0);
-        listed_bytes = stream.received;
-    }
+    let (cold, cold_bytes, first) =
+        opening_samples(&f, &format!("{stream_path}?after=0&window=1")).await;
+    let history = first["history"].as_str().unwrap();
+    let oldest = first["oldest"].as_i64().unwrap();
+    let (listed, listed_bytes, _) =
+        opening_samples(&f, &format!("{stream_path}?after=0&window=1&list=1")).await;
 
     // The conversation list on its own.
-    let mut list = Vec::new();
-    let mut list_bytes = 0;
-    for _ in 0..15 {
-        let start = Instant::now();
-        let mut stream = f.open_path("/api/chats/stream", None).await;
-        stream.batch().await;
-        list.push(start.elapsed().as_secs_f64() * 1000.0);
-        list_bytes = stream.received;
-    }
+    let (list, list_bytes, _) = opening_samples(&f, "/api/chats/stream").await;
 
     // Every older page back to the start of the conversation.
     let mut pages = Vec::new();
     let mut before = oldest;
     loop {
         let start = Instant::now();
-        let page: Value = reqwest::Client::new()
-            .get(format!(
-                "{}/api/chats/{heavy}/history?before={before}&history={history}",
-                f.url
-            ))
-            .header("x-test-relay-token", &f.token)
-            .send()
+        let page: Value = f
+            .history(&format!("before={before}&history={history}"))
             .await
-            .unwrap()
             .json()
             .await
             .unwrap();
@@ -1982,22 +1956,11 @@ async fn profile_conversation_opening() {
 
     // A reader who left before the last turn comes back to the latest output.
     let resume_after = all[all.len() - 355];
-    let mut resume = Vec::new();
-    let mut resume_batch = Value::Null;
-    let mut resume_bytes = 0;
-    for _ in 0..15 {
-        let start = Instant::now();
-        let mut stream = f
-            .open_path(
-                &format!("{stream_path}?after={resume_after}&history={history}&window=1&recent=1"),
-                None,
-            )
-            .await;
-        let (_, batch) = stream.batch().await;
-        resume.push(start.elapsed().as_secs_f64() * 1000.0);
-        resume_bytes = stream.received;
-        resume_batch = batch;
-    }
+    let (resume, resume_bytes, resume_batch) = opening_samples(
+        &f,
+        &format!("{stream_path}?after={resume_after}&history={history}&window=1&recent=1"),
+    )
+    .await;
 
     // Delivery to a following reader while other tabs keep the list and other conversations
     // (each carrying the list, as a browser tab does) open.
@@ -2022,7 +1985,7 @@ async fn profile_conversation_opening() {
         .open_path(&format!("{stream_path}?after=0&window=1"), None)
         .await;
     follower.batch().await;
-    let cpu = cpu_ms();
+    let cpu = common::process_cpu_ms();
     let mut delivery = Vec::new();
     for n in 0..60 {
         let start = Instant::now();
@@ -2037,13 +2000,13 @@ async fn profile_conversation_opening() {
         delivery.push(start.elapsed().as_secs_f64() * 1000.0);
     }
 
-    let delivery_cpu = cpu_ms() - cpu;
+    let delivery_cpu = common::process_cpu_ms() - cpu;
     drop(follower);
     let mut carrying = f
         .open_path(&format!("{stream_path}?after=0&window=1&list=1"), None)
         .await;
     carrying.batch().await;
-    let cpu = cpu_ms();
+    let cpu = common::process_cpu_ms();
     let mut carrying_delivery = Vec::new();
     for n in 0..60 {
         let start = Instant::now();
@@ -2080,7 +2043,7 @@ async fn profile_conversation_opening() {
         "delivery_with_12_idle_streams": summary(delivery),
         "delivery_process_cpu_ms": delivery_cpu.round(),
         "delivery_with_list_and_12_idle_streams": summary(carrying_delivery),
-        "carrying_delivery_process_cpu_ms": (cpu_ms() - cpu).round(),
+        "carrying_delivery_process_cpu_ms": (common::process_cpu_ms() - cpu).round(),
     });
     println!("CONVERSATION_OPEN_PROFILE {profile}");
 }
@@ -2239,49 +2202,7 @@ async fn large_plan_proposals_use_bounded_stream_and_history_references() {
 
     let client = reqwest::Client::new();
     let url = format!("{}/api/chats/{}/event-content", f.url, f.run);
-    let mut restored = String::new();
-    let mut offset = 0;
-    let mut sha = Value::Null;
-    let mut total_bytes = None;
-    loop {
-        let response = client
-            .post(&url)
-            .header("x-test-relay-token", &f.token)
-            .json(&json!({"chatId": f.run, "eventId": event_id, "offset": offset, "sha256": sha}))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let bytes = response.bytes().await.unwrap();
-        assert!(bytes.len() < 256 * 1024);
-        let part: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(part["chatId"], f.run);
-        assert_eq!(part["encoding"], "utf-8");
-        assert_eq!(part["format"], "json");
-        let total = part["totalBytes"].as_u64().unwrap();
-        if let Some(previous) = total_bytes {
-            assert_eq!(total, previous);
-        }
-        total_bytes = Some(total);
-        if !sha.is_null() {
-            assert_eq!(part["sha256"], sha);
-        }
-        sha = part["sha256"].clone();
-        assert_eq!(part["eventId"], event_id);
-        assert_eq!(part["offset"], offset);
-        restored.push_str(part["data"].as_str().unwrap());
-        if part["nextOffset"].is_null() {
-            break;
-        }
-        let next = part["nextOffset"].as_u64().unwrap();
-        assert!(next > offset);
-        assert_eq!(next, restored.len() as u64);
-        offset = next;
-    }
-    assert_eq!(Some(restored.len() as u64), total_bytes);
-    assert_eq!(sha.as_str().unwrap(), hex_digest(&restored));
-    let restored: Value = serde_json::from_str(&restored).unwrap();
-    assert_eq!(restored["id"], event_id);
+    let restored = f.event_content(&client, &url, &f.token, event_id).await;
     let canonical = restored["payload"]["item"]["text"].as_str().unwrap();
     // Compare every byte without printing a multi-megabyte diff on failure.
     assert!(
@@ -2369,26 +2290,9 @@ async fn member_can_hydrate_native_proposals_without_execution_authority_or_reta
         let token = common::relay_fixture::member_context(&f.service, "history-only-member").await;
         let url = format!("{}/api/chats/{chat_id}/event-content", f.url);
         let client = reqwest::Client::new();
-        let mut offset = 0;
-        let mut sha = Value::Null;
-        let mut restored = String::new();
-        loop {
-            let response = client.post(&url)
-                .header("x-test-relay-token", text(&token, "value"))
-                .json(&json!({ "chatId": f.run, "eventId": event_id, "offset": offset, "sha256": sha }))
-                .send().await.unwrap();
-            let status = response.status();
-            let part: Value = response.json().await.unwrap();
-            assert_eq!(status, StatusCode::OK, "deleted={deleted}: {part}");
-            restored.push_str(part["data"].as_str().unwrap());
-            sha = part["sha256"].clone();
-            if part["nextOffset"].is_null() {
-                break;
-            }
-            offset = part["nextOffset"].as_u64().unwrap();
-        }
-        let restored: Value = serde_json::from_str(&restored).unwrap();
-        assert_eq!(restored["id"], event_id);
+        let restored = f
+            .event_content(&client, &url, text(&token, "value"), event_id)
+            .await;
         assert_eq!(restored["payload"]["item"]["text"], approach);
         let response = client
             .post(&url)

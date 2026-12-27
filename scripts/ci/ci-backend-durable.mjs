@@ -375,7 +375,6 @@ export async function runDurableBackend({
     checkpointing = false
     clearTimeout(timer)
     await periodic
-    clearTimeout(timer)
     if (failed)
       return interrupted ? 130 : 125
     await publish({ ...snapshot('finished'), guardReturn }, { signal: controller.signal })

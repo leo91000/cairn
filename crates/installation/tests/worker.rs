@@ -1,4 +1,3 @@
-use crate::common::run_fixture::DbRunFixture;
 use common::AgentFixture;
 use common::ChatRunFixture;
 use common::StoreAgentFixture;
@@ -28,6 +27,7 @@ use cairn_installation::{
     nodes::LOCAL_NODE_ID,
     provider::Provider,
     run_status::RunStatus,
+    runs::RunChanges,
     service::Service,
     validation::text,
 };
@@ -269,6 +269,126 @@ impl Fixture {
             .unwrap();
     }
 
+    async fn seed_codex_models(&self, include_alias: bool) {
+        let mut models = vec![
+            json!({
+                "model": "gpt-6-sol",
+                "isDefault": true,
+                "supportedReasoningEfforts": [{ "reasoningEffort": "high" }],
+                "serviceTiers": [{ "id": "priority" }],
+            }),
+            json!({
+                "model": "gpt-6-luna",
+                "isDefault": false,
+                "supportedReasoningEfforts": [{ "reasoningEffort": "xhigh" }],
+                "serviceTiers": [{ "id": "priority" }],
+            }),
+        ];
+        if include_alias {
+            models.push(json!({
+                "model": "my-alias",
+                "isDefault": false,
+                "supportedReasoningEfforts": [{ "reasoningEffort": "high" }],
+                "serviceTiers": [{ "id": "priority" }],
+            }));
+        }
+
+        self.service
+            .store
+            .set(
+                "codex-models:",
+                json!({ "checkedAt": now(), "models": models }),
+                None,
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn seed_quota_failure(&self, run_id: &str, reset_cancellation: bool) {
+        let store = &self.service.store;
+        store
+            .change_run(
+                run_id,
+                RunChanges {
+                    status: Some(RunStatus::Failed),
+                    finished_at: Some(Some(now())),
+                    error: Some(Some("Usage limit has been reached".into())),
+                    cancel_requested_at: reset_cancellation.then_some(None),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        if reset_cancellation {
+            let failed = store.run(run_id).await.unwrap();
+            assert_eq!(failed["status"], RunStatus::Failed);
+            assert_eq!(failed["cancelRequestedAt"], Value::Null);
+            assert!(failed["error"].as_str().unwrap().contains("Usage limit"));
+        }
+    }
+
+    async fn seed_quota_switch(&self, run_id: &str) {
+        self.seed_quota_failure(run_id, true).await;
+
+        let s = &self.service;
+        let mut alternative = serde_json::to_value(
+            s.accounts
+                .create(s, Provider::Claude, "Switch target")
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let alternative_id = text(&alternative, "id").to_owned();
+        alternative["state"] = "ready".into();
+        s.store.save_account_fixture(alternative).await.unwrap();
+        let claude_home = accounts::claude::account_home(&s.config, &alternative_id);
+        std::fs::create_dir_all(&claude_home).unwrap();
+        std::fs::write(
+            claude_home.join(".credentials.json"),
+            json!({
+                "claudeAiOauth": {
+                    "accessToken": "fixture-access",
+                    "expiresAt": now() + 3_600_000,
+                    "scopes": ["user:inference"],
+                },
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    async fn engine_switch(
+        &self,
+        chat_id: &str,
+    ) -> cairn_installation::chats::engine_switch::EngineSwitch {
+        let chat_id = chat_id.to_owned();
+        self.service
+            .store
+            .read(move |db| db.engine_switch(&chat_id))
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    async fn set_retry(&self, run_id: &str, retry: &Value) {
+        let retry = serde_json::from_value(retry.clone()).unwrap();
+        self.service
+            .store
+            .change_run(run_id, RunChanges::retry(Some(retry)))
+            .await
+            .unwrap();
+    }
+
+    async fn events(&self, id: &str, limit: i64) -> Vec<Value> {
+        let id = id.to_owned();
+        self.service
+            .store
+            .read(move |db| db.events_fixture(&id, 0, limit))
+            .await
+            .unwrap()
+    }
+
     async fn new() -> Self {
         Self::with_concurrency(2).await
     }
@@ -378,7 +498,6 @@ impl Fixture {
         }
     }
 
-    /// Waits until the run `id` satisfies `condition`.
     async fn until(&self, id: &str, condition: impl Fn(&Value) -> bool) -> Value {
         eventually(
             Duration::from_secs(60),
@@ -409,7 +528,6 @@ impl Fixture {
         .await
     }
 
-    /// Returns the active execution count reported by the live worker process.
     async fn worker_active_runs(&self) -> Option<u64> {
         let response = self
             .service
@@ -422,7 +540,6 @@ impl Fixture {
         health["activeRuns"].as_u64()
     }
 
-    /// Waits for the live worker to remove every execution from its active set.
     async fn until_worker_quiescent(&self) -> u64 {
         eventually(
             WORKER_FIXTURE_TIMEOUT,
@@ -441,7 +558,6 @@ impl Fixture {
         .await
     }
 
-    /// Creates a chat and sends it `message`.
     async fn start_chat(&self, message: Value) -> String {
         let chat = self.service.chat_create(json!({})).await.unwrap();
         let chat_id = text(&chat, "id").to_owned();
@@ -449,7 +565,6 @@ impl Fixture {
         chat_id
     }
 
-    /// Waits until the chat has a run and returns its id.
     async fn chat_run(&self, chat_id: &str) -> String {
         eventually(
             WORKER_FIXTURE_TIMEOUT,
@@ -463,7 +578,6 @@ impl Fixture {
         .await
     }
 
-    /// Waits until `condition` holds for the chat's details.
     async fn until_chat(&self, chat_id: &str, condition: impl AsyncFn(&Value) -> bool) {
         eventually(
             Duration::from_secs(10),
@@ -474,6 +588,32 @@ impl Fixture {
             },
         )
         .await;
+    }
+
+    async fn until_first_message_delivered(&self, chat_id: &str) {
+        self.until_chat(chat_id, async |detail| {
+            detail["messages"][0]["status"] == "delivered"
+        })
+        .await;
+    }
+
+    async fn stop_chat(&self, client: &reqwest::Client, chat_id: &str, token: &str) {
+        client
+            .post(format!("{}/api/chats/{chat_id}/stop", self.url))
+            .header("x-test-relay-token", token)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+    }
+
+    async fn until_resumable_cancelled(&self, run_id: &str) -> Value {
+        self.until(run_id, |run| {
+            run["status"] == RunStatus::Cancelled && run["resumeAvailable"] == true
+        })
+        .await
     }
 
     fn run_directory(&self, run: &str) -> PathBuf {
@@ -580,6 +720,18 @@ fn fixture_log_packet(output: impl AsRef<[u8]>) -> Value {
         "offset": 1,
         "event": { "type": "output", "stderr": false, "data": STANDARD.encode(output) },
     })
+}
+
+fn fixture_log_offset(request: &Request) -> u64 {
+    request
+        .uri()
+        .query()
+        .and_then(|query| {
+            query
+                .split('&')
+                .find_map(|field| field.strip_prefix("offset="))
+        })
+        .map_or(0, |offset| offset.parse::<u64>().unwrap())
 }
 
 fn fixture_log_response(body: Body) -> Response {
@@ -696,19 +848,26 @@ async fn serve_controller(State(state): State<Arc<Controller>>, request: Request
         };
         return Json(event).into_response();
     }
-    if (path.ends_with("/logs") || path.ends_with("/wait"))
-        && !state
-            .plans
-            .lock()
-            .await
-            .iter()
-            .any(|plan| plan["id"] == attempt)
-    {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-    if path.ends_with("/logs") {
+    if path.ends_with("/logs") || path.ends_with("/wait") {
         let plans = state.plans.lock().await;
-        let plan = plans.iter().find(|plan| plan["id"] == attempt).unwrap();
+        let Some((index, plan)) = plans
+            .iter()
+            .enumerate()
+            .find(|(_, plan)| plan["id"] == attempt)
+        else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        let interrupted = index < state.failures;
+
+        if path.ends_with("/wait") {
+            drop(plans);
+            while state.hold.load(std::sync::atomic::Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+            let code = if interrupted { 143 } else { 0 };
+            return Json(json!({ "StatusCode": code })).into_response();
+        }
+
         // OpenCode validates saved session IDs when resuming; keep the Codex fixture value intact.
         let provider = if plan.get("chat").is_some_and(|chat| !chat.is_null()) {
             cairn_installation::microvm::plan::Plan::new(plan.clone())
@@ -737,19 +896,11 @@ async fn serve_controller(State(state): State<Arc<Controller>>, request: Request
             output.push_str(&format!("{delivered}\n"));
         }
         drop(plans);
-        if state.attempt_index(attempt).await >= state.failures {
+        if !interrupted {
             output.push_str("{\"type\":\"item.completed\",\"item\":{\"id\":\"reply\",\"type\":\"agent_message\",\"text\":\"resumed VM\"}}\n{\"type\":\"turn.completed\",\"usage\":{}}\n");
         }
         let frame = fixture_log_packet(output);
-        let offset = request
-            .uri()
-            .query()
-            .and_then(|query| {
-                query
-                    .split('&')
-                    .find_map(|field| field.strip_prefix("offset="))
-            })
-            .map_or(0, |offset| offset.parse::<u64>().unwrap());
+        let offset = fixture_log_offset(&request);
         // A held attempt must leave the cursor stream open until it closes.
         let stream = futures_util::stream::unfold(
             ((offset == 0).then_some(frame), state, false),
@@ -770,17 +921,6 @@ async fn serve_controller(State(state): State<Arc<Controller>>, request: Request
             },
         );
         return fixture_log_response(Body::from_stream(stream));
-    }
-    if path.ends_with("/wait") {
-        while state.hold.load(std::sync::atomic::Ordering::Relaxed) {
-            tokio::time::sleep(Duration::from_millis(30)).await;
-        }
-        let code = if state.attempt_index(attempt).await < state.failures {
-            143
-        } else {
-            0
-        };
-        return Json(json!({ "StatusCode": code })).into_response();
     }
     if request.method() != "POST" {
         return StatusCode::NOT_FOUND.into_response();
@@ -974,6 +1114,22 @@ async fn await_opencode_resume_setup(
     plan_received: &std::sync::atomic::AtomicBool,
     log_request_seen: &std::sync::atomic::AtomicBool,
 ) -> Value {
+    let report_wait = async |wait: &'static str, timed_out: bool| {
+        if timed_out {
+            report_opencode_resume_wait_state(
+                fixture,
+                run_id,
+                test,
+                wait,
+                plan_received,
+                log_request_seen,
+            )
+            .await;
+        }
+        let result = if timed_out { "timeout" } else { "success" };
+        eprintln!("CAIRN_RESUME_TEST_PHASE test={test} phase={wait}_after result={result}");
+    };
+
     eprintln!("CAIRN_RESUME_TEST_PHASE test={test} phase=initial_run_wait_before");
     let running = tokio::time::timeout(Duration::from_secs(60), async {
         loop {
@@ -985,24 +1141,7 @@ async fn await_opencode_resume_setup(
         }
     })
     .await;
-    if running.is_err() {
-        report_opencode_resume_wait_state(
-            fixture,
-            run_id,
-            test,
-            "initial_run_wait",
-            plan_received,
-            log_request_seen,
-        )
-        .await;
-        eprintln!(
-            "CAIRN_RESUME_TEST_PHASE test={test} phase=initial_run_wait_after result=timeout"
-        );
-    } else {
-        eprintln!(
-            "CAIRN_RESUME_TEST_PHASE test={test} phase=initial_run_wait_after result=success"
-        );
-    }
+    report_wait("initial_run_wait", running.is_err()).await;
     let running = running.expect("the awaited condition never held");
 
     eprintln!("CAIRN_RESUME_TEST_PHASE test={test} phase=controller_plan_wait_before");
@@ -1015,24 +1154,7 @@ async fn await_opencode_resume_setup(
         }
     })
     .await;
-    if plan_wait.is_err() {
-        report_opencode_resume_wait_state(
-            fixture,
-            run_id,
-            test,
-            "controller_plan_wait",
-            plan_received,
-            log_request_seen,
-        )
-        .await;
-        eprintln!(
-            "CAIRN_RESUME_TEST_PHASE test={test} phase=controller_plan_wait_after result=timeout"
-        );
-    } else {
-        eprintln!(
-            "CAIRN_RESUME_TEST_PHASE test={test} phase=controller_plan_wait_after result=success"
-        );
-    }
+    report_wait("controller_plan_wait", plan_wait.is_err()).await;
     plan_wait.expect("the awaited condition never held");
 
     running

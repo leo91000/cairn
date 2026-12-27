@@ -68,6 +68,7 @@ const credentials = ref('')
 const project = ref('')
 const location = ref('')
 const credentialsError = ref('')
+let pendingFile: File | undefined
 const detectedProject = computed(() => credentialsProject(credentials.value))
 const keyReady = computed(() => usesCredentials.value ? !!credentials.value.trim() : !!apiKey.value.trim())
 const code = ref('')
@@ -98,6 +99,7 @@ const title = computed(() => {
 // The vendor whose page signs in and shows the authorization code to paste.
 const codeVendor = computed(() => flow.value?.provider === 'antigravity' ? { page: 'Google', name: 'Google' } : { page: 'Anthropic', name: 'Claude' })
 watch(chosen, async (value, _previous, onCleanup) => {
+  pendingFile = undefined
   apiKey.value = ''
   providerError.value = ''
   keyProviders.value = []
@@ -130,6 +132,7 @@ watch(chosen, async (value, _previous, onCleanup) => {
   }
 }, { immediate: true })
 watch(modelProvider, () => {
+  pendingFile = undefined
   apiKey.value = ''
   credentials.value = ''
   project.value = ''
@@ -147,16 +150,35 @@ watch([() => flow.value?.code, () => flow.value?.state], () => {
   submitted.value = false
 })
 
-function retry(accountId: string) {
-  void props.accounts.reconnect(accountId)
+function editCredentials() {
+  pendingFile = undefined
+  credentialsError.value = ''
 }
 
 async function readCredentials(event: Event) {
-  const file = (event.target as HTMLInputElement).files?.[0]
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
   if (!file)
     return
-  credentials.value = await file.text()
+
+  pendingFile = file
+  credentials.value = ''
   credentialsError.value = ''
+  try {
+    const text = await file.text()
+    if (pendingFile === file)
+      credentials.value = text
+  }
+  catch {
+    if (pendingFile === file) {
+      input.value = ''
+      credentialsError.value = 'Could not read the file. Choose it again or paste the credentials JSON.'
+    }
+  }
+  finally {
+    if (pendingFile === file)
+      pendingFile = undefined
+  }
 }
 
 async function add() {
@@ -318,7 +340,7 @@ async function close() {
               class="font-mono text-xs"
               placeholder="Paste a service-account or authorized-user JSON file"
               :disabled="busy || loadingProviders"
-              @input="credentialsError = ''"
+              @input="editCredentials"
             />
           </label>
           <label class="gap-1.5 text-sm text-ink">
@@ -419,7 +441,7 @@ async function close() {
           {{ flow.error || 'Sign-in did not finish.' }}
         </p>
         <div class="flex flex-wrap gap-2">
-          <UiButton variant="primary" :disabled="busy" @click="retry(flow.accountId)">
+          <UiButton variant="primary" :disabled="busy" @click="accounts.reconnect(flow.accountId)">
             Try again
           </UiButton>
           <UiButton :disabled="busy" @click="close">

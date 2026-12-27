@@ -34,7 +34,10 @@ pub struct DelegateTaskInput {
     #[ts(optional)]
     pub provider: Option<AgentProvider>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(length(max = 120), pattern(r"^[\w./:\[\]-]*$"))]
+    #[schemars(
+        length(max = 120),
+        pattern(r"^(?:[\w./:\[\]-]*|[\w-]+/[\w./:\[\]@+-]+)$")
+    )]
     #[ts(optional)]
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -100,19 +103,14 @@ impl DelegateTaskInput {
                 "Provide a self-contained task and a title of at most 90 characters.".into(),
             );
         }
+        let allow_opencode = matches!(self.provider, None | Some(AgentProvider::Opencode));
         if self.model.as_ref().is_some_and(|model| {
-            model.chars().count() > 120
-                || !model
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || "_./:[]-".contains(c))
-        }) || self.reasoning.as_ref().is_some_and(|reasoning| {
-            !reasoning.is_empty()
-                && (reasoning.chars().count() > 40
-                    || !reasoning.starts_with(|c: char| c.is_ascii_lowercase())
-                    || !reasoning
-                        .chars()
-                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "_-".contains(c)))
-        }) {
+            model.chars().count() > 120 || !valid_model_id(model, allow_opencode)
+        }) || self
+            .reasoning
+            .as_ref()
+            .is_some_and(|reasoning| !valid_effort_or_speed(reasoning))
+        {
             return Err("Invalid model or reasoning choice.".into());
         }
         if let Some(workspace) = &self.workspace

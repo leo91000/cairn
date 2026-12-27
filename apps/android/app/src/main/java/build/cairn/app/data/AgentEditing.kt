@@ -162,21 +162,26 @@ fun agentChanges(original: Agent, draft: AgentDraft): List<AgentSection> {
 fun changesLabel(count: Int) =
     if (count == 1) "1 modification non enregistrée" else "$count modifications non enregistrées"
 
+private fun String.exceedsCodePoints(limit: Int) =
+    length > limit && codePointCount(0, length) > limit
+
 /** Problems that prevent saving, shown in their section. */
 fun agentErrors(draft: AgentDraft): Map<AgentSection, String> = buildMap {
     val agent = draft.agent
+    val name = agent.name.trim { RUST_WHITESPACE.matches(it.toString()) }
     val identity =
         when {
-            agent.name.isBlank() -> "Donnez un nom à cet agent."
-            agent.name.length > 100 -> "Le nom doit faire 100 caractères au maximum."
-            agent.description.length > 500 -> "La description doit faire 500 caractères au maximum."
-            agent.instructions.length > 20000 ->
+            name.isEmpty() -> "Donnez un nom à cet agent."
+            name.exceedsCodePoints(100) -> "Le nom doit faire 100 caractères au maximum."
+            agent.description.exceedsCodePoints(500) ->
+                "La description doit faire 500 caractères au maximum."
+            agent.instructions.exceedsCodePoints(20000) ->
                 "Les instructions doivent faire 20 000 caractères au maximum."
             else -> null
         }
     identity?.let { put(AgentSection.Identity, it) }
     if (
-        agent.model.length > 100 ||
+        agent.model.exceedsCodePoints(100) ||
             agent.reasoning.length > 40 ||
             !Regex("(?:[a-z][a-z0-9_-]*)?").matches(agent.reasoning) ||
             agent.speed.length > 40 ||
@@ -319,9 +324,14 @@ fun AccessPolicy.runsOn(node: String) = nodes == null || node in nodes
 fun Agent.effectiveExclusive(nodes: List<ExecutionNode>): List<ExecutionNode> =
     nodeChoices(nodes).filter { it.id in exclusiveNodes && access.runsOn(it.id) }
 
+/** Each machine list is bounded separately in the generated Agent and AccessPolicy models. */
+internal const val MAX_AGENT_NODES = 100
+
 /** Allows or stops running on one node. Stopping also drops the exclusive grant there. */
 fun Agent.withNodeRun(node: String, run: Boolean): Agent {
     val current = access.nodes ?: return this
+    if (run && current.size >= MAX_AGENT_NODES) return this
+
     return copy(
         access = access.copy(nodes = if (run) (current + node).distinct() else current - node),
         exclusiveNodes = if (run) exclusiveNodes else exclusiveNodes - node,
@@ -334,36 +344,40 @@ fun Agent.withAllNodes(all: Boolean, nodes: List<ExecutionNode>): Agent {
     return copy(access = updated, nodePriorities = nodePriorities.filter { updated.runsOn(it) })
 }
 
+internal fun List<ExecutionNode>.explicitNodeIds(agentId: String): List<String> = mapNotNull {
+    if (it.nativeModeRequest?.mode == "administrator" && agentId !in it.nativeReviewedAgents) null
+    else it.id
+}
+
 /**
  * "All nodes, including future": turning it off keeps every machine known today, so nothing is
- * removed except future machines. Without the machine list (it failed to load), nothing changes:
- * restricting then would keep the current runner only.
+ * removed except future machines. Leave access unchanged if the list is unavailable or too large to
+ * represent without dropping machines.
  */
 fun AccessPolicy.withAllNodes(
     all: Boolean,
     nodes: List<ExecutionNode>,
     agentId: String = "",
-): AccessPolicy =
-    when {
-        all -> copy(nodes = null)
-        this.nodes != null -> this
-        nodes.isEmpty() -> this
-        else ->
-            copy(
-                nodes =
-                    agentNodeChoices(nodes, backend)
-                        .filter {
-                            it.nativeModeRequest?.mode != "administrator" ||
-                                agentId in it.nativeReviewedAgents
-                        }
-                        .map { it.id }
-            )
-    }
+): AccessPolicy {
+    if (all) return copy(nodes = null)
+    if (this.nodes != null || nodes.isEmpty()) return this
 
-fun Agent.withExclusive(node: String, granted: Boolean): Agent =
-    copy(
+    val selected = agentNodeChoices(nodes, backend).explicitNodeIds(agentId)
+    return if (selected.size > MAX_AGENT_NODES) this else copy(nodes = selected)
+}
+
+fun Agent.withExclusive(node: String, granted: Boolean): Agent {
+    if (granted && exclusiveNodes.size >= MAX_AGENT_NODES) return this
+
+    return copy(
         exclusiveNodes = if (granted) (exclusiveNodes + node).distinct() else exclusiveNodes - node
     )
+}
+
+internal fun Agent.withNodePriority(node: String): Agent {
+    if (nodePriorities.size >= MAX_AGENT_NODES || node in nodePriorities) return this
+    return copy(nodePriorities = nodePriorities + node)
+}
 
 /** Choosing projects starts with none selected, as on the web. */
 fun AccessPolicy.withAllProjects(all: Boolean): AccessPolicy =

@@ -67,6 +67,13 @@ abstract class BackgroundWaitCases {
             compose.onNodeWithText("Switch refused. Review the accounts.").assertExists()
         }
 
+    private fun awaitCodexAlternative(timeoutMillis: Long) {
+        compose.waitUntil(timeoutMillis) {
+            compose.onAllNodesWithText("Continuer avec Codex").fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithText("Continuer avec Codex").performScrollTo().assertIsDisplayed()
+    }
+
     @Test
     fun quotaAlternativesRefreshWhenCodexBecomesAvailable() =
         conversation(
@@ -75,13 +82,7 @@ abstract class BackgroundWaitCases {
             codingAgentChoices = true,
             initialAlternatives = "unavailable",
         ) { _, _ ->
-            compose.waitUntil(15000) {
-                compose
-                    .onAllNodesWithText("Continuer avec Codex")
-                    .fetchSemanticsNodes()
-                    .isNotEmpty()
-            }
-            compose.onNodeWithText("Continuer avec Codex").performScrollTo().assertIsDisplayed()
+            awaitCodexAlternative(15000)
         }
 
     @Test
@@ -92,26 +93,14 @@ abstract class BackgroundWaitCases {
             codingAgentChoices = true,
             initialAlternatives = "error",
         ) { _, _ ->
-            compose.waitUntil(15000) {
-                compose
-                    .onAllNodesWithText("Continuer avec Codex")
-                    .fetchSemanticsNodes()
-                    .isNotEmpty()
-            }
-            compose.onNodeWithText("Continuer avec Codex").performScrollTo().assertIsDisplayed()
+            awaitCodexAlternative(15000)
             compose.onNodeWithText("Alternatives temporarily unavailable.").assertDoesNotExist()
         }
 
     @Test
     fun quotaOffersOneClickCodingAgentSwitchForTheCurrentTurn() =
         conversation("running", quota = true, codingAgentChoices = true) { server, _ ->
-            compose.waitUntil(5000) {
-                compose
-                    .onAllNodesWithText("Continuer avec Codex")
-                    .fetchSemanticsNodes()
-                    .isNotEmpty()
-            }
-            compose.onNodeWithText("Continuer avec Codex").performScrollTo().assertIsDisplayed()
+            awaitCodexAlternative(5000)
             capture("quota-switch-android")
             clickQuotaAction("Continuer avec Codex")
             val request = generateSequence {
@@ -223,18 +212,32 @@ abstract class BackgroundWaitCases {
         }
 
     @Test
-    fun aMemberWithoutAccessSeesWhyTheConversationStoppedWithoutItsActions() =
-        conversation("failed", quota = true, readOnly = true) { _, _ ->
+    fun aMemberWithoutAccessSeesWhyTheConversationStoppedWithoutItsActions() {
+        val usableAgents = AtomicReference(listOf(MAIN_AGENT_ID))
+        val guidance = "Demandez au propriétaire de l’installation de vérifier les comptes."
+        conversation("failed", quota = true, usableAgents = { usableAgents.get() }) { _, vm ->
+            // Establish the member's guidance before checking that read-only hides it.
+            compose.waitUntil(10000) {
+                !vm.state.value.busy &&
+                    vm.state.value.usableAgents == listOf(MAIN_AGENT_ID) &&
+                    compose.onAllNodesWithText(guidance).fetchSemanticsNodes().isNotEmpty()
+            }
+            usableAgents.set(emptyList())
+            compose.runOnIdle { vm.perform { refreshUsableAgents() } }
+            compose.waitUntil(10000) {
+                compose
+                    .onAllNodesWithTag("conversation-read-only")
+                    .fetchSemanticsNodes()
+                    .isNotEmpty()
+            }
             compose.onNodeWithTag("chat-quota").assertIsDisplayed()
             compose.onNodeWithText("Limite de dépense Claude Code atteinte").assertExists()
             compose.onNodeWithText("Reprendre la conversation").assertDoesNotExist()
-            compose
-                .onNodeWithText(
-                    "Demandez au propriétaire de l’installation de vérifier les comptes."
-                )
-                .assertDoesNotExist()
+            compose.onNodeWithText("Gérer les comptes").assertDoesNotExist()
+            compose.onNodeWithText(guidance).assertDoesNotExist()
             compose.onNodeWithText("L’agent a rencontré une erreur").assertDoesNotExist()
         }
+    }
 
     @Test
     fun losingAgentAccessClosesAnOpenQuestionWithoutAnsweringOrWithdrawingIt() {
@@ -245,10 +248,11 @@ abstract class BackgroundWaitCases {
                 "6cc6efab-10af-54c7-a91b-dcff664166a1",
                 fields =
                     listOf(
-                        fieldFixture(
-                            "scope",
-                            "Quelle portée ?",
-                            options = listOf(optionFixture("Un seul module", id = "module")),
+                        QuestionField(
+                            id = "scope",
+                            title = "Quelle portée ?",
+                            options =
+                                listOf(QuestionOption(label = "Un seul module", id = "module")),
                         )
                     ),
             )
@@ -377,21 +381,7 @@ abstract class BackgroundWaitCases {
             compose.onNodeWithText("Terminé").performClick()
             clickQuotaAction("Reprendre la conversation")
 
-            val request = generateSequence {
-                server.takeRequest(5, TimeUnit.SECONDS)
-            }
-                .first {
-                    it.method == "POST" &&
-                        it.path?.endsWith("/chats/6cc6efab-10af-54c7-a91b-dcff664166a1/resume") ==
-                            true
-                }
-            val body = Json.parseToJsonElement(request.body.readUtf8()).jsonObject
-            org.junit.Assert.assertEquals(
-                "6cc6efab-10af-54c7-a91b-dcff664166a1",
-                body["chatId"]!!.jsonPrimitive.content,
-            )
-            assertFalse("runId" in body)
-            org.junit.Assert.assertEquals("quota-turn", body["turnId"]!!.jsonPrimitive.content)
+            val body = resumeBody(server)
             org.junit.Assert.assertEquals(
                 "gpt-6-luna",
                 body["selection"]!!.jsonObject["model"]!!.jsonPrimitive.content,
@@ -418,21 +408,7 @@ abstract class BackgroundWaitCases {
             compose.onNodeWithText("Terminé").performClick()
             clickQuotaAction("Reprendre la conversation")
 
-            val request = generateSequence {
-                server.takeRequest(5, TimeUnit.SECONDS)
-            }
-                .first {
-                    it.method == "POST" &&
-                        it.path?.endsWith("/chats/6cc6efab-10af-54c7-a91b-dcff664166a1/resume") ==
-                            true
-                }
-            val body = Json.parseToJsonElement(request.body.readUtf8()).jsonObject
-            org.junit.Assert.assertEquals(
-                "6cc6efab-10af-54c7-a91b-dcff664166a1",
-                body["chatId"]!!.jsonPrimitive.content,
-            )
-            assertFalse("runId" in body)
-            org.junit.Assert.assertEquals("quota-turn", body["turnId"]!!.jsonPrimitive.content)
+            val body = resumeBody(server)
             org.junit.Assert.assertEquals(
                 "opencode/ling-3.1-flash-free",
                 body["selection"]!!.jsonObject["model"]!!.jsonPrimitive.content,
@@ -466,21 +442,7 @@ abstract class BackgroundWaitCases {
             compose.onNodeWithText("Terminé").performClick()
             clickQuotaAction("Reprendre la conversation")
 
-            val request = generateSequence {
-                server.takeRequest(5, TimeUnit.SECONDS)
-            }
-                .first {
-                    it.method == "POST" &&
-                        it.path?.endsWith("/chats/6cc6efab-10af-54c7-a91b-dcff664166a1/resume") ==
-                            true
-                }
-            val body = Json.parseToJsonElement(request.body.readUtf8()).jsonObject
-            org.junit.Assert.assertEquals(
-                "6cc6efab-10af-54c7-a91b-dcff664166a1",
-                body["chatId"]!!.jsonPrimitive.content,
-            )
-            assertFalse("runId" in body)
-            org.junit.Assert.assertEquals("quota-turn", body["turnId"]!!.jsonPrimitive.content)
+            val body = resumeBody(server)
             org.junit.Assert.assertEquals(
                 "auto/sonnet",
                 body["selection"]!!.jsonObject["model"]!!.jsonPrimitive.content,
@@ -491,32 +453,10 @@ abstract class BackgroundWaitCases {
     fun savedCodexQuotaResumeKeepsEmptyInheritedEffortWithoutPickerChanges() =
         conversation("failed", quota = true, resumeInheritedEffort = true) { server, _ ->
             compose.onNodeWithTag("chat-quota").assertIsDisplayed()
-            compose.waitUntil(10000) {
-                compose
-                    .onAllNodes(
-                        hasTestTag("model-picker") and
-                            hasContentDescription("GPT-6 Sol · effort moyen", substring = true)
-                    )
-                    .fetchSemanticsNodes()
-                    .isNotEmpty()
-            }
+            awaitResumeEffort("moyen")
             clickQuotaAction("Reprendre la conversation")
 
-            val request = generateSequence {
-                server.takeRequest(5, TimeUnit.SECONDS)
-            }
-                .first {
-                    it.method == "POST" &&
-                        it.path?.endsWith("/chats/6cc6efab-10af-54c7-a91b-dcff664166a1/resume") ==
-                            true
-                }
-            val body = Json.parseToJsonElement(request.body.readUtf8()).jsonObject
-            org.junit.Assert.assertEquals(
-                "6cc6efab-10af-54c7-a91b-dcff664166a1",
-                body["chatId"]!!.jsonPrimitive.content,
-            )
-            assertFalse("runId" in body)
-            org.junit.Assert.assertEquals("quota-turn", body["turnId"]!!.jsonPrimitive.content)
+            val body = resumeBody(server)
             org.junit.Assert.assertFalse(body.containsKey("selection"))
         }
 
@@ -529,15 +469,7 @@ abstract class BackgroundWaitCases {
             resumeInheritedSpeed = true,
         ) { server, _ ->
             compose.onNodeWithTag("chat-quota").assertIsDisplayed()
-            compose.waitUntil(10000) {
-                compose
-                    .onAllNodes(
-                        hasTestTag("model-picker") and
-                            hasContentDescription("GPT-6 Sol · effort moyen", substring = true)
-                    )
-                    .fetchSemanticsNodes()
-                    .isNotEmpty()
-            }
+            awaitResumeEffort("moyen")
             openResumeModelPicker()
             compose.onNodeWithTag("reasoning-slider").assert(hasStateDescription("Moyen"))
             compose
@@ -547,21 +479,7 @@ abstract class BackgroundWaitCases {
             compose.onNodeWithText("Terminé").performClick()
             clickQuotaAction("Reprendre la conversation")
 
-            val request = generateSequence {
-                server.takeRequest(5, TimeUnit.SECONDS)
-            }
-                .first {
-                    it.method == "POST" &&
-                        it.path?.endsWith("/chats/6cc6efab-10af-54c7-a91b-dcff664166a1/resume") ==
-                            true
-                }
-            val body = Json.parseToJsonElement(request.body.readUtf8()).jsonObject
-            org.junit.Assert.assertEquals(
-                "6cc6efab-10af-54c7-a91b-dcff664166a1",
-                body["chatId"]!!.jsonPrimitive.content,
-            )
-            assertFalse("runId" in body)
-            org.junit.Assert.assertEquals("quota-turn", body["turnId"]!!.jsonPrimitive.content)
+            val body = resumeBody(server)
             val selection = body["selection"]!!.jsonObject
             org.junit.Assert.assertEquals("gpt-6-sol", selection["model"]!!.jsonPrimitive.content)
             org.junit.Assert.assertEquals("", selection["reasoning"]!!.jsonPrimitive.content)
@@ -575,15 +493,7 @@ abstract class BackgroundWaitCases {
     fun savedCodexQuotaResumeUsesExplicitSameModelDefaultEffort() =
         conversation("failed", quota = true, resumeSameModelDefault = true) { server, _ ->
             compose.onNodeWithTag("chat-quota").assertIsDisplayed()
-            compose.waitUntil(10000) {
-                compose
-                    .onAllNodes(
-                        hasTestTag("model-picker") and
-                            hasContentDescription("GPT-6 Sol · effort élevé", substring = true)
-                    )
-                    .fetchSemanticsNodes()
-                    .isNotEmpty()
-            }
+            awaitResumeEffort("élevé")
             openResumeModelPicker()
             compose.onNodeWithTag("reasoning-slider").performSemanticsAction(
                 SemanticsActions.SetProgress
@@ -598,21 +508,7 @@ abstract class BackgroundWaitCases {
             compose.onNodeWithText("Terminé").performClick()
             clickQuotaAction("Reprendre la conversation")
 
-            val request = generateSequence {
-                server.takeRequest(5, TimeUnit.SECONDS)
-            }
-                .first {
-                    it.method == "POST" &&
-                        it.path?.endsWith("/chats/6cc6efab-10af-54c7-a91b-dcff664166a1/resume") ==
-                            true
-                }
-            val body = Json.parseToJsonElement(request.body.readUtf8()).jsonObject
-            org.junit.Assert.assertEquals(
-                "6cc6efab-10af-54c7-a91b-dcff664166a1",
-                body["chatId"]!!.jsonPrimitive.content,
-            )
-            assertFalse("runId" in body)
-            org.junit.Assert.assertEquals("quota-turn", body["turnId"]!!.jsonPrimitive.content)
+            val body = resumeBody(server)
             val selection = body["selection"]!!.jsonObject
             org.junit.Assert.assertEquals("gpt-6-sol", selection["model"]!!.jsonPrimitive.content)
             org.junit.Assert.assertEquals("medium", selection["reasoning"]!!.jsonPrimitive.content)
@@ -623,15 +519,7 @@ abstract class BackgroundWaitCases {
     fun savedCodexQuotaResumeKeepsExplicitEffortOverModelDefault() =
         conversation("failed", quota = true, resumeExplicitEffort = true) { server, _ ->
             compose.onNodeWithTag("chat-quota").assertIsDisplayed()
-            compose.waitUntil(10000) {
-                compose
-                    .onAllNodes(
-                        hasTestTag("model-picker") and
-                            hasContentDescription("GPT-6 Sol · effort élevé", substring = true)
-                    )
-                    .fetchSemanticsNodes()
-                    .isNotEmpty()
-            }
+            awaitResumeEffort("élevé")
             openResumeModelPicker()
             compose.onNodeWithTag("reasoning-slider").performSemanticsAction(
                 SemanticsActions.SetProgress
@@ -642,21 +530,7 @@ abstract class BackgroundWaitCases {
             compose.onNodeWithText("Terminé").performClick()
             clickQuotaAction("Reprendre la conversation")
 
-            val request = generateSequence {
-                server.takeRequest(5, TimeUnit.SECONDS)
-            }
-                .first {
-                    it.method == "POST" &&
-                        it.path?.endsWith("/chats/6cc6efab-10af-54c7-a91b-dcff664166a1/resume") ==
-                            true
-                }
-            val body = Json.parseToJsonElement(request.body.readUtf8()).jsonObject
-            org.junit.Assert.assertEquals(
-                "6cc6efab-10af-54c7-a91b-dcff664166a1",
-                body["chatId"]!!.jsonPrimitive.content,
-            )
-            assertFalse("runId" in body)
-            org.junit.Assert.assertEquals("quota-turn", body["turnId"]!!.jsonPrimitive.content)
+            val body = resumeBody(server)
             org.junit.Assert.assertEquals(
                 "gpt-6-sol",
                 body["selection"]!!.jsonObject["model"]!!.jsonPrimitive.content,
@@ -671,15 +545,7 @@ abstract class BackgroundWaitCases {
     fun savedCodexQuotaResumeClearsDefaultIntentWhenReturningToConversationModel() =
         conversation("failed", quota = true, resumeResetIntent = true) { server, _ ->
             compose.onNodeWithTag("chat-quota").assertIsDisplayed()
-            compose.waitUntil(10000) {
-                compose
-                    .onAllNodes(
-                        hasTestTag("model-picker") and
-                            hasContentDescription("GPT-6 Sol · effort élevé", substring = true)
-                    )
-                    .fetchSemanticsNodes()
-                    .isNotEmpty()
-            }
+            awaitResumeEffort("élevé")
             openResumeModelPicker()
             compose.onNodeWithTag("reasoning-slider").performSemanticsAction(
                 SemanticsActions.SetProgress
@@ -694,21 +560,7 @@ abstract class BackgroundWaitCases {
             compose.onNodeWithText("Terminé").performClick()
             clickQuotaAction("Reprendre la conversation")
 
-            val request = generateSequence {
-                server.takeRequest(5, TimeUnit.SECONDS)
-            }
-                .first {
-                    it.method == "POST" &&
-                        it.path?.endsWith("/chats/6cc6efab-10af-54c7-a91b-dcff664166a1/resume") ==
-                            true
-                }
-            val body = Json.parseToJsonElement(request.body.readUtf8()).jsonObject
-            org.junit.Assert.assertEquals(
-                "6cc6efab-10af-54c7-a91b-dcff664166a1",
-                body["chatId"]!!.jsonPrimitive.content,
-            )
-            assertFalse("runId" in body)
-            org.junit.Assert.assertEquals("quota-turn", body["turnId"]!!.jsonPrimitive.content)
+            val body = resumeBody(server)
             org.junit.Assert.assertFalse(body.containsKey("selection"))
         }
 
@@ -718,21 +570,7 @@ abstract class BackgroundWaitCases {
             compose.onNodeWithTag("chat-quota").assertIsDisplayed()
             clickQuotaAction("Reprendre la conversation")
 
-            val request = generateSequence {
-                server.takeRequest(5, TimeUnit.SECONDS)
-            }
-                .first {
-                    it.method == "POST" &&
-                        it.path?.endsWith("/chats/6cc6efab-10af-54c7-a91b-dcff664166a1/resume") ==
-                            true
-                }
-            val body = Json.parseToJsonElement(request.body.readUtf8()).jsonObject
-            org.junit.Assert.assertEquals(
-                "6cc6efab-10af-54c7-a91b-dcff664166a1",
-                body["chatId"]!!.jsonPrimitive.content,
-            )
-            assertFalse("runId" in body)
-            org.junit.Assert.assertEquals("quota-turn", body["turnId"]!!.jsonPrimitive.content)
+            val body = resumeBody(server)
             org.junit.Assert.assertFalse(body.containsKey("selection"))
         }
 
@@ -742,17 +580,7 @@ abstract class BackgroundWaitCases {
             compose.onNodeWithTag("chat-quota").assertIsDisplayed()
             clickQuotaAction("Reprendre la conversation")
 
-            val request = generateSequence {
-                server.takeRequest(5, TimeUnit.SECONDS)
-            }
-                .first {
-                    it.method == "POST" &&
-                        it.path?.endsWith("/chats/6cc6efab-10af-54c7-a91b-dcff664166a1/resume") ==
-                            true
-                }
-            val body = Json.parseToJsonElement(request.body.readUtf8()).jsonObject
-            assertFalse("runId" in body)
-            org.junit.Assert.assertEquals("quota-turn", body["turnId"]!!.jsonPrimitive.content)
+            val body = resumeBody(server)
             org.junit.Assert.assertFalse(body.containsKey("selection"))
         }
 
@@ -768,15 +596,7 @@ abstract class BackgroundWaitCases {
             compose.onNodeWithText("Terminé").performClick()
             clickQuotaAction("Reprendre la conversation")
 
-            val request = generateSequence {
-                server.takeRequest(5, TimeUnit.SECONDS)
-            }
-                .first {
-                    it.method == "POST" &&
-                        it.path?.endsWith("/chats/6cc6efab-10af-54c7-a91b-dcff664166a1/resume") ==
-                            true
-                }
-            val body = Json.parseToJsonElement(request.body.readUtf8()).jsonObject
+            val body = resumeBody(server)
             val selection = body["selection"]!!.jsonObject
             org.junit.Assert.assertEquals("", selection["model"]!!.jsonPrimitive.content)
             org.junit.Assert.assertEquals(true, selection["preserveModel"]!!.jsonPrimitive.boolean)
@@ -799,21 +619,34 @@ abstract class BackgroundWaitCases {
             compose.onNodeWithText("Terminé").performClick()
             clickQuotaAction("Reprendre la conversation")
 
-            val request = generateSequence {
-                server.takeRequest(5, TimeUnit.SECONDS)
-            }
-                .first {
-                    it.method == "POST" &&
-                        it.path?.endsWith("/chats/6cc6efab-10af-54c7-a91b-dcff664166a1/resume") ==
-                            true
-                }
-            val body = Json.parseToJsonElement(request.body.readUtf8()).jsonObject
+            val body = resumeBody(server)
             val selection = body["selection"]!!.jsonObject
             org.junit.Assert.assertEquals("", selection["model"]!!.jsonPrimitive.content)
             org.junit.Assert.assertEquals(true, selection["preserveModel"]!!.jsonPrimitive.boolean)
             org.junit.Assert.assertEquals("high", selection["reasoning"]!!.jsonPrimitive.content)
             org.junit.Assert.assertEquals("standard", selection["speed"]!!.jsonPrimitive.content)
         }
+
+    private fun resumeBody(server: MockWebServer): JsonObject {
+        val request = generateSequence {
+            server.takeRequest(5, TimeUnit.SECONDS)
+        }
+            .first {
+                it.method == "POST" && it.path?.endsWith("/chats/$SAVED_CHAT_ID/resume") == true
+            }
+        val body = Json.parseToJsonElement(request.body.readUtf8()).jsonObject
+        assertEquals(SAVED_CHAT_ID, body["chatId"]!!.jsonPrimitive.content)
+        assertFalse("runId" in body)
+        assertEquals("quota-turn", body["turnId"]!!.jsonPrimitive.content)
+        return body
+    }
+
+    private fun awaitResumeEffort(effort: String) {
+        val picker =
+            hasTestTag("model-picker") and
+                hasContentDescription("GPT-6 Sol · effort $effort", substring = true)
+        compose.waitUntil(10000) { compose.onAllNodes(picker).fetchSemanticsNodes().isNotEmpty() }
+    }
 
     private fun clickQuotaAction(label: String) {
         // The quota card can render while installation startup still disables its actions.
@@ -889,6 +722,16 @@ abstract class BackgroundWaitCases {
             compose.onAllNodesWithTag("agent-waiting").assertCountEquals(0)
             compose.onNodeWithContentDescription("Masquer l’erreur").performClick()
             compose.onNodeWithText(message).assertDoesNotExist()
+        }
+
+    @Test
+    fun headerAnnouncesImmediateGoalContinuation() =
+        conversation(
+            "succeeded",
+            wakeup = wakeupFixture("goal:1", "message", "Continue the goal", 1, 5, 5),
+        ) { _, _ ->
+            compose.onNode(hasStateDescription(GOAL_CONTINUES)).assertExists()
+            compose.onNode(hasStateDescription("Attente programmée")).assertDoesNotExist()
         }
 
     @Test
@@ -1376,7 +1219,6 @@ abstract class BackgroundWaitCases {
         sleeping: Boolean = false,
         conditional: Boolean = false,
         quota: Boolean = false,
-        resumeSelection: Boolean = false,
         resumeChangedModel: Boolean = false,
         resumeInheritedEffort: Boolean = false,
         resumeInheritedSpeed: Boolean = false,
@@ -1394,20 +1236,18 @@ abstract class BackgroundWaitCases {
         initialAlternatives: String? = null,
         rejectSwitch: Boolean = false,
         paused: Boolean = false,
-        // A member who cannot use the conversation's agent.
-        readOnly: Boolean = false,
         questions: List<ChatQuestion> = emptyList(),
         usableAgents: (() -> List<String>)? = null,
         reason: String = "Attendre la CI",
         history: ((ChatWakeup?, Long) -> List<ChatEvent>)? = null,
         recoveryPending: Boolean = false,
+        wakeup: ChatWakeup? = null,
         check: (MockWebServer, CairnViewModel) -> Unit,
     ) {
         MockWebServer().use { server ->
             val now = System.currentTimeMillis()
             val hasResumeSelection =
-                resumeSelection ||
-                    resumeChangedModel ||
+                resumeChangedModel ||
                     resumeInheritedEffort ||
                     resumeSameModelDefault ||
                     resumeExplicitEffort ||
@@ -1459,17 +1299,7 @@ abstract class BackgroundWaitCases {
                                             provider =
                                                 if (resumeRouteSelection) "opencode"
                                                 else if (
-                                                    quota &&
-                                                        !resumePrelaunch &&
-                                                        !resumeSelection &&
-                                                        !resumeChangedModel &&
-                                                        !resumeInheritedEffort &&
-                                                        !resumeSameModelDefault &&
-                                                        !resumeExplicitEffort &&
-                                                        !resumeResetIntent &&
-                                                        !resumeBlankModelNoChange &&
-                                                        !resumeBlankModelSpeedOnly &&
-                                                        !resumeBlankModelReasoning
+                                                    quota && !resumePrelaunch && !hasResumeSelection
                                                 )
                                                     "claude"
                                                 else "codex",
@@ -1488,17 +1318,15 @@ abstract class BackgroundWaitCases {
                                             reasoning =
                                                 when {
                                                     resumeRouteSelection -> "medium"
-                                                    resumeSelection -> "high"
-                                                    resumeChangedModel -> "high"
-                                                    resumeSameModelDefault ||
+                                                    resumeChangedModel ||
+                                                        resumeSameModelDefault ||
                                                         resumeExplicitEffort ||
                                                         resumeResetIntent -> "high"
                                                     else -> ""
                                                 },
                                             speed =
                                                 if (
-                                                    resumeSelection ||
-                                                        resumeChangedModel ||
+                                                    resumeChangedModel ||
                                                         resumeInheritedSpeed ||
                                                         resumeSameModelDefault ||
                                                         resumeExplicitEffort ||
@@ -1543,7 +1371,7 @@ abstract class BackgroundWaitCases {
                                         }
                                     else null,
                             )
-                        else null,
+                        else wakeup,
                 )
             val waiting =
                 ChatEvent(
@@ -1637,6 +1465,10 @@ abstract class BackgroundWaitCases {
                                         """{"turnId":"quota-turn","provider":"claude","choices":[{"provider":"codex","label":"$label"}]$progress}"""
                                 )
                         }
+                        if (quota && usableAgents != null && path.endsWith("/coding-agent"))
+                            return MockResponse()
+                                .setHeader("Content-Type", "application/json")
+                                .setBody("""{"provider":"claude","choices":[]}""")
                         if (hasResumeSelection && path.endsWith("/coding-agent"))
                             return MockResponse()
                                 .setHeader("Content-Type", "application/json")
@@ -1686,28 +1518,14 @@ abstract class BackgroundWaitCases {
                                     wireJson.encodeToString(
                                         build.cairn.contracts.ListAgentsOutput(
                                             listOf(
-                                                Agent(
-                                                    exclusiveNodes = emptyList(),
-                                                    plugins = emptyList(),
-                                                    revision = "",
-                                                    createdAt = 0,
-                                                    access =
-                                                        AccessPolicy(
-                                                            mcpTools =
-                                                                build.cairn.contracts.McpTools(
-                                                                    emptyMap()
-                                                                ),
-                                                            projects = null,
-                                                            skills = null,
-                                                            mcps = null,
-                                                        ),
-                                                    id = MAIN_AGENT_ID,
-                                                    name = "Agent principal",
-                                                    model =
-                                                        if (resumeChangedModel) "gpt-6-sol" else "",
-                                                    reasoning =
-                                                        if (resumeChangedModel) "high" else "",
-                                                )
+                                                mainAgentFixture("Agent principal")
+                                                    .copy(
+                                                        model =
+                                                            if (resumeChangedModel) "gpt-6-sol"
+                                                            else "",
+                                                        reasoning =
+                                                            if (resumeChangedModel) "high" else "",
+                                                    )
                                             )
                                         )
                                     )
@@ -1780,15 +1598,7 @@ abstract class BackgroundWaitCases {
                                                         model = "auto/sonnet",
                                                         displayName = "Sonnet",
                                                         isDefault = true,
-                                                        supportedReasoningEfforts =
-                                                            listOf(
-                                                                ReasoningOption(
-                                                                    reasoningEffort = "medium"
-                                                                ),
-                                                                ReasoningOption(
-                                                                    reasoningEffort = "high"
-                                                                ),
-                                                            ),
+                                                        supportedReasoningEfforts = openCodeEfforts,
                                                         routes =
                                                             listOf(
                                                                 ModelRoute(
@@ -1798,16 +1608,7 @@ abstract class BackgroundWaitCases {
                                                                     providerName = "OpenCode Zen",
                                                                     billing = "credits",
                                                                     supportedReasoningEfforts =
-                                                                        listOf(
-                                                                            ReasoningOption(
-                                                                                reasoningEffort =
-                                                                                    "medium"
-                                                                            ),
-                                                                            ReasoningOption(
-                                                                                reasoningEffort =
-                                                                                    "high"
-                                                                            ),
-                                                                        ),
+                                                                        openCodeEfforts,
                                                                 ),
                                                                 ModelRoute(
                                                                     model =
@@ -1816,16 +1617,7 @@ abstract class BackgroundWaitCases {
                                                                     providerName = "OpenCode Go",
                                                                     billing = "subscription",
                                                                     supportedReasoningEfforts =
-                                                                        listOf(
-                                                                            ReasoningOption(
-                                                                                reasoningEffort =
-                                                                                    "medium"
-                                                                            ),
-                                                                            ReasoningOption(
-                                                                                reasoningEffort =
-                                                                                    "high"
-                                                                            ),
-                                                                        ),
+                                                                        openCodeEfforts,
                                                                 ),
                                                             ),
                                                     )
@@ -1840,24 +1632,7 @@ abstract class BackgroundWaitCases {
                                             resumeAvailable = false,
                                         )
                                     )
-                                else ->
-                                    if (
-                                        request.requestUrl
-                                            ?.encodedPath
-                                            ?.endsWith("/api/projects") == true
-                                    )
-                                        """{"projects":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/agents") ==
-                                            true
-                                    )
-                                        """{"agents":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
-                                            true
-                                    )
-                                        """{"mcps":[]}"""
-                                    else "[]"
+                                else -> emptyCollectionBody(request.requestUrl?.encodedPath)
                             }
                         return MockResponse()
                             .setHeader("Content-Type", "application/json")
@@ -1887,8 +1662,7 @@ abstract class BackgroundWaitCases {
                                 Box(Modifier.safeDrawingPadding()) {
                                     ChatScreen(
                                         vm,
-                                        if (readOnly) state.copy(usableAgents = emptyList())
-                                        else state,
+                                        state,
                                         "6cc6efab-10af-54c7-a91b-dcff664166a1",
                                         openChat = {},
                                         back = {},
@@ -1914,6 +1688,9 @@ abstract class BackgroundWaitCases {
         }
     }
 }
+
+private val openCodeEfforts =
+    listOf(ReasoningOption(reasoningEffort = "medium"), ReasoningOption(reasoningEffort = "high"))
 
 private const val SPEND_LIMIT =
     "You've hit your individual spend limit · run /usage-credits to ask your admin for a higher limit · your weekly limit resets 3pm (UTC)"

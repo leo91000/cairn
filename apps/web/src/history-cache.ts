@@ -222,21 +222,19 @@ export function readHistory(scope: string, path: string) {
   return loadHistory(`${scope}:${path}`, false)
 }
 
+function readStoredText(key: string) {
+  return transaction<string | undefined>('readonly', (store, done) => {
+    const request = store.get(key)
+    request.onsuccess = () => done(request.result?.text)
+  }).catch(() => undefined) // Storage denial is a cache miss.
+}
+
 async function loadHistory(key: string, prepare: boolean): Promise<CachedHistory | undefined> {
   const current = epoch
   // A read started before its deletion must not bring the copy back.
   if (forgotten.has(key))
     return undefined
-  let text = memory.get(key)?.text
-  if (text === undefined) {
-    try {
-      text = await transaction<string | undefined>('readonly', (store, done) => {
-        const r = store.get(key)
-        r.onsuccess = () => done(r.result?.text)
-      })
-    }
-    catch { /* Cache miss; the stream remains authoritative. */ }
-  }
+  let text = memory.get(key)?.text ?? await readStoredText(key)
 
   try {
     // A stream write during the disk read wins.
@@ -278,15 +276,17 @@ export async function writeHistory(scope: string, paths: string | string[], valu
   if (text.length * 2 + 4096 > MAX_HISTORY)
     text = JSON.stringify(recentHistory(snapshot))
 
-  const size = text.length * 2
-  if (size > MAX_ENTRY) {
+  if (text.length * 2 > MAX_ENTRY) {
     await Promise.all(writable.map(path => removeHistory(scope, path)))
     return
   }
 
+  return writeEntries(writable.map(path => `${scope}:${path}`), text, snapshot.savedAt)
+}
+
+function writeEntries(keys: string[], text: string, savedAt: number) {
   const current = epoch
-  const savedAt = snapshot.savedAt
-  const keys = writable.map(path => `${scope}:${path}`)
+  const size = text.length * 2
   for (const key of keys)
     remember(key, text)
 
@@ -314,16 +314,7 @@ export interface SavedChatList { chats: ChatView[], planTurnsEnabled: boolean, s
 export async function readChatList(scope: string): Promise<SavedChatList | undefined> {
   const key = `${scope}:${LIST}`
   const current = epoch
-  let text = memory.get(key)?.text
-  if (text === undefined) {
-    try {
-      text = await transaction<string | undefined>('readonly', (store, done) => {
-        const r = store.get(key)
-        r.onsuccess = () => done(r.result?.text)
-      })
-    }
-    catch { /* Cache miss: the stream remains authoritative. */ }
-  }
+  const text = memory.get(key)?.text ?? await readStoredText(key)
 
   try {
     const value = text === undefined ? undefined : JSON.parse(text) as SavedChatList
@@ -337,31 +328,12 @@ export async function readChatList(scope: string): Promise<SavedChatList | undef
 }
 
 export function writeChatList(scope: string, value: SavedChatList) {
-  const key = `${scope}:${LIST}`
-  const current = epoch
   const text = JSON.stringify(value)
   // A list too large to save must not leave an older one to be restored instead.
-  if (text.length * 2 > MAX_ENTRY) {
-    memory.delete(key)
-    return enqueue(() => transaction<void>('readwrite', (store) => {
-      store.delete(key)
-    }))
-  }
+  if (text.length * 2 > MAX_ENTRY)
+    return removeHistory(scope, LIST)
 
-  remember(key, text)
-  return enqueue(async () => {
-    if (current !== epoch)
-      return
-    await transaction<void>('readwrite', (store) => {
-      store.put({
-        key,
-        text,
-        savedAt: value.savedAt,
-        size: text.length * 2,
-      })
-      evict(store)
-    })
-  })
+  return writeEntries([`${scope}:${LIST}`], text, value.savedAt)
 }
 
 /** Removes a deleted conversation's saved copy for good: this page never saves it again. */

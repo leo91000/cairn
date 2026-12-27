@@ -115,7 +115,7 @@ fn detach(source: &Path, target: &Path) -> Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
     };
-    if !target_metadata.is_dir() || target_metadata.file_type().is_symlink() {
+    if !target_metadata.is_dir() {
         return Err(Error::conflict("Invalid native idmapped mount target."));
     }
 

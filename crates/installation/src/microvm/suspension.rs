@@ -212,21 +212,16 @@ pub async fn set_reason(
     {
         return Err(Error::conflict("Execution no longer owns this VM."));
     }
-    let administrative_only = record
-        .reasons
-        .iter()
-        .all(|reason| matches!(reason, Reason::Exclusive { .. }));
-    if !record.ready && administrative_only {
+
+    if !record.ready && !record.effective_paused() && record.confirmed_paused == Some(false) {
         // Initial guest RPCs must finish before their CPUs can be parked. The
         // exclusive caller waits for bind_attempt after the Run request.
-        if record.confirmed_paused != Some(false) {
-            // Storage protection can end during preparation. Resume that
-            // fence while leaving administrative acquisition unacknowledged.
-            return apply(&path, &jail, &mut record).await;
-        }
         save(&path, &record).await?;
         return Ok(record.status(false));
     }
+
+    // If storage protection ends during preparation, resume the VM while
+    // leaving administrative acquisition unacknowledged.
     apply(&path, &jail, &mut record).await
 }
 
@@ -480,23 +475,25 @@ mod tests {
         }
     }
 
-    async fn fixture() -> (tempfile::TempDir, String, UnixListener) {
-        let root = tempfile::tempdir().unwrap();
-        let vm_id = crate::config::id();
-        let directory = jail(root.path(), &vm_id).unwrap();
-        tokio::fs::create_dir_all(&directory).await.unwrap();
-        prepare_attempt(root.path(), "attempt", &vm_id)
-            .await
-            .unwrap();
+    async fn prepare_test_attempt(state: &Path, attempt: &str, vm_id: &str) {
+        prepare_attempt(state, attempt, vm_id).await.unwrap();
         save(
-            &root.path().join("attempt.vm.json"),
+            &state.join(format!("{attempt}.vm.json")),
             &AttemptRecord {
-                vm_id: vm_id.clone(),
+                vm_id: vm_id.to_owned(),
                 run_id: String::new(),
             },
         )
         .await
         .unwrap();
+    }
+
+    async fn fixture() -> (tempfile::TempDir, String, UnixListener) {
+        let root = tempfile::tempdir().unwrap();
+        let vm_id = crate::config::id();
+        let directory = jail(root.path(), &vm_id).unwrap();
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+        prepare_test_attempt(root.path(), "attempt", &vm_id).await;
         let listener = UnixListener::bind(directory.join("api.sock")).unwrap();
         let initial = bind_attempt(root.path(), "attempt", &vm_id).await.unwrap();
         assert!(initial.acknowledged);
@@ -533,6 +530,12 @@ mod tests {
             .unwrap();
     }
 
+    async fn acknowledge_sequence(listener: UnixListener, expected: &[&str]) {
+        for state in expected {
+            acknowledge(&listener, state).await;
+        }
+    }
+
     #[tokio::test]
     async fn bound_vms_require_current_suspension_records() {
         for missing_owner in [true, false] {
@@ -545,7 +548,7 @@ mod tests {
                 record_path(root.path(), "attempt").unwrap()
             };
             tokio::fs::remove_file(&missing).await.unwrap();
-            let server = tokio::spawn(async move { acknowledge(&listener, "Paused").await });
+            let server = tokio::spawn(acknowledge_sequence(listener, &["Paused"]));
             let result = set_reason(root.path(), "attempt", &Reason::Storage, true).await;
             server.abort();
             assert!(
@@ -559,10 +562,7 @@ mod tests {
     #[tokio::test]
     async fn overlapping_storage_capture_and_exclusive_have_one_aggregate_transition() {
         let (root, _, listener) = fixture().await;
-        let server = tokio::spawn(async move {
-            acknowledge(&listener, "Paused").await;
-            acknowledge(&listener, "Resumed").await;
-        });
+        let server = tokio::spawn(acknowledge_sequence(listener, &["Paused", "Resumed"]));
         set_reason(root.path(), "attempt", &Reason::Storage, true)
             .await
             .unwrap();
@@ -594,8 +594,7 @@ mod tests {
         let server = tokio::spawn(async move {
             let (_, state) = receive(listener.accept().await.unwrap().0).await;
             assert_eq!(state, "Paused");
-            acknowledge(&listener, "Paused").await;
-            acknowledge(&listener, "Resumed").await;
+            acknowledge_sequence(listener, &["Paused", "Resumed"]).await;
         });
         let error = set_reason(root.path(), "attempt", &exclusive(1), true)
             .await
@@ -630,10 +629,7 @@ mod tests {
     #[tokio::test]
     async fn releasing_old_epoch_does_not_release_replacement_reservation() {
         let (root, _, listener) = fixture().await;
-        let server = tokio::spawn(async move {
-            acknowledge(&listener, "Paused").await;
-            acknowledge(&listener, "Resumed").await;
-        });
+        let server = tokio::spawn(acknowledge_sequence(listener, &["Paused", "Resumed"]));
         set_reason(root.path(), "attempt", &exclusive(1), true)
             .await
             .unwrap();
@@ -665,18 +661,7 @@ mod tests {
             .await
             .unwrap();
         assert!(!pending.acknowledged);
-        prepare_attempt(root.path(), "attempt", &vm_id)
-            .await
-            .unwrap();
-        save(
-            &root.path().join("attempt.vm.json"),
-            &AttemptRecord {
-                vm_id: vm_id.clone(),
-                run_id: String::new(),
-            },
-        )
-        .await
-        .unwrap();
+        prepare_test_attempt(root.path(), "attempt", &vm_id).await;
         let preparing = set_reason(root.path(), "attempt", &exclusive(1), true)
             .await
             .unwrap();
@@ -686,9 +671,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        let server = tokio::spawn(async move {
-            acknowledge(&listener, "Paused").await;
-        });
+        let server = tokio::spawn(acknowledge_sequence(listener, &["Paused"]));
         assert!(
             bind_attempt(root.path(), "attempt", &vm_id)
                 .await
@@ -705,23 +688,11 @@ mod tests {
         let directory = jail(root.path(), &vm_id).unwrap();
         tokio::fs::create_dir_all(&directory).await.unwrap();
         let listener = UnixListener::bind(directory.join("api.sock")).unwrap();
-        prepare_attempt(root.path(), "attempt", &vm_id)
-            .await
-            .unwrap();
-        save(
-            &root.path().join("attempt.vm.json"),
-            &AttemptRecord {
-                vm_id: vm_id.clone(),
-                run_id: String::new(),
-            },
-        )
-        .await
-        .unwrap();
-        let server = tokio::spawn(async move {
-            acknowledge(&listener, "Paused").await;
-            acknowledge(&listener, "Resumed").await;
-            acknowledge(&listener, "Paused").await;
-        });
+        prepare_test_attempt(root.path(), "attempt", &vm_id).await;
+        let server = tokio::spawn(acknowledge_sequence(
+            listener,
+            &["Paused", "Resumed", "Paused"],
+        ));
         set_reason(root.path(), "attempt", &Reason::Storage, true)
             .await
             .unwrap();
@@ -755,22 +726,8 @@ mod tests {
     #[tokio::test]
     async fn retained_setup_transfers_storage_ownership_before_guest_imports() {
         let (root, vm_id, listener) = fixture().await;
-        prepare_attempt(root.path(), "replacement", &vm_id)
-            .await
-            .unwrap();
-        save(
-            &root.path().join("replacement.vm.json"),
-            &AttemptRecord {
-                vm_id: vm_id.clone(),
-                run_id: String::new(),
-            },
-        )
-        .await
-        .unwrap();
-        let server = tokio::spawn(async move {
-            acknowledge(&listener, "Paused").await;
-            acknowledge(&listener, "Resumed").await;
-        });
+        prepare_test_attempt(root.path(), "replacement", &vm_id).await;
+        let server = tokio::spawn(acknowledge_sequence(listener, &["Paused", "Resumed"]));
         let protected = set_reason(root.path(), "replacement", &Reason::Storage, true)
             .await
             .unwrap();
@@ -798,24 +755,11 @@ mod tests {
     #[tokio::test]
     async fn late_previous_attempt_cannot_resume_reused_physical_vm() {
         let (root, vm_id, listener) = fixture().await;
-        prepare_attempt(root.path(), "replacement", &vm_id)
-            .await
-            .unwrap();
-        save(
-            &root.path().join("replacement.vm.json"),
-            &AttemptRecord {
-                vm_id: vm_id.clone(),
-                run_id: String::new(),
-            },
-        )
-        .await
-        .unwrap();
+        prepare_test_attempt(root.path(), "replacement", &vm_id).await;
         bind_attempt(root.path(), "replacement", &vm_id)
             .await
             .unwrap();
-        let server = tokio::spawn(async move {
-            acknowledge(&listener, "Paused").await;
-        });
+        let server = tokio::spawn(acknowledge_sequence(listener, &["Paused"]));
         set_reason(root.path(), "replacement", &exclusive(2), true)
             .await
             .unwrap();
@@ -830,10 +774,7 @@ mod tests {
     #[tokio::test]
     async fn reclamation_guard_holds_pause_until_memory_operation_finishes() {
         let (root, _, listener) = fixture().await;
-        let server = tokio::spawn(async move {
-            acknowledge(&listener, "Paused").await;
-            acknowledge(&listener, "Resumed").await;
-        });
+        let server = tokio::spawn(acknowledge_sequence(listener, &["Paused", "Resumed"]));
         set_reason(root.path(), "attempt", &exclusive(1), true)
             .await
             .unwrap();
@@ -853,9 +794,7 @@ mod tests {
     #[tokio::test]
     async fn revoked_execution_cannot_be_resumed_by_storage_recovery() {
         let (root, _, listener) = fixture().await;
-        let server = tokio::spawn(async move {
-            acknowledge(&listener, "Paused").await;
-        });
+        let server = tokio::spawn(acknowledge_sequence(listener, &["Paused"]));
         set_reason(root.path(), "attempt", &Reason::Revoked, true)
             .await
             .unwrap();
@@ -876,9 +815,7 @@ mod tests {
     #[tokio::test]
     async fn disappeared_binding_stops_accrual_and_reaped_vm_finalizes_it() {
         let (root, vm_id, listener) = fixture().await;
-        let server = tokio::spawn(async move {
-            acknowledge(&listener, "Paused").await;
-        });
+        let server = tokio::spawn(acknowledge_sequence(listener, &["Paused"]));
         set_reason(root.path(), "attempt", &exclusive(1), true)
             .await
             .unwrap();
@@ -944,22 +881,12 @@ mod tests {
     #[tokio::test]
     #[ignore = "explicit local suspension metadata benchmark"]
     async fn suspension_metadata_measurements() {
+        use crate::test_process::cpu_ms;
         use std::{
             io::{Read, Seek},
             os::fd::AsRawFd,
             time::Instant,
         };
-
-        fn parent_cpu_ms() -> f64 {
-            let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
-            assert_eq!(
-                unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) },
-                0
-            );
-            let usage = unsafe { usage.assume_init() };
-            (usage.ru_utime.tv_sec + usage.ru_stime.tv_sec) as f64 * 1000.0
-                + (usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) as f64 / 1000.0
-        }
 
         fn distribution(mut samples: Vec<f64>) -> serde_json::Value {
             samples.sort_by(f64::total_cmp);
@@ -1003,9 +930,7 @@ mod tests {
         }
 
         let (root, vm_id, listener) = fixture().await;
-        let server = tokio::spawn(async move {
-            acknowledge(&listener, "Paused").await;
-        });
+        let server = tokio::spawn(acknowledge_sequence(listener, &["Paused"]));
         set_reason(root.path(), "attempt", &Reason::Storage, true)
             .await
             .unwrap();
@@ -1016,15 +941,15 @@ mod tests {
             run_id: String::new(),
         };
         let mut reference_writes = Vec::new();
-        let reference_cpu_started = parent_cpu_ms();
+        let reference_cpu_started = cpu_ms();
         for _ in 0..100 {
             let started = Instant::now();
             save(&reference_path, &reference).await.unwrap();
             reference_writes.push(started.elapsed().as_secs_f64() * 1000.0);
         }
-        let reference_cpu = parent_cpu_ms() - reference_cpu_started;
+        let reference_cpu = cpu_ms() - reference_cpu_started;
         let mut writes = Vec::new();
-        let cpu_started = parent_cpu_ms();
+        let cpu_started = cpu_ms();
         for index in 0..100 {
             let started = Instant::now();
             set_reason(root.path(), "attempt", &exclusive(1), index % 2 == 0)
@@ -1032,7 +957,7 @@ mod tests {
                 .unwrap();
             writes.push(started.elapsed().as_secs_f64() * 1000.0);
         }
-        let cpu = parent_cpu_ms() - cpu_started;
+        let cpu = cpu_ms() - cpu_started;
         let reference_reads = reads(&reference_path);
         let suspension_reads = reads(&record_path(root.path(), "attempt").unwrap());
         let private_owner_reads = reads(

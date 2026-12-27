@@ -75,15 +75,13 @@ struct Fixture {
     credentials: RunCredentials,
     controller: Arc<Controller>,
     cancel: CancellationToken,
-    server: AbortOnDropHandle<()>,
+    _server: AbortOnDropHandle<()>,
 }
 
 async fn fixture(provider: Provider, window: Duration) -> Fixture {
     let root = tempfile::tempdir().unwrap();
     let (original, mut run) = preparation_fixture(root.path()).await;
-    let home = original.config.home.join(".codex");
-    std::fs::create_dir_all(&home).unwrap();
-    std::fs::write(home.join("cairn-managed-auth"), b"1").unwrap();
+    crate::common::managed_codex_home(&original.config.home);
 
     let (node, attempt) = (crate::config::id(), crate::config::id());
     let person = crate::config::id();
@@ -308,7 +306,7 @@ async fn fixture(provider: Provider, window: Duration) -> Fixture {
         attempt,
         controller,
         cancel: CancellationToken::new(),
-        server,
+        _server: server,
     }
 }
 
@@ -319,7 +317,6 @@ impl Fixture {
 
     /// Run the owner of the environment while `script` acts on the conversation.
     async fn hold(&self, script: impl Future<Output = ()>) -> bool {
-        let _server = &self.server;
         let mut run = self.run.clone();
         let mut account = None;
         let sensitive = History::default();
@@ -395,7 +392,9 @@ impl Fixture {
             if self.controller.fences.load(Ordering::SeqCst) {
                 self.fence().await;
             }
-            self.service.worker.active.lock().await.remove(&self.id());
+            let worker = &self.service.worker;
+            let mut active = worker.active.lock().await;
+            worker.owner_left(&mut active, &self.id()).await;
             resumed
         };
         tokio::time::timeout(Duration::from_secs(30), async {
@@ -503,6 +502,28 @@ impl Fixture {
             })
             .await
             .unwrap()
+    }
+
+    async fn follow_up_when_idle(&self) -> bool {
+        self.hold(async {
+            self.idle().await;
+            self.follow_up(|_| {}).await;
+        })
+        .await
+    }
+
+    async fn mark_idle_before_restart(&self) {
+        let id = self.id();
+        self.service
+            .store
+            .transaction(move |db| {
+                let held = RunCheckpoint::load_in(db, &id)?.unwrap().held_environment;
+                let built = idle::identity(&db.run(&id)?.unwrap());
+                assert!(idle::begin(db, &id, &held.unwrap(), &built)?.is_some());
+                Ok(())
+            })
+            .await
+            .unwrap();
     }
 
     /// Queue the next message as the conversation does, then wake its owner.
@@ -664,12 +685,7 @@ async fn a_message_no_engine_received_starts_again_in_a_new_environment() {
         let fixture = fixture(Provider::Codex, WINDOW).await;
         *fixture.controller.turn.lock().unwrap() = Some(reply);
         *fixture.controller.disk.lock().unwrap() = disk;
-        let resumed = fixture
-            .hold(async {
-                fixture.idle().await;
-                fixture.follow_up(|_| {}).await;
-            })
-            .await;
+        let resumed = fixture.follow_up_when_idle().await;
         assert!(resumed, "{case}");
         assert_eq!(*fixture.controller.turns.lock().unwrap(), 1, "{case}");
         let check = async |to_stop: bool| {
@@ -810,12 +826,7 @@ async fn check_ending(ending: Ending, confirmed: bool) {
     let case = format!("{ending:?}, confirmed {confirmed}");
     let fixture = fixture(Provider::Codex, WINDOW).await;
     *fixture.controller.turn.lock().unwrap() = Some(TurnReply::Accepted);
-    let resumed = fixture
-        .hold(async {
-            fixture.idle().await;
-            fixture.follow_up(|_| {}).await;
-        })
-        .await;
+    let resumed = fixture.follow_up_when_idle().await;
     assert!(resumed, "{case}");
     let (service, checkpoint) = (&fixture.service, &fixture.checkpoint);
     // The relay of the accepted turn has started.
@@ -968,12 +979,7 @@ async fn an_engine_that_reports_its_failure_leaves_no_uncertain_delivery() {
     for startup in [false, true] {
         let fixture = fixture(Provider::Claude, WINDOW).await;
         *fixture.controller.turn.lock().unwrap() = Some(TurnReply::Accepted);
-        let resumed = fixture
-            .hold(async {
-                fixture.idle().await;
-                fixture.follow_up(|_| {}).await;
-            })
-            .await;
+        let resumed = fixture.follow_up_when_idle().await;
         assert!(resumed);
         assert!(fixture.checkpoint.snapshot().await.native_replay_refused());
         let mut error = json!({ "message": "Required settings are unavailable." });
@@ -1000,12 +1006,7 @@ async fn an_engine_that_did_not_start_leaves_an_ordinary_retry() {
     for paused_before in [false, true] {
         let fixture = fixture(Provider::Codex, WINDOW).await;
         *fixture.controller.turn.lock().unwrap() = Some(TurnReply::Accepted);
-        let resumed = fixture
-            .hold(async {
-                fixture.idle().await;
-                fixture.follow_up(|_| {}).await;
-            })
-            .await;
+        let resumed = fixture.follow_up_when_idle().await;
         assert!(resumed);
         let (service, id) = (&fixture.service, fixture.id());
         let saved = service
@@ -1061,12 +1062,7 @@ async fn a_restart_before_dispatch_returns_the_message_that_took_the_environment
         let fixture = fixture(Provider::Codex, WINDOW).await;
         *fixture.controller.disk.lock().unwrap() = disk;
         *fixture.controller.turn.lock().unwrap() = Some(TurnReply::Accepted);
-        let resumed = fixture
-            .hold(async {
-                fixture.idle().await;
-                fixture.follow_up(|_| {}).await;
-            })
-            .await;
+        let resumed = fixture.follow_up_when_idle().await;
         assert!(resumed);
         let (service, id) = (&fixture.service, fixture.id());
         let events = service
@@ -1123,12 +1119,7 @@ async fn a_message_whose_preparation_starts_again_and_fails_returns_to_the_queue
     let fixture = fixture(Provider::Codex, WINDOW).await;
     let reduced = &fixture.controller.access_reduced;
     reduced.store(true, Ordering::SeqCst);
-    let resumed = fixture
-        .hold(async {
-            fixture.idle().await;
-            fixture.follow_up(|_| {}).await;
-        })
-        .await;
+    let resumed = fixture.follow_up_when_idle().await;
     assert!(resumed);
     assert_eq!(*fixture.controller.turns.lock().unwrap(), 0);
     let saved = fixture.checkpoint.snapshot().await;
@@ -1144,12 +1135,7 @@ async fn a_message_an_engine_may_have_received_is_never_queued_again() {
     for reply in [TurnReply::Accepted, TurnReply::Lost] {
         let fixture = fixture(Provider::Codex, WINDOW).await;
         *fixture.controller.turn.lock().unwrap() = Some(reply);
-        let resumed = fixture
-            .hold(async {
-                fixture.idle().await;
-                fixture.follow_up(|_| {}).await;
-            })
-            .await;
+        let resumed = fixture.follow_up_when_idle().await;
         assert!(resumed, "{reply:?}");
         assert_eq!(*fixture.controller.turns.lock().unwrap(), 1, "{reply:?}");
         let saved = fixture.checkpoint.snapshot().await;
@@ -1728,8 +1714,12 @@ async fn moving_the_conversation_or_revoking_the_node_keeps_the_finished_turn() 
             .hold(async {
                 fixture.idle().await;
                 if cause == Cause::NodeRevocation {
-                    let discard = json!({ "discardWorkingFiles": true });
-                    nodes::revoke_live(service, &fixture.node, discard, Authorization::default())
+                    let discard = cairn_contracts::RevokeNodeInput {
+                        node_id: cairn_contracts::NodeId(fixture.node.parse().unwrap()),
+                        discard_working_files: true,
+                        release_placements: false,
+                    };
+                    nodes::revoke_live(service, discard, Authorization::default())
                         .await
                         .unwrap();
                 } else {
@@ -1798,6 +1788,14 @@ async fn stop_keeps_a_finished_turn_and_cancels_a_message_not_yet_started() {
     }
 }
 
+/// A release must observe the owner's departure before the worker's
+/// 15-second fallback can let an unsignalled waiter return.
+async fn prompt_release<T>(operation: impl Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(10), operation)
+        .await
+        .expect("idle release did not observe the owner's departure")
+}
+
 #[tokio::test]
 async fn compaction_first_closes_the_idle_environment() {
     let compacted = fixture(Provider::Codex, WINDOW).await;
@@ -1810,15 +1808,13 @@ async fn compaction_first_closes_the_idle_environment() {
                 .as_str()
                 .unwrap()
                 .to_owned();
-            crate::native::policy::CALLER
-                .scope(
-                    Some(person),
-                    compacted
-                        .service
-                        .chat_compact_live(&id, Authorization::default()),
-                )
-                .await
-                .unwrap();
+            let compact = crate::native::policy::CALLER.scope(
+                Some(person),
+                compacted
+                    .service
+                    .chat_compact_live(&id, Authorization::default()),
+            );
+            prompt_release(compact).await.unwrap();
         })
         .await;
     assert!(!resumed);
@@ -1858,15 +1854,14 @@ async fn an_agent_merge_first_closes_idle_environments() {
             let merge = merged
                 .service
                 .merge_agents_live(input, Authorization::default(), None);
-            let closed = tokio::time::timeout(Duration::from_secs(20), async {
+            let closed = async {
                 let run = merged.id();
                 while merged.service.worker.active.lock().await.contains_key(&run) {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
                 drop(authors);
-            });
-            let (merge, closed) = tokio::join!(merge, closed);
-            closed.expect("the merge waited for memberships before closing");
+            };
+            let (merge, ()) = prompt_release(async { tokio::join!(merge, closed) }).await;
             let error = merge.unwrap_err();
             assert_eq!(
                 error.message,
@@ -1894,7 +1889,7 @@ async fn an_idle_environment_is_not_work_to_stop_and_closes_on_request() {
                 .await
                 .unwrap();
             assert!(!stoppable);
-            worker.release_idle(&id).await;
+            prompt_release(worker.release_idle(&id)).await;
             assert!(!worker.active.lock().await.contains_key(&id));
         })
         .await;
@@ -1908,18 +1903,7 @@ async fn an_idle_environment_is_not_work_to_stop_and_closes_on_request() {
 #[tokio::test]
 async fn a_manager_restart_settles_an_idle_environment_as_a_finished_turn() {
     let fixture = fixture(Provider::Claude, WINDOW).await;
-    let id = fixture.id();
-    fixture
-        .service
-        .store
-        .transaction(move |db| {
-            let held = RunCheckpoint::load_in(db, &id)?.unwrap().held_environment;
-            let built = idle::identity(&db.run(&id)?.unwrap());
-            assert!(idle::begin(db, &id, &held.unwrap(), &built)?.is_some());
-            Ok(())
-        })
-        .await
-        .unwrap();
+    fixture.mark_idle_before_restart().await;
     fixture
         .service
         .worker
@@ -1963,16 +1947,7 @@ async fn a_manager_restart_keeps_a_message_queued_on_an_idle_environment() {
 async fn check_message_after_restart(status: RunStatus, late: bool) {
     let fixture = fixture(Provider::Claude, WINDOW).await;
     let (store, id) = (&fixture.service.store, fixture.id());
-    let idle = id.clone();
-    store
-        .transaction(move |db| {
-            let held = RunCheckpoint::load_in(db, &idle)?.unwrap().held_environment;
-            let built = idle::identity(&db.run(&idle)?.unwrap());
-            assert!(idle::begin(db, &idle, &held.unwrap(), &built)?.is_some());
-            Ok(())
-        })
-        .await
-        .unwrap();
+    fixture.mark_idle_before_restart().await;
     fixture
         .queue_follow_up(|snapshot| snapshot["agent"]["timeoutMinutes"] = 2.into())
         .await;

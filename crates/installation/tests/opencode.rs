@@ -3,7 +3,11 @@ use common::account_fixture::AccountFixtures;
 use crate::common;
 
 use cairn_installation::{
-    accounts::broker, config::Config, opencode, provider::Provider, service::Service,
+    accounts::{Lease, broker},
+    config::Config,
+    opencode,
+    provider::Provider,
+    service::Service,
     validation::text,
 };
 use serde_json::{Value, json};
@@ -32,6 +36,15 @@ async fn connect(s: &Service) -> Value {
             .unwrap(),
     )
     .unwrap()
+}
+
+async fn connect_go(s: &Service) -> String {
+    let account = s
+        .accounts
+        .connect_api_key(s, Provider::Opencode, "Go", "opencode-go", "go-key", None)
+        .await
+        .unwrap();
+    account.id.to_string()
 }
 
 #[tokio::test]
@@ -134,20 +147,17 @@ async fn api_keys_are_private_provider_bound_and_fenced_against_live_replacement
     );
     drop(broker);
     s.accounts.release(&s, &lease).await.unwrap();
-    serde_json::to_value(
-        s.accounts
-            .connect_api_key(
-                &s,
-                Provider::Opencode,
-                "Zen",
-                "opencode",
-                "replacement-key",
-                Some(id),
-            )
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    s.accounts
+        .connect_api_key(
+            &s,
+            Provider::Opencode,
+            "Zen",
+            "opencode",
+            "replacement-key",
+            Some(id),
+        )
+        .await
+        .unwrap();
     s.accounts.remove(&s, id).await.unwrap();
     assert!(
         s.vault
@@ -171,6 +181,27 @@ fn plan(root: &TempDir, body: &str) -> Value {
     })
 }
 
+fn thread_id(events: &[Value]) -> &Value {
+    &events
+        .iter()
+        .find(|event| event["type"] == "thread.started")
+        .expect("missing thread.started")["thread_id"]
+}
+
+async fn setup_run(s: &Service, run_id: &str, model: &str) -> (Lease, broker::Broker, Config) {
+    let lease = s
+        .accounts
+        .acquire(s, run_id, Provider::Opencode, model)
+        .await
+        .unwrap()
+        .unwrap();
+    let broker = broker::serve(s, &lease).await.unwrap();
+    let mut config = s.config.clone();
+    config.home = lease.home.parent().unwrap().to_owned();
+
+    (lease, broker, config)
+}
+
 async fn run(s: &Service, plan: Value) -> (cairn_installation::error::Result<()>, Vec<Value>) {
     run_with(s, plan, |_| {}).await
 }
@@ -180,15 +211,7 @@ async fn run_with(
     plan: Value,
     mut observe: impl FnMut(&Value) + Send + 'static,
 ) -> (cairn_installation::error::Result<()>, Vec<Value>) {
-    let lease = s
-        .accounts
-        .acquire(s, "protocol-test", Provider::Opencode, text(&plan, "model"))
-        .await
-        .unwrap()
-        .unwrap();
-    let broker = broker::serve(s, &lease).await.unwrap();
-    let mut config = s.config.clone();
-    config.home = lease.home.parent().unwrap().to_owned();
+    let (lease, broker, config) = setup_run(s, "protocol-test", text(&plan, "model")).await;
     let (tx, mut rx) = mpsc::channel(128);
     let output = tokio::spawn(async move {
         let mut values = Vec::new();
@@ -216,10 +239,8 @@ async fn run_with(
     (result, output.await.unwrap())
 }
 
-#[tokio::test]
-async fn disk_notice_is_submitted_without_user_delivery_receipts_including_replay() {
-    let root = TempDir::new().unwrap();
-    let s = service(&root).await;
+async fn check_disk_notice(root: &TempDir, input: Value, expected_answer: Option<&str>) {
+    let s = service(root).await;
     connect(&s).await;
     tokio::fs::create_dir_all(root.path().join("inbox"))
         .await
@@ -231,60 +252,18 @@ async fn disk_notice_is_submitted_without_user_delivery_receipts_including_repla
     )
     .await
     .unwrap();
-    let input = plan(&root, "Build the status panel");
-    for _ in 0..2 {
-        let (result, events) = run(&s, input.clone()).await;
-        result.unwrap();
-        assert!(events.iter().any(|event| event["type"] == "turn.completed"));
-        assert!(
-            !events
-                .iter()
-                .any(|event| event["type"] == "chat.delivered"
-                    && event["messageId"] == "disk-notice")
-        );
-    }
-    let receipt = tokio::fs::read_to_string(root.path().join("result.opencode-receipt.json"))
-        .await
-        .unwrap();
-    assert!(
-        !serde_json::from_str::<Value>(&receipt).unwrap()["delivered"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("disk-notice"))
-    );
-}
 
-#[tokio::test]
-async fn later_submissions_settle_when_their_assistant_response_was_created_first() {
-    let root = TempDir::new().unwrap();
-    let s = service(&root).await;
-    connect(&s).await;
-    tokio::fs::create_dir_all(root.path().join("inbox"))
-        .await
-        .unwrap();
-    tokio::fs::write(
-        root.path().join("inbox/disk-notice.json"),
-        json!({ "id": "disk-notice", "operationalNotice": true, "text": "Runtime disk pressure" })
-            .to_string(),
-    )
-    .await
-    .unwrap();
-    let mut input = plan(&root, "Build the status panel");
-    // Inline images force a single-row retry. The later prompt precedes
-    // the initial one on a different page of the native transcript.
-    input["opencodeConfig"] = json!({
-        "fixtureReversePromptCompletion": true,
-        "fixtureHistoricalMedia": true,
-    });
     for _ in 0..2 {
         let (result, events) = run(&s, input.clone()).await;
         result.unwrap();
-        assert_eq!(
-            tokio::fs::read_to_string(root.path().join("result.md"))
-                .await
-                .unwrap(),
-            "Runtime disk pressure"
-        );
+        if let Some(expected) = expected_answer {
+            assert_eq!(
+                tokio::fs::read_to_string(root.path().join("result.md"))
+                    .await
+                    .unwrap(),
+                expected
+            );
+        }
         assert!(
             events
                 .iter()
@@ -298,15 +277,51 @@ async fn later_submissions_settle_when_their_assistant_response_was_created_firs
                     && event["messageId"] == "disk-notice")
         );
     }
-    let receipt = tokio::fs::read_to_string(root.path().join("result.opencode-receipt.json"))
-        .await
-        .unwrap();
+
+    let receipt_path = root.path().join("result.opencode-receipt.json");
+    let receipt: Value =
+        serde_json::from_slice(&tokio::fs::read(receipt_path).await.unwrap()).unwrap();
     assert!(
-        !serde_json::from_str::<Value>(&receipt).unwrap()["delivered"]
+        !receipt["delivered"]
             .as_array()
             .unwrap()
             .contains(&json!("disk-notice"))
     );
+
+    // The default fixture returns a constant answer even if it never saw the notice.
+    let path = common::run_home(&s, Provider::Opencode, "protocol-test")
+        .join("data/opencode/fixture-sessions.json");
+    let history: Value = serde_json::from_slice(&tokio::fs::read(path).await.unwrap()).unwrap();
+    let messages = history[receipt["sessionId"].as_str().unwrap()]["messages"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|row| row["type"] == "user" && row["text"] == "Runtime disk pressure")
+            .count(),
+        1,
+    );
+}
+
+#[tokio::test]
+async fn disk_notice_is_submitted_without_user_delivery_receipts_including_replay() {
+    let root = TempDir::new().unwrap();
+    let input = plan(&root, "Build the status panel");
+    check_disk_notice(&root, input, None).await;
+}
+
+#[tokio::test]
+async fn later_submissions_settle_when_their_assistant_response_was_created_first() {
+    let root = TempDir::new().unwrap();
+    let mut input = plan(&root, "Build the status panel");
+    // Inline images force a single-row retry. The later prompt precedes
+    // the initial one on a different page of the native transcript.
+    input["opencodeConfig"] = json!({
+        "fixtureReversePromptCompletion": true,
+        "fixtureHistoricalMedia": true,
+    });
+    check_disk_notice(&root, input, Some("Runtime disk pressure")).await;
 }
 
 #[tokio::test]
@@ -360,12 +375,18 @@ async fn native_turn_streams_and_completed_receipt_replays_without_an_engine() {
         .await
         .unwrap();
     let mut completed = false;
+    let mut answer_completed = false;
     while let Some(event) = rx.recv().await {
         if event["item"]["type"] == "agent_message" {
             assert_eq!(event["item"]["id"], answer_id);
+            if event["type"] == "item.completed" {
+                assert_eq!(event["item"]["text"], answer);
+                answer_completed = true;
+            }
         }
         completed |= event["type"] == "turn.completed";
     }
+    assert!(answer_completed, "missing completed answer on replay");
     assert!(completed);
 }
 
@@ -430,11 +451,7 @@ async fn recovery_wakes_the_durable_inbox_without_resubmitting_the_prompt() {
     let (result, events) = run(&s, input.clone()).await;
     assert!(result.unwrap_err().message.contains("503"));
 
-    let session = events
-        .iter()
-        .find(|e| e["type"] == "thread.started")
-        .unwrap()["thread_id"]
-        .clone();
+    let session = thread_id(&events).clone();
     let path = common::run_home(&s, Provider::Opencode, "protocol-test")
         .join("data/opencode/fixture-sessions.json");
     let before: Value = serde_json::from_slice(&tokio::fs::read(&path).await.unwrap()).unwrap();
@@ -488,11 +505,7 @@ async fn missing_or_queued_first_prompt_recovers_beyond_the_turn_history_limit()
         input["opencodeConfig"] = json!({ "fixtureStopAfterEnqueue": true });
         let (result, events) = run(&s, input.clone()).await;
         assert!(result.unwrap_err().message.contains("503"));
-        let session = events
-            .iter()
-            .find(|e| e["type"] == "thread.started")
-            .unwrap()["thread_id"]
-            .clone();
+        let session = thread_id(&events).clone();
         let path = common::run_home(&s, Provider::Opencode, "protocol-test")
             .join("data/opencode/fixture-sessions.json");
         let mut history: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
@@ -570,11 +583,7 @@ async fn a_new_turn_discards_withdrawn_steering_before_waking_the_native_session
     assert!(result.unwrap_err().message.contains("503"));
 
     std::fs::write(inbox, "[]").unwrap();
-    input["sessionId"] = events
-        .iter()
-        .find(|e| e["type"] == "thread.started")
-        .unwrap()["thread_id"]
-        .clone();
+    input["sessionId"] = thread_id(&events).clone();
     input["execution"]["messageId"] = "next".into();
     input["execution"]["text"] = "New request".into();
     run(&s, input).await.0.unwrap();
@@ -606,11 +615,7 @@ async fn waking_queued_steering_reopens_the_original_delivery_before_the_next_st
     .await;
     assert!(result.unwrap_err().message.contains("503"));
 
-    input["sessionId"] = events
-        .iter()
-        .find(|e| e["type"] == "thread.started")
-        .unwrap()["thread_id"]
-        .clone();
+    input["sessionId"] = thread_id(&events).clone();
     input["execution"]["recovery"] = true.into();
     input["opencodeConfig"] = json!({});
     let (result, events) = run_with(&s, input, move |event| {
@@ -719,11 +724,7 @@ async fn interrupted_turn(root: &TempDir, s: &Service, phase: &str) -> Value {
     let mut input = plan(root, "Run this once");
     let (result, events) = run(s, input.clone()).await;
     result.unwrap();
-    let session = events
-        .iter()
-        .find(|e| e["type"] == "thread.started")
-        .unwrap()["thread_id"]
-        .clone();
+    let session = thread_id(&events).clone();
     let receipt_path = root.path().join("result.opencode-receipt.json");
     let mut receipt: Value =
         serde_json::from_slice(&std::fs::read(&receipt_path).unwrap()).unwrap();
@@ -1036,11 +1037,7 @@ async fn restart_reconciles_an_inline_media_backlog_larger_than_one_page() {
     let (result, events) = run(&s, input.clone()).await;
     assert!(result.unwrap_err().message.contains("503"));
 
-    input["sessionId"] = events
-        .iter()
-        .find(|e| e["type"] == "thread.started")
-        .unwrap()["thread_id"]
-        .clone();
+    input["sessionId"] = thread_id(&events).clone();
     input["opencodeConfig"] = json!({ "fixtureInlineBacklog": true });
     input["execution"]["messageId"] = "next".into();
     input["execution"]["text"] = "New request".into();
@@ -1292,11 +1289,7 @@ async fn structured_provider_caps_allow_replacement_without_exposing_provider_de
             "type": "turn.failed",
             "error": { "code": error.code, "message": error.message },
         })));
-        input["sessionId"] = events
-            .iter()
-            .find(|e| e["type"] == "thread.started")
-            .unwrap()["thread_id"]
-            .clone();
+        input["sessionId"] = thread_id(&events).clone();
         input["model"] = MODEL.into();
         input["execution"]["recovery"] = true.into();
         run(&s, input).await.0.unwrap();
@@ -1337,11 +1330,7 @@ async fn blocked_steered_turn(root: &TempDir, s: &Service) -> (Value, Value) {
             .iter()
             .any(|e| e["type"] == "chat.delivered" && e["messageId"] == "steer")
     );
-    let session = events
-        .iter()
-        .find(|e| e["type"] == "thread.started")
-        .unwrap()["thread_id"]
-        .clone();
+    let session = thread_id(&events).clone();
     input["opencodeConfig"] = json!({});
     input["model"] = MODEL.into();
     input["execution"]["recovery"] = true.into();
@@ -1394,15 +1383,7 @@ async fn interrupted_v1_handoff_cannot_rebind_steering_to_the_new_session() {
     std::fs::write(&path, legacy.to_string()).unwrap();
 
     input["execution"]["context"] = "User: Inspect only".into();
-    let lease = s
-        .accounts
-        .acquire(&s, "protocol-test", Provider::Opencode, MODEL)
-        .await
-        .unwrap()
-        .unwrap();
-    let broker = broker::serve(&s, &lease).await.unwrap();
-    let mut config = s.config.clone();
-    config.home = lease.home.parent().unwrap().to_owned();
+    let (lease, broker, config) = setup_run(&s, "protocol-test", MODEL).await;
     let session = interrupt_at_session_start(&config, input.clone()).await;
     assert_ne!(session, previous);
     drop(broker);
@@ -1431,11 +1412,7 @@ async fn returning_to_opencode_transfers_delivered_steering_once_into_a_new_sess
     input["execution"]["context"] = "User: Inspect only".into();
     let (result, events) = run(&s, input).await;
     result.unwrap();
-    let session = events
-        .iter()
-        .find(|e| e["type"] == "thread.started")
-        .unwrap()["thread_id"]
-        .clone();
+    let session = thread_id(&events).clone();
     assert_ne!(session, previous);
     assert!(
         !events
@@ -1481,25 +1458,12 @@ async fn persisted_usage_errors_do_not_poison_the_replacement_provider() {
     let root = TempDir::new().unwrap();
     let s = service(&root).await;
     connect(&s).await;
-    serde_json::to_value(
-        s.accounts
-            .connect_api_key(&s, Provider::Opencode, "Go", "opencode-go", "go-key", None)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    connect_go(&s).await;
     let mut first = plan(&root, "fixture:opencode-limit Build the status panel.");
     first["model"] = "opencode-go/ling-3.1-flash-free".into();
     let (result, events) = run(&s, first.clone()).await;
     assert!(result.unwrap_err().message.contains("Usage limit reached"));
-    let session = text(
-        events
-            .iter()
-            .find(|event| event["type"] == "thread.started")
-            .unwrap(),
-        "thread_id",
-    )
-    .to_owned();
+    let session = thread_id(&events).as_str().unwrap().to_owned();
     let native_path = common::run_home(&s, Provider::Opencode, "protocol-test")
         .join("data/opencode/fixture-sessions.json");
     let mut history: Value =
@@ -1601,14 +1565,7 @@ async fn unknown_go_usage_can_recover_and_resume_the_same_native_session() {
     first["model"] = "opencode-go/ling-3.1-flash-free".into();
     let (result, events) = run(&s, first.clone()).await;
     assert!(result.unwrap_err().message.contains("Usage limit reached"));
-    let session = text(
-        events
-            .iter()
-            .find(|event| event["type"] == "thread.started")
-            .unwrap(),
-        "thread_id",
-    )
-    .to_owned();
+    let session = thread_id(&events).as_str().unwrap().to_owned();
 
     s.accounts
         .exhausted(&s, &account_id, text(&first, "model"))
@@ -1682,15 +1639,7 @@ async fn cancelling_during_native_startup_kills_the_waiting_process() {
     let root = TempDir::new().unwrap();
     let s = service(&root).await;
     connect(&s).await;
-    let lease = s
-        .accounts
-        .acquire(&s, "startup-cancel", Provider::Opencode, MODEL)
-        .await
-        .unwrap()
-        .unwrap();
-    let _broker = broker::serve(&s, &lease).await.unwrap();
-    let mut config = s.config.clone();
-    config.home = lease.home.parent().unwrap().to_owned();
+    let (lease, _broker, config) = setup_run(&s, "startup-cancel", MODEL).await;
     let mut input = plan(&root, "Never reaches the model");
     input["opencodeConfig"] = json!({ "fixtureStartupHang": true });
     let pid_file = lease.home.join("data/opencode/startup.pid");
@@ -1728,15 +1677,7 @@ async fn planned_native_stop_during_opencode_subscription_never_sends_the_prompt
     let root = TempDir::new().unwrap();
     let s = service(&root).await;
     connect(&s).await;
-    let lease = s
-        .accounts
-        .acquire(&s, "cancel-test", Provider::Opencode, MODEL)
-        .await
-        .unwrap()
-        .unwrap();
-    let _broker = broker::serve(&s, &lease).await.unwrap();
-    let mut config = s.config.clone();
-    config.home = lease.home.parent().unwrap().to_owned();
+    let (lease, _broker, config) = setup_run(&s, "cancel-test", MODEL).await;
     let data = lease.home.join("data/opencode");
     let mut input = plan(&root, "fixture:opencode-hang");
     input["backend"] = "native".into();
@@ -1768,15 +1709,7 @@ async fn maintenance_pause_preserves_a_parked_steer_for_exactly_one_delivery_on_
     let root = TempDir::new().unwrap();
     let s = service(&root).await;
     connect(&s).await;
-    let lease = s
-        .accounts
-        .acquire(&s, "protocol-test", Provider::Opencode, MODEL)
-        .await
-        .unwrap()
-        .unwrap();
-    let broker = broker::serve(&s, &lease).await.unwrap();
-    let mut config = s.config.clone();
-    config.home = lease.home.parent().unwrap().to_owned();
+    let (lease, broker, config) = setup_run(&s, "protocol-test", MODEL).await;
     let directory = root.path().join("inbox");
     tokio::fs::create_dir_all(&directory).await.unwrap();
     let data = lease.home.join("data/opencode");
@@ -1883,15 +1816,7 @@ async fn cancellation_stops_a_busy_native_turn() {
         let root = TempDir::new().unwrap();
         let s = service(&root).await;
         connect(&s).await;
-        let lease = s
-            .accounts
-            .acquire(&s, "cancel-test", Provider::Opencode, MODEL)
-            .await
-            .unwrap()
-            .unwrap();
-        let _broker = broker::serve(&s, &lease).await.unwrap();
-        let mut config = s.config.clone();
-        config.home = lease.home.parent().unwrap().to_owned();
+        let (_lease, _broker, config) = setup_run(&s, "cancel-test", MODEL).await;
         let cancel = CancellationToken::new();
         let (tx, mut rx) = mpsc::channel(128);
         let mut input = plan(&root, "fixture:opencode-hang");
@@ -1963,13 +1888,10 @@ async fn native_cli_lists_providers_and_models() {
         );
     }
     // Connecting checks the provider against the same native catalog.
-    serde_json::to_value(
-        s.accounts
-            .connect_api_key(&s, Provider::Opencode, "OpenAI", "openai", KEY, None)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    s.accounts
+        .connect_api_key(&s, Provider::Opencode, "OpenAI", "openai", KEY, None)
+        .await
+        .unwrap();
     let models = s.opencode.models(&s).await.unwrap();
     assert!(!models.to_string().contains(KEY));
     assert_eq!(models["error"], "", "{models}");
@@ -2087,6 +2009,26 @@ async fn interrupt_at_session_start(config: &Config, input: Value) -> String {
     .unwrap()
 }
 
+async fn run_native(config: &Config, input: Value, timeout_message: &str) -> Vec<Value> {
+    let (tx, mut rx) = mpsc::channel(512);
+    let output = tokio::spawn(async move {
+        let mut events = Vec::new();
+        while let Some(event) = rx.recv().await {
+            events.push(event);
+        }
+        events
+    });
+
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        opencode::run(config, input, tx, CancellationToken::new()),
+    )
+    .await
+    .expect(timeout_message)
+    .unwrap();
+    output.await.unwrap()
+}
+
 /// `v1` holds the V1 executable and the prompt of the session it creates first.
 async fn native_round_trip(v1: Option<(&str, &str)>) {
     use axum::{Router, http::HeaderMap, routing::post};
@@ -2113,8 +2055,7 @@ async fn native_round_trip(v1: Option<(&str, &str)>) {
         )
         .await
         .unwrap();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
+    let (listener, address) = common::bind().await;
     // Model requests, to check that a resumed session sends its earlier turns.
     let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
     let recorded = requests.clone();
@@ -2197,20 +2138,10 @@ async fn native_round_trip(v1: Option<(&str, &str)>) {
         let body = format!("data: {}\n\ndata: {}\n\ndata: [DONE]\n\n", chunks[0], chunks[1]);
         ([("content-type", "text/event-stream")], body)
     }));
-    let server = tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
-    });
+    let server = common::serve(listener, router);
     let model = "fixture/fixture-model";
-    let lease = s
-        .accounts
-        .acquire(&s, "native-test", Provider::Opencode, model)
-        .await
-        .unwrap()
-        .unwrap();
-    let _broker = broker::serve(&s, &lease).await.unwrap();
-    let mut config = s.config.clone();
+    let (lease, _broker, mut config) = setup_run(&s, "native-test", model).await;
     config.opencode_bin = binary;
-    config.home = lease.home.parent().unwrap().to_owned();
     // OpenCode must not load this unrelated global config despite HOME being shared
     // with other command-line tools. A nonexistent plugin makes contamination fail.
     tokio::fs::create_dir_all(config.home.join(".opencode"))
@@ -2262,21 +2193,7 @@ async fn native_round_trip(v1: Option<(&str, &str)>) {
     )
     .await
     .unwrap();
-    let (tx, mut rx) = mpsc::channel(512);
-    let output = tokio::spawn(async move {
-        let mut values = Vec::new();
-        while let Some(v) = rx.recv().await {
-            values.push(v);
-        }
-        values
-    });
-    let result = tokio::time::timeout(
-        Duration::from_secs(60),
-        opencode::run(&config, input.clone(), tx, CancellationToken::new()),
-    )
-    .await;
-    result.expect("native execution timed out").unwrap();
-    let events = output.await.unwrap();
+    let events = run_native(&config, input.clone(), "native execution timed out").await;
     assert!(events.iter().any(|e| e["type"] == "turn.completed"));
     assert!(
         events.iter().any(|event| {
@@ -2305,14 +2222,7 @@ async fn native_round_trip(v1: Option<(&str, &str)>) {
     );
     assert!(!lease.home.join("data/opencode/auth.json").exists());
 
-    let session = text(
-        events
-            .iter()
-            .find(|event| event["type"] == "thread.started")
-            .unwrap(),
-        "thread_id",
-    )
-    .to_owned();
+    let session = thread_id(&events).as_str().unwrap().to_owned();
     for file in std::fs::read_dir(lease.home.join("data/opencode")).unwrap() {
         let path = file.unwrap().path();
         if path.is_file() {
@@ -2399,21 +2309,7 @@ async fn native_round_trip(v1: Option<(&str, &str)>) {
         .to_string_lossy()
         .into_owned()
         .into();
-    let (tx, mut rx) = mpsc::channel(512);
-    let output = tokio::spawn(async move {
-        let mut values = Vec::new();
-        while let Some(value) = rx.recv().await {
-            values.push(value);
-        }
-        values
-    });
-    let result = tokio::time::timeout(
-        Duration::from_secs(60),
-        opencode::run(&config, input.clone(), tx, CancellationToken::new()),
-    )
-    .await;
-    result.expect("native resume timed out").unwrap();
-    let events = output.await.unwrap();
+    let events = run_native(&config, input, "native resume timed out").await;
     assert!(
         events
             .iter()
@@ -2447,15 +2343,7 @@ async fn native_questions_are_rejected_without_creating_a_cairn_question() {
     let root = TempDir::new().unwrap();
     let s = service(&root).await;
     connect(&s).await;
-    let lease = s
-        .accounts
-        .acquire(&s, "withdraw-question-test", Provider::Opencode, MODEL)
-        .await
-        .unwrap()
-        .unwrap();
-    let _broker = broker::serve(&s, &lease).await.unwrap();
-    let mut config = s.config.clone();
-    config.home = lease.home.parent().unwrap().to_owned();
+    let (lease, _broker, config) = setup_run(&s, "withdraw-question-test", MODEL).await;
     let input = plan(&root, "fixture:opencode-question");
     let (tx, mut rx) = mpsc::channel(128);
     let task =
@@ -2465,16 +2353,15 @@ async fn native_questions_are_rejected_without_creating_a_cairn_question() {
     let mut completed = false;
     tokio::time::timeout(Duration::from_secs(10), async {
         while let Some(event) = rx.recv().await {
-            if event["type"] == "chat.question" {
-                tokio::fs::create_dir_all(root.path().join("inbox")).await.unwrap();
-                tokio::fs::write(root.path().join("inbox/messages.json"), json!([{
-                    "id": "withdrawal", "questionId": event["question"]["id"], "questionCancelled": true,
-                }]).to_string()).await.unwrap();
+            assert_ne!(event["type"], "chat.question");
+            if event["type"] == "chat.delivered" {
+                assert_eq!(event["messageId"], "initial");
             }
-            assert!(!(event["type"] == "chat.delivered" && event["messageId"] == "withdrawal"));
             completed |= event["type"] == "turn.completed";
         }
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     task.await.unwrap().unwrap();
     assert!(completed);
     assert!(lease.home.join("data/opencode/form-rejected").is_file());
@@ -2538,14 +2425,7 @@ async fn connection_order_waits_for_in_flight_account_updates() {
     let root = TempDir::new().unwrap();
     let s = service(&root).await;
     let zen = text(&connect(&s).await, "id").to_owned();
-    let go = serde_json::to_value(
-        s.accounts
-            .connect_api_key(&s, Provider::Opencode, "Go", "opencode-go", "go-key", None)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    let go = text(&go, "id").to_owned();
+    let go = connect_go(&s).await;
 
     // A refresh or edit holds this lock while saving its account snapshot.
     let update_guard = s.accounts.lock(&zen).await;
@@ -2580,14 +2460,7 @@ async fn auto_models_follow_the_connection_order_and_fall_back_when_one_is_exhau
     let root = TempDir::new().unwrap();
     let s = service(&root).await;
     let zen = text(&connect(&s).await, "id").to_owned();
-    let go = serde_json::to_value(
-        s.accounts
-            .connect_api_key(&s, Provider::Opencode, "Go", "opencode-go", "go-key", None)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    let go = text(&go, "id").to_owned();
+    let go = connect_go(&s).await;
     assert!(
         s.accounts
             .reorder(&s, Provider::Opencode, std::slice::from_ref(&go))
@@ -2595,13 +2468,10 @@ async fn auto_models_follow_the_connection_order_and_fall_back_when_one_is_exhau
             .is_err(),
         "an order must list every account"
     );
-    serde_json::to_value(
-        s.accounts
-            .reorder(&s, Provider::Opencode, &[go.clone(), zen.clone()])
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    s.accounts
+        .reorder(&s, Provider::Opencode, &[go.clone(), zen.clone()])
+        .await
+        .unwrap();
 
     let auto = "auto/ling-3-1-flash-free";
     let models = s.opencode.models(&s).await.unwrap();
@@ -2658,12 +2528,7 @@ async fn dispatched_native_input_requires_a_readable_transcript_before_reusing_a
     let (result, events) = run(&service, input.clone()).await;
     assert!(result.unwrap_err().message.contains("503"));
 
-    let session = events
-        .iter()
-        .find(|e| e["type"] == "thread.started")
-        .unwrap()["thread_id"]
-        .as_str()
-        .unwrap();
+    let session = thread_id(&events).as_str().unwrap();
     let path = common::run_home(&service, Provider::Opencode, "protocol-test")
         .join("data/opencode/fixture-sessions.json");
     let mut history: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();

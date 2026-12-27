@@ -7,7 +7,6 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot, watch};
 
-#[cfg(target_os = "linux")]
 fn process_cpu_micros() -> u128 {
     let mut value = std::mem::MaybeUninit::<libc::timespec>::uninit();
     // SAFETY: a successful clock_gettime initializes the supplied timespec.
@@ -21,17 +20,19 @@ fn process_cpu_micros() -> u128 {
         + u128::try_from(value.tv_nsec).unwrap() / 1000
 }
 
-#[cfg(target_os = "linux")]
-async fn sample(enabled: bool, jobs: usize, lane: &'static str) -> (u128, u128) {
-    let subscriber = tracing_subscriber::fmt()
+fn sink_subscriber(enabled: bool) -> impl tracing::Subscriber + Send + Sync + 'static {
+    tracing_subscriber::fmt()
         .with_max_level(if enabled {
             tracing::level_filters::LevelFilter::INFO
         } else {
             tracing::level_filters::LevelFilter::OFF
         })
         .with_writer(std::io::sink)
-        .finish();
-    let dispatcher = tracing::Dispatch::new(subscriber);
+        .finish()
+}
+
+async fn sample(enabled: bool, jobs: usize, lane: &'static str) -> (u128, u128) {
+    let dispatcher = tracing::Dispatch::new(sink_subscriber(enabled));
     let (sender, mut receiver) = mpsc::channel::<crate::store::Job>(256);
     let (ready, initialized) = oneshot::channel();
     let actor = std::thread::spawn(move || {
@@ -66,7 +67,6 @@ async fn sample(enabled: bool, jobs: usize, lane: &'static str) -> (u128, u128) 
     (started.elapsed().as_micros(), process_cpu_micros() - cpu)
 }
 
-#[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "explicit caller telemetry overhead measurement; run alone"]
 async fn measure_writer_cost_sampling_overhead() {
@@ -114,15 +114,7 @@ async fn measure_lane(lane: &'static str) {
 }
 
 fn sample_report(enabled: bool, reports: usize) -> (u128, u128, u128) {
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(if enabled {
-            tracing::level_filters::LevelFilter::INFO
-        } else {
-            tracing::level_filters::LevelFilter::OFF
-        })
-        .with_writer(std::io::sink)
-        .finish();
-    tracing::subscriber::with_default(subscriber, || {
+    tracing::subscriber::with_default(sink_subscriber(enabled), || {
         let connection = Connection::open_in_memory().unwrap();
         let mut metrics = Metrics::new("write", 0, &connection);
         let completed = super::Completed {

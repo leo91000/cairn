@@ -517,6 +517,20 @@ mod tests {
         calls: Arc<AtomicUsize>,
     }
 
+    impl Blocking {
+        fn with_lock(lock: &Path) -> (Self, mpsc::Receiver<()>, mpsc::Sender<()>) {
+            let (entered, received) = mpsc::channel();
+            let (release, released) = mpsc::channel();
+            let work = Self {
+                _owner: crate::file_lock::exclusive(lock, "busy").unwrap(),
+                entered,
+                release: released,
+                calls: Arc::new(AtomicUsize::new(0)),
+            };
+            (work, received, release)
+        }
+    }
+
     #[async_trait]
     impl Work for Blocking {
         async fn run(&mut self) -> Result<()> {
@@ -572,20 +586,9 @@ mod tests {
         registry.workers.lock().unwrap().running = MAX_WORKERS;
         let run = crate::config::id();
         let lock = state.path().join("physical.lock");
-        let (entered, received) = mpsc::channel();
-        let (release, released) = mpsc::channel();
+        let (work, received, release) = Blocking::with_lock(&lock);
         let mut ticket = registry
-            .start(
-                state.path(),
-                &run,
-                &crate::config::id(),
-                Blocking {
-                    _owner: crate::file_lock::exclusive(&lock, "busy").unwrap(),
-                    entered,
-                    release: released,
-                    calls: Arc::new(AtomicUsize::new(0)),
-                },
-            )
+            .start(state.path(), &run, &crate::config::id(), work)
             .unwrap();
         assert!(received.try_recv().is_err());
         assert!(check(state.path(), &run).is_err());
@@ -673,21 +676,8 @@ mod tests {
         let attempt = crate::config::id();
         let other = crate::config::id();
         let lock = state.path().join("physical.lock");
-        let (entered, received) = mpsc::channel();
-        let (release, released) = mpsc::channel();
-        let mut ticket = registry
-            .start(
-                state.path(),
-                &run,
-                &attempt,
-                Blocking {
-                    _owner: crate::file_lock::exclusive(&lock, "busy").unwrap(),
-                    entered,
-                    release: released,
-                    calls: Arc::new(AtomicUsize::new(0)),
-                },
-            )
-            .unwrap();
+        let (work, received, release) = Blocking::with_lock(&lock);
+        let mut ticket = registry.start(state.path(), &run, &attempt, work).unwrap();
         received.recv_timeout(Duration::from_secs(3)).unwrap();
         // Reproduce the observable state between quarantine unlink and lease release.
         std::fs::remove_file(marker(state.path(), &run)).unwrap();
@@ -750,23 +740,9 @@ mod tests {
         let run = crate::config::id();
         let attempt = crate::config::id();
         let lock = state.path().join("physical.lock");
-        let owner = crate::file_lock::exclusive(&lock, "busy").unwrap();
-        let (entered, received) = mpsc::channel();
-        let (release, released) = mpsc::channel();
-        let calls = Arc::new(AtomicUsize::new(0));
-        let mut ticket = registry
-            .start(
-                state.path(),
-                &run,
-                &attempt,
-                Blocking {
-                    _owner: owner,
-                    entered,
-                    release: released,
-                    calls: calls.clone(),
-                },
-            )
-            .unwrap();
+        let (work, received, release) = Blocking::with_lock(&lock);
+        let calls = work.calls.clone();
+        let mut ticket = registry.start(state.path(), &run, &attempt, work).unwrap();
         received.recv_timeout(Duration::from_secs(3)).unwrap();
         assert!(matches!(
             ticket.wait(Duration::from_millis(20)).await,

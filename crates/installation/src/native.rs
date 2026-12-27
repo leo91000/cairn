@@ -86,6 +86,7 @@ pub(crate) use mode::matches as mode_matches;
 pub(crate) use node_budget::native_budget;
 pub(crate) use storage::ROOM_SHARE;
 
+pub(crate) use layout::data_root as data_path;
 #[cfg(unix)]
 pub use quota::migration::command as pool_migration;
 #[cfg(unix)]
@@ -194,10 +195,6 @@ pub(crate) fn controller_client(path: &std::path::Path) -> crate::error::Result<
         .local_socket(path)
         .build()
         .map_err(crate::error::Error::internal)
-}
-
-pub(crate) fn data_path(state: &std::path::Path) -> std::path::PathBuf {
-    layout::data_root(state)
 }
 
 #[cfg(test)]

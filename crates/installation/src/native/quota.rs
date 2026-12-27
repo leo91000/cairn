@@ -757,7 +757,6 @@ pub(super) fn exclusive_usage_with_storage(
             continue;
         }
         if let Ok(project) = owned_project(&workload, &file)
-            && project != 0
             && owners.insert(project, attempt).is_some()
         {
             return Ok(None);
@@ -836,7 +835,7 @@ pub(super) fn exclusive_usage_with_storage(
             overhead.max(unknown)
         }
     };
-    if matched.is_empty() || !owners.is_empty() {
+    if !owners.is_empty() {
         return Ok(None);
     }
     let physical = super::workspace::filesystem(&path)?;
@@ -878,7 +877,7 @@ pub(super) fn limit(root_path: &Path, bytes: u64) -> Result<()> {
     let root = open(root_path)?;
     let owner = quota_owner(root_path, &root)?;
     let project = owner.project;
-    if project == 0 || bytes < 1024 {
+    if bytes < 1024 {
         return Err(Error::conflict("Native directory has no project quota."));
     }
     let current = current(&root, project)?;
@@ -962,9 +961,6 @@ pub(super) fn monitored_usage(root_path: &Path) -> Result<(u64, bool)> {
 fn workload_quota(root_path: &Path) -> Result<Quota> {
     let root = open(root_path)?;
     let project = owned_project(root_path, &root)?;
-    if project == 0 {
-        return Err(Error::conflict("Native directory has no project quota."));
-    }
     current(&root, project)
 }
 
@@ -995,9 +991,6 @@ pub(super) fn recovery_pressure(
     let path = super::workspace::workload(state, run)?;
     let root = open(&path)?;
     let project = owned_project(&path, &root)?;
-    if project == 0 {
-        return Ok((Pressure::Unconfirmed, None));
-    }
     let quota = current(&root, project)?;
     let limit = quota.block_hard.saturating_mul(1024);
     // Use the mounted filesystem's geometry without allocating a probe in the
@@ -1042,9 +1035,6 @@ pub(super) fn retained_usage(
 )> {
     let root = open(root_path)?;
     let owner = quota_owner(root_path, &root)?;
-    if owner.project == 0 {
-        return Err(Error::conflict("Native directory has no project quota."));
-    }
     let usage = current(&root, owner.project)?;
     Ok((
         usage.space,
@@ -1263,7 +1253,7 @@ pub(super) async fn retire(control_root: &Path) -> Result<()> {
         Ok(bytes) => serde_json::from_slice(&bytes)?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let present = match tokio::fs::symlink_metadata(&workload).await {
-                Ok(metadata) if !metadata.is_dir() || metadata.file_type().is_symlink() => {
+                Ok(metadata) if !metadata.is_dir() => {
                     return Err(Error::conflict(
                         "Native workload is not an owned directory.",
                     ));

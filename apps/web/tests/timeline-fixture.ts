@@ -47,22 +47,18 @@ export function withTimeline(input: ChatEvent[]): { events: ChatEvent[], cards: 
     if (event.type.startsWith('item.') && item.type === 'agent_message') {
       const id = typeof item.id === 'string' && item.id ? `message:${turn}:${item.id}` : `message:${event.id}`
       const text = typeof item.text === 'string' && item.text ? item.text : event.text
+      const content: TimelineEntry['content'] = {
+        kind: 'agentMessage',
+        itemId: String(item.id ?? ''),
+        text,
+        state: event.type === 'item.completed' ? 'done' : 'running',
+      }
       const previous = cards.get(id)
       cards.set(id, {
-        ...(previous ?? card(event, id, {
-          kind: 'agentMessage',
-          itemId: String(item.id ?? ''),
-          text,
-          state: 'running',
-        })),
+        ...(previous ?? card(event, id, content)),
         revision: event.id,
         source: event.id,
-        content: {
-          kind: 'agentMessage',
-          itemId: String(item.id ?? ''),
-          text,
-          state: event.type === 'item.completed' ? 'done' : 'running',
-        },
+        content,
       })
       continue
     }

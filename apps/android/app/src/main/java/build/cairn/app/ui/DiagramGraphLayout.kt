@@ -318,7 +318,6 @@ internal fun layoutGraph(graph: GraphDiagram, measure: TextMeasure): Scene {
     }
 
     val edges = mutableListOf<LEdge>()
-    val flats = mutableListOf<LEdge>()
     for (link in links) {
         val edge = link.edge
         fun middle(id: String): Double {
@@ -330,7 +329,7 @@ internal fun layoutGraph(graph: GraphDiagram, measure: TextMeasure): Scene {
         val v = nearest(edge.to, nodes.getValue(u).rank.toDouble())
         if (u == v) continue
         val reversed = nodes.getValue(u).rank > nodes.getValue(v).rank
-        val layout =
+        edges.add(
             LEdge(
                 edge = edge,
                 index = link.index,
@@ -339,11 +338,10 @@ internal fun layoutGraph(graph: GraphDiagram, measure: TextMeasure): Scene {
                 reversed = reversed,
                 label = link.label,
             )
-        if (nodes.getValue(u).rank == nodes.getValue(v).rank) flats.add(layout)
-        else edges.add(layout)
+        )
     }
 
-    // Each edge becomes a chain of dummies, one per intermediate rank; labels take the middle one.
+    // Doubled lengths guarantee an intermediate rank at every edge midpoint for its label.
     fun lca(a: String?, b: String?): String? {
         val left = chainOf(a)
         val right = chainOf(b)
@@ -758,7 +756,6 @@ internal fun layoutGraph(graph: GraphDiagram, measure: TextMeasure): Scene {
     repeat(2) {
         for (edge in edges) {
             val inner = edge.chain.subList(1, edge.chain.size - 1)
-            if (inner.isEmpty()) continue
             val a = edge.chain[0]
             val b = edge.chain.last()
             fun target(node: LNode) = a.x + (b.x - a.x) * (node.rank - a.rank) / (b.rank - a.rank)
@@ -995,19 +992,7 @@ internal fun layoutGraph(graph: GraphDiagram, measure: TextMeasure): Scene {
         }
     }
 
-    if (titleBlock != null) {
-        items.add(
-            TextItem(
-                x = width / 2,
-                y = MARGIN + titleBlock.height / 2,
-                lines = titleBlock.lines,
-                size = TITLE_FONT,
-                weight = 600,
-                anchor = TextAnchor.MIDDLE,
-                fill = diagramTone("ink"),
-            )
-        )
-    }
+    if (titleBlock != null) items.add(sceneTitle(width, titleBlock))
 
     for (cluster in graph.clusters.sortedWith { a, b -> clusterDepth(a.id) - clusterDepth(b.id) }) {
         val box = boxes[cluster.id] ?: continue
@@ -1100,8 +1085,8 @@ internal fun layoutGraph(graph: GraphDiagram, measure: TextMeasure): Scene {
             return Pt(node.x + dx, node.y + side * depth)
         }
 
-        val startPoint = port(first, (chain.getOrNull(1) ?: last).x, 1)
-        val endPoint = port(last, (chain.getOrNull(chain.size - 2) ?: first).x, -1)
+        val startPoint = port(first, chain[1].x, 1)
+        val endPoint = port(last, chain[chain.size - 2].x, -1)
         var points =
             listOf(startPoint) + chain.subList(1, chain.size - 1).map { Pt(it.x, it.y) } + endPoint
 
@@ -1153,77 +1138,10 @@ internal fun layoutGraph(graph: GraphDiagram, measure: TextMeasure): Scene {
         edgeItems.addAll(headPaths(endHead, transform(tipEnd), axis(1.0), paint, strokeWidth))
         edgeItems.addAll(headPaths(startHead, transform(tipStart), axis(-1.0), paint, strokeWidth))
 
-        val labelNode = chain.find { it.kind == LKind.LABEL }
         if (edge.label != null) {
-            val middle = points[points.size / 2]
-            val before = points.getOrNull(points.size / 2 - 1) ?: middle
-            val at =
-                if (labelNode != null) Pt(labelNode.x, labelNode.y)
-                else Pt((middle.x + before.x) / 2, (middle.y + before.y) / 2)
-            labelItems.addAll(edgeLabel(edge.label, transform(at)))
+            val labelNode = chain[chain.size / 2]
+            labelItems.addAll(edgeLabel(edge.label, transform(Pt(labelNode.x, labelNode.y))))
         }
-    }
-
-    // Links between nodes of one rank run straight across it.
-    for (edge in flats) {
-        val source = edge.edge
-        if (source.line == EdgeLine.INVISIBLE) continue
-        val pair =
-            listOf(nodes.getValue(edge.u), nodes.getValue(edge.v)).sortedWith { left, right ->
-                sortOrder(left.x - right.x)
-            }
-        val a = pair[0]
-        val b = pair[1]
-        val forward = a.key == (if (edge.reversed) edge.v else edge.u)
-        val startHead = if (forward) source.start else source.end
-        val endHead = if (forward) source.end else source.start
-        val tipStart = Pt(a.x + a.w / 2 + a.extra, a.y)
-        val tipEnd = Pt(b.x - b.w / 2, b.y)
-        val from = Pt(tipStart.x + headInset(startHead), a.y)
-        val to = Pt(tipEnd.x - headInset(endHead), b.y)
-        val third = (to.x - from.x) / 3
-        val paint = edgePaint(source)
-        val strokeWidth = edgeWidth(source)
-        val origin = transform(Pt(0.0, 0.0))
-        val unit = transform(Pt(1.0, 0.0))
-        val across = Pt(unit.x - origin.x, unit.y - origin.y)
-        val start = transform(from)
-        val control1 = transform(Pt(from.x + third, from.y))
-        val control2 = transform(Pt(to.x - third, to.y))
-        val end = transform(to)
-        edgeItems.add(
-            PathItem(
-                d =
-                    listOf(
-                        PathCommand.Move(start.x, start.y),
-                        PathCommand.Cubic(
-                            control1.x,
-                            control1.y,
-                            control2.x,
-                            control2.y,
-                            end.x,
-                            end.y,
-                        ),
-                    ),
-                stroke = paint,
-                width = strokeWidth,
-                dash =
-                    if (source.line == EdgeLine.DOTTED || source.style?.dashed == true)
-                        listOf(4.0, 4.0)
-                    else null,
-            )
-        )
-        edgeItems.addAll(headPaths(endHead, transform(tipEnd), across, paint, strokeWidth))
-        edgeItems.addAll(
-            headPaths(startHead, transform(tipStart), Pt(-across.x, -across.y), paint, strokeWidth)
-        )
-        if (edge.label != null)
-            labelItems.addAll(
-                edgeLabel(
-                    edge.label,
-                    transform(Pt((from.x + to.x) / 2, a.y - edge.label.height / 2 - 6)),
-                )
-            )
     }
 
     for (loop in loops) {

@@ -3,7 +3,6 @@ package build.cairn.app.ui
 import android.app.Application
 import androidx.compose.runtime.*
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.input.InputModeManager
 import androidx.compose.ui.platform.LocalInputModeManager
@@ -14,7 +13,6 @@ import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.test.core.app.ApplicationProvider
 import build.cairn.app.data.*
@@ -22,7 +20,6 @@ import build.cairn.app.diagnostics.PerfOperation
 import build.cairn.app.diagnostics.PerfScreen
 import build.cairn.app.diagnostics.Performance
 import build.cairn.app.diagnostics.UploadCadence
-import java.io.File
 import java.util.concurrent.TimeUnit
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.buildJsonObject
@@ -101,7 +98,7 @@ abstract class ChatSwipeCases {
             field.assertIsDisplayed()
             compose.onNodeWithContentDescription("Demander").assertIsDisplayed()
             compose.onNodeWithContentDescription("Fermer les questions à côté").assertIsDisplayed()
-            screenshot("side-question-screen", screen)
+            compose.screenshot("side-question-screen") { screen }
         }
 
     @Test
@@ -336,17 +333,6 @@ abstract class ChatSwipeCases {
         Assert.assertTrue(visibleWidth() > 2 * step)
     }
 
-    private fun screenshot(name: String, target: SemanticsNodeInteraction = compose.onRoot()) {
-        val dir = System.getProperty("cairn.screenshots.dir") ?: return
-        File(dir).mkdirs()
-        File(dir, "$name.png").outputStream().use {
-            target
-                .captureToImage()
-                .asAndroidBitmap()
-                .compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
-        }
-    }
-
     @Test
     fun onlyTheSelectedChatKeepsALiveStream() = withChats {
         open("Chat récent")
@@ -483,31 +469,15 @@ abstract class ChatSwipeCases {
         test: () -> Unit,
     ) {
         MockWebServer().use { server ->
-            val agent =
-                Agent(
-                    exclusiveNodes = emptyList(),
-                    plugins = emptyList(),
-                    revision = "",
-                    createdAt = 0,
-                    access =
-                        AccessPolicy(
-                            mcpTools = build.cairn.contracts.McpTools(emptyMap()),
-                            projects = null,
-                            skills = null,
-                            mcps = null,
-                        ),
-                    id = MAIN_AGENT_ID,
-                    name = "Agent principal",
+            val agent = mainAgentFixture("Agent principal")
+            val recent =
+                Chat(
+                    id = "35bcbcf2-6d5f-5c5e-955f-b5256afbdffc",
+                    title = "Chat récent",
+                    updatedAt = 300,
                 )
             val chats =
-                if (single)
-                    listOf(
-                        Chat(
-                            id = "35bcbcf2-6d5f-5c5e-955f-b5256afbdffc",
-                            title = "Chat récent",
-                            updatedAt = 300,
-                        )
-                    )
+                if (single) listOf(recent)
                 else
                     listOf(
                         Chat(
@@ -515,11 +485,7 @@ abstract class ChatSwipeCases {
                             title = "Chat ancien",
                             updatedAt = 100,
                         ),
-                        Chat(
-                            id = "35bcbcf2-6d5f-5c5e-955f-b5256afbdffc",
-                            title = "Chat récent",
-                            updatedAt = 300,
-                        ),
+                        recent,
                         Chat(
                             id = "bd8d3a56-d149-50fb-add8-e245382bdd5b",
                             title = "Chat intermédiaire",
@@ -638,18 +604,10 @@ abstract class ChatSwipeCases {
                                 )
                             val frame =
                                 "event: batch\nid: ${events.lastOrNull()?.id ?: 0}\ndata: ${wireJson.encodeToString(batch)}\n\n"
-                            return MockResponse()
-                                .setHeader("Content-Type", "text/event-stream")
-                                .setBody(frame + ": keepalive\n\n".repeat(10000))
-                                .throttleBody(
-                                    frame.toByteArray().size.toLong(),
-                                    1,
-                                    TimeUnit.SECONDS,
-                                )
-                                .apply {
-                                    if (slowNeighbor && chat?.title == "Chat intermédiaire")
-                                        setBodyDelay(750, TimeUnit.MILLISECONDS)
-                                }
+                            return throttledFrameResponse(frame).apply {
+                                if (slowNeighbor && chat?.title == "Chat intermédiaire")
+                                    setBodyDelay(750, TimeUnit.MILLISECONDS)
+                            }
                         }
                         val body =
                             when (path) {
@@ -664,24 +622,7 @@ abstract class ChatSwipeCases {
                                     """{"connected":true,"models":[]}"""
                                 "/api/installations/fixture/api/overview" ->
                                     installationOverviewFixture()
-                                else ->
-                                    if (
-                                        request.requestUrl
-                                            ?.encodedPath
-                                            ?.endsWith("/api/projects") == true
-                                    )
-                                        """{"projects":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/agents") ==
-                                            true
-                                    )
-                                        """{"agents":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
-                                            true
-                                    )
-                                        """{"mcps":[]}"""
-                                    else "[]"
+                                else -> emptyCollectionBody(request.requestUrl?.encodedPath)
                             }
                         return MockResponse().setBody(body)
                     }
@@ -701,34 +642,24 @@ abstract class ChatSwipeCases {
                     beaconOrigin = server.url("/").toString(),
                 )
             this.vm = vm
-            val models = ViewModelStore().apply { put("fixture", vm) }
             val uploadCadence = UploadCadence()
-            var mounted by mutableStateOf(true)
-            try {
-                restoration.setContent {
-                    if (mounted) {
-                        val state by vm.state.collectAsStateWithLifecycle()
-                        CompositionLocalProvider(
-                            LocalPerformanceUploadCadence provides uploadCadence
-                        ) {
-                            CairnTheme {
-                                inputMode = LocalInputModeManager.current
-                                CairnApp(
-                                    vm = vm,
-                                    targetChat = incomingChat,
-                                    targetCacheScope =
-                                        if (state.installation != null) vm.api.cacheScope else "",
-                                    consumedTarget = { incomingChat = "" },
-                                )
-                            }
+            FixtureUi(compose).use { ui ->
+                ui.setContent(vm, restoration) {
+                    val state by vm.state.collectAsStateWithLifecycle()
+                    CompositionLocalProvider(LocalPerformanceUploadCadence provides uploadCadence) {
+                        CairnTheme {
+                            inputMode = LocalInputModeManager.current
+                            CairnApp(
+                                vm = vm,
+                                targetChat = incomingChat,
+                                targetCacheScope =
+                                    if (state.installation != null) vm.api.cacheScope else "",
+                                consumedTarget = { incomingChat = "" },
+                            )
                         }
                     }
                 }
                 test()
-            } finally {
-                compose.runOnIdle { mounted = false }
-                compose.waitForIdle()
-                compose.runOnIdle { models.clear() }
             }
         }
     }

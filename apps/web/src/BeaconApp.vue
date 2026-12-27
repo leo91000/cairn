@@ -107,9 +107,9 @@ let restoredDraftScope = ''
 const PrivacyPolicy = defineAsyncComponent(() => import('./views/PrivacyPolicy.vue'))
 const PluginOAuthCallback = defineAsyncComponent(() => import('./views/PluginOAuthCallback.vue'))
 const PerformanceSettings = defineAsyncComponent(() => import('./components/PerformanceSettings.vue'))
-const appRouter = useRouter()
-const performanceDiagnostics = startClientPerformance(appRouter)
-const stopAnalyticsRouter = analytics.attachRouter(appRouter)
+const router = useRouter()
+const performanceDiagnostics = startClientPerformance(router)
+const stopAnalyticsRouter = analytics.attachRouter(router)
 onScopeDispose(() => {
   performanceDiagnostics.stop()
   stopAnalyticsRouter()
@@ -138,6 +138,11 @@ const showNotifications = ref(false)
 const showPerformance = ref(false)
 const ready = ref(false)
 const navigationPending = ref(false)
+// The shared redirect flag also resets when Back restores the departing page.
+watch(() => state.redirecting, (redirecting) => {
+  if (!redirecting)
+    navigationPending.value = false
+}, { flush: 'sync' })
 const email = ref('')
 const hasAlternativeSignIn = computed(() => options.value.passkeys || options.value.google || options.value.github)
 const busy = ref(false)
@@ -166,7 +171,6 @@ const deviceError = ref('')
 const confirmDetach = ref(false)
 const confirmForget = ref(false)
 const installation = ref<BeaconInstallation | null>(null)
-const router = useRouter()
 const installationOptions = computed(() => buildInstallationOptions(session.value?.installations ?? []))
 const authorizePage = window.location.pathname === '/authorize'
 const claimPage = window.location.pathname === '/claim'
@@ -319,7 +323,6 @@ watch(() => state.authenticated, (authenticated) => {
     resetFilView()
   if (!authenticated && session.value?.authenticated) {
     session.value = null
-    installation.value = null
     showMethods.value = false
     showSecurity.value = false
     showIdentityConfirmation.value = false
@@ -359,7 +362,7 @@ async function loadSession() {
       if (!account?.authenticated && !claimPage && !authorizePage)
         analytics.trackScreen('sign_in')
       else
-        analytics.trackRoute(appRouter.currentRoute?.value)
+        analytics.trackRoute(router.currentRoute?.value)
     }
   }
   catch {
@@ -383,7 +386,6 @@ async function signOut() {
     showMethods.value = false
     showSecurity.value = false
     showIdentityConfirmation.value = false
-    installation.value = null
     claimCode.value = ''
     deviceCode.value = ''
     deviceReview.value = null
@@ -391,7 +393,6 @@ async function signOut() {
     deviceError.value = ''
     confirmDetach.value = false
     confirmForget.value = false
-    state.installationId = ''
     email.value = ''
     if (leavingInstallation)
       window.location.assign(`${beaconOrigin}/`)
@@ -518,34 +519,21 @@ async function approveDevice() {
   }
 }
 
-async function detachInstallation() {
+async function removeInstallation(action: 'detach' | 'forget') {
   if (!installation.value)
     return
   busy.value = true
   error.value = ''
   try {
-    await installationRequest(`${installation.value.id}/detach`)
+    if (action === 'detach')
+      await installationRequest(`${installation.value.id}/detach`)
+    else
+      await installationRequest(encodeURIComponent(installation.value.id), undefined, 'DELETE')
     redirect(`${beaconOrigin}/`)
   }
   catch (cause) {
-    error.value = cause instanceof Error ? cause.message : 'Unable to detach the installation.'
-  }
-  finally {
-    busy.value = false
-  }
-}
-
-async function forgetInstallation() {
-  if (!installation.value)
-    return
-  busy.value = true
-  error.value = ''
-  try {
-    await installationRequest(encodeURIComponent(installation.value.id), undefined, 'DELETE')
-    redirect(`${beaconOrigin}/`)
-  }
-  catch (cause) {
-    error.value = cause instanceof Error ? cause.message : 'Unable to revoke the installation.'
+    const fallback = action === 'detach' ? 'Unable to detach the installation.' : 'Unable to revoke the installation.'
+    error.value = cause instanceof Error ? cause.message : fallback
   }
   finally {
     busy.value = false
@@ -644,7 +632,6 @@ async function navigateInstallation(value: { id: string, slug?: string }, destin
     redirect(target.href)
   }
   catch (cause) {
-    navigationPending.value = false
     state.redirecting = false
     error.value = cause instanceof Error ? cause.message : 'Unable to open this installation.'
   }
@@ -1159,7 +1146,7 @@ onMounted(async () => {
                   size="small"
                   class="rounded-full"
                   :disabled="busy"
-                  @click="detachInstallation"
+                  @click="removeInstallation('detach')"
                 >
                   Confirm detachment
                 </UiButton>
@@ -1202,7 +1189,7 @@ onMounted(async () => {
                   size="small"
                   class="rounded-full"
                   :disabled="busy"
-                  @click="forgetInstallation"
+                  @click="removeInstallation('forget')"
                 >
                   Confirm revocation
                 </UiButton>

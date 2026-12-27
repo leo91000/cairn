@@ -7,9 +7,12 @@ import { once } from 'node:events'
 import { readFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { createServer as createTcpServer } from 'node:net'
+import { performance } from 'node:perf_hooks'
 import process from 'node:process'
 import { setTimeout } from 'node:timers/promises'
 import { promisify } from 'node:util'
+import { createBeaconMailbox } from './beacon-smoke.mjs'
+import { cleanupSmoke } from './smoke-cleanup.mjs'
 
 const exec = promisify(execFile)
 const image = process.argv[2]
@@ -34,14 +37,7 @@ async function docker(...args) {
 const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })
 const fcmAccount = JSON.stringify({ project_id: 'fixture-only', client_email: 'fixture@example.test', private_key: privateKey.export({ type: 'pkcs8', format: 'pem' }) })
 
-const messages = []
-const mail = createServer(async (request, response) => {
-  let body = ''
-  for await (const chunk of request)
-    body += chunk
-  messages.push(JSON.parse(body).text)
-  response.writeHead(200).end('{}')
-})
+const { mail, signIn } = createBeaconMailbox()
 const reservation = createServer()
 const databaseReservation = createServer()
 let tlsConnections = 0
@@ -64,7 +60,34 @@ async function ready() {
   throw new Error('Exact beacon image did not become ready')
 }
 
+async function expectDatabaseLoss() {
+  const deadline = performance.now() + 8000
+  while (true) {
+    const timeout = Math.min(1000, Math.ceil(deadline - performance.now()))
+    if (timeout <= 0)
+      break
+    const signal = AbortSignal.timeout(timeout)
+    try {
+      const probe = await fetch(`${origin}/health`, { signal })
+      await probe.body.cancel()
+      if (probe.status === 503 && performance.now() <= deadline)
+        return
+    }
+    catch (error) {
+      if (!signal.aborted)
+        throw error
+    }
+
+    const remaining = deadline - performance.now()
+    if (remaining > 0)
+      await setTimeout(Math.min(200, remaining))
+  }
+
+  assert.fail('Cached readiness must detect database loss within eight seconds')
+}
+
 async function main() {
+  let cleaned
   try {
     mail.listen(0, '127.0.0.1')
     reservation.listen(0, '127.0.0.1')
@@ -149,17 +172,7 @@ async function main() {
     assert.ok(tlsConnections > 0, 'Packaged node gateway must attempt its TLS connection')
     await docker('exec', name, 'sh', '-c', `kill "$(cat ${gatewayRoot}/pid)"`)
 
-    const post = (path, body) => fetch(`${origin}${path}`, {
-      method: 'POST',
-      headers: { 'origin': origin, 'content-type': 'application/json' },
-      body: JSON.stringify(body),
-    })
-    const requested = await post('/api/account/email-code', { email: `${name}@example.test` })
-    assert.equal(requested.status, 202)
-    const challenge = await requested.json()
-    const verified = await post('/api/account/verify', { challenge: challenge.challenge, code: messages[0].match(/\b\d{8}\b/)[0] })
-    assert.equal(verified.status, 200, 'Image must support sign-in against migrated Postgres')
-    const cookie = verified.headers.get('set-cookie').split(';')[0]
+    const { cookie } = await signIn(origin, `${name}@example.test`)
     await docker('restart', name)
     await ready()
     const session = await fetch(`${origin}/api/account/session`, { headers: { cookie } })
@@ -168,24 +181,16 @@ async function main() {
     assert.equal(nativePush.status, 200)
     assert.deepEqual(await nativePush.json(), { enabled: true }, 'FCM configuration must accept environment-only credentials')
     await docker('stop', `${name}-db`)
-    let unavailable = false
-    for (let attempt = 0; attempt < 40; attempt++) {
-      const probe = await fetch(`${origin}/health`)
-      unavailable = probe.status === 503
-      await probe.body.cancel()
-      if (unavailable)
-        break
-      await setTimeout(200)
-    }
-
-    assert.ok(unavailable, 'Cached readiness must detect database loss within eight seconds')
+    await expectDatabaseLoss()
     await docker('start', `${name}-db`)
     await ready()
-    console.warn(`Beacon exact-image smoke passed: ${image}; commit ${commit}; SPA, migrations, sign-in, restart and database readiness`)
   }
   finally {
-    await Promise.all([docker('rm', '-f', name).catch(() => {}), docker('rm', '-f', `${name}-db`).catch(() => {})])
-    await docker('volume', 'rm', `${name}-data`).catch(() => {})
+    cleaned = await cleanupSmoke({
+      'remove Beacon container': () => docker('rm', '-f', name),
+      'remove Postgres container': () => docker('rm', '-f', `${name}-db`),
+      'remove Postgres volume': () => docker('volume', 'rm', `${name}-data`),
+    })
     mail.closeAllConnections()
     await new Promise(resolve => mail.close(resolve))
     if (reservation.listening)
@@ -195,6 +200,9 @@ async function main() {
     if (tlsProbe.listening)
       await new Promise(resolve => tlsProbe.close(resolve))
   }
+
+  assert.ok(cleaned, 'Beacon smoke cleanup failed')
+  console.warn(`Beacon exact-image smoke passed: ${image}; commit ${commit}; SPA, migrations, sign-in, restart and database readiness`)
 }
 
 main().catch((error) => {

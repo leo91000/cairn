@@ -305,7 +305,7 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
             let mut status = directory::status(&controller.state, run).await?;
             if let Some(mounted) = controller.mounted.lock().await.get(*run) {
                 status =
-                    status.suspended(mounted.volume.paused(), mounted.volume.cpu_pause_reason()?);
+                    status.suspended(mounted.volume.paused(), mounted.volume.cpu_pause_reason());
             }
             serde_json::to_value(status)?
         }
@@ -583,11 +583,6 @@ impl Controller {
             tokio::fs::File::open(&staging).await?.sync_all().await?;
         }
         erase_native_attempts(self, run).await?;
-        for directory in [self.state.join("roots"), self.data.join("runner-plans")] {
-            if directory.is_dir() {
-                tokio::fs::File::open(directory).await?.sync_all().await?;
-            }
-        }
         if let Some(retirement) = &retirement {
             retirement.commit(&root).await?;
         } else {
@@ -709,10 +704,8 @@ impl Controller {
                     request_id,
                     job_id: None,
                 }),
-                Operation::ResumeTurn { .. } => {
-                    if let Some(resume) = &resume {
-                        self.record_native_no_start(id, &resume.turn).await?;
-                    }
+                Operation::ResumeTurn { turn_id, .. } => {
+                    self.record_native_no_start(id, &turn_id).await?;
                     Err(resume_paused_by_storage())
                 }
                 _ => Err(Error::coded(
@@ -846,7 +839,3 @@ impl Controller {
             .ok_or_else(|| turn_receipt_unavailable("Execution environment is not active."))
     }
 }
-
-// Called only after old workloads and block devices are fenced. Temporary
-// anonymous bases/clones have no authority; conventional committed disks remain.
-// Base cache cleanup follows pin recovery so link counts show only durable intents.

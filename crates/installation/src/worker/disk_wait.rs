@@ -36,13 +36,9 @@ pub(super) fn capacity_update(
             name.to_owned()
         }
     };
-    if let Some(nodes) = previous
-        .strip_prefix(CAPACITY_WAIT_REASON)
-        .and_then(|s| s.trim_start().strip_prefix(NO_CAPACITY))
-        .and_then(|s| s.strip_prefix(CAPACITY_DETAILS))
-    {
+    if let Some(nodes) = persisted_candidates(previous) {
         for (index, report) in candidates(nodes).enumerate() {
-            if let Some(name) = measured_node(report) {
+            if let Some((name, _)) = measured_node(report) {
                 let identity = key(old_nodes, index, name);
                 if measured.is_empty() {
                     displayed = Some(identity.clone());
@@ -92,7 +88,7 @@ pub(super) fn capacity_update(
     for (index, report) in candidates(nodes).enumerate() {
         let fresh = report.strip_suffix(FRESH_SAMPLE);
         let checking = checking_node(report).or(fresh);
-        let Some(name) = measured_node(report).or(checking) else {
+        let Some(name) = measured_node(report).map(|(name, _)| name).or(checking) else {
             reports.push(report.to_owned());
             continue;
         };
@@ -144,13 +140,20 @@ fn placement_reason(reports: &[String]) -> String {
     )
 }
 
-fn measured_node(report: &str) -> Option<&str> {
+fn persisted_candidates(reason: &str) -> Option<&str> {
+    reason
+        .strip_prefix(CAPACITY_WAIT_REASON)?
+        .trim_start()
+        .strip_prefix(NO_CAPACITY)?
+        .strip_prefix(CAPACITY_DETAILS)
+}
+
+fn measured_node(report: &str) -> Option<(&str, Option<&str>)> {
     if let Some(name) = report.strip_suffix(UNKNOWN_DEFICIT) {
-        return Some(name);
+        return Some((name, None));
     }
     let (name, deficit) = report.rsplit_once(" needs ")?;
-    shortfall_gb(deficit)?;
-    Some(name)
+    Some((name, Some(shortfall_gb(deficit)?)))
 }
 
 fn checking_node(report: &str) -> Option<&str> {
@@ -184,19 +187,13 @@ fn candidates(nodes: &str) -> impl Iterator<Item = &str> {
 /// A fresh report can advance a shortage or a pending disk check.
 /// Slot and workspace waits keep their original delay.
 pub(super) fn disk_candidates(reason: &str, ids: Vec<String>) -> Vec<String> {
-    let Some(nodes) = reason
-        .strip_prefix(CAPACITY_WAIT_REASON)
-        .and_then(|s| s.trim_start().strip_prefix(NO_CAPACITY))
-        .and_then(|s| s.strip_prefix(CAPACITY_DETAILS))
-    else {
+    let Some(nodes) = persisted_candidates(reason) else {
         return ids;
     };
     ids.into_iter()
         .zip(candidates(nodes))
         .filter_map(|(id, report)| {
-            measured_node(report)
-                .or_else(|| checking_node(report))
-                .map(|_| id)
+            (measured_node(report).is_some() || checking_node(report).is_some()).then_some(id)
         })
         .collect()
 }
@@ -226,11 +223,9 @@ pub(crate) fn disk_wait_detail(detail: &str) -> Option<DiskWait> {
     if let Some(nodes) = detail.strip_prefix(CAPACITY_DETAILS) {
         let mut checking = None;
         for node in candidates(nodes) {
-            if let Some(name) = measured_node(node) {
+            if let Some((name, amount)) = measured_node(node) {
                 wait.node_name = Some(name.to_owned());
-                wait.shortfall_gb = node[name.len()..]
-                    .strip_prefix(" needs ")
-                    .and_then(shortfall_gb);
+                wait.shortfall_gb = amount.map(str::to_owned);
                 wait.checking = false;
                 return Some(wait);
             }
@@ -269,7 +264,7 @@ pub(crate) fn disk_wait_detail(detail: &str) -> Option<DiskWait> {
     Some(wait)
 }
 
-fn shortfall_gb(deficit: &str) -> Option<String> {
+fn shortfall_gb(deficit: &str) -> Option<&str> {
     let (amount, reason) = deficit.split_once(" GB more disk space (")?;
     let reason = reason.strip_suffix(')')?;
     if reason.is_empty() || reason.contains(['(', ')']) {
@@ -279,5 +274,5 @@ fn shortfall_gb(deficit: &str) -> Option<String> {
         .parse::<f64>()
         .ok()
         .filter(|n| n.is_finite() && *n > 0.0)?;
-    Some(amount.to_owned())
+    Some(amount)
 }

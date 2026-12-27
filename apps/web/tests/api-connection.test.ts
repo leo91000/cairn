@@ -48,6 +48,28 @@ function json(value: unknown, status = 200) {
   return new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json' } })
 }
 
+it('rejects malformed upload successes and preserves the HTTP status for malformed errors', async () => {
+  let status = 200
+  vi.stubGlobal('XMLHttpRequest', class {
+    status = status
+    upload = {}
+    responseText = '<html>'
+    onload!: () => void
+    onloadend!: () => void
+    open() {}
+    setRequestHeader() {}
+    getResponseHeader() { return null }
+    send() {
+      this.onload()
+      this.onloadend()
+    }
+  })
+
+  await expect(client.apiUpload('/attachments', new Blob())).rejects.toBeInstanceOf(SyntaxError)
+  status = 500
+  await expect(client.apiUpload('/attachments', new Blob())).rejects.toMatchObject({ status })
+})
+
 function successful(url: string) {
   if (url.endsWith('/agents'))
     return json({ agents: [] })
@@ -284,7 +306,7 @@ it.each(['workspace', 'page'])('keeps newer MCP connection state from a %s load 
   let mcpReads = 0
   request.mockImplementation((url: string) => {
     if (url.endsWith('/agents'))
-      return ++agentReads === 1 ? agents.promise : json([])
+      return ++agentReads === 1 ? agents.promise : successful(url)
     if (url.endsWith('/mcps'))
       return json({ mcps: [{ id: 'fixture-mcp', state: ++mcpReads === 1 ? 'needs-auth' : 'connected' }] })
     return successful(url)
@@ -293,7 +315,7 @@ it.each(['workspace', 'page'])('keeps newer MCP connection state from a %s load 
   await vi.advanceTimersByTimeAsync(0)
   await (source === 'workspace' ? client.refresh() : client.refreshMcps())
   expect(client.state.mcps[0].state).toBe('connected')
-  agents.resolve(json([]))
+  agents.resolve(successful('/agents'))
   await older
   expect(client.state.mcps[0].state).toBe('connected')
 })

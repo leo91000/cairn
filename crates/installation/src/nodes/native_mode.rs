@@ -101,9 +101,7 @@ pub(crate) fn acknowledge_plan(
     db.update_run_placement(
         run_id,
         crate::nodes::run_placement::PlacementChanges {
-            native_mode: Some(serde_json::from_value(serde_json::json!(
-                placement["nativeMode"]
-            ))?),
+            native_mode: Some(attempt.native_mode),
             native_mode_interruption: Some(None),
             ..Default::default()
         },
@@ -431,18 +429,12 @@ pub(crate) async fn change_live(
 }
 
 #[cfg(test)]
-use crate::attempt_fixture::*;
-
-#[cfg(test)]
-use crate::node_fixture::*;
-
-#[cfg(test)]
-use crate::run_fixture::DbRunFixture;
-
-#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent_fixture::StoreAgentFixture;
+    use crate::{
+        agent_fixture::StoreAgentFixture, attempt_fixture::StoreAttemptFixture,
+        node_fixture::StoreNodeFixture, run_fixture::DbRunFixture,
+    };
 
     #[test]
     fn protected_mode_requires_the_current_controller_acknowledgement() {
@@ -519,7 +511,6 @@ mod tests {
             )
             .await
             .unwrap();
-        let placement = json!({ "nodeId": node_id, "nativeMode": mode });
         let run_key = run_id.clone();
         let error = store
             .transaction(move |db| acknowledge_plan(db, &run_key, &attempt_id, &placement))

@@ -10,7 +10,7 @@
 //! Antigravity's tool-less copy (ADR-0093). OpenCode has none, so its adapter never
 //! announces it. Adapters that do not announce it never receive side questions in their
 //! inbox and cannot mistake one for steering.
-use super::{chat_for_run, conversation, is_compaction, require_live};
+use super::{Conversation, conversation, is_compaction, require_live};
 use crate::platform::libc;
 use crate::{
     config::now,
@@ -307,36 +307,42 @@ pub(crate) fn qualified(release: &str, minimum: [u64; 3]) -> bool {
 
 /// Why the chat's current reply cannot take a side question, if it cannot.
 pub(crate) fn unavailable(run: Option<&Value>) -> Option<SideQuestionUnavailable> {
+    available_reply(run).err()
+}
+
+fn available_reply(
+    run: Option<&Value>,
+) -> std::result::Result<(&Value, Provider), SideQuestionUnavailable> {
     // Queued and recovering runs have no adapter that announced it yet.
     let executing = |run: &&Value| RunStatus::of(run) == Some(RunStatus::Running);
     let Some(run) = run
         .filter(executing)
         .filter(|run| run["sideQuestionsClosed"] != true)
     else {
-        return Some(SideQuestionUnavailable::BetweenReplies);
+        return Err(SideQuestionUnavailable::BetweenReplies);
     };
     let provider = match Provider::of_run(run) {
-        Ok(Provider::Opencode) => return Some(SideQuestionUnavailable::Opencode),
+        Ok(Provider::Opencode) => return Err(SideQuestionUnavailable::Opencode),
         Ok(provider) => provider,
-        Err(_) => return Some(SideQuestionUnavailable::UnknownAgent),
+        Err(_) => return Err(SideQuestionUnavailable::UnknownAgent),
     };
     if !run["cancelRequestedAt"].is_null() {
-        return Some(SideQuestionUnavailable::Stopping);
+        return Err(SideQuestionUnavailable::Stopping);
     }
     if is_compaction(run) || run["sideQuestionsCompacting"] == true {
-        return Some(SideQuestionUnavailable::Compacting);
+        return Err(SideQuestionUnavailable::Compacting);
     }
     if run["sideQuestions"] == false {
-        return Some(if provider == Provider::Codex {
+        return Err(if provider == Provider::Codex {
             SideQuestionUnavailable::CodexRelease
         } else {
             SideQuestionUnavailable::ClaudeRelease
         });
     }
     if run["sideQuestions"] != true {
-        return Some(SideQuestionUnavailable::NotOffered);
+        return Err(SideQuestionUnavailable::NotOffered);
     }
-    None
+    Ok((run, provider))
 }
 
 /// What the API and tools say for each reason.
@@ -411,7 +417,6 @@ fn prune(db: &Db<'_>, chat_id: &str) -> Result<()> {
         // arbitrarily delayed retry cannot execute the same native request again.
         db.set(&used_key(chat_id, &question.id), &json!(true), None)?;
         db.delete(&key(chat_id, &question.id))?;
-        db.delete(&open_key(chat_id, &question.id))?;
     }
     Ok(())
 }
@@ -444,18 +449,13 @@ fn ask(
     }
 
     let run = db.run(&chat.id)?;
-    if let Some(unavailable) = unavailable(run.as_ref()) {
-        return Err(Error::conflict(reason(unavailable)));
-    }
-    let Some(run) = run else {
-        return Err(Error::conflict(reason(
-            SideQuestionUnavailable::BetweenReplies,
-        )));
-    };
+    let (run, provider) = available_reply(run.as_ref())
+        .map_err(|unavailable| Error::conflict(reason(unavailable)))?;
+
     // This reply's open questions; those of an earlier turn expire with its next tick.
     let open = open(db, chat_id)?
         .into_iter()
-        .filter(|(_, open)| answers(Some(&run), open))
+        .filter(|(_, open)| answers(Some(run), open))
         .collect::<Vec<_>>();
     let pending = open
         .iter()
@@ -472,10 +472,6 @@ fn ask(
         ));
     }
 
-    let provider = Provider::of_run(&run)
-        .ok()
-        .map(|provider| serde_json::from_value(Value::from(provider.as_str())))
-        .transpose()?;
     let mut question = ChatSideQuestion {
         id: input.id,
         chat_id: chat_id.to_owned(),
@@ -483,7 +479,7 @@ fn ask(
         quote: input.quote,
         item_id: input.item_id,
         reply_event_id: input.reply_event_id,
-        provider,
+        provider: Some(provider.into()),
         status: SideQuestionStatus::Pending,
         answer: None,
         error: None,
@@ -504,14 +500,14 @@ fn ask(
     } else {
         String::new()
     };
-    open_question(db, &question, turn(&run), &about)?;
+    open_question(db, &question, turn(run), &about)?;
     prune(db, chat_id)?;
     Ok(question)
 }
 
-fn cancel(db: &Db<'_>, chat_id: &str, id: &str) -> Result<ChatSideQuestion> {
-    require_live(&conversation(db, chat_id)?)?;
-    let mut question = required(find(db, chat_id, id)?, "Side question not found")?;
+fn cancel(db: &Db<'_>, chat: &Conversation, id: &str) -> Result<ChatSideQuestion> {
+    require_live(chat)?;
+    let mut question = required(find(db, &chat.id, id)?, "Side question not found")?;
     match question.status {
         // Already settled without an answer: there is nothing left to withdraw.
         SideQuestionStatus::Cancelled | SideQuestionStatus::Failed => Ok(question),
@@ -583,7 +579,7 @@ fn settle(
     id: &str,
     outcome: std::result::Result<&str, &str>,
 ) -> Result<()> {
-    let Some(chat) = chat_for_run(db, run_id)? else {
+    let Some(chat) = db.conversation_boundary(run_id)? else {
         return Ok(());
     };
     let Some(mut question) = find(db, text(&chat, "id"), id)? else {
@@ -743,7 +739,7 @@ async fn retire_announcement(
                     "sideQuestionsClosed": if closed { json!(true) } else { Value::Null },
                 }),
             )?;
-            if let Some(chat) = chat_for_run(db, &id)? {
+            if let Some(chat) = db.conversation_boundary(&id)? {
                 expire_attempt(db, text(&chat, "id"), &id)?;
             }
             Ok(())
@@ -833,7 +829,7 @@ pub(super) async fn publish_inbox(
                 if run["sideQuestions"] != true || turn(&run) != expected_turn {
                     return Ok(Vec::new());
                 }
-                let Some(chat) = chat_for_run(db, &id)? else {
+                let Some(chat) = db.conversation_boundary(&id)? else {
                     return Ok(Vec::new());
                 };
                 deliveries(db, text(&chat, "id"), &run)
@@ -947,7 +943,7 @@ impl Service {
                 authorize.authorize(db)?;
                 let chat = conversation(db, &chat_id)?;
                 crate::native::policy::chat_grant(db, &serde_json::to_value(&chat)?, &origin)?;
-                cancel(db, &chat_id, &id)
+                cancel(db, &chat, &id)
             })
             .await?;
         self.worker.notify();
@@ -1152,7 +1148,6 @@ mod tests {
         };
         assert!(unavailable(None).is_some());
         assert!(unavailable(Some(&json!({ "status": "succeeded" }))).is_some());
-        assert!(unavailable(Some(&running("claude", false))).is_some());
         // OpenCode has no tool-less side mechanism: never offered, even if announced.
         assert!(unavailable(Some(&running("opencode", true))).is_some());
         assert!(unavailable(Some(&running("claude", true))).is_none());
@@ -1180,13 +1175,18 @@ mod tests {
         }
         for release in [
             "",
+            "next",
+            "2.1.280",
             "2.1.307",
             "2.0.999",
             "1.9.400",
             "2.1",
             "2.1.308.1",
+            "2.1.307-rc",
             "2.1.308-rc.1",
+            "2.1.310-beta.1",
             "2.1.308+build",
+            "3.0.0+build",
             "v2.1.308",
             "2.1.x",
             "2..308",

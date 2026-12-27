@@ -1,31 +1,15 @@
 import type { Page } from '@playwright/test'
 import type {} from '../../scripts/fixtures/moments'
-import process from 'node:process'
 import { expect, test } from '@playwright/test'
-import tailwindcss from '@tailwindcss/vite'
-import vue from '@vitejs/plugin-vue'
-import { createServer } from 'vite'
+import { useViteFixture } from './vite-fixture'
 
-let server: Awaited<ReturnType<typeof createServer>>
-let address: string
-test.beforeAll(async () => {
-  server = await createServer({
-    configFile: false,
-    root: process.cwd(),
-    plugins: [vue(), tailwindcss()],
-    server: { host: '127.0.0.1', port: 0 },
-    logLevel: 'error',
-  })
-  await server.listen()
-  address = server.resolvedUrls!.local[0]!
-})
-test.afterAll(async () => server?.close())
+const fixtureUrl = useViteFixture('moments.html')
 test.setTimeout(60_000)
 
 const banner = '[role="status"]:has([aria-label="Answer pending questions"])'
 
 async function open(page: Page) {
-  await page.goto(`${address}scripts/fixtures/moments.html`)
+  await page.goto(fixtureUrl())
   await page.waitForFunction(() => window.moments)
 }
 

@@ -135,6 +135,17 @@ impl Publisher {
         });
         self.files.lock().await.insert(path, bytes);
     }
+
+    async fn onepassword_release(&self, bytes: Vec<u8>) {
+        *self.release.lock().await = json!({ "version": "2.41.0" });
+        let arch = if std::env::consts::ARCH == "aarch64" {
+            "arm64"
+        } else {
+            "amd64"
+        };
+        let path = format!("/dist/1P/op2/pkg/v2.41.0/op_linux_{arch}_v2.41.0.zip");
+        self.files.lock().await.insert(path, bytes);
+    }
 }
 
 struct Fixture {
@@ -221,6 +232,55 @@ impl Fixture {
         )
         .await
         .unwrap()
+    }
+
+    async fn save_onepassword_account(&self) -> String {
+        let account = common::save_plugin(
+            &self.service,
+            "onepassword",
+            &json!({
+                "name": "Fixture",
+                "secrets": { "token": "ops_fixture" },
+                "enabled": true,
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+        account["id"].as_str().unwrap().to_owned()
+    }
+
+    async fn start_approval(&self, digest: &str) -> String {
+        let accepted = common::owner_plugin_route(
+            &self.service,
+            "POST",
+            "/api/plugins/packages/program-probe/approve",
+            json!({ "version": "1.0.0", "digest": digest }),
+        )
+        .await
+        .unwrap();
+        accepted["operation"].as_str().unwrap().to_owned()
+    }
+
+    async fn wait_requests(&self, minimum: usize) {
+        common::eventually(
+            std::time::Duration::from_secs(15),
+            std::time::Duration::from_millis(10),
+            async || (self.publisher.requests.load(Ordering::SeqCst) >= minimum).then_some(()),
+        )
+        .await;
+    }
+
+    async fn await_terminal(&self, id: &str) -> Value {
+        common::eventually(
+            std::time::Duration::from_secs(15),
+            std::time::Duration::from_millis(10),
+            async || {
+                let state = self.service.plugins.operations.get(id).unwrap();
+                (state["state"] != "running").then_some(state)
+            },
+        )
+        .await
     }
 
     async fn action(
@@ -452,16 +512,9 @@ async fn installer_modules_must_exist_and_export_both_handlers() {
 #[tokio::test]
 async fn onepassword_discovers_compatible_releases_and_installs_its_own_cli() {
     let f = Fixture::new().await;
-    *f.publisher.release.lock().await = json!({ "version": "2.41.0" });
-    let arch = if std::env::consts::ARCH == "aarch64" {
-        "arm64"
-    } else {
-        "amd64"
-    };
-    f.publisher.files.lock().await.insert(
-        format!("/dist/1P/op2/pkg/v2.41.0/op_linux_{arch}_v2.41.0.zip"),
-        archive("op", "2.41.0"),
-    );
+    f.publisher
+        .onepassword_release(archive("op", "2.41.0"))
+        .await;
     let checked =
         program_installation::action(&f.service, "onepassword", "op", "check", &json!({}))
             .await
@@ -550,12 +603,6 @@ async fn release_metadata_larger_than_half_a_frame_is_not_duplicated() {
 #[tokio::test]
 async fn first_use_can_finish_a_download_longer_than_the_normal_handler_deadline() {
     let f = Fixture::new().await;
-    *f.publisher.release.lock().await = json!({ "version": "2.41.0" });
-    let arch = if std::env::consts::ARCH == "aarch64" {
-        "arm64"
-    } else {
-        "amd64"
-    };
     // This first-use path exercises the bundled package, including its foreground
     // cache declaration. The downloaded fixture must implement both CLI roles.
     let program = r#"#!/usr/bin/python3
@@ -570,26 +617,13 @@ if sys.argv[1:2] == ['daemon']:
 else:
     print('[]')
 "#;
-    f.publisher.files.lock().await.insert(
-        format!("/dist/1P/op2/pkg/v2.41.0/op_linux_{arch}_v2.41.0.zip"),
-        archive_program("op", program),
-    );
-    let account = common::save_plugin(
-        &f.service,
-        "onepassword",
-        &json!({
-            "name": "Fixture", "secrets": { "token": "ops_fixture" }, "enabled": true,
-        }),
-        None,
-    )
-    .await
-    .unwrap();
+    f.publisher
+        .onepassword_release(archive_program("op", program))
+        .await;
+    let account = f.save_onepassword_account().await;
     let gate = Arc::new(tokio::sync::Notify::new());
     *f.publisher.download_gate.lock().await = Some(gate.clone());
-    let path = format!(
-        "/api/plugins/onepassword/connections/{}/test",
-        account["id"].as_str().unwrap()
-    );
+    let path = format!("/api/plugins/onepassword/connections/{account}/test");
     let accepted = tokio::time::timeout(
         std::time::Duration::from_secs(5),
         common::owner_plugin_route(&f.service, "POST", &path, json!({})),
@@ -598,27 +632,14 @@ else:
     .unwrap()
     .unwrap();
     let operation = accepted["operation"].as_str().unwrap();
-    common::eventually(
-        std::time::Duration::from_secs(15),
-        std::time::Duration::from_millis(10),
-        async || (f.publisher.requests.load(Ordering::SeqCst) >= 2).then_some(()),
-    )
-    .await;
+    f.wait_requests(2).await;
     tokio::time::sleep(std::time::Duration::from_secs(36)).await;
     assert_eq!(
         f.service.plugins.operations.get(operation).unwrap()["state"],
         "running"
     );
     gate.notify_one();
-    let completed = common::eventually(
-        std::time::Duration::from_secs(15),
-        std::time::Duration::from_millis(10),
-        async || {
-            let state = f.service.plugins.operations.get(operation).unwrap();
-            (state["state"] != "running").then_some(state)
-        },
-    )
-    .await;
+    let completed = f.await_terminal(operation).await;
     assert_eq!(completed["state"], "completed", "{completed}");
     assert_eq!(completed["result"]["output"]["ok"], true);
 }
@@ -629,18 +650,6 @@ else:
 async fn measure_program_lock_reads_and_installation() {
     use std::{os::fd::AsRawFd, time::Instant};
 
-    fn cpu_ms() -> f64 {
-        let mut time = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        // SAFETY: time points to a valid timespec; this clock takes no other inputs.
-        assert_eq!(
-            unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut time) },
-            0
-        );
-        time.tv_sec as f64 * 1000.0 + time.tv_nsec as f64 / 1_000_000.0
-    }
     fn advise_cold(path: &std::path::Path) {
         let file = std::fs::File::open(path).unwrap();
         file.sync_all().unwrap();
@@ -677,17 +686,15 @@ async fn measure_program_lock_reads_and_installation() {
         .insert("/measurement.zip".into(), archive);
     let reference = f.root.path().join("reference-program");
     let start = Instant::now();
-    let cpu = cpu_ms();
+    let cpu = common::process_cpu_ms();
     let mut output = std::fs::File::create(&reference).unwrap();
     output.write_all(&bytes).unwrap();
     output.sync_all().unwrap();
-    let reference_write =
-        json!({ "wallMs": start.elapsed().as_secs_f64() * 1000.0, "cpuMs": cpu_ms() - cpu });
+    let reference_write = json!({ "wallMs": start.elapsed().as_secs_f64() * 1000.0, "cpuMs": common::process_cpu_ms() - cpu });
     let start = Instant::now();
-    let cpu = cpu_ms();
+    let cpu = common::process_cpu_ms();
     f.approve().await;
-    let installation =
-        json!({ "wallMs": start.elapsed().as_secs_f64() * 1000.0, "cpuMs": cpu_ms() - cpu });
+    let installation = json!({ "wallMs": start.elapsed().as_secs_f64() * 1000.0, "cpuMs": common::process_cpu_ms() - cpu });
     let package = registry::active(&f.service, "program-probe").await.unwrap();
     let managed = package.manifest.program("probe").unwrap();
     let path = program_installation::executable(&f.service, &package.manifest, managed)
@@ -711,11 +718,11 @@ async fn measure_program_lock_reads_and_installation() {
                     advise_cold(target);
                 }
                 let start = Instant::now();
-                let cpu = cpu_ms();
+                let cpu = common::process_cpu_ms();
                 program_installation::executable(&f.service, manifest, &manifest.programs[0])
                     .await
                     .unwrap();
-                samples.push(json!({ "wallMs": start.elapsed().as_secs_f64() * 1000.0, "cpuMs": cpu_ms() - cpu }));
+                samples.push(json!({ "wallMs": start.elapsed().as_secs_f64() * 1000.0, "cpuMs": common::process_cpu_ms() - cpu }));
             }
             reads.push(json!({ "mode": name, "temperature": temperature, "samples": samples }));
         }
@@ -782,37 +789,16 @@ async fn owner_preparation_is_tracked_without_holding_a_relay_request_open() {
     let package = f.upload(MANIFEST, INSTALLER).await.unwrap();
     let gate = Arc::new(tokio::sync::Notify::new());
     *f.publisher.download_gate.lock().await = Some(gate.clone());
-    let accepted = common::owner_plugin_route(
-        &f.service,
-        "POST",
-        "/api/plugins/packages/program-probe/approve",
-        json!({ "version": "1.0.0", "digest": package["digest"] }),
-    )
-    .await
-    .unwrap();
-    let operation = accepted["operation"].as_str().unwrap();
+    let operation = f.start_approval(package["digest"].as_str().unwrap()).await;
     assert_eq!(
-        f.service.plugins.operations.get(operation).unwrap()["state"],
+        f.service.plugins.operations.get(&operation).unwrap()["state"],
         "running"
     );
-    common::eventually(
-        std::time::Duration::from_secs(15),
-        std::time::Duration::from_millis(10),
-        async || (f.publisher.requests.load(Ordering::SeqCst) >= 2).then_some(()),
-    )
-    .await;
+    f.wait_requests(2).await;
     assert!(registry::active(&f.service, "program-probe").await.is_err());
     gate.notify_one();
     *f.publisher.download_gate.lock().await = None;
-    let completed = common::eventually(
-        std::time::Duration::from_secs(15),
-        std::time::Duration::from_millis(10),
-        async || {
-            let state = f.service.plugins.operations.get(operation).unwrap();
-            (state["state"] != "running").then_some(state)
-        },
-    )
-    .await;
+    let completed = f.await_terminal(&operation).await;
     assert_eq!(completed["state"], "completed", "{completed}");
     assert_eq!(f.output().await, "1.0.0");
 
@@ -843,15 +829,7 @@ async fn owner_preparation_is_tracked_without_holding_a_relay_request_open() {
         )
         .unwrap();
     let operation = accepted["operation"].as_str().unwrap();
-    let failed = common::eventually(
-        std::time::Duration::from_secs(15),
-        std::time::Duration::from_millis(10),
-        async || {
-            let state = f.service.plugins.operations.get(operation).unwrap();
-            (state["state"] != "running").then_some(state)
-        },
-    )
-    .await;
+    let failed = f.await_terminal(operation).await;
     assert_eq!(failed["state"], "failed");
     assert!(failed["error"].as_str().unwrap().contains("SHA-256"));
     assert_eq!(f.output().await, "1.0.0");
@@ -882,21 +860,8 @@ async fn cancelling_owner_preparation_prevents_activation_and_restart_does_not_r
     let package = f.upload(MANIFEST, INSTALLER).await.unwrap();
     let gate = Arc::new(tokio::sync::Notify::new());
     *f.publisher.download_gate.lock().await = Some(gate.clone());
-    let accepted = common::owner_plugin_route(
-        &f.service,
-        "POST",
-        "/api/plugins/packages/program-probe/approve",
-        json!({"version":"1.0.0","digest":package["digest"]}),
-    )
-    .await
-    .unwrap();
-    let id = accepted["operation"].as_str().unwrap();
-    common::eventually(
-        std::time::Duration::from_secs(15),
-        std::time::Duration::from_millis(10),
-        async || (f.publisher.requests.load(Ordering::SeqCst) >= 2).then_some(()),
-    )
-    .await;
+    let id = f.start_approval(package["digest"].as_str().unwrap()).await;
+    f.wait_requests(2).await;
     let cancelled = common::owner_plugin_route(
         &f.service,
         "DELETE",
@@ -910,7 +875,7 @@ async fn cancelling_owner_preparation_prevents_activation_and_restart_does_not_r
     assert!(registry::active(&f.service, "program-probe").await.is_err());
     let restarted = Service::new(common::config(f.root.path())).await.unwrap();
     assert_eq!(
-        restarted.plugins.operations.get(id).unwrap_err().status,
+        restarted.plugins.operations.get(&id).unwrap_err().status,
         404
     );
     assert!(registry::active(&restarted, "program-probe").await.is_err());
@@ -922,22 +887,10 @@ async fn concurrent_package_approvals_preserve_committed_authority() {
     let package = f.upload(MANIFEST, INSTALLER).await.unwrap();
     let gate = Arc::new(tokio::sync::Notify::new());
     *f.publisher.download_gate.lock().await = Some(gate.clone());
-    let start = || {
-        common::owner_plugin_route(
-            &f.service,
-            "POST",
-            "/api/plugins/packages/program-probe/approve",
-            json!({"version":"1.0.0","digest":package["digest"]}),
-        )
-    };
-    let one = start().await.unwrap();
-    common::eventually(
-        std::time::Duration::from_secs(15),
-        std::time::Duration::from_millis(10),
-        async || (f.publisher.requests.load(Ordering::SeqCst) >= 2).then_some(()),
-    )
-    .await;
-    let two = start().await.unwrap();
+    let digest = package["digest"].as_str().unwrap();
+    let one = f.start_approval(digest).await;
+    f.wait_requests(2).await;
+    let two = f.start_approval(digest).await;
     // Both commands capture the current package revision before installer preparation.
     // Polling metadata twice proves the first reached its gate; the second can only
     // publish after that same preparation mutex is released.
@@ -947,18 +900,8 @@ async fn concurrent_package_approvals_preserve_committed_authority() {
         std::time::Duration::from_secs(15),
         std::time::Duration::from_millis(10),
         async || {
-            let one = f
-                .service
-                .plugins
-                .operations
-                .get(one["operation"].as_str().unwrap())
-                .unwrap();
-            let two = f
-                .service
-                .plugins
-                .operations
-                .get(two["operation"].as_str().unwrap())
-                .unwrap();
+            let one = f.service.plugins.operations.get(&one).unwrap();
+            let two = f.service.plugins.operations.get(&two).unwrap();
             (one["state"] != "running" && two["state"] != "running").then_some((one, two))
         },
     )
@@ -1001,37 +944,12 @@ async fn revoked_owner_cannot_publish_a_prepared_program_or_package() {
     let package = f.upload(MANIFEST, INSTALLER).await.unwrap();
     let gate = Arc::new(tokio::sync::Notify::new());
     *f.publisher.download_gate.lock().await = Some(gate.clone());
-    let accepted = common::owner_plugin_route(
-        &f.service,
-        "POST",
-        "/api/plugins/packages/program-probe/approve",
-        json!({"version":"1.0.0","digest":package["digest"]}),
-    )
-    .await
-    .unwrap();
-    common::eventually(
-        std::time::Duration::from_secs(15),
-        std::time::Duration::from_millis(10),
-        async || (f.publisher.requests.load(Ordering::SeqCst) >= 2).then_some(()),
-    )
-    .await;
+    let id = f.start_approval(package["digest"].as_str().unwrap()).await;
+    f.wait_requests(2).await;
     // The same account with a new access ID must invalidate the old proof.
     let policy = f.replace_owner_access().await;
     gate.notify_waiters();
-    let operation = common::eventually(
-        std::time::Duration::from_secs(15),
-        std::time::Duration::from_millis(10),
-        async || {
-            let operation = f
-                .service
-                .plugins
-                .operations
-                .get(accepted["operation"].as_str().unwrap())
-                .unwrap();
-            (operation["state"] != "running").then_some(operation)
-        },
-    )
-    .await;
+    let operation = f.await_terminal(&id).await;
     assert_eq!(operation["state"], "failed", "{operation}");
     assert!(
         operation["error"].as_str().unwrap().contains("owner"),
@@ -1091,32 +1009,16 @@ async fn cold_instance_preparation_rechecks_owner_access_before_installing_and_r
         )
         .await
         .unwrap();
-        common::eventually(
-            std::time::Duration::from_secs(15),
-            std::time::Duration::from_millis(10),
-            async || (f.publisher.requests.load(Ordering::SeqCst) >= 4).then_some(()),
-        )
-        .await;
+        f.wait_requests(4).await;
         let policy = if revoke {
             Some(f.replace_owner_access().await)
         } else {
             None
         };
         gate.notify_waiters();
-        let operation = common::eventually(
-            std::time::Duration::from_secs(15),
-            std::time::Duration::from_millis(10),
-            async || {
-                let operation = f
-                    .service
-                    .plugins
-                    .operations
-                    .get(accepted["operation"].as_str().unwrap())
-                    .unwrap();
-                (operation["state"] != "running").then_some(operation)
-            },
-        )
-        .await;
+        let operation = f
+            .await_terminal(accepted["operation"].as_str().unwrap())
+            .await;
         let programs = program_installation::list(&f.service, "program-probe")
             .await
             .unwrap();
@@ -1257,12 +1159,7 @@ async fn revoked_public_mcp_cannot_activate_an_approved_package_after_preparatio
         .as_str()
         .unwrap()
         .to_owned();
-    common::eventually(
-        std::time::Duration::from_secs(15),
-        std::time::Duration::from_millis(10),
-        async || (f.publisher.requests.load(Ordering::SeqCst) >= 4).then_some(()),
-    )
-    .await;
+    f.wait_requests(4).await;
     f.service
         .store
         .delete(&format!(
@@ -1272,15 +1169,7 @@ async fn revoked_public_mcp_cannot_activate_an_approved_package_after_preparatio
         .await
         .unwrap();
     gate.notify_waiters();
-    let result = common::eventually(
-        std::time::Duration::from_secs(15),
-        std::time::Duration::from_millis(10),
-        async || {
-            let result = f.service.plugins.operations.get(&operation).unwrap();
-            (result["state"] != "running").then_some(result)
-        },
-    )
-    .await;
+    let result = f.await_terminal(&operation).await;
     assert_eq!(result["state"], "failed", "{result}");
     assert!(
         result["error"]
@@ -1313,27 +1202,10 @@ async fn revoked_agent_first_use_cannot_download_or_publish_a_program() {
             config.runner_url = "http://runner.invalid".into();
         })
         .await;
-        *f.publisher.release.lock().await = json!({ "version": "2.41.0" });
-        let arch = if std::env::consts::ARCH == "aarch64" {
-            "arm64"
-        } else {
-            "amd64"
-        };
-        f.publisher.files.lock().await.insert(
-            format!("/dist/1P/op2/pkg/v2.41.0/op_linux_{arch}_v2.41.0.zip"),
-            archive_program("op", "#!/bin/sh\nprintf '[]'\n"),
-        );
-        let account = common::save_plugin(
-            &f.service,
-            "onepassword",
-            &json!({
-                "name": "Fixture", "secrets": { "token": "ops_fixture" }, "enabled": true,
-            }),
-            None,
-        )
-        .await
-        .unwrap();
-        let instance = text(&account, "id").to_owned();
+        f.publisher
+            .onepassword_release(archive_program("op", "#!/bin/sh\nprintf '[]'\n"))
+            .await;
+        let instance = f.save_onepassword_account().await;
         f.service
             .agent_fixture(json!({ "plugins": [instance] }), Some(MAIN_AGENT_ID))
             .await

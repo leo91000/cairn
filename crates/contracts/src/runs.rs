@@ -269,20 +269,7 @@ mod tests {
         let corpus: serde_json::Value =
             serde_json::from_str(include_str!("../../../tests/fixtures/run-contracts.json"))
                 .unwrap();
-        for value in corpus["states"].as_array().unwrap() {
-            let state: ExecutionState = serde_json::from_value(value.clone()).unwrap();
-            assert_eq!(
-                serde_json::from_value::<ExecutionState>(serde_json::to_value(&state).unwrap())
-                    .unwrap(),
-                state
-            );
-        }
-        for value in corpus["retries"].as_array().unwrap() {
-            let retry: Retry = serde_json::from_value(value.clone()).unwrap();
-            assert_eq!(
-                serde_json::from_value::<Retry>(serde_json::to_value(&retry).unwrap()).unwrap(),
-                retry
-            );
-        }
+        fixtures::normalized_round_trip::<ExecutionState>(&corpus["states"]);
+        fixtures::normalized_round_trip::<Retry>(&corpus["retries"]);
     }
 }

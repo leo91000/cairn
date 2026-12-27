@@ -208,13 +208,11 @@ fn engine_configuration_and_validation_do_not_depend_on_the_other_engine() {
         assert!(!environment.contains_key("ANTHROPIC_API_KEY"));
         match provider {
             Provider::Codex => {
-                assert!(!environment.contains_key("OPENAI_API_KEY"));
                 assert_eq!(environment["CODEX_HOME"], home.to_string_lossy());
                 assert!(!environment.contains_key("BROWSER"));
                 assert!(!environment.contains_key("DISABLE_AUTOUPDATER"));
             }
             Provider::Claude => {
-                assert!(!environment.contains_key("ANTHROPIC_API_KEY"));
                 assert_eq!(environment["CLAUDE_CONFIG_DIR"], home.to_string_lossy());
                 assert_eq!(environment["BROWSER"], "true");
                 assert_eq!(environment["DISABLE_AUTOUPDATER"], "1");

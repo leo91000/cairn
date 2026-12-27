@@ -16,6 +16,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.font.FontFamily
@@ -47,6 +48,33 @@ internal fun browse(context: Context, url: String) {
     val uri = url.toUri()
     require(uri.scheme in listOf("https", "http")) { "Lien non pris en charge." }
     CustomTabsIntent.Builder().build().launchUrl(context, uri)
+}
+
+@Composable
+internal fun rememberExternalLinkOpener(): (String) -> Boolean {
+    val context = LocalContext.current
+    var failedUrl by remember { mutableStateOf<String?>(null) }
+    failedUrl?.let { url ->
+        AlertDialog(
+            onDismissRequest = { failedUrl = null },
+            title = { Text("Impossible d’ouvrir ce lien") },
+            text = { Code(url) },
+            dismissButton = { CopyButton("Copier le lien", url) },
+            confirmButton = { TextButton(onClick = { failedUrl = null }) { Text("Fermer") } },
+        )
+    }
+
+    return remember(context) {
+        { url ->
+            try {
+                browse(context, url)
+                true
+            } catch (_: RuntimeException) {
+                failedUrl = url
+                false
+            }
+        }
+    }
 }
 
 internal class McpBrowserTarget(val isCurrent: () -> Boolean, val context: suspend () -> Context?)
@@ -233,11 +261,7 @@ internal suspend fun CairnViewModel.testConnection(id: String, revision: Long): 
     val result = target.testMcpAtRevision(TestMcpAtRevisionInput(id, revision))
     if (!isCurrentMcpTarget(target)) return result
     if (result.id == id) rememberMcpView(target, result)
-    try {
-        refresh()
-    } catch (e: Exception) {
-        if (e is kotlinx.coroutines.CancellationException) throw e
-    }
+    refreshAfterMcpWrite()
     if (!isCurrentMcpTarget(target) || state.value.mcps.none { it.id == id }) return result
     notify(
         if (result.state == "connected")
@@ -741,11 +765,12 @@ private fun McpAttentionRow(
                 style = MaterialTheme.typography.bodySmall,
                 color = health.tone(),
             )
+            val fix = connectionFix(item)
             val showManualClientHint =
                 item.auth == "oauth" &&
                     item.clientId.isBlank() &&
                     item.state != "connected" &&
-                    !oauthSettingsRequired(item)
+                    fix != McpFix.OAUTH_SETTINGS
             if (showManualClientHint) {
                 Text(
                     "Si le fournisseur bloque la connexion, saisissez son identifiant client dans Réglages OAuth.",
@@ -760,7 +785,7 @@ private fun McpAttentionRow(
             ) {
                 // A rejected token or a new demand for credentials is fixed in the sign-in
                 // section, never by an OAuth sign-in.
-                when (val fix = connectionFix(item)) {
+                when (fix) {
                     McpFix.SIGN_IN -> McpAction(fix.label, true, !busy, CairnIcons.Key, signIn)
                     null -> {}
                     else -> McpAction(fix.label, true, onClick = { settings(fix.section) })

@@ -2,6 +2,7 @@
 
 package build.cairn.app.ui
 
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -162,6 +163,11 @@ private enum class SkillTab {
     Access,
 }
 
+private enum class AfterDiscard {
+    Leave,
+    Reload,
+}
+
 /**
  * One skill, full screen: its instructions, its files and the agents that receive it, then the
  * editor of the opened file. Edits wait in a draft until the owner saves them.
@@ -184,7 +190,7 @@ internal fun SkillWorkbench(
         focusMode(true)
         onDispose { focusMode(false) }
     }
-    var discarding by rememberSaveable { mutableStateOf(false) }
+    var afterDiscard by rememberSaveable { mutableStateOf<AfterDiscard?>(null) }
     // The agent to open once the edits are dropped; none returns to the list.
     var leavingFor by rememberSaveable { mutableStateOf<String?>(null) }
     var deletingSkill by rememberSaveable { mutableStateOf(false) }
@@ -195,25 +201,24 @@ internal fun SkillWorkbench(
     var sourceSheet by rememberSaveable { mutableStateOf(false) }
     var importFolder by rememberSaveable { mutableStateOf("") }
     var replacing by rememberSaveable { mutableStateOf<String?>(null) }
-    val dirty = draft != null && draft.dirty
     var chosenTab by
         rememberSaveable(target.key) {
             mutableStateOf(if (target.create) SkillTab.Files else SkillTab.Content)
         }
     val changes = remember(draft) { draft?.changes().orEmpty() }
-    val scopeName =
-        if (target.scope == "global") "Global"
-        else state.projects.find { it.id == target.scope }?.name ?: "Projet"
+    val dirty = draft != null && (draft.base == null || changes.isNotEmpty())
+    val problems = remember(draft) { draft?.problems().orEmpty() }
+    val scopeName = scopeLabel(state, target.scope)
 
     val importer =
         rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) {
-            if (it.isNotEmpty()) model.addDocuments(vm, context.contentResolver, it, importFolder)
+            if (it.isNotEmpty()) model.addDocuments(context.contentResolver, it, importFolder)
         }
     val replacer =
         rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
             val path = replacing
             if (uri != null && path != null)
-                model.replaceDocument(vm, context.contentResolver, path, uri)
+                model.replaceDocument(context.contentResolver, path, uri)
         }
     val exporter =
         rememberLauncherForActivityResult(
@@ -230,13 +235,13 @@ internal fun SkillWorkbench(
 
     fun leave() {
         leavingFor = null
-        if (dirty && owner) discarding = true else close()
+        if (dirty && owner) afterDiscard = AfterDiscard.Leave else close()
     }
     /** The draft lives with this page, which the agent's own links may leave for good. */
     fun leaveFor(agent: String) {
         if (dirty) {
             leavingFor = agent
-            discarding = true
+            afterDiscard = AfterDiscard.Leave
         } else openAgent(agent)
     }
 
@@ -311,7 +316,8 @@ internal fun SkillWorkbench(
                                                 enabled = !model.busy,
                                                 onClick = {
                                                     menu = false
-                                                    reload()
+                                                    if (dirty) afterDiscard = AfterDiscard.Reload
+                                                    else reload()
                                                 },
                                             )
                                         if (owner)
@@ -400,7 +406,6 @@ internal fun SkillWorkbench(
                             ) {
                                 chosenTab = it
                             }
-                        val problems = remember(draft) { draft.problems() }
                         // The files list explains them itself, and wide screens have no content
                         // tab to carry the saved error.
                         if (owner && problems.isNotEmpty()) {
@@ -425,6 +430,7 @@ internal fun SkillWorkbench(
                             SkillTab.Files ->
                                 FilePane(
                                     draft,
+                                    problems,
                                     model,
                                     owner && !model.busy,
                                     Modifier.weight(1f),
@@ -451,48 +457,35 @@ internal fun SkillWorkbench(
                         }
                     }
                 }
-                if (wide)
-                    Row(Modifier.weight(1f).fillMaxWidth()) {
-                        overview(Modifier.width(340.dp).fillMaxHeight())
-                        VerticalDivider()
-                        val path = editing ?: SKILL_FILE
-                        LaunchedEffect(path) { model.ensureLoaded(vm, path) }
-                        FileEditor(
-                            vm,
-                            model,
-                            draft,
-                            path,
-                            owner,
-                            Modifier.weight(1f).fillMaxHeight(),
-                            header = true,
-                            replace = {
-                                replacing = path
-                                replacer.launch(arrayOf("*/*"))
-                            },
-                            actions = { if (!model.busy) actionsFor = path },
-                        )
-                    }
-                else if (editing != null)
+                val editor: @Composable (String, Modifier) -> Unit = { path, modifier ->
                     FileEditor(
                         vm,
                         model,
                         draft,
-                        editing,
+                        path,
                         owner,
-                        Modifier.weight(1f).fillMaxWidth(),
-                        header = false,
+                        modifier,
+                        header = wide,
                         replace = {
-                            replacing = editing
+                            replacing = path
                             replacer.launch(arrayOf("*/*"))
                         },
-                        actions = { if (!model.busy) actionsFor = editing },
+                        actions = { if (!model.busy) actionsFor = path },
                     )
+                }
+                if (wide)
+                    Row(Modifier.weight(1f).fillMaxWidth()) {
+                        overview(Modifier.width(340.dp).fillMaxHeight())
+                        VerticalDivider()
+                        editor(editing ?: SKILL_FILE, Modifier.weight(1f).fillMaxHeight())
+                    }
+                else if (editing != null) editor(editing, Modifier.weight(1f).fillMaxWidth())
                 else overview(Modifier.weight(1f).fillMaxWidth())
                 if (owner && dirty)
                     SkillSaveBar(
                         target.create,
                         changes.size,
-                        enabled = !model.busy && draft.problems().isEmpty(),
+                        enabled = !model.busy && problems.isEmpty(),
                         showChanges = { changesSheet = true },
                     ) {
                         model.save(vm, opened)
@@ -594,11 +587,12 @@ internal fun SkillWorkbench(
                 if (target.create) close() else model.load(vm)
             },
         )
-    if (sourceSheet && draft?.base?.source != null)
-        SkillSourceSheet(vm, model, draft, owner) { sourceSheet = false }
-    if (discarding)
+    val source = draft?.base?.source
+    if (sourceSheet && source != null)
+        SkillSourceSheet(vm, model, source, changes.isNotEmpty(), owner) { sourceSheet = false }
+    afterDiscard?.let { action ->
         AlertDialog(
-            onDismissRequest = { discarding = false },
+            onDismissRequest = { afterDiscard = null },
             title = { Text("Abandonner les modifications ?") },
             text = {
                 Text(
@@ -610,18 +604,22 @@ internal fun SkillWorkbench(
             confirmButton = {
                 TextButton(
                     onClick = {
-                        discarding = false
-                        close()
-                        leavingFor?.let(openAgent)
+                        afterDiscard = null
+                        if (action == AfterDiscard.Reload) reload()
+                        else {
+                            close()
+                            leavingFor?.let(openAgent)
+                        }
                     }
                 ) {
                     Text("Abandonner", color = MaterialTheme.colorScheme.error)
                 }
             },
             dismissButton = {
-                TextButton(onClick = { discarding = false }) { Text("Continuer l’édition") }
+                TextButton(onClick = { afterDiscard = null }) { Text("Continuer l’édition") }
             },
         )
+    }
     if (deletingSkill)
         Confirm(
             "Supprimer ce skill ?",
@@ -833,6 +831,7 @@ internal fun Banner(
 @Composable
 private fun FilePane(
     draft: SkillDraft,
+    problems: List<String>,
     model: SkillWorkbenchModel,
     owner: Boolean,
     modifier: Modifier,
@@ -852,7 +851,6 @@ private fun FilePane(
                 model.collapsed,
             )
         }
-    val problems = remember(draft) { draft.problems() }
     LazyColumn(
         modifier.testTag("skill-files"),
         contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 32.dp),
@@ -1317,10 +1315,12 @@ private fun CodeEditor(
     }
 }
 
+private data class SkillImage(val bitmap: Bitmap, val width: Int, val height: Int)
+
 @Composable
 private fun ImagePreview(bytes: ByteArray, size: Long, modifier: Modifier) {
     val image by
-        produceState<android.graphics.Bitmap?>(null, bytes) {
+        produceState<SkillImage?>(null, bytes) {
             value =
                 withContext(Dispatchers.Default) {
                     runCatching {
@@ -1331,11 +1331,12 @@ private fun ImagePreview(bytes: ByteArray, size: Long, modifier: Modifier) {
                                 (maxOf(bounds.outWidth, bounds.outHeight) / 2048).coerceAtLeast(1)
                             )
                         BitmapFactory.decodeByteArray(
-                            bytes,
-                            0,
-                            bytes.size,
-                            BitmapFactory.Options().apply { inSampleSize = sample },
-                        )
+                                bytes,
+                                0,
+                                bytes.size,
+                                BitmapFactory.Options().apply { inSampleSize = sample },
+                            )
+                            ?.let { SkillImage(it, bounds.outWidth, bounds.outHeight) }
                     }
                         .getOrNull()
                 }
@@ -1370,7 +1371,7 @@ private fun ImagePreview(bytes: ByteArray, size: Long, modifier: Modifier) {
                 .padding(16.dp),
             contentAlignment = Alignment.Center,
         ) {
-            val bitmap = image
+            val bitmap = image?.bitmap
             if (bitmap != null)
                 Image(
                     bitmap.asImageBitmap(),

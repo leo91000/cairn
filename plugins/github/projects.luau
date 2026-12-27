@@ -88,7 +88,6 @@ return {
         elseif event.op == "resolve" then
             return resolve(event)
         end
-        cairn.fail("Unknown project request.")
-        return nil
+        return cairn.fail("Unknown project request.")
     end,
 }

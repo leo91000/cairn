@@ -25,12 +25,6 @@
   text-overflow: ellipsis;
 }
 
-.vs-control > input:focus {
-  border: 0;
-  outline: none;
-  box-shadow: none;
-}
-
 .vs-open .vs-control > input {
   cursor: text;
 }
@@ -155,12 +149,6 @@
   font-size: 12px;
 }
 
-@keyframes vs-spin {
-  to {
-    transform: rotate(360deg);
-  }
-}
-
 @media (max-width: 640px) {
   .vs-control > input, .vs-compact .vs-control > input {
     font-size: 16px;
@@ -184,12 +172,6 @@
   }
   .vs-compact {
     min-width: 0;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .vs-chevron .ui-icon {
-    transition: none;
   }
 }
 

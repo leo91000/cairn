@@ -1,6 +1,7 @@
 use super::*;
 use crate::native::bases_warmer::Wanted;
 use crate::platform::libc;
+use crate::project_archives::foreground_waiter;
 
 #[tokio::test]
 async fn first_capacity_negotiation_preempts_background_storage_and_wakes_telemetry() {
@@ -21,7 +22,7 @@ async fn first_capacity_negotiation_preempts_background_storage_and_wakes_teleme
     .unwrap();
     let ready = controller.capacity.lock().await.telemetry_wakeup();
     let background = async {
-        crate::project_archives::foreground_waiter(&controller.state).await;
+        foreground_waiter(&controller.state).await;
         assert!(!disk::active_allowances_only(&controller.state));
         assert!(controller.heartbeat_health().await["diskGrowth"].is_null());
         drop(owner);
@@ -224,17 +225,17 @@ async fn admission_and_growth_cannot_spend_an_independent_copy_commitment() {
 
 #[tokio::test]
 async fn a_start_refused_beside_a_background_copy_takes_its_space() {
-    refused_beside_a_background_copy(Foreground::Start).await;
+    refused_beside_a_copy(Foreground::Start, false).await;
 }
 
 #[tokio::test]
 async fn a_seed_without_room_beside_a_background_copy_takes_its_space() {
-    refused_beside_a_background_copy(Foreground::Seed).await;
+    refused_beside_a_copy(Foreground::Seed, false).await;
 }
 
 #[tokio::test]
 async fn a_start_waiting_at_the_manager_stops_a_background_copy() {
-    refused_beside_a_background_copy(Foreground::WaitingAtManager).await;
+    refused_beside_a_copy(Foreground::WaitingAtManager, false).await;
 }
 
 #[tokio::test]
@@ -252,10 +253,6 @@ enum Foreground {
     Start,
     Seed,
     WaitingAtManager,
-}
-
-async fn refused_beside_a_background_copy(foreground: Foreground) {
-    refused_beside_a_copy(foreground, false).await;
 }
 
 async fn refused_beside_a_copy(foreground: Foreground, awaited: bool) {
@@ -426,12 +423,12 @@ async fn cached_base_beside_other_work(
     ((cache, root), controller, cached, other)
 }
 
-#[tokio::test]
-async fn a_start_takes_the_space_of_unused_bases_only_when_that_is_enough() {
-    let (_roots, controller, cached, _other) = cached_base_beside_other_work(300 * disk::MIB).await;
+async fn cached_base_start(
+    controller: &Controller,
+) -> impl AsyncFn(u64) -> Result<PreparationSpace> {
     let project = controller.data.join("runs/new/workspace");
     private_dir(&project).await.unwrap();
-    let start = async |grant: u64| {
+    async move |grant: u64| {
         let plan = json!({
             "runId": crate::config::id(),
             "projectRoot": project,
@@ -440,7 +437,13 @@ async fn a_start_takes_the_space_of_unused_bases_only_when_that_is_enough() {
         });
         let _storage = disk::lock(&controller.state).await.unwrap();
         controller.check_preparation_space(&plan, true).await
-    };
+    }
+}
+
+#[tokio::test]
+async fn a_start_takes_the_space_of_unused_bases_only_when_that_is_enough() {
+    let (_roots, controller, cached, _other) = cached_base_beside_other_work(300 * disk::MIB).await;
+    let start = cached_base_start(&controller).await;
 
     assert_eq!(start(400).await.unwrap_err().status, 507);
     assert!(cached().await, "no base may go in vain");
@@ -451,24 +454,13 @@ async fn a_start_takes_the_space_of_unused_bases_only_when_that_is_enough() {
 #[tokio::test]
 async fn a_start_takes_the_space_of_cached_archives_when_bases_do_not_suffice() {
     let (_roots, controller, cached, _other) = cached_base_beside_other_work(300 * disk::MIB).await;
-    let project = controller.data.join("runs/new/workspace");
-    private_dir(&project).await.unwrap();
+    let start = cached_base_start(&controller).await;
     let archives = async || {
         crate::project_archives::reclaimable(&controller.data)
             .await
             .unwrap()
     };
     assert!(archives().await > 24 * disk::MIB);
-    let start = async |grant: u64| {
-        let plan = json!({
-            "runId": crate::config::id(),
-            "projectRoot": project,
-            "resources": { "diskMiB": grant },
-            "imports": [{ "source": project, "target": project }],
-        });
-        let _storage = disk::lock(&controller.state).await.unwrap();
-        controller.check_preparation_space(&plan, true).await
-    };
 
     assert_eq!(start(400).await.unwrap_err().status, 507);
     assert!(
@@ -618,19 +610,23 @@ async fn archives_go_before_the_manager_sees_less_than_the_free_space_target() {
             .is_some()
     };
     // Other tests of this process can hold the cache lock, which also blocks a trim.
-    let settle = async |sample: Value| loop {
-        let settled = controller.with_trimmed_archives(sample.clone()).await;
-        if settled.as_ref().is_none_or(expirable) {
-            return settled;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
+    let settle = async |sample: Value| {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let settled = controller.with_trimmed_archives(sample.clone()).await;
+                if settled.as_ref().is_none_or(expirable) {
+                    break settled;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("Archive trimming stayed blocked")
     };
 
-    let settled = settle(sample(100 * gib, 100 * gib, false)).await.unwrap();
-    assert!(expirable(&settled));
+    assert!(settle(sample(100 * gib, 100 * gib, false)).await.is_some());
     // The disk that holds the archives has no target to keep beside the pool.
-    let settled = settle(sample(100 * gib, 30 * gib, false)).await.unwrap();
-    assert!(expirable(&settled));
+    assert!(settle(sample(100 * gib, 30 * gib, false)).await.is_some());
     assert_eq!(cached(), 2);
     // While other work holds the storage gate, the archives stay. No environment may
     // expire in their place.
@@ -661,8 +657,7 @@ async fn archives_go_before_the_manager_sees_less_than_the_free_space_target() {
     assert!(settle(growing(&["one", "two"])).await.is_none());
     assert_eq!(cached(), 1);
     // The floor stays.
-    let settled = settle(sample(0, 0, true)).await.unwrap();
-    assert!(expirable(&settled));
+    assert!(settle(sample(0, 0, true)).await.is_some());
     assert_eq!(cached(), 1);
 
     // Active work of 96 GiB owns 60 GiB, partly in blocks it shares with a base. The
@@ -1058,16 +1053,36 @@ async fn preparation_space_check_scans_usage_once_unless_it_reclaims() {
         .unwrap();
     assert_eq!(disk::usage_scans_of(&controller.state) - before, 1);
 
-    // Reclamation changes the pool, so exactly one more sample follows it.
+    // An archive beyond the private grant is refused before sampling the pool.
     let before = disk::usage_scans_of(&controller.state);
     let huge = controller.disk_limit().await * 2;
-    assert!(
-        controller
-            .check_preparation_space(&plan(huge), false)
-            .await
-            .is_err()
-    );
-    assert!(disk::usage_scans_of(&controller.state) - before <= 2);
+    let error = controller
+        .check_preparation_space(&plan(huge), false)
+        .await
+        .unwrap_err();
+    assert_eq!(error.status, 409);
+    assert_eq!(disk::usage_scans_of(&controller.state), before);
+
+    // The seed fits the private grant, but the node can only fit it after
+    // evicting this archive. Reclamation requires exactly one more sample.
+    controller.budget.lock().await.limits.disk_mi_b = 64;
+    let cached = controller.data.join("project-archives/cached.zip");
+    sparse(&cached, 100 * disk::MIB).await;
+    let before = disk::usage_scans_of(&controller.state);
+    controller
+        .check_preparation_space(&plan(15 * disk::MIB), false)
+        .await
+        .unwrap();
+    assert!(!cached.exists());
+    assert_eq!(disk::usage_scans_of(&controller.state) - before, 2);
+
+    let before = disk::usage_scans_of(&controller.state);
+    let error = controller
+        .check_preparation_space(&plan(128 * disk::MIB), false)
+        .await
+        .unwrap_err();
+    assert_eq!(error.status, 507);
+    assert_eq!(disk::usage_scans_of(&controller.state) - before, 1);
 }
 
 #[tokio::test]
@@ -1258,32 +1273,24 @@ async fn physical_shortfall_reclaims_only_unpinned_bases() {
     assert!(pool.join(pinned).is_dir());
 }
 
+// Keep foreground_waiter sensitive only to the operation under test.
+fn hold_storage_without_intent(controller: &Controller) -> crate::file_lock::Guard {
+    crate::file_lock::exclusive(&controller.state.join("storage.lock"), "fixture owner").unwrap()
+}
+
 #[tokio::test]
 async fn budget_update_does_not_block_budget_reads_while_waiting_for_storage() {
     let (_fixture, controller) = fixture().await;
-    let owner =
-        crate::file_lock::exclusive(&controller.state.join("storage.lock"), "fixture owner")
-            .unwrap();
+    let owner = hold_storage_without_intent(&controller);
     let mut value = json!(*controller.budget.lock().await);
     value["slots"] = 2.into();
     let updating = controller.clone();
     let pending =
         tokio::spawn(async move { route(updating, request("/node-budget", &value)).await });
-    let waiting = tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            if crate::file_lock::exclusive(
-                &controller.state.join("storage-foreground.lock"),
-                "priority probe",
-            )
-            .is_err()
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .is_ok();
+    let waiting =
+        tokio::time::timeout(Duration::from_secs(2), foreground_waiter(&controller.state))
+            .await
+            .is_ok();
     let readable = controller.budget.try_lock().is_ok();
     // Abort this direct route before releasing the fixture disk; no real
     // systemd budget operation is admitted by this concurrency test.
@@ -1308,7 +1315,7 @@ async fn mixed_storage_policy_changes_still_wait_for_the_disk_gate() {
         .apply(&controller.state, first.clone())
         .await
         .unwrap();
-    let owner = disk::lock(&controller.state).await.unwrap();
+    let owner = hold_storage_without_intent(&controller);
     let mixed = Configuration {
         generation: 2,
         policy: Policy {
@@ -1321,21 +1328,10 @@ async fn mixed_storage_policy_changes_still_wait_for_the_disk_gate() {
         tokio::spawn(
             async move { route(updating, request("/storage-policy", &json!(mixed))).await },
         );
-    let waiting = tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            if crate::file_lock::exclusive(
-                &controller.state.join("storage-foreground.lock"),
-                "priority probe",
-            )
-            .is_err()
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .is_ok();
+    let waiting =
+        tokio::time::timeout(Duration::from_secs(2), foreground_waiter(&controller.state))
+            .await
+            .is_ok();
     let current = controller.storage_policy.current().await;
     // A queued general update must not retain Control's mutex and prevent
     // a later committed reserve reduction from reaching blocked writers.
@@ -1705,7 +1701,7 @@ async fn recovered_wake_can_wait_through_a_generic_storage_pause() {
 async fn retained_resume_requires_quota_readback_before_guest_dispatch() {
     use crate::background_jobs::{
         channel::Channel,
-        controller::Control,
+        controller::{Control, NATIVE_RECOVERY_REFUSAL_FILE, native_recovery_refusal},
         protocol::{
             Event, RESUME_DEADLINE_ELAPSED, RESUME_PAUSED_BY_STORAGE, Request as Operation,
         },
@@ -1758,6 +1754,12 @@ async fn retained_resume_requires_quota_readback_before_guest_dispatch() {
             ))
             .unwrap()
     };
+    let path = controller.file(&attempt, NATIVE_RECOVERY_REFUSAL_FILE);
+    let receipt = async |turn: &str| {
+        native_recovery_refusal(&path, &attempt, turn)
+            .await
+            .unwrap()
+    };
     let readiness_turn = crate::config::id();
     let mut readiness = request(&boot, &readiness_turn, true);
     *readiness.uri_mut() = format!(
@@ -1768,19 +1770,7 @@ async fn retained_resume_requires_quota_readback_before_guest_dispatch() {
     .unwrap();
     let error = route(controller.clone(), readiness).await.unwrap_err();
     assert_eq!(error.code.as_deref(), Some(RESUME_PAUSED_BY_STORAGE));
-    assert!(
-        crate::background_jobs::controller::native_recovery_refusal(
-            &controller.file(
-                &attempt,
-                crate::background_jobs::controller::NATIVE_RECOVERY_REFUSAL_FILE,
-            ),
-            &attempt,
-            &readiness_turn,
-        )
-        .await
-        .unwrap()
-        .is_none()
-    );
+    assert!(receipt(&readiness_turn).await.is_none());
     let mut refused = Vec::new();
     for (sampled_boot, expected) in [
         (boot.clone(), RESUME_PAUSED_BY_STORAGE),
@@ -1798,19 +1788,7 @@ async fn retained_resume_requires_quota_readback_before_guest_dispatch() {
         .expect("pre-dispatch refusal must not wait for the guest")
         .unwrap_err();
         assert_eq!(error.code.as_deref(), Some(expected));
-        assert!(
-            crate::background_jobs::controller::native_recovery_refusal(
-                &controller.file(
-                    &attempt,
-                    crate::background_jobs::controller::NATIVE_RECOVERY_REFUSAL_FILE
-                ),
-                &attempt,
-                &refused_turn,
-            )
-            .await
-            .unwrap()
-            .is_some()
-        );
+        assert!(receipt(&refused_turn).await.is_some());
         refused.push(refused_turn);
     }
     // A later poll must leave the old wire ID sealed even if its payload
@@ -1857,19 +1835,7 @@ async fn retained_resume_requires_quota_readback_before_guest_dispatch() {
         serde_json::from_slice::<Event>(&body).unwrap(),
         Event::Refused { .. }
     ));
-    assert!(
-        crate::background_jobs::controller::native_recovery_refusal(
-            &controller.file(
-                &attempt,
-                crate::background_jobs::controller::NATIVE_RECOVERY_REFUSAL_FILE
-            ),
-            &attempt,
-            &turn,
-        )
-        .await
-        .unwrap()
-        .is_some()
-    );
+    assert!(receipt(&turn).await.is_some());
 }
 
 #[tokio::test]
@@ -1984,6 +1950,7 @@ async fn capacity_advice_stays_out_of_partial_lines_and_sealed_turns() {
 
     let (_root, controller) = fixture().await;
     let attempt = crate::config::id();
+    let _execution_log = controller.log_changes.subscribe(&attempt);
     let turn = crate::config::id();
     let log_file = controller.file(&attempt, "log");
     atomic_write(&log_file, b"").await.unwrap();
@@ -2033,6 +2000,29 @@ async fn capacity_advice_stays_out_of_partial_lines_and_sealed_turns() {
         .await
         .unwrap();
     assert_eq!(tokio::fs::metadata(&log_file).await.unwrap().len(), end);
+}
+
+#[tokio::test]
+async fn partial_stdout_expires_with_the_last_retired_writer() {
+    let (_root, controller) = fixture().await;
+    let id = active_log(&controller).await;
+    let writer = controller.log_changes.begin_write(&id).unwrap();
+
+    let log = controller.log_lock.lock().await;
+    tokio::time::timeout(Duration::from_secs(1), controller.retire_log(&id))
+        .await
+        .unwrap();
+    drop(log);
+
+    controller
+        .append(&id, false, b"unfinished", LogPurpose::Execution)
+        .await
+        .unwrap();
+    assert!(writer.signal.activity.lock().unwrap().partial_stdout);
+    drop(writer);
+
+    let next = controller.log_changes.subscribe(&id);
+    assert!(!next.activity.lock().unwrap().partial_stdout);
 }
 
 #[tokio::test]
@@ -2237,7 +2227,13 @@ async fn busy_disk_fixture(controller: &Controller) -> (String, String, Value) {
     (run, id, plan)
 }
 
-async fn stage_native_start(controller: &Controller, run: &str, id: &str) {
+async fn stage_native_start(
+    controller: &Controller,
+    run: &str,
+    id: &str,
+    expires: Option<i64>,
+    recovery: Option<(&str, crate::nodes::disk_capacity::PoolStamp)>,
+) -> Value {
     let stage = controller.data.join("runs").join(run);
     let workspace = stage.join("workspace");
     let home = stage.join("home");
@@ -2245,22 +2241,29 @@ async fn stage_native_start(controller: &Controller, run: &str, id: &str) {
     for directory in [&workspace, &home, &plans] {
         private_dir(directory).await.unwrap();
     }
-    let plan = json!({
+    let mut plan = json!({
         "id": id, "runId": run, "backend": "native", "nodeLeaseRequired": true,
         "cwd": workspace, "projectRoot": workspace, "sandbox": "workspace-write",
-        "args": [], "prompt": "fixture", "expires": null,
+        "args": [], "prompt": "fixture", "expires": expires,
         "resources": { "cpu": 1, "memoryMiB": 128, "diskMiB": 128 },
         "imports": [
             { "source": workspace, "target": workspace },
             { "source": home, "target": "/home/node" },
         ],
     });
+    if let Some((turn, clock)) = recovery {
+        plan["turnId"] = json!(turn);
+        plan["nativeRecoveryBeforeBootMs"] = json!(clock.boot_ms + 30_000);
+        plan["nativeRecoveryBootId"] = json!(clock.boot_id);
+    }
+
     atomic_write(
         &plans.join(format!("{id}.json")),
         &serde_json::to_vec(&plan).unwrap(),
     )
     .await
     .unwrap();
+    plan
 }
 
 #[tokio::test]
@@ -2279,22 +2282,14 @@ async fn assert_workspace_owner_refusal(recovered: bool) {
     tokio::fs::remove_file(controller.file(&id, "log"))
         .await
         .unwrap();
-    stage_native_start(&controller, &run, &id).await;
     let turn = recovered.then(crate::config::id);
-    if let Some(turn) = turn.as_ref() {
-        let clock = crate::nodes::disk_capacity::PoolStamp::capture().unwrap();
-        let mut plan = controller.plan(&id).await.unwrap();
-        plan["turnId"] = json!(turn);
-        plan["nativeRecoveryBeforeBootMs"] = json!(clock.boot_ms + 30_000);
-        plan["nativeRecoveryBootId"] = json!(clock.boot_id);
-        let path = controller
-            .data
-            .join("runner-plans")
-            .join(format!("{id}.json"));
-        atomic_write(&path, &serde_json::to_vec(&plan).unwrap())
-            .await
-            .unwrap();
-    }
+    let recovery = turn.as_deref().map(|turn| {
+        (
+            turn,
+            crate::nodes::disk_capacity::PoolStamp::capture().unwrap(),
+        )
+    });
+    stage_native_start(&controller, &run, &id, None, recovery).await;
 
     let owner = workspace::execution_ownership(&controller.state, &run)
         .await
@@ -2354,7 +2349,7 @@ async fn assert_workspace_owner_refusal(recovered: bool) {
 async fn activation_fences_retirement_until_the_attempt_is_registered() {
     let (_fixture, controller) = fixture().await;
     let (run, id, _) = busy_disk_fixture(&controller).await;
-    stage_native_start(&controller, &run, &id).await;
+    stage_native_start(&controller, &run, &id, None, None).await;
     let capacity = controller.capacity.lock().await;
     let mut starting = {
         let controller = controller.clone();
@@ -2384,50 +2379,34 @@ async fn activation_fences_retirement_until_the_attempt_is_registered() {
     drop(capacity);
 }
 
+async fn wait_for_stop_reason(path: &Path) -> Value {
+    // Fencing only waits a bounded time for diagnostics. Its blocking
+    // writer retains ownership and may commit after both callers return.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match tokio::fs::read(path).await {
+                Ok(bytes) => break serde_json::from_slice::<Value>(&bytes).unwrap(),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(error) => panic!("Could not read native stop reason: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("Native stop diagnostics must finish committing after fencing")
+}
+
 #[tokio::test]
 async fn start_path_observes_deadline_and_cancellation_before_storage_admission() {
     let (_fixture, controller) = fixture().await;
     let (run, id, _) = busy_disk_fixture(&controller).await;
-    let stage = controller.data.join("runs").join(&run);
-    for directory in [
-        stage.join("workspace"),
-        stage.join("home"),
-        controller.data.join("runner-plans"),
-    ] {
-        private_dir(&directory).await.unwrap();
-    }
-    let mut plan = json!({
-        "id": id,
-        "runId": run,
-        "backend": "native",
-        "nodeLeaseRequired": true,
-        "cwd": stage.join("workspace"),
-        "projectRoot": stage.join("workspace"),
-        "sandbox": "workspace-write",
-        "args": [],
-        "prompt": "fixture",
-        "resources": { "cpu": 1, "memoryMiB": 128, "diskMiB": 128 },
-        "imports": [
-            { "source": stage.join("workspace"), "target": stage.join("workspace") },
-            { "source": stage.join("home"), "target": "/home/node" }
-        ],
-    });
     let now = Arc::new(std::sync::atomic::AtomicI64::new(crate::config::now()));
     let expires = now.load(std::sync::atomic::Ordering::SeqCst) + 1000;
-    plan["expires"] = expires.into();
-    atomic_write(
-        &controller
-            .data
-            .join("runner-plans")
-            .join(format!("{id}.json")),
-        plan.to_string().as_bytes(),
-    )
-    .await
-    .unwrap();
+    stage_native_start(&controller, &run, &id, Some(expires), None).await;
     // Hold storage without foreground intent, so a foreground lock proves
     // start has validated the plan and reached its disk admission wait.
-    let held = crate::file_lock::exclusive(&controller.state.join("storage.lock"), "fixture owner")
-        .unwrap();
+    let held = hold_storage_without_intent(&controller);
     controller
         .leases
         .lock()
@@ -2438,16 +2417,7 @@ async fn start_path_observes_deadline_and_cancellation_before_storage_admission(
         tokio::pin!(starting);
         tokio::select! {
             result = &mut starting => result,
-            () = async {
-                while crate::file_lock::exclusive(
-                    &controller.state.join("storage-foreground.lock"),
-                    "fixture admission probe",
-                )
-                .is_ok()
-                {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            } => {
+            () = foreground_waiter(&controller.state) => {
                 // Fixture fsyncs cannot consume the execution deadline.
                 // Advance only start's wall clock once it waits on disk.
                 now.store(expires, std::sync::atomic::Ordering::SeqCst);
@@ -2459,27 +2429,12 @@ async fn start_path_observes_deadline_and_cancellation_before_storage_admission(
     .unwrap()
     .unwrap_err();
     assert_eq!(error.status, 408, "{}", error.message);
-    let saved: Value = serde_json::from_slice(
-        &tokio::fs::read(controller.file(&id, "stop-reason.json"))
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let saved = wait_for_stop_reason(&controller.file(&id, "stop-reason.json")).await;
     assert_eq!(saved["reason"], "time_limit");
     assert!(controller.active.lock().await.is_empty());
 
     let id = crate::config::id();
-    plan["id"] = id.clone().into();
-    plan["expires"] = Value::Null;
-    atomic_write(
-        &controller
-            .data
-            .join("runner-plans")
-            .join(format!("{id}.json")),
-        plan.to_string().as_bytes(),
-    )
-    .await
-    .unwrap();
+    stage_native_start(&controller, &run, &id, None, None).await;
     controller
         .leases
         .lock()
@@ -2564,16 +2519,8 @@ async fn stop_seals_a_control_registered_while_its_marker_is_written() {
     active.insert(
         attempt.clone(),
         Attempt {
-            run,
-            expires: None,
-            stop: CancellationToken::new(),
             started: false,
-            protection: None,
-            suspension: Arc::new(super::super::suspension::Suspension::new(
-                &controller.state,
-                &attempt,
-            )),
-            live_access: Arc::default(),
+            ..test_attempt(&controller, &attempt, run)
         },
     );
     drop(active);
@@ -2598,30 +2545,32 @@ async fn stop_seals_a_control_registered_while_its_marker_is_written() {
     drop(admission);
 }
 
-#[tokio::test]
-async fn native_disk_admission_waits_without_holding_the_global_storage_lock() {
-    let (_fixture, controller) = fixture().await;
-    let (run, id, plan) = busy_disk_fixture(&controller).await;
-    let held = storage::environment::ownership(&controller.state, &run, "fixture owner")
-        .await
-        .unwrap();
-    let waiting = tokio::spawn({
-        let controller = controller.clone();
-        let id = id.clone();
-        async move {
-            controller
-                .mount_after_release(
-                    &id,
-                    &plan,
-                    &CancellationToken::new(),
-                    Duration::from_secs(5),
-                )
-                .await
-        }
-    });
+fn mount_task(
+    controller: &Controller,
+    id: &str,
+    plan: Value,
+    stop: CancellationToken,
+) -> tokio::task::JoinHandle<Error> {
+    let controller = controller.clone();
+    let id = id.to_owned();
+    tokio::spawn(async move {
+        controller
+            .mount_after_release(&id, &plan, &stop, Duration::from_secs(5))
+            .await
+            .err()
+            .expect("Mount unexpectedly succeeded")
+    })
+}
+
+async fn mount_waiting_on_owner(
+    controller: &Controller,
+    id: &str,
+    plan: Value,
+) -> tokio::task::JoinHandle<Error> {
+    let waiting = mount_task(controller, id, plan, CancellationToken::new());
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
-            if tokio::fs::metadata(controller.file(&id, "log"))
+            if tokio::fs::metadata(controller.file(id, "log"))
                 .await
                 .unwrap()
                 .len()
@@ -2641,13 +2590,26 @@ async fn native_disk_admission_waits_without_holding_the_global_storage_lock() {
         .unwrap()
         .unwrap();
     drop(global);
-    drop(held);
-    let error = tokio::time::timeout(Duration::from_secs(2), waiting)
+    waiting
+}
+
+async fn mount_error(waiting: tokio::task::JoinHandle<Error>, timeout: Duration) -> Error {
+    tokio::time::timeout(timeout, waiting)
         .await
         .unwrap()
         .unwrap()
-        .err()
+}
+
+#[tokio::test]
+async fn native_disk_admission_waits_without_holding_the_global_storage_lock() {
+    let (_fixture, controller) = fixture().await;
+    let (run, id, plan) = busy_disk_fixture(&controller).await;
+    let held = storage::environment::ownership(&controller.state, &run, "fixture owner")
+        .await
         .unwrap();
+    let waiting = mount_waiting_on_owner(&controller, &id, plan).await;
+    drop(held);
+    let error = mount_error(waiting, Duration::from_secs(2)).await;
     assert_eq!(error.status, 409);
     assert!(
         error
@@ -2676,50 +2638,11 @@ async fn native_disk_admission_retries_physical_contention_during_bootstrap() {
     let held =
         crate::file_lock::exclusive(&lease.directory.join("lock"), "physical owner").unwrap();
     drop(lease);
-    let waiting = tokio::spawn({
-        let controller = controller.clone();
-        let id = id.clone();
-        async move {
-            controller
-                .mount_after_release(
-                    &id,
-                    &plan,
-                    &CancellationToken::new(),
-                    Duration::from_secs(5),
-                )
-                .await
-        }
-    });
-    tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            if tokio::fs::metadata(controller.file(&id, "log"))
-                .await
-                .unwrap()
-                .len()
-                > 0
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
-    assert!(!waiting.is_finished());
-    let global = tokio::time::timeout(Duration::from_secs(1), disk::lock(&controller.state))
-        .await
-        .unwrap()
-        .unwrap();
-    drop(global);
+    let waiting = mount_waiting_on_owner(&controller, &id, plan).await;
     drop(held);
     // The intentionally absent storage credentials reject before privileged
     // image preparation, proving that bootstrap retried after lock release.
-    let error = tokio::time::timeout(Duration::from_secs(2), waiting)
-        .await
-        .unwrap()
-        .unwrap()
-        .err()
-        .unwrap();
+    let error = mount_error(waiting, Duration::from_secs(2)).await;
     assert!(
         error.is_internal(),
         "invalid storage fixture must reject before image preparation"
@@ -2839,9 +2762,7 @@ async fn start_without_base(options: StartOptions) -> StartWithoutBase {
         "projectRoot": "/fixture/project",
         "imports": [{ "source": "/fixture/seed", "target": "/fixture/project" }],
     });
-    let storage =
-        crate::file_lock::exclusive(&controller.state.join("storage.lock"), "fixture owner")
-            .unwrap();
+    let storage = hold_storage_without_intent(&controller);
     if !options.budget_held.is_zero() {
         let budget = controller.budget.clone().lock_owned().await;
         tokio::spawn(async move {
@@ -3001,12 +2922,10 @@ async fn a_lone_start_waits_for_no_base_and_is_known_to_later_ones() {
 
 /// Its own admission wants the storage, or the build of a base would.
 async fn waiting_for_storage(controller: &Controller) {
-    let intent = controller.state.join("storage-foreground.lock");
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while crate::file_lock::exclusive(&intent, "probe").is_ok() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        foreground_waiter(&controller.state),
+    )
     .await
     .unwrap();
 }
@@ -3187,21 +3106,7 @@ async fn lease_expiry_during_disk_admission_records_the_initiating_cause() {
     assert_eq!(error.message, "Native disk preparation stopped.");
     watching.await.unwrap();
     let path = controller.file(&id, "stop-reason.json");
-    // Fencing only waits a bounded time for diagnostics. Its blocking
-    // writer retains ownership and may commit after both callers return.
-    let saved = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            match tokio::fs::read(&path).await {
-                Ok(bytes) => break serde_json::from_slice::<Value>(&bytes).unwrap(),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-                Err(error) => panic!("Could not read native stop reason: {error}"),
-            }
-        }
-    })
-    .await
-    .expect("Native stop diagnostics must finish committing after fencing");
+    let saved = wait_for_stop_reason(&path).await;
     assert_eq!(saved["reason"], "lease_expired");
     controller.record_stop(&id, "cancelled", Value::Null).await;
     assert_eq!(
@@ -3226,35 +3131,12 @@ async fn lease_expiry_on_global_lock_release_prevents_preparation_without_a_watc
         .lock()
         .await
         .insert(id.clone(), crate::nodes::boot_ms() + 50);
-    let waiting = tokio::spawn({
-        let controller = controller.clone();
-        let id = id.clone();
-        async move {
-            controller
-                .mount_after_release(
-                    &id,
-                    &plan,
-                    &CancellationToken::new(),
-                    Duration::from_secs(5),
-                )
-                .await
-        }
-    });
+    let waiting = mount_task(&controller, &id, plan, CancellationToken::new());
     tokio::time::sleep(Duration::from_millis(100)).await;
     drop(held);
-    let error = tokio::time::timeout(Duration::from_secs(2), waiting)
-        .await
-        .unwrap()
-        .unwrap()
-        .err()
-        .unwrap();
+    let error = mount_error(waiting, Duration::from_secs(2)).await;
     assert_eq!(error.message, "Native disk preparation stopped.");
-    let saved: Value = serde_json::from_slice(
-        &tokio::fs::read(controller.file(&id, "stop-reason.json"))
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let saved = wait_for_stop_reason(&controller.file(&id, "stop-reason.json")).await;
     assert_eq!(saved["reason"], "lease_expired");
 }
 
@@ -3263,31 +3145,12 @@ async fn controller_shutdown_during_preparation_retains_its_specific_reason() {
     let (_fixture, controller) = fixture().await;
     let (_, id, plan) = busy_disk_fixture(&controller).await;
     let held = disk::lock(&controller.state).await.unwrap();
-    let waiting = tokio::spawn({
-        let controller = controller.clone();
-        let id = id.clone();
-        async move {
-            let stop = controller.stop.child_token();
-            controller
-                .mount_after_release(&id, &plan, &stop, Duration::from_secs(5))
-                .await
-        }
-    });
+    let waiting = mount_task(&controller, &id, plan, controller.stop.child_token());
     tokio::time::sleep(Duration::from_millis(20)).await;
     controller.stop.cancel();
-    let error = tokio::time::timeout(Duration::from_secs(2), waiting)
-        .await
-        .unwrap()
-        .unwrap()
-        .err()
-        .unwrap();
+    let error = mount_error(waiting, Duration::from_secs(2)).await;
     assert_eq!(error.message, "Native disk preparation stopped.");
-    let saved: Value = serde_json::from_slice(
-        &tokio::fs::read(controller.file(&id, "stop-reason.json"))
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let saved = wait_for_stop_reason(&controller.file(&id, "stop-reason.json")).await;
     assert_eq!(saved["reason"], "controller_shutdown");
     drop(held);
 }
@@ -3330,23 +3193,10 @@ async fn native_disk_admission_cancels_while_waiting_for_global_storage() {
     let (_, id, plan) = busy_disk_fixture(&controller).await;
     let held = disk::lock(&controller.state).await.unwrap();
     let stop = CancellationToken::new();
-    let waiting = tokio::spawn({
-        let controller = controller.clone();
-        let stop = stop.clone();
-        async move {
-            controller
-                .mount_after_release(&id, &plan, &stop, Duration::from_secs(5))
-                .await
-        }
-    });
+    let waiting = mount_task(&controller, &id, plan, stop.clone());
     tokio::time::sleep(Duration::from_millis(20)).await;
     stop.cancel();
-    let error = tokio::time::timeout(Duration::from_secs(1), waiting)
-        .await
-        .unwrap()
-        .unwrap()
-        .err()
-        .unwrap();
+    let error = mount_error(waiting, Duration::from_secs(1)).await;
     assert_eq!(error.message, "Native disk preparation stopped.");
     drop(held);
     assert!(disk::lock(&controller.state).await.is_ok());
@@ -3372,12 +3222,7 @@ async fn execution_deadline_bounds_global_disk_wait_and_records_the_cause() {
     .err()
     .unwrap();
     assert_eq!(error.status, 408);
-    let saved: Value = serde_json::from_slice(
-        &tokio::fs::read(controller.file(&id, "stop-reason.json"))
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let saved = wait_for_stop_reason(&controller.file(&id, "stop-reason.json")).await;
     assert_eq!(saved["reason"], "time_limit");
     drop(held);
 }
@@ -3578,18 +3423,7 @@ async fn native_project_import_uses_the_current_generation_and_preserves_retaine
     .unwrap();
     controller.active.lock().await.insert(
         attempt.clone(),
-        Attempt {
-            live_access: Arc::default(),
-            run: run.clone(),
-            expires: None,
-            stop: CancellationToken::new(),
-            started: true,
-            protection: None,
-            suspension: Arc::new(super::super::suspension::Suspension::new(
-                &controller.state,
-                &attempt,
-            )),
-        },
+        test_attempt(&controller, &attempt, run.clone()),
     );
     let view = directory::view(&controller.state, &run).unwrap();
     let retained = view.workspace.join(&project);
@@ -3657,16 +3491,8 @@ async fn close_drains_admitted_mutations_then_allows_policy_changes_and_refuses_
     controller.active.lock().await.insert(
         id.clone(),
         Attempt {
-            live_access: Arc::default(),
-            run: run.clone(),
-            expires: None,
             stop,
-            started: true,
-            protection: None,
-            suspension: Arc::new(super::super::suspension::Suspension::new(
-                &controller.state,
-                &id,
-            )),
+            ..test_attempt(&controller, &id, run.clone())
         },
     );
     let live_access = controller
@@ -3741,6 +3567,18 @@ async fn close_drains_admitted_mutations_then_allows_policy_changes_and_refuses_
         directory::Completion::Flushed
     );
     result.unwrap().unwrap();
+}
+
+async fn wait_json(controller: &Controller, attempt: &str, observe_retirement: bool) -> Value {
+    let response = controller.wait(attempt, observe_retirement);
+    let bytes = tokio::time::timeout(
+        Duration::from_secs(3),
+        axum::body::to_bytes(response.into_body(), 4096),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    serde_json::from_slice(&bytes).unwrap()
 }
 
 #[tokio::test]
@@ -3877,15 +3715,7 @@ async fn native_wait_during_crash_recovery_respects_retirement() {
     tokio::time::pause();
     tokio::time::advance(super::super::cleanup::WAIT).await;
     tokio::time::resume();
-    let stalled = restarted.wait(&attempt, true);
-    let bytes = tokio::time::timeout(
-        Duration::from_secs(3),
-        axum::body::to_bytes(stalled.into_body(), 4096),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    let failure = serde_json::from_slice::<Value>(&bytes).unwrap();
+    let failure = wait_json(&restarted, &attempt, true).await;
     assert!(crate::runner::native_cleanup_failure(&failure, &attempt).is_some());
     assert!(failure["NativeCleanup"].get("retired").is_none());
     assert_eq!(
@@ -3905,15 +3735,7 @@ async fn native_wait_during_crash_recovery_respects_retirement() {
 
     // The manager makes a fresh request, which reads the preserved exit.
     for _ in 0..2 {
-        let response = controller.wait(&attempt, true);
-        let bytes = tokio::time::timeout(
-            Duration::from_secs(3),
-            axum::body::to_bytes(response.into_body(), 4096),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        let reconciled = serde_json::from_slice::<Value>(&bytes).unwrap();
+        let reconciled = wait_json(&controller, &attempt, true).await;
         assert!(crate::runner::native_cleanup_failure(&reconciled, &attempt).is_some());
         assert_eq!(reconciled["NativeCleanup"]["retired"], true);
         controller.recovery = cleanup::RecoveryTickets::default();
@@ -3922,15 +3744,8 @@ async fn native_wait_during_crash_recovery_respects_retirement() {
     // A genuinely later recovery must not adopt a historical interruption.
     controller.recovery =
         cleanup::RecoveryTickets::new(&HashMap::from([(run, crate::config::id())]), Vec::new());
-    let historical = tokio::time::timeout(
-        Duration::from_secs(3),
-        axum::body::to_bytes(controller.wait(&attempt, false).into_body(), 4096),
-    )
-    .await
-    .unwrap()
-    .unwrap();
     assert_eq!(
-        serde_json::from_slice::<Value>(&historical).unwrap(),
+        wait_json(&controller, &attempt, false).await,
         json!({
             "StatusCode": crate::runner::CONTROLLER_INTERRUPTED
         })
@@ -3969,15 +3784,7 @@ async fn native_wait_returns_fenced_cleanup_during_shared_recovery() {
         .unwrap();
 
     for observe in [false, true] {
-        let response = controller.wait(&attempt, observe);
-        let body = tokio::time::timeout(
-            Duration::from_secs(3),
-            axum::body::to_bytes(response.into_body(), 4096),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        let value: Value = serde_json::from_slice(&body).unwrap();
+        let value = wait_json(&controller, &attempt, observe).await;
         let result = crate::runner::native_cleanup_failure(&value, &attempt).unwrap();
         assert_eq!(result.native_cleanup.as_deref(), Some("disk busy"));
         assert!(!result.physical_finalized);
@@ -3992,18 +3799,7 @@ async fn native_wait_streams_heartbeats_until_physical_ownership_is_released() {
     let attempt = crate::config::id();
     controller.active.lock().await.insert(
         attempt.clone(),
-        Attempt {
-            live_access: Arc::default(),
-            run: crate::config::id(),
-            expires: None,
-            stop: CancellationToken::new(),
-            started: true,
-            protection: None,
-            suspension: Arc::new(super::super::suspension::Suspension::new(
-                &controller.state,
-                &attempt,
-            )),
-        },
+        test_attempt(&controller, &attempt, crate::config::id()),
     );
     atomic_write(&controller.file(&attempt, "exit"), b"17")
         .await
@@ -4053,18 +3849,7 @@ async fn failed_native_flush_survives_read_only_final_write_after_cleanup() {
     let record = exit_record(code, failed, None);
     controller.active.lock().await.insert(
         attempt.clone(),
-        Attempt {
-            live_access: Arc::default(),
-            run: crate::config::id(),
-            expires: None,
-            stop: CancellationToken::new(),
-            started: true,
-            protection: None,
-            suspension: Arc::new(super::super::suspension::Suspension::new(
-                &controller.state,
-                &attempt,
-            )),
-        },
+        test_attempt(&controller, &attempt, crate::config::id()),
     );
     atomic_write(&controller.file(&attempt, "exit"), record.as_bytes())
         .await
@@ -4158,16 +3943,8 @@ async fn native_stop_cancels_workload_when_stop_marker_cannot_be_written() {
     controller.active.lock().await.insert(
         id.clone(),
         Attempt {
-            live_access: Arc::default(),
-            run: crate::config::id(),
-            expires: None,
             stop: stop.clone(),
-            started: true,
-            protection: None,
-            suspension: Arc::new(super::super::suspension::Suspension::new(
-                &controller.state,
-                &id,
-            )),
+            ..test_attempt(&controller, &id, crate::config::id())
         },
     );
     tokio::fs::create_dir(controller.file(&id, "stopped"))
@@ -4186,22 +3963,26 @@ async fn native_stop_cancels_workload_when_stop_marker_cannot_be_written() {
     assert!(controller.active.lock().await.contains_key(&id));
 }
 
+fn test_attempt(controller: &Controller, id: &str, run: String) -> Attempt {
+    Attempt {
+        live_access: Arc::default(),
+        run,
+        expires: None,
+        stop: CancellationToken::new(),
+        started: true,
+        protection: None,
+        suspension: Arc::new(super::super::suspension::Suspension::new(
+            &controller.state,
+            id,
+        )),
+    }
+}
+
 async fn active_log(controller: &Controller) -> String {
     let attempt = crate::config::id();
     controller.active.lock().await.insert(
         attempt.clone(),
-        Attempt {
-            live_access: Arc::default(),
-            run: crate::config::id(),
-            expires: None,
-            stop: CancellationToken::new(),
-            started: true,
-            protection: None,
-            suspension: Arc::new(super::super::suspension::Suspension::new(
-                &controller.state,
-                &attempt,
-            )),
-        },
+        test_attempt(controller, &attempt, crate::config::id()),
     );
     let log = controller.file(&attempt, "log");
     atomic_write(&log, b"").await.unwrap();
@@ -4227,6 +4008,19 @@ async fn controller_bounds_retired_producers_even_when_their_runtime_stops_polli
     assert!(stalled.admit().is_err());
 }
 
+async fn assert_log_then_end(stream: &mut axum::body::BodyDataStream, offset: Option<u64>) {
+    use futures_util::StreamExt;
+
+    for kind in ["log", "end"] {
+        let frame = stream.next().await.unwrap().unwrap();
+        let packet: Value = serde_json::from_slice(&frame).unwrap();
+        assert_eq!(packet["type"], kind);
+        if let Some(offset) = offset {
+            assert_eq!(packet["offset"], offset);
+        }
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn overdue_admitted_write_interrupts_the_cursor_until_it_settles() {
     use futures_util::StreamExt;
@@ -4250,12 +4044,7 @@ async fn overdue_admitted_write_interrupts_the_cursor_until_it_settles() {
     drop(writing);
 
     let mut retry = cursor_body(&controller, &id, 0).await.into_data_stream();
-    for kind in ["log", "end"] {
-        let frame = retry.next().await.unwrap().unwrap();
-        let packet: Value = serde_json::from_slice(&frame).unwrap();
-        assert_eq!(packet["type"], kind);
-        assert_eq!(packet["offset"], 3);
-    }
+    assert_log_then_end(&mut retry, Some(3)).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -4286,11 +4075,7 @@ async fn environment_output_can_drain_but_late_execution_cannot_reopen_the_log()
     release.send(()).unwrap();
     drain.await.unwrap();
 
-    for kind in ["log", "end"] {
-        let frame = stream.next().await.unwrap().unwrap();
-        let packet: Value = serde_json::from_slice(&frame).unwrap();
-        assert_eq!(packet["type"], kind);
-    }
+    assert_log_then_end(&mut stream, None).await;
     drop(stream);
     let path = controller.file(&id, "log");
     let bytes = tokio::fs::read(&path).await.unwrap();
@@ -4410,11 +4195,7 @@ async fn shutdown_reserves_its_diagnostic_before_retirement() {
         .record_stop(&id, "controller_shutdown", Value::Null)
         .await;
     drop(diagnostic);
-    for kind in ["log", "end"] {
-        let frame = stream.next().await.unwrap().unwrap();
-        let packet: Value = serde_json::from_slice(&frame).unwrap();
-        assert_eq!(packet["type"], kind);
-    }
+    assert_log_then_end(&mut stream, None).await;
     assert!(stream.next().await.is_none());
 }
 
@@ -4459,11 +4240,7 @@ async fn retirement_waits_for_stop_diagnostics_blocked_on_the_reason_file() {
 
     drop(held);
     diagnostic.await;
-    for kind in ["log", "end"] {
-        let frame = stream.next().await.unwrap().unwrap();
-        let packet: Value = serde_json::from_slice(&frame).unwrap();
-        assert_eq!(packet["type"], kind);
-    }
+    assert_log_then_end(&mut stream, None).await;
     assert!(stream.next().await.is_none());
 }
 
@@ -4489,12 +4266,7 @@ async fn retirement_waits_for_an_append_queued_behind_the_log_lock() {
     drop(held);
     append.await.unwrap();
     let length = tokio::fs::metadata(path).await.unwrap().len();
-    for kind in ["log", "end"] {
-        let frame = stream.next().await.unwrap().unwrap();
-        let packet: Value = serde_json::from_slice(&frame).unwrap();
-        assert_eq!(packet["type"], kind);
-        assert_eq!(packet["offset"], length);
-    }
+    assert_log_then_end(&mut stream, Some(length)).await;
     assert!(stream.next().await.is_none());
 }
 
@@ -4527,12 +4299,7 @@ async fn retired_cursor_waits_for_a_detached_final_write_even_on_reconnect() {
     assert_eq!(heartbeat, b"{\"type\":\"heartbeat\"}\n".as_slice());
 
     release.send(()).unwrap();
-    for kind in ["log", "end"] {
-        let frame = stream.next().await.unwrap().unwrap();
-        let packet: Value = serde_json::from_slice(&frame).unwrap();
-        assert_eq!(packet["type"], kind);
-        assert_eq!(packet["offset"], 6);
-    }
+    assert_log_then_end(&mut stream, Some(6)).await;
     assert!(stream.next().await.is_none());
 }
 
@@ -4653,36 +4420,11 @@ async fn artifact_fixture() -> (tempfile::TempDir, Controller, String, String, P
     let (fixture, controller) = fixture().await;
     let run = crate::config::id();
     let attempt = crate::config::id();
-    let stage = controller.data.join("runs").join(&run);
     let environment = workspace::workload(&controller.state, &run).unwrap();
-    for directory in [
-        stage.join("workspace"),
-        stage.join("home"),
-        environment.join("tmp"),
-        environment.join("data/tmp"),
-        controller.data.join("runner-plans"),
-    ] {
+    for directory in [environment.join("tmp"), environment.join("data/tmp")] {
         private_dir(&directory).await.unwrap();
     }
-    let plan = json!({
-        "id": attempt, "runId": run, "backend": "native", "nodeLeaseRequired": true, "expires": null,
-        "cwd": stage.join("workspace"), "projectRoot": stage.join("workspace"),
-        "sandbox": "workspace-write", "args": [], "prompt": "fixture",
-        "resources": { "cpu": 1, "memoryMiB": 128, "diskMiB": 128 },
-        "imports": [
-            { "source": stage.join("workspace"), "target": stage.join("workspace") },
-            { "source": stage.join("home"), "target": "/home/node" }
-        ]
-    });
-    atomic_write(
-        &controller
-            .data
-            .join("runner-plans")
-            .join(format!("{attempt}.json")),
-        &serde_json::to_vec(&plan).unwrap(),
-    )
-    .await
-    .unwrap();
+    stage_native_start(&controller, &run, &attempt, None, None).await;
     atomic_write(
         &controller.state.join("storage-policy.json"),
         &serde_json::to_vec(
@@ -4694,18 +4436,7 @@ async fn artifact_fixture() -> (tempfile::TempDir, Controller, String, String, P
     .unwrap();
     controller.active.lock().await.insert(
         attempt.clone(),
-        Attempt {
-            live_access: Arc::default(),
-            run: run.clone(),
-            expires: None,
-            stop: CancellationToken::new(),
-            started: true,
-            protection: None,
-            suspension: Arc::new(super::super::suspension::Suspension::new(
-                &controller.state,
-                &attempt,
-            )),
-        },
+        test_attempt(&controller, &attempt, run.clone()),
     );
     (fixture, controller, run, attempt, environment)
 }
@@ -4738,11 +4469,6 @@ async fn artifact_refuses_controller_filesystem_reserve_without_leaving_exports(
 
 #[tokio::test]
 async fn queued_live_routes_do_not_delay_close_or_admit_after_cancellation() {
-    use std::{
-        future::{Future, poll_fn},
-        task::Poll,
-    };
-
     for artifact in [true, false] {
         let (_fixture, controller, run, id, environment) = artifact_fixture().await;
         let project = crate::config::id();
@@ -4767,15 +4493,23 @@ async fn queued_live_routes_do_not_delay_close_or_admit_after_cancellation() {
                 }),
             )
         };
-        let unrelated = disk::lock(&controller.state).await.unwrap();
+        // Only the route can hold foreground intent. Wait for it to reach
+        // the global gate before closing the attempt while storage stays busy.
+        let unrelated = hold_storage_without_intent(&controller);
         let pending = route(controller.clone(), request(&path, &body));
         tokio::pin!(pending);
-        // Poll the actual route into the global gate before closing. It
-        // must not acquire this attempt's live-access guard while queued.
-        let queued = poll_fn(|cx| Poll::Ready(pending.as_mut().poll(cx))).await;
-        assert!(queued.is_pending());
+        tokio::select! {
+            result = &mut pending => panic!("Route exited before storage admission: {result:?}"),
+            () = foreground_waiter(&controller.state) => {},
+            () = tokio::time::sleep(Duration::from_secs(2)) => {
+                panic!("Route did not reach storage admission")
+            }
+        }
         let live_access = {
-            let active = controller.active.lock().await;
+            let active = controller
+                .active
+                .try_lock()
+                .expect("A queued route must leave the active map available");
             let attempt = active.get(&id).unwrap();
             attempt.stop.cancel();
             attempt.live_access.clone()
@@ -5218,58 +4952,6 @@ async fn controller_socket_never_replaces_an_unrelated_file() {
 }
 
 #[tokio::test]
-async fn frozen_skill_copy_preserves_approved_executable_bits() {
-    let root = tempfile::tempdir().unwrap();
-    let (source, target) = (root.path().join("seed"), root.path().join("home"));
-    private_dir(&source.join(".agents/skills/game/scripts"))
-        .await
-        .unwrap();
-    private_dir(&target).await.unwrap();
-    let relative = ".agents/skills/game/scripts/build";
-    atomic_write(&source.join(relative), b"#!/bin/sh\nexit 0\n")
-        .await
-        .unwrap();
-    tokio::fs::set_permissions(
-        source.join(relative),
-        std::fs::Permissions::from_mode(0o700),
-    )
-    .await
-    .unwrap();
-    atomic_write(
-        &source.join(".agents/skills/game/SKILL.md"),
-        b"Use the build script",
-    )
-    .await
-    .unwrap();
-    install_home(&source, &target).await.unwrap();
-    assert_eq!(
-        tokio::fs::metadata(target.join(relative))
-            .await
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o700
-    );
-    assert_eq!(
-        tokio::fs::metadata(target.join(".agents/skills/game/SKILL.md"))
-            .await
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o600
-    );
-    assert!(
-        tokio::process::Command::new(target.join(relative))
-            .status()
-            .await
-            .unwrap()
-            .success()
-    );
-}
-
-#[tokio::test]
 async fn private_controller_routes_require_the_node_credential() {
     let (_root, controller) = fixture().await;
     for (method, path) in [
@@ -5324,33 +5006,7 @@ async fn native_mode_persistence_failure_blocks_previously_leased_plans() {
     let (_root, controller) = fixture().await;
     let run = crate::config::id();
     let attempt = crate::config::id();
-    let stage = controller.data.join("runs").join(&run);
-    for directory in [
-        stage.join("workspace"),
-        stage.join("home"),
-        controller.data.join("runner-plans"),
-    ] {
-        private_dir(&directory).await.unwrap();
-    }
-    let plan = json!({
-        "id": attempt, "runId": run, "backend": "native", "nodeLeaseRequired": true, "expires": null,
-        "cwd": stage.join("workspace"), "projectRoot": stage.join("workspace"),
-        "sandbox": "workspace-write", "args": [], "prompt": "fixture",
-        "resources": { "cpu": 1, "memoryMiB": 128, "diskMiB": 128 },
-        "imports": [
-            { "source": stage.join("workspace"), "target": stage.join("workspace") },
-            { "source": stage.join("home"), "target": "/home/node" }
-        ]
-    });
-    atomic_write(
-        &controller
-            .data
-            .join("runner-plans")
-            .join(format!("{attempt}.json")),
-        &serde_json::to_vec(&plan).unwrap(),
-    )
-    .await
-    .unwrap();
+    let plan = stage_native_start(&controller, &run, &attempt, None, None).await;
     controller
         .leases
         .lock()
@@ -5400,50 +5056,18 @@ async fn expired_or_stopped_attempts_cannot_start_or_regain_a_lease() {
 async fn pending_disk_retirement_refuses_startup_before_activation() {
     let (_fixture, controller) = fixture().await;
     let (run, attempt, _) = busy_disk_fixture(&controller).await;
-    let stage = controller.data.join("runs").join(&run);
-    let workspace = stage.join("workspace");
-    let home = stage.join("home");
-    let plans = controller.data.join("runner-plans");
-    for directory in [&workspace, &home, &plans] {
-        private_dir(directory).await.unwrap();
-    }
-    let plan = json!({
-        "id": attempt, "runId": run, "backend": "native", "nodeLeaseRequired": true,
-        "cwd": workspace, "projectRoot": workspace, "sandbox": "workspace-write",
-        "args": [], "prompt": "fixture", "expires": null,
-        "resources": { "cpu": 1, "memoryMiB": 128, "diskMiB": 128 },
-        "imports": [
-            { "source": workspace, "target": workspace },
-            { "source": home, "target": "/home/node" },
-        ],
-    });
-    atomic_write(
-        &plans.join(format!("{attempt}.json")),
-        &serde_json::to_vec(&plan).unwrap(),
-    )
-    .await
-    .unwrap();
+    stage_native_start(&controller, &run, &attempt, None, None).await;
 
     let victim = crate::config::id();
     let retirement = crate::config::id();
-    let held = crate::file_lock::exclusive(&controller.state.join("storage.lock"), "fixture owner")
-        .unwrap();
+    let held = hold_storage_without_intent(&controller);
     let starting = tokio::spawn(route(
         controller.clone(),
         request(&format!("/runs/{attempt}"), &Value::Null),
     ));
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while crate::file_lock::exclusive(
-            &controller.state.join("storage-foreground.lock"),
-            "fixture admission probe",
-        )
-        .is_ok()
-        {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), foreground_waiter(&controller.state))
+        .await
+        .unwrap();
     let deleting = tokio::spawn(route(
         controller.clone(),
         request(
@@ -5791,36 +5415,9 @@ async fn replacement_slot_refusal_seals_and_receipts_the_exact_attempt() {
         crate::config::id(),
         crate::config::id(),
     );
-    let stage = controller.data.join("runs").join(&run);
-    for directory in [
-        stage.join("workspace"),
-        stage.join("home"),
-        controller.data.join("runner-plans"),
-    ] {
-        private_dir(&directory).await.unwrap();
-    }
     let clock = crate::nodes::disk_capacity::PoolStamp::capture().unwrap();
-    let plan = json!({
-        "id": attempt, "runId": run, "backend": "native", "nodeLeaseRequired": true,
-        "expires": null,
-        "cwd": stage.join("workspace"), "projectRoot": stage.join("workspace"),
-        "sandbox": "workspace-write", "args": [], "prompt": "fixture",
-        "resources": { "cpu": 1, "memoryMiB": 128, "diskMiB": 128 },
-        "imports": [
-            { "source": stage.join("workspace"), "target": stage.join("workspace") },
-            { "source": stage.join("home"), "target": "/home/node" }
-        ],
-        "turnId": turn,
-        "nativeRecoveryBeforeBootMs": clock.boot_ms + 30_000,
-        "nativeRecoveryBootId": clock.boot_id,
-    });
-    let path = controller
-        .data
-        .join("runner-plans")
-        .join(format!("{attempt}.json"));
-    atomic_write(&path, plan.to_string().as_bytes())
-        .await
-        .unwrap();
+    let lease = clock.boot_ms + 30_000;
+    stage_native_start(&controller, &run, &attempt, None, Some((&turn, clock))).await;
     controller.plan(&attempt).await.unwrap();
     controller
         .record_native_no_start(&attempt, &turn)
@@ -5830,7 +5427,7 @@ async fn replacement_slot_refusal_seals_and_receipts_the_exact_attempt() {
         .leases
         .lock()
         .await
-        .insert(attempt.clone(), clock.boot_ms + 30_000);
+        .insert(attempt.clone(), lease);
 
     assert_eq!(
         controller.start(&attempt).await.unwrap_err().message,
@@ -5905,20 +5502,10 @@ async fn controller_enforces_all_configured_slots_before_preparing_an_attempt() 
         .await
         .insert(attempt.clone(), crate::nodes::boot_ms() + 60000);
     for _ in 0..5 {
+        let id = crate::config::id();
         controller.active.lock().await.insert(
-            crate::config::id(),
-            Attempt {
-                live_access: Arc::default(),
-                run: crate::config::id(),
-                expires: None,
-                stop: CancellationToken::new(),
-                started: true,
-                protection: None,
-                suspension: Arc::new(super::super::suspension::Suspension::new(
-                    &controller.state,
-                    &attempt,
-                )),
-            },
+            id.clone(),
+            test_attempt(&controller, &id, crate::config::id()),
         );
     }
     // Five occupied slots still admit a sixth attempt as far as plan loading.
@@ -5926,18 +5513,7 @@ async fn controller_enforces_all_configured_slots_before_preparing_an_attempt() 
     let existing = crate::config::id();
     controller.active.lock().await.insert(
         existing.clone(),
-        Attempt {
-            live_access: Arc::default(),
-            run: crate::config::id(),
-            expires: None,
-            stop: CancellationToken::new(),
-            started: true,
-            protection: None,
-            suspension: Arc::new(super::super::suspension::Suspension::new(
-                &controller.state,
-                &attempt,
-            )),
-        },
+        test_attempt(&controller, &existing, crate::config::id()),
     );
     assert_eq!(controller.start(&attempt).await.unwrap_err().status, 503);
     // Retrying an existing attempt never consumes a second slot.

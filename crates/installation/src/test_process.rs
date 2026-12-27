@@ -7,6 +7,19 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Process CPU time in milliseconds, excluding children.
+#[cfg(unix)]
+pub(crate) fn cpu_ms() -> f64 {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+    assert_eq!(
+        unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) },
+        0
+    );
+    let usage = unsafe { usage.assume_init() };
+    (usage.ru_utime.tv_sec + usage.ru_stime.tv_sec) as f64 * 1000.0
+        + (usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) as f64 / 1000.0
+}
+
 /// Hang watchdog for one step of a test that exercises native staging. It is
 /// never a latency assertion: the step only has to finish. Staging issues
 /// syncfs and fsync barriers, which on a shared disk filesystem also wait for

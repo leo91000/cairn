@@ -451,6 +451,14 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(response.status(), 200, "{host}");
+            assert!(
+                response
+                    .text()
+                    .await
+                    .unwrap()
+                    .contains("cairn:deliverable-render"),
+                "{host}"
+            );
         }
 
         let beacon = client

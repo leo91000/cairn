@@ -9,7 +9,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -21,7 +20,6 @@ import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import build.cairn.app.data.LiveSnapshot
-import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import org.junit.Assert.*
@@ -111,16 +109,7 @@ abstract class HistoryPagingCases(
         compose.waitUntil(20000) {
             rendering.pending == 0 && list.layoutInfo.visibleItemsInfo.isNotEmpty()
         }
-        var positioned = false
-        compose.runOnIdle {
-            scope.launch {
-                list.scrollToItem(index, offset)
-                rendering.awaitLayout()
-                list.scrollToItem(index, offset)
-                positioned = true
-            }
-        }
-        compose.waitUntil(20000) { positioned }
+        positionAfterLayout(index, offset)
         compose.runOnIdle {
             initialFirst = list.layoutInfo.visibleItemsInfo.first().let { it.key to it.offset }
             ready = true
@@ -141,13 +130,17 @@ abstract class HistoryPagingCases(
         compose.waitForIdle()
     }
 
-    private fun capture(name: String) {
-        val directory = System.getProperty("cairn.screenshots.dir") ?: return
-        File(directory).mkdirs()
-        val bitmap = compose.onRoot().captureToImage().asAndroidBitmap()
-        File(directory, "$name.png").outputStream().use {
-            bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
+    private fun positionAfterLayout(index: Int, offset: Int) {
+        var positioned = false
+        compose.runOnIdle {
+            scope.launch {
+                list.scrollToItem(index, offset)
+                rendering.awaitLayout()
+                list.scrollToItem(index, offset)
+                positioned = true
+            }
         }
+        compose.waitUntil(20000) { positioned }
     }
 
     private fun offset(number: Int = 21) =
@@ -157,7 +150,7 @@ abstract class HistoryPagingCases(
     fun olderPageKeepsTheSameTextAtTheSamePixel() {
         start()
         val before = compose.runOnIdle { offset()!! }
-        capture("before-page")
+        compose.screenshot("before-page")
         applyPage(16, more = false)
         compose.runOnIdle {
             assertEquals("The older page must be attached", 25, list.layoutInfo.totalItemsCount)
@@ -168,7 +161,7 @@ abstract class HistoryPagingCases(
             )
             assertEquals(1, requests)
         }
-        capture("after-page")
+        compose.screenshot("after-page")
     }
 
     @Test
@@ -338,16 +331,7 @@ abstract class HistoryPagingCases(
             assertEquals(1, requests)
         }
         // Five long messages are buffered above: reading on up approaches the start again.
-        var moved = false
-        compose.runOnIdle {
-            scope.launch {
-                list.scrollToItem(0, 300)
-                rendering.awaitLayout()
-                list.scrollToItem(0, 300)
-                moved = true
-            }
-        }
-        compose.waitUntil(20000) { moved }
+        positionAfterLayout(0, 300)
         compose.waitUntil(10000) { loading }
         val nextBefore = compose.runOnIdle { offset(16)!! }
         applyPage(11, more = false)
@@ -360,16 +344,7 @@ abstract class HistoryPagingCases(
     @Test
     fun returningToTheLatestMessageWhileLoadingIsNotUndone() {
         start()
-        var done = false
-        compose.runOnIdle {
-            scope.launch {
-                list.scrollToItem(19, 300)
-                rendering.awaitLayout()
-                list.scrollToItem(19, 300)
-                done = true
-            }
-        }
-        compose.waitUntil(20000) { done }
+        positionAfterLayout(19, 300)
         compose.waitForIdle()
         val before = compose.runOnIdle { offset(40)!! }
         applyPage(16, more = false)
@@ -440,6 +415,6 @@ abstract class HistoryPagingCases(
                     )
             )
             .assertIsDisplayed()
-        capture("history-paging-narrow-error")
+        compose.screenshot("history-paging-narrow-error")
     }
 }

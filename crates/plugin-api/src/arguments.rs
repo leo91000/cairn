@@ -5,15 +5,6 @@ use serde_json::{Map, Value};
 
 const DEFAULT_MAX: usize = 2000;
 
-fn argument_name(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 40
-        && value.starts_with(|c: char| c.is_ascii_lowercase())
-        && value
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || c == b'_')
-}
-
 fn flag(value: &str) -> bool {
     value.strip_prefix("--").is_some_and(|name| {
         super::slug(name, 30) && name.starts_with(|c: char| c.is_ascii_lowercase())
@@ -32,7 +23,7 @@ pub(crate) fn validate(command: &Command) -> Result<(), &'static str> {
             (None, true) => true,
             _ => false,
         };
-        if !argument_name(&argument.name)
+        if !super::identifier(&argument.name)
             || names.contains(&argument.name.as_str())
             || !placement_ok
             || !super::short(&argument.description, 300)
@@ -102,10 +93,7 @@ pub fn parse_arguments(command: &Command, words: &[String]) -> Result<Map<String
         return Err("Too many command arguments.".into());
     }
     let mut values = Map::new();
-    let mut positional = command
-        .arguments
-        .iter()
-        .filter(|argument| argument.positional);
+    let mut positional_values = Vec::new();
     let mut index = 0;
     while index < words.len() {
         let word = &words[index];
@@ -139,12 +127,35 @@ pub fn parse_arguments(command: &Command, words: &[String]) -> Result<Map<String
             } else {
                 word
             };
-            let argument = positional
-                .next()
-                .ok_or_else(|| format!("Unexpected argument. Usage: {}", usage(command)))?;
-            accept(argument, value, &mut values)?;
+            positional_values.push(value);
         }
     }
+
+    // Reserve enough words for later required arguments before filling optional slots.
+    let positional = command
+        .arguments
+        .iter()
+        .filter(|argument| argument.positional);
+    let mut required = positional
+        .clone()
+        .filter(|argument| argument.required)
+        .count();
+    let mut remaining = positional_values.into_iter();
+    for argument in positional {
+        if argument.required {
+            required -= 1;
+        } else if remaining.len() <= required {
+            continue;
+        }
+        let Some(value) = remaining.next() else {
+            break;
+        };
+        accept(argument, value, &mut values)?;
+    }
+    if remaining.next().is_some() {
+        return Err(format!("Unexpected argument. Usage: {}", usage(command)));
+    }
+
     if let Some(missing) = command
         .arguments
         .iter()
@@ -190,6 +201,32 @@ mod tests {
         let values = parse_arguments(&command, &words(&["op://v/i/f", "--account=a1"])).unwrap();
         assert_eq!(values["account"], "a1");
         assert_eq!(usage(&command), "read --account <account> <reference>");
+    }
+
+    #[test]
+    fn optional_positionals_leave_values_for_required_arguments() {
+        let mut command = command();
+        command.arguments.insert(
+            0,
+            serde_json::from_value(json!({
+                "name": "prefix", "positional": true, "pattern": "[a-z]+",
+            }))
+            .unwrap(),
+        );
+        validate(&command).unwrap();
+
+        let values = parse_arguments(&command, &words(&["--account", "a1", "op://v/i/f"])).unwrap();
+        assert!(!values.contains_key("prefix"));
+        assert_eq!(values["reference"], "op://v/i/f");
+
+        let values = parse_arguments(
+            &command,
+            &words(&["abc", "--account=a1", "--", "op://v/i/f"]),
+        )
+        .unwrap();
+        assert_eq!(values["prefix"], "abc");
+        assert_eq!(values["reference"], "op://v/i/f");
+        assert!(parse_arguments(&command, &words(&["--account=a1", "abc"])).is_err());
     }
 
     #[test]

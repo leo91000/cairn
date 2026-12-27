@@ -19,10 +19,32 @@ class ReleaseVerificationTests(unittest.TestCase):
     def test_verification_requires_both_images_and_actual_execution_readiness(self):
         config = {'installation_project': 'installation'}
         expected = 'sha256:' + 'e' * 64
-        for ready in [True, False]:
+        other = 'sha256:' + 'f' * 64
+        for manager, runner, ready in [
+            (expected, expected, True),
+            (expected, expected, False),
+            (expected, other, True),
+            (other, expected, True),
+        ]:
             health = {'status': 'ok', 'maintenance': False, 'execution': {'ready': ready}}
-            with patch.object(VERIFY, 'output', side_effect=['manager', json.dumps(health), 'runner']), patch.object(VERIFY, 'image', return_value=('image', ['other@sha256:' + 'f' * 64, 'installation@' + expected])):
-                self.assertEqual(VERIFY.verify(config, expected)['ready'], ready)
+            images = {
+                'manager': ('manager-image', ['other@' + other, 'installation@' + manager]),
+                'runner': ('runner-image', ['other@' + other, 'installation@' + runner]),
+            }
+
+            def output(*args):
+                if args[:2] == ('docker', 'ps'):
+                    return args[-1].removeprefix('label=com.docker.compose.service=')
+                self.assertEqual(args[:3], ('docker', 'exec', 'manager'))
+                return json.dumps(health)
+
+            with self.subTest(manager=manager, runner=runner, ready=ready), \
+                    patch.object(VERIFY, 'output', output), \
+                    patch.object(VERIFY, 'image', side_effect=images.__getitem__):
+                result = VERIFY.verify(config, expected)
+                self.assertEqual(result['manager'], manager == expected)
+                self.assertEqual(result['runner'], runner == expected)
+                self.assertEqual(result['ready'], manager == expected and runner == expected and ready)
 
 
 if __name__ == '__main__':

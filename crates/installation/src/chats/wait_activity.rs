@@ -76,16 +76,14 @@ pub(super) fn activity(db: &Db<'_>, chat_id: &str, wakeup_id: &str) -> Result<Op
 }
 
 pub(crate) fn bind(db: &Db<'_>, chat_id: &str, wakeup: Option<&ChatWakeup>) -> Result<()> {
-    let Some(wakeup) = wakeup else {
-        db.0.prepare_cached("DELETE FROM wait_turn_activity WHERE chat_id=?")?
-            .execute([chat_id])?;
-        return Ok(());
+    let wakeup = match wakeup {
+        Some(wakeup) if db.has_run(chat_id)? => wakeup,
+        _ => {
+            db.0.prepare_cached("DELETE FROM wait_turn_activity WHERE chat_id=?")?
+                .execute([chat_id])?;
+            return Ok(());
+        }
     };
-    if !db.has_run(chat_id)? {
-        db.0.prepare_cached("DELETE FROM wait_turn_activity WHERE chat_id=?")?
-            .execute([chat_id])?;
-        return Ok(());
-    }
 
     let current =
         db.0.prepare_cached("SELECT 1 FROM wait_turn_activity WHERE chat_id=? AND wakeup_id=?")?
@@ -415,10 +413,9 @@ fn record_item(
     }
     let mut next = Item {
         fingerprint: fingerprint.or_else(|| previous.fingerprint.clone()),
-        completed: ended || (previous.completed && !reopened),
+        completed: ended,
         open: !ended
-            && (subagent_running
-                || previous.open
+            && (previous.open
                 || (tool && (event == "item.started" || item["status"] == "in_progress"))),
         reasoning_bytes: reasoning_bytes.max(previous.reasoning_bytes),
         subagent: kind == "subagent",

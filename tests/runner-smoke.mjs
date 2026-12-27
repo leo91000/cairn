@@ -3,6 +3,7 @@ import { Buffer } from 'node:buffer'
 import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import {
+  lstat,
   mkdir,
   mkdtemp,
   readFile,
@@ -12,10 +13,9 @@ import {
 import { createServer as createHttpServer } from 'node:http'
 import path from 'node:path'
 import process from 'node:process'
-import { setTimeout } from 'node:timers/promises'
 import { createInboxReader } from './fixtures/vm-inbox.mjs'
 import { entrypointSmoke } from './runner-entrypoint-smoke.mjs'
-import { attemptOutput } from './runner-probe.mjs'
+import { attemptOutput, runnerClient } from './runner-probe.mjs'
 import { retirementSmoke } from './runner-retirement-smoke.mjs'
 import { prepareLocalStorage, storageSmoke } from './runner-storage-smoke.mjs'
 import { udpSmoke } from './runner-udp-smoke.mjs'
@@ -32,50 +32,19 @@ async function main() {
   const installationNetwork = `${name}-installation`
   // An internal Docker subnet emulates public destinations; it has no external routing.
   const publicPeer = '93.184.216.3'
-  const headers = { authorization: 'Bearer fixture-runner-token' }
-  let url
+  const runner = runnerClient(docker, name)
+  const {
+    api,
+    headers,
+    reconnect,
+    until,
+  } = runner
   let mcp
   let activeAttempt
   // Agents reach run-scoped MCP inside their VM, never through the manager origin.
   const vmMcp = 'http://127.0.0.1:5202'
   const mcpToken = 'fixture-mcp-run-token'
   const mcpCalls = []
-
-  async function until(operation, timeout = 180000, label = 'MicroVM test') {
-    const deadline = Date.now() + timeout
-    while (Date.now() < deadline) {
-      const result = await operation()
-      if (result)
-        return result
-      await setTimeout(100)
-    }
-
-    throw new Error(`${label} timed out after ${timeout}ms`)
-  }
-
-  async function api(endpoint, method = 'GET', body, expectedStatus) {
-    const response = await fetch(url + endpoint, {
-      method,
-      headers: { ...headers, 'content-type': 'application/json' },
-      body: body ? JSON.stringify(body) : undefined,
-      signal: AbortSignal.timeout(180000),
-    })
-    if (expectedStatus === undefined)
-      assert.equal(response.ok, true, `${method} ${endpoint}: ${response.status}`)
-    else
-      assert.equal(response.status, expectedStatus, `${method} ${endpoint}`)
-    return response
-  }
-
-  async function reconnect() {
-    url = `http://${await until(() => {
-      try {
-        return docker('port', name, '4311/tcp')
-      }
-      catch { return false }
-    }, 10000)}`
-    await until(() => fetch(`${url}/health`).then(r => r.ok).catch(() => false))
-  }
 
   try {
     for (const dir of ['data/runner-plans', 'state'])
@@ -223,13 +192,7 @@ console.log('probe.done '+mode);
     // First prove every listener is reachable outside the guest firewall.
     process.stdout.write(docker('exec', name, '/usr/local/bin/node', `${runRoot}/workspace/network-probe.mjs`, 'control', publicPeer, privatePeer))
     await reconnect()
-    const storageFixture = await prepareLocalStorage({
-      root,
-      docker,
-      name,
-      api,
-      managerOrigin: 'http://manager:4310',
-    })
+    const storageFixture = await prepareLocalStorage({ api })
     const { storage } = storageFixture
     await udpSmoke({
       root,
@@ -250,7 +213,7 @@ console.log('probe.done '+mode);
     assert.equal(initialHealth.budget.slots, 5)
     const originalBudget = initialHealth.budget
     const adjustedBudget = { slots: 6, limits: { ...originalBudget.limits, cpu: 2, memoryMiB: 4096 } }
-    const unauthenticatedBudget = await fetch(`${url}/node-budget`, {
+    const unauthenticatedBudget = await fetch(`${runner.url}/node-budget`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(adjustedBudget),
@@ -289,6 +252,15 @@ console.log('probe.done '+mode);
         let pending = ''
         let text = ''
         let restarted = false
+        const handled = new Set()
+
+        function takeMarker(marker) {
+          if (handled.has(marker) || !text.includes(marker))
+            return false
+          handled.add(marker)
+          return true
+        }
+
         try {
           for await (const chunk of response.body) {
             pending += Buffer.from(chunk).toString()
@@ -301,36 +273,36 @@ console.log('probe.done '+mode);
               const data = Buffer.from(event.data, 'base64').toString()
               text += data
               process.stdout.write(data)
-              if (data.includes('probe.ready')) {
+              if (takeMarker('probe.ready')) {
                 const exported = await api(`/runs/${id}/artifact`, 'POST', { runId, path: '/tmp/artifact-probe.bin' })
                 assert.deepEqual(Buffer.from(await exported.arrayBuffer()), Buffer.alloc(150000, 90))
                 for (const file of ['/etc/passwd', '/tmp/artifact-link', '/tmp/../etc/passwd', '/dev/zero']) {
-                  const denied = await fetch(`${url}/runs/${id}/artifact`, { method: 'POST', headers: { ...headers, 'content-type': 'application/json' }, body: JSON.stringify({ runId, path: file }) })
+                  const denied = await fetch(`${runner.url}/runs/${id}/artifact`, { method: 'POST', headers: { ...headers, 'content-type': 'application/json' }, body: JSON.stringify({ runId, path: file }) })
                   assert.equal(denied.status, 400, file)
                 }
 
-                const wrongRun = await fetch(`${url}/runs/${id}/artifact`, { method: 'POST', headers: { ...headers, 'content-type': 'application/json' }, body: JSON.stringify({ runId: randomUUID(), path: '/tmp/artifact-probe.bin' }) })
+                const wrongRun = await fetch(`${runner.url}/runs/${id}/artifact`, { method: 'POST', headers: { ...headers, 'content-type': 'application/json' }, body: JSON.stringify({ runId: randomUUID(), path: '/tmp/artifact-probe.bin' }) })
                 assert.equal(wrongRun.status, 403)
 
                 const directory = path.join(source, 'workspace', projectId)
                 await mkdir(directory, { recursive: true })
                 await writeFile(path.join(directory, 'hello'), 'imported on demand')
                 const body = { runId, source: `${runRoot}/workspace/${projectId}`, target: `${runRoot}/workspace/${projectId}` }
-                const denied = await fetch(`${url}/runs/${id}/projects/${projectId}`, { method: 'POST', headers: { ...headers, 'content-type': 'application/json' }, body: JSON.stringify({ ...body, runId: randomUUID() }) })
+                const denied = await fetch(`${runner.url}/runs/${id}/projects/${projectId}`, { method: 'POST', headers: { ...headers, 'content-type': 'application/json' }, body: JSON.stringify({ ...body, runId: randomUUID() }) })
                 assert.equal(denied.status, 409)
                 const opened = await (await api(`/runs/${id}/projects/${projectId}`, 'POST', body)).json()
                 assert.deepEqual(opened, { ok: true, reused: false })
                 await writeFile(path.join(source, 'chat-input/messages.json'), '[{"text":"steered"}]')
               }
 
-              if (data.includes('project.edited')) {
+              if (takeMarker('project.edited')) {
                 const body = { runId, source: `${runRoot}/workspace/${projectId}`, target: `${runRoot}/workspace/${projectId}` }
                 const opened = await (await api(`/runs/${id}/projects/${projectId}`, 'POST', body)).json()
                 assert.deepEqual(opened, { ok: true, reused: true })
                 await writeFile(path.join(source, 'chat-input/messages.json'), '[{"text":"reopened"}]')
               }
 
-              if (data.includes('probe.pause') && mode === 'cancel') {
+              if (mode === 'cancel' && takeMarker('probe.pause')) {
                 const vm = JSON.parse(docker('exec', name, 'cat', `/runner-state/${id}.vm.json`)).vmId
                 const before = await (await api(`/disks/${runId}/storage-status`, 'POST', {})).json()
                 assert.equal(before.mode, 'vm-image')
@@ -393,7 +365,7 @@ console.log('probe.done '+mode);
         })
       }
 
-      assert.equal(await readFile(path.join(source, 'workspace/preserved'), 'utf8').catch(() => null), null, 'guest edits must not affect host checkout')
+      await assert.rejects(lstat(path.join(source, 'workspace/preserved')), { code: 'ENOENT' }, 'guest edits must not affect host checkout')
       await api(`/runs/${id}`, 'DELETE')
       process.stdout.write(`${JSON.stringify({ mode, durationMs: Date.now() - start, status: 'passed' })}\n`)
     }
@@ -470,10 +442,8 @@ console.log('probe.done '+mode);
           return false
         }
 
-        return logs.split('\n').filter(Boolean).some((line) => {
-          const row = JSON.parse(line)
-          return row.type === 'output' && Buffer.from(row.data, 'base64').toString().includes('parallel.ready')
-        })
+        const records = logs.split('\n').filter(Boolean).map(line => JSON.parse(line))
+        return attemptOutput(records).includes('parallel.ready')
       })
       const lazySource = path.join(root, 'data/runs', runId, 'projects', lazyId)
       await mkdir(lazySource, { recursive: true })
@@ -482,11 +452,11 @@ console.log('probe.done '+mode);
       await writeFile(path.join(inbox, 'messages.json'), '[{"text":"import-confirmed"}]')
       const response = await api(`/runs/${id}/logs`)
       const records = (await response.text()).trim().split('\n').map(line => JSON.parse(line))
-      const output = records.filter(row => row.type === 'output').map(row => Buffer.from(row.data, 'base64').toString()).join('')
+      const output = attemptOutput(records)
       const status = await (await api(`/runs/${id}/wait`, 'POST')).json()
       assert.equal(status.StatusCode, 0, output)
       assert.match(output, /parallel.ready[\s\S]*parallel.done/)
-      assert.equal(await readFile(path.join(directory, 'created'), 'utf8').catch(() => null), null)
+      await assert.rejects(lstat(path.join(directory, 'created')), { code: 'ENOENT' })
       process.stdout.write(`${JSON.stringify({ mode: sandbox, status: 'passed' })}\n`)
     }))
     for (const outcome of outcomes) {
@@ -537,14 +507,14 @@ console.log('probe.done '+mode);
         imports: [{ source: cwd, target: cwd }],
       }
       await writeFile(path.join(root, 'data/runner-plans', `${id}.json`), JSON.stringify(plan))
-      const response = await fetch(`${url}/runs/${id}`, { method: 'POST', headers })
+      const response = await fetch(`${runner.url}/runs/${id}`, { method: 'POST', headers })
       assert.equal(response.status, index < 5 ? 200 : 503)
       if (index < 5)
         held.push(id)
       if (index === 0) {
         const duplicate = randomUUID()
         await writeFile(path.join(root, 'data/runner-plans', `${duplicate}.json`), JSON.stringify({ ...plan, id: duplicate }))
-        const denied = await fetch(`${url}/runs/${duplicate}`, { method: 'POST', headers })
+        const denied = await fetch(`${runner.url}/runs/${duplicate}`, { method: 'POST', headers })
         assert.equal(denied.status, 409, 'same disk cannot enter twice')
       }
     }
@@ -601,18 +571,14 @@ console.log('probe.done '+mode);
     const reducedHealth = await (await api('/health')).json()
     assert.equal(reducedHealth.pool.capacity, 3)
     assert.equal(reducedHealth.pool.occupied, 5, 'lowering slots preserves active guests')
-    const invalidBudget = await fetch(`${url}/node-budget`, {
-      method: 'POST',
-      headers: { ...headers, 'content-type': 'application/json' },
-      body: JSON.stringify({ ...originalBudget, limits: { ...originalBudget.limits, memoryMiB: 128 } }),
-    })
-    assert.equal(invalidBudget.status, 400, 'the controller reserve cannot be the entire RAM budget')
-    const tooSmall = await fetch(`${url}/node-budget`, {
-      method: 'POST',
-      headers: { ...headers, 'content-type': 'application/json' },
-      body: JSON.stringify({ ...originalBudget, limits: { ...originalBudget.limits, memoryMiB: 640 } }),
-    })
-    assert.equal(tooSmall.status, 409, 'a RAM decrease cannot kill existing guests')
+    for (const [memoryMiB, expectedStatus] of [
+      [128, 400], // The controller reserve cannot be the entire RAM budget.
+      [640, 409], // A RAM decrease cannot kill existing guests.
+    ]) {
+      const limits = { ...originalBudget.limits, memoryMiB }
+      await api('/node-budget', 'POST', { ...originalBudget, limits }, expectedStatus)
+    }
+
     assert.equal((await (await api('/health')).json()).pool.occupied, 5)
     await Promise.all(held.map(id => api(`/runs/${id}`, 'DELETE')))
     await until(async () => {

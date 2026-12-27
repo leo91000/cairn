@@ -7,7 +7,7 @@ import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.test.core.app.ApplicationProvider
 import build.cairn.app.data.*
-import java.util.concurrent.TimeUnit
+import build.cairn.app.initializeSynchronousWorkManager
 import java.util.concurrent.atomic.AtomicReference
 import okhttp3.mockwebserver.*
 import org.junit.Assert.assertEquals
@@ -30,12 +30,7 @@ class MemberConversationTest {
 
     @org.junit.Before
     fun initializeWork() {
-        androidx.work.testing.WorkManagerTestInitHelper.initializeTestWorkManager(
-            ApplicationProvider.getApplicationContext<Application>(),
-            androidx.work.Configuration.Builder()
-                .setExecutor(androidx.work.testing.SynchronousExecutor())
-                .build(),
-        )
+        initializeSynchronousWorkManager(ApplicationProvider.getApplicationContext<Application>())
     }
 
     @org.junit.After
@@ -54,15 +49,6 @@ class MemberConversationTest {
             provider = "codex",
         )
 
-    private fun stream(state: LiveState): MockResponse {
-        val frame =
-            "event: batch\nid: 1\ndata: ${wireJson.encodeToString(LiveBatch(emptyList(), state, true, false))}\n\n"
-        return MockResponse()
-            .setHeader("Content-Type", "text/event-stream")
-            .setBody(frame + ": keepalive\n\n".repeat(100000))
-            .throttleBody(frame.toByteArray().size.toLong(), 1, TimeUnit.SECONDS)
-    }
-
     /** Opens [chat] as a member whose usable agents the server reads from [usable]. */
     private fun asMember(
         chat: Chat,
@@ -75,9 +61,9 @@ class MemberConversationTest {
                     override fun dispatch(request: RecordedRequest): MockResponse {
                         val path = request.path!!.substringBefore('?')
                         if (path.endsWith("/chats/${chat.id}/stream"))
-                            return stream(LiveState(chat = chat))
+                            return stateBatchResponse(LiveState(chat = chat))
                         if (path.endsWith("/chats/stream"))
-                            return stream(LiveState(chats = listOf(chat)))
+                            return stateBatchResponse(LiveState(chats = listOf(chat)))
                         val response =
                             when {
                                 path == "/api/account/session" ->

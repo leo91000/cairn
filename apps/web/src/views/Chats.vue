@@ -6,6 +6,7 @@ import type {
   ChatMessage,
 } from '../../../../packages/contracts/chats'
 import type { ChatGoalAction } from '../../../../packages/contracts/generated/typescript/ChatGoalAction'
+import type { ChatMessageInput } from '../../../../packages/contracts/generated/typescript/ChatMessageInput'
 import type { ResumeExecutionSelection } from '../../../../packages/contracts/generated/typescript/ResumeExecutionSelection'
 import type { LiveWait } from '../chat-wait'
 import type { ConversationAction } from '../components/ConversationPanel.vue'
@@ -302,10 +303,6 @@ watch(resumeReasoningContext, () => {
   resumeReasoningIntent.value = { kind: 'untouched' }
 }, { flush: 'sync' })
 
-function setResumeReasoningIntent(intent: ResumeReasoningIntent) {
-  resumeReasoningIntent.value = intent
-}
-
 // Names queued messages' speeds; the composer's picker keeps this catalog current.
 const codexModels = computed(() => modelCatalogs.codex.catalog.models)
 const provider = ref<'' | Provider>('')
@@ -566,7 +563,7 @@ const errorShown = computed(() => {
   // The server hides usage-limit bookkeeping and the adapter's stop echoes: they show nothing.
   return timeline.value.some(card => card.chatId === execution?.chatId && card.content.kind === 'notice' && card.content.notice.code === 'failure' && card.content.notice.prominent && sameReason(card.content.notice.detail ?? '', reason))
 })
-watch(() => [visibleError.value, detail.value?.id, detail.value?.execution?.finishedAt], () => {
+watch([visibleError, () => detail.value?.id, () => detail.value?.execution?.finishedAt], () => {
   dismissedError.value = false
 })
 const busy = ref(false)
@@ -902,8 +899,7 @@ const planEnabled = computed(() => {
 const planAllowed = computed(() => planEnabled.value || pending.value.some(message => message.id === editing.value && message.plan))
 const planAvailable = computed(() => providers[chosenProvider.value].planTurns)
 // Availability can block submission, but must not erase the requested boundary.
-const planRequested = computed(() => planning.value)
-const planBlocked = computed(() => planRequested.value && (!planAllowed.value || !planAvailable.value))
+const planBlocked = computed(() => planning.value && (!planAllowed.value || !planAvailable.value))
 const planUnavailableMessage = computed(() => planEnabled.value ? 'Plan requires Codex, Claude Code or Antigravity. Choose a compatible agent, or turn Plan off to send an ordinary request.' : 'Plan is disabled for this installation. Enable it in installation settings, or turn Plan off to send an ordinary request.')
 // A member can edit a provisional draft before the destination is known.
 const targetReady = computed(() => {
@@ -916,7 +912,7 @@ const targetReady = computed(() => {
 const canSend = computed(() => targetReady.value && !readOnly.value && !noAgent.value && !planBlocked.value
   && !inactive.value && !live.error.value && (!!draft.value.trim() || attachments.value.length > 0) && !attachmentsBlocked.value)
 // A plan request cannot join a turn that can already change files.
-const steerBlocked = computed(() => planRequested.value && !detail.value?.execution?.chatExecution?.plan)
+const steerBlocked = computed(() => planning.value && !detail.value?.execution?.chatExecution?.plan)
 // The running turn keeps its coding agent, model, reasoning and speed: a message changing them
 // waits for the next turn, as the server requires.
 const changesRunningAgent = computed(() => {
@@ -944,7 +940,7 @@ const questionPlaced = ref(false)
 let readingRevision = 0
 const canFoldComposer = computed(() => !!detail.value && timeline.value.length > 0
   && !readOnly.value && !noAgent.value && !editing.value && !held.value && !pending.value.length
-  && !responding.value && !quota.value && !detail.value.wakeup && !canStopRun(detail.value.execution) && !planRequested.value
+  && !responding.value && !quota.value && !detail.value.wakeup && !canStopRun(detail.value.execution) && !planning.value
   && !attachments.value.length && !dragging.value && !submitting.value && !detail.value.codingAgentSwitch)
 const compactComposer = computed(() => canFoldComposer.value && !writing.value)
 
@@ -1262,17 +1258,7 @@ onBeforeUnmount(() => {
 })
 let submission: {
   key: string
-  message: {
-    id: string
-    text: string
-    mode: 'queue' | 'steer'
-    provider: Provider | ''
-    model: string
-    reasoning: string
-    plan: boolean
-    speed: string
-    attachmentIds: string[]
-  }
+  message: ChatMessageInput & { provider: Provider | '' }
 } | undefined
 
 async function focusNewComposer(withContext = false) {
@@ -1304,10 +1290,8 @@ async function focusNewComposer(withContext = false) {
 
 function replaceComposition() {
   const generation = ++compositionGeneration
-  if (submitting.value) {
-    busy.value = false
-    submitting.value = false
-  }
+  busy.value = false
+  submitting.value = false
 
   return generation
 }
@@ -1389,7 +1373,7 @@ defineExpose({
 
 async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId: string, revision: string }) {
   const originalDraft = draft.value
-  const originalPlan = planRequested.value
+  const originalPlan = planning.value
   // Editing a queued message keeps what it is: only a new message sets or changes the goal.
   const command = planApproval || editing.value ? null : goalCommand(originalDraft)
   if (readOnly.value || noAgent.value || (!planApproval && !canSend.value) || busy.value)
@@ -1400,8 +1384,11 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
     return
   }
 
+  const origin = chatId.value
+  const generation = compositionGeneration
+  const currentComposition = () => generation === compositionGeneration && chatId.value === origin
   if (command?.kind === 'update') {
-    if (await updateGoal(command.action) && draft.value === originalDraft)
+    if (await updateGoal(command.action) && currentComposition() && draft.value === originalDraft)
       draft.value = ''
     return
   }
@@ -1428,10 +1415,7 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
   const targetProject = projectId.value || null
   const acceptDraftSend = prepareWorkspaceDraftSend(draftScope, draftKey, { text: originalDraft, plan: originalPlan }, target?.id, target?.slug)
   submitting.value = true
-  const origin = chatId.value
-  const generation = compositionGeneration
   const readingAtSend = readingRevision
-  const currentComposition = () => generation === compositionGeneration && chatId.value === origin
   const direct = !editing.value && !held.value && (mode === 'steer' || (!responding.value && !pending.value.length))
   const resumes = !editing.value && resumesOnSend.value
   busy.value = true
@@ -1531,7 +1515,7 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
     acceptDraftSend()
     rememberWorkingDraft(activeWorkingDraftId(), workspaceDraftStorageScope(draftScope))
 
-    const sentDraft = currentComposition() && draft.value === originalDraft && planRequested.value === originalPlan
+    const sentDraft = currentComposition() && draft.value === originalDraft && planning.value === originalPlan
     if (sentDraft) {
       restoringDraft = true
       try {
@@ -1639,9 +1623,10 @@ function closeCompaction() {
   void refocus(compactionOpener.value)
 }
 
-function closeConnection() {
+function closeConnection(handingOffFocus = false) {
   connectionOpen.value = false
-  void refocus(connectionOpener.value)
+  if (!handingOffFocus)
+    void refocus(connectionOpener.value)
 }
 
 function closeDeletion() {
@@ -1845,13 +1830,31 @@ const panelProps = computed(() => ({
   },
 }))
 
-async function action(name: 'pause' | 'stop' | 'compact', body?: { paused?: boolean }) {
-  if (!detail.value || busy.value)
+async function runChatAction(run: (chatId: string) => Promise<void>) {
+  const chat = detail.value
+  if (!chat || chat.id !== selectedChatId.value || busy.value)
     return false
+
+  const generation = compositionGeneration
   busy.value = true
   error.value = ''
   try {
-    const chatId = detail.value.id
+    await run(chat.id)
+    return generation === compositionGeneration && chat.id === selectedChatId.value
+  }
+  catch (e) {
+    if (generation === compositionGeneration && chat.id === selectedChatId.value)
+      error.value = (e as Error).message
+    return false
+  }
+  finally {
+    if (generation === compositionGeneration)
+      busy.value = false
+  }
+}
+
+function action(name: 'pause' | 'stop' | 'compact', body?: { paused?: boolean }) {
+  return runChatAction(async (chatId) => {
     if (name === 'pause') {
       const paused = body?.paused ?? false
       await setChatPaused(api, { chatId, paused })
@@ -1864,14 +1867,7 @@ async function action(name: 'pause' | 'stop' | 'compact', body?: { paused?: bool
     else {
       await compactChat(api, { chatId })
     }
-
-    return true
-  }
-  catch (e) {
-    error.value = (e as Error).message
-    return false
-  }
-  finally { busy.value = false }
+  })
 }
 
 const followups = ref<InstanceType<typeof ChatFollowups>>()
@@ -1881,37 +1877,21 @@ function scheduledDraft(chat: string, original: string) {
     draft.value = ''
 }
 
-async function updateGoal(update: ChatGoalAction) {
-  if (!detail.value || busy.value)
-    return false
-  busy.value = true
-  error.value = ''
-  try {
-    await updateChatGoal(api, { chatId: detail.value.id, action: update })
+function updateGoal(update: ChatGoalAction) {
+  return runChatAction(async (chatId) => {
+    await updateChatGoal(api, { chatId, action: update })
     analytics.track('conversation_goal_updated', { action: update })
-    return true
-  }
-  catch (e) {
-    error.value = (e as Error).message
-    return false
-  }
-  finally { busy.value = false }
+  })
 }
 
 /** Stops the turn that blocks a ready wait; Cairn then continues with the wait's result. */
-async function resumeWait(wakeupId: string) {
-  if (!detail.value || busy.value || readOnly.value)
+function resumeWait(wakeupId: string) {
+  if (readOnly.value)
     return
-  busy.value = true
-  error.value = ''
-  try {
-    await resumeChatWait(api, { chatId: detail.value.id, wakeupId })
+  return runChatAction(async (chatId) => {
+    await resumeChatWait(api, { chatId, wakeupId })
     analytics.track('conversation_wait_resumed')
-  }
-  catch (e) {
-    error.value = (e as Error).message
-  }
-  finally { busy.value = false }
+  })
 }
 
 const reportResumeDiagnostic = createResumeDiagnosticReporter()
@@ -1919,7 +1899,7 @@ const reportResumeDiagnostic = createResumeDiagnosticReporter()
 async function resumeQuota() {
   reportResumeDiagnostic({ stage: 'handler-entered' })
   const chat = detail.value
-  if (!chat) {
+  if (!chat || chat.id !== selectedChatId.value) {
     reportResumeDiagnostic({ stage: 'guard-no-detail' })
     return
   }
@@ -1929,6 +1909,7 @@ async function resumeQuota() {
     return
   }
 
+  const generation = compositionGeneration
   busy.value = true
   error.value = ''
   try {
@@ -2011,38 +1992,60 @@ async function resumeQuota() {
   }
   catch (e) {
     reportResumeDiagnostic({ stage: 'caught' })
-    error.value = (e as Error).message
+    if (generation === compositionGeneration && chat.id === selectedChatId.value)
+      error.value = (e as Error).message
   }
-  finally { busy.value = false }
+  finally {
+    if (generation === compositionGeneration)
+      busy.value = false
+  }
 }
 
-async function resolveDelivery(message: ChatMessage, resend: boolean) {
-  if (busy.value || readOnly.value || detail.value?.id !== message.chatId)
+function resolveDelivery(message: ChatMessage, resend: boolean) {
+  if (readOnly.value || detail.value?.id !== message.chatId)
     return
-  busy.value = true
-  error.value = ''
-  try {
-    await resolveChatDelivery(api, { chatId: message.chatId, messageId: message.id, resend })
-  }
-  catch (e) { error.value = (e as Error).message }
-  finally { busy.value = false }
+  return runChatAction(async (chatId) => {
+    await resolveChatDelivery(api, { chatId, messageId: message.id, resend })
+  })
 }
 
 async function update(message: ChatMessage, mode?: 'steer') {
+  if (message.chatId !== selectedChatId.value || message.chatId !== detail.value?.id)
+    return
+  const generation = compositionGeneration
   error.value = ''
   try {
-    const reference = { chatId: detail.value!.id, messageId: message.id }
+    const reference = { chatId: message.chatId, messageId: message.id }
     if (mode)
       await editChatMessage(api, { ...reference, message: { ...message, mode, attachmentIds: message.attachments.map(attachment => attachment.id) } })
     else
       await deleteChatMessage(api, reference)
   }
-  catch (e) { error.value = (e as Error).message }
+  catch (e) {
+    if (generation === compositionGeneration && message.chatId === selectedChatId.value)
+      error.value = (e as Error).message
+  }
 }
 
+function editContents() {
+  return JSON.stringify([
+    draft.value,
+    attachments.value.map(attachment => attachment.id),
+    provider.value,
+    model.value,
+    reasoning.value,
+    planning.value,
+    speed.value,
+  ])
+}
+
+let originalEdit = ''
+
 function edit(message: ChatMessage) {
-  if (hasDraft.value && !editing.value) {
-    error.value = 'Send or clear your draft before editing a queued message.'
+  if (editing.value ? editContents() !== originalEdit : hasDraft.value) {
+    error.value = editing.value
+      ? 'Save or cancel your changes before editing a queued message.'
+      : 'Send or clear your draft before editing a queued message.'
     return
   }
 
@@ -2058,6 +2061,7 @@ function edit(message: ChatMessage) {
   planning.value = message.plan === true
   speed.value = message.speed || ''
   forgetCatalog()
+  originalEdit = editContents()
   // The message to edit is in the composer, which an open question may hide.
   questionCard.value?.setAside()
   void nextTick(() => textarea.value?.focus())
@@ -2067,57 +2071,59 @@ function edit(message: ChatMessage) {
 // them: they come back to their composer, ahead of any draft, and leave the conversation so no
 // other device restores them again. Restoring waits for an edit or a send to finish.
 const restored = new Set<string>()
-watch([() => detail.value?.messages, () => state.accountId, readOnly, inactive, editing, busy], ([messages]) => {
+watch([() => detail.value?.messages, () => state.accountId, readOnly, inactive, editing, busy], () => {
   const chat = detail.value
   // While switching conversations the previous one is still loaded: its messages are not this draft's.
   if (!chat || chat.id !== selectedChatId.value || !state.accountId || readOnly.value || inactive.value || busy.value)
     return
-  // The message being edited came back: the edit becomes an ordinary draft, which already
-  // holds it, so only the returned copy is withdrawn.
-  const edited = returnedMessages({ ...chat, messages: messages ?? [] }, state.accountId, restored).find(message => message.id === editing.value)
+
+  const messages = returnedMessages(chat, state.accountId, restored)
+  const edited = messages.find(message => message.id === editing.value)
+  if (!messages.length || (editing.value && !edited))
+    return
+  for (const message of messages)
+    restored.add(message.id)
+
+  // A returned edit is already in the composer. Keep the person's changes.
   if (edited) {
-    restored.add(edited.id)
     editing.value = null
     if (commandText(edited.text, chat.goal) !== edited.text.trim() && !goalCommand(draft.value))
       draft.value = `/goal ${draft.value.trim()}`
-    void deleteChatMessage(api, { chatId: chat.id, messageId: edited.id }).catch((e: unknown) => {
-      if (!(e instanceof ApiError && e.status === 404))
-        error.value = (e as Error).message
-    })
   }
 
-  if (editing.value)
-    return
-  const returned = returnedMessages({ ...chat, messages: messages ?? [] }, state.accountId, restored)
-  if (!returned.length)
-    return
-  for (const message of returned)
-    restored.add(message.id)
-  // A send whose response was lost and whose message came back starts over with a new identifier.
-  if (returned.some(message => message.id === submission?.message.id))
-    submission = undefined
-  // The message comes back as written: its plan request and agent choices included.
-  // A draft already written keeps its own agent choices; a plan request stays one either way.
-  const empty = !hasDraft.value
-  const composer = restoredComposer(returned, draft.value, chat.goal)
-  draft.value = composer.text
-  restoreAttachments(composer.attachments)
-  if (empty) {
-    provider.value = composer.provider || knownProvider.value || ''
-    model.value = composer.model
-    reasoning.value = composer.reasoning
-    speed.value = composer.speed
-    forgetCatalog()
+  const returned = edited ? messages.filter(message => message.id !== edited.id) : messages
+  if (returned.length) {
+    // A send whose response was lost and whose message came back starts over with a new identifier.
+    if (returned.some(message => message.id === submission?.message.id))
+      submission = undefined
+    // The message comes back as written: its plan request and agent choices included.
+    // A draft already written keeps its own agent choices; a plan request stays one either way.
+    const empty = !hasDraft.value
+    const composer = restoredComposer(returned, draft.value, chat.goal)
+    draft.value = composer.text
+    restoreAttachments(composer.attachments)
+    if (empty) {
+      provider.value = composer.provider || knownProvider.value || ''
+      model.value = composer.model
+      reasoning.value = composer.reasoning
+      speed.value = composer.speed
+      forgetCatalog()
+    }
+
+    planning.value = planning.value || composer.plan
   }
 
-  planning.value = planning.value || composer.plan
   // Another device of the same person may have restored and withdrawn it first.
-  void Promise.all(returned.map(message => deleteChatMessage(api, { chatId: chat.id, messageId: message.id })
+  const generation = compositionGeneration
+  void Promise.all(messages.map(message => deleteChatMessage(api, { chatId: chat.id, messageId: message.id })
     .catch((e: unknown) => {
       if (!(e instanceof ApiError && e.status === 404))
         throw e
     })))
-    .catch((e: Error) => error.value = e.message)
+    .catch((e: Error) => {
+      if (generation === compositionGeneration && chat.id === selectedChatId.value)
+        error.value = e.message
+    })
 }, { immediate: true })
 
 // Leaving plan mode is explicit: this queues an ordinary turn in the same conversation,
@@ -2132,8 +2138,10 @@ async function implementPlan(sourceId: string) {
 
 // The view stays mounted across conversations and across new drafts with different contexts.
 function loadConversation(id: string | undefined, previousId: string | undefined) {
-  // A message still leaving another conversation does not hold the new one.
-  if (!id && (submitting.value || (!previousId && draftKey)))
+  // A pending action belongs to the chat it started in. A first send keeps its
+  // composition while opening the conversation it created.
+  const replaceDraft = !id && (busy.value || (!previousId && draftKey))
+  if (replaceDraft || (id && !submitting.value))
     replaceComposition()
 
   side.closeSubagent()
@@ -2571,7 +2579,6 @@ function key(event: KeyboardEvent) {
             :loading-older="live.loadingOlder.value"
             :older-error="live.olderError.value"
             :loading="catchingUp"
-            :trimmed="0"
             :skills="skillNames"
             :subagent-bar="!!overview?.home && panelOpen && !fileBeside && subagentBar"
             :can-ask="!readOnly && !!detail?.canAskSideQuestion"
@@ -2870,7 +2877,7 @@ function key(event: KeyboardEvent) {
                     :skills="skills"
                     aria-label="Message"
                     :disabled="readOnly || noAgent"
-                    :placeholder="compactComposer ? `Message ${headerAgent}…` : readOnly || noAgent ? 'Only people with access to this agent can write here' : planRequested ? 'Describe what to plan… The agent proposes without changing anything' : liveWait?.wakeup ? (held ? 'Add to the queue — this cancels the wait' : 'Reply now — this cancels the wait') : diskWait ? 'Add a message…' : steers ? 'Message the agent while it works…' : responding ? 'Add a follow-up…' : skills.length ? `${centred && !detail ? 'Give a task to an agent' : 'Message your agent'}… Type $ for skills` : centred && !detail ? 'Give a task to an agent…' : 'Message your agent…'"
+                    :placeholder="compactComposer ? `Message ${headerAgent}…` : readOnly || noAgent ? 'Only people with access to this agent can write here' : planning ? 'Describe what to plan… The agent proposes without changing anything' : liveWait?.wakeup ? (held ? 'Add to the queue — this cancels the wait' : 'Reply now — this cancels the wait') : diskWait ? 'Add a message…' : steers ? 'Message the agent while it works…' : responding ? 'Add a follow-up…' : skills.length ? `${centred && !detail ? 'Give a task to an agent' : 'Message your agent'}… Type $ for skills` : centred && !detail ? 'Give a task to an agent…' : 'Message your agent…'"
                     :menu-below="centred"
                     :rows="feedShown ? 1 : 2"
                     maxlength="50000"
@@ -2911,17 +2918,17 @@ function key(event: KeyboardEvent) {
                         :switching="switchingProvider"
                         :saved-assistant="savedAssistant"
                         :disabled="busy || readOnly || noAgent"
-                        @reasoning-choice="setResumeReasoningIntent"
+                        @reasoning-choice="resumeReasoningIntent = $event"
                       />
                       <button
-                        v-if="planAllowed || planRequested"
+                        v-if="planAllowed || planning"
                         type="button"
                         class="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full px-3 text-sm font-medium disabled:opacity-50"
-                        :class="planRequested ? 'bg-soft text-accent' : 'text-muted hover:bg-hover'"
-                        :aria-pressed="planRequested"
+                        :class="planning ? 'bg-soft text-accent' : 'text-muted hover:bg-hover'"
+                        :aria-pressed="planning"
                         aria-label="Plan first"
                         :title="planAllowed && planAvailable ? 'Plan first: the agent explores and proposes an approach without changing files, using the network from its shell or calling tools with external effects. Implement it afterwards in this conversation.' : planUnavailableMessage"
-                        :disabled="busy || ((!planAllowed || !planAvailable) && !planRequested)"
+                        :disabled="busy || ((!planAllowed || !planAvailable) && !planning)"
                         data-testid="plan-toggle"
                         @click="planning = !planning"
                       >
@@ -2934,7 +2941,7 @@ function key(event: KeyboardEvent) {
                        leftover draft cannot be sent, so stopping stays offered. -->
                   <div class="flex shrink-0 items-center gap-1">
                     <button
-                      v-if="detail && !editing && !readOnly && !noAgent && !planRequested && !attachments.length && !compactComposer && !goalCommand(draft)"
+                      v-if="detail && !editing && !readOnly && !noAgent && !planning && !attachments.length && !compactComposer && !goalCommand(draft)"
                       type="button"
                       class="round-action text-muted hover:bg-hover"
                       aria-label="Schedule message"

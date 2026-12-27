@@ -40,10 +40,6 @@ async fn received(response: reqwest::Response) -> tempfile::TempDir {
     target
 }
 
-async fn manager_report(exchange: impl AsyncFn()) -> Value {
-    report("node_plan_manager", exchange).await
-}
-
 /// The report that `operation` leaves of the plan request `exchange` makes. The
 /// shared reporting queue may drop one while other tests use it.
 async fn report(operation: &str, exchange: impl AsyncFn()) -> Value {
@@ -69,10 +65,8 @@ async fn report(operation: &str, exchange: impl AsyncFn()) -> Value {
     panic!("no report was delivered");
 }
 
-const RETAINED: &str = r#"{"kind":"initial","workspace":false,"projectsRetained":true}"#;
-
 fn retained() -> Value {
-    serde_json::from_str(RETAINED).unwrap()
+    json!({ "kind": "initial", "workspace": false, "projectsRetained": true })
 }
 
 #[tokio::test]
@@ -176,25 +170,25 @@ async fn an_abandoned_build_is_reported_as_pending_with_the_step_it_waited_for()
     let fixture = Fixture::new().await;
     let (_project, attempt) = superseded(&fixture, json!({})).await;
     let packing = crate::project_archives::lock().lock().await;
-    let mut report = Value::Null;
+    let mut summary = Value::Null;
     // The test holds the lock throughout. A slow host only needs more time to reach it.
     for patience in [3, 10, 30] {
-        report = manager_report(async || {
+        summary = report("node_plan_manager", async || {
             let request = fixture.post(&attempt.id, "plan", json!({}));
             let waited = tokio::time::timeout(Duration::from_secs(patience), request).await;
             assert!(waited.is_err(), "the archive was offered without its lock");
         })
         .await;
-        if report["fields"]["phase"] == "archive_queue" {
+        if summary["fields"]["phase"] == "archive_queue" {
             break;
         }
     }
     drop(packing);
 
-    let report = &report["fields"];
-    assert_eq!(report["phase"], "archive_queue");
-    assert_eq!(report["outcome"], "abandoned");
-    assert_eq!(report["archives"], "pending");
+    let fields = &summary["fields"];
+    assert_eq!(fields["phase"], "archive_queue");
+    assert_eq!(fields["outcome"], "abandoned");
+    assert_eq!(fields["archives"], "pending");
 }
 
 #[tokio::test]
@@ -301,13 +295,13 @@ async fn deferral_keeps_every_authorization_check() {
 async fn a_served_plan_reports_each_of_its_steps_without_its_contents() {
     let fixture = Fixture::new().await;
     let (project, attempt) = superseded(&fixture, json!({})).await;
-    let report = manager_report(async || {
+    let summary = report("node_plan_manager", async || {
         let request = json!({ "deferArchives": true });
         json_body(fixture.post(&attempt.id, "plan", request).await).await;
     })
     .await;
 
-    let fields = &report["fields"];
+    let fields = &summary["fields"];
     assert_eq!(fields["attempt_id"], attempt.id);
     assert_eq!(fields["outcome"], "served");
     assert_eq!(fields["archives"], "deferred");
@@ -329,6 +323,6 @@ async fn a_served_plan_reports_each_of_its_steps_without_its_contents() {
         &fixture.node,
         fixture.root.path().to_str().unwrap(),
     ] {
-        assert!(!report.to_string().contains(content));
+        assert!(!summary.to_string().contains(content));
     }
 }

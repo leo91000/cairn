@@ -551,11 +551,45 @@ internal fun DiffBar(added: Int, removed: Int) {
     }
 }
 
+private val hunkHeader = Regex("""^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@""")
+
+/** Inside a unified hunk even "--- " and "+++ " can be changed source lines. */
+private fun diffMarkers(lines: List<String>): CharArray {
+    var remaining = 0L
+    return CharArray(lines.size) { index ->
+        val line = lines[index]
+        when {
+            line.startsWith("@@") -> {
+                val counts = hunkHeader.find(line)?.groupValues
+                remaining =
+                    if (counts == null) 0L
+                    else (counts[1].toLongOrNull() ?: 1L) + (counts[2].toLongOrNull() ?: 1L)
+                '@'
+            }
+            line.startsWith(' ') -> {
+                remaining -= 2 // Context appears on both sides.
+                ' '
+            }
+            remaining <= 0 &&
+                (line.startsWith("+++ ") ||
+                    line.startsWith("--- ") ||
+                    line.startsWith("+++\t") ||
+                    line.startsWith("---\t")) -> ' '
+            line.startsWith('+') || line.startsWith('-') -> {
+                remaining--
+                line.first()
+            }
+            else -> ' '
+        }
+    }
+}
+
 @Composable
 private fun DiffView(source: String) {
-    val lines = source.lines()
-    val added = lines.count { it.startsWith('+') && !it.startsWith("+++") }
-    val removed = lines.count { it.startsWith('-') && !it.startsWith("---") }
+    val lines = remember(source) { source.lines() }
+    val markers = remember(source) { diffMarkers(lines) }
+    val added = markers.count { it == '+' }
+    val removed = markers.count { it == '-' }
     var limit by rememberSaveable { mutableIntStateOf(80) }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(
@@ -573,16 +607,16 @@ private fun DiffView(source: String) {
             shape = RoundedCornerShape(12.dp),
         ) {
             Column(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(10.dp)) {
-                lines.take(limit).forEach { line ->
+                lines.take(limit).forEachIndexed { index, line ->
                     Text(
                         line,
                         style = MaterialTheme.typography.bodySmall,
                         fontFamily = FontFamily.Monospace,
                         color =
-                            when {
-                                line.startsWith('+') && !line.startsWith("+++") -> addedColor()
-                                line.startsWith('-') && !line.startsWith("---") -> removedColor()
-                                line.startsWith("@@") -> MaterialTheme.colorScheme.primary
+                            when (markers[index]) {
+                                '+' -> addedColor()
+                                '-' -> removedColor()
+                                '@' -> MaterialTheme.colorScheme.primary
                                 else -> MaterialTheme.colorScheme.onSurfaceVariant
                             },
                     )

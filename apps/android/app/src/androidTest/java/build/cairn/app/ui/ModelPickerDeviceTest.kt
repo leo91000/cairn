@@ -11,14 +11,6 @@ class ModelPickerDeviceTest : ModelPickerCases() {
 
     private fun capture(name: String) {
         compose.waitForIdle()
-        val instrumentation =
-            androidx.test.platform.app.InstrumentationRegistry.getInstrumentation()
-        val file = java.io.File(instrumentation.targetContext.filesDir, "model-picker/$name.png")
-        file.parentFile!!.mkdirs()
-        val bitmap = checkNotNull(instrumentation.uiAutomation.takeScreenshot())
-        file.outputStream().use {
-            bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
-        }
-        bitmap.recycle()
+        saveDeviceScreenshot("model-picker/$name.png")
     }
 }

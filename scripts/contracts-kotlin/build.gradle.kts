@@ -34,6 +34,8 @@ tasks.test {
     systemProperty("cairn.codingAgentAccountFixtures", codingAgentAccounts.absolutePath)
 
     inputs.file(rootProject.file("../../tests/fixtures/conversation-contracts.json"))
+    inputs.file(rootProject.file("../../tests/fixtures/event-contracts.json"))
+    inputs.file(rootProject.file("../../tests/fixtures/timeline-contracts.json"))
     val accountMethods = rootProject.file("../../tests/fixtures/account-methods-contracts.json")
     inputs.file(accountMethods)
     systemProperty("cairn.accountMethodsFixtures", accountMethods.absolutePath)

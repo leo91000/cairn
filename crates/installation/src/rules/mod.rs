@@ -17,6 +17,7 @@ pub(crate) mod validation;
 pub(crate) use cairn_rules_eval::{evaluate, formula};
 
 pub(crate) use capability::{RULE_OPERATIONS, RuleOperation, rule_operation};
+pub(crate) use engine::clock::run_now;
 pub(crate) use storage::SCHEMA;
 
 use crate::{
@@ -140,11 +141,6 @@ impl Writer {
     }
 }
 
-/// Resolves an installation agent to the person of its eligible conversation.
-fn installation_writer(db: &Db<'_>, bearer: &str, eligibility: &Eligibility) -> Result<Writer> {
-    Ok(Writer::agent(eligibility.check(db, bearer)?))
-}
-
 /// Who a write acts for: resolved before the transaction for people, and inside it for
 /// an agent, whose conversation must still meet every provenance condition of ADR-0075.
 pub(crate) enum Author {
@@ -158,7 +154,7 @@ impl Author {
             Actor::Installation(bearer, _) => {
                 Ok(Self::Agent(bearer.clone(), Eligibility::observe(s).await?))
             }
-            _ => Ok(Self::Ready(writer(s, actor).await?.0)),
+            _ => Ok(Self::Ready(writer(s, actor).await?)),
         }
     }
 
@@ -169,7 +165,7 @@ impl Author {
     pub(crate) fn writer(&self, db: &Db<'_>) -> Result<Writer> {
         match self {
             Self::Ready(writer) => Ok(writer.clone()),
-            Self::Agent(bearer, eligibility) => installation_writer(db, bearer, eligibility),
+            Self::Agent(bearer, eligibility) => Ok(Writer::agent(eligibility.check(db, bearer)?)),
         }
     }
 
@@ -223,7 +219,7 @@ fn warn_open(
 }
 
 /// Confirms memberships, then resolves who a write acts for. Callers hold `authors`.
-async fn writer(s: &Service, actor: &Actor) -> Result<(Writer, Option<TaskAuthorPolicy>)> {
+async fn writer(s: &Service, actor: &Actor) -> Result<Writer> {
     let policy = s.memberships.observe(s).await?;
     let (account, owner, source, origin) = match actor {
         Actor::Person(identity) => (
@@ -264,16 +260,13 @@ async fn writer(s: &Service, actor: &Actor) -> Result<(Writer, Option<TaskAuthor
         ),
         None => None,
     };
-    Ok((
-        Writer {
-            creator: Creator { account, owner },
-            access_id,
-            source,
-            conversation: None,
-            origin,
-        },
-        policy,
-    ))
+    Ok(Writer {
+        creator: Creator { account, owner },
+        access_id,
+        source,
+        conversation: None,
+        origin,
+    })
 }
 
 /// The instances a definition names, with their active manifests, read before the
@@ -1024,14 +1017,6 @@ pub(crate) async fn lift_budget(
     .await
 }
 
-pub(crate) async fn run_now(
-    s: &Service,
-    input: HookRuleInput,
-    actor: Actor,
-) -> Result<HookRuleTriggering> {
-    engine::clock::run_now(s, input, actor).await
-}
-
 /// A project's explicit selection belongs to a schedule until its current version changes.
 pub(crate) fn clock_rule_uses_project(db: &Db<'_>, project: &str) -> Result<bool> {
     let mut statement = db.0.prepare_cached(
@@ -1464,6 +1449,65 @@ pub(crate) async fn validate(
         .await
 }
 
+/// Shows what a definition would do with recent events, without doing it.
+pub(crate) async fn try_rule(
+    s: &Service,
+    input: TryHookRuleInput,
+    actor: Actor,
+) -> Result<TryHookRuleOutput> {
+    let checked = validate(
+        s,
+        ValidateHookRuleInput {
+            rule_id: input.rule_id,
+            code: None,
+            definition: Some(input.definition.clone()),
+        },
+        actor.clone(),
+    )
+    .await?;
+    if let Some(problem) = checked.problems.first() {
+        return Err(Error::bad(format!(
+            "Fix this rule before trying it: {}",
+            problem.message
+        )));
+    }
+
+    let viewer = actor.viewer();
+    let rule = input.rule_id.map(|rule| rule.to_string());
+    let edited = rule.clone();
+    let (creator, creator_owner) = s
+        .store
+        .read(move |db| {
+            actor.authorize(db)?;
+            let Some(rule) = edited else {
+                return Ok((viewer.account, viewer.owner));
+            };
+            let row = required(db.hook_rule(&rule)?, "Rule not found")?;
+            // Its history and remembered values are the creator's.
+            if !viewer.owner
+                && viewer
+                    .account
+                    .is_some_and(|account| account != row.creator_account_id)
+            {
+                return Err(Error::forbidden(
+                    "Only the creator of a rule or the installation owner can try it.",
+                ));
+            }
+            Ok((Some(row.creator_account_id), row.creator_owner))
+        })
+        .await?;
+    engine::trial::run(
+        s,
+        engine::trial::Trying {
+            definition: input.definition,
+            rule,
+            creator,
+            creator_owner,
+        },
+    )
+    .await
+}
+
 /// Every member sees the state of every triggering; its details only who may see them.
 pub(crate) async fn triggerings(
     s: &Service,
@@ -1882,49 +1926,30 @@ pub(crate) fn grant_uses(
 #[cfg(test)]
 mod browser_exposure_tests {
     use super::exposure;
-    use crate::store::Store;
-    use cairn_contracts::{AccessPolicy, Agent, AgentId, AgentProvider, AgentSettings};
-    use std::collections::BTreeMap;
-    use uuid::Uuid;
+    use crate::{agent_fixture::profile, config::id, store::Store};
+    use serde_json::json;
 
     #[tokio::test]
     async fn exposure_reports_browser_access_for_otherwise_restricted_agent() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
-        let agent = Agent {
-            id: AgentId(Uuid::new_v4()),
-            revision: "rev".into(),
-            created_at: 0,
-            avatar: None,
-            settings: AgentSettings {
-                name: "Restricted Browser".into(),
-                provider: AgentProvider::Codex,
-                description: String::new(),
-                model: String::new(),
-                reasoning: String::new(),
-                speed: String::new(),
-                instructions: String::new(),
-                followup_mode: None,
-                timeout_minutes: 0,
-                access: AccessPolicy {
-                    backend: "firecracker".into(),
-                    nodes: Some(vec![]),
-                    projects: Some(vec![]),
-                    skills: Some(vec![]),
-                    mcps: Some(vec![]),
-                    mcp_tools: BTreeMap::new(),
-                    installation: false,
-                    delegation: false,
-                    browser: true,
-                    agent_administration: None,
-                    sandbox: "read-only".into(),
-                },
-                exclusive_nodes: vec![],
-                node_priorities: vec![],
-                plugins: vec![],
+        let agent = profile(json!({
+            "id": id(),
+            "name": "Restricted Browser",
+            "access": {
+                "backend": "firecracker",
+                "nodes": [],
+                "projects": [],
+                "skills": [],
+                "mcps": [],
+                "installation": false,
+                "delegation": false,
+                "browser": true,
+                "sandbox": "read-only",
             },
-            coding_agent_defaults: None,
-        };
+        }))
+        .unwrap();
+
         let rights = store
             .transaction(move |db| {
                 db.save_agent(&agent)?;

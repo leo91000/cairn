@@ -162,12 +162,7 @@ fn valid_subscription(input: &PushSubscription) -> bool {
         return false;
     };
     let host = url.host_str().unwrap_or("");
-    let allowed = [
-        "fcm.googleapis.com",
-        "updates.push.services.mozilla.com",
-        "web.push.apple.com",
-    ]
-    .contains(&host)
+    let allowed = ["fcm.googleapis.com", "web.push.apple.com"].contains(&host)
         || [".push.services.mozilla.com", ".notify.windows.com"]
             .iter()
             .any(|suffix| host.ends_with(suffix));

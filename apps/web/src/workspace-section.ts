@@ -18,5 +18,5 @@ export function workspaceSection(path: string): WorkspaceSection | undefined {
 
 /** Whether a page takes the place of the list beside it. */
 export function fullWidthPage(path: string) {
-  return path.startsWith('/rules/')
+  return /^\/rules\/./.test(path)
 }

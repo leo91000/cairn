@@ -168,12 +168,6 @@ fun stagedWrites(
     return staged
 }
 
-suspend fun CairnApi.skillBundle(scope: String, name: String): SkillBundle =
-    readSkillBundle(SkillInput(scope = scope, name = name))
-
-suspend fun CairnApi.skillFile(scope: String, name: String, path: String): SkillFileContent =
-    readSkillFile(ReadSkillFileInput(scope = scope, name = name, path = path))
-
 /** Stages raw bytes (at most `limits.uploadBytes`) for a batch or an archive import. */
 suspend fun CairnApi.stageSkillUpload(bytes: ByteArray): SkillUpload =
     wireJson.decodeFromString(postBytes("/skills/uploads", bytes))
@@ -220,35 +214,12 @@ suspend fun CairnApi.applyDraftSkillChanges(
 /** Imports from a staged archive; a chosen folder reuses the same upload. */
 suspend fun CairnApi.importSkill(scope: String, upload: String, path: String? = null): SkillImport =
     importSkill(
-            ImportSkillInput.A(
-                scope = scope,
-                upload = upload,
-                path = path?.takeIf { it.isNotBlank() },
-            )
+        ImportSkillInput.A(
+            scope = scope,
+            upload = upload,
+            path = path?.takeIf { it.isNotBlank() },
         )
-        .also {
-            Analytics.track(
-                "skill_imported",
-                mapOf("scope" to if (scope == "global") "global" else "project"),
-            )
-        }
-
-suspend fun CairnApi.skillSource(scope: String, name: String): SkillSourceStatus =
-    getSkillSourceStatus(SkillInput(scope = scope, name = name))
-
-suspend fun CairnApi.updateSkillSource(
-    scope: String,
-    name: String,
-    version: String,
-    base: String,
-): SkillBundle =
-    updateSkillSource(
-        UpdateSkillSourceInput(scope = scope, name = name, version = version, base = base)
     )
-
-suspend fun CairnApi.detachSkillSource(scope: String, name: String) {
-    forgetSkillSource(SkillInput(scope = scope, name = name))
-}
 
 class SkillArchive(val filename: String, val revision: String, val size: Long)
 

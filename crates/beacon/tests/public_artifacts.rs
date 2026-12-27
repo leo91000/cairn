@@ -44,47 +44,24 @@ async fn reader_grant(relay: &RelayedInstallation) -> Value {
     response.json().await.unwrap()
 }
 
-async fn invalidate_reader(relay: &RelayedInstallation, grant: &Value, invalidation: &str) {
-    match invalidation {
-        "revoke" => {
-            let installation = relay.session["installations"][0]["id"].as_str().unwrap();
-            relay
-                .app
-                .client
-                .delete(format!(
-                    "{}/api/installations/{installation}/tokens/{}",
-                    relay.app.url,
-                    grant["id"].as_str().unwrap()
-                ))
-                .header("cookie", &relay.cookie)
-                .header("origin", &relay.app.url)
-                .header("x-csrf-token", relay.session["csrf"].as_str().unwrap())
-                .expect_status(StatusCode::OK)
-                .await;
-        }
-        "expire" => {
-            use sha2::{Digest, Sha256};
-            let changed = sqlx_core::query::query(
-                "UPDATE mcp_tokens SET expires_at = now() - interval '1 second' WHERE digest = $1",
-            )
-            .bind(hex::encode(Sha256::digest(
-                grant["token"].as_str().unwrap().as_bytes(),
-            )))
-            .execute(&relay.app.pool)
-            .await
-            .unwrap();
-            assert_eq!(changed.rows_affected(), 1);
-        }
-        _ => assert_eq!(invalidation, "none"),
-    }
-}
-
 fn artifact_call(
     relay: &RelayedInstallation,
     token: &str,
     operation: &str,
-    input: &Value,
+    run: &str,
+    artifact: &str,
 ) -> reqwest::RequestBuilder {
+    let input = if operation == "list_chat_artifacts" {
+        json!({
+            "chatId": run,
+        })
+    } else {
+        json!({
+            "chatId": run,
+            "artifactId": artifact,
+        })
+    };
+
     relay
         .app
         .client
@@ -102,6 +79,20 @@ fn artifact_call(
                 },
             },
         }))
+}
+
+fn assert_artifact_result(response: &Value, operation: &str, artifact: &str) {
+    assert_ne!(response["result"]["isError"], true, "{response}");
+    let value = &response["result"]["structuredContent"]["result"];
+    if operation == "list_chat_artifacts" {
+        assert_eq!(value["artifacts"][0]["id"], artifact, "{response}");
+    } else {
+        use base64::Engine;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(value["data"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(bytes, b"Private artifact sentinel");
+    }
 }
 
 #[tokio::test]
@@ -273,7 +264,6 @@ async fn anonymous_links_stay_revoked_while_conversation_purge_removes_artifacts
 
 #[tokio::test]
 async fn admitted_artifact_reads_recheck_public_authorization() {
-    use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
     for operation in ["list_chat_artifacts", "read_chat_artifact"] {
         for invalidation in ["none", "revoke", "expire"] {
             let relay = RelayedInstallation::new(axum::Router::new()).await;
@@ -284,70 +274,23 @@ async fn admitted_artifact_reads_recheck_public_authorization() {
 
             // Admission is proven by the real code worker starting. Hold its
             // invocation until the owner has changed the originating grant.
-            let ready = relay.root.path().join("artifact-reader-ready");
-            let resume = relay.root.path().join("artifact-reader-resume");
-            let fifo = std::ffi::CString::new(resume.as_os_str().as_bytes()).unwrap();
-            assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
-            let mut release = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&resume)
-                .unwrap();
-            let worker = std::env::var_os("CAIRN_TEST_CODE_WORKER")
-                .map(std::path::PathBuf::from)
-                .expect("Use the credential-isolating backend launcher");
-            let wrapper = relay.root.path().join("artifact-code-worker");
-            let quote = |path: &std::path::Path| {
-                format!("'{}'", path.to_str().unwrap().replace('\'', "'\\''"))
-            };
-            std::fs::write(
-                &wrapper,
-                format!(
-                    "#!/bin/sh\nset -eu\n: > {}\nIFS= read -r release < {}\nexec {} \"$@\"\n",
-                    quote(&ready),
-                    quote(&resume),
-                    quote(&worker),
-                ),
-            )
-            .unwrap();
-            std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
-            relay.installation.code_mode.use_worker(wrapper);
-            let input = if operation == "list_chat_artifacts" {
-                json!({
-                    "chatId": run,
-                })
-            } else {
-                json!({
-                    "chatId": run,
-                    "artifactId": artifact,
-                })
-            };
-            let request = artifact_call(&relay, token, operation, &input);
+            let mut gate = common::WorkerGate::new(&relay, &common::code_worker());
+            relay
+                .installation
+                .code_mode
+                .use_worker(gate.wrapper.clone());
+            let request = artifact_call(&relay, token, operation, &run, &artifact);
             let pending = tokio::spawn(async move { request.response().await });
-            tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                while !ready.exists() {
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .unwrap();
-            invalidate_reader(&relay, &grant, invalidation).await;
-            std::io::Write::write_all(&mut release, b"continue\n").unwrap();
+
+            gate.wait_for_start().await;
+            common::invalidate_mcp_grant(&relay, &grant, invalidation).await;
+            gate.release();
+
             let response = pending.await.unwrap();
             assert_eq!(response.status(), StatusCode::OK);
             let response: Value = response.json().await.unwrap();
             if invalidation == "none" {
-                assert_ne!(response["result"]["isError"], true, "{response}");
-                let value = &response["result"]["structuredContent"]["result"];
-                if operation == "list_chat_artifacts" {
-                    assert_eq!(value["artifacts"][0]["id"], artifact, "{response}");
-                } else {
-                    use base64::Engine;
-                    let bytes = base64::engine::general_purpose::STANDARD
-                        .decode(value["data"].as_str().unwrap())
-                        .unwrap();
-                    assert_eq!(bytes, b"Private artifact sentinel");
-                }
+                assert_artifact_result(&response, operation, &artifact);
             } else {
                 assert_eq!(
                     response["result"]["isError"], true,
@@ -419,10 +362,10 @@ async fn artifact_reads_recheck_public_authorization_after_preparation() {
             let (chat, run, artifact) =
                 seeded_conversation_artifact(&relay, b"Private artifact sentinel", "text/plain")
                     .await;
-            let worker = std::env::var_os("CAIRN_TEST_CODE_WORKER")
-                .map(std::path::PathBuf::from)
-                .expect("Use the credential-isolating backend launcher");
-            relay.installation.code_mode.use_worker(worker);
+            relay
+                .installation
+                .code_mode
+                .use_worker(common::code_worker());
             let grant = reader_grant(&relay).await;
             let installation = relay.session["installations"][0]["id"].as_str().unwrap();
             let path = format!("/api/relay/{installation}/mcp-authorization");
@@ -448,8 +391,6 @@ async fn artifact_reads_recheck_public_authorization_after_preparation() {
                 .with_state(gate);
             let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
 
-            // Observe the real Beacon decision without replacing its grant
-            // authority. The second check is held until owner invalidation.
             let identity = relay
                 .installation
                 .config
@@ -461,18 +402,13 @@ async fn artifact_reads_recheck_public_authorization_after_preparation() {
             tokio::fs::write(&identity, serde_json::to_vec(&redirected).unwrap())
                 .await
                 .unwrap();
-            let input = if operation == "list_chat_artifacts" {
-                json!({
-                    "chatId": run,
-                })
-            } else {
-                json!({
-                    "chatId": run,
-                    "artifactId": artifact,
-                })
-            };
-            let request =
-                artifact_call(&relay, grant["token"].as_str().unwrap(), operation, &input);
+            let request = artifact_call(
+                &relay,
+                grant["token"].as_str().unwrap(),
+                operation,
+                &run,
+                &artifact,
+            );
             let mut pending = tokio::spawn(async move { request.response().await });
             let finished_early = tokio::time::timeout(std::time::Duration::from_secs(10), async {
                 tokio::select! {
@@ -500,18 +436,21 @@ async fn artifact_reads_recheck_public_authorization_after_preparation() {
                     .unwrap();
                 }
             } else {
-                invalidate_reader(&relay, &grant, invalidation).await;
+                common::invalidate_mcp_grant(&relay, &grant, invalidation).await;
             }
             release.notify_one();
             let response = pending.await.unwrap();
             assert_eq!(response.status(), StatusCode::OK);
             let response: Value = response.json().await.unwrap();
             assert_eq!(calls.load(Ordering::SeqCst), 2);
-            assert_eq!(
-                response["result"]["isError"] == true,
-                invalidation != "none",
-                "{operation}/{invalidation}: {response}"
-            );
+            if invalidation == "none" {
+                assert_artifact_result(&response, operation, &artifact);
+            } else {
+                assert_eq!(
+                    response["result"]["isError"], true,
+                    "{operation}/{invalidation}: {response}"
+                );
+            }
             if matches!(invalidation, "revoke" | "expire") {
                 assert!(
                     response.to_string().contains("MCP authorization"),

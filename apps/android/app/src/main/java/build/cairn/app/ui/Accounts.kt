@@ -53,7 +53,6 @@ import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.JsonPrimitive
 
 /*
  * Coding-agent accounts: their summary in Connexions, a page per account and one
@@ -275,32 +274,32 @@ internal fun AccountPage(
                     .filter { it.id in account.activeChatIds }
         withContext(Dispatchers.Main) { activeChats = active }
     }
-    suspend fun CairnViewModel.saveSettings(vararg fields: Pair<String, JsonPrimitive>) {
-        val changes = fields.toMap()
-        val nextEnabled = changes["enabled"]?.content?.toBooleanStrict()
+    suspend fun CairnViewModel.saveSettings(
+        name: String = account.name,
+        enabled: Boolean? = null,
+        maxConcurrentRuns: Long = account.maxConcurrentRuns,
+    ) {
         api.replaceCodingAgentAccount(
             ReplaceAccountInput(
                 accountId = account.id,
                 revision = account.revision,
                 settings =
                     AccountSettings(
-                        name = changes["name"]?.content ?: account.name,
-                        enabled = nextEnabled ?: account.enabled,
-                        maxConcurrentRuns =
-                            changes["maxConcurrentRuns"]?.content?.toLong()
-                                ?: account.maxConcurrentRuns,
+                        name = name,
+                        enabled = enabled ?: account.enabled,
+                        maxConcurrentRuns = maxConcurrentRuns,
                     ),
             )
         )
-        if (nextEnabled != null) {
+        if (enabled != null) {
             Analytics.track(
                 "coding_agent_account_toggled",
-                mapOf("provider" to account.provider, "paused" to !nextEnabled),
+                mapOf("provider" to account.provider, "paused" to !enabled),
             )
         }
         changed()
     }
-    fun update(field: Pair<String, JsonPrimitive>) = vm.perform { saveSettings(field) }
+
     val free = !state.busy && account.activeChatIds.isEmpty()
     SignalPage(
         account.name,
@@ -355,7 +354,7 @@ internal fun AccountPage(
         Column(Modifier.padding(top = 12.dp)) {
             Toggle("Utiliser pour les nouvelles exécutions", account.enabled) { enabled ->
                 if (!state.busy && account.state != "pending")
-                    update("enabled" to JsonPrimitive(enabled))
+                    vm.perform { saveSettings(enabled = enabled) }
             }
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             Row(
@@ -372,7 +371,7 @@ internal fun AccountPage(
                     )
                 }
                 Stepper(account.maxConcurrentRuns, !state.busy) {
-                    update("maxConcurrentRuns" to JsonPrimitive(it))
+                    vm.perform { saveSettings(maxConcurrentRuns = it) }
                 }
             }
         }
@@ -409,7 +408,7 @@ internal fun AccountPage(
     if (renaming)
         RenameAccount(account.name, state, close = { renaming = false }) { name ->
             vm.perform {
-                saveSettings("name" to JsonPrimitive(name))
+                saveSettings(name = name)
                 renaming = false
             }
         }
@@ -669,6 +668,25 @@ private fun Stepper(value: Long, enabled: Boolean, change: (Long) -> Unit) {
     }
 }
 
+@Composable
+private fun AccountKeyField(
+    value: String,
+    label: String,
+    enabled: Boolean,
+    change: (String) -> Unit,
+) {
+    OutlinedTextField(
+        value = value,
+        onValueChange = { change(it.take(8192)) },
+        label = { Text(label) },
+        singleLine = true,
+        visualTransformation = PasswordVisualTransformation(),
+        keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
+        enabled = enabled,
+        modifier = Modifier.fillMaxWidth(),
+    )
+}
+
 /**
  * Adds an account or signs one in again, with the same steps for every coding agent: the beacon
  * page opens in the browser and this sheet follows until the account is verified.
@@ -828,7 +846,7 @@ internal fun AccountSignInSheet(
                             credentials = ""
                         }
                         when (modelProvider) {
-                            GOOGLE_ACCOUNT -> GoogleSignInNotice()
+                            GOOGLE_ACCOUNT -> Note(GOOGLE_SIGN_IN_NOTICE)
                             GOOGLE_CLOUD ->
                                 GoogleCloudFields(
                                     credentials,
@@ -840,16 +858,9 @@ internal fun AccountSignInSheet(
                                     changeLocation = { location = it },
                                 )
                             else ->
-                                OutlinedTextField(
-                                    value = apiKey,
-                                    onValueChange = { apiKey = it.take(8192) },
-                                    label = { Text("Clé API Gemini") },
-                                    singleLine = true,
-                                    visualTransformation = PasswordVisualTransformation(),
-                                    keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
-                                    enabled = !state.busy,
-                                    modifier = Modifier.fillMaxWidth(),
-                                )
+                                AccountKeyField(apiKey, "Clé API Gemini", enabled = !state.busy) {
+                                    apiKey = it
+                                }
                         }
                         if (usesKey)
                             Text(
@@ -900,16 +911,13 @@ internal fun AccountSignInSheet(
                                 }
                             }
                         }
-                        OutlinedTextField(
-                            value = apiKey,
-                            onValueChange = { apiKey = it.take(8192) },
-                            label = { Text("Clé API") },
-                            singleLine = true,
-                            visualTransformation = PasswordVisualTransformation(),
-                            keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
+                        AccountKeyField(
+                            apiKey,
+                            "Clé API",
                             enabled = !state.busy && !loadingProviders,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
+                        ) {
+                            apiKey = it
+                        }
                         Text(
                             if (modelProvider == "opencode-go")
                                 "La clé est chiffrée sur votre installation. L’usage OpenCode Go est vérifié automatiquement."

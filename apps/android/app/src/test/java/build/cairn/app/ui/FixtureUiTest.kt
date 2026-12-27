@@ -8,7 +8,6 @@ import build.cairn.app.data.MemoryVault
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import okhttp3.Call
@@ -68,8 +67,6 @@ class FixtureUiTest {
                             job.set(currentCoroutineContext()[Job])
                             try {
                                 api.request("GET", "/held")
-                            } catch (error: CancellationException) {
-                                throw error
                             } catch (error: IOException) {
                                 failure.set(error)
                             }

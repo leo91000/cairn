@@ -379,8 +379,11 @@ mod tests {
         assert_eq!(stream.event, "websocket_response_stream");
         assert_eq!(stream.duration_ms, 300.0);
         assert_eq!(stream.endpoint, "responses");
-        span["endTimeUnixNano"] = "1790865466000000000".into();
-        assert!(Timing::parse_span(&span).is_none());
+
+        let mut backwards = span.clone();
+        backwards["endTimeUnixNano"] = "1790865466000000000".into();
+        assert!(Timing::parse_span(&backwards).is_none());
+
         span["name"] = "private_tool_call".into();
         assert!(Timing::parse_span(&span).is_none());
     }

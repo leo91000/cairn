@@ -13,7 +13,6 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.first
-import kotlinx.serialization.json.*
 import okhttp3.mockwebserver.*
 import org.junit.Assert.*
 import org.junit.Rule
@@ -21,22 +20,20 @@ import org.junit.Rule
 abstract class NativeAccountCases {
     @get:Rule val compose = createComposeRule()
 
-    open fun sessionVault(application: Application): SessionVault =
-        object : SessionVault {
-            private val values = mutableMapOf<String, String>()
-
-            override fun read(origin: String) = values[origin]
-
-            override fun write(origin: String, cookie: String?) {
-                if (cookie == null) values.remove(origin) else values[origin] = cookie
-            }
-        }
+    open fun sessionVault(application: Application): SessionVault = MemoryVault()
 
     fun providerOpensTheCairnAccount(provider: String) {
         val application = ApplicationProvider.getApplicationContext<Application>()
         val vault = sessionVault(application)
         MockWebServer().use { server ->
             val authenticated = java.util.concurrent.atomic.AtomicBoolean(false)
+            val expectedExchange =
+                when (provider) {
+                    "Google" -> "/api/account/oauth/google/callback"
+                    "GitHub" -> "/api/account/oauth/github/native/finish"
+                    "une passkey" -> "/api/account/passkeys/login/finish"
+                    else -> error("Unknown provider: $provider")
+                }
             val exchanges = mutableListOf<String>()
             server.dispatcher =
                 object : Dispatcher() {
@@ -82,9 +79,7 @@ abstract class NativeAccountCases {
                                         "Set-Cookie",
                                         "cairn_passkey=browser; Path=/; HttpOnly",
                                     )
-                            path.endsWith("/callback") ||
-                                path.endsWith("/native/finish") ||
-                                path.endsWith("/passkeys/login/finish") -> {
+                            request.method == "POST" && path == expectedExchange -> {
                                 exchanges += path
                                 authenticated.set(true)
                                 return MockResponse()
@@ -149,7 +144,7 @@ abstract class NativeAccountCases {
             }
             compose.onNodeWithText("E-mail").performScrollTo().assertIsDisplayed()
             assertTrue(authenticated.get())
-            assertEquals(1, exchanges.size)
+            assertEquals(listOf(expectedExchange), exchanges)
             assertTrue(
                 vault.read(server.url("/").toString()).orEmpty().startsWith("cairn_session=cairn;")
             )

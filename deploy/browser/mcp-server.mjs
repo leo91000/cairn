@@ -83,7 +83,7 @@ export function createHandler(session = new BrowserSession()) {
 
   async function handleMessage(message) {
     if (!message || message.jsonrpc !== '2.0' || typeof message.method !== 'string') {
-      if (message && 'id' in message) {
+      if (message && typeof message === 'object' && 'id' in message) {
         return {
           jsonrpc: '2.0',
           id: message.id,

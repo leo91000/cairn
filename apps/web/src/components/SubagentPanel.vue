@@ -189,28 +189,27 @@ function tabKey(event: KeyboardEvent, index: number) {
           />
         </li>
       </ol>
-      <p v-else-if="loaded?.error" class="mt-4! mb-0! flex flex-wrap items-center gap-2 text-xs" role="alert">
+      <p
+        v-if="loaded?.error"
+        class="mb-0! flex flex-wrap items-center gap-2 text-xs"
+        :class="steps.length ? 'mt-2!' : 'mt-4!'"
+        role="alert"
+      >
         <span class="text-coral">{{ loaded.error }}</span>
         <button class="font-semibold text-accent" @click="reader.retry(selectedAgent)">
           Retry
         </button>
       </p>
       <p
-        v-else-if="loaded && !loaded.loaded"
+        v-else-if="!steps.length && loaded && !loaded.loaded"
         class="mt-4! mb-0! flex items-center gap-2 text-xs text-muted"
         role="status"
         data-testid="subagent-steps-loading"
       >
         <Icon :name="LoaderCircle" class="[animation:activity-spin_1.5s_linear_infinite] [@media(prefers-reduced-motion:_reduce)]:[animation:none]" :size="13" />Loading steps…
       </p>
-      <p v-else class="mt-4! mb-0! text-xs text-muted">
+      <p v-else-if="!steps.length" class="mt-4! mb-0! text-xs text-muted">
         {{ state === 'running' ? 'No steps yet.' : 'This subagent reported no steps.' }}
-      </p>
-      <p v-if="steps.length && loaded?.error" class="mt-2! mb-0! flex flex-wrap items-center gap-2 text-xs" role="alert">
-        <span class="text-coral">{{ loaded.error }}</span>
-        <button class="font-semibold text-accent" @click="reader.retry(selectedAgent)">
-          Retry
-        </button>
       </p>
       <div v-if="subagent.result || subagent.message" class="mt-4 rounded-card border border-line px-3 py-2">
         <p class="m-0! text-2xs font-semibold text-muted">

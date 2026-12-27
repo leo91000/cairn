@@ -2,6 +2,7 @@ package build.cairn.app.data
 
 import java.util.Base64
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.jsonObject
@@ -81,14 +82,13 @@ class SkillBundlesTest {
                     listOf(SkillFile(path = SKILL_FILE), SkillFile(path = a), SkillFile(path = b))
             )
         val swapped = SkillDraft.of(saved).move(a, "parking").move(b, a).move("parking", b)
-        val occupied = mutableSetOf(SKILL_FILE, a, b)
+        val contents = saved.files.associate { it.path to it.path }.toMutableMap()
         for (move in swapped.changes().filterIsInstance<DraftSkillChange.Move>()) {
             assertNull(skillPathProblem(move.to))
-            assertFalse(occupied.any { pathsCollide(move.to, it) })
-            assertTrue(occupied.remove(move.from))
-            occupied += move.to
+            assertFalse(contents.keys.any { pathsCollide(move.to, it) })
+            contents[move.to] = checkNotNull(contents.remove(move.from))
         }
-        assertEquals(setOf(SKILL_FILE, a, b), occupied)
+        assertEquals(mapOf(SKILL_FILE to SKILL_FILE, a to b, b to a), contents)
     }
 
     @Test
@@ -292,6 +292,18 @@ class SkillBundlesTest {
 
         // An empty folder alone does not need a save.
         assertFalse(draft().addFolder("templates").dirty)
+    }
+
+    @Test
+    fun emptyFolderMovesRespectFileBoundaries() {
+        val draft = draft().addFolder("empty")
+        assertThrows { draft.moveFolder("empty", "SKILL.md/sub") }
+        assertThrows { draft.moveFolder("empty", "old.md") }
+        assertThrows { draft.put("empty", SkillBody.Text("x")) }
+
+        val moved = draft.moveFolder("empty", "scripts/sub")
+        assertEquals(setOf("scripts/sub"), moved.folders)
+        assertFalse(moved.dirty)
     }
 
     @Test
@@ -627,12 +639,14 @@ class SkillBundlesTest {
     }
 
     @Test
-    fun skillRequestsUseTheLongTimeout() {
+    fun slowRequestsUseTheLongTimeout() {
         assertTrue(longRequest("/skills/global/review/bundle"))
         assertTrue(longRequest("/skills/uploads"))
         assertTrue(longRequest("/skills/global/import"))
         assertTrue(longRequest("/skills/p/review/source/update"))
         assertTrue(longRequest("/projects/import"))
+        assertTrue(longRequest("/hook-rules/try"))
+        assertFalse(longRequest("/hook-rules"))
         assertFalse(longRequest("/projects"))
         assertFalse(longRequest("/skills/global/review/file?path=bundle"))
     }
@@ -694,7 +708,8 @@ class SkillBundlesTest {
             val api = CairnApi(origin, MemoryVault(), installationId = "i")
             api.applyDraftSkillChanges("p1", "notes", null, SkillDraft.create("notes").changes())
             val json = wireJson.parseToJsonElement(server.takeRequest().body.readUtf8()).jsonObject
-            assertEquals("null", json["base"].toString())
+            assertTrue("base" in json)
+            assertEquals(JsonNull, json["base"])
         }
     }
 

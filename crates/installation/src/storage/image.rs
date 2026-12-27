@@ -51,7 +51,7 @@ impl Preparation {
             .find(|path| path.join(crate::microvm::budget::FILE).is_file())
     }
 
-    fn check_sync(&self, incoming: u64) -> Result<()> {
+    fn check_sync(&self) -> Result<()> {
         if self.stop.is_cancelled() {
             return Err(Error::unavailable(
                 "VM image preparation stopped; source retained.",
@@ -62,9 +62,8 @@ impl Preparation {
             Some(policy) => policy,
             None => super::policy::for_node(&self.context["policy"])?,
         };
-        let margin = 1_048_576_u64.saturating_add(incoming);
         let (total, free) = super::policy::physical_space(&self.directory)?;
-        if free <= policy.reserve(total).saturating_add(margin) {
+        if free <= policy.reserve(total).saturating_add(1_048_576) {
             return Err(Error::new(
                 507,
                 "Physical reserve prevents VM image preparation; source retained.",
@@ -72,12 +71,10 @@ impl Preparation {
         }
         if let Some(state) = state {
             let configured = crate::microvm::budget::configured_disk_bytes(state)?;
-            // A live reservation already charges all future writable bytes;
-            // only unreserved callers need to debit the next export chunk.
             let charged = if super::reservation::reserved(&self.directory)? {
                 crate::microvm::budget::committed_disk_bytes(state)?
             } else {
-                crate::microvm::budget::disk_bytes(state)?.saturating_add(incoming)
+                crate::microvm::budget::disk_bytes(state)?
             };
             let limit = configured.min(super::reservation::epoch_capacity(state)?);
             if charged.saturating_add(1_048_576) > limit {
@@ -90,11 +87,11 @@ impl Preparation {
         Ok(())
     }
 
-    async fn check(&self, incoming: u64) -> Result<()> {
+    async fn check(&self) -> Result<()> {
         let sample = self.clone();
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            tokio::task::spawn_blocking(move || sample.check_sync(incoming)),
+            tokio::task::spawn_blocking(move || sample.check_sync()),
         )
         .await
         .map_err(|_| {
@@ -104,7 +101,7 @@ impl Preparation {
     }
 
     async fn command(&self, binary: &str, args: &[&str]) -> Result<()> {
-        self.check(0).await?;
+        self.check().await?;
         // These fixed filesystem utilities do not launch user commands. Keep
         // their exact Child until reaped after cancellation or reserve loss.
         let mut child = tokio::process::Command::new(binary)
@@ -129,7 +126,7 @@ impl Preparation {
                     break result.map_err(Into::into);
                 },
                 _ = interval.tick() => {
-                    if let Err(error) = self.check(0).await {
+                    if let Err(error) = self.check().await {
                         break Err(error);
                     }
                 }
@@ -156,7 +153,7 @@ impl Preparation {
                 return Err(error);
             }
         };
-        self.check(0).await?;
+        self.check().await?;
         if status.success() || binary == "e2fsck" && status.code() == Some(1) {
             return Ok(());
         }
@@ -364,7 +361,7 @@ pub(crate) async fn prepare_locked(
             true
         };
         if rebuild {
-            preparation.check(0).await?;
+            preparation.check().await?;
             let policy = super::policy::for_node(&context["policy"])?;
             let (total, free) = if super::reservation::reserved(directory)? {
                 super::policy::physical_space(directory)?
@@ -425,11 +422,11 @@ pub(crate) async fn prepare_locked(
             .set_len(size)
             .await?;
     }
-    if size > record.size || actual.len() != record.size {
+    if size > record.size {
         preparation.command("resize2fs", &[path(&image)?]).await?;
         record.size = size;
     }
-    preparation.check(0).await?;
+    preparation.check().await?;
     persist(directory, &record).await?;
     remove_partial(directory, &directory.join("image.pending.json")).await?;
     Ok(image)

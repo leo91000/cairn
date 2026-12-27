@@ -528,20 +528,11 @@ mod tests {
     use super::*;
 
     fn config(root: &Path) -> Config {
-        serde_json::from_value(serde_json::json!({
-            "dataDir": root.join("data"),
-            "home": root,
-            "workspaceRoots": [root],
-            "publicUrl": "http://localhost:4310",
-            "host": "127.0.0.1",
-            "port": 0,
-            "codexBin": "false",
-            "concurrency": 1,
-            "logger": false,
-            "workerEnabled": false,
-            "runnerUrl": "",
-        }))
-        .unwrap()
+        Config {
+            home: root.to_owned(),
+            codex_bin: "false".into(),
+            ..crate::common::config(root)
+        }
     }
 
     #[tokio::test]
@@ -647,29 +638,15 @@ mod tests {
 
     #[test]
     fn ssh_remotes_have_an_https_form() {
-        for (raw, expected) in [
-            (
-                "git@forge.example:team/repo.git",
-                "https://forge.example/team/repo.git",
-            ),
-            (
-                "forge.example:team/repo.git",
-                "https://forge.example/team/repo.git",
-            ),
-            (
-                "ssh://git@forge.example/team/repo.git",
-                "https://forge.example/team/repo.git",
-            ),
-            (
-                "ssh://forge.example/team/repo.git",
-                "https://forge.example/team/repo.git",
-            ),
-            (
-                "https://user:pw@forge.example/team/repo.git",
-                "https://forge.example/team/repo.git",
-            ),
+        const EXPECTED: &str = "https://forge.example/team/repo.git";
+        for raw in [
+            "git@forge.example:team/repo.git",
+            "forge.example:team/repo.git",
+            "ssh://git@forge.example/team/repo.git",
+            "ssh://forge.example/team/repo.git",
+            "https://user:pw@forge.example/team/repo.git",
         ] {
-            assert_eq!(https_remote(raw).as_deref(), Some(expected), "{raw}");
+            assert_eq!(https_remote(raw).as_deref(), Some(EXPECTED), "{raw}");
         }
         for raw in ["/srv/repo", "repo", "file:///srv/repo", "C:/repo"] {
             assert_eq!(https_remote(raw), None, "{raw}");

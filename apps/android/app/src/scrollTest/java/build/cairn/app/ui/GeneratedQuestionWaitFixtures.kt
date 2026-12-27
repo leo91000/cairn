@@ -3,50 +3,19 @@ package build.cairn.app.ui
 import build.cairn.app.data.*
 import kotlinx.serialization.json.*
 
-fun optionFixture(
-    label: String,
-    description: String = "",
-    id: String = "",
-    recommended: Boolean = false,
-) = QuestionOption(id = id, label = label, description = description, recommended = recommended)
-
-fun fieldFixture(
-    id: String,
-    title: String,
-    secret: Boolean = false,
-    options: List<QuestionOption> = emptyList(),
-    mode: String = "single",
-    minChoices: Int? = null,
-    maxChoices: Int? = null,
-) =
-    QuestionField(
-        id = id,
-        title = title,
-        secret = secret,
-        options = options,
-        mode = mode,
-        minChoices = minChoices,
-        maxChoices = maxChoices,
-    )
-
-fun answerFixture(selected: List<String> = emptyList(), comment: String = "") =
-    QuestionAnswer(selected = selected, comment = comment)
-
 fun questionFixture(
     id: String,
     chatId: String,
     blocking: Boolean = false,
     fields: List<QuestionField> = emptyList(),
-    status: String = "pending",
-    createdAt: Long = 0,
 ) =
     ChatQuestion(
         id = id,
         chatId = chatId,
         blocking = blocking,
         fields = fields,
-        status = status,
-        createdAt = createdAt,
+        status = "pending",
+        createdAt = 0,
         source = "cairn",
     )
 
@@ -103,19 +72,10 @@ fun waitResultFixture(value: JsonObject): JsonObject {
             value["type"]?.jsonPrimitive?.content?.startsWith("github_") == true
     )
         return buildJsonObject {
-            value
-                .filterKeys {
-                    it in setOf("state", "type", "message", "display", "reason", "immediate")
-                }
-                .forEach { (key, field) -> put(key, field) }
-            put(
-                "pluginResult",
-                JsonObject(
-                    value.filterKeys {
-                        it !in setOf("state", "type", "message", "display", "reason", "immediate")
-                    }
-                ),
-            )
+            val envelopeKeys = setOf("state", "type", "message", "display", "reason", "immediate")
+            val (envelope, result) = value.entries.partition { it.key in envelopeKeys }
+            envelope.forEach { (key, field) -> put(key, field) }
+            put("pluginResult", JsonObject(result.associate { it.toPair() }))
         }
     return value
 }
@@ -131,9 +91,6 @@ fun wakeupFixture(
     display: JsonObject? = null,
     observation: JsonObject? = null,
     members: JsonArray? = null,
-    timeCondition: JsonObject? = null,
-    nextCheckAt: Long? = null,
-    lastError: String? = null,
 ) =
     ChatWakeup(
         id = id,
@@ -162,16 +119,9 @@ fun wakeupFixture(
                     )
                 )
             },
-        timeCondition = timeCondition?.let { wireJson.decodeFromJsonElement(it) },
-        nextCheckAt = nextCheckAt,
-        lastError = lastError,
     )
 
 fun ChatWakeup.withWaitProgress(
-    id: String = this.id,
-    messageId: String? = this.messageId,
-    createdAt: Long = this.createdAt,
-    condition: JsonObject? = this.conditionJson,
     display: JsonObject? = this.displayJson,
     observation: JsonObject? = this.observationJson,
     members: JsonArray? = this.membersJson,
@@ -183,7 +133,7 @@ fun ChatWakeup.withWaitProgress(
         seconds,
         createdAt,
         wakeAt,
-        condition,
+        conditionJson,
         display,
         observation,
         members,

@@ -23,7 +23,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::{net::TcpListener, task::JoinHandle};
+use tokio::{net::TcpListener, sync::Notify, task::JoinHandle};
 use tower::ServiceExt;
 
 /// An operation travels through the compact MCP execute interface; native tools
@@ -38,6 +38,76 @@ pub fn mcp_arguments(name: &str, args: &Value) -> Value {
             "arguments": { "code": format!("return await cairn.call({operation}, input);"), "input": args },
         })
     }
+}
+
+/// Return the full JSON-RPC response so callers can also check tool errors.
+pub async fn mcp_tool(
+    app: &Router,
+    endpoint: &str,
+    bearer: &str,
+    name: &str,
+    input: Value,
+) -> Value {
+    let request = request("POST", endpoint)
+        .header("authorization", format!("Bearer {bearer}"))
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": mcp_arguments(name, &input),
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let response = send(app, request).await;
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    read_json(response).await
+}
+
+/// A running execution of an agent granted installation access.
+pub async fn installation_token(s: &Arc<Service>) -> String {
+    std::fs::create_dir_all(&s.config.home).unwrap();
+    let manager = s
+        .agent_fixture(
+            serde_json::json!({ "name": "Manager", "access": { "installation": true } }),
+            None,
+        )
+        .await
+        .unwrap();
+    let (_chat, run) = s
+        .chat_run_fixture(manager["id"].as_str().unwrap(), None, "Manage")
+        .await
+        .unwrap();
+    let chat_id = run["chatId"].as_str().unwrap();
+    s.store
+        .change_run(
+            chat_id,
+            cairn_installation::runs::RunChanges::status(cairn_contracts::RunStatus::Running),
+        )
+        .await
+        .unwrap();
+    let run = s.store.run(chat_id).await.unwrap();
+    let config = s.mcps.run_configuration(s, &run).await.unwrap();
+    config["env"]["CAIRN_MCP_RUN_TOKEN"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// Process CPU time across all threads, in milliseconds.
+pub fn process_cpu_ms() -> f64 {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: time is a valid, writable timespec.
+    assert_eq!(
+        unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut time) },
+        0
+    );
+    time.tv_sec as f64 * 1000.0 + time.tv_nsec as f64 / 1_000_000.0
 }
 
 /// The host every in-process request is addressed to.
@@ -66,6 +136,12 @@ pub fn config(root: &Path) -> Config {
     }
 }
 
+pub fn mode(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
 /// The repository checkout, which holds the Node tooling and `tests/`.
 pub fn repository() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -73,6 +149,26 @@ pub fn repository() -> &'static Path {
         .unwrap()
         .parent()
         .unwrap()
+}
+
+/// Runs `git` in `directory` with a fixture identity and returns its trimmed output.
+pub fn git(directory: &Path, args: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(directory)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "Fixture")
+        .env("GIT_AUTHOR_EMAIL", "fixture@example.test")
+        .env("GIT_COMMITTER_NAME", "Fixture")
+        .env("GIT_COMMITTER_EMAIL", "fixture@example.test")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap().trim().into()
 }
 
 /// Path of a file under the repository's `tests/fixtures`.
@@ -109,6 +205,31 @@ pub fn serve(listener: TcpListener, app: Router) -> JoinHandle<()> {
 pub async fn serve_locally(app: Router) -> (String, JoinHandle<()>) {
     let (listener, address) = bind().await;
     (format!("http://{address}"), serve(listener, app))
+}
+
+/// Pauses plugin requests to `/check` while the test changes access or setup.
+pub async fn plugin_check_barrier(s: &Service) -> (Arc<Notify>, Arc<Notify>, JoinHandle<()>) {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let app = Router::new().route(
+        "/check",
+        axum::routing::get({
+            let started = started.clone();
+            let release = release.clone();
+            move || {
+                let started = started.clone();
+                let release = release.clone();
+                async move {
+                    started.notify_one();
+                    release.notified().await;
+                    axum::Json(serde_json::json!({}))
+                }
+            }
+        }),
+    );
+    let (origin, server) = serve_locally(app).await;
+    s.plugins.route_http_to(Some(origin));
+    (started, release, server)
 }
 
 /// Polls `probe` until it yields a value, failing the test after `timeout`.
@@ -321,6 +442,25 @@ impl ChatRunFixture for Service {
     }
 }
 
+/// Starts an isolated chat and returns its workspace MCP bearer.
+pub async fn bearer_for_agent(s: &Service, agent: &str, prompt: &str) -> String {
+    let (_, run) = s.chat_run_fixture(agent, None, prompt).await.unwrap();
+    s.store
+        .change_run(
+            text(&run, "chatId"),
+            cairn_installation::runs::RunChanges {
+                status: Some(cairn_contracts::RunStatus::Running),
+                boundary: Some(serde_json::json!({"isolated": true})),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let run = s.store.run(text(&run, "chatId")).await.unwrap();
+    let config = s.mcps.run_configuration(s, &run).await.unwrap();
+    text(&config["env"], "CAIRN_MCP_RUN_TOKEN").to_owned()
+}
+
 /// JSON is fixture input only; production MCP writers accept the current Rust command.
 pub trait McpFixture {
     fn mcp_fixture(
@@ -345,6 +485,52 @@ impl McpFixture for Service {
         Ok(serde_json::to_value(
             self.mcps.save(self, input, existing, revision).await?,
         )?)
+    }
+}
+
+pub fn plugin_worker() -> PathBuf {
+    option_env!("CARGO_BIN_EXE_cairn")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("CAIRN_TEST_CODE_WORKER").map(PathBuf::from))
+        .unwrap_or_else(|| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/cairn")
+        })
+}
+
+pub async fn start_plugin_session(
+    s: &Service,
+    plugin: &str,
+) -> (
+    cairn_installation::plugins::registry::Package,
+    cairn_plugin_host::Session,
+) {
+    let package = cairn_installation::plugins::registry::active(s, plugin)
+        .await
+        .unwrap();
+    let session = s
+        .plugins
+        .host
+        .start(&plugin_worker(), &package.manifest, &package.source)
+        .await
+        .unwrap();
+    (package, session)
+}
+
+pub fn resource_resolver(
+    s: &Service,
+    plugin: &str,
+    instance: &str,
+) -> impl AsyncFn(&str, &str) -> cairn_installation::error::Result<Value> {
+    async move |resource_type: &str, id: &str| {
+        let input = serde_json::from_value(serde_json::json!({
+            "pluginId": plugin,
+            "instanceId": instance,
+            "resourceType": resource_type,
+            "id": id,
+        }))
+        .unwrap();
+        let resolved = cairn_installation::plugins::resources::resolve(s, input, None).await?;
+        Ok(serde_json::to_value(resolved).unwrap())
     }
 }
 
@@ -746,6 +932,13 @@ pub async fn queued_hooks(store: &Store, instance: &str) -> Vec<Value> {
         .unwrap()
 }
 
+pub fn queued_hook<'a>(queued: &'a [Value], id: &str) -> &'a Value {
+    queued
+        .iter()
+        .find(|event| event["id"] == id)
+        .unwrap_or_else(|| panic!("{id} in {queued:?}"))
+}
+
 pub async fn put_plugin_timer(
     store: &Store,
     value: Value,
@@ -768,19 +961,6 @@ pub async fn plugin_reply(
         .await
 }
 
-pub async fn plugin_progress(
-    s: &Service,
-    connection: &cairn_installation::plugins::connections::Connection,
-    value: &Value,
-) -> cairn_installation::error::Result<Option<Value>> {
-    cairn_installation::plugins::work::progress(
-        s,
-        connection,
-        &serde_json::from_value(value.clone())?,
-    )
-    .await
-}
-
 pub async fn plugin_questions(
     s: &Service,
     connection: &cairn_installation::plugins::connections::Connection,
@@ -794,13 +974,8 @@ pub async fn plugin_questions(
     .await
 }
 
-pub async fn owner_api_route(
-    s: &Arc<Service>,
-    method: &str,
-    path: &str,
-    body: Value,
-) -> cairn_installation::error::Result<Value> {
-    let input = cairn_installation::http::Input {
+fn owner_input(method: &str, path: &str, body: Value) -> cairn_installation::http::Input {
+    cairn_installation::http::Input {
         method: method.into(),
         path: path.into(),
         body,
@@ -810,7 +985,16 @@ pub async fn owner_api_route(
             cairn_installation::auth::InstallationRole::Owner,
             "fixture-owner",
         )),
-    };
+    }
+}
+
+pub async fn owner_api_route(
+    s: &Arc<Service>,
+    method: &str,
+    path: &str,
+    body: Value,
+) -> cairn_installation::error::Result<Value> {
+    let input = owner_input(method, path, body);
     let value = cairn_installation::api::dispatch(s, &input).await?;
     resource_result(s, value).await
 }
@@ -821,17 +1005,7 @@ pub async fn owner_plugin_route(
     path: &str,
     body: Value,
 ) -> cairn_installation::error::Result<Value> {
-    let input = cairn_installation::http::Input {
-        method: method.into(),
-        path: path.into(),
-        body,
-        query: std::collections::HashMap::new(),
-        headers: axum::http::HeaderMap::new(),
-        identity: Some(cairn_installation::auth::InstallationIdentity::trusted(
-            cairn_installation::auth::InstallationRole::Owner,
-            "fixture-owner",
-        )),
-    };
+    let input = owner_input(method, path, body);
     cairn_installation::plugins::routes(s, &input).await
 }
 

@@ -155,7 +155,7 @@ internal fun rememberFeedBrowser(
         hold = { held = it },
         markRead = ::markRead,
         delete = ::delete,
-        press = vm::readAheadOnPress,
+        press = { vm.readAhead(it, press = true) },
         sections = sections,
         depths = depths,
     )

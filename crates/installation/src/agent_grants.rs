@@ -361,26 +361,10 @@ fn permission_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(String, Permissi
                 agent_administration: row.get::<_, bool>(10)?.then_some(true),
                 delegation: row.get(4)?,
                 browser: row.get(5)?,
-                projects: if row.get::<_, bool>(6)? {
-                    None
-                } else {
-                    Some(Vec::new())
-                },
-                skills: if row.get::<_, bool>(7)? {
-                    None
-                } else {
-                    Some(Vec::new())
-                },
-                nodes: if row.get::<_, bool>(8)? {
-                    None
-                } else {
-                    Some(Vec::new())
-                },
-                mcps: if row.get::<_, bool>(9)? {
-                    None
-                } else {
-                    Some(Vec::new())
-                },
+                projects: (!row.get::<_, bool>(6)?).then(Vec::new),
+                skills: (!row.get::<_, bool>(7)?).then(Vec::new),
+                nodes: (!row.get::<_, bool>(8)?).then(Vec::new),
+                mcps: (!row.get::<_, bool>(9)?).then(Vec::new),
                 mcp_tools: std::collections::BTreeMap::new(),
             },
             exclusive_nodes: Vec::new(),

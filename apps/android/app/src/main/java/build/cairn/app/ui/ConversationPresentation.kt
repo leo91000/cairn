@@ -692,11 +692,15 @@ internal fun restoredComposer(
 ): RestoredComposer {
     val first = returned.firstOrNull()
     // A restore repeated after a reload does not add a block the draft already holds whole.
-    val blocks = draft.split("\n\n").map { it.trim() }.toSet()
+    val paragraphs = draft.split("\n\n").map { it.trim() }.toSet()
+    val boundedDraft = "\n\n${draft.trim()}\n\n"
+    fun alreadyRestored(text: String) =
+        if ("\n\n" in text) "\n\n$text\n\n" in boundedDraft else text in paragraphs
+
     val texts =
         returned
             .map { commandText(it.text, goal) }
-            .filter { it.isNotEmpty() && it !in blocks }
+            .filter { it.isNotEmpty() && !alreadyRestored(it) }
             .sortedBy { goalCommand(it) == null }
     return RestoredComposer(
         text = (texts + draft.trim()).filter { it.isNotEmpty() }.joinToString("\n\n"),

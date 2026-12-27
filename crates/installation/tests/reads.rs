@@ -1,64 +1,26 @@
-use crate::common::ChatRunFixture;
 use crate::common::run_fixture::DbRunFixture;
 use crate::common::run_fixture::RunFixture;
 
 use crate::common;
 
-use common::{RelayContext, relay_fixture::router};
+use crate::relay_app::App;
+use common::{RelayContext, installation_token, mcp_tool as tool};
 
-use axum::{Router, body::Body, http::StatusCode};
+use axum::http::StatusCode;
 use cairn_installation::{
     config::{MAIN_AGENT_ID, id, now},
     notifications::pending,
     run_status::RunStatus,
     runs::RunChanges,
-    service::Service,
     validation::text,
 };
 use serde_json::{Value, json};
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{collections::HashSet, time::Duration};
 use tempfile::TempDir;
-
-struct App {
-    _root: TempDir,
-    router: Router,
-    service: Arc<Service>,
-    owner: RelayContext,
-    member: RelayContext,
-}
 
 impl App {
     async fn new() -> Self {
-        let root = TempDir::new().unwrap();
-        let service = Service::new(common::config(root.path())).await.unwrap();
-        let router = router(service.clone()).await.unwrap();
-        let owner = RelayContext::new(&common::relay_fixture::context(&service).await);
-        let member = RelayContext::new(
-            &common::relay_fixture::member_context(&service, "fixture-member").await,
-        );
-        Self {
-            _root: root,
-            router,
-            service,
-            owner,
-            member,
-        }
-    }
-
-    async fn request(
-        &self,
-        who: &RelayContext,
-        method: &str,
-        path: &str,
-        body: Value,
-    ) -> (StatusCode, Value) {
-        let request = who
-            .authorize(common::request(method, path))
-            .header("content-type", "application/json")
-            .body(Body::from(body.to_string()))
-            .unwrap();
-        let response = common::send(&self.router, request).await;
-        (response.status(), common::read_json(response).await)
+        Self::from_root(TempDir::new().unwrap()).await
     }
 
     async fn get(&self, who: &RelayContext, path: &str) -> Value {
@@ -108,6 +70,14 @@ impl App {
             .unwrap();
     }
 
+    async fn create_chat(&self) -> String {
+        let (status, chat) = self
+            .request(&self.owner, "POST", "/api/chats", json!({}))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{chat}");
+        chat["id"].as_str().unwrap().to_owned()
+    }
+
     /// A conversation whose agent just finished a turn.
     async fn finished_chat(&self) -> Value {
         let (_, chat) = self
@@ -116,6 +86,38 @@ impl App {
         self.finished_run(text(&chat, "id"), RunStatus::Succeeded)
             .await;
         chat
+    }
+
+    async fn queue_followup_after_snooze(&self, message: &str) -> (Value, Value) {
+        let chat = self.finished_chat().await;
+        let chat_id = text(&chat, "id");
+        let listed = self.get(&self.owner, "/api/chats").await;
+        let previous = find(&listed, "id", chat_id);
+        let previous_at = &previous["readAt"];
+        let (status, mark) = self
+            .read(&self.owner, &[chat_read(chat_id, previous_at)])
+            .await;
+        assert_eq!(status, StatusCode::OK, "{mark}");
+        assert_eq!(mark["read"], 1);
+
+        let until = now() + 60_000;
+        let action = json!({ "kind": "snooze", "finishedAt": previous_at, "until": until });
+        let (status, snoozed) = self.snooze(&self.owner, chat_id, action.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{snoozed}");
+        assert_eq!(snoozed["snoozedUntil"], until);
+
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let (status, sent) = self
+            .request(
+                &self.owner,
+                "POST",
+                &format!("/api/chats/{chat_id}/messages"),
+                json!({ "id": id(), "text": message }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{sent}");
+
+        (previous.clone(), action)
     }
 }
 
@@ -646,21 +648,11 @@ async fn a_withdrawn_question_cannot_restore_an_older_snooze() {
     let chat_id = text(&chat, "id");
     let listed = app.get(&app.owner, "/api/chats").await;
     let previous = find(&listed, "id", chat_id);
-    let run = chat_id.to_owned();
     let observed_at = previous["readAt"].as_i64().unwrap();
 
     app.service
         .store
-        .transaction({
-            let run = run.clone();
-            move |db| {
-                db.update_run_boundary_fixture(
-                    &run,
-                    &json!({ "status": "running", "finishedAt": null }),
-                )?;
-                Ok(())
-            }
-        })
+        .change_run_fixture(chat_id, json!({ "status": "running", "finishedAt": null }))
         .await
         .unwrap();
     let until = now() + 60_000;
@@ -730,32 +722,11 @@ async fn a_withdrawn_question_cannot_restore_an_older_snooze() {
 #[tokio::test]
 async fn preparation_failure_surfaces_after_an_acknowledged_and_snoozed_turn() {
     let app = App::new().await;
-    let chat = app.finished_chat().await;
-    let chat_id = text(&chat, "id");
-    let listed = app.get(&app.owner, "/api/chats").await;
-    let previous = find(&listed, "id", chat_id);
+    let (previous, action) = app.queue_followup_after_snooze("Please follow up.").await;
+    let chat_id = text(&previous, "id");
     let previous_at = &previous["readAt"];
-    let (status, mark) = app
-        .read(&app.owner, &[chat_read(chat_id, previous_at)])
-        .await;
-    assert_eq!(status, StatusCode::OK, "{mark}");
-    let until = now() + 60_000;
-    let action = json!({ "kind": "snooze", "finishedAt": previous_at, "until": until });
-    let (status, snoozed) = app.snooze(&app.owner, chat_id, action.clone()).await;
-    assert_eq!(status, StatusCode::OK, "{snoozed}");
-    assert_eq!(snoozed["snoozedUntil"], until);
 
-    tokio::time::sleep(Duration::from_millis(5)).await;
     // The fixture has no managed Codex home for preparing this next turn.
-    let (status, sent) = app
-        .request(
-            &app.owner,
-            "POST",
-            &format!("/api/chats/{chat_id}/messages"),
-            json!({ "id": id(), "text": "Please follow up." }),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{sent}");
     app.service.chat_tick(&HashSet::new()).await.unwrap();
     let listed = app.get(&app.owner, "/api/chats").await;
     let failed = find(&listed, "id", chat_id);
@@ -773,30 +744,12 @@ async fn preparation_failure_surfaces_after_an_acknowledged_and_snoozed_turn() {
 #[tokio::test]
 async fn a_queued_followup_ends_a_snooze_without_marking_a_read_result_unread() {
     let app = App::new().await;
-    let chat = app.finished_chat().await;
-    let chat_id = text(&chat, "id");
-    let listed = app.get(&app.owner, "/api/chats").await;
-    let previous = find(&listed, "id", chat_id);
-    let (_, marked) = app
-        .read(&app.owner, &[chat_read(chat_id, &previous["readAt"])])
+    let (previous, action) = app
+        .queue_followup_after_snooze("Please verify the totals.")
         .await;
-    assert_eq!(marked["read"], 1);
-    let until = now() + 60_000;
-    let action = json!({ "kind": "snooze", "finishedAt": previous["readAt"], "until": until });
-    let (status, snoozed) = app.snooze(&app.owner, chat_id, action.clone()).await;
-    assert_eq!(status, StatusCode::OK, "{snoozed}");
-    assert_eq!(snoozed["snoozedUntil"], until);
+    let chat_id = text(&previous, "id");
+    let until = action["until"].as_i64().unwrap();
 
-    tokio::time::sleep(Duration::from_millis(5)).await;
-    let (status, sent) = app
-        .request(
-            &app.owner,
-            "POST",
-            &format!("/api/chats/{chat_id}/messages"),
-            json!({ "id": id(), "text": "Please verify the totals." }),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{sent}");
     let listed = app.get(&app.owner, "/api/chats").await;
     let current = find(&listed, "id", chat_id);
     assert_eq!(current["finishedAt"], previous["finishedAt"]);
@@ -960,57 +913,10 @@ async fn rule_started_conversations_stay_quiet_unless_blocked_or_a_person_writes
     assert_eq!(item["unread"], true);
 }
 
-async fn tool(app: &Router, endpoint: &str, bearer: &str, name: &str, input: Value) -> Value {
-    let request = common::request("POST", endpoint)
-        .header("authorization", format!("Bearer {bearer}"))
-        .header("content-type", "application/json")
-        .body(Body::from(
-            json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "tools/call",
-                "params": common::mcp_arguments(name, &input),
-            })
-            .to_string(),
-        ))
-        .unwrap();
-    common::read_json(common::send(app, request).await).await
-}
-
 fn result(response: &Value) -> &Value {
     assert_ne!(response["result"]["isError"], true, "{response}");
     assert!(response["error"].is_null(), "{response}");
     &response["result"]["structuredContent"]["result"]
-}
-
-/// A running execution of an agent granted installation access.
-async fn installation_token(s: &Arc<Service>) -> String {
-    use common::AgentFixture;
-    std::fs::create_dir_all(&s.config.home).unwrap();
-    let agent = s
-        .agent_fixture(
-            json!({ "name": "Manager", "access": { "installation": true } }),
-            None,
-        )
-        .await
-        .unwrap();
-    let (_chat, run) = s
-        .chat_run_fixture(text(&agent, "id"), None, "Manage")
-        .await
-        .unwrap();
-    s.store
-        .change_run(
-            text(&run, "chatId"),
-            cairn_installation::runs::RunChanges::status(RunStatus::Running),
-        )
-        .await
-        .unwrap();
-    let run = s.store.run(text(&run, "chatId")).await.unwrap();
-    let config = s.mcps.run_configuration(s, &run).await.unwrap();
-    config["env"]["CAIRN_MCP_RUN_TOKEN"]
-        .as_str()
-        .unwrap()
-        .to_owned()
 }
 
 #[tokio::test]
@@ -1241,11 +1147,6 @@ async fn delegated_replies_and_failures_stay_quiet_until_they_report_a_block() {
     let app = App::new().await;
     app.get(&app.owner, "/api/chats").await;
     let parent = app.finished_chat().await;
-    let parent = app
-        .service
-        .conversation_boundary(text(&parent, "id"))
-        .await
-        .unwrap();
     let child = app.finished_chat().await;
     let mut stored = app
         .service
@@ -1267,16 +1168,12 @@ async fn delegated_replies_and_failures_stay_quiet_until_they_report_a_block() {
     assert!(item["preview"].is_null());
 
     for status in [RunStatus::Failed, RunStatus::Interrupted] {
-        let run = child_run.clone();
         app.service
             .store
-            .transaction(move |db| {
-                db.update_run_boundary_fixture(
-                    &run,
-                    &json!({ "status": status, "error": "A delegated turn failed." }),
-                )?;
-                Ok(())
-            })
+            .change_run_fixture(
+                &child_run,
+                json!({ "status": status, "error": "A delegated turn failed." }),
+            )
             .await
             .unwrap();
         let listed = app.get(&app.owner, "/api/chats").await;
@@ -1288,17 +1185,14 @@ async fn delegated_replies_and_failures_stay_quiet_until_they_report_a_block() {
 
     app.service
         .store
-        .transaction(move |db| {
-            db.update_run_boundary_fixture(
-                &child_run,
-                &json!({
-                    "status": "succeeded",
-                    "error": null,
-                    "outcome": { "status": "blocked", "reason": "Waiting for a person." },
-                }),
-            )?;
-            Ok(())
-        })
+        .change_run_fixture(
+            &child_run,
+            json!({
+                "status": "succeeded",
+                "error": null,
+                "outcome": { "status": "blocked", "reason": "Waiting for a person." },
+            }),
+        )
         .await
         .unwrap();
     let listed = app.get(&app.owner, "/api/chats").await;
@@ -1397,10 +1291,7 @@ async fn a_finished_turn_notifies_the_person_who_asked_for_it_unless_they_read_i
     common::relay_fixture::allow_member(&app.service, "fixture-member", MAIN_AGENT_ID).await;
     app.get(&app.owner, "/api/chats").await;
     app.get(&app.member, "/api/chats").await;
-    let (_, chat) = app
-        .request(&app.owner, "POST", "/api/chats", json!({}))
-        .await;
-    let chat = text(&chat, "id").to_owned();
+    let chat = app.create_chat().await;
 
     app.turn(&app.member, &chat, RunStatus::Succeeded).await;
     assert!(
@@ -1446,10 +1337,7 @@ async fn a_finished_turn_notifies_the_person_who_asked_for_it_unless_they_read_i
 async fn stopped_working_and_unattended_turns_notify_nobody() {
     let app = App::new().await;
     app.get(&app.owner, "/api/chats").await;
-    let (_, chat) = app
-        .request(&app.owner, "POST", "/api/chats", json!({}))
-        .await;
-    let chat = text(&chat, "id").to_owned();
+    let chat = app.create_chat().await;
 
     app.turn(&app.owner, &chat, RunStatus::Cancelled).await;
     app.elapse().await;
@@ -1496,10 +1384,7 @@ async fn stopped_working_and_unattended_turns_notify_nobody() {
         .unwrap();
 
     // Nobody wrote in this one, as in a rule's or a delegated conversation.
-    let (_, unattended) = app
-        .request(&app.owner, "POST", "/api/chats", json!({}))
-        .await;
-    let unattended = text(&unattended, "id").to_owned();
+    let unattended = app.create_chat().await;
     app.service
         .store
         .transaction(move |db| {
@@ -1523,10 +1408,7 @@ async fn only_the_latest_turn_is_told_to_the_last_person_who_wrote() {
     common::relay_fixture::allow_member(&app.service, "fixture-member", MAIN_AGENT_ID).await;
     app.get(&app.owner, "/api/chats").await;
     app.get(&app.member, "/api/chats").await;
-    let (_, chat) = app
-        .request(&app.owner, "POST", "/api/chats", json!({}))
-        .await;
-    let chat = text(&chat, "id").to_owned();
+    let chat = app.create_chat().await;
 
     app.turn(&app.owner, &chat, RunStatus::Succeeded).await;
     app.elapse().await;
@@ -1624,24 +1506,17 @@ async fn a_person_who_writes_where_the_fil_stays_quiet_is_still_told() {
 async fn a_compaction_only_delays_the_end_of_the_turn_it_follows() {
     let app = App::new().await;
     app.get(&app.owner, "/api/chats").await;
-    let (_, chat) = app
-        .request(&app.owner, "POST", "/api/chats", json!({}))
-        .await;
-    let chat = text(&chat, "id").to_owned();
+    let chat = app.create_chat().await;
     let compaction = async |status: RunStatus, finished_at: Option<i64>| {
-        let chat = chat.clone();
         app.service
             .store
-            .transaction(move |db| {
-                db.update_run_boundary_fixture(
-                    &chat,
-                    &json!({
-                        "status": status, "finishedAt": finished_at,
-                        "chatExecution": { "operation": "compact" },
-                    }),
-                )?;
-                Ok(())
-            })
+            .change_run_fixture(
+                &chat,
+                json!({
+                    "status": status, "finishedAt": finished_at,
+                    "chatExecution": { "operation": "compact" },
+                }),
+            )
             .await
             .unwrap();
     };
@@ -1666,10 +1541,7 @@ async fn a_compaction_only_delays_the_end_of_the_turn_it_follows() {
 async fn only_the_question_a_turn_stops_on_stands_for_its_end() {
     let app = App::new().await;
     app.get(&app.owner, "/api/chats").await;
-    let (_, chat) = app
-        .request(&app.owner, "POST", "/api/chats", json!({}))
-        .await;
-    let chat = text(&chat, "id").to_owned();
+    let chat = app.create_chat().await;
     let turns = async || {
         app.elapse().await;
         let mut pushed = app.pushed().await;
@@ -1697,13 +1569,9 @@ async fn only_the_question_a_turn_stops_on_stands_for_its_end() {
 
     // Left open by the previous turn, then a turn over in seconds.
     app.turn(&app.owner, &chat, RunStatus::Succeeded).await;
-    let quick = chat.clone();
     app.service
         .store
-        .transaction(move |db| {
-            db.update_run_boundary_fixture(&quick, &json!({ "turnStartedAt": now() + 1 }))?;
-            Ok(())
-        })
+        .change_run_fixture(&chat, json!({ "turnStartedAt": now() + 1 }))
         .await
         .unwrap();
     assert_eq!(turns().await[0]["turn"], "finished");
@@ -1711,13 +1579,9 @@ async fn only_the_question_a_turn_stops_on_stands_for_its_end() {
     let path = format!("/api/chats/{chat}");
     let detail = app.get(&app.owner, &path).await;
     assert!(detail["execution"]["turnStartedAt"].is_i64());
-    let first = chat.clone();
     app.service
         .store
-        .transaction(move |db| {
-            db.update_run_boundary_fixture(&first, &json!({ "turnStartedAt": null }))?;
-            Ok(())
-        })
+        .change_run_fixture(&chat, json!({ "turnStartedAt": null }))
         .await
         .unwrap();
 
@@ -1760,10 +1624,7 @@ async fn only_the_question_a_turn_stops_on_stands_for_its_end() {
 async fn an_answer_moves_on_even_while_the_queue_is_paused() {
     let app = App::new().await;
     app.get(&app.owner, "/api/chats").await;
-    let (_, chat) = app
-        .request(&app.owner, "POST", "/api/chats", json!({}))
-        .await;
-    let chat = text(&chat, "id").to_owned();
+    let chat = app.create_chat().await;
     app.turn(&app.owner, &chat, RunStatus::Succeeded).await;
     app.request(
         &app.owner,
@@ -1827,10 +1688,7 @@ async fn an_answer_moves_on_even_while_the_queue_is_paused() {
 async fn a_failure_is_told_whatever_was_waiting_or_said_before() {
     let app = App::new().await;
     app.get(&app.owner, "/api/chats").await;
-    let (_, chat) = app
-        .request(&app.owner, "POST", "/api/chats", json!({}))
-        .await;
-    let chat = text(&chat, "id").to_owned();
+    let chat = app.create_chat().await;
     let write = async || {
         let (sent, body) = app
             .request(
@@ -1875,10 +1733,7 @@ async fn a_failure_is_told_whatever_was_waiting_or_said_before() {
 async fn an_answer_that_cannot_start_is_told_once_while_it_is_retried() {
     let app = App::new().await;
     app.get(&app.owner, "/api/chats").await;
-    let (_, chat) = app
-        .request(&app.owner, "POST", "/api/chats", json!({}))
-        .await;
-    let chat = text(&chat, "id").to_owned();
+    let chat = app.create_chat().await;
     app.turn(&app.owner, &chat, RunStatus::Succeeded).await;
     let answer = async || {
         tokio::time::sleep(Duration::from_millis(5)).await;
@@ -1937,10 +1792,7 @@ async fn an_answer_that_cannot_start_is_told_once_while_it_is_retried() {
 async fn an_older_beacon_receives_no_turn() {
     let app = App::new().await;
     app.get(&app.owner, "/api/chats").await;
-    let (_, chat) = app
-        .request(&app.owner, "POST", "/api/chats", json!({}))
-        .await;
-    let chat = text(&chat, "id").to_owned();
+    let chat = app.create_chat().await;
     let old = async || {
         pending(&app.service, HashSet::new(), String::new(), 10, false)
             .await
@@ -1958,10 +1810,7 @@ async fn an_older_beacon_receives_no_turn() {
 async fn a_goal_notifies_only_once_it_stops_continuing() {
     let app = App::new().await;
     app.get(&app.owner, "/api/chats").await;
-    let (_, chat) = app
-        .request(&app.owner, "POST", "/api/chats", json!({}))
-        .await;
-    let chat = text(&chat, "id").to_owned();
+    let chat = app.create_chat().await;
     let (sent, body) = app
         .request(
             &app.owner,

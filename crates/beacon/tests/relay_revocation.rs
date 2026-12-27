@@ -43,16 +43,7 @@ async fn access_revocation_targets_the_account_and_preserves_the_tunnel() {
     let mut stream = relay.get("/chats/stream").response().await;
     stream.chunk().await.unwrap().unwrap();
     relay.app.relay.revoke_access(id, Some("unrelated-account"));
-    relay
-        .app
-        .client
-        .post(format!("{}/chats", relay.base))
-        .header("cookie", &relay.cookie)
-        .header("origin", &relay.app.url)
-        .header("x-csrf-token", relay.session["csrf"].as_str().unwrap())
-        .json(&serde_json::json!({}))
-        .expect_status(StatusCode::OK)
-        .await;
+    relay.create_chat().await;
     assert!(
         tokio::time::timeout(Duration::from_secs(1), stream.chunk())
             .await

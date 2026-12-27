@@ -7,7 +7,7 @@ use axum::{
     response::Response,
 };
 use std::{
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
 
@@ -72,11 +72,14 @@ impl Metrics {
         metrics
     }
 
-    fn begin(self: &Arc<Self>) -> InFlight {
-        let mut state = self
-            .0
+    fn counters(&self) -> MutexGuard<'_, Counters> {
+        self.0
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn begin(self: &Arc<Self>) -> InFlight {
+        let mut state = self.counters();
         state.active = state.active.saturating_add(1);
         state.window.started = state.window.started.saturating_add(1);
         state.window.max_active = state.window.max_active.max(state.active);
@@ -88,10 +91,7 @@ impl Metrics {
     }
 
     fn finish(&self, status: Option<StatusCode>, elapsed: Duration) {
-        let mut state = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.counters();
         state.active = state.active.saturating_sub(1);
         let window = &mut state.window;
         let micros = elapsed.as_micros().min(u128::from(u64::MAX)) as u64;
@@ -117,10 +117,7 @@ impl Metrics {
     }
 
     fn take(&self) -> (u64, u64, Window) {
-        let mut state = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.counters();
         let interval_ms = state.since.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
         state.since = Instant::now();
         let active = state.active;

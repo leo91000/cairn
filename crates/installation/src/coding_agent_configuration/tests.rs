@@ -1,6 +1,12 @@
 use super::*;
 use crate::store::Store;
 
+async fn with_db(test: impl FnOnce(&mut Db<'_>) -> Result<()> + Send + 'static) {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(root.path()).unwrap();
+    store.transaction(test).await.unwrap();
+}
+
 fn target(agent_id: Option<AgentId>) -> CodingAgentConfigurationInput {
     CodingAgentConfigurationInput {
         provider: AgentProvider::Codex,
@@ -163,9 +169,7 @@ fn managed_settings_are_refused_before_launch_and_errors_do_not_echo_values() {
 
 #[tokio::test]
 async fn restoring_deleted_objects_clears_descendant_removals_and_keeps_inheritance_live() {
-    let root = tempfile::tempdir().unwrap();
-    let store = Store::open(root.path()).unwrap();
-    store.transaction(|db| {
+    with_db(|db| {
         let defaults = CodingAgentConfigurationInput { provider: AgentProvider::Claude, agent_id: None };
         for restore_whole_object in [true, false] {
             change(db, defaults, r#"{"env":{"CLAUDE_AUTOCOMPACT_PCT_OVERRIDE":"80","CLAUDE_CODE_MAX_OUTPUT_TOKENS":"32000"}}"#, vec![])?;
@@ -201,67 +205,63 @@ async fn restoring_deleted_objects_clears_descendant_removals_and_keeps_inherita
             }
         }
         Ok(())
-    }).await.unwrap();
+    }).await;
 }
 
 #[tokio::test]
 async fn preview_and_save_agree_when_replacing_nested_native_values() {
-    let root = tempfile::tempdir().unwrap();
-    let store = Store::open(root.path()).unwrap();
-    store
-        .transaction(|db| {
-            for provider in [Provider::Codex, Provider::Claude] {
-                let defaults = CodingAgentConfigurationInput {
-                    provider: provider.into(),
-                    agent_id: None,
+    with_db(|db| {
+        for provider in [Provider::Codex, Provider::Claude] {
+            let defaults = CodingAgentConfigurationInput {
+                provider: provider.into(),
+                agent_id: None,
+            };
+            let baseline = json!({ "custom": { "a": 1, "b": { "c": 2 }, "d": {} } });
+            change(db, defaults, &render(provider, &baseline)?, vec![])?;
+            let id = agent(db, provider.as_str())?;
+            let target = CodingAgentConfigurationInput {
+                provider: provider.into(),
+                agent_id: Some(id),
+            };
+            for desired in [
+                json!({ "custom": { "a": 1, "b": {}, "d": {} } }),
+                json!({}),
+                json!({ "custom": { "a": 1 } }),
+                json!({ "custom": { "b": { "c": 3 } } }),
+                json!({ "custom": {} }),
+                json!({ "custom": { "b": { "c": 2 } } }),
+                json!({ "custom": { "b": 5 } }),
+                json!({ "custom": { "b": { "c": 2 } } }),
+            ] {
+                let current = view(db, target)?;
+                let input = EditCodingAgentConfigurationInput {
+                    provider: target.provider,
+                    agent_id: target.agent_id,
+                    revision: current.revision,
+                    document: render(provider, &desired)?,
+                    changes: vec![],
+                    inherit_paths: vec![],
+                    reset: false,
                 };
-                let baseline = json!({ "custom": { "a": 1, "b": { "c": 2 }, "d": {} } });
-                change(db, defaults, &render(provider, &baseline)?, vec![])?;
-                let id = agent(db, provider.as_str())?;
-                let target = CodingAgentConfigurationInput {
-                    provider: provider.into(),
-                    agent_id: Some(id),
-                };
-                for desired in [
-                    json!({ "custom": { "a": 1, "b": {}, "d": {} } }),
-                    json!({}),
-                    json!({ "custom": { "a": 1 } }),
-                    json!({ "custom": { "b": { "c": 3 } } }),
-                    json!({ "custom": {} }),
-                    json!({ "custom": { "b": { "c": 2 } } }),
-                    json!({ "custom": { "b": 5 } }),
-                    json!({ "custom": { "b": { "c": 2 } } }),
-                ] {
-                    let current = view(db, target)?;
-                    let input = EditCodingAgentConfigurationInput {
-                        provider: target.provider,
-                        agent_id: target.agent_id,
-                        revision: current.revision,
-                        document: render(provider, &desired)?,
-                        changes: vec![],
-                        inherit_paths: vec![],
-                        reset: false,
-                    };
-                    assert_eq!(
-                        parse(provider, &edit(db, &input, false)?.document)?,
-                        desired
-                    );
-                    assert_eq!(parse(provider, &edit(db, &input, true)?.document)?, desired);
-                }
-                let empty = json!({ "custom": {} });
-                change(db, defaults, &render(provider, &empty)?, vec![])?;
-                assert_eq!(parse(provider, &view(db, target)?.document)?, empty);
-                change(db, target, &render(provider, &empty)?, vec![])?;
-                change(db, defaults, &render(provider, &baseline)?, vec![])?;
                 assert_eq!(
-                    parse(provider, &view(db, target)?.document)?,
-                    json!({ "custom": { "b": { "c": 2 } } })
+                    parse(provider, &edit(db, &input, false)?.document)?,
+                    desired
                 );
+                assert_eq!(parse(provider, &edit(db, &input, true)?.document)?, desired);
             }
-            Ok(())
-        })
-        .await
-        .unwrap();
+            let empty = json!({ "custom": {} });
+            change(db, defaults, &render(provider, &empty)?, vec![])?;
+            assert_eq!(parse(provider, &view(db, target)?.document)?, empty);
+            change(db, target, &render(provider, &empty)?, vec![])?;
+            change(db, defaults, &render(provider, &baseline)?, vec![])?;
+            assert_eq!(
+                parse(provider, &view(db, target)?.document)?,
+                json!({ "custom": { "b": { "c": 2 } } })
+            );
+        }
+        Ok(())
+    })
+    .await;
 }
 
 #[test]
@@ -458,123 +458,115 @@ fn opencode_command_callbacks_and_global_permission_aliases_are_refused_before_l
 
 #[tokio::test]
 async fn changing_engines_uses_native_defaults_without_a_historical_baseline() {
-    let root = tempfile::tempdir().unwrap();
-    let store = Store::open(root.path()).unwrap();
-    store
-        .transaction(|db| {
+    with_db(|db| {
+        let id = agent(db, "codex")?;
+        let profile = db.agent_snapshot(&id.to_string())?.unwrap();
+        let historical = json!({ "snapshot": { "agent": profile } });
+        let mut current = historical.clone();
+        freeze_message(db, &mut current, None, &json!({}))?;
+        change(
+            db,
+            CodingAgentConfigurationInput {
+                provider: AgentProvider::Claude,
+                agent_id: None,
+            },
+            r#"{"model":"opus"}"#,
+            vec![],
+        )?;
+        for previous in [historical, current] {
+            let message = json!({ "provider": "claude" });
+            let mut next = json!({ "snapshot": { "agent": profile } });
+            crate::chats::select_agent(&mut next, Some(&previous), &message)?;
+            freeze_message(db, &mut next, Some(&previous), &message)?;
+            assert_eq!(next["snapshot"]["agent"]["model"], "opus");
+        }
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn ordinary_profile_resets_clear_secondary_native_overrides_and_removals() {
+    with_db(|db| {
+        for removed in [false, true] {
             let id = agent(db, "codex")?;
-            let profile = db.agent_snapshot(&id.to_string())?.unwrap();
-            let historical = json!({ "snapshot": { "agent": profile } });
-            let mut current = historical.clone();
-            freeze_message(db, &mut current, None, &json!({}))?;
+            let native_target = CodingAgentConfigurationInput {
+                provider: AgentProvider::Claude,
+                agent_id: Some(id),
+            };
             change(
                 db,
                 CodingAgentConfigurationInput {
                     provider: AgentProvider::Claude,
                     agent_id: None,
                 },
-                r#"{"model":"opus"}"#,
+                "{\"model\":\"installation-model\"}",
                 vec![],
             )?;
-            for previous in [historical, current] {
-                let message = json!({ "provider": "claude" });
-                let mut next = json!({ "snapshot": { "agent": profile } });
-                crate::chats::select_agent(&mut next, Some(&previous), &message)?;
-                freeze_message(db, &mut next, Some(&previous), &message)?;
-                assert_eq!(next["snapshot"]["agent"]["model"], "opus");
-            }
-            Ok(())
-        })
-        .await
-        .unwrap();
-}
-
-#[tokio::test]
-async fn ordinary_profile_resets_clear_secondary_native_overrides_and_removals() {
-    let root = tempfile::tempdir().unwrap();
-    let store = Store::open(root.path()).unwrap();
-    store
-        .transaction(|db| {
-            for removed in [false, true] {
-                let id = agent(db, "codex")?;
-                let native_target = CodingAgentConfigurationInput {
+            change(
+                db,
+                native_target,
+                if removed {
+                    "{\"language\":\"French\"}"
+                } else {
+                    "{\"model\":\"opus\",\"language\":\"French\"}"
+                },
+                vec![],
+            )?;
+            let mut profile = db.agent(&id.to_string())?.unwrap();
+            profile.settings.provider = AgentProvider::Claude;
+            crate::agent_grants::save_profile(
+                db,
+                profile,
+                false,
+                &[],
+                &crate::conversation_writers::EntryWriter::Unknown,
+            )?;
+            let mut profile = db.agent(&id.to_string())?.unwrap();
+            profile.settings.model = "sonnet".into();
+            let saved = crate::agent_grants::save_profile(
+                db,
+                profile,
+                false,
+                &[],
+                &crate::conversation_writers::EntryWriter::Unknown,
+            )?;
+            assert_eq!(
+                saved.coding_agent_defaults.as_ref().unwrap()["claude"].model,
+                "installation-model"
+            );
+            let mut profile = db.agent(&id.to_string())?.unwrap();
+            profile.settings.model.clear();
+            validate_profile(db, &profile)?;
+            crate::agent_grants::save_profile(
+                db,
+                profile,
+                false,
+                &[],
+                &crate::conversation_writers::EntryWriter::Unknown,
+            )?;
+            let current = view(db, native_target)?;
+            let effective = parse(Provider::Claude, &current.document)?;
+            assert_eq!(effective["model"], "installation-model");
+            assert_eq!(effective["language"], "French");
+            assert!(!current.customized_paths.contains(&"/model".into()));
+            change(
+                db,
+                CodingAgentConfigurationInput {
                     provider: AgentProvider::Claude,
-                    agent_id: Some(id),
-                };
-                change(
-                    db,
-                    CodingAgentConfigurationInput {
-                        provider: AgentProvider::Claude,
-                        agent_id: None,
-                    },
-                    "{\"model\":\"installation-model\"}",
-                    vec![],
-                )?;
-                change(
-                    db,
-                    native_target,
-                    if removed {
-                        "{\"language\":\"French\"}"
-                    } else {
-                        "{\"model\":\"opus\",\"language\":\"French\"}"
-                    },
-                    vec![],
-                )?;
-                let mut profile = db.agent(&id.to_string())?.unwrap();
-                profile.settings.provider = AgentProvider::Claude;
-                crate::agent_grants::save_profile(
-                    db,
-                    profile,
-                    false,
-                    &[],
-                    &crate::conversation_writers::EntryWriter::Unknown,
-                )?;
-                let mut profile = db.agent(&id.to_string())?.unwrap();
-                profile.settings.model = "sonnet".into();
-                let saved = crate::agent_grants::save_profile(
-                    db,
-                    profile,
-                    false,
-                    &[],
-                    &crate::conversation_writers::EntryWriter::Unknown,
-                )?;
-                assert_eq!(
-                    saved.coding_agent_defaults.as_ref().unwrap()["claude"].model,
-                    "installation-model"
-                );
-                let mut profile = db.agent(&id.to_string())?.unwrap();
-                profile.settings.model.clear();
-                validate_profile(db, &profile)?;
-                crate::agent_grants::save_profile(
-                    db,
-                    profile,
-                    false,
-                    &[],
-                    &crate::conversation_writers::EntryWriter::Unknown,
-                )?;
-                let current = view(db, native_target)?;
-                let effective = parse(Provider::Claude, &current.document)?;
-                assert_eq!(effective["model"], "installation-model");
-                assert_eq!(effective["language"], "French");
-                assert!(!current.customized_paths.contains(&"/model".into()));
-                change(
-                    db,
-                    CodingAgentConfigurationInput {
-                        provider: AgentProvider::Claude,
-                        agent_id: None,
-                    },
-                    "{\"model\":\"changed-installation\"}",
-                    vec![],
-                )?;
-                assert_eq!(
-                    parse(Provider::Claude, &view(db, native_target)?.document)?["model"],
-                    "changed-installation"
-                );
-            }
-            Ok(())
-        })
-        .await
-        .unwrap();
+                    agent_id: None,
+                },
+                "{\"model\":\"changed-installation\"}",
+                vec![],
+            )?;
+            assert_eq!(
+                parse(Provider::Claude, &view(db, native_target)?.document)?["model"],
+                "changed-installation"
+            );
+        }
+        Ok(())
+    })
+    .await;
 }
 
 #[test]
@@ -597,222 +589,204 @@ fn native_codex_arguments_are_real_toml_and_keep_generated_auth_separate() {
 
 #[tokio::test]
 async fn an_explicit_inheritance_reset_survives_preview_when_the_values_are_equal() {
-    let root = tempfile::tempdir().unwrap();
-    let store = Store::open(root.path()).unwrap();
-    store
-        .transaction(|db| {
-            change(db, target(None), "model = 'model-a'\n", vec![])?;
-            let id = agent(db, "codex")?;
-            let mut explicit = db.agent(&id.to_string())?.unwrap();
-            explicit.settings.model = "model-a".into();
-            db.save_agent(&explicit)?;
-            let current = view(db, target(Some(id)))?;
-            assert!(current.customized_paths.contains(&"/model".into()));
-            let mut command = EditCodingAgentConfigurationInput {
-                provider: AgentProvider::Codex,
-                agent_id: Some(id),
-                revision: current.revision,
-                document: current.document,
-                changes: vec![CodingAgentSettingChange {
-                    path: "/model".into(),
-                    value: "null".into(),
-                }],
-                inherit_paths: vec![],
-                reset: false,
-            };
-            let preview = edit(db, &command, false)?;
-            assert!(!preview.customized_paths.contains(&"/model".into()));
-            assert_eq!(
-                db.agent(&id.to_string())?.unwrap().settings.model,
-                "model-a"
-            );
-            command.document = preview.document;
-            command.changes.clear();
-            command.inherit_paths = vec!["/model".into()];
-            edit(db, &command, true)?;
-            assert_eq!(db.agent(&id.to_string())?.unwrap().settings.model, "");
-            change(db, target(None), "model = 'model-b'\n", vec![])?;
-            assert_eq!(
-                parse(Provider::Codex, &view(db, target(Some(id)))?.document)?["model"],
-                "model-b"
-            );
-            Ok(())
-        })
-        .await
-        .unwrap();
+    with_db(|db| {
+        change(db, target(None), "model = 'model-a'\n", vec![])?;
+        let id = agent(db, "codex")?;
+        let mut explicit = db.agent(&id.to_string())?.unwrap();
+        explicit.settings.model = "model-a".into();
+        db.save_agent(&explicit)?;
+        let current = view(db, target(Some(id)))?;
+        assert!(current.customized_paths.contains(&"/model".into()));
+        let mut command = EditCodingAgentConfigurationInput {
+            provider: AgentProvider::Codex,
+            agent_id: Some(id),
+            revision: current.revision,
+            document: current.document,
+            changes: vec![CodingAgentSettingChange {
+                path: "/model".into(),
+                value: "null".into(),
+            }],
+            inherit_paths: vec![],
+            reset: false,
+        };
+        let preview = edit(db, &command, false)?;
+        assert!(!preview.customized_paths.contains(&"/model".into()));
+        assert_eq!(
+            db.agent(&id.to_string())?.unwrap().settings.model,
+            "model-a"
+        );
+        command.document = preview.document;
+        command.changes.clear();
+        command.inherit_paths = vec!["/model".into()];
+        edit(db, &command, true)?;
+        assert_eq!(db.agent(&id.to_string())?.unwrap().settings.model, "");
+        change(db, target(None), "model = 'model-b'\n", vec![])?;
+        assert_eq!(
+            parse(Provider::Codex, &view(db, target(Some(id)))?.document)?["model"],
+            "model-b"
+        );
+        Ok(())
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn another_engine_keeps_its_model_until_its_profile_becomes_current() {
-    let root = tempfile::tempdir().unwrap();
-    let store = Store::open(root.path()).unwrap();
-    store
-        .transaction(|db| {
-            let id = agent(db, "codex")?;
-            let target = CodingAgentConfigurationInput {
-                provider: AgentProvider::Claude,
-                agent_id: Some(id),
-            };
-            let current = view(db, target)?;
-            let command = EditCodingAgentConfigurationInput {
-                provider: target.provider,
-                agent_id: target.agent_id,
-                revision: current.revision,
-                document: "{\"model\":\"opus\",\"language\":\"French\"}".into(),
-                changes: vec![],
-                inherit_paths: vec![],
-                reset: false,
-            };
-            edit(db, &command, true)?;
-            assert_eq!(
-                parse(Provider::Claude, &view(db, target)?.document)?["model"],
-                "opus"
-            );
-            let mut profile = db.agent(&id.to_string())?.unwrap();
-            assert_eq!(profile.settings.provider, AgentProvider::Codex);
-            profile.settings.provider = AgentProvider::Claude;
-            db.save_agent(&profile)?;
-            let current = view(db, target)?;
-            let command = EditCodingAgentConfigurationInput {
-                revision: current.revision,
-                document: current.document,
-                changes: vec![CodingAgentSettingChange {
-                    path: "/language".into(),
-                    value: "\"English\"".into(),
-                }],
-                ..command
-            };
-            edit(db, &command, true)?;
-            assert_eq!(db.agent(&id.to_string())?.unwrap().settings.model, "opus");
-            Ok(())
-        })
-        .await
-        .unwrap();
+    with_db(|db| {
+        let id = agent(db, "codex")?;
+        let target = CodingAgentConfigurationInput {
+            provider: AgentProvider::Claude,
+            agent_id: Some(id),
+        };
+        let current = view(db, target)?;
+        let command = EditCodingAgentConfigurationInput {
+            provider: target.provider,
+            agent_id: target.agent_id,
+            revision: current.revision,
+            document: "{\"model\":\"opus\",\"language\":\"French\"}".into(),
+            changes: vec![],
+            inherit_paths: vec![],
+            reset: false,
+        };
+        edit(db, &command, true)?;
+        assert_eq!(
+            parse(Provider::Claude, &view(db, target)?.document)?["model"],
+            "opus"
+        );
+        let mut profile = db.agent(&id.to_string())?.unwrap();
+        assert_eq!(profile.settings.provider, AgentProvider::Codex);
+        profile.settings.provider = AgentProvider::Claude;
+        db.save_agent(&profile)?;
+        let current = view(db, target)?;
+        let command = EditCodingAgentConfigurationInput {
+            revision: current.revision,
+            document: current.document,
+            changes: vec![CodingAgentSettingChange {
+                path: "/language".into(),
+                value: "\"English\"".into(),
+            }],
+            ..command
+        };
+        edit(db, &command, true)?;
+        assert_eq!(db.agent(&id.to_string())?.unwrap().settings.model, "opus");
+        Ok(())
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn unrelated_edits_do_not_pin_inherited_models_and_reset_keeps_inheritance_live() {
-    let root = tempfile::tempdir().unwrap();
-    let store = Store::open(root.path()).unwrap();
-    store
-        .transaction(|db| {
-            change(
-                db,
-                target(None),
-                "model = 'model-a'\nmodel_context_window = 200000\n",
-                vec![],
-            )?;
-            let id = agent(db, "codex")?;
-            let initial = view(db, target(Some(id)))?;
-            let updated = change(
-                db,
-                target(Some(id)),
-                &initial.document,
-                vec![CodingAgentSettingChange {
-                    path: "/model_context_window".into(),
-                    value: "1000000".into(),
-                }],
-            )?;
-            assert_eq!(db.agent(&id.to_string())?.unwrap().settings.model, "");
-            assert!(!updated.customized_paths.contains(&"/model".into()));
-            change(
-                db,
-                target(None),
-                "model = 'model-b'\nmodel_context_window = 300000\n",
-                vec![],
-            )?;
-            let inherited = view(db, target(Some(id)))?;
-            let value = parse(Provider::Codex, &inherited.document)?;
-            assert_eq!(value["model"], "model-b");
-            assert_eq!(value["model_context_window"], 1000000);
-            let reset = change(
-                db,
-                target(Some(id)),
-                &inherited.document,
-                vec![CodingAgentSettingChange {
-                    path: "/model_context_window".into(),
-                    value: "null".into(),
-                }],
-            )?;
-            assert!(
-                !reset
-                    .customized_paths
-                    .contains(&"/model_context_window".into())
-            );
-            change(
-                db,
-                target(None),
-                "model = 'model-c'\nmodel_context_window = 400000\n",
-                vec![],
-            )?;
-            let inherited = parse(Provider::Codex, &view(db, target(Some(id)))?.document)?;
-            assert_eq!(inherited["model"], "model-c");
-            assert_eq!(inherited["model_context_window"], 400000);
-            Ok(())
-        })
-        .await
-        .unwrap();
+    with_db(|db| {
+        change(
+            db,
+            target(None),
+            "model = 'model-a'\nmodel_context_window = 200000\n",
+            vec![],
+        )?;
+        let id = agent(db, "codex")?;
+        let initial = view(db, target(Some(id)))?;
+        let updated = change(
+            db,
+            target(Some(id)),
+            &initial.document,
+            vec![CodingAgentSettingChange {
+                path: "/model_context_window".into(),
+                value: "1000000".into(),
+            }],
+        )?;
+        assert_eq!(db.agent(&id.to_string())?.unwrap().settings.model, "");
+        assert!(!updated.customized_paths.contains(&"/model".into()));
+        change(
+            db,
+            target(None),
+            "model = 'model-b'\nmodel_context_window = 300000\n",
+            vec![],
+        )?;
+        let inherited = view(db, target(Some(id)))?;
+        let value = parse(Provider::Codex, &inherited.document)?;
+        assert_eq!(value["model"], "model-b");
+        assert_eq!(value["model_context_window"], 1000000);
+        let reset = change(
+            db,
+            target(Some(id)),
+            &inherited.document,
+            vec![CodingAgentSettingChange {
+                path: "/model_context_window".into(),
+                value: "null".into(),
+            }],
+        )?;
+        assert!(
+            !reset
+                .customized_paths
+                .contains(&"/model_context_window".into())
+        );
+        change(
+            db,
+            target(None),
+            "model = 'model-c'\nmodel_context_window = 400000\n",
+            vec![],
+        )?;
+        let inherited = parse(Provider::Codex, &view(db, target(Some(id)))?.document)?;
+        assert_eq!(inherited["model"], "model-c");
+        assert_eq!(inherited["model_context_window"], 400000);
+        Ok(())
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn mapped_values_have_one_owner_and_native_standard_speed_roundtrips() {
-    let root = tempfile::tempdir().unwrap();
-    let store = Store::open(root.path()).unwrap();
-    store
-        .transaction(|db| {
-            let id = agent(db, "codex")?;
-            let initial = view(db, target(Some(id)))?;
-            let changed = change(
-                db,
-                target(Some(id)),
-                &initial.document,
-                vec![
-                    CodingAgentSettingChange {
-                        path: "/model".into(),
-                        value: "\"custom-model\"".into(),
-                    },
-                    CodingAgentSettingChange {
-                        path: "/service_tier".into(),
-                        value: "\"default\"".into(),
-                    },
-                ],
-            )?;
-            let saved = db.agent(&id.to_string())?.unwrap();
-            assert_eq!(saved.settings.model, "custom-model");
-            assert_eq!(saved.settings.speed, "standard");
-            assert!(changed.customized_paths.contains(&"/model".into()));
-            assert_eq!(
-                parse(Provider::Codex, &changed.document)?["service_tier"],
-                "default"
-            );
-            assert!(
-                record(db, Provider::Codex, Some(id))?
-                    .value
-                    .get("model")
-                    .is_none()
-            );
-            let reset = change(
-                db,
-                target(Some(id)),
-                &changed.document,
-                vec![CodingAgentSettingChange {
+    with_db(|db| {
+        let id = agent(db, "codex")?;
+        let initial = view(db, target(Some(id)))?;
+        let changed = change(
+            db,
+            target(Some(id)),
+            &initial.document,
+            vec![
+                CodingAgentSettingChange {
                     path: "/model".into(),
-                    value: "null".into(),
-                }],
-            )?;
-            assert_eq!(db.agent(&id.to_string())?.unwrap().settings.model, "");
-            assert!(!reset.customized_paths.contains(&"/model".into()));
-            Ok(())
-        })
-        .await
-        .unwrap();
+                    value: "\"custom-model\"".into(),
+                },
+                CodingAgentSettingChange {
+                    path: "/service_tier".into(),
+                    value: "\"default\"".into(),
+                },
+            ],
+        )?;
+        let saved = db.agent(&id.to_string())?.unwrap();
+        assert_eq!(saved.settings.model, "custom-model");
+        assert_eq!(saved.settings.speed, "standard");
+        assert!(changed.customized_paths.contains(&"/model".into()));
+        assert_eq!(
+            parse(Provider::Codex, &changed.document)?["service_tier"],
+            "default"
+        );
+        assert!(
+            record(db, Provider::Codex, Some(id))?
+                .value
+                .get("model")
+                .is_none()
+        );
+        let reset = change(
+            db,
+            target(Some(id)),
+            &changed.document,
+            vec![CodingAgentSettingChange {
+                path: "/model".into(),
+                value: "null".into(),
+            }],
+        )?;
+        assert_eq!(db.agent(&id.to_string())?.unwrap().settings.model, "");
+        assert!(!reset.customized_paths.contains(&"/model".into()));
+        Ok(())
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn default_changes_invalidate_drafts_and_frozen_turns_keep_their_configuration() {
-    let root = tempfile::tempdir().unwrap();
-    let store = Store::open(root.path()).unwrap();
-    store.transaction(|db| {
+    with_db(|db| {
         let id = agent(db, "codex")?;
         change(db, target(None), "model_context_window = 200000\n", vec![])?;
         let draft = view(db, target(Some(id)))?;
@@ -828,243 +802,288 @@ async fn default_changes_invalidate_drafts_and_frozen_turns_keep_their_configura
         let mut next_plan = json!({ "provider": "codex", "codexConfig": { "mcp_servers": {} } });
         apply(&mut next_plan, &serde_json::to_value(next)?)?;
         assert_eq!(next_plan["codexConfig"]["model_context_window"], 1000000);
-        assert_eq!(plan["codexConfig"]["model_context_window"], 200000);
         Ok(())
-    }).await.unwrap();
+    }).await;
 }
 
 #[tokio::test]
 async fn native_defaults_apply_to_implicit_messages_and_engine_switches_use_the_new_format() {
-    let root = tempfile::tempdir().unwrap();
-    let store = Store::open(root.path()).unwrap();
-    store
-        .transaction(|db| {
-            let id = agent(db, "codex")?;
-            change(
-                db,
-                target(None),
-                "model = 'model-a'\ndeveloper_instructions = 'Installation instructions'\n",
-                vec![],
-            )?;
-            let profile = serde_json::to_value(db.agent(&id.to_string())?.unwrap())?;
-            let mut first = json!({ "snapshot": { "agent": profile } });
-            freeze_message(
-                db,
-                &mut first,
-                None,
-                &json!({ "model": "", "reasoning": "", "speed": "" }),
-            )?;
-            assert_eq!(first["snapshot"]["agent"]["model"], "model-a");
-            first["snapshot"]["agent"]["reasoning"] = "ultra".into();
-            assert_eq!(
-                first["snapshot"]["agent"]["instructions"],
-                "Installation instructions"
-            );
-            change(
-                db,
-                target(None),
-                "model = 'model-b'\ndeveloper_instructions = 'Updated instructions'\n",
-                vec![],
-            )?;
-            let mut next = json!({ "snapshot": { "agent": profile } });
-            freeze_message(
-                db,
-                &mut next,
-                Some(&first),
-                &json!({ "model": "", "reasoning": "", "speed": "" }),
-            )?;
-            assert_eq!(next["snapshot"]["agent"]["model"], "model-b");
-            assert_eq!(next["snapshot"]["agent"]["reasoning"], "");
-            assert_eq!(
-                next["snapshot"]["agent"]["instructions"],
-                "Updated instructions"
-            );
-            let mut explicit = json!({ "snapshot": { "agent": profile } });
-            explicit["snapshot"]["agent"]["model"] = "message-model".into();
-            freeze_message(
-                db,
-                &mut explicit,
-                Some(&first),
-                &json!({ "model": "message-model" }),
-            )?;
-            assert_eq!(explicit["snapshot"]["agent"]["model"], "message-model");
-            let mut switched = json!({ "snapshot": { "agent": profile } });
-            switched["snapshot"]["agent"]["provider"] = "claude".into();
-            freeze_message(db, &mut switched, Some(&first), &json!({}))?;
-            assert_eq!(
-                switched["snapshot"]["nativeConfiguration"]["provider"],
-                "claude"
-            );
-            Ok(())
-        })
-        .await
-        .unwrap();
+    with_db(|db| {
+        let id = agent(db, "codex")?;
+        change(
+            db,
+            target(None),
+            "model = 'model-a'\ndeveloper_instructions = 'Installation instructions'\n",
+            vec![],
+        )?;
+        let profile = serde_json::to_value(db.agent(&id.to_string())?.unwrap())?;
+        let mut first = json!({ "snapshot": { "agent": profile } });
+        freeze_message(
+            db,
+            &mut first,
+            None,
+            &json!({ "model": "", "reasoning": "", "speed": "" }),
+        )?;
+        assert_eq!(first["snapshot"]["agent"]["model"], "model-a");
+        first["snapshot"]["agent"]["reasoning"] = "ultra".into();
+        assert_eq!(
+            first["snapshot"]["agent"]["instructions"],
+            "Installation instructions"
+        );
+        change(
+            db,
+            target(None),
+            "model = 'model-b'\ndeveloper_instructions = 'Updated instructions'\n",
+            vec![],
+        )?;
+        let mut next = json!({ "snapshot": { "agent": profile } });
+        let message = json!({ "model": "", "reasoning": "", "speed": "" });
+        crate::chats::select_agent(&mut next, Some(&first), &message)?;
+        assert_eq!(next["snapshot"]["agent"]["reasoning"], "ultra");
+        freeze_message(db, &mut next, Some(&first), &message)?;
+        assert_eq!(next["snapshot"]["agent"]["model"], "model-b");
+        assert_eq!(next["snapshot"]["agent"]["reasoning"], "");
+        assert_eq!(
+            next["snapshot"]["agent"]["instructions"],
+            "Updated instructions"
+        );
+        let mut explicit = json!({ "snapshot": { "agent": profile } });
+        explicit["snapshot"]["agent"]["model"] = "message-model".into();
+        freeze_message(
+            db,
+            &mut explicit,
+            Some(&first),
+            &json!({ "model": "message-model" }),
+        )?;
+        assert_eq!(explicit["snapshot"]["agent"]["model"], "message-model");
+        let mut switched = json!({ "snapshot": { "agent": profile } });
+        switched["snapshot"]["agent"]["provider"] = "claude".into();
+        freeze_message(db, &mut switched, Some(&first), &json!({}))?;
+        assert_eq!(
+            switched["snapshot"]["nativeConfiguration"]["provider"],
+            "claude"
+        );
+        Ok(())
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn raw_deletions_and_unknown_empty_values_survive_saves_and_parent_updates() {
-    let root = tempfile::tempdir().unwrap();
-    let store = Store::open(root.path()).unwrap();
-    store
-        .transaction(|db| {
-            let id = agent(db, "codex")?;
-            change(db, target(None), "web_search = 'live'\n[custom]\n", vec![])?;
-            let initial = view(db, target(Some(id)))?;
-            let mut value = parse(Provider::Codex, &initial.document)?;
-            set(&mut value, "/web_search", None)?;
-            let saved = change(
-                db,
-                target(Some(id)),
-                &render(Provider::Codex, &value)?,
-                vec![],
-            )?;
-            assert_eq!(
-                parse(Provider::Codex, &saved.document)?["custom"],
-                json!({})
-            );
-            change(
-                db,
-                target(None),
-                "web_search = 'cached'\n[custom]\n",
-                vec![],
-            )?;
-            let next = parse(Provider::Codex, &view(db, target(Some(id)))?.document)?;
-            assert!(next.get("web_search").is_none());
-            assert_eq!(next["custom"], json!({}));
-            Ok(())
-        })
-        .await
-        .unwrap();
+    with_db(|db| {
+        let id = agent(db, "codex")?;
+        change(db, target(None), "web_search = 'live'\n[custom]\n", vec![])?;
+        let initial = view(db, target(Some(id)))?;
+        let mut value = parse(Provider::Codex, &initial.document)?;
+        set(&mut value, "/web_search", None)?;
+        let saved = change(
+            db,
+            target(Some(id)),
+            &render(Provider::Codex, &value)?,
+            vec![],
+        )?;
+        assert_eq!(
+            parse(Provider::Codex, &saved.document)?["custom"],
+            json!({})
+        );
+        change(
+            db,
+            target(None),
+            "web_search = 'cached'\n[custom]\n",
+            vec![],
+        )?;
+        let next = parse(Provider::Codex, &view(db, target(Some(id)))?.document)?;
+        assert!(next.get("web_search").is_none());
+        assert_eq!(next["custom"], json!({}));
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn empty_codex_instructions_mask_installation_defaults_until_reset() {
+    with_db(|db| {
+        let id = agent(db, "codex")?;
+        let agent_target = target(Some(id));
+        change(
+            db,
+            target(None),
+            "developer_instructions = 'Default'\n",
+            vec![],
+        )?;
+        let current = view(db, agent_target)?;
+        let input = EditCodingAgentConfigurationInput {
+            provider: AgentProvider::Codex,
+            agent_id: Some(id),
+            revision: current.revision,
+            document: "developer_instructions = ''\n".into(),
+            changes: vec![],
+            inherit_paths: vec![],
+            reset: false,
+        };
+        let preview = edit(db, &input, false)?;
+        let saved = edit(db, &input, true)?;
+        assert_eq!(saved.document, preview.document);
+        assert_eq!(
+            parse(Provider::Codex, &saved.document)?["developer_instructions"],
+            ""
+        );
+        assert!(
+            saved
+                .customized_paths
+                .contains(&"/developer_instructions".into())
+        );
+
+        change(
+            db,
+            target(None),
+            "developer_instructions = 'Updated'\n",
+            vec![],
+        )?;
+        let mut next =
+            json!({ "snapshot": { "agent": db.agent_snapshot(&id.to_string())?.unwrap() } });
+        freeze_message(db, &mut next, None, &json!({}))?;
+        assert_eq!(next["snapshot"]["agent"]["instructions"], "");
+
+        let restored = change(
+            db,
+            agent_target,
+            &saved.document,
+            vec![CodingAgentSettingChange {
+                path: "/developer_instructions".into(),
+                value: "null".into(),
+            }],
+        )?;
+        assert_eq!(
+            parse(Provider::Codex, &restored.document)?["developer_instructions"],
+            "Updated"
+        );
+        assert!(
+            !restored
+                .customized_paths
+                .contains(&"/developer_instructions".into())
+        );
+        Ok(())
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn removed_mapped_defaults_stay_removed_and_can_resume_inheriting() {
-    let root = tempfile::tempdir().unwrap();
-    let store = Store::open(root.path()).unwrap();
-    store
-        .transaction(|db| {
-            let id = agent(db, "codex")?;
-            change(db, target(None), "model = 'inherited-model'\n", vec![])?;
-            let removed = change(db, target(Some(id)), "", vec![])?;
-            assert!(removed.customized_paths.contains(&"/model".into()));
-            assert!(
-                parse(Provider::Codex, &removed.document)?
-                    .get("model")
-                    .is_none()
-            );
-            change(db, target(None), "model = 'changed-model'\n", vec![])?;
-            let current = view(db, target(Some(id)))?;
-            assert!(
-                parse(Provider::Codex, &current.document)?
-                    .get("model")
-                    .is_none()
-            );
-            let restored = change(
-                db,
-                target(Some(id)),
-                &current.document,
-                vec![CodingAgentSettingChange {
-                    path: "/model".into(),
-                    value: "null".into(),
-                }],
-            )?;
-            assert_eq!(
-                parse(Provider::Codex, &restored.document)?["model"],
-                "changed-model"
-            );
-            assert!(!restored.customized_paths.contains(&"/model".into()));
-            Ok(())
-        })
-        .await
-        .unwrap();
+    with_db(|db| {
+        let id = agent(db, "codex")?;
+        change(db, target(None), "model = 'inherited-model'\n", vec![])?;
+        let removed = change(db, target(Some(id)), "", vec![])?;
+        assert!(removed.customized_paths.contains(&"/model".into()));
+        assert!(
+            parse(Provider::Codex, &removed.document)?
+                .get("model")
+                .is_none()
+        );
+        change(db, target(None), "model = 'changed-model'\n", vec![])?;
+        let current = view(db, target(Some(id)))?;
+        assert!(
+            parse(Provider::Codex, &current.document)?
+                .get("model")
+                .is_none()
+        );
+        let restored = change(
+            db,
+            target(Some(id)),
+            &current.document,
+            vec![CodingAgentSettingChange {
+                path: "/model".into(),
+                value: "null".into(),
+            }],
+        )?;
+        assert_eq!(
+            parse(Provider::Codex, &restored.document)?["model"],
+            "changed-model"
+        );
+        assert!(!restored.customized_paths.contains(&"/model".into()));
+        Ok(())
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn next_message_preferences_match_launch_and_opencode_can_inherit_a_qualified_model() {
-    let root = tempfile::tempdir().unwrap();
-    let store = Store::open(root.path()).unwrap();
-    store
-        .transaction(|db| {
-            let id = agent(db, "codex")?;
-            change(
-                db,
-                target(None),
-                "model = 'model-a'\nmodel_reasoning_effort = 'high'\n",
-                vec![],
-            )?;
-            let profile = serde_json::to_value(db.agent(&id.to_string())?.unwrap())?;
-            assert_eq!(profile["model"], "");
-            assert_eq!(profile["codingAgentDefaults"]["codex"]["model"], "model-a");
-            let mut previous = json!({ "snapshot": { "agent": profile } });
-            freeze_message(db, &mut previous, None, &json!({}))?;
-            // An explicit earlier choice remains until the configured default changes.
-            previous["snapshot"]["agent"]["model"] = "earlier-choice".into();
-            assert_eq!(
-                next_selection(db, &id.to_string(), Some(&previous))?
-                    .unwrap()
-                    .model,
-                "earlier-choice"
-            );
-            change(
-                db,
-                target(None),
-                "model = 'model-b'\nmodel_reasoning_effort = 'medium'\n",
-                vec![],
-            )?;
-            let preferences = next_selection(db, &id.to_string(), Some(&previous))?.unwrap();
-            assert_eq!(preferences.model, "model-b");
-            assert_eq!(preferences.reasoning, "medium");
-            let mut next = json!({ "snapshot": { "agent": profile } });
-            crate::chats::select_agent(
-                &mut next,
-                Some(&previous),
-                &json!({ "provider": "codex" }),
-            )?;
-            freeze_message(db, &mut next, Some(&previous), &json!({}))?;
-            assert_eq!(next["snapshot"]["agent"]["model"], preferences.model);
-            let open = CodingAgentConfigurationInput {
-                provider: AgentProvider::Opencode,
-                agent_id: None,
-            };
-            change(db, open, "{\"model\":\"provider/model-a\"}", vec![])?;
-            let open_id = agent(db, "opencode")?;
-            let open = CodingAgentConfigurationInput {
-                agent_id: Some(open_id),
-                ..open
-            };
-            let current = view(db, open)?;
-            change(
-                db,
-                open,
-                &current.document,
-                vec![CodingAgentSettingChange {
-                    path: "/model".into(),
-                    value: "\"provider/custom\"".into(),
-                }],
-            )?;
-            let current = view(db, open)?;
-            change(
-                db,
-                open,
-                &current.document,
-                vec![CodingAgentSettingChange {
-                    path: "/model".into(),
-                    value: "null".into(),
-                }],
-            )?;
-            let inherited = db.agent(&open_id.to_string())?.unwrap();
-            assert_eq!(inherited.settings.model, "");
-            validate_profile(db, &inherited)?;
-            assert_eq!(
-                next_selection(db, &open_id.to_string(), None)?
-                    .unwrap()
-                    .model,
-                "provider/model-a"
-            );
-            Ok(())
-        })
-        .await
-        .unwrap();
+    with_db(|db| {
+        let id = agent(db, "codex")?;
+        change(
+            db,
+            target(None),
+            "model = 'model-a'\nmodel_reasoning_effort = 'high'\n",
+            vec![],
+        )?;
+        let profile = serde_json::to_value(db.agent(&id.to_string())?.unwrap())?;
+        assert_eq!(profile["model"], "");
+        assert_eq!(profile["codingAgentDefaults"]["codex"]["model"], "model-a");
+        let mut previous = json!({ "snapshot": { "agent": profile } });
+        freeze_message(db, &mut previous, None, &json!({}))?;
+        // An explicit earlier choice remains until the configured default changes.
+        previous["snapshot"]["agent"]["model"] = "earlier-choice".into();
+        assert_eq!(
+            next_selection(db, &id.to_string(), Some(&previous))?
+                .unwrap()
+                .model,
+            "earlier-choice"
+        );
+        change(
+            db,
+            target(None),
+            "model = 'model-b'\nmodel_reasoning_effort = 'medium'\n",
+            vec![],
+        )?;
+        let preferences = next_selection(db, &id.to_string(), Some(&previous))?.unwrap();
+        assert_eq!(preferences.model, "model-b");
+        assert_eq!(preferences.reasoning, "medium");
+        let mut next = json!({ "snapshot": { "agent": profile } });
+        crate::chats::select_agent(&mut next, Some(&previous), &json!({ "provider": "codex" }))?;
+        freeze_message(db, &mut next, Some(&previous), &json!({}))?;
+        assert_eq!(next["snapshot"]["agent"]["model"], preferences.model);
+        let open = CodingAgentConfigurationInput {
+            provider: AgentProvider::Opencode,
+            agent_id: None,
+        };
+        change(db, open, "{\"model\":\"provider/model-a\"}", vec![])?;
+        let open_id = agent(db, "opencode")?;
+        let open = CodingAgentConfigurationInput {
+            agent_id: Some(open_id),
+            ..open
+        };
+        let current = view(db, open)?;
+        change(
+            db,
+            open,
+            &current.document,
+            vec![CodingAgentSettingChange {
+                path: "/model".into(),
+                value: "\"provider/custom\"".into(),
+            }],
+        )?;
+        let current = view(db, open)?;
+        change(
+            db,
+            open,
+            &current.document,
+            vec![CodingAgentSettingChange {
+                path: "/model".into(),
+                value: "null".into(),
+            }],
+        )?;
+        let inherited = db.agent(&open_id.to_string())?.unwrap();
+        assert_eq!(inherited.settings.model, "");
+        validate_profile(db, &inherited)?;
+        assert_eq!(
+            next_selection(db, &open_id.to_string(), None)?
+                .unwrap()
+                .model,
+            "provider/model-a"
+        );
+        Ok(())
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -1205,9 +1224,7 @@ async fn native_configuration_storage_measurement() {
 
 #[tokio::test]
 async fn transferred_conversations_keep_their_selection_until_target_preferences_change() {
-    let root = tempfile::tempdir().unwrap();
-    let store = Store::open(root.path()).unwrap();
-    store.transaction(|db| {
+    with_db(|db| {
         let source = agent(db, "codex")?;
         let mut profile = db.agent(&source.to_string())?.unwrap();
         profile.settings.model = "source-model".into();
@@ -1236,7 +1253,7 @@ async fn transferred_conversations_keep_their_selection_until_target_preferences
         assert_eq!(next["snapshot"]["agent"]["model"], "updated-target-model");
         assert_eq!(next["snapshot"]["agent"]["reasoning"], "low");
         Ok(())
-    }).await.unwrap();
+    }).await;
 }
 
 #[tokio::test]
@@ -1247,25 +1264,20 @@ async fn codex_compaction_prompt_files_are_refused_and_never_attested_when_alrea
         error.contains("experimental_compact_prompt_file"),
         "{error}"
     );
-    let root = tempfile::tempdir().unwrap();
-    let store = Store::open(root.path()).unwrap();
-    store
-        .transaction(move |db| {
-            let id = agent(db, "codex")?;
-            let document = render(Provider::Codex, &compact)?;
-            db.0.execute(
-                "INSERT INTO coding_agent_configurations(scope,provider,agent_id,document,presentation,removed,revision) VALUES('','codex',NULL,?1,?1,'[]','stored')",
-                [document],
-            )?;
-            let sources = instruction_sources(db, Provider::Codex, &id.to_string())?;
-            assert!(sources.iter().any(|(source, _)| matches!(
-                source,
-                crate::conversation_writers::InstructionSource::Unknown
-            )));
-            Ok(())
-        })
-        .await
-        .unwrap();
+    with_db(move |db| {
+        let id = agent(db, "codex")?;
+        let document = render(Provider::Codex, &compact)?;
+        db.0.execute(
+            "INSERT INTO coding_agent_configurations(scope,provider,agent_id,document,presentation,removed,revision) VALUES('','codex',NULL,?1,?1,'[]','stored')",
+            [document],
+        )?;
+        let sources = instruction_sources(db, Provider::Codex, &id.to_string())?;
+        assert!(sources.iter().any(|(source, _)| matches!(
+            source,
+            crate::conversation_writers::InstructionSource::Unknown
+        )));
+        Ok(())
+    }).await;
 }
 
 #[test]

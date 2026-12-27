@@ -24,8 +24,6 @@ typealias ChatCompaction = build.cairn.contracts.ChatCompaction
 
 typealias ChatRequester = build.cairn.contracts.ChatRequester
 
-typealias CodingAgentSwitch = build.cairn.contracts.CodingAgentSwitch
-
 typealias CodingAgentChoice = build.cairn.contracts.CodingAgentChoice
 
 typealias CodingAgentOptions = build.cairn.contracts.CodingAgentOptions
@@ -161,30 +159,6 @@ typealias Mcp = build.cairn.contracts.McpView
 
 typealias McpTool = build.cairn.contracts.McpTool
 
-fun Mcp.settings(
-    token: String? = null,
-    clientSecret: String? = null,
-    env: Map<String, String>? = null,
-    removeEnv: List<String> = emptyList(),
-) =
-    build.cairn.contracts.McpInput(
-        name = name,
-        transport = transport,
-        url = url,
-        command = command,
-        args = args,
-        auth = auth,
-        clientId = clientId,
-        scopes = scopes,
-        allowPrivateNetwork = allowPrivateNetwork,
-        enabled = enabled,
-        enabledTools = enabledTools,
-        token = token,
-        clientSecret = clientSecret,
-        env = env?.let { build.cairn.contracts.McpEnvironment(it) },
-        removeEnv = removeEnv,
-    )
-
 typealias ConversationWorkspace = build.cairn.contracts.ConversationWorkspace
 
 /**
@@ -227,22 +201,3 @@ fun artifactPathForLink(
         }
     return path.takeIf { Regex("/chats/[A-Za-z0-9_-]+/artifacts/[A-Za-z0-9_-]+").matches(it) }
 }
-
-fun build.cairn.contracts.McpInput.replacement() =
-    build.cairn.contracts.McpReplacementInput(
-        name = name,
-        transport = transport,
-        url = url,
-        command = command,
-        args = args,
-        auth = auth,
-        clientId = clientId,
-        scopes = scopes,
-        allowPrivateNetwork = allowPrivateNetwork,
-        enabled = enabled,
-        enabledTools = enabledTools,
-        token = token,
-        clientSecret = clientSecret,
-        env = env,
-        removeEnv = removeEnv,
-    )

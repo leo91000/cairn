@@ -99,6 +99,18 @@ class RuleOverviewTest {
         )
         assertEquals(listOf(code, agent, tool), kinds("await cairn[payload.action]()"))
         assertEquals(
+            listOf(code, agent, tool),
+            kinds("const api = cairn\nawait api[payload.action]()"),
+        )
+        assertEquals(
+            listOf(code, agent, tool),
+            kinds("const api = cairn\nawait api?.[payload.action]()"),
+        )
+        assertEquals(
+            listOf(code),
+            kinds("const api = cairn\nawait api.storeValue('x', payload.items[0])"),
+        )
+        assertEquals(
             listOf(code),
             kinds(
                 "// await cairn.startAgent({})\n/* cairn.callTool() */\nawait cairn.storeValue('a', 1)"

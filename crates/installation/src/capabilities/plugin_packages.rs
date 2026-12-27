@@ -270,11 +270,7 @@ impl Authority {
                 let credential = credential.ok_or_else(|| {
                     Error::unauthorized("A current public MCP authorization is required.")
                 })?;
-                Self {
-                    public_credential: Some(credential),
-                    public_scope: Some(scope),
-                    ..Default::default()
-                }
+                Self::public_scoped(Some(credential), scope)
             }
         };
         authority.recheck(s).await?;
@@ -299,15 +295,8 @@ impl Authority {
             ));
         }
         Ok(Self {
-            bearer: None,
-            accepted_job: None,
             owner: Some(policy.owner),
-            public_credential: None,
-            public_scope: None,
-            additional_public_scope: None,
-            guard: None,
-            recheck_guard: None,
-            member: None,
+            ..Default::default()
         })
     }
 
@@ -519,11 +508,7 @@ impl PluginPackageOperation {
                         "A current public MCP authorization is required.",
                     ));
                 }
-                Authority {
-                    public_credential: credential,
-                    public_scope: Some(self.scope),
-                    ..Default::default()
-                }
+                Authority::public_scoped(credential, self.scope)
             }
             // A member polls only their own reads, whose authority stays rechecked.
             ResumeContext::Human(account) if member => match &through {
@@ -638,7 +623,6 @@ impl PluginPackageOperation {
                 }
                 let service = s.clone();
                 let auth = authority.clone();
-                let writer = writer.clone();
                 s.plugins
                     .operations
                     .start(s.clone(), operations::Audience::Owner, async move {
@@ -660,7 +644,6 @@ impl PluginPackageOperation {
                 let input: ActivatePluginPackageInput = decode(input)?;
                 let service = s.clone();
                 let auth = authority.clone();
-                let writer = writer.clone();
                 s.plugins.operations.start(
                     s.clone(),
                     operations::Audience::from_bearer(authority.bearer.as_deref(), owner),

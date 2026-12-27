@@ -1,6 +1,5 @@
 package build.cairn.app.data
 
-import build.cairn.contracts.TimelineChange
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.*
 import org.junit.Assert.*
@@ -158,7 +157,6 @@ class ActivityTest {
                         reset = false,
                         more = false,
                         history = "v2:r:1",
-                        entries = emptyList<TimelineChange>(),
                     ),
                 ),
                 cursor = 7,

@@ -222,7 +222,6 @@ pub async fn workspace(path: &Path, roots: &[PathBuf]) -> Result<PathBuf> {
 }
 
 pub async fn private_dir(path: &Path) -> Result<()> {
-    use crate::platform::os::unix::fs::PermissionsExt;
     fs::create_dir_all(path)
         .await
         .map_err(Error::io_at("create private directory", path))?;
@@ -272,12 +271,16 @@ async fn publish_file(path: &Path, bytes: &[u8], durable: bool) -> Result<()> {
 }
 
 pub async fn small_file(path: &Path) -> Result<String> {
-    let bytes = bounded_file(path, 100000).await?;
+    let bytes = bounded_file(path, 100000, || Error::bad("File is too large.")).await?;
     String::from_utf8(bytes).map_err(|_| Error::bad("File must contain UTF-8 text."))
 }
 
 /// Reads a regular file of at most `limit` bytes without following a link.
-async fn bounded_file(path: &Path, limit: u64) -> Result<Vec<u8>> {
+async fn bounded_file(
+    path: &Path,
+    limit: u64,
+    too_large: impl FnOnce() -> Error,
+) -> Result<Vec<u8>> {
     let mut file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)
@@ -286,7 +289,7 @@ async fn bounded_file(path: &Path, limit: u64) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     (&mut file).take(limit + 1).read_to_end(&mut bytes).await?;
     if bytes.len() as u64 > limit {
-        return Err(Error::bad("File is too large."));
+        return Err(too_large());
     }
     Ok(bytes)
 }
@@ -601,9 +604,10 @@ impl Skills {
         if !metadata.is_file() {
             return Err(Error::bad(format!("{file} is not a file.")));
         }
-        let bytes = bounded_file(&target, bundle::FILE_BYTES)
-            .await
-            .map_err(|_| Error::too_large(format!("{file} is too large to open here.")))?;
+        let bytes = bounded_file(&target, bundle::FILE_BYTES, || {
+            Error::too_large(format!("{file} is too large to open here."))
+        })
+        .await?;
         let executable = metadata.permissions().mode() & 0o111 != 0;
         let size = bytes.len();
         let (content, encoding) = if bundle::is_text(&bytes) {
@@ -1028,6 +1032,22 @@ pub fn imported_name(changes: &[Change]) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn bounded_reads_distinguish_io_errors_from_size_limits() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("notes.md");
+        let too_large = || Error::too_large("Too large");
+        let error = bounded_file(&file, 1, too_large).await.unwrap_err();
+        assert!(error.is_internal());
+
+        fs::write(&file, b"ab").await.unwrap();
+        assert_eq!(
+            bounded_file(&file, 1, too_large).await.unwrap_err().status,
+            413
+        );
+        assert_eq!(bounded_file(&file, 2, too_large).await.unwrap(), b"ab");
+    }
 
     #[tokio::test]
     async fn concurrent_publications_settle_before_reporting_the_first_failure() {

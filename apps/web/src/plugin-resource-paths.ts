@@ -22,12 +22,8 @@ function cacheResolvedResourcePath(key: string, path: string) {
   }
 
   resolvedResourcePaths.set(key, { path, expiresAt: now + RESOURCE_PATH_CACHE_MS })
-  while (resolvedResourcePaths.size > MAX_CACHED_RESOURCE_PATHS) {
-    const oldestKey = resolvedResourcePaths.keys().next().value
-    if (oldestKey === undefined)
-      return
-    resolvedResourcePaths.delete(oldestKey)
-  }
+  if (resolvedResourcePaths.size > MAX_CACHED_RESOURCE_PATHS)
+    resolvedResourcePaths.delete(resolvedResourcePaths.keys().next().value!)
 }
 
 /** A path this page already resolved, for labels that cannot wait for the plugin. */

@@ -2,7 +2,6 @@ package build.cairn.app.ui
 
 import android.content.ClipData
 import android.content.ClipboardManager
-import android.content.Intent
 import android.widget.Toast
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -66,10 +65,11 @@ internal fun ArtifactSharingDialog(vm: CairnViewModel, artifact: Deliverable, cl
                 Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Text(
-                    if (public) "Lien public activé" else "Fichier privé",
-                    style = MaterialTheme.typography.titleSmall,
-                )
+                if (current != null)
+                    Text(
+                        if (public) "Lien public activé" else "Fichier privé",
+                        style = MaterialTheme.typography.titleSmall,
+                    )
                 Text(
                     "Toute personne disposant du lien peut lire cette version sans connexion. Les autres fichiers et versions restent privés."
                 )
@@ -89,20 +89,7 @@ internal fun ArtifactSharingDialog(vm: CairnViewModel, artifact: Deliverable, cl
                         ) {
                             Text("Copier le lien")
                         }
-                        TextButton(
-                            enabled = !busy,
-                            onClick = {
-                                context.startActivity(
-                                    Intent.createChooser(
-                                        Intent(Intent.ACTION_SEND).apply {
-                                            type = "text/plain"
-                                            putExtra(Intent.EXTRA_TEXT, url)
-                                        },
-                                        "Partager le lien",
-                                    )
-                                )
-                            },
-                        ) {
+                        TextButton(enabled = !busy, onClick = { shareLink(context, url) }) {
                             Text("Partager le lien")
                         }
                     }
@@ -117,12 +104,13 @@ internal fun ArtifactSharingDialog(vm: CairnViewModel, artifact: Deliverable, cl
                         Text("Réessayer")
                     }
                 }
-                OutlinedButton(
-                    enabled = !busy && current != null,
-                    onClick = { scope.launch { load(if (public) "private" else "public") } },
-                ) {
-                    Text(if (public) "Désactiver le lien public" else "Activer le lien public")
-                }
+                if (current != null)
+                    OutlinedButton(
+                        enabled = !busy,
+                        onClick = { scope.launch { load(if (public) "private" else "public") } },
+                    ) {
+                        Text(if (public) "Désactiver le lien public" else "Activer le lien public")
+                    }
             }
         },
         confirmButton = { TextButton(onClick = close) { Text("Fermer") } },

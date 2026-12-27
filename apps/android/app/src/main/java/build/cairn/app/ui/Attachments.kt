@@ -107,41 +107,47 @@ private fun attachmentCacheKey(vm: CairnViewModel, attachment: ChatAttachment): 
     )
 }
 
-internal fun decodeSampled(file: File, target: Int): Bitmap? {
+internal fun decodeSampledBitmap(file: File, target: Int): Bitmap? {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeFile(file.path, bounds)
     if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
     val sample =
         Integer.highestOneBit((maxOf(bounds.outWidth, bounds.outHeight) / target).coerceAtLeast(1))
-    val bitmap =
-        BitmapFactory.decodeFile(file.path, BitmapFactory.Options().apply { inSampleSize = sample })
-            ?: return null
-    // Camera photos store their rotation separately from the pixels.
-    val degrees = runCatching {
-        when (
-            ExifInterface(file.path)
-                .getAttributeInt(
-                    ExifInterface.TAG_ORIENTATION,
-                    ExifInterface.ORIENTATION_NORMAL,
-                )
-        ) {
-            ExifInterface.ORIENTATION_ROTATE_90 -> 90f
-            ExifInterface.ORIENTATION_ROTATE_180 -> 180f
-            ExifInterface.ORIENTATION_ROTATE_270 -> 270f
-            else -> 0f
-        }
-    }
-        .getOrDefault(0f)
-    if (degrees == 0f) return bitmap
-    return Bitmap.createBitmap(
-        bitmap,
-        0,
-        0,
-        bitmap.width,
-        bitmap.height,
-        Matrix().apply { postRotate(degrees) },
-        true,
+    return BitmapFactory.decodeFile(
+        file.path,
+        BitmapFactory.Options().apply { inSampleSize = sample },
     )
+}
+
+internal fun decodeSampled(file: File, target: Int): Bitmap? {
+    val bitmap = decodeSampledBitmap(file, target) ?: return null
+    // Camera photos can store rotation and reflection separately from the pixels.
+    val orientation = runCatching {
+        ExifInterface(file.path)
+            .getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL,
+            )
+    }
+        .getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+    val transform = Matrix()
+    when (orientation) {
+        ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> transform.setScale(-1f, 1f)
+        ExifInterface.ORIENTATION_FLIP_VERTICAL -> transform.setScale(1f, -1f)
+        ExifInterface.ORIENTATION_ROTATE_90 -> transform.setRotate(90f)
+        ExifInterface.ORIENTATION_ROTATE_180 -> transform.setRotate(180f)
+        ExifInterface.ORIENTATION_ROTATE_270 -> transform.setRotate(270f)
+        ExifInterface.ORIENTATION_TRANSPOSE -> {
+            transform.setRotate(90f)
+            transform.postScale(-1f, 1f)
+        }
+        ExifInterface.ORIENTATION_TRANSVERSE -> {
+            transform.setRotate(270f)
+            transform.postScale(-1f, 1f)
+        }
+        else -> return bitmap
+    }
+    return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, transform, true)
 }
 
 /**
@@ -277,7 +283,6 @@ internal fun FileBadge(name: String, family: AttachmentFamily, modifier: Modifie
 private fun AttachmentName(
     name: String,
     style: androidx.compose.ui.text.TextStyle,
-    color: Color = Color.Unspecified,
 ) {
     val extension = attachmentExtension(name)
     val suffix = if (extension.isEmpty()) "" else name.takeLast(extension.length + 1)
@@ -287,7 +292,6 @@ private fun AttachmentName(
             Modifier.weight(1f, fill = false),
             style = style,
             fontWeight = FontWeight.SemiBold,
-            color = color,
             maxLines = 1,
             overflow = TextOverflow.MiddleEllipsis,
         )
@@ -296,7 +300,6 @@ private fun AttachmentName(
                 suffix,
                 style = style,
                 fontWeight = FontWeight.SemiBold,
-                color = color,
                 // Reserve the extension first; allow wrapping when enlarged text needs it.
             )
     }

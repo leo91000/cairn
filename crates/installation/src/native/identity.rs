@@ -458,7 +458,7 @@ fn translate(id: u32, old_root: u32, old_start: u32, root: u32, start: u32) -> u
     if id == old_root {
         root
     } else if id >= old_start && id - old_start < COUNT {
-        start + id - old_start
+        start + (id - old_start)
     } else {
         id
     }
@@ -566,6 +566,16 @@ mod tests {
         assert_eq!(chosen, first + 2 * COUNT);
         assert!(selected("cairn", "cairn:100000:65536\nother:120000:65536").is_err());
         assert!(selected("cairn", "cairn:100000:65536\ncairn:200000:65536").is_err());
+    }
+
+    #[test]
+    fn remapping_high_subordinate_ids_adds_only_the_offset() {
+        let start = 3_000_000_000;
+        assert_eq!(translate(start + 1, 900, start, 901, start), start + 1);
+        assert_eq!(
+            translate(start + COUNT - 1, 900, start, 901, start + COUNT),
+            start + 2 * COUNT - 1
+        );
     }
 
     #[test]

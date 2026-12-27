@@ -2,14 +2,13 @@ use crate::common;
 
 use common::TestRequest;
 
-use axum::{Router, routing::get};
+use axum::Router;
 use common::RelayedInstallation;
 use reqwest::StatusCode;
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
-    sync::Semaphore,
 };
 
 /// Send headers only: an unavailable installation must reject before reading an upload.
@@ -33,24 +32,7 @@ async fn rejects_before_reading_body(relay: &RelayedInstallation) {
 
 #[tokio::test]
 async fn a_full_installation_rejects_uploads_and_preserves_pending_requests() {
-    let started = Arc::new(Semaphore::new(0));
-    let release = Arc::new(Semaphore::new(0));
-    let routes = Router::new().route(
-        "/api/fixture/held",
-        get({
-            let started = started.clone();
-            let release = release.clone();
-            move || {
-                let started = started.clone();
-                let release = release.clone();
-                async move {
-                    started.add_permits(1);
-                    release.acquire().await.unwrap().forget();
-                    "completed"
-                }
-            }
-        }),
-    );
+    let (routes, started, release) = common::held_route();
     let relay = RelayedInstallation::new(routes).await;
     let mut requests = Vec::new();
     for _ in 0..cairn_protocol::MAX_IN_FLIGHT {

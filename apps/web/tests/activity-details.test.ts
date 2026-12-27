@@ -46,9 +46,11 @@ function snapshot(id: number, status: string, output: string, whole: boolean): C
 }
 
 /** The event-content endpoint answering with the whole event in one chunk. */
-function serve(events: ChatEvent[]) {
+function serve(events: ChatEvent[], beforeResponse?: (eventId: number, signal?: AbortSignal | null) => Promise<void>) {
   vi.mocked(api).mockImplementation(async (_path, init) => {
     const { eventId } = JSON.parse(String(init?.body)) as { eventId: number }
+    if (beforeResponse)
+      await beforeResponse(eventId, init?.signal)
     const event = events.find(item => item.id === eventId)
     if (!event)
       throw new Error('Not found')
@@ -186,21 +188,10 @@ it('shows a running call\'s details even when it updates faster than one read', 
   vi.useFakeTimers()
   const all = Array.from({ length: 12 }, (_, index) => snapshot(index + 1, 'in_progress', `line ${index + 1}`, true))
   // Each read takes 300 ms; a snapshot arrives every 200 ms.
-  vi.mocked(api).mockImplementation(async (_path, init) => {
-    const { eventId } = JSON.parse(String(init?.body)) as { eventId: number }
+  serve(all, async (_eventId, signal) => {
     await new Promise(resolve => setTimeout(resolve, 300))
-    if ((init?.signal as AbortSignal | undefined)?.aborted)
+    if (signal?.aborted)
       throw new Error('Aborted')
-    const data = JSON.stringify(all[eventId - 1])
-    return {
-      eventId,
-      chatId: 'run',
-      offset: 0,
-      totalBytes: new TextEncoder().encode(data).length,
-      sha256: 'a'.repeat(64),
-      data,
-      nextOffset: null,
-    }
   })
   const latest = ref(row(snapshot(1, 'in_progress', 'line 1', false)))
   const { detail, stop } = mount(() => latest.value, () => true)
@@ -219,19 +210,8 @@ it('shows a running call\'s details even when it updates faster than one read', 
 it('reads a call updating faster than it reads at most every half second', async () => {
   vi.useFakeTimers()
   const all = Array.from({ length: 60 }, (_, index) => snapshot(index + 1, 'in_progress', `line ${index + 1}`, true))
-  vi.mocked(api).mockImplementation(async (_path, init) => {
-    const { eventId } = JSON.parse(String(init?.body)) as { eventId: number }
+  serve(all, async () => {
     await new Promise(resolve => setTimeout(resolve, 100))
-    const data = JSON.stringify(all[eventId - 1])
-    return {
-      eventId,
-      chatId: 'run',
-      offset: 0,
-      totalBytes: new TextEncoder().encode(data).length,
-      sha256: 'a'.repeat(64),
-      data,
-      nextOffset: null,
-    }
   })
   const latest = ref(row(snapshot(1, 'in_progress', 'line 1', false)))
   const { detail, stop } = mount(() => latest.value, () => true)
@@ -264,20 +244,9 @@ it('reads the call opened next at once, without waiting for the previous one', a
     },
   }
   const started: number[] = []
-  vi.mocked(api).mockImplementation(async (_path, init) => {
-    const { eventId } = JSON.parse(String(init?.body)) as { eventId: number }
+  serve([first, next], async (eventId) => {
     started.push(eventId)
     await new Promise(resolve => setTimeout(resolve, eventId === 1 ? 5000 : 10))
-    const data = JSON.stringify(eventId === 1 ? first : next)
-    return {
-      eventId,
-      chatId: 'run',
-      offset: 0,
-      totalBytes: new TextEncoder().encode(data).length,
-      sha256: 'a'.repeat(64),
-      data,
-      nextOffset: null,
-    }
   })
   const shown = ref(row(snapshot(1, 'completed', 'first', false)))
   const { detail, stop } = mount(() => shown.value, () => true)

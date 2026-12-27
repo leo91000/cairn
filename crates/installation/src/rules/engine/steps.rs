@@ -13,6 +13,38 @@ pub(super) fn pre_call_failure(error: Error) -> Result<Json> {
     }
 }
 
+/// The instance of a tool and its package, when the tool exists there and takes this input.
+pub(super) async fn callable(
+    s: &Service,
+    instance: &str,
+    tool: &str,
+    input: &Json,
+) -> Result<(
+    crate::plugins::connections::Connection,
+    crate::plugins::registry::Package,
+)> {
+    let connection = required(
+        s.store.plugin_instance(instance).await?,
+        "This plugin instance no longer exists.",
+    )?;
+    if !connection.enabled {
+        return Err(Error::conflict("This plugin instance is disabled."));
+    }
+    let package = crate::plugins::registry::active(s, &connection.plugin_id).await?;
+    let declaration = package.manifest.tool(tool).ok_or_else(|| {
+        Error::bad(format!(
+            "{} has no tool named {tool}.",
+            package.manifest.name
+        ))
+    })?;
+    let valid = jsonschema::validator_for(&declaration.input_schema)
+        .is_ok_and(|validator| validator.is_valid(input));
+    if !valid {
+        return Err(Error::bad(format!("The input does not fit {tool}.")));
+    }
+    Ok((connection, package))
+}
+
 pub(super) async fn call_tool(
     s: &Service,
     triggering: &str,
@@ -22,25 +54,7 @@ pub(super) async fn call_tool(
     input: &Json,
 ) -> Result<Json> {
     let prepared: Result<_> = async {
-        let connection = required(
-            s.store.plugin_instance(instance).await?,
-            "This plugin instance no longer exists.",
-        )?;
-        if !connection.enabled {
-            return Err(Error::conflict("This plugin instance is disabled."));
-        }
-        let package = crate::plugins::registry::active(s, &connection.plugin_id).await?;
-        let declaration = package.manifest.tool(tool).ok_or_else(|| {
-            Error::bad(format!(
-                "{} has no tool named {tool}.",
-                package.manifest.name
-            ))
-        })?;
-        let valid = jsonschema::validator_for(&declaration.input_schema)
-            .is_ok_and(|validator| validator.is_valid(input));
-        if !valid {
-            return Err(Error::bad(format!("The input does not fit {tool}.")));
-        }
+        let (connection, package) = callable(s, instance, tool, input).await?;
         let profile = required(
             s.store.agent_snapshot(agent).await?,
             "The execution agent no longer exists.",
@@ -197,6 +211,17 @@ pub(super) enum Step {
     Done,
 }
 
+impl<'a> StepRecord<'a> {
+    fn completed(input: Option<&'a Json>, result: Option<&'a Json>) -> Self {
+        Self {
+            status: HookRuleStepStatus::Completed,
+            input,
+            result,
+            error: None,
+        }
+    }
+}
+
 /// Runs one action, then returns the slot so another rule can progress. Only a
 /// successful nonterminal action releases its lease; ambiguous effects never replay.
 pub(super) async fn run(s: &Arc<Service>, id: &str) -> Result<()> {
@@ -247,13 +272,14 @@ pub(super) fn actions(nodes: &[RuleNode], ids: &mut Vec<String>) {
 }
 
 /// Walks to the next action and evaluates its input. A pending action keeps the input
-/// it was evaluated with.
+/// it was evaluated with. `unknown` names the actions a trial did not run.
 pub(super) fn plan(
     definition: &cairn_contracts::HookRuleDefinition,
     mut cursor: Cursor,
     pending: Option<Pending>,
     mut base: Variables,
     facts: &dyn Facts,
+    unknown: BTreeSet<String>,
 ) -> Plan {
     if let Err(error) = evaluate::check_deadline() {
         return Plan::Fail(error);
@@ -273,7 +299,7 @@ pub(super) fn plan(
     actions(steps, &mut ids);
     base.insert("steps", cursor.steps(&ids));
     let evaluator = match evaluate::Evaluator::new(&base) {
-        Ok(evaluator) => evaluator,
+        Ok(evaluator) => evaluator.without_results(unknown),
         Err(error) => return Plan::Fail(error),
     };
     let node = match cursor.advance(steps, &evaluator, facts) {
@@ -403,10 +429,26 @@ pub(super) struct EngineFacts {
     pub(super) rule: String,
     pub(super) creator: String,
     pub(super) triggering: String,
+    pub(super) unsure: bool,
+}
+
+impl EngineFacts {
+    fn known(&self) -> std::result::Result<(), String> {
+        if self.unsure {
+            return Err(UNKNOWN_RESULT.into());
+        }
+        Ok(())
+    }
 }
 
 impl Facts for EngineFacts {
     fn conversation(&self, key: &str) -> std::result::Result<Option<Option<String>>, String> {
+        self.known()?;
+        // A trial by an agent has no creator yet, whose conversations would count.
+        if self.creator.is_empty() {
+            return Err(UNKNOWN_RESULT.into());
+        }
+
         let (creator, key) = (self.creator.clone(), key.to_owned());
         self.runtime
             .block_on(
@@ -435,6 +477,7 @@ impl Facts for EngineFacts {
     }
 
     fn rule_conversation_working(&self) -> std::result::Result<bool, String> {
+        self.known()?;
         let rule = self.rule.clone();
         let working = self
             .runtime
@@ -461,7 +504,8 @@ pub(super) fn guard(db: &Db<'_>, t: &Triggering) -> Result<bool> {
     let Some(row) = db.hook_rule(&t.rule_id)? else {
         return Ok(true);
     };
-    for number in [row.version, t.version] {
+    let pinned = (t.version != row.version).then_some(t.version);
+    for number in std::iter::once(row.version).chain(pinned) {
         let version = required(
             db.hook_rule_version(&t.rule_id, number)?,
             "Rule version not found",
@@ -518,6 +562,89 @@ pub(super) fn refuse(db: &Db<'_>, t: &Triggering, error: &str) -> Result<Step> {
     Ok(Step::Done)
 }
 
+/// Whether planning serves a triggering, or a trial whose actions never ran.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Mode {
+    Live,
+    Trial {
+        /// An earlier action would have changed the conversations.
+        unsure: bool,
+    },
+}
+
+/// Also thrown by `handler.js`: a trial cannot tell what follows.
+pub(super) use super::super::formula::UNKNOWN_RESULT;
+
+/// What a trial records for an action whose result nobody has.
+pub(super) fn unknown_result() -> Json {
+    json!({ "cairnUnknownResult": true })
+}
+
+/// The next action of a triggering, or how it ends. Reads, and never acts.
+pub(super) async fn plan_next(
+    s: &Service,
+    definition: &cairn_contracts::HookRuleDefinition,
+    triggering: &Triggering,
+    creator: &str,
+    values: Map<String, Json>,
+    mode: Mode,
+) -> Result<Plan> {
+    if let Some(handler) = &definition.handler {
+        return match handler::plan(s, definition, handler, triggering, values, mode).await {
+            Err(error) if mode != Mode::Live && error.status == 429 => Err(error),
+            plan => Ok(plan.unwrap_or_else(|error| Plan::Fail(error.message))),
+        };
+    }
+
+    let base = base(&triggering.event, values, triggering.created_at);
+    let (definition, cursor, pending) = (
+        definition.clone(),
+        triggering.cursor.clone(),
+        triggering.pending.clone(),
+    );
+    // A real result is never taken for the mark of a trial.
+    let unknown = match mode {
+        Mode::Live => BTreeSet::new(),
+        Mode::Trial { .. } => cursor
+            .steps
+            .iter()
+            .filter(|(_, result)| **result == unknown_result())
+            .map(|(id, _)| id.clone())
+            .collect(),
+    };
+    let deadline = std::time::Instant::now() + EVALUATION;
+    let facts = EngineFacts {
+        working: std::cell::Cell::default(),
+        store: s.store.clone(),
+        runtime: tokio::runtime::Handle::current(),
+        rule: triggering.rule_id.clone(),
+        creator: creator.to_owned(),
+        triggering: triggering.id.clone(),
+        unsure: mode == Mode::Trial { unsure: true },
+    };
+    let planned = tokio::time::timeout(
+        EVALUATION,
+        tokio::task::spawn_blocking(move || {
+            evaluate::with_deadline(deadline, || {
+                let planned = plan(&definition, cursor, pending, base, &facts, unknown);
+                if matches!(planned, Plan::Done)
+                    && let Some(chat) = facts.working.take()
+                {
+                    return Plan::Overlap(chat);
+                }
+                planned
+            })
+        }),
+    )
+    .await;
+    match planned {
+        Err(_) => Ok(Plan::Fail(
+            "Evaluating this step took more than 10 seconds.".into(),
+        )),
+        Ok(planned) => planned.map_err(Error::internal),
+    }
+}
+
 pub(super) async fn step(s: &Arc<Service>, id: &str) -> Result<Step> {
     let resumed = Instant::now();
     let Some(Loaded {
@@ -547,70 +674,32 @@ pub(super) async fn step(s: &Arc<Service>, id: &str) -> Result<Step> {
         return Ok(Step::Done);
     }
 
-    let planned = if let Some(handler) = &version.definition.handler {
-        let plan = handler::plan(s, &version.definition, handler, &triggering, values).await;
-        Ok(Ok(plan.unwrap_or_else(|error| Plan::Fail(error.message))))
-    } else {
-        let base = base(&triggering.event, values, triggering.created_at);
-        let (definition, cursor, pending) = (
-            version.definition.clone(),
-            triggering.cursor.clone(),
-            triggering.pending.clone(),
-        );
-        let deadline = std::time::Instant::now() + EVALUATION;
-        let facts = EngineFacts {
-            working: std::cell::Cell::default(),
-            store: s.store.clone(),
-            runtime: tokio::runtime::Handle::current(),
-            rule: row.id.clone(),
-            creator: row.creator_account_id.clone(),
-            triggering: triggering.id.clone(),
-        };
-        tokio::time::timeout(
-            EVALUATION,
-            tokio::task::spawn_blocking(move || {
-                evaluate::with_deadline(deadline, || {
-                    let planned = plan(&definition, cursor, pending, base, &facts);
-                    if matches!(planned, Plan::Done)
-                        && let Some(chat) = facts.working.take()
-                    {
-                        return Plan::Overlap(chat);
-                    }
-                    planned
-                })
-            }),
-        )
-        .await
-    };
+    let planned = plan_next(
+        s,
+        &version.definition,
+        &triggering,
+        &row.creator_account_id,
+        values,
+        Mode::Live,
+    )
+    .await?;
     let (node, input, cursor) = match planned {
-        Err(_) => {
-            let error = "Evaluating this step took more than 10 seconds.";
-            finish(
-                s,
-                triggering,
-                HookRuleTriggeringStatus::Failed,
-                Some(error.into()),
-            )
-            .await?;
-            return Ok(Step::Done);
-        }
-        Ok(Err(error)) => return Err(Error::internal(error)),
-        Ok(Ok(Plan::Overlap(chat))) => {
+        Plan::Overlap(chat) => {
             if triggering.actions == 0 {
                 triggering.cursor.overlap = Some(chat);
             }
             finish(s, triggering, HookRuleTriggeringStatus::Completed, None).await?;
             return Ok(Step::Done);
         }
-        Ok(Ok(Plan::Done)) => {
+        Plan::Done => {
             finish(s, triggering, HookRuleTriggeringStatus::Completed, None).await?;
             return Ok(Step::Done);
         }
-        Ok(Ok(Plan::Fail(error))) => {
+        Plan::Fail(error) => {
             finish(s, triggering, HookRuleTriggeringStatus::Failed, Some(error)).await?;
             return Ok(Step::Done);
         }
-        Ok(Ok(Plan::Act(acting))) => {
+        Plan::Act(acting) => {
             let Acting {
                 node,
                 input,
@@ -718,7 +807,7 @@ pub(super) async fn step(s: &Arc<Service>, id: &str) -> Result<Step> {
             let go = s
                 .store
                 .transaction(move |db| {
-                    if db.hook_triggering(&triggering.id)?.is_none() || guard(db, &triggering)? {
+                    if guard(db, &triggering)? {
                         return Ok(None);
                     }
                     if prepared.tool_calls > validation::MAX_TOOL_CALLS {
@@ -827,14 +916,8 @@ pub(super) async fn step(s: &Arc<Service>, id: &str) -> Result<Step> {
                             return Ok(Step::Done);
                         }
                     }
-                    let completed = StepRecord {
-                        status: HookRuleStepStatus::Completed,
-                        input: None,
-                        result: kept,
-                        error: None,
-                    };
+                    let completed = StepRecord::completed(None, kept);
                     db.record_step(&prepared.id, position, &node, attempts, completed)?;
-                    prepared.cursor.steps.insert(node.id().to_owned(), result?);
                     prepared.pending = None;
                     db.save_hook_triggering(
                         &prepared,
@@ -847,15 +930,14 @@ pub(super) async fn step(s: &Arc<Service>, id: &str) -> Result<Step> {
                 .await
         }
         RuleAction::StoreValue { name, .. } => {
-            if serde_json::to_vec(&input).map_or(true, |bytes| bytes.len() > 65_536) {
-                let error = format!("{}: a remembered value has at most 64 KiB.", node.id());
+            if let Err(error) = rememberable(&node, &input) {
                 finish(s, triggering, HookRuleTriggeringStatus::Failed, Some(error)).await?;
                 return Ok(Step::Done);
             }
             let name = name.clone();
             s.store
                 .transaction(move |db| {
-                    if db.hook_triggering(&triggering.id)?.is_none() || guard(db, &triggering)? {
+                    if guard(db, &triggering)? {
                         return Ok(Step::Done);
                     }
                     // An older builder version may still be running after conversion.
@@ -875,7 +957,7 @@ pub(super) async fn step(s: &Arc<Service>, id: &str) -> Result<Step> {
                         params![row.id, name], |row| row.get(0),
                     )?;
                     if state_bytes as usize + input.to_string().len() > MAX_RULE_VALUES_BYTES {
-                        return refuse(db, &triggering, "This rule's remembered values exceed 1 MiB.");
+                        return refuse(db, &triggering, TOO_MANY_VALUES);
                     }
                     let mut stored = triggering.clone();
                     stored.cursor = cursor;
@@ -889,31 +971,24 @@ pub(super) async fn step(s: &Arc<Service>, id: &str) -> Result<Step> {
                          ON CONFLICT(rule_id,name) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
                     )?
                     .execute(params![row.id, name, input.to_string(), now()])?;
-                    let completed = StepRecord {
-                        status: HookRuleStepStatus::Completed,
-                        input: Some(&input),
-                        result: Some(&input),
-                        error: None,
-                    };
+                    let completed = StepRecord::completed(Some(&input), Some(&input));
                     db.record_step(&stored.id, position, &node, 1, completed)?;
-                    stored.cursor.steps.insert(node.id().to_owned(), input.clone());
                     db.save_hook_triggering(&stored, HookRuleTriggeringStatus::Running, None, None)?;
                     Ok(Step::Continue)
                 })
                 .await
         }
         RuleAction::Wait { .. } => {
-            let seconds = input.as_f64().filter(|seconds| {
-                (1.0..=f64::from(validation::MAX_WAIT_SECONDS)).contains(seconds)
-            });
-            let Some(seconds) = seconds else {
-                let error = format!("{}: wait from 1 second to 7 days.", node.id());
-                finish(s, triggering, HookRuleTriggeringStatus::Failed, Some(error)).await?;
-                return Ok(Step::Done);
+            let seconds = match wait_seconds(&node, &input) {
+                Ok(seconds) => seconds,
+                Err(error) => {
+                    finish(s, triggering, HookRuleTriggeringStatus::Failed, Some(error)).await?;
+                    return Ok(Step::Done);
+                }
             };
             s.store
                 .transaction(move |db| {
-                    if db.hook_triggering(&triggering.id)?.is_none() || guard(db, &triggering)? {
+                    if guard(db, &triggering)? {
                         return Ok(Step::Done);
                     }
                     let waiting = waiting_count(db, &row.id, &triggering.id)?;
@@ -935,14 +1010,8 @@ pub(super) async fn step(s: &Arc<Service>, id: &str) -> Result<Step> {
                     conversations::record_authors(db, &waiting)?;
                     let resumes = now() + (seconds * 1000.0) as i64;
                     let result = json!({ "resumesAt": resumes });
-                    let completed = StepRecord {
-                        status: HookRuleStepStatus::Completed,
-                        input: None,
-                        result: Some(&result),
-                        error: None,
-                    };
+                    let completed = StepRecord::completed(None, Some(&result));
                     db.record_step(&waiting.id, position, &node, 1, completed)?;
-                    waiting.cursor.steps.insert(node.id().to_owned(), result);
                     waiting.verify = true;
                     db.save_hook_triggering(
                         &waiting,
@@ -955,6 +1024,41 @@ pub(super) async fn step(s: &Arc<Service>, id: &str) -> Result<Step> {
                 .await
         }
     }
+}
+
+pub(super) fn wait_seconds(node: &RuleNode, input: &Json) -> std::result::Result<f64, String> {
+    input
+        .as_f64()
+        .filter(|seconds| (1.0..=f64::from(validation::MAX_WAIT_SECONDS)).contains(seconds))
+        .ok_or_else(|| format!("{}: wait from 1 second to 7 days.", node.id()))
+}
+
+const TOO_MANY_VALUES: &str = "This rule's remembered values exceed 1 MiB.";
+
+/// Why a rule could not remember these values together.
+pub(super) fn values_problem(
+    values: &Map<String, Json>,
+    handler: bool,
+) -> Result<std::result::Result<(), String>> {
+    if handler && let Some(problem) = snapshot_problem(values)? {
+        return Ok(Err(problem.message));
+    }
+    let bytes: usize = values.values().map(|value| value.to_string().len()).sum();
+    Ok(if bytes > MAX_RULE_VALUES_BYTES {
+        Err(TOO_MANY_VALUES.into())
+    } else {
+        Ok(())
+    })
+}
+
+pub(super) fn rememberable(node: &RuleNode, input: &Json) -> std::result::Result<(), String> {
+    if serde_json::to_vec(input).map_or(true, |bytes| bytes.len() > 65_536) {
+        return Err(format!(
+            "{}: a remembered value has at most 64 KiB.",
+            node.id()
+        ));
+    }
+    Ok(())
 }
 
 /// A conversation action and the triggering it belongs to.
@@ -1045,7 +1149,7 @@ pub(super) async fn act(s: &Arc<Service>, acting: Act) -> Result<Step> {
     let (step, result) = s
         .store
         .transaction(move |db| {
-            if db.hook_triggering(&triggering.id)?.is_none() || guard(db, &triggering)? {
+            if guard(db, &triggering)? {
                 return Ok((Step::Done, None));
             }
             // Input can arrive for the earlier conversation during preparation.
@@ -1071,14 +1175,8 @@ pub(super) async fn act(s: &Arc<Service>, acting: Act) -> Result<Step> {
                 acting.actions += 1;
                 acting.cursor.skipped += 1;
                 let result = json!({ "started": false, "skipped": true });
-                let skipped = StepRecord {
-                    status: HookRuleStepStatus::Completed,
-                    input: Some(&input),
-                    result: Some(&result),
-                    error: None,
-                };
+                let skipped = StepRecord::completed(Some(&input), Some(&result));
                 db.record_step(&acting.id, position, &node, 1, skipped)?;
-                acting.cursor.steps.insert(node.id().to_owned(), result);
                 db.save_hook_triggering(&acting, HookRuleTriggeringStatus::Running, None, None)?;
                 return Ok((Step::Continue, None));
             }
@@ -1119,17 +1217,8 @@ pub(super) async fn act(s: &Arc<Service>, acting: Act) -> Result<Step> {
                     if meters {
                         conversations::record_conversation(db, &acting, position)?;
                     }
-                    let completed = StepRecord {
-                        status: HookRuleStepStatus::Completed,
-                        input: Some(&input),
-                        result: Some(&result),
-                        error: None,
-                    };
+                    let completed = StepRecord::completed(Some(&input), Some(&result));
                     db.record_step(&acting.id, position, &node, 1, completed)?;
-                    acting
-                        .cursor
-                        .steps
-                        .insert(node.id().to_owned(), result.clone());
                     db.save_hook_triggering(
                         &acting,
                         HookRuleTriggeringStatus::Running,
@@ -1186,15 +1275,6 @@ pub(super) fn details_visible(
     definition: &cairn_contracts::HookRuleDefinition,
     viewer: &super::super::Viewer,
 ) -> Result<bool> {
-    details_visible_for_agent(db, row, &definition.execution_agent_id.to_string(), viewer)
-}
-
-fn details_visible_for_agent(
-    db: &Db<'_>,
-    row: &RuleRow,
-    agent: &str,
-    viewer: &super::super::Viewer,
-) -> Result<bool> {
     let Some(account) = &viewer.account else {
         return Ok(true);
     };
@@ -1205,7 +1285,7 @@ fn details_visible_for_agent(
         account: account.clone(),
         owner: false,
     }
-    .uses_agent(db, agent)
+    .uses_agent(db, &definition.execution_agent_id.to_string())
 }
 
 /// Every member can read an active conversation (ADR-0075). The link is a
@@ -1289,7 +1369,7 @@ fn summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<Summary> {
 }
 
 // A bad stored field affects just its record. Propagate query and storage failures.
-fn unreadable_field(error: &rusqlite::Error) -> bool {
+pub(super) fn unreadable_field(error: &rusqlite::Error) -> bool {
     matches!(
         error,
         rusqlite::Error::FromSqlConversionFailure(..)
@@ -1446,19 +1526,19 @@ pub(crate) fn list(
         triggerings.push(entry);
     }
 
-    let without_effect: i64 =
+    let (without_effect, not_admitted): (i64, u32) =
         db.0.prepare_cached(
-            "SELECT coalesce(sum(count),0) FROM hook_rule_quiet_hours WHERE rule_id=? AND hour>=?",
+            "SELECT coalesce(sum(count),0),coalesce(sum(not_admitted),0) \
+             FROM hook_rule_quiet_hours WHERE rule_id=? AND hour>=?",
         )?
-        .query_row(params![rule, now() / 3_600_000 - 23], |row| row.get(0))?;
+        .query_row(params![rule, now() / 3_600_000 - 23], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
     Ok(cairn_contracts::ListHookRuleTriggeringsOutput {
         triggerings,
         without_effect: u32::try_from(without_effect).unwrap_or(u32::MAX),
         next_cursor,
-        not_admitted: Some(db.0.query_row(
-            "SELECT coalesce(sum(not_admitted),0) FROM hook_rule_quiet_hours WHERE rule_id=? AND hour>=?",
-            params![rule, now()/3_600_000 - 23], |row| row.get::<_, u32>(0),
-        )?),
+        not_admitted: Some(not_admitted),
     })
 }
 
@@ -1522,6 +1602,7 @@ pub(crate) fn runs(db: &Db<'_>, rule: &RuleRow, from: i64, to: i64) -> Result<Ru
 
     // Finished triggerings older than the newest ones kept are pruned. An older one that still
     // works or waits stays, so the oldest entry of all says nothing about them.
+    // The cutoff millisecond is inclusive because pruning breaks ties by ID.
     let (kept, oldest): (i64, Option<i64>) =
         db.0.prepare_cached(
             "SELECT count(*),min(created_at) FROM (SELECT created_at FROM hook_rule_triggerings \
@@ -1534,7 +1615,7 @@ pub(crate) fn runs(db: &Db<'_>, rule: &RuleRow, from: i64, to: i64) -> Result<Ru
     Ok(RunHistory {
         runs,
         latest,
-        truncated: kept >= super::KEPT && from < to && oldest.is_some_and(|oldest| oldest > from),
+        truncated: kept >= super::KEPT && from < to && oldest.is_some_and(|oldest| oldest >= from),
     })
 }
 

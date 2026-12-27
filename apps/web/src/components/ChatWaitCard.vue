@@ -59,7 +59,6 @@ const finished = computed(() => state.value.finished)
 const cancelled = computed(() => state.value.cancelled)
 const paused = computed(() => state.value.paused)
 const pausable = computed(() => state.value.pausable)
-// Pending: the conversation still waits for this wakeup, with its deadline ahead.
 const pending = computed(() => state.value.pending)
 watch(pending, (value) => {
   clearInterval(clock)
@@ -76,7 +75,6 @@ const target = computed(() => polled.value ? waitTarget(polled.value, now.value)
 const icons: Record<string, IconName> = {
   timer: Hourglass,
   condition: Workflow,
-  run: Bot,
   task: Bot,
   group: Layers,
 }
@@ -291,7 +289,7 @@ const checked = computed(() => {
   const next = polled.value?.nextCheckAt
   // Cairn checks a plugin condition only once the turn has ended, and until the deadline.
   // A group times each of its conditions in its own list.
-  if (!pending.value || !props.live?.settled || waitDue(polled.value!, now.value) || !polled.value?.condition || ['run_finished', 'group', 'job_finished'].includes(polled.value.condition.type))
+  if (!pending.value || !props.live?.settled || waitDue(polled.value!, now.value) || polled.value?.condition?.type !== 'plugin')
     return ''
   if (polled.value.lastError)
     return ''

@@ -173,11 +173,10 @@ pub(crate) fn provenance(db: &Db<'_>, source: &Origin) -> Result<Value> {
             }))
         }
         Origin::Plugin(origin) => {
-            let value = crate::error::required(
+            let connection = crate::error::required(
                 db.plugin_instance(&origin.connection)?,
                 "Plugin connection no longer exists.",
             )?;
-            let connection = value;
             crate::plugins::connections::authorize(db, &connection)?;
             if connection.revision != origin.revision
                 || !crate::plugins::connections::external_id(&origin.author)
@@ -313,14 +312,13 @@ fn plugin_grants_allow(
         return Ok(false);
     };
     for grant in grants {
-        let Some(value) = db.plugin_instance(text(grant, "connectionId"))? else {
+        let Some(connection) = db.plugin_instance(text(grant, "connectionId"))? else {
             return Ok(false);
         };
-        let connection = value;
-        let owner = connection
-            .native_authority
-            .as_ref()
-            .map_or("", |grant| grant.plugin_owner_account_id.as_str());
+        let Some(authority) = connection.native_authority.as_ref() else {
+            return Ok(false);
+        };
+        let owner = authority.plugin_owner_account_id.as_str();
         if crate::plugins::connections::authorize(db, &connection).is_err()
             || !crate::plugins::connections::external_id(text(grant, "authorId"))
             || connection.revision != grant["revision"]
@@ -329,16 +327,11 @@ fn plugin_grants_allow(
             || !proof.current_account(owner)
             || proof.0["accounts"][owner]["accessId"]
                 != serde_json::to_value(&connection.owner_access_id)?
-            || connection
-                .native_authority
-                .as_ref()
-                .is_none_or(|grant| grant.native_provenance_unknown)
-            || connection.native_authority.as_ref().is_none_or(|grant| {
-                !grant
-                    .native_authority_nodes
-                    .iter()
-                    .any(|id| id == text(node, "id"))
-            })
+            || authority.native_provenance_unknown
+            || !authority
+                .native_authority_nodes
+                .iter()
+                .any(|id| id == text(node, "id"))
         {
             return Ok(false);
         }
@@ -536,7 +529,6 @@ pub(crate) fn chat_grant(db: &Db<'_>, chat: &Value, source: &Origin) -> Result<V
         .unwrap_or_default();
     let run = db.run(text(chat, "id"))?.unwrap_or_default();
     if !supports(&agent, text(&policy(&run["snapshot"]["agent"]), "backend"))
-        && policy(&agent)["backend"] != "auto"
         && run["chatId"].is_string()
     {
         return Err(Error::conflict(
@@ -892,14 +884,16 @@ pub async fn authorize_request(s: &Service, input: &crate::http::Input) -> Resul
     if reduces_execution {
         return Ok(());
     }
-    let agent = match parts.as_slice() {
-        ["chats", id, ..] => chat_agent(s, id).await?,
+    let (agent, target, chat_target) = match parts.as_slice() {
+        ["chats", id, ..] => (chat_agent(s, id).await?, *id, true),
         ["nodes", "placement", id, ..] => {
             let run = s.store.run(id).await?;
             if !native(&run["snapshot"]["agent"]) {
                 return Ok(());
             }
-            for_environment(s.agent_snapshot(crate::nodes::run_agent(&run)).await?, &run)
+            let agent =
+                for_environment(s.agent_snapshot(crate::nodes::run_agent(&run)).await?, &run);
+            (agent, *id, false)
         }
         _ => return Ok(()),
     };
@@ -912,11 +906,7 @@ pub async fn authorize_request(s: &Service, input: &crate::http::Input) -> Resul
         .as_ref()
         .filter(|identity| identity.mcp_scopes.is_none())
         .map(|identity| identity.account_id.clone());
-    let (target, chat_target) = match parts.as_slice() {
-        ["chats", id, ..] => ((*id).to_owned(), true),
-        ["nodes", "placement", id, ..] => ((*id).to_owned(), false),
-        _ => return Ok(()),
-    };
+    let target = target.to_owned();
     s.store
         .read(move |db| {
             let origin = caller.map_or(Origin::Unknown, Origin::Human);

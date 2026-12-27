@@ -1,24 +1,53 @@
 import type { Page } from '@playwright/test'
+import type { Workspace } from './fixtures'
 import { randomUUID } from 'node:crypto'
 import { sendMessageAndWaitForSuccess } from './chat-turn-setup'
 import {
-  signIn as authenticateWorkspace,
   expect,
+  signIn,
   test,
   useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
 import { filList, showWholeFil } from './navigation'
 
+async function openSyntheticReply(page: Page, workspace: Workspace, title: string, itemId: string, text: string) {
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  workspace.service.chatRun(chat.id, title)
+  workspace.service.store.event(chat.id, 'item.completed', text, { item: { id: itemId, type: 'agent_message', text } })
+  await signIn(page, `/chats/${chat.slug}`)
+
+  const scroller = page.getByRole('region', { name: 'Activity output' })
+  const latest = page.getByRole('button', { name: 'Latest messages', exact: true })
+  const gap = () => scroller.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop)
+  return { scroller, latest, gap }
+}
+
 async function expectSavedStream(page: Page, stream: string, savedAfter = 0) {
-  await expect.poll(() => page.evaluate(({ stream, savedAfter }) => new Promise<boolean>((resolve) => {
+  await expect.poll(() => page.evaluate(({ stream, savedAfter }) => new Promise<boolean>((resolve, reject) => {
     const open = indexedDB.open('cairn-history-v5')
+    open.onupgradeneeded = () => {
+      // Only the app should create the database and its entries store.
+      open.transaction!.abort()
+      resolve(false)
+    }
+
+    open.onerror = () => reject(open.error)
     open.onsuccess = () => {
       const db = open.result
-      const tx = db.transaction('entries')
-      const request = tx.objectStore('entries').getAll()
-      request.onsuccess = () => resolve(request.result.some(entry => entry.key.endsWith(stream) && entry.savedAt >= savedAfter))
-      tx.oncomplete = () => db.close()
+      try {
+        const tx = db.transaction('entries')
+        const request = tx.objectStore('entries').getAll()
+        tx.onabort = () => reject(tx.error)
+        request.onerror = () => reject(request.error)
+        tx.oncomplete = () => resolve(request.result.some(entry => entry.key.endsWith(stream) && entry.savedAt >= savedAfter))
+      }
+      catch (error) {
+        reject(error)
+      }
+      finally {
+        db.close()
+      }
     }
   }), { stream, savedAfter })).toBe(true)
 }
@@ -31,10 +60,8 @@ for (const change of ['start', 'stop'] as const) {
     const first = await workspace.api('/api/chats', 'POST', {})
     const second = await workspace.api('/api/chats', 'POST', {})
     try {
-      for (const [chat, text] of [[first, 'Saved navigation conversation'], [second, 'Current navigation conversation']] as const) {
-        await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text })
-        await expect.poll(() => workspace.service.chats.detail(chat.id).execution?.status).toBe('succeeded')
-      }
+      for (const [chat, text] of [[first, 'Saved navigation conversation'], [second, 'Current navigation conversation']] as const)
+        await sendMessageAndWaitForSuccess(workspace, chat.id, text)
 
       if (change === 'stop') {
         await workspace.api(`/api/chats/${second.id}/messages`, 'POST', { id: randomUUID(), text: 'Keep working. fixture:chat-hang' })
@@ -44,8 +71,7 @@ for (const change of ['start', 'stop'] as const) {
       const firstDetail = await workspace.api(`/api/chats/${first.id}`)
       const secondDetail = await workspace.api(`/api/chats/${second.id}`)
       await page.setViewportSize({ width: 1440, height: 900 })
-      await page.goto(workspacePath(`/chats/${firstDetail.slug}`))
-      await authenticateWorkspace(page)
+      await signIn(page, `/chats/${firstDetail.slug}`)
       await showWholeFil(page)
       await expect(page.locator('.activity-message').getByText('Saved navigation conversation', { exact: true }).first()).toBeVisible()
       await expectSavedStream(page, `/chats/${firstDetail.slug}/stream`)
@@ -60,8 +86,7 @@ for (const change of ['start', 'stop'] as const) {
         await workspace.api(`/api/chats/${second.id}/messages`, 'POST', { id: randomUUID(), text: 'Keep working. fixture:chat-hang' })
       else
         await workspace.api(`/api/chats/${second.id}/stop`, 'POST')
-      const currentSection = filList(page)
-      await expect(currentSection.locator(`[data-fil-key="chat:${second.id}"]`)).toBeVisible()
+      await expect(secondRow).toBeVisible()
       await expect(secondRow).toHaveCount(1)
       await expect(secondRow).toHaveAttribute('data-fil-kind', change === 'start' ? 'running' : 'paused')
       const order = await fil.locator('[data-fil-key]').evaluateAll(rows => rows.map(row => row.getAttribute('data-fil-key')))
@@ -72,7 +97,7 @@ for (const change of ['start', 'stop'] as const) {
       await page.route(`**/api/chats/${firstDetail.slug}`, route => route.abort())
       await fil.locator(`[data-fil-key="chat:${first.id}"]`).click()
       await expect(page.locator('.activity-message').getByText('Saved navigation conversation', { exact: true }).first()).toBeVisible()
-      await expect(currentSection.locator(`[data-fil-key="chat:${second.id}"]`)).toBeVisible()
+      await expect(secondRow).toBeVisible()
       await expect(secondRow).toHaveAttribute('data-fil-kind', change === 'start' ? 'running' : 'paused')
       await expect(secondRow).toHaveCount(1)
       expect(await fil.locator('[data-fil-key]').evaluateAll(rows => rows.map(row => row.getAttribute('data-fil-key')))).toEqual(order)
@@ -82,7 +107,7 @@ for (const change of ['start', 'stop'] as const) {
       await useRelayForHttpMocks(page)
       await page.reload()
       await showWholeFil(page)
-      await expect(currentSection.locator(`[data-fil-key="chat:${second.id}"]`)).toBeVisible()
+      await expect(secondRow).toBeVisible()
     }
     finally {
       for (const chat of [first, second])
@@ -96,15 +121,13 @@ for (const view of ['conversation', 'fil'] as const) {
     await useRelayForHttpMocks(page)
     const chat = await workspace.api('/api/chats', 'POST', {})
     try {
-      await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Saved offline navigation conversation' })
-      await expect.poll(() => workspace.service.chats.detail(chat.id).execution?.status).toBe('succeeded')
+      await sendMessageAndWaitForSuccess(workspace, chat.id, 'Saved offline navigation conversation')
       const detail = await workspace.api(`/api/chats/${chat.id}`)
       const path = view === 'conversation' ? `/chats/${detail.slug}` : '/'
       // The Fil saves only its list; a conversation saves its own history.
       const stream = view === 'conversation' ? `/chats/${detail.slug}/stream` : ':list'
       await page.setViewportSize({ width: 1440, height: 900 })
-      await page.goto(workspacePath(path))
-      await authenticateWorkspace(page)
+      await signIn(page, path)
       await showWholeFil(page)
       const row = page.locator(`.fil [data-fil-key="chat:${chat.id}"]`)
       await expect(row).toBeVisible()
@@ -140,15 +163,12 @@ for (const view of ['conversation', 'fil'] as const) {
 test('returning from the Fil restores a saved conversation before its stream responds', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   const chat = await workspace.api('/api/chats', 'POST', {})
-  let release!: () => void
-  const pending = new Promise<void>(resolve => release = resolve)
+  const { promise: pending, resolve: release } = Promise.withResolvers<void>()
   try {
-    await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Saved across the Fil' })
-    await expect.poll(() => workspace.service.chats.detail(chat.id).execution?.status).toBe('succeeded')
+    await sendMessageAndWaitForSuccess(workspace, chat.id, 'Saved across the Fil')
     const detail = await workspace.api(`/api/chats/${chat.id}`)
     await page.setViewportSize({ width: 1440, height: 900 })
-    await page.goto(workspacePath(`/chats/${detail.slug}`))
-    await authenticateWorkspace(page)
+    await signIn(page, `/chats/${detail.slug}`)
     await showWholeFil(page)
     const message = page.locator('.activity-message').getByText('Saved across the Fil', { exact: true }).first()
     await expect(message).toBeVisible()
@@ -176,8 +196,7 @@ test('the Fil keeps receiving conversations after a missing deep link fails', as
   const missing = randomUUID()
   const failed = page.waitForResponse(response => response.url().endsWith(`/api/chats/${missing}`) && response.status() === 404)
   await page.setViewportSize({ width: 1440, height: 900 })
-  await page.goto(workspacePath(`/chats/${missing}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${missing}`)
   await failed
 
   const chat = await workspace.api('/api/chats', 'POST', {})
@@ -229,8 +248,7 @@ test('switching conversations never shows the previous one and reopens saved one
   workspace.service.store.put('chats', { ...workspace.service.chats.detail(second.id), title: 'Beta conversation' })
   await page.setViewportSize({ width: 1440, height: 900 })
   // Opened by identifier: the copy is saved where the Fil's slug link finds it.
-  await page.goto(workspacePath(`/chats/${first.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${first.id}`)
   await showWholeFil(page)
   await expect(page.locator('.activity-message').getByText('First conversation message', { exact: true }).first()).toBeVisible({ timeout: 30000 })
   const fil = filList(page)
@@ -265,15 +283,9 @@ test('switching conversations never shows the previous one and reopens saved one
 
 test('inline table headings stay below the floating conversation controls', async ({ page, workspace }) => {
   await page.setViewportSize({ width: 390, height: 740 })
-  const chat = await workspace.api('/api/chats', 'POST', {})
-  workspace.service.chatRun(chat.id, 'Train timetable')
   const rows = Array.from({ length: 48 }, (_, index) => `| T${index} | 10:00 |`)
   const text = ['| Train | Departure |', '| --- | --- |', ...rows].join('\n')
-  workspace.service.store.event(chat.id, 'item.completed', text, { item: { id: 'trains', type: 'agent_message', text } })
-  await page.goto(workspacePath(`/chats/${chat.slug}`))
-  await authenticateWorkspace(page)
-
-  const feed = page.getByRole('region', { name: 'Activity output' })
+  const { scroller: feed } = await openSyntheticReply(page, workspace, 'Train timetable', 'trains', text)
   const corner = feed.getByRole('columnheader', { name: 'Train' })
   await expect(corner).toBeVisible()
   await feed.evaluate(el => el.scrollTop = 320)
@@ -290,13 +302,9 @@ test('an edge swipe over a wide table only opens the drawer', async ({
 }) => {
   test.skip(browserName !== 'chromium', 'Native touch input requires Chromium CDP')
   await page.setViewportSize({ width: 390, height: 740 })
-  const chat = await workspace.api('/api/chats', 'POST', {})
-  workspace.service.chatRun(chat.id, 'Train timetable')
   const rows = Array.from({ length: 48 }, (_, index) => `| T${index} | 10:00 | 12:00 | Paris | 36 | 21 € |`)
   const text = ['| Train | Departure | Arrival | Via | Seats | Price |', '|---|---|---|---|---|---|', ...rows].join('\n')
-  workspace.service.store.event(chat.id, 'item.completed', text, { item: { id: 'trains', type: 'agent_message', text } })
-  await page.goto(workspacePath(`/chats/${chat.slug}`))
-  await authenticateWorkspace(page)
+  await openSyntheticReply(page, workspace, 'Train timetable', 'trains', text)
   const table = page.locator('.markdown-table')
   await expect(table).toBeVisible()
   const input = await context.newCDPSession(page)
@@ -334,8 +342,7 @@ test('a slow conversation opens on a loader, then returns to the previous readin
   }
 
   await page.clock.install()
-  await page.goto(workspacePath(`/chats/${first.slug}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${first.slug}`)
   await showWholeFil(page)
   const previous = page.locator('.activity-message').getByText('Keep this conversation saved', { exact: true }).first()
   await expect(previous).toBeAttached()
@@ -357,8 +364,7 @@ test('a slow conversation opens on a loader, then returns to the previous readin
   const paragraphTop = () => paragraph.evaluate(element => element.getBoundingClientRect().top)
   const savedTop = await paragraphTop()
 
-  let release!: () => void
-  const gate = new Promise<void>(resolve => release = resolve)
+  const { promise: gate, resolve: release } = Promise.withResolvers<void>()
   await page.route(`**/api/chats/${second.slug}**`, async (route) => {
     await gate
     await route.continue()
@@ -455,8 +461,7 @@ for (const movement of ['already at the end', 'scrolling back down', 'scrolling 
         item: { id: 'stream', type: 'agent_message', text },
       })
       stream(['## Results', '', '```text', '+-----+-----+\n'.repeat(40), '```', '', ''].join('\n'))
-      await page.goto(workspacePath(`/chats/${chat.slug}`))
-      await authenticateWorkspace(page)
+      await signIn(page, `/chats/${chat.slug}`)
       const scroller = page.getByRole('region', { name: 'Activity output' })
       const latest = page.getByRole('button', { name: 'Latest messages', exact: true })
       const gap = () => scroller.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop)
@@ -696,15 +701,8 @@ for (const movement of ['already at the end', 'scrolling back down', 'scrolling 
 }
 
 test('a rewrite of the whole Markdown answer keeps a pause and honors a return', async ({ page, workspace }) => {
-  const chat = await workspace.api('/api/chats', 'POST', {})
-  workspace.service.chatRun(chat.id, 'Revised reply')
   const text = ['```text', 'First line\n'.repeat(30), '```', '', 'Paragraph.\n\n'.repeat(30)].join('\n')
-  workspace.service.store.event(chat.id, 'item.completed', text, { item: { id: 'rewrite', type: 'agent_message', text } })
-  await page.goto(workspacePath(`/chats/${chat.slug}`))
-  await authenticateWorkspace(page)
-  const scroller = page.getByRole('region', { name: 'Activity output' })
-  const latest = page.getByRole('button', { name: 'Latest messages', exact: true })
-  const gap = () => scroller.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop)
+  const { scroller, latest, gap } = await openSyntheticReply(page, workspace, 'Revised reply', 'rewrite', text)
   await expect(scroller.locator('.markdown pre')).toBeAttached()
   await expect.poll(gap).toBeLessThan(2)
   await scroller.evaluate(el => el.scrollTop -= 120)
@@ -736,21 +734,14 @@ test('a rewrite of the whole Markdown answer keeps a pause and honors a return',
 })
 
 test('an image loading within a long paragraph preserves the visible lines', async ({ page, workspace }) => {
-  const chat = await workspace.api('/api/chats', 'POST', {})
-  workspace.service.chatRun(chat.id, 'Image above the reader')
   const text = 'Detail line.  \n'.repeat(60)
-  workspace.service.store.event(chat.id, 'item.completed', text, { item: { id: 'media', type: 'agent_message', text } })
-  await page.goto(workspacePath(`/chats/${chat.slug}`))
-  await authenticateWorkspace(page)
-  const scroller = page.getByRole('region', { name: 'Activity output' })
-  const latest = page.getByRole('button', { name: 'Latest messages', exact: true })
+  const { scroller, latest, gap } = await openSyntheticReply(page, workspace, 'Image above the reader', 'media', text)
   const paragraph = scroller.locator('.markdown p').last()
   await paragraph.evaluate((p) => {
     const image = document.createElement('img')
     image.style.cssText = 'display:block;width:200px;height:28px'
     p.prepend(image)
   })
-  const gap = () => scroller.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop)
   await expect.poll(gap).toBeLessThan(2)
   await scroller.evaluate(el => el.scrollTop -= 120)
   await expect(latest).toHaveCSS('opacity', '1')
@@ -761,14 +752,8 @@ test('an image loading within a long paragraph preserves the visible lines', asy
 })
 
 test('a failed video preview does not move a reader to the streamed tail', async ({ page, workspace }) => {
-  const chat = await workspace.api('/api/chats', 'POST', {})
-  workspace.service.chatRun(chat.id, 'Video above the reader')
   const text = `${'Earlier paragraph.\n\n'.repeat(30)}Clip\n\nDetails.\n\nFinal paragraph.`
-  workspace.service.store.event(chat.id, 'item.completed', text, { item: { id: 'preview', type: 'agent_message', text } })
-  await page.goto(workspacePath(`/chats/${chat.slug}`))
-  await authenticateWorkspace(page)
-  const scroller = page.getByRole('region', { name: 'Activity output' })
-  const latest = page.getByRole('button', { name: 'Latest messages', exact: true })
+  const { scroller, latest, gap } = await openSyntheticReply(page, workspace, 'Video above the reader', 'preview', text)
   const paragraph = scroller.getByText('Clip', { exact: true })
   await paragraph.evaluate((p) => {
     const video = document.createElement('video')
@@ -779,7 +764,6 @@ test('a failed video preview does not move a reader to the streamed tail', async
     const afterClip = feed.scrollHeight - (p.getBoundingClientRect().top - feed.getBoundingClientRect().top + feed.scrollTop)
     last.style.height = `${last.offsetHeight + feed.clientHeight + 240 - afterClip}px`
   })
-  const gap = () => scroller.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop)
   await expect.poll(gap).toBeLessThan(2)
   await scroller.evaluate(el => el.scrollTop -= 160)
   await expect(latest).toHaveCSS('opacity', '1')
@@ -799,14 +783,8 @@ for (const motion of ['partial return', 'full return', 'short step down', 'step 
   test(`a resizing preview preserves a ${motion}`, async ({ page, workspace }) => {
     const returning = motion === 'full return'
     const inside = motion === 'short step down' || motion === 'step up'
-    const chat = await workspace.api('/api/chats', 'POST', {})
-    workspace.service.chatRun(chat.id, 'Scroll past a preview')
     const text = 'Detail paragraph.\n\n'.repeat(50)
-    workspace.service.store.event(chat.id, 'item.completed', text, { item: { id: 'preview', type: 'agent_message', text } })
-    await page.goto(workspacePath(`/chats/${chat.slug}`))
-    await authenticateWorkspace(page)
-    const scroller = page.getByRole('region', { name: 'Activity output' })
-    const latest = page.getByRole('button', { name: 'Latest messages', exact: true })
+    const { scroller, latest, gap } = await openSyntheticReply(page, workspace, 'Scroll past a preview', 'preview', text)
     await expect(scroller.locator('.markdown p').last()).toBeAttached()
     await scroller.evaluate((el, { returning, inside }) => {
       const blocks = el.querySelectorAll<HTMLParagraphElement>('.markdown p')
@@ -822,7 +800,6 @@ for (const motion of ['partial return', 'full return', 'short step down', 'step 
       const distance = inside ? 455 : 210
       last.style.height = `${last.offsetHeight + el.clientHeight + distance - afterImage}px`
     }, { returning, inside })
-    const gap = () => scroller.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop)
     await expect.poll(gap).toBeLessThan(2)
     await scroller.evaluate(el => el.scrollTop -= 250)
     await expect(latest).toHaveCSS('opacity', '1')
@@ -875,14 +852,8 @@ for (const motion of [
   'to the end before failure',
 ] as const) {
   test(`a composer resize with a changing preview (${motion})`, async ({ page, workspace }) => {
-    const chat = await workspace.api('/api/chats', 'POST', {})
-    workspace.service.chatRun(chat.id, 'Video and composer')
     const text = 'Detail paragraph.\n\n'.repeat(40)
-    workspace.service.store.event(chat.id, 'item.completed', text, { item: { id: 'media', type: 'agent_message', text } })
-    await page.goto(workspacePath(`/chats/${chat.slug}`))
-    await authenticateWorkspace(page)
-    const scroller = page.getByRole('region', { name: 'Activity output' })
-    const latest = page.getByRole('button', { name: 'Latest messages', exact: true })
+    const { scroller, latest, gap } = await openSyntheticReply(page, workspace, 'Video and composer', 'media', text)
     const clearing = motion === 'paused as the queue clears' || motion === 'up as the queue clears'
     if (clearing)
       await scroller.evaluate(el => el.style.maxHeight = '350px')
@@ -891,7 +862,6 @@ for (const motion of [
       video.style.cssText = 'display:block;width:200px;height:150px'
       p.prepend(video)
     })
-    const gap = () => scroller.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop)
     await expect.poll(gap).toBeLessThan(2)
     await scroller.evaluate(el => el.scrollTop -= 120)
     await expect(latest).toHaveCSS('opacity', '1')
@@ -1026,17 +996,10 @@ for (const motion of [
 }
 
 test('a width change keeps a reader paused even if text above reflows', async ({ page, workspace }) => {
-  const chat = await workspace.api('/api/chats', 'POST', {})
-  workspace.service.chatRun(chat.id, 'Responsive reply')
   const text = 'Review the complete layout and include desktop and phone examples.\n\n'.repeat(7) + 'More details.\n\n'.repeat(24)
-  workspace.service.store.event(chat.id, 'item.completed', text, { item: { id: 'responsive', type: 'agent_message', text } })
   await page.setViewportSize({ width: 1500, height: 720 })
-  await page.goto(workspacePath(`/chats/${chat.slug}`))
-  await authenticateWorkspace(page)
-  const scroller = page.getByRole('region', { name: 'Activity output' })
-  const latest = page.getByRole('button', { name: 'Latest messages', exact: true })
+  const { scroller, latest, gap } = await openSyntheticReply(page, workspace, 'Responsive reply', 'responsive', text)
   await expect(scroller.locator('.markdown p').last()).toBeAttached()
-  const gap = () => scroller.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop)
   await expect.poll(gap).toBeLessThan(2)
   await scroller.evaluate(el => el.scrollTop -= 120)
   await expect(latest).toHaveCSS('opacity', '1')
@@ -1047,7 +1010,6 @@ test('a width change keeps a reader paused even if text above reflows', async ({
 
   await latest.click()
   await expect(latest).toHaveCount(0)
-  await page.setViewportSize({ width: 1500, height: 720 })
   await scroller.evaluate((el) => {
     el.style.width = '500px'
     const last = el.querySelector<HTMLParagraphElement>('.markdown p:last-of-type')!
@@ -1073,8 +1035,7 @@ test('a return just before an older page renders keeps following new output', as
     const text = `Pagination example ${index}.`
     return { type: 'item.completed', text, payload: { item: { id: `line-${index}`, type: 'agent_message', text } } }
   }))
-  await page.goto(workspacePath(`/chats/${chat.slug}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${chat.slug}`)
   const scroller = page.getByRole('region', { name: 'Activity output' })
   await expect(scroller.getByText('Pagination example 309.', { exact: true })).toBeAttached()
   await expect(scroller.getByText('Pagination example 0.', { exact: true })).toHaveCount(0)
@@ -1160,8 +1121,7 @@ for (const withOutcome of [false, true]) {
         }
       }
     }, withOutcome)
-    await page.goto(workspacePath(`/chats/${chat.slug}`))
-    await authenticateWorkspace(page)
+    await signIn(page, `/chats/${chat.slug}`)
     const scroller = page.getByRole('region', { name: 'Activity output' })
     const latest = page.getByRole('button', { name: 'Latest messages', exact: true })
     await expect(scroller.getByTestId('agent-plan')).toBeAttached()
@@ -1196,8 +1156,7 @@ for (const withOutcome of [false, true]) {
 
 test('a changing plan preserves a paused reader and follows through a temporary shrink', async ({ page, workspace }) => {
   const chat = await workspace.api('/api/chats', 'POST', {})
-  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Follow this plan' })
-  await expect.poll(() => workspace.service.chats.detail(chat.id).execution?.status).toBe('succeeded')
+  await sendMessageAndWaitForSuccess(workspace, chat.id, 'Follow this plan')
   const items = Array.from({ length: 60 }, (_, index) => ({ text: `Plan step ${index}`, status: 'pending' }))
   workspace.service.store.event(chat.id, 'item.updated', '', {
     item: {
@@ -1207,8 +1166,7 @@ test('a changing plan preserves a paused reader and follows through a temporary 
       items,
     },
   })
-  await page.goto(workspacePath(`/chats/${chat.slug}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${chat.slug}`)
   const scroller = page.getByRole('region', { name: 'Activity output' })
   const latest = page.getByRole('button', { name: 'Latest messages', exact: true })
   const plan = scroller.getByTestId('agent-plan')
@@ -1293,10 +1251,8 @@ test('a changing plan preserves a paused reader and follows through a temporary 
 
 test('following stays at the end when an older message shrinks as a reply arrives', async ({ page, workspace }) => {
   const chat = await workspace.api('/api/chats', 'POST', {})
-  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Follow this reply' })
-  await expect.poll(() => workspace.service.chats.detail(chat.id).execution?.status).toBe('succeeded')
-  await page.goto(workspacePath(`/chats/${chat.slug}`))
-  await authenticateWorkspace(page)
+  await sendMessageAndWaitForSuccess(workspace, chat.id, 'Follow this reply')
+  await signIn(page, `/chats/${chat.slug}`)
   const scroller = page.getByRole('region', { name: 'Activity output' })
   const messages = scroller.locator('.activity-message')
   await expect(messages.nth(1)).toBeAttached()
@@ -1347,13 +1303,10 @@ test('an outdated saved conversation shows at once and says it is updating', asy
   await useRelayForHttpMocks(page)
   const first = await workspace.api('/api/chats', 'POST', {})
   const second = await workspace.api('/api/chats', 'POST', {})
-  for (const [chat, text] of [[first, 'Outdated conversation question'], [second, 'Another conversation']] as const) {
-    await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text })
-    await expect.poll(() => workspace.service.chats.detail(chat.id).execution?.status).toBe('succeeded')
-  }
+  for (const [chat, text] of [[first, 'Outdated conversation question'], [second, 'Another conversation']] as const)
+    await sendMessageAndWaitForSuccess(workspace, chat.id, text)
 
-  await page.goto(workspacePath(`/chats/${first.slug}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${first.slug}`)
   await showWholeFil(page)
   await expect(page.locator('.activity-message').getByText('Outdated conversation question', { exact: true }).first()).toBeVisible()
   await page.locator(`[data-fil-key="chat:${second.id}"]`).click()
@@ -1367,8 +1320,7 @@ test('an outdated saved conversation shows at once and says it is updating', asy
   const row = page.locator(`[data-fil-key="chat:${first.id}"][data-unread]`)
   await expect(row).toBeAttached()
 
-  let release!: () => void
-  const gate = new Promise<void>(resolve => release = resolve)
+  const { promise: gate, resolve: release } = Promise.withResolvers<void>()
   const streams: string[] = []
   await page.route(`**/api/chats/${first.slug}/stream**`, async (route) => {
     streams.push(route.request().url())
@@ -1405,8 +1357,7 @@ test('opening a failed conversation from another conversation keeps the Fil moun
   workspace.service.store.updateRun(failed.id, { status: 'failed', error: 'Navigation fixture' })
   const chat = await workspace.api('/api/chats', 'POST', {})
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Navigation shell proof' })
-  await page.goto(workspacePath(`/chats/${chat.slug}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${chat.slug}`)
   await showWholeFil(page)
   await expect(page.locator('.activity-message').getByText('Navigation shell proof', { exact: true }).first()).toBeVisible()
   const fil = page.locator('.fil')

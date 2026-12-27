@@ -50,14 +50,7 @@ mod tests {
         assert!(!valid_pin(&pin[1..]));
         assert_eq!(
             sdp_fingerprint(&pin),
-            format!(
-                "sha-256 {}",
-                pin.as_bytes()
-                    .chunks(2)
-                    .map(|pair| std::str::from_utf8(pair).unwrap().to_ascii_uppercase())
-                    .collect::<Vec<_>>()
-                    .join(":")
-            )
+            "sha-256 03:D6:6D:D0:88:35:C1:CA:3F:12:8C:CE:AC:D1:F3:1A:C9:41:63:09:6B:20:F4:45:AE:84:28:5B:C0:83:2D:72"
         );
         assert!(crate::direct::valid_fingerprint(&sdp_fingerprint(&pin)));
     }

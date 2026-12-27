@@ -5,71 +5,28 @@ use common::TestRequest;
 use common::RelayedInstallation;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{path::PathBuf, time::Duration};
 
-#[tokio::test]
-async fn rotating_a_machine_token_closes_old_streams_and_can_retry_a_lost_response() {
-    let mut relay = RelayedInstallation::new(axum::Router::new()).await;
+async fn rotation_identity(relay: &RelayedInstallation) -> (PathBuf, Value, String) {
     let dir = relay
         .installation
         .config
         .data_dir
         .join("installation-relay");
-    let path = dir.join("identity.json");
-    let mut identity: Value =
-        serde_json::from_slice(&tokio::fs::read(&path).await.unwrap()).unwrap();
+    let identity = common::read_persisted_identity(relay).await;
     let id = identity["installationId"].as_str().unwrap().to_owned();
-    let old = identity["token"].as_str().unwrap().to_owned();
-    let token = "a".repeat(64);
-    let rotate = |credential: &str, replacement: &str| {
-        relay
-            .app
-            .client
-            .post(format!("{}/api/relay/{id}/rotate-token", relay.app.url))
-            .bearer_auth(credential)
-            .json(&json!({ "token": replacement }))
-    };
-    let mut stream = relay.get("/chats/stream").response().await;
-    stream.chunk().await.unwrap().unwrap();
-    rotate("wrong", &token)
-        .expect_status(StatusCode::UNAUTHORIZED)
-        .await;
-    rotate(&old, &token)
-        .expect_status(StatusCode::NO_CONTENT)
-        .await;
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while let Ok(Some(_)) = stream.chunk().await {}
-    })
-    .await
-    .expect("rotation must end streams on the old tunnel");
+    (dir, identity, id)
+}
+
+async fn wait_for_previous_connector(relay: &mut RelayedInstallation) {
     tokio::time::timeout(Duration::from_secs(3), &mut relay.connector)
         .await
         .unwrap()
         .unwrap()
         .unwrap();
-    rotate(&old, &"b".repeat(64))
-        .expect_status(StatusCode::UNAUTHORIZED)
-        .await;
-    assert_eq!(
-        relay
-            .app
-            .post(
-                "/api/relay/device-claim/start",
-                json!({
-                    "name": "Old proof",
-                    "protocol": cairn_protocol::PROTOCOL_VERSION,
-                    "identity": identity,
-                })
-            )
-            .await
-            .status(),
-        StatusCode::UNAUTHORIZED
-    );
+}
 
-    identity["token"] = json!(token);
-    tokio::fs::write(&path, serde_json::to_vec(&identity).unwrap())
-        .await
-        .unwrap();
+async fn reconnect(relay: &mut RelayedInstallation, dir: PathBuf) {
     relay.connector = tokio::spawn(cairn_installation::relay::connect(
         dir,
         cairn_installation::http::router(relay.installation.clone())
@@ -78,20 +35,52 @@ async fn rotating_a_machine_token_closes_old_streams_and_can_retry_a_lost_respon
         relay.installation.clone(),
         relay.stop.clone(),
     ));
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while relay.get("/chats").response_status().await != StatusCode::OK {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+    relay
+        .wait_for_chats()
+        .await
+        .expect("the rotated identity must reconnect");
+}
+
+#[tokio::test]
+async fn rotating_a_machine_token_closes_old_streams_and_can_retry_a_lost_response() {
+    let mut relay = RelayedInstallation::new(axum::Router::new()).await;
+    let (dir, mut identity, id) = rotation_identity(&relay).await;
+    let path = dir.join("identity.json");
+    let old = identity["token"].as_str().unwrap().to_owned();
+    let token = "a".repeat(64);
+    let rotate = |app: &common::Fixture, credential: &str, replacement: &str| {
+        app.client
+            .post(format!("{}/api/relay/{id}/rotate-token", app.url))
+            .bearer_auth(credential)
+            .json(&json!({ "token": replacement }))
+    };
+    let mut stream = relay.get("/chats/stream").response().await;
+    stream.chunk().await.unwrap().unwrap();
+    rotate(&relay.app, "wrong", &token)
+        .expect_status(StatusCode::UNAUTHORIZED)
+        .await;
+    rotate(&relay.app, &old, &token)
+        .expect_status(StatusCode::NO_CONTENT)
+        .await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Ok(Some(_)) = stream.chunk().await {}
     })
     .await
-    .unwrap();
-    let rotate = relay
-        .app
-        .client
-        .post(format!("{}/api/relay/{id}/rotate-token", relay.app.url))
-        .bearer_auth(&old)
-        .json(&json!({ "token": token }));
-    rotate.expect_status(StatusCode::NO_CONTENT).await;
+    .expect("rotation must end streams on the old tunnel");
+    wait_for_previous_connector(&mut relay).await;
+    rotate(&relay.app, &old, &"b".repeat(64))
+        .expect_status(StatusCode::UNAUTHORIZED)
+        .await;
+    common::assert_old_proof_refused(&relay.app, &identity).await;
+
+    identity["token"] = json!(token);
+    tokio::fs::write(&path, serde_json::to_vec(&identity).unwrap())
+        .await
+        .unwrap();
+    reconnect(&mut relay, dir).await;
+    rotate(&relay.app, &old, &token)
+        .expect_status(StatusCode::NO_CONTENT)
+        .await;
     assert_eq!(
         relay.get("/chats").response_status().await,
         StatusCode::OK,
@@ -151,15 +140,8 @@ async fn the_machine_resumes_rotation_after_the_beacon_response_is_lost() {
     }
 
     let mut relay = RelayedInstallation::new(axum::Router::new()).await;
-    let dir = relay
-        .installation
-        .config
-        .data_dir
-        .join("installation-relay");
+    let (dir, mut identity, id) = rotation_identity(&relay).await;
     let path = dir.join("identity.json");
-    let mut identity: Value =
-        serde_json::from_slice(&tokio::fs::read(&path).await.unwrap()).unwrap();
-    let id = identity["installationId"].as_str().unwrap().to_owned();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy = format!("http://localhost:{}", listener.local_addr().unwrap().port());
     let router = axum::Router::new()
@@ -180,7 +162,7 @@ async fn the_machine_resumes_rotation_after_the_beacon_response_is_lost() {
         .await
         .unwrap();
     assert!(cairn_installation::relay::rotate_token(&dir).await.is_err());
-    let after: Value = serde_json::from_slice(&tokio::fs::read(&path).await.unwrap()).unwrap();
+    let after = common::read_persisted_identity(&relay).await;
     assert!(
         after == identity,
         "a failed response must preserve the active identity"
@@ -206,14 +188,13 @@ async fn the_machine_resumes_rotation_after_the_beacon_response_is_lost() {
         cairn_installation::relay::rotate_token(&dir).await.is_err(),
         "a stale pending proof must not overwrite another identity generation"
     );
-    let preserved: Value = serde_json::from_slice(&tokio::fs::read(&path).await.unwrap()).unwrap();
+    let preserved = common::read_persisted_identity(&relay).await;
     assert!(preserved == another_generation);
     tokio::fs::write(&path, serde_json::to_vec(&identity).unwrap())
         .await
         .unwrap();
     cairn_installation::relay::rotate_token(&dir).await.unwrap();
-    let mut updated: Value =
-        serde_json::from_slice(&tokio::fs::read(&path).await.unwrap()).unwrap();
+    let mut updated = common::read_persisted_identity(&relay).await;
     assert!(
         updated == pending["identity"],
         "the retry must install the persisted replacement"
@@ -229,31 +210,13 @@ async fn the_machine_resumes_rotation_after_the_beacon_response_is_lost() {
             & 0o777,
         0o600
     );
-    tokio::time::timeout(Duration::from_secs(3), &mut relay.connector)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    wait_for_previous_connector(&mut relay).await;
     // Restore the direct origin after the response-loss adapter, then exercise the real connector.
     updated["origin"] = json!(relay.app.url);
     tokio::fs::write(&path, serde_json::to_vec(&updated).unwrap())
         .await
         .unwrap();
-    relay.connector = tokio::spawn(cairn_installation::relay::connect(
-        dir,
-        cairn_installation::http::router(relay.installation.clone())
-            .await
-            .unwrap(),
-        relay.installation.clone(),
-        relay.stop.clone(),
-    ));
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while relay.get("/chats").response_status().await != StatusCode::OK {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap();
+    reconnect(&mut relay, dir).await;
     server.abort();
     relay.close().await;
 }

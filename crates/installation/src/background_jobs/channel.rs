@@ -602,33 +602,54 @@ mod tests {
         }
     }
 
-    #[test]
-    fn replying_keeps_request_id_reserved_until_owner_finishes() {
-        let pending = Arc::new(Pending::default());
-        let (sender, _receiver) = oneshot::channel();
-        pending.replies.lock().unwrap().insert(
-            "call".into(),
-            Some(Reply {
-                sender,
-                closing: false,
-            }),
-        );
-        let guard = RequestGuard {
-            pending: pending.clone(),
-            id: "call".into(),
-            fence: Some(CancellationToken::new()),
-            completed: true,
-        };
-        let sender = pending
-            .replies
-            .lock()
+    #[tokio::test]
+    async fn replying_keeps_request_id_reserved_until_owner_finishes() {
+        let (host, peer) = UnixStream::pair().unwrap();
+        let (channel, mut events) = Channel::attach(host);
+        let mut peer = BufReader::new(peer);
+        let owner = channel.request(Request::Activity {
+            request_id: "call".into(),
+        });
+        tokio::pin!(owner);
+        assert!(futures_util::poll!(&mut owner).is_pending());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let frame = tokio::time::timeout_at(deadline, wire::read(&mut peer))
+            .await
+            .expect("request was not dispatched")
             .unwrap()
-            .get_mut("call")
-            .unwrap()
-            .take();
-        assert!(sender.is_some());
-        assert!(pending.replies.lock().unwrap().contains_key("call"));
-        drop(guard);
-        assert!(!pending.replies.lock().unwrap().contains_key("call"));
+            .unwrap();
+        assert_eq!(frame["requestId"], "call");
+
+        wire::write(
+            peer.get_mut(),
+            &Event::Activity {
+                request_id: "call".into(),
+                jobs: false,
+                containers: false,
+                disk: None,
+            },
+        )
+        .await
+        .unwrap();
+        // Wait for the reader to dispatch the reply without polling the owner.
+        wire::write(
+            peer.get_mut(),
+            &Event::TurnStarted {
+                turn_id: "turn".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let event = tokio::time::timeout_at(deadline, events.recv())
+            .await
+            .expect("reader did not reach the event after the reply");
+        assert!(matches!(event, Some(Event::TurnStarted { .. })));
+
+        assert!(matches!(
+            channel.pending.replies.lock().unwrap().get("call"),
+            Some(None)
+        ));
+        assert!(matches!(owner.await.unwrap(), Event::Activity { .. }));
+        assert!(!channel.pending.replies.lock().unwrap().contains_key("call"));
     }
 }

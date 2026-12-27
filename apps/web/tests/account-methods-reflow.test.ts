@@ -1,17 +1,10 @@
-import vue from '@vitejs/plugin-vue'
-import { createServer } from 'vite'
 import { expect, it, vi } from 'vitest'
 import { createSSRApp, h } from 'vue'
 import { renderToString } from 'vue/server-renderer'
+import { createSsrServer } from './ssr-fixture'
 
 it('marks the complete sign-in email as wrappable in a shrinkable Account section', async () => {
-  const server = await createServer({
-    configFile: false,
-    plugins: [vue()],
-    optimizeDeps: { noDiscovery: true },
-    server: { middlewareMode: true, watch: null },
-    appType: 'custom',
-  })
+  const server = await createSsrServer()
   try {
     const { default: AccountMethods } = await server.ssrLoadModule('/apps/web/src/components/AccountMethods.vue')
     const { default: SettingsRow } = await server.ssrLoadModule('/apps/web/src/components/SettingsRow.vue')

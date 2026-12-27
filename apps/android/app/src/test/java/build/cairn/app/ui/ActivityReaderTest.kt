@@ -234,11 +234,9 @@ class ActivityReaderTest {
     fun `subagent steps load when opened and follow it while it works`() = runBlocking {
         val events =
             listOf(
-                subagent(1, "spawn"),
                 command(2, "early-read", "pwd", parent = "early"),
                 command(3, "grep", "rg -n webhook", parent = "spawn", running = true),
                 subagent(4, "nested", parent = "spawn"),
-                command(5, "inner", "ls", parent = "nested"),
             )
         val agent =
             subagentTimeline(
@@ -259,7 +257,7 @@ class ActivityReaderTest {
             Source(
                 pages =
                     mutableListOf(
-                        OpenedActivity(events.filter { it.id in listOf(2L, 3L, 4L) }, 4),
+                        OpenedActivity(events, 4),
                         // The step finished meanwhile: its later event replaces it.
                         OpenedActivity(
                             listOf(command(6, "grep", "rg -n webhook", parent = "spawn")),

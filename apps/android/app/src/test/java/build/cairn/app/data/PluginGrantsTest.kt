@@ -27,45 +27,44 @@ class PluginGrantsTest {
     private val automation = "22222222-2222-4222-8222-222222222222"
     private val otherPackage = "33333333-3333-4333-8333-333333333333"
 
+    private val supportChannel = PluginResourceRef("support", "channel")
+    private val generalChannel = PluginResourceRef("general", "channel")
+
+    private fun restrictedRead(
+        vararg roots: PluginResourceRef,
+        kind: String = "tool",
+    ): PluginGrantDraft {
+        val read = PluginContributionGrant(kind, "read", roots.toList())
+        val grant = PluginInstanceGrant(PluginGrantAccess.B(listOf(read)), support)
+        return PluginGrantDraft(listOf(grant))
+    }
+
     @Test
     fun rebasingPreservesEachRestrictedTypeAndIndependentRootRemovals() {
-        val channel = PluginResourceRef("support", "channel")
-        val general = PluginResourceRef("general", "channel")
         val alice = PluginResourceRef("alice", "author")
         val bob = PluginResourceRef("bob", "author")
         for (kind in listOf("tool", "command", "hook")) {
-            fun draft(roots: List<PluginResourceRef>) =
-                PluginGrantDraft(
-                    listOf(
-                        PluginInstanceGrant(
-                            PluginGrantAccess.B(
-                                listOf(PluginContributionGrant(kind, "read", roots))
-                            ),
-                            support,
-                        )
-                    )
-                )
             val merged =
                 mergePluginGrantDrafts(
-                    draft(listOf(channel, general, alice)),
-                    draft(listOf(channel, alice)),
-                    draft(listOf(general, alice)),
+                    restrictedRead(supportChannel, generalChannel, alice, kind = kind),
+                    restrictedRead(supportChannel, alice, kind = kind),
+                    restrictedRead(generalChannel, alice, kind = kind),
                 )
             val roots =
                 (merged.grants.single().access as PluginGrantAccess.B)
                     .contributions
                     .single()
                     .resources
-            assertEquals(listOf(alice, channel), roots)
+            assertEquals(listOf(alice, supportChannel), roots)
 
             val independent =
                 mergePluginGrantDrafts(
-                    draft(listOf(channel, general, alice, bob)),
-                    draft(listOf(channel, alice, bob)),
-                    draft(listOf(general, alice)),
+                    restrictedRead(supportChannel, generalChannel, alice, bob, kind = kind),
+                    restrictedRead(supportChannel, alice, bob, kind = kind),
+                    restrictedRead(generalChannel, alice, kind = kind),
                 )
             assertEquals(
-                listOf(alice, channel),
+                listOf(alice, supportChannel),
                 (independent.grants.single().access as PluginGrantAccess.B)
                     .contributions
                     .single()
@@ -95,6 +94,11 @@ class PluginGrantsTest {
             )
 
         assertFalse(manifest.grantContributions().any { it.grant.kind == "instructions" })
+        assertFalse(
+            manifest.copy(instructions = "").grantContributions().any {
+                it.grant.kind == "instructions"
+            }
+        )
         assertFalse(
             manifest.copy(instructions = "\u0085").grantContributions().any {
                 it.grant.kind == "instructions"
@@ -231,7 +235,7 @@ class PluginGrantsTest {
         val after = before.chooseSupplier(listOf(support, automation), null)
 
         assertEquals(emptyList<String>(), after.runCredentialInstances)
-        assertTrue(after.grants.all { it.access is PluginGrantAccess.A })
+        assertEquals(before.grants, after.grants)
     }
 
     @Test
@@ -322,101 +326,18 @@ class PluginGrantsTest {
 
     @Test
     fun rebasingPreservesLocalNoAccessWhenTheSameGrantChangedRemotely() {
-        val baseGrant =
-            PluginInstanceGrant(
-                PluginGrantAccess.B(
-                    listOf(
-                        PluginContributionGrant(
-                            "tool",
-                            "read",
-                            listOf(PluginResourceRef("support", "channel")),
-                        )
-                    )
-                ),
-                support,
-            )
-        val base = PluginGrantDraft(listOf(baseGrant))
+        val base = restrictedRead(supportChannel)
         val mine = PluginGrantDraft()
-        val theirs =
-            PluginGrantDraft(
-                listOf(
-                    baseGrant.copy(
-                        access =
-                            PluginGrantAccess.B(
-                                listOf(
-                                    PluginContributionGrant(
-                                        "tool",
-                                        "read",
-                                        listOf(
-                                            PluginResourceRef("support", "channel"),
-                                            PluginResourceRef("general", "channel"),
-                                        ),
-                                    )
-                                )
-                            )
-                    )
-                )
-            )
+        val theirs = restrictedRead(supportChannel, generalChannel)
 
         assertEquals(mine, mergePluginGrantDrafts(base, mine, theirs))
     }
 
     @Test
     fun rebasingRootRemovalsCannotCreateAnUnrestrictedResourceGrant() {
-        val base =
-            PluginGrantDraft(
-                listOf(
-                    PluginInstanceGrant(
-                        PluginGrantAccess.B(
-                            listOf(
-                                PluginContributionGrant(
-                                    "tool",
-                                    "read",
-                                    listOf(
-                                        PluginResourceRef("support", "channel"),
-                                        PluginResourceRef("general", "channel"),
-                                    ),
-                                )
-                            )
-                        ),
-                        support,
-                    )
-                )
-            )
-        val mine =
-            PluginGrantDraft(
-                listOf(
-                    PluginInstanceGrant(
-                        PluginGrantAccess.B(
-                            listOf(
-                                PluginContributionGrant(
-                                    "tool",
-                                    "read",
-                                    listOf(PluginResourceRef("general", "channel")),
-                                )
-                            )
-                        ),
-                        support,
-                    )
-                )
-            )
-        val theirs =
-            PluginGrantDraft(
-                listOf(
-                    PluginInstanceGrant(
-                        PluginGrantAccess.B(
-                            listOf(
-                                PluginContributionGrant(
-                                    "tool",
-                                    "read",
-                                    listOf(PluginResourceRef("support", "channel")),
-                                )
-                            )
-                        ),
-                        support,
-                    )
-                )
-            )
+        val base = restrictedRead(supportChannel, generalChannel)
+        val mine = restrictedRead(generalChannel)
+        val theirs = restrictedRead(supportChannel)
 
         assertEquals(mine, mergePluginGrantDrafts(base, mine, theirs))
     }
@@ -576,27 +497,26 @@ class PluginGrantsTest {
     }
 
     @Test
+    fun grantReviewIgnoresReorderedContributionsAndRootsWhenAnotherGrantChanges() {
+        val roots =
+            listOf(PluginResourceRef("general", "channel"), PluginResourceRef("me", "author"))
+        val read = PluginContributionGrant("tool", "read", roots)
+        val post = PluginContributionGrant("command", "post", emptyList())
+        val before = PluginGrantDraft().withAccess(support, PluginGrantAccess.B(listOf(read, post)))
+        val reordered = PluginGrantAccess.B(listOf(post, read.copy(resources = roots.reversed())))
+        val after =
+            before.withAccess(support, reordered).withAccess(automation, PluginGrantAccess.A())
+
+        val line = pluginGrantReview(before, after, catalog = null).single()
+
+        assertEquals(automation, line.title)
+        assertEquals("Aucun accès → Accès complet", line.change)
+    }
+
+    @Test
     fun grantReviewNamesDescendantCoverageAndCredentialSupplierEffects() {
         val before = PluginGrantDraft()
-        val after =
-            PluginGrantDraft(
-                grants =
-                    listOf(
-                        PluginInstanceGrant(
-                            PluginGrantAccess.B(
-                                listOf(
-                                    PluginContributionGrant(
-                                        "tool",
-                                        "read",
-                                        listOf(PluginResourceRef("support", "channel")),
-                                    )
-                                )
-                            ),
-                            support,
-                        )
-                    ),
-                runCredentialInstances = listOf(support),
-            )
+        val after = restrictedRead(supportChannel).copy(runCredentialInstances = listOf(support))
 
         val lines = pluginGrantReview(before, after, catalog = null)
         val (grant, credentials) = lines
@@ -615,65 +535,53 @@ class PluginGrantsTest {
         )
     }
 
+    private fun reviewManifest(id: String, name: String) =
+        PluginManifest(
+            apiVersion = 2,
+            capabilities = emptyList(),
+            id = id,
+            name = name,
+            version = "1",
+        )
+
+    private fun reviewCatalog(
+        instanceName: String,
+        vararg instances: Pair<String, PluginManifest>,
+    ) =
+        PluginCatalog(
+            capabilities = emptyList(),
+            connections =
+                instances.map { (id, manifest) ->
+                    PluginConnection(
+                        id = id,
+                        name = instanceName,
+                        pluginId = manifest.id,
+                        settings = buildJsonObject {},
+                        status = PluginStatus(),
+                        usage = PluginUsage(),
+                    )
+                },
+            packages =
+                instances.map { (_, manifest) ->
+                    PluginEntry(
+                        active = null,
+                        builtin = false,
+                        id = manifest.id,
+                        manifest = manifest,
+                        setup = null,
+                        status = "active",
+                        versions = emptyList(),
+                    )
+                },
+        )
+
     @Test
     fun grantReviewDistinguishesSameNamedInstancesFromDifferentPackages() {
         val catalog =
-            PluginCatalog(
-                capabilities = emptyList(),
-                connections =
-                    listOf(
-                        PluginConnection(
-                            id = support,
-                            name = "Main",
-                            pluginId = "tickets",
-                            settings = buildJsonObject {},
-                            status = PluginStatus(),
-                            usage = PluginUsage(),
-                        ),
-                        PluginConnection(
-                            id = automation,
-                            name = "Main",
-                            pluginId = "deployments",
-                            settings = buildJsonObject {},
-                            status = PluginStatus(),
-                            usage = PluginUsage(),
-                        ),
-                    ),
-                packages =
-                    listOf(
-                        PluginEntry(
-                            active = null,
-                            builtin = false,
-                            id = "tickets",
-                            manifest =
-                                PluginManifest(
-                                    apiVersion = 2,
-                                    capabilities = emptyList(),
-                                    id = "tickets",
-                                    name = "Tickets",
-                                    version = "1",
-                                ),
-                            setup = null,
-                            status = "active",
-                            versions = emptyList(),
-                        ),
-                        PluginEntry(
-                            active = null,
-                            builtin = false,
-                            id = "deployments",
-                            manifest =
-                                PluginManifest(
-                                    apiVersion = 2,
-                                    capabilities = emptyList(),
-                                    id = "deployments",
-                                    name = "Deployments",
-                                    version = "1",
-                                ),
-                            setup = null,
-                            status = "active",
-                            versions = emptyList(),
-                        ),
-                    ),
+            reviewCatalog(
+                "Main",
+                support to reviewManifest("tickets", "Tickets"),
+                automation to reviewManifest("deployments", "Deployments"),
             )
         val after =
             PluginGrantDraft(
@@ -875,58 +783,29 @@ class PluginGrantsTest {
 
     @Test
     fun grantReviewListsEachContributionWithResolvedRootsAndReadableKinds() {
-        val catalog =
-            PluginCatalog(
-                capabilities = emptyList(),
-                connections =
-                    listOf(
-                        PluginConnection(
-                            id = support,
-                            name = "Support",
-                            pluginId = "grant-ui",
-                            settings = buildJsonObject {},
-                            status = PluginStatus(),
-                            usage = PluginUsage(),
-                        )
-                    ),
-                packages =
-                    listOf(
-                        PluginEntry(
-                            active = null,
-                            builtin = false,
-                            id = "grant-ui",
-                            manifest =
-                                PluginManifest(
-                                    apiVersion = 2,
-                                    capabilities = emptyList(),
-                                    id = "grant-ui",
-                                    name = "Grant UI",
-                                    version = "1",
-                                    resources = listOf(PluginResourceType("Channels", "channel")),
-                                    tools =
-                                        listOf(
-                                            PluginTool(
-                                                "Read messages",
-                                                kotlinx.serialization.json.JsonNull,
-                                                "read",
-                                                listOf(PluginResourceField("/channel", "channel")),
-                                            )
-                                        ),
-                                    hooks =
-                                        listOf(
-                                            PluginHook(
-                                                "Receive messages",
-                                                "message",
-                                                kotlinx.serialization.json.JsonNull,
-                                            )
-                                        ),
-                                ),
-                            setup = null,
-                            status = "active",
-                            versions = emptyList(),
-                        )
-                    ),
-            )
+        val manifest =
+            reviewManifest("grant-ui", "Grant UI")
+                .copy(
+                    resources = listOf(PluginResourceType("Channels", "channel")),
+                    tools =
+                        listOf(
+                            PluginTool(
+                                "Read messages",
+                                kotlinx.serialization.json.JsonNull,
+                                "read",
+                                listOf(PluginResourceField("/channel", "channel")),
+                            )
+                        ),
+                    hooks =
+                        listOf(
+                            PluginHook(
+                                "Receive messages",
+                                "message",
+                                kotlinx.serialization.json.JsonNull,
+                            )
+                        ),
+                )
+        val catalog = reviewCatalog("Support", support to manifest)
         val support1 = PluginResourceRef("support", "channel")
         val general = PluginResourceRef("general", "channel")
         val after =

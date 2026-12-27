@@ -172,10 +172,32 @@ fn send_pidfds(socket: &UnixStream, batch: &[(u32, &Process)]) -> io::Result<()>
     Ok(())
 }
 
+pub(super) fn control_socket() -> io::Result<(tokio::net::UnixStream, UnixStream)> {
+    let (parent, child) = UnixStream::pair()?;
+    parent.set_nonblocking(true)?;
+    Ok((tokio::net::UnixStream::from_std(parent)?, child))
+}
+
+pub(super) fn spawn_helper(
+    mut command: tokio::process::Command,
+    child_control: UnixStream,
+) -> io::Result<tokio::process::Child> {
+    let fd = child_control.as_raw_fd();
+    unsafe {
+        command.pre_exec(move || {
+            if libc::dup2(fd, 3) < 0 || libc::fcntl(3, libc::F_SETFD, 0) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let child = command.spawn()?;
+    drop(child_control);
+    Ok(child)
+}
+
 /// Blocking entry point, invoked before starting a runtime or helper threads.
 /// FD 3 is a private socket inherited solely from the environment supervisor.
-/// The helper inherits the workload UID, namespaces, cgroup, cwd and environment.
-/// It does not accept credentials, paths or privileges in the job request.
 pub fn helper() -> io::Result<()> {
     run_helper(true, Process::signal)
 }

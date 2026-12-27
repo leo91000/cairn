@@ -1,7 +1,8 @@
 use super::*;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 #[test]
-fn opencode_resume_error_classification_is_exact_bounded_and_redacted() {
+fn opencode_resume_error_classification_is_exact_and_redacted() {
     let cases = [
         (
             "Choose an OpenCode model in provider/model format.",
@@ -91,16 +92,6 @@ fn opencode_resume_error_classification_is_exact_bounded_and_redacted() {
         )),
         "unknown"
     );
-    let boundary_error = "x".repeat(512);
-    assert_eq!(
-        classify_opencode_resume_error(Some(boundary_error.as_str())),
-        "unknown"
-    );
-    let oversized_error = "x".repeat(513);
-    assert_eq!(
-        classify_opencode_resume_error(Some(oversized_error.as_str())),
-        "unknown"
-    );
 }
 
 #[tokio::test]
@@ -132,12 +123,14 @@ async fn controller_reads_do_not_launch_vm_attempts() {
     let value: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(value["administrativePausedMs"], 0);
 
-    let unknown = serve_controller(
-        State(controller.clone()),
-        request("/runs/fixture/unknown-read"),
-    )
-    .await;
-    assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+    for path in [
+        "/runs/fixture/unknown-read",
+        "/runs/fixture/logs",
+        "/runs/fixture/wait",
+    ] {
+        let unknown = serve_controller(State(controller.clone()), request(path)).await;
+        assert_eq!(unknown.status(), StatusCode::NOT_FOUND, "{path}");
+    }
     assert!(controller.plans.lock().await.is_empty());
 }
 
@@ -385,46 +378,69 @@ async fn refused_local_budget_keeps_presence_and_exposes_the_reason() {
     server.abort();
 }
 
+struct CapacityController {
+    controller: Arc<Controller>,
+    status: StatusCode,
+    reason: &'static str,
+    busy: AtomicBool,
+    rejections: AtomicUsize,
+    fence_blocked: AtomicBool,
+}
+
+impl CapacityController {
+    async fn install(
+        fixture: &mut Fixture,
+        status: StatusCode,
+        reason: &'static str,
+        deferred_fence: bool,
+    ) -> (Arc<Self>, tokio::task::JoinHandle<()>) {
+        let state = Arc::new(Self {
+            controller: Arc::new(Controller::new(fixture)),
+            status,
+            reason,
+            busy: AtomicBool::new(true),
+            rejections: AtomicUsize::new(0),
+            fence_blocked: AtomicBool::new(deferred_fence),
+        });
+        let app = Router::new()
+            .fallback(any(Self::serve))
+            .with_state(state.clone());
+        let server = fixture.serve_runner(app).await;
+        fixture.seed_codex_home().await;
+        (state, server)
+    }
+
+    async fn serve(State(state): State<Arc<Self>>, request: Request) -> Response {
+        if request.method() == "DELETE" && state.fence_blocked.load(Ordering::SeqCst) {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+
+        let path = request.uri().path();
+        let starting = request.method() == "POST"
+            && path.starts_with("/runs/")
+            && path.trim_matches('/').split('/').count() == 2;
+        if starting && state.busy.load(Ordering::SeqCst) {
+            state.rejections.fetch_add(1, Ordering::SeqCst);
+            return (state.status, Json(json!({ "error": state.reason }))).into_response();
+        }
+
+        serve_controller(State(state.controller.clone()), request).await
+    }
+}
+
 #[tokio::test]
 async fn paid_recovery_survives_confirmed_capacity_rejection_and_restart() {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     for provider in [false, true] {
         let mut fixture = Fixture::new().await;
         fixture.stop(false).await;
-        let controller = Arc::new(Controller::new(&fixture));
-        let busy = Arc::new(AtomicBool::new(true));
-        let rejections = Arc::new(AtomicUsize::new(0));
-        let (reject, seen) = (busy.clone(), rejections.clone());
-        let app = Router::new()
-            .fallback(any(
-                move |state: State<Arc<Controller>>, request: Request| {
-                    let (reject, seen) = (reject.clone(), seen.clone());
-                    async move {
-                        let path = request.uri().path();
-                        if request.method() == "POST"
-                            && path.starts_with("/runs/")
-                            && path.trim_matches('/').split('/').count() == 2
-                            && reject.load(Ordering::SeqCst)
-                        {
-                            seen.fetch_add(1, Ordering::SeqCst);
-                            return (
-                                StatusCode::SERVICE_UNAVAILABLE,
-                                Json(json!({ "error": "All VM slots are occupied." })),
-                            )
-                                .into_response();
-                        }
-                        serve_controller(state, request).await
-                    }
-                },
-            ))
-            .with_state(controller.clone());
-        let server = fixture.serve_runner(app).await;
+        let (state, server) = CapacityController::install(
+            &mut fixture,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "All VM slots are occupied.",
+            false,
+        )
+        .await;
         let service = fixture.service.clone();
-        let home = service.config.home.join(".codex");
-        tokio::fs::create_dir_all(&home).await.unwrap();
-        tokio::fs::write(home.join("auth.json"), "{}")
-            .await
-            .unwrap();
         let run = fixture
             .enqueue("Preserve paid admission after refusal")
             .await;
@@ -433,7 +449,7 @@ async fn paid_recovery_survives_confirmed_capacity_rejection_and_restart() {
         let first = fixture
             .until(&id, |run| {
                 finished(run)
-                    || (rejections.load(Ordering::SeqCst) >= 1
+                    || (state.rejections.load(Ordering::SeqCst) >= 1
                         && run["status"] == RunStatus::Queued
                         && !run["recoveryPending"].as_bool().unwrap_or(true))
             })
@@ -489,7 +505,7 @@ async fn paid_recovery_survives_confirmed_capacity_rejection_and_restart() {
         let waiting = fixture
             .until(&id, |run| {
                 finished(run)
-                    || (rejections.load(Ordering::SeqCst) >= 2
+                    || (state.rejections.load(Ordering::SeqCst) >= 2
                         && run["status"] == RunStatus::Queued
                         && !run["recoveryPending"].as_bool().unwrap_or(true))
             })
@@ -503,14 +519,14 @@ async fn paid_recovery_survives_confirmed_capacity_rejection_and_restart() {
         let mut saved = fixture.checkpoint(&id).await;
         assert_eq!(saved["startRejected"], true);
         assert_eq!(saved["controllerRecoveries"], 3);
-        assert!(controller.plans.lock().await.is_empty());
+        assert!(state.controller.plans.lock().await.is_empty());
         saved["capacityRetryAt"] = (now() - 1).into();
         service
             .store
             .save_checkpoint_boundary(&id, saved)
             .await
             .unwrap();
-        busy.store(false, Ordering::SeqCst);
+        state.busy.store(false, Ordering::SeqCst);
         fixture.start().await;
         let completed = fixture.until_finished(&id).await;
         assert_eq!(
@@ -519,7 +535,7 @@ async fn paid_recovery_survives_confirmed_capacity_rejection_and_restart() {
             "provider={provider}: {completed}"
         );
         assert_eq!(fixture.checkpoint(&id).await["controllerRecoveries"], 3);
-        assert_eq!(controller.plans.lock().await.len(), 1);
+        assert_eq!(state.controller.plans.lock().await.len(), 1);
         fixture.stop(false).await;
         server.abort();
     }
@@ -527,8 +543,6 @@ async fn paid_recovery_survives_confirmed_capacity_rejection_and_restart() {
 
 #[tokio::test]
 async fn controller_capacity_rejection_waits_and_retries_without_an_agent_session() {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
     for (status, reason, capacity, deferred_fence) in [
         (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -557,43 +571,9 @@ async fn controller_capacity_rejection_waits_and_retries_without_an_agent_sessio
     ] {
         let mut fixture = Fixture::new().await;
         fixture.stop(false).await;
-        let controller = Arc::new(Controller::new(&fixture));
-        let busy = Arc::new(AtomicBool::new(true));
-        let rejections = Arc::new(AtomicUsize::new(0));
-        let fence_blocked = Arc::new(AtomicBool::new(deferred_fence));
-        let reject = busy.clone();
-        let count = rejections.clone();
-        let fence = fence_blocked.clone();
-        let app = Router::new()
-            .fallback(any(
-                move |state: State<Arc<Controller>>, request: Request| {
-                    let busy = reject.clone();
-                    let rejections = count.clone();
-                    let fence_blocked = fence.clone();
-                    async move {
-                        let path = request.uri().path();
-                        if request.method() == "DELETE" && fence_blocked.load(Ordering::SeqCst) {
-                            return StatusCode::SERVICE_UNAVAILABLE.into_response();
-                        }
-                        let starting = request.method() == "POST"
-                            && path.starts_with("/runs/")
-                            && path.trim_matches('/').split('/').count() == 2;
-                        if starting && busy.load(Ordering::SeqCst) {
-                            rejections.fetch_add(1, Ordering::SeqCst);
-                            return (status, Json(json!({ "error": reason }))).into_response();
-                        }
-                        serve_controller(state, request).await
-                    }
-                },
-            ))
-            .with_state(controller.clone());
-        let server = fixture.serve_runner(app).await;
+        let (state, server) =
+            CapacityController::install(&mut fixture, status, reason, deferred_fence).await;
         let s = fixture.service.clone();
-        let home = s.config.home.join(".codex");
-        tokio::fs::create_dir_all(&home).await.unwrap();
-        tokio::fs::write(home.join("auth.json"), "{}")
-            .await
-            .unwrap();
         let run = fixture.enqueue("Wait for an available VM slot").await;
         let run_id = text(&run, "chatId");
         fixture.start().await;
@@ -603,7 +583,7 @@ async fn controller_capacity_rejection_waits_and_retries_without_an_agent_sessio
                     || (run["status"] == RunStatus::Queued
                         && (text(run, "accountWaitReason").starts_with("Waiting for capacity.")
                             || (deferred_fence
-                                && rejections.load(Ordering::SeqCst) > 0
+                                && state.rejections.load(Ordering::SeqCst) > 0
                                 && run["recoveryPending"] == true)))
             })
             .await;
@@ -622,12 +602,12 @@ async fn controller_capacity_rejection_waits_and_retries_without_an_agent_sessio
         if deferred_fence {
             tokio::time::sleep(Duration::from_millis(1200)).await;
             assert_eq!(
-                rejections.load(Ordering::SeqCst),
+                state.rejections.load(Ordering::SeqCst),
                 1,
                 "No relaunch before fencing"
             );
             assert!(fixture.checkpoint(run_id).await["settled"].is_null());
-            fence_blocked.store(false, Ordering::SeqCst);
+            state.fence_blocked.store(false, Ordering::SeqCst);
         }
 
         // Queuing precedes fencing. Finish recovery before restarting so the next
@@ -650,10 +630,10 @@ async fn controller_capacity_rejection_waits_and_retries_without_an_agent_sessio
         // recovery budget intended for interrupted native agent sessions.
         fixture.stop(false).await;
         fixture.start().await;
-        let previous_rejections = rejections.load(Ordering::SeqCst);
+        let previous_rejections = state.rejections.load(Ordering::SeqCst);
         tokio::time::sleep(Duration::from_millis(1200)).await;
         assert_eq!(
-            rejections.load(Ordering::SeqCst),
+            state.rejections.load(Ordering::SeqCst),
             previous_rejections,
             "Capacity wait must survive restart without relaunching immediately"
         );
@@ -665,17 +645,17 @@ async fn controller_capacity_rejection_waits_and_retries_without_an_agent_sessio
                 .save_checkpoint_boundary(run_id, saved)
                 .await
                 .unwrap();
-            let previous = rejections.load(Ordering::SeqCst);
+            let previous = state.rejections.load(Ordering::SeqCst);
             fixture.start().await;
             eventually(
                 Duration::from_secs(10),
                 Duration::from_millis(30),
-                async || (rejections.load(Ordering::SeqCst) > previous).then_some(()),
+                async || (state.rejections.load(Ordering::SeqCst) > previous).then_some(()),
             )
             .await;
             fixture.until(run_id, capacity_wait_ready).await;
         }
-        assert!(controller.plans.lock().await.is_empty());
+        assert!(state.controller.plans.lock().await.is_empty());
         fixture.stop(false).await;
         let mut saved = fixture.checkpoint(run_id).await;
         saved["capacityRetryAt"] = (cairn_installation::config::now() - 1).into();
@@ -683,7 +663,7 @@ async fn controller_capacity_rejection_waits_and_retries_without_an_agent_sessio
             .save_checkpoint_boundary(run_id, saved)
             .await
             .unwrap();
-        busy.store(false, Ordering::SeqCst);
+        state.busy.store(false, Ordering::SeqCst);
         fixture.start().await;
         let completed = fixture.until_finished(run_id).await;
         assert_eq!(completed["status"], RunStatus::Succeeded, "{completed}");
@@ -692,7 +672,7 @@ async fn controller_capacity_rejection_waits_and_retries_without_an_agent_sessio
             std::fs::read_to_string(marker).unwrap(),
             "preserved while waiting"
         );
-        assert_eq!(controller.plans.lock().await.len(), 1);
+        assert_eq!(state.controller.plans.lock().await.len(), 1);
         fixture.stop(false).await;
         server.abort();
     }

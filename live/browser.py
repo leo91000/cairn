@@ -95,3 +95,5 @@ class Browser:
                 "ArrowLeft",
             ):
                 await page.keyboard.press(key)
+            else:
+                raise ValueError("Unsupported browser key")

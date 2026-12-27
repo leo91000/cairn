@@ -1,27 +1,11 @@
 <script setup lang="ts">
-import { onBeforeUnmount, ref } from 'vue'
-import { notify } from '../api'
 import { Check, Copy, GitFork } from '../icons'
 import { iconBase, iconButton } from '../ui'
+import { useCopyText } from '../use-copy-text'
 
 const props = defineProps<{ text: string, source?: number, reserve?: boolean }>()
 const emit = defineEmits<{ fork: [source: number] }>()
-const copied = ref(false)
-let timer: ReturnType<typeof setTimeout>
-
-async function copy() {
-  try {
-    await navigator.clipboard.writeText(props.text)
-    copied.value = true
-    clearTimeout(timer)
-    timer = setTimeout(() => copied.value = false, 2000)
-  }
-  catch {
-    notify('Clipboard unavailable. Select the text to copy it.')
-  }
-}
-
-onBeforeUnmount(() => clearTimeout(timer))
+const { copy, copied } = useCopyText(() => props.text)
 </script>
 
 <template>

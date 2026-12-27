@@ -123,14 +123,9 @@ impl AndroidReport {
             if !OPERATIONS.contains(&stat.operation.as_str())
                 || !SCREENS.contains(&stat.screen.as_str())
                 || !keys.insert((&stat.operation, &stat.screen))
-                || stat.count == 0
-                || stat.count > 1_000_000_000_000
+                || !count(stat.count)
                 || stat.started_on_main_thread > stat.count
-                || !duration(stat.mean_ms)
-                || !duration(stat.max_ms)
-                || !duration(stat.p95_upper_bound_ms)
-                || stat.mean_ms > stat.max_ms + 0.000001
-                || stat.p95_upper_bound_ms > stat.max_ms
+                || !timing(stat.mean_ms, stat.max_ms, stat.p95_upper_bound_ms)
             {
                 return false;
             }
@@ -139,8 +134,7 @@ impl AndroidReport {
         for frame in &data.frames {
             if !SCREENS.contains(&frame.screen.as_str())
                 || !keys.insert((&frame.screen, frame.swiping))
-                || frame.count == 0
-                || frame.count > 1_000_000_000_000
+                || !count(frame.count)
                 || frame.missed_deadline > frame.count
                 || frame.frozen > frame.count
                 || ![

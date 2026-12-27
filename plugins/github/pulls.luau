@@ -89,27 +89,16 @@ local VIEWER_REQUIRED = {
     headRepository = true, headRef = true, baseRef = true,
 }
 
--- At most `limit` bytes, never splitting a UTF-8 character.
-local function text(value: any, limit: number): string?
-    if type(value) ~= "string" then
-        return nil
-    end
-    if #value <= limit then
-        return value
-    end
-    local cut = utf8.offset(value, 0, limit + 1) or (limit + 1)
-    return string.sub(value, 1, cut - 1)
-end
+local text, sha = github.text, github.sha
 
-local function sha(value: any): string?
-    return if type(value) == "string" and #value == 40 and string.match(value, "^%x+$") then string.lower(value) else nil
+local function ref_sha(ref: any): string?
+    return if type(ref) == "table" and type(ref.target) == "table" then sha(ref.target.oid) else nil
 end
 
 -- What a rule or an agent reads of a pull request.
 local function shape(node: any, repository: string): any
     local state = STATES[node.state] or "closed"
     local mergeable = MERGEABLE[node.mergeable] or "unknown"
-    local baseTip = if type(node.baseRef) == "table" and type(node.baseRef.target) == "table" then sha(node.baseRef.target.oid) else nil
     return {
         repository = repository,
         number = node.number,
@@ -121,7 +110,7 @@ local function shape(node: any, repository: string): any
         base = text(node.baseRefName, 255),
         head = text(node.headRefName, 255),
         -- The base branch's current commit; the recorded one only once that branch is gone.
-        baseSha = baseTip or sha(node.baseRefOid),
+        baseSha = ref_sha(node.baseRef) or sha(node.baseRefOid),
         headSha = sha(node.headRefOid),
         headRepository = if type(node.headRepository) == "table" then github.repository(node.headRepository.nameWithOwner) else nil,
         mergeable = mergeable,
@@ -374,10 +363,7 @@ local function scan_candidate(node: any, owners: { [string]: boolean }, viewer: 
     if node.state == "CLOSED" or node.state == "MERGED" or (pr.authorLogin and pr.authorLogin ~= viewer) then
         return nil, false
     end
-    local head = if type(node.headRef) == "table" then node.headRef.target else nil
-    local liveHead = if type(head) == "table" then sha(head.oid) else nil
-    local base = if type(node.baseRef) == "table" then node.baseRef.target else nil
-    local liveBase = if type(base) == "table" then sha(base.oid) else nil
+    local liveHead, liveBase = ref_sha(node.headRef), ref_sha(node.baseRef)
     if pr.state ~= "open" or pr.authorLogin ~= viewer or type(pr.number) ~= "number"
         or not liveHead or not liveBase
     then
@@ -486,10 +472,6 @@ local function confirmation_retry(retry: any, throttled: boolean?): any
     return { confirmed = false, status = "deferred", deferredSeconds = retry.retryAfter }
 end
 
-local function ref_sha(ref: any): string?
-    return if type(ref) == "table" and type(ref.target) == "table" then sha(ref.target.oid) else nil
-end
-
 local function live_status(owner: string, name: string, input: any, head: string?, base: string?, instance: string?): (string?, any)
     local live, retry, _, throttled = read(LIVE_REFS, {
         owner = owner, name = name, number = input.number,
@@ -519,9 +501,6 @@ end
 local function confirm(input: any, instance: string?): any
     local started = os.time()
     local _, owner, name = target(input)
-    if owner == "." or owner == ".." or name == "." or name == ".." then
-        cairn.fail("Name the repository as owner/name.")
-    end
     local head, base = sha(input.headSha), sha(input.baseSha)
     local before, beforeRetry = live_status(owner, name, input, head, base, instance)
     if beforeRetry then
@@ -585,7 +564,6 @@ return {
         elseif event.tool == "github_confirm_pull_request_conflict" then
             return confirm(input, instance)
         end
-        cairn.fail("GitHub has no tool named " .. tostring(event.tool) .. ".")
-        return nil
+        return cairn.fail("GitHub has no tool named " .. tostring(event.tool) .. ".")
     end,
 }

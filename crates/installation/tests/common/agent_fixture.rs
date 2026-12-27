@@ -28,65 +28,45 @@ pub trait AgentFixture {
     ) -> impl std::future::Future<Output = Result<Value>>;
 }
 
+async fn dispatch_as_owner(
+    service: &Arc<Service>,
+    method: &str,
+    path: String,
+    body: Value,
+) -> Result<Value> {
+    let input = cairn_installation::http::Input {
+        method: method.into(),
+        path,
+        query: std::collections::HashMap::default(),
+        headers: axum::http::HeaderMap::default(),
+        body,
+        identity: Some(cairn_installation::auth::InstallationIdentity::trusted(
+            cairn_installation::auth::InstallationRole::Owner,
+            "fixture-owner",
+        )),
+    };
+    Box::pin(cairn_installation::api::dispatch(service, &input)).await
+}
+
 impl AgentFixture for Arc<Service> {
     async fn agent_preview_fixture(&self, patch: Value, id: &str) -> Result<Value> {
         let body = agent_command(self, patch, Some(id)).await?;
-        Box::pin(cairn_installation::api::dispatch(
-            self,
-            &cairn_installation::http::Input {
-                method: "POST".into(),
-                path: format!("/api/agents/{id}/preview"),
-                query: std::collections::HashMap::default(),
-                headers: axum::http::HeaderMap::default(),
-                body,
-                identity: Some(cairn_installation::auth::InstallationIdentity::trusted(
-                    cairn_installation::auth::InstallationRole::Owner,
-                    "fixture-owner",
-                )),
-            },
-        ))
-        .await
+        dispatch_as_owner(self, "POST", format!("/api/agents/{id}/preview"), body).await
     }
 
     async fn merge_agents_fixture(&self, input: Value) -> Result<Value> {
-        Box::pin(cairn_installation::api::dispatch(
-            self,
-            &cairn_installation::http::Input {
-                method: "POST".into(),
-                path: format!(
-                    "/api/agents/{}/merge",
-                    input["sourceId"].as_str().unwrap_or("")
-                ),
-                query: std::collections::HashMap::default(),
-                headers: axum::http::HeaderMap::default(),
-                body: input,
-                identity: Some(cairn_installation::auth::InstallationIdentity::trusted(
-                    cairn_installation::auth::InstallationRole::Owner,
-                    "fixture-owner",
-                )),
-            },
-        ))
-        .await
+        let source = input["sourceId"].as_str().unwrap_or("");
+        let path = format!("/api/agents/{source}/merge");
+        dispatch_as_owner(self, "POST", path, input).await
     }
 
     async fn agent_fixture(&self, patch: Value, existing: Option<&str>) -> Result<Value> {
         let body = agent_command(self, patch, existing).await?;
-        Box::pin(cairn_installation::api::dispatch(
-            self,
-            &cairn_installation::http::Input {
-                method: if existing.is_some() { "PUT" } else { "POST" }.into(),
-                path: existing
-                    .map_or_else(|| "/api/agents".into(), |id| format!("/api/agents/{id}")),
-                query: std::collections::HashMap::default(),
-                headers: axum::http::HeaderMap::default(),
-                body,
-                identity: Some(cairn_installation::auth::InstallationIdentity::trusted(
-                    cairn_installation::auth::InstallationRole::Owner,
-                    "fixture-owner",
-                )),
-            },
-        ))
-        .await
+        let (method, path) = match existing {
+            Some(id) => ("PUT", format!("/api/agents/{id}")),
+            None => ("POST", "/api/agents".into()),
+        };
+        dispatch_as_owner(self, method, path, body).await
     }
 }
 

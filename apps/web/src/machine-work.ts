@@ -83,7 +83,6 @@ export function machineOrder(nodes: readonly ExecutionNode[]) {
   return [...nodes].sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }) || a.id.localeCompare(b.id))
 }
 
-/** What takes the slots of a machine: its conversations by name, then the rest as a count. */
 export function machineWork(node: ExecutionNode, chats: readonly ChatView[]): MachineWork {
   const holding = new Set(node.occupiedBy ?? [])
   const conversations = chats

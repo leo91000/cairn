@@ -21,7 +21,7 @@ pub async fn monitor(
             () = stop.cancelled() => return Ok(()),
             _ = tick.tick() => {},
         }
-        let reason = volume.cpu_pause_reason()?;
+        let reason = volume.cpu_pause_reason();
         let blocked = reason.is_some();
         if blocked != confirmed {
             // The backend/controller remain runnable while every process in the

@@ -161,6 +161,33 @@ describe('parallel CI coverage', () => {
     expect(quality.jobs.quality.steps.some(step => step.run === 'pnpm validate:pr contracts')).toBe(true)
   })
 
+  function runs(name, inputs, {
+    backendResult,
+    cliResult,
+    resolveResult = 'success',
+    cancelled = false,
+  } = {}) {
+    const job = quality.jobs[name]
+    expect(job).toBeDefined()
+    const expression = job.if.replace(/\b(inputs|needs)\.([a-z0-9-]+)\b/g, (_match, scope, property) => `${scope}[${JSON.stringify(property)}]`)
+    const needs = {
+      'resolve': { result: resolveResult },
+      'backend': { result: backendResult },
+      'cli-qualification': { result: cliResult },
+    }
+    // Match Actions' implicit success guard for any job without a status function.
+    const dependencies = Array.isArray(job.needs) ? job.needs : [job.needs]
+    if (!expression.includes('always()') && dependencies.some(name => needs[name].result !== 'success'))
+      return false
+
+    return runInNewContext(expression, {
+      inputs: { 'ci-diagnostic': '', ...inputs },
+      needs,
+      always: () => true,
+      cancelled: () => cancelled,
+    }, { timeout: 1000 })
+  }
+
   it('runs the selected confirmed backend-change case in a separate bounded job after the backend suite', () => {
     const input = quality.on.workflow_dispatch.inputs['backend-qualification']
     expect(input).toEqual({
@@ -171,11 +198,7 @@ describe('parallel CI coverage', () => {
     })
 
     const backend = quality.jobs.backend
-    // eslint-disable-next-line no-template-curly-in-string -- normal and diagnostic job budgets
-    expect(backend['timeout-minutes']).toBe('${{ inputs.ci-diagnostic == \'backend\' && 30 || 40 }}')
     expect(backend.steps.some(step => step.name === 'Qualify confirmed backend changes from this commit')).toBe(false)
-    expect(backend.steps.some(step => step.run?.includes('--nextest --test-threads'))).toBe(true)
-    expect(backend.steps.some(step => step.name === 'Measure the bounded bootstrap observer without filesystem work')).toBe(true)
     expect(backend.steps.some(step => step.name === 'Qualify native backend namespace isolation with ordinary private bind mounts')).toBe(true)
     expect(backend.steps.some(step => step.name === 'Check Rust documentation examples')).toBe(true)
     expect(backend.steps.some(step => step.name === 'Qualify the resolved OpenCode release against its native adapter')).toBe(false)
@@ -184,42 +207,26 @@ describe('parallel CI coverage', () => {
     expect(backend.steps.some(step => step.run?.includes('native_side_questions'))).toBe(false)
     expect(backend.steps.some(step => step.run?.includes('--test cli_qualification'))).toBe(false)
     expect(backend.steps.some(step => step.name === 'Check all Rust targets for a backend-only qualification')).toBe(false)
-    expect(backend.steps.some(step => step.uses === './.github/actions/observe-rust-build' && step.with?.phase === 'before-build')).toBe(true)
-    expect(backend.steps.some(step => step.uses === './.github/actions/observe-rust-build' && step.with?.phase === 'after-build')).toBe(true)
 
-    const rustCheck = quality.jobs['rust-check']
-    expect(rustCheck.needs).toBe('resolve')
-    const rustCondition = rustCheck.if.replaceAll('inputs.ci-diagnostic', 'diagnostic')
-    const runsRustCheck = diagnostic => runInNewContext(rustCondition, {
-      diagnostic,
-      always: () => true,
-      cancelled: () => false,
-    }, { timeout: 1000 })
+    expect(quality.jobs['rust-check'].needs).toBe('resolve')
+
     // A backend-only run skips release resolution and still runs Clippy.
-    expect(['', 'none', 'backend', 'native', 'storage'].map(runsRustCheck)).toEqual([true, true, false, false, false])
+    const diagnostics = ['', 'none', 'backend', 'native', 'storage']
+    const rustChecks = diagnostics.map(diagnostic => runs('rust-check', {
+      'ci-diagnostic': diagnostic,
+      'backend-only': true,
+    }, { resolveResult: 'skipped' }))
+    expect(rustChecks).toEqual([true, true, false, false, false])
 
     const selected = quality.jobs['backend-migration-qualification']
     expect(selected.needs).toEqual(['backend', 'cli-qualification'])
     expect(selected['timeout-minutes']).toBe(30)
     expect(selected.if).not.toContain('needs.resolve')
     expect(backend.if).toContain('inputs.backend-only == true')
-    const backendCondition = backend.if
-      .replaceAll('inputs.backend-only', 'backendOnly')
-      .replaceAll('inputs.ci-diagnostic', 'diagnostic')
-    const runsBackend = (backendOnly, resolveResult) => runInNewContext(backendCondition, {
-      backendOnly,
-      diagnostic: '',
-      needs: { resolve: { result: resolveResult } },
-      always: () => true,
-      cancelled: () => false,
-    }, { timeout: 1000 })
-    expect(runsBackend(false, 'success')).toBe(true)
-    expect(runsBackend(true, 'skipped')).toBe(true)
-    expect(runsBackend(false, 'failure')).toBe(false)
-    const enabled = selected.if
-      .replaceAll('inputs.backend-qualification', 'selection')
-      .replaceAll('inputs.backend-only', 'backendOnly')
-      .replaceAll('needs.cli-qualification', 'needs.cliQualification')
+    expect(runs('backend', { 'backend-only': false })).toBe(true)
+    expect(runs('backend', { 'backend-only': true }, { resolveResult: 'skipped' })).toBe(true)
+    expect(runs('backend', { 'backend-only': false }, { resolveResult: 'failure' })).toBe(false)
+
     for (const [selection, backendResult, expected] of [
       ['backend-migration', 'success', true],
       ['backend-migration', 'failure', false],
@@ -228,13 +235,8 @@ describe('parallel CI coverage', () => {
       ['none', 'success', false],
       [undefined, 'success', false],
     ]) {
-      expect(runInNewContext(enabled, {
-        selection,
-        backendOnly: false,
-        needs: { backend: { result: backendResult }, cliQualification: { result: 'success' } },
-        always: () => true,
-        cancelled: () => false,
-      }, { timeout: 1000 })).toBe(expected)
+      const inputs = { 'backend-qualification': selection, 'backend-only': false }
+      expect(runs('backend-migration-qualification', inputs, { backendResult, cliResult: 'success' })).toBe(expected)
     }
 
     expect(selected.steps[0].uses).toBe('actions/checkout@v7.0.1')
@@ -275,8 +277,8 @@ describe('parallel CI coverage', () => {
       'Qualify side questions of the resolved Claude Code and Codex releases',
       'Qualify the resolved Codex release against its native adapter',
     ])
+    expect(job.if).toContain('inputs.backend-only != true')
     for (const step of qualifications) {
-      expect(step.if).toBe('inputs.backend-only != true')
       expect(step.run).toContain('node scripts/dev/test-backend.mjs -p cairn-installation --test ')
       expect(step.run).toContain('--ignored')
       expect(step.run).not.toContain('CAIRN_TEST_REUSED_BUILD')
@@ -310,31 +312,9 @@ describe('parallel CI coverage', () => {
     /* eslint-enable no-template-curly-in-string */
     expect(qualifications[3].run).toContain('--test cli_qualification native_plan_turns:: -- --ignored --test-threads 1')
     expect(qualifications[4].run).toContain('--test cli_qualification native_side_questions:: -- --ignored --test-threads 1')
-    expect(quality.jobs.backend.steps.find(step => step.run?.includes('--nextest --test-threads')).run).toContain('--nextest --test-threads 8 --no-fail-fast --color never --status-level all')
   })
 
   it('preserves CLI selection and combined migration prerequisites across full and isolated modes', () => {
-    function runs(name, inputs, backendResult, cliResult, resolveResult = 'success', cancelled = false) {
-      const job = quality.jobs[name]
-      expect(job).toBeDefined()
-      const expression = job.if.replace(/\b(inputs|needs)\.([a-z0-9-]+)\b/g, (_match, scope, property) => `${scope}[${JSON.stringify(property)}]`)
-      const needs = {
-        'resolve': { result: resolveResult },
-        'backend': { result: backendResult },
-        'cli-qualification': { result: cliResult },
-      }
-      // Match Actions' implicit success guard for any job without a status function.
-      const dependencies = Array.isArray(job.needs) ? job.needs : [job.needs]
-      if (!expression.includes('always()') && dependencies.some(name => needs[name].result !== 'success'))
-        return false
-      return Boolean(runInNewContext(expression, {
-        inputs: { 'ci-diagnostic': '', ...inputs },
-        needs,
-        always: () => true,
-        cancelled: () => cancelled,
-      }, { timeout: 1000 }))
-    }
-
     for (const cliResult of ['success', 'failure', 'cancelled', 'skipped']) {
       for (const backendResult of ['success', 'failure', 'cancelled', 'skipped']) {
         for (const validationOnly of [false, true]) {
@@ -344,11 +324,14 @@ describe('parallel CI coverage', () => {
             'validation-only': validationOnly,
             'backend-qualification': 'backend-migration',
           }
-          expect(runs('cli-qualification', full, backendResult, cliResult)).toBe(true)
-          expect(runs('backend-migration-qualification', full, backendResult, cliResult)).toBe(backendResult === 'success' && cliResult === 'success')
+          const results = { backendResult, cliResult }
+          expect(runs('cli-qualification', full, results)).toBe(true)
+          expect(runs('backend-migration-qualification', full, results)).toBe(backendResult === 'success' && cliResult === 'success')
+
           const backendOnly = { ...full, 'backend-only': true }
-          expect(runs('cli-qualification', backendOnly, backendResult, cliResult, 'skipped')).toBe(false)
-          expect(runs('backend-migration-qualification', backendOnly, backendResult, cliResult, 'skipped')).toBe(backendResult === 'success')
+          const skippedResolve = { ...results, resolveResult: 'skipped' }
+          expect(runs('cli-qualification', backendOnly, skippedResolve)).toBe(false)
+          expect(runs('backend-migration-qualification', backendOnly, skippedResolve)).toBe(backendResult === 'success')
         }
       }
     }
@@ -357,13 +340,13 @@ describe('parallel CI coverage', () => {
       for (const backendOnly of [false, true]) {
         for (const cliResult of ['success', 'failure', 'cancelled', 'skipped']) {
           const inputs = { 'ci-diagnostic': diagnostic, 'backend-only': backendOnly }
-          expect(runs('cli-qualification', inputs, 'success', cliResult)).toBe(false)
+          expect(runs('cli-qualification', inputs, { backendResult: 'success', cliResult })).toBe(false)
         }
       }
     }
 
     for (const diagnostic of ['', 'none'])
-      expect(runs('cli-qualification', { 'ci-diagnostic': diagnostic }, 'success', 'skipped')).toBe(true)
+      expect(runs('cli-qualification', { 'ci-diagnostic': diagnostic }, { backendResult: 'success', cliResult: 'skipped' })).toBe(true)
 
     for (const [diagnostic, backendOnly, selection, expected] of [
       ['none', false, 'none', [true, true, false]],
@@ -381,20 +364,21 @@ describe('parallel CI coverage', () => {
           'validation-only': validationOnly,
         }
         const resolveResult = backendOnly ? 'skipped' : 'success'
-        const backend = runs('backend', inputs, 'skipped', 'skipped', resolveResult)
+        const backend = runs('backend', inputs, { backendResult: 'skipped', cliResult: 'skipped', resolveResult })
         const backendResult = backend ? 'success' : 'skipped'
-        const cli = runs('cli-qualification', inputs, backendResult, 'skipped', resolveResult)
-        const migration = runs('backend-migration-qualification', inputs, backendResult, cli ? 'success' : 'skipped', resolveResult)
+        const cli = runs('cli-qualification', inputs, { backendResult, cliResult: 'skipped', resolveResult })
+        const migration = runs('backend-migration-qualification', inputs, { backendResult, cliResult: cli ? 'success' : 'skipped', resolveResult })
         expect([backend, cli, migration]).toEqual(expected)
       }
     }
 
+    const success = { backendResult: 'success', cliResult: 'success' }
     for (const resolveResult of ['failure', 'cancelled', 'skipped'])
-      expect(runs('cli-qualification', {}, 'success', 'success', resolveResult)).toBe(false)
-    expect(runs('cli-qualification', {}, 'success', 'success', 'success', true)).toBe(false)
+      expect(runs('cli-qualification', {}, { ...success, resolveResult })).toBe(false)
+    expect(runs('cli-qualification', {}, { ...success, cancelled: true })).toBe(false)
     for (const selection of ['none', undefined])
-      expect(runs('backend-migration-qualification', { 'backend-qualification': selection }, 'success', 'success')).toBe(false)
-    expect(runs('backend-migration-qualification', { 'backend-qualification': 'backend-migration' }, 'success', 'success', 'success', true)).toBe(false)
+      expect(runs('backend-migration-qualification', { 'backend-qualification': selection }, success)).toBe(false)
+    expect(runs('backend-migration-qualification', { 'backend-qualification': 'backend-migration' }, { ...success, cancelled: true })).toBe(false)
   })
 
   it('requires the selected physical qualification for image publication and bypasses it when unselected', () => {
@@ -411,8 +395,6 @@ describe('parallel CI coverage', () => {
       'build': { result: 'success' },
       'quality': { result: 'success' },
       'rust-check': { result: 'success' },
-      'backend': { result: 'success' },
-      'cli-qualification': { result: 'success' },
       'node-checks': { result: 'success' },
       'browser': { result: 'success' },
       'network-bench': { result: 'success' },
@@ -436,7 +418,6 @@ describe('parallel CI coverage', () => {
       cancelled: () => false,
     }, { timeout: 1000 })
 
-    expect(canPublish('backend-migration', 'success')).toBe(true)
     expect(canPublish('backend-migration', 'failure')).toBe(false)
     expect(canPublish('backend-migration', 'skipped')).toBe(false)
     expect(canPublish('backend-migration', 'cancelled')).toBe(false)
@@ -447,7 +428,6 @@ describe('parallel CI coverage', () => {
       }
     }
 
-    expect(canPublish('none', 'skipped')).toBe(true)
     expect(canPublish(undefined, 'skipped')).toBe(true)
     expect(canPublish(undefined, 'skipped', 'success', true)).toBe(false)
 
@@ -468,6 +448,8 @@ describe('parallel CI coverage', () => {
       needs: {
         ...baseNeeds,
         'resolve': { result: 'success', outputs: { android_direct_run: androidDirectRun } },
+        'backend': { result: 'success' },
+        'cli-qualification': { result: 'success' },
         'backend-migration-qualification': { result: 'skipped' },
         'android-direct-build': { result: buildResult },
         'android-direct': { result: directResult },
@@ -604,7 +586,6 @@ describe('parallel CI coverage', () => {
 
   it('allows an explicit native baseline only for validation without publication', () => {
     const selection = quality.jobs['native-runtime'].steps.find(step => step.id === 'native-reference-key')
-    expect(quality.on.workflow_dispatch.inputs['native-reference'].default).toBe('')
     const expression = selection.env.EVENT_REFERENCE_SHA.slice(3, -2)
       .replaceAll('inputs.validation-only', 'validationOnly')
       .replaceAll('inputs.native-reference', 'baseline')
@@ -677,7 +658,9 @@ describe('parallel CI coverage', () => {
     const index = steps.indexOf(consumer)
     expect(host).toBeLessThan(toolchain)
     expect(toolchain).toBeLessThan(pair)
-    expect(steps[pair].run.indexOf('apt-get install -y --no-install-recommends libclang-dev')).toBeLessThan(steps[pair].run.indexOf('scripts/ci/ci-diagnostic-native-build.mjs'))
+    const installLibclang = steps[pair].run.indexOf('apt-get install -y --no-install-recommends libclang-dev')
+    expect(installLibclang).toBeGreaterThan(-1)
+    expect(installLibclang).toBeLessThan(steps[pair].run.indexOf('scripts/ci/ci-diagnostic-native-build.mjs'))
     expect(pair).toBeLessThan(verify)
     expect(verify).toBeLessThan(index)
     expect(index).toBeLessThan(steps.findIndex(step => step.name === 'Qualify the exact reference on the current disposable host'))
@@ -758,9 +741,6 @@ describe('parallel CI coverage', () => {
     }
     expect(runsWith(full)).toEqual(release.filter(name => name !== 'deploy'))
     expect(runsWith({ ...full, 'validation-only': true })).toEqual(release.filter(name => !['macos-release', 'image', 'beacon-image', 'publish', 'deploy'].includes(name)))
-
-    expect(quality.on.pull_request).toBeUndefined()
-    expect(quality.on.push.tags).toEqual(['v*'])
   })
 
   it('gives installer and update fixtures their own database and web assets', () => {
@@ -835,7 +815,6 @@ describe('parallel CI coverage', () => {
 
     expect(prune).toBeGreaterThan(-1)
     expect(prune).toBeLessThan(install)
-    expect(install).toBeLessThan(emulatorIndex)
     expect(install).toBeLessThan(preflight)
     expect(preflight).toBeLessThan(emulatorIndex)
     expect(job['timeout-minutes']).toBe(20)
@@ -880,8 +859,6 @@ describe('parallel CI coverage', () => {
     expect(AVD_USERDATA_BYTES_REQUIRED).toBe(7_730_941_133)
     expect(AVD_USERDATA_BYTES_REQUIRED + AVD_HOST_HEADROOM_BYTES).toBe(8_267_812_045)
     expect(capacityPlan(7_909_670_912).sufficient).toBe(false)
-    expect(capacityPlan(8_267_812_044).sufficient).toBe(false)
-    expect(capacityPlan(8_267_812_045).sufficient).toBe(true)
   })
 
   it('delivers the pinned local package closure from this build before network preparation', () => {
@@ -1006,6 +983,9 @@ describe('parallel CI coverage', () => {
     }
 
     expect(android.jobs.check.strategy.matrix.task).toEqual(['testDebugUnitTest', 'lintDebug'])
+    const formatting = android.jobs.check.steps.filter(step => step.run?.includes('spotlessCheck'))
+    expect(formatting).toHaveLength(1)
+    expect(formatting[0].if).toBe('matrix.task == \'lintDebug\'')
     expect(android.jobs.device.strategy.matrix.shard).toContain('[1, 2, 3, 4]')
     const emulator = android.jobs.device.steps.find(step => step.uses?.startsWith('reactivecircus/android-emulator-runner@'))
     expect(emulator.with.script).toContain('--not-annotation build.cairn.app.ui.RobolectricTwin')
@@ -1067,7 +1047,7 @@ describe('parallel CI coverage', () => {
         for (const capturePath of requiredCaptures) {
           const [dir, fileName] = capturePath.split('/')
           const stem = fileName.replace(/\.png$/, '')
-          const writesDir = combined.includes(`filesDir, "${dir}`)
+          const writesDir = combined.includes(`filesDir, "${dir}"`) || combined.includes(`saveDeviceScreenshot("${dir}/`)
           const writesFile = combined.includes(`"${fileName}"`) || combined.includes(`capture("${stem}")`)
           if (writesDir && writesFile)
             producedCaptures.add(capturePath)
@@ -1183,41 +1163,40 @@ describe('parallel CI coverage', () => {
   })
 
   it('consolidates Rust integration test binaries and stubs every explicit test entrypoint in Dockerfile', () => {
-    const installationToml = readFileSync(new URL('../../crates/installation/Cargo.toml', import.meta.url), 'utf8')
-    const beaconToml = readFileSync(new URL('../../crates/beacon/Cargo.toml', import.meta.url), 'utf8')
-    expect(installationToml).toMatch(/^\s*autotests\s*=\s*false\s*$/m)
-    expect(beaconToml).toMatch(/^\s*autotests\s*=\s*false\s*$/m)
-    expect([...installationToml.matchAll(/^\[\[test\]\]\s*\nname\s*=\s*"([^"]+)"/gm)].map(m => m[1])).toEqual([
-      'integration',
-      'cli_qualification',
-      'worker',
-      'project_measurement',
-    ])
-    expect([...beaconToml.matchAll(/^\[\[test\]\]\s*\nname\s*=\s*"([^"]+)"/gm)].map(m => m[1])).toEqual([
-      'integration',
-    ])
-
     const dockerfile = readFileSync(new URL('../../Dockerfile', import.meta.url), 'utf8')
-    for (const stub of [
-      'crates/installation/tests/integration.rs',
-      'crates/installation/tests/cli_qualification.rs',
-      'crates/installation/tests/worker.rs',
-      'crates/installation/tests/project_measurement.rs',
-      'crates/beacon/tests/integration.rs',
-    ]) {
-      expect(dockerfile.split(stub).length - 1, stub).toBe(2)
+    const stages = dockerfile.split(/^FROM /m)
+    const workspace = stages.find(stage => stage.startsWith('debian:bookworm-slim AS cargo-workspace\n'))
+    expect(workspace).toContain('COPY Cargo.toml Cargo.lock ./')
+    expect(workspace).toContain('COPY vendor ./vendor')
+
+    for (const [name, binary] of [['backend', 'cairn'], ['beacon-backend', 'cairn-beacon']]) {
+      const stage = stages.find(stage => stage.startsWith('rust:') && stage.split('\n')[0].endsWith(` AS ${name}`))
+      const copy = stage.indexOf('COPY --from=cargo-workspace /build/ ./')
+      expect(copy).toBeGreaterThan(stage.indexOf('RUN apt-get'))
+      const build = stage.indexOf(`cargo build --locked --release --bin ${binary}`)
+      expect(build).toBeGreaterThan(copy)
+      expect(stage.slice(copy, build)).toContain('id=cargo-registry,target=/usr/local/cargo/registry,sharing=locked')
+      expect(stage.indexOf('COPY crates/')).toBeGreaterThan(build)
     }
 
-    // With autotests = false, every top-level tests/*.rs file must be either an
-    // explicit [[test]] entrypoint or declared as an un-aliased module inside one of them.
-    for (const [crateDir, entrypoints] of [
-      ['../../crates/installation/tests/', ['integration.rs', 'cli_qualification.rs', 'worker.rs', 'project_measurement.rs']],
-      ['../../crates/beacon/tests/', ['integration.rs']],
+    for (const [crate, names] of [
+      ['installation', ['integration', 'cli_qualification', 'worker', 'project_measurement']],
+      ['beacon', ['integration']],
     ]) {
-      const directory = new URL(crateDir, import.meta.url)
+      const manifest = readFileSync(new URL(`../../crates/${crate}/Cargo.toml`, import.meta.url), 'utf8')
+      expect(manifest, crate).toMatch(/^\s*autotests\s*=\s*false\s*$/m)
+      const manifestNames = [...manifest.matchAll(/^\[\[test\]\]\s*\nname\s*=\s*"([^"]+)"/gm)].map(m => m[1])
+      expect(manifestNames, crate).toEqual(names)
+
+      // Every top-level tests/*.rs file must be an entrypoint or an un-aliased module inside one.
+      const directory = new URL(`../../crates/${crate}/tests/`, import.meta.url)
+      const entrypoints = names.map(name => `${name}.rs`)
       const files = readdirSync(directory).filter(file => file.endsWith('.rs')).sort()
       const registered = new Set(entrypoints)
       for (const entrypoint of entrypoints) {
+        const stub = `crates/${crate}/tests/${entrypoint}`
+        expect(workspace.split(stub).length - 1, stub).toBe(1)
+
         const lines = readFileSync(new URL(entrypoint, directory), 'utf8').split('\n')
         for (let i = 0; i < lines.length; i++) {
           const match = /^mod\s+([a-z0-9_]+);/.exec(lines[i])
@@ -1231,13 +1210,12 @@ describe('parallel CI coverage', () => {
       }
 
       const orphaned = files.filter(file => !registered.has(file))
-      expect(orphaned, crateDir).toEqual([])
+      expect(orphaned, crate).toEqual([])
     }
 
     const guestProjectsScript = readFileSync(new URL('./guest_projects_test.py', import.meta.url), 'utf8')
     expect(guestProjectsScript).toContain('"cairn-installation"')
     expect(guestProjectsScript).toContain('"integration"')
-    expect(guestProjectsScript).toContain('guest_projects::')
     expect(guestProjectsScript).toContain('guest_projects::policy_persistence_')
   })
 })

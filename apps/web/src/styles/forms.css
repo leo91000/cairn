@@ -33,19 +33,11 @@
   font-size: 18px;
 }
 
-.token-form > * + * {
-  margin-top: 20px;
-}
-
 .checkbox input {
   width: 14px;
   height: 14px;
   accent-color: light-dark(#4a4583, var(--dark-accent));
   flex-shrink: 0;
-}
-
-.checkbox small {
-  font-size: 12px;
 }
 
 .sr-only {
@@ -58,12 +50,6 @@
   clip: rect(0, 0, 0, 0);
   white-space: nowrap;
   border: 0;
-}
-
-@media (max-width: 900px) {
-  .checkbox small {
-    display: none;
-  }
 }
 
 @media (max-width: 640px) {

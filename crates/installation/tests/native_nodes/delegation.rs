@@ -16,15 +16,7 @@ async fn a_vm_coordinator_can_delegate_only_its_traced_native_authority() {
     assert_eq!(child["nativeAuthorityNodes"], json!([f.node["id"]]));
     let mut run = f.run();
     run["nativeParentChatId"] = parent["chatId"].clone();
-    let node = f.node.clone();
-    let valid = run.clone();
-    assert!(
-        f.service
-            .store
-            .read(move |db| policy::allows(db, &valid, &node))
-            .await
-            .unwrap()
-    );
+    assert!(f.allows(&run, &f.node).await);
     f.service
         .store
         .change_run(
@@ -33,14 +25,7 @@ async fn a_vm_coordinator_can_delegate_only_its_traced_native_authority() {
         )
         .await
         .unwrap();
-    let node = f.node.clone();
-    assert!(
-        !f.service
-            .store
-            .read(move |db| policy::allows(db, &run, &node))
-            .await
-            .unwrap()
-    );
+    assert!(!f.allows(&run, &f.node).await);
 }
 
 #[tokio::test]
@@ -122,13 +107,7 @@ async fn parent_node_grant_reductions_revoke_existing_native_delegation() {
         let mut current = agent.clone();
         current["access"]["nodes"] = nodes.clone();
         f.service.store.put_agent_fixture(current).await.unwrap();
-        let (run, node) = (child.clone(), f.node.clone());
-        let existing_allowed = f
-            .service
-            .store
-            .read(move |db| policy::allows(db, &run, &node))
-            .await
-            .unwrap();
+        let existing_allowed = f.allows(&child, &f.node).await;
         assert_eq!(existing_allowed, retains_grant, "parent nodes {nodes}");
     }
 }
@@ -249,15 +228,7 @@ async fn a_vm_coordinator_directed_by_unrelated_parents_loses_native_delegation(
         existing_native["nativeParentChatId"],
         coordinator_run["chatId"]
     );
-    let valid = existing_native.clone();
-    let node = f.node.clone();
-    assert!(
-        f.service
-            .store
-            .read(move |db| policy::allows(db, &valid, &node))
-            .await
-            .unwrap()
-    );
+    assert!(f.allows(&existing_native, &f.node).await);
 
     let directed = delegated_call(
         &f,
@@ -286,15 +257,7 @@ async fn a_vm_coordinator_directed_by_unrelated_parents_loses_native_delegation(
             .change_run_fixture(parent_b["chatId"].as_str().unwrap(), reduction)
             .await
             .unwrap();
-        let run = existing_native.clone();
-        let node = f.node.clone();
-        assert!(
-            !f.service
-                .store
-                .read(move |db| policy::allows(db, &run, &node))
-                .await
-                .unwrap()
-        );
+        assert!(!f.allows(&existing_native, &f.node).await);
         let denied =
             delegated_call(&f, &c, "create_chat", json!({ "agentId": f.agent["id"] })).await;
         assert_eq!(denied["result"]["isError"], true, "{denied}");
@@ -308,14 +271,7 @@ async fn a_vm_coordinator_directed_by_unrelated_parents_loses_native_delegation(
         )
         .await
         .unwrap();
-    let node = f.node.clone();
-    assert!(
-        !f.service
-            .store
-            .read(move |db| policy::allows(db, &existing_native, &node))
-            .await
-            .unwrap()
-    );
+    assert!(!f.allows(&existing_native, &f.node).await);
 }
 
 #[tokio::test]
@@ -326,23 +282,16 @@ async fn changing_the_parent_permission_or_node_ceiling_revokes_descendants() {
     child["nativeParentChatId"] = parent["chatId"].clone();
     f.service
         .store
-        .update_run_boundary_fixture(
+        .change_run_fixture(
             parent["chatId"].as_str().unwrap(),
             json!({ "nativeAuthorityNodes": [] }),
         )
         .await
         .unwrap();
-    let (run, node) = (child.clone(), f.node.clone());
-    assert!(
-        !f.service
-            .store
-            .read(move |db| policy::allows(db, &run, &node))
-            .await
-            .unwrap()
-    );
+    assert!(!f.allows(&child, &f.node).await);
     f.service
         .store
-        .update_run_boundary_fixture(
+        .change_run_fixture(
             parent["chatId"].as_str().unwrap(),
             json!({ "nativeAuthorityNodes": [f.node["id"]] }),
         )
@@ -351,14 +300,7 @@ async fn changing_the_parent_permission_or_node_ceiling_revokes_descendants() {
     let mut agent = parent["snapshot"]["agent"].clone();
     agent["access"]["installation"] = false.into();
     f.service.store.put_agent_fixture(agent).await.unwrap();
-    let node = f.node.clone();
-    assert!(
-        !f.service
-            .store
-            .read(move |db| policy::allows(db, &child, &node))
-            .await
-            .unwrap()
-    );
+    assert!(!f.allows(&child, &f.node).await);
 }
 
 #[tokio::test]
@@ -392,18 +334,22 @@ async fn scheduled_native_conversations_recheck_the_rule_creators_node_access() 
     assert_eq!(status, StatusCode::OK, "{rule}");
     assert_eq!(rule["nativeAuthority"], true, "{rule}");
     let run_now = format!("/api/hook-rules/{}/run", text(&rule, "id"));
-    let (status, queued) = f
-        .call(
-            &f.trusted,
-            "POST",
-            &run_now,
-            json!({ "ruleId": rule["id"] }),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{queued}");
-    cairn_installation::rules::engine::tick(&f.service)
-        .await
-        .unwrap();
+    let trigger = async || {
+        let (status, queued) = f
+            .call(
+                &f.trusted,
+                "POST",
+                &run_now,
+                json!({ "ruleId": rule["id"] }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{queued}");
+        cairn_installation::rules::engine::tick(&f.service)
+            .await
+            .unwrap();
+    };
+
+    trigger().await;
     f.service.chat_tick(&HashSet::new()).await.unwrap();
     let chats = f.service.chat_list().await.unwrap();
     assert_eq!(chats.len(), 1, "{chats:?}");
@@ -416,18 +362,7 @@ async fn scheduled_native_conversations_recheck_the_rule_creators_node_access() 
     node["nativeAccounts"] = json!([]);
     f.service.store.put_node_fixture(node).await.unwrap();
     assert!(placement::check(&f.service, &run).await.is_err());
-    let (status, queued) = f
-        .call(
-            &f.trusted,
-            "POST",
-            &run_now,
-            json!({ "ruleId": rule["id"] }),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{queued}");
-    cairn_installation::rules::engine::tick(&f.service)
-        .await
-        .unwrap();
+    trigger().await;
     let chats = f.service.chat_list().await.unwrap();
     assert_eq!(chats.len(), 1, "{chats:?}");
 }

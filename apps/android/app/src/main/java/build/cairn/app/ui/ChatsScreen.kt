@@ -221,7 +221,7 @@ internal fun ChatPage(
     val synced = live.synced && !live.catchingUp
     // If the stream wins the race against the POST, recheck after acknowledgement.
     LaunchedEffect(synced, chat?.execution, composer.acceptedMessage) {
-        if (synced) chat?.execution?.let { Analytics.client.observeTurn(it) }
+        if (synced) chat?.execution?.let { Analytics.observeTurn(it) }
     }
     // The member's agents may load after the new conversation opened, and a kept message may be
     // meant for an agent deleted since.
@@ -368,8 +368,27 @@ internal fun ChatPage(
         }
     // A failed or interrupted turn never resumes its wakeup, even when the record lingers.
     val pendingWakeup = liveWakeup(chat)
+    // A quiet stream must also remove a usage warning when its window ends.
+    var lastReset by remember(id) { mutableLongStateOf(0L) }
+    val nextReset =
+        remember(live.entries, lastReset) {
+            val now = System.currentTimeMillis()
+            live.entries
+                .minOfOrNull { card ->
+                    val notice = (card.content as? build.cairn.contracts.TimelineContent.C)?.notice
+                    notice?.usageResetAt(now) ?: Long.MAX_VALUE
+                }
+                ?.takeUnless { it == Long.MAX_VALUE }
+        }
+    LaunchedEffect(nextReset) {
+        if (nextReset != null) {
+            delay(nextReset - System.currentTimeMillis())
+            lastReset = System.currentTimeMillis()
+        }
+    }
     val history =
         remember(
+            lastReset,
             live.events,
             live.entries,
             live.state?.artifacts,
@@ -494,7 +513,6 @@ internal fun ChatPage(
     val positionReady =
         rememberHistoryPosition(
             vm,
-            state,
             savedPath ?: "/chats/stream",
             live,
             listState,
@@ -992,7 +1010,6 @@ internal fun ChatPage(
         chat != null &&
             timeline.isNotEmpty() &&
             !readOnly &&
-            !noAgent &&
             composer.editing == null &&
             !held &&
             pending.isEmpty() &&
@@ -1009,7 +1026,7 @@ internal fun ChatPage(
     val compact = canFoldComposer && !writing
     val bottomInset = LocalChatBottomInset.current
     val unfolding = rememberComposerArrival(newChat = id == null)
-    val floating = chat != null && !readOnly && !noAgent
+    val floating = chat != null && !readOnly
     var footerHeight by remember(id) { mutableIntStateOf(0) }
     val overlap =
         if (floating) with(LocalDensity.current) { footerHeight.toDp() } + bottomInset else 0.dp
@@ -1129,6 +1146,7 @@ internal fun ChatPage(
                         newChat = id == null,
                     )
                 val notableStatus = conversation.status.takeUnless { conversation.isPlace }
+                val wakeup = scheduledWakeup(chat)
 
                 fun openParent(parent: String) {
                     panelOpen = false
@@ -1141,8 +1159,11 @@ internal fun ChatPage(
                     diskWait = diskWait,
                     project = headerProject,
                     status =
-                        if (scheduledWakeup(chat) != null) statusLabel("waiting")
-                        else notableStatus,
+                        when {
+                            continuesGoal(wakeup) -> GOAL_CONTINUES
+                            wakeup != null -> statusLabel("waiting")
+                            else -> notableStatus
+                        },
                     harness = chat?.provider,
                     requester = chat?.requester,
                     openRequester = ::openParent,
@@ -1242,8 +1263,7 @@ internal fun ChatPage(
                                 val now = rememberNow(waitingTasks.since)
                                 "${waitingStep(waitingTasks).title} · ${elapsed(waitingTasks.since, now)}"
                             } else if (active) "L’agent travaille…"
-                            else if (scheduledWakeup(chat) != null)
-                                waitStatus(chat!!.wakeup!!, rememberNow(chat.wakeup?.id))
+                            else if (wakeup != null) waitStatus(wakeup, rememberNow(wakeup.id))
                             else if (chat?.execution?.status in listOf("failed", "interrupted"))
                                 statusLabel(chat?.execution?.status.orEmpty())
                             else "Prêt"
@@ -1342,7 +1362,6 @@ internal fun ChatPage(
                         go()
                     }
                     val opening = id != null && chat == null
-                    val wakeup = scheduledWakeup(chat)
                     ConversationPanel(
                         title = conversationTitle,
                         status =
@@ -1417,10 +1436,7 @@ internal fun ChatPage(
                                     addTile("Partager", CairnIcons.Upload) {
                                         leavePanel { sharing = true }
                                     }
-                                if (
-                                    alive &&
-                                        canUseAgent(state.usableAgents, chat?.agentId.orEmpty())
-                                )
+                                if (canFork)
                                     addTile("Forker", CairnIcons.Branch) {
                                         leavePanel {
                                             point = null
@@ -2452,9 +2468,6 @@ internal fun ChatPage(
                                             .padding(horizontal = if (compact) 48.dp else 0.dp)
                                             .focusRequester(composerFocus)
                                             .onFocusChanged { if (it.isFocused) beginWriting() }
-                                            // Images pasted or inserted from the keyboard join
-                                            // the
-                                            // attachments.
                                             .contentReceiver { content ->
                                                 val images = pastedImages(content)
                                                 composer.attach(vm, images.uris, images.mediaType)
@@ -2535,9 +2548,6 @@ internal fun ChatPage(
                                             }
                                         },
                                     )
-                                    // Message first, then one toolbar: attach,
-                                    // agent/model/effort,
-                                    // send.
                                     Row(
                                         Modifier.fillMaxWidth(),
                                         verticalAlignment = Alignment.CenterVertically,
@@ -2547,10 +2557,7 @@ internal fun ChatPage(
                                         ActionIcon(
                                             "Joindre",
                                             CairnIcons.Plus,
-                                            !state.busy &&
-                                                !readOnly &&
-                                                !noAgent &&
-                                                composer.attachments.size < 8,
+                                            composerEnabled && composer.attachments.size < 8,
                                         ) {
                                             attaching = true
                                         }
@@ -2574,7 +2581,7 @@ internal fun ChatPage(
                                                     defaultReasoning,
                                                     inherit = inheritedAssistant != null,
                                                     conversationDefault = inheritConversation,
-                                                    enabled = !state.busy && !readOnly && !noAgent,
+                                                    enabled = composerEnabled,
                                                     refresh = {
                                                         vm.refreshModels(chosenProvider)
                                                     },
@@ -2634,19 +2641,6 @@ internal fun ChatPage(
                                                     )
                                                 },
                                             )
-                                        val canSend =
-                                            !planBlocked &&
-                                                !state.busy &&
-                                                !readOnly &&
-                                                !noAgent &&
-                                                composer.rejected.isEmpty() &&
-                                                composer.uploadProgress.isEmpty() &&
-                                                (composer.text.isNotBlank() ||
-                                                    composer.attachments.isNotEmpty()) &&
-                                                (id == null || chat != null) &&
-                                                live.error == null
-                                        // Without access a leftover draft cannot be sent, so
-                                        // stopping stays offered.
                                         val hasDraft =
                                             composer.text.isNotBlank() ||
                                                 composer.attachments.isNotEmpty()
@@ -2668,6 +2662,14 @@ internal fun ChatPage(
                                             ) {
                                                 followupEditor = FollowupEditor(composer.text)
                                             }
+                                        val canSend =
+                                            !planBlocked &&
+                                                composerEnabled &&
+                                                composer.rejected.isEmpty() &&
+                                                composer.uploadProgress.isEmpty() &&
+                                                hasDraft &&
+                                                (id == null || chat != null) &&
+                                                live.error == null
                                         // During a reply, sending joins the agent's turn; the
                                         // clock queues the message for the next one.
                                         if (
@@ -2689,6 +2691,8 @@ internal fun ChatPage(
                                             ) {
                                                 send("queue")
                                             }
+                                        // Without access a leftover draft cannot be sent, so
+                                        // stopping stays offered.
                                         if (
                                             (chat?.execution?.stoppable == true ||
                                                 chat?.wakeup != null) && (!hasDraft || readOnly)

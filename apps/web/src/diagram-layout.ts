@@ -9,20 +9,14 @@ import { layoutPie } from './diagram/pie-layout'
 import { MAX_SCENE_SIDE } from './diagram/scene'
 import { layoutSequence } from './diagram/sequence-layout'
 
-export { layoutGraph } from './diagram/graph-layout'
-export { layoutPie } from './diagram/pie-layout'
 export type {
   Paint,
   PathCommand,
   PathItem,
   Scene,
-  SceneItem,
-  TextItem,
   TextMeasure,
-  Tone,
 } from './diagram/scene'
 export { lineHeight, wrapText } from './diagram/scene'
-export { layoutSequence } from './diagram/sequence-layout'
 
 export function layoutDiagram(diagram: Diagram, measure: TextMeasure): Scene {
   const scene = diagram.kind === 'graph'

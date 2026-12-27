@@ -142,12 +142,22 @@ async fn allowed(f: &Fixture, actor: &Actor) -> bool {
         .run(text(&actor.run, "chatId"))
         .await
         .unwrap();
-    let node = f.node.clone();
-    f.service
+    f.allows(&run, &f.node).await
+}
+
+async fn stored_state(f: &Fixture, actor: &Actor) -> (Value, Value, Vec<String>) {
+    let run = f
+        .service
         .store
-        .read(move |db| policy::allows(db, &run, &node))
+        .run(text(&actor.run, "chatId"))
         .await
-        .unwrap()
+        .unwrap();
+    let chat = f
+        .service
+        .conversation_boundary(text(&actor.chat, "id"))
+        .await
+        .unwrap();
+    (run, chat, messages(f, actor).await)
 }
 
 async fn messages(f: &Fixture, actor: &Actor) -> Vec<String> {
@@ -270,18 +280,7 @@ async fn a_vm_descendant_cannot_poison_its_root_native_provenance() {
     let parent = root(&f).await;
     let child = managed(&f, &parent).await;
     assert_eq!(child.run["nativeParentChatId"], parent.run["chatId"]);
-    let before_parent = f
-        .service
-        .store
-        .run(text(&parent.run, "chatId"))
-        .await
-        .unwrap();
-    let before_chat = f
-        .service
-        .conversation_boundary(text(&parent.chat, "id"))
-        .await
-        .unwrap();
-    let before_messages = messages(&f, &parent).await;
+    let before = stored_state(&f, &parent).await;
     let response = send(&f, &child, &parent, &id()).await;
     assert_eq!(response["result"]["isError"], true, "{response}");
     assert!(
@@ -289,22 +288,7 @@ async fn a_vm_descendant_cannot_poison_its_root_native_provenance() {
             .to_string()
             .contains("cyclic native authority lineage")
     );
-    assert_eq!(
-        f.service
-            .store
-            .run(text(&parent.run, "chatId"))
-            .await
-            .unwrap(),
-        before_parent
-    );
-    assert_eq!(
-        f.service
-            .conversation_boundary(text(&parent.chat, "id"))
-            .await
-            .unwrap(),
-        before_chat
-    );
-    assert_eq!(messages(&f, &parent).await, before_messages);
+    assert_eq!(stored_state(&f, &parent).await, before);
 }
 
 #[tokio::test]
@@ -382,24 +366,14 @@ async fn migrating_an_expired_vm_requester_cannot_adopt_its_native_child() {
         .await
         .unwrap();
     assert!(allowed(&f, &child).await);
-    let before_run = f
-        .service
-        .store
-        .run(text(&parent.run, "chatId"))
-        .await
-        .unwrap();
-    let before_chat = f
-        .service
-        .conversation_boundary(text(&parent.chat, "id"))
-        .await
-        .unwrap();
+    let before = stored_state(&f, &parent).await;
     let before_checkpoint = f
         .service
         .store
         .checkpoint_boundary(text(&parent.run, "chatId"))
         .await
         .unwrap();
-    let before_messages = messages(&f, &parent).await;
+
     let response = delegated_call(
         &f,
         &child.configuration,
@@ -418,21 +392,7 @@ async fn migrating_an_expired_vm_requester_cannot_adopt_its_native_child() {
             .to_string()
             .contains("cyclic native authority lineage")
     );
-    assert_eq!(
-        f.service
-            .store
-            .run(text(&parent.run, "chatId"))
-            .await
-            .unwrap(),
-        before_run
-    );
-    assert_eq!(
-        f.service
-            .conversation_boundary(text(&parent.chat, "id"))
-            .await
-            .unwrap(),
-        before_chat
-    );
+    assert_eq!(stored_state(&f, &parent).await, before);
     assert_eq!(
         f.service
             .store
@@ -441,7 +401,7 @@ async fn migrating_an_expired_vm_requester_cannot_adopt_its_native_child() {
             .unwrap(),
         before_checkpoint
     );
-    assert_eq!(messages(&f, &parent).await, before_messages);
+
     assert!(allowed(&f, &child).await);
 
     // A verified installation owner can still explicitly adopt this expired
@@ -489,12 +449,11 @@ async fn fresh_environment_cannot_reserve_or_materialize_after_a_back_edge() {
         let director = on_backend(&f, root(&f).await, "firecracker").await;
         let descendant = on_backend(&f, managed(&f, &source).await, "firecracker").await;
         assert_eq!(descendant.run["nativeParentChatId"], source.run["chatId"]);
-        let (_origin, destination) = if destination_backend == "native" {
-            (&vm, &f.node)
+        let destination = if destination_backend == "native" {
+            &f.node
         } else {
-            (&f.node, &vm)
+            &vm
         };
-        let _point = json!({ "id": id(), "runId": source.run["chatId"], "destination": "s3" });
         let mut snapshot = source.run["snapshot"].clone();
         snapshot["agent"]["access"]["backend"] = destination_backend.into();
         let grant = json!({
@@ -536,18 +495,7 @@ async fn fresh_environment_cannot_reserve_or_materialize_after_a_back_edge() {
                         ..Default::default()
                     },
                 )?;
-                let mut lineage = json!({});
-                for key in [
-                    "nativePrincipals",
-                    "nativeAuthorityNodes",
-                    "nativeParentChatId",
-                    "nativeParentAccess",
-                    "nativeProvenanceUnknown",
-                    "nativePluginGrants",
-                ] {
-                    lineage[key] = saved[key].clone();
-                }
-                db.update_run_boundary(text(&saved, "chatId"), &lineage)
+                db.update_run_boundary(text(&saved, "chatId"), &grant)
             })
             .await
             .unwrap();
@@ -561,7 +509,7 @@ async fn fresh_environment_cannot_reserve_or_materialize_after_a_back_edge() {
         // directing operations correctly refuse to commit this back edge.
         f.service
             .store
-            .update_run_boundary_fixture(
+            .change_run_fixture(
                 text(&director.run, "chatId"),
                 json!({ "nativeParentChatId": descendant.run["chatId"], "nativeParentAccess": "installation" }),
             )
@@ -825,31 +773,12 @@ async fn a_rejected_message_rolls_back_an_otherwise_valid_prospective_parent() {
 async fn a_child_cannot_create_a_cycle_when_resuming_its_conversation_origin() {
     let f = fixture("native").await;
     let conversation = saved_native_conversation(&f).await;
-    let current = f
+    let chat = f
         .service
-        .store
-        .change_run(
-            text(&conversation, "chatId"),
-            cairn_installation::runs::RunChanges::status(cairn_contracts::RunStatus::Running),
-        )
+        .conversation_boundary(text(&conversation, "chatId"))
         .await
         .unwrap();
-    let run = f.service.store.run(&current.chat_id).await.unwrap();
-    let configuration = f
-        .service
-        .mcps
-        .run_configuration(&f.service, &run)
-        .await
-        .unwrap();
-    let origin = Actor {
-        chat: f
-            .service
-            .conversation_boundary(text(&run, "chatId"))
-            .await
-            .unwrap(),
-        run,
-        configuration,
-    };
+    let origin = running(&f, chat).await;
     let child = managed(&f, &origin).await;
     f.service
         .store

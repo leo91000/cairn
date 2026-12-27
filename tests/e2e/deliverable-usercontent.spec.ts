@@ -1,27 +1,16 @@
-import process from 'node:process'
 import { expect, test } from '@playwright/test'
-import { beaconRelayFixture, executeBeaconSql } from './beacon-relay-fixture'
+import { withUserContentBeacon } from './isolated-beacon-fixture'
 
 test('HTML deliverables run their scripts and styles on the isolated user content origin', async ({ page }) => {
   test.setTimeout(60_000)
   // Chromium and WebKit projects may run at once locally.
   const port = test.info().project.name.includes('webkit') ? 4498 : 4497
-  const usercontent = `http://127.0.0.1:${port}`
-  const fixture = await beaconRelayFixture(port)
-  const database = new URL(process.env.CAIRN_BEACON_TEST_DATABASE_URL!)
-  const schema = `usercontent_${crypto.randomUUID().replaceAll('-', '')}`
-  executeBeaconSql(database, `CREATE SCHEMA ${schema}`)
-  const isolated = new URL(database)
-  isolated.searchParams.set('options', `-c search_path=${schema}`)
-  const beacon = fixture.beacon(isolated.toString(), { CAIRN_BEACON_USERCONTENT_ORIGIN: usercontent })
-  try {
-    await fixture.waitForBeacon(beacon)
-
+  await withUserContentBeacon({ port }, async ({ url, usercontent }) => {
     const loader = await fetch(`${usercontent}/`)
-    expect(loader.headers.get('content-security-policy')).toContain(`frame-ancestors ${fixture.url}`)
+    expect(loader.headers.get('content-security-policy')).toContain(`frame-ancestors ${url}`)
     expect((await fetch(`${usercontent}/api/account/session`)).status).toBe(404)
 
-    await page.goto(fixture.url)
+    await page.goto(url)
     await expect(page.locator('#app')).toHaveAttribute('data-usercontent-origin', usercontent)
     await page.evaluate(async (origin) => {
       const frame = document.createElement('iframe')
@@ -63,34 +52,21 @@ test('HTML deliverables run their scripts and styles on the isolated user conten
     await frame.getByRole('button', { name: 'Restart' }).click()
     await expect(frame.locator('body')).toHaveAttribute('data-runs', '2')
     await expect(frame.getByRole('heading', { name: 'Launch ready' })).toBeVisible()
-  }
-  finally {
-    await fixture.close()
-    executeBeaconSql(database, `DROP SCHEMA ${schema} CASCADE`)
-  }
+  })
 })
 
 test('the loader serves installation subdomains and refuses other parents', async ({ page }) => {
   test.setTimeout(60_000)
   const port = test.info().project.name.includes('webkit') ? 4496 : 4495
-  const usercontent = `http://127.0.0.1:${port}`
 
   // Probe readiness on localhost. Node may not resolve the browser's subdomains,
   // and the numeric loopback host serves only user content.
-  const fixture = await beaconRelayFixture(port)
-  const database = new URL(process.env.CAIRN_BEACON_TEST_DATABASE_URL!)
-  const schema = `usercontent_${crypto.randomUUID().replaceAll('-', '')}`
-  executeBeaconSql(database, `CREATE SCHEMA ${schema}`)
-  const isolated = new URL(database)
-  isolated.searchParams.set('options', `-c search_path=${schema}`)
-  const beacon = fixture.beacon(isolated.toString(), {
-    CAIRN_BEACON_ORIGIN: `http://cairn.localhost:${port}`,
-    CAIRN_BEACON_INSTALLATION_SUBDOMAINS: 'true',
-    CAIRN_BEACON_USERCONTENT_ORIGIN: usercontent,
-  })
-  try {
-    await fixture.waitForBeacon(beacon, 7000)
-
+  await withUserContentBeacon({
+    port,
+    origin: `http://cairn.localhost:${port}`,
+    installationSubdomains: true,
+    timeoutMs: 7000,
+  }, async ({ usercontent }) => {
     // Stand-in parent documents; the loader and its policy come from Beacon, fetched
     // outside the browser because Chromium's local network checks block it from them.
     await page.route(url => url.origin === usercontent && url.pathname === '/', async route => route.fulfill({ response: await route.fetch() }))
@@ -130,9 +106,5 @@ test('the loader serves installation subdomains and refuses other parents', asyn
 
     await page.goto(`http://evil.test:${port}/parent`)
     expect(await render(usercontent)).toBe(false)
-  }
-  finally {
-    await fixture.close()
-    executeBeaconSql(database, `DROP SCHEMA ${schema} CASCADE`)
-  }
+  })
 })

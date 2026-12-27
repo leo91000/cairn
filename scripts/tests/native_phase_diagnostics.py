@@ -37,10 +37,8 @@ class NativePhaseDiagnostics:
         self.units = []
         self.entered = []
         self.lock = threading.Lock()
-        self.stopped = threading.Event()
         self.started = time.monotonic()
-        self.thread = threading.Thread(target=self.observe, daemon=True)
-        self.thread.start()
+        threading.Thread(target=self.observe, daemon=True).start()
 
     def enter(self, phase):
         if re.fullmatch(r'[a-z][a-z0-9-]{0,63}', phase) is None:
@@ -108,7 +106,7 @@ class NativePhaseDiagnostics:
                     pythonStacks=stacks, fixtureUnits=unit_samples)
 
     def observe(self):
-        while not self.stopped.is_set():
+        while True:
             try:
                 sample = self.snapshot()
                 encoded = json.dumps(sample)
@@ -128,11 +126,7 @@ class NativePhaseDiagnostics:
                 # The supervisor still records process/kernel counters. A
                 # failed observer is never evidence of a completed native run.
                 pass
-            self.stopped.wait(self.interval)
-
-    def close(self):
-        self.stopped.set()
-        self.thread.join(timeout=5)
+            time.sleep(self.interval)
 
 
 def start(role):

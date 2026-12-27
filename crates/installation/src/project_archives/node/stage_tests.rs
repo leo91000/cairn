@@ -61,15 +61,76 @@ fn run_child(name: &str, temp: &tempfile::TempDir, watchdog: Duration) -> String
     child.stdout
 }
 
+fn write_budget(state: &Path, disk_mib: u64) -> std::io::Result<()> {
+    fs::write(
+        state.join("node-budget.json"),
+        format!(
+            r#"{{"slots":4,"limits":{{"cpu":2,"diskMiB":{disk_mib},"memoryMiB":1024}},"nativeModeProtocol":1}}"#
+        ),
+    )
+}
+
+fn staging_controller(state: &Path, initial: u64) -> Result<Arc<AtomicU64>> {
+    let available = Arc::new(AtomicU64::new(initial));
+    let socket = tokio::net::UnixListener::bind(state.join("controller.sock"))?;
+    let budget = available.clone();
+    let controller = Router::new().route(
+        "/staging-budget",
+        get(move || {
+            let bytes = budget.load(Ordering::Relaxed);
+            async move { axum::Json(serde_json::json!({ "availableBytes": bytes })) }
+        }),
+    );
+    tokio::spawn(async move { axum::serve(socket, controller).await.unwrap() });
+    Ok(available)
+}
+
+async fn serve_manager(manager: Router) -> Result<url::Url> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let master: url::Url = format!("http://{}", listener.local_addr()?)
+        .parse()
+        .unwrap();
+    tokio::spawn(async move { axum::serve(listener, manager).await.unwrap() });
+    Ok(master)
+}
+
+fn partrest_archive() -> Archive {
+    Archive {
+        project_id: crate::config::id(),
+        key: "a".repeat(64),
+        revision: "b".repeat(40),
+        origin_hash: None,
+        hash: blake3::hash(b"partrest").to_hex().to_string(),
+        bytes: 8,
+        logical_bytes: 64 * disk::MIB,
+    }
+}
+
+fn partrest_body(
+    send: tokio::sync::mpsc::UnboundedSender<CancellationToken>,
+    stall_before_eof: bool,
+) -> Body {
+    let first =
+        futures_util::stream::once(async { Ok::<_, std::io::Error>(Bytes::from_static(b"part")) });
+    let last = futures_util::stream::once(async move {
+        let resume = CancellationToken::new();
+        send.send(resume.clone()).unwrap();
+        resume.cancelled().await;
+        Ok::<_, std::io::Error>(Bytes::from_static(b"rest"))
+    });
+    if stall_before_eof {
+        Body::from_stream(first.chain(last).chain(futures_util::stream::pending()))
+    } else {
+        Body::from_stream(first.chain(last))
+    }
+}
+
 fn native_node() -> Result<(PathBuf, PathBuf)> {
     let data = crate::nodes::node_data_dir();
     let state = crate::native::state_dir();
     fs::create_dir(&state)?;
     fs::create_dir(&data)?;
-    fs::write(
-        state.join("node-budget.json"),
-        br#"{"slots":4,"limits":{"cpu":2,"diskMiB":1024,"memoryMiB":1024},"nativeModeProtocol":1}"#,
-    )?;
+    write_budget(&state, 1024)?;
     fs::write(
         state.join("storage-policy.json"),
         br#"{"reserveMiB":64,"reservePercent":1}"#,
@@ -89,52 +150,19 @@ async fn prefetch_beside_conversation_child() -> Result<()> {
     fs::create_dir_all(&conversation)?;
     let _running = crate::file_lock::exclusive(&conversation.join("owner.lock"), "busy")?;
 
-    let available = Arc::new(AtomicU64::new(0));
-    let socket = tokio::net::UnixListener::bind(state.join("controller.sock"))?;
-    let budget = available.clone();
-    let controller = Router::new().route(
-        "/staging-budget",
-        get(move || {
-            let bytes = budget.load(Ordering::Relaxed);
-            async move { axum::Json(serde_json::json!({ "availableBytes": bytes })) }
-        }),
-    );
-    tokio::spawn(async move { axum::serve(socket, controller).await.unwrap() });
+    let available = staging_controller(&state, 0)?;
 
     let (send, mut requests) = tokio::sync::mpsc::unbounded_channel();
     let manager = Router::new().route(
         "/internal/node-workspace/cache/{project}",
         post(move || {
             let send = send.clone();
-            async move {
-                let first = futures_util::stream::once(async {
-                    Ok::<_, std::io::Error>(Bytes::from_static(b"part"))
-                });
-                let last = futures_util::stream::once(async move {
-                    let resume = CancellationToken::new();
-                    send.send(resume.clone()).unwrap();
-                    resume.cancelled().await;
-                    Ok::<_, std::io::Error>(Bytes::from_static(b"rest"))
-                });
-                Body::from_stream(first.chain(last))
-            }
+            async move { partrest_body(send, false) }
         }),
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let master: url::Url = format!("http://{}", listener.local_addr()?)
-        .parse()
-        .unwrap();
-    tokio::spawn(async move { axum::serve(listener, manager).await.unwrap() });
+    let master = serve_manager(manager).await?;
 
-    let archive = Archive {
-        project_id: crate::config::id(),
-        key: "a".repeat(64),
-        revision: "b".repeat(40),
-        origin_hash: None,
-        hash: blake3::hash(b"partrest").to_hex().to_string(),
-        bytes: 8,
-        logical_bytes: 64 * disk::MIB,
-    };
+    let archive = partrest_archive();
     let prefetch = || {
         let run = prefetch_into(
             data.clone(),
@@ -220,26 +248,13 @@ async fn current_archives_child() -> Result<()> {
     const GIB: u64 = 1024 * disk::MIB;
     let (data, state) = native_node()?;
     fs::create_dir_all(data.join("project-archives"))?;
-    let staging = Arc::new(AtomicU64::new(512 * disk::MIB));
-    let budget = staging.clone();
     // Sparse archives still count at their full length.
-    fs::write(
-        state.join("node-budget.json"),
-        br#"{"slots":4,"limits":{"cpu":2,"diskMiB":4096,"memoryMiB":1024},"nativeModeProtocol":1}"#,
-    )?;
+    write_budget(&state, 4096)?;
     fs::write(
         state.join("native-active-allowances-only"),
         crate::nodes::component_runtime(),
     )?;
-    let socket = tokio::net::UnixListener::bind(state.join("controller.sock"))?;
-    let controller = Router::new().route(
-        "/staging-budget",
-        get(move || {
-            let bytes = budget.load(Ordering::Relaxed);
-            async move { axum::Json(serde_json::json!({ "availableBytes": bytes })) }
-        }),
-    );
-    tokio::spawn(async move { axum::serve(socket, controller).await.unwrap() });
+    let staging = staging_controller(&state, 512 * disk::MIB)?;
     let requests = Arc::new(AtomicU64::new(0));
     let counter = requests.clone();
     let manager = Router::new().route(
@@ -249,11 +264,7 @@ async fn current_archives_child() -> Result<()> {
             async { Body::from("tiny") }
         }),
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let master: url::Url = format!("http://{}", listener.local_addr()?)
-        .parse()
-        .unwrap();
-    tokio::spawn(async move { axum::serve(listener, manager).await.unwrap() });
+    let master = serve_manager(manager).await?;
 
     let offer = |hash: String, bytes| CatalogueEntry {
         archive: Archive {
@@ -415,46 +426,19 @@ async fn cold_archive_child() -> Result<()> {
                             return Body::from("extra");
                         }
 
-                        let first = futures_util::stream::once(async {
-                            Ok::<_, std::io::Error>(Bytes::from_static(b"part"))
-                        });
-                        let last = futures_util::stream::once(async move {
-                            let resume = CancellationToken::new();
-                            send.send(resume.clone()).unwrap();
-                            resume.cancelled().await;
-                            Ok::<_, std::io::Error>(Bytes::from_static(b"rest"))
-                        });
-                        if stall_before_eof {
-                            Body::from_stream(
-                                first.chain(last).chain(futures_util::stream::pending()),
-                            )
-                        } else {
-                            Body::from_stream(first.chain(last))
-                        }
+                        partrest_body(send, stall_before_eof)
                     }
                 },
             ),
         );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let master = format!("http://{}", listener.local_addr()?)
-        .parse()
-        .unwrap();
-    tokio::spawn(async move { axum::serve(listener, manager).await.unwrap() });
+    let master = serve_manager(manager).await?;
     let session = Session {
         client: reqwest::Client::new(),
         master,
         token: "fixture".into(),
         attempt: crate::config::id(),
     };
-    let descriptor = Archive {
-        project_id: crate::config::id(),
-        key: "a".repeat(64),
-        revision: "b".repeat(40),
-        origin_hash: None,
-        hash: blake3::hash(b"partrest").to_hex().to_string(),
-        bytes: 8,
-        logical_bytes: 64 * disk::MIB,
-    };
+    let descriptor = partrest_archive();
 
     let extra = Archive {
         project_id: crate::config::id(),
@@ -599,14 +583,12 @@ async fn cold_archive_child() -> Result<()> {
                     stage(&session, &interrupted, &descriptors, None, false, &stop),
                     async {
                         let resume = requests.recv().await.unwrap();
-                        let _storage = crate::file_lock::exclusive(&state.join("storage.lock"),"busy").unwrap();
+                        let _storage =
+                            crate::file_lock::exclusive(&state.join("storage.lock"), "busy")
+                                .unwrap();
                         resume.cancel();
                         foreground_waiter(&state).await;
-                        fs::write(
-                            state.join("node-budget.json"),
-                            br#"{"slots":4,"limits":{"cpu":2,"diskMiB":128,"memoryMiB":1024},"nativeModeProtocol":1}"#,
-                        )
-                        .unwrap();
+                        write_budget(&state, 128).unwrap();
                     }
                 )
             })
@@ -614,10 +596,7 @@ async fn cold_archive_child() -> Result<()> {
             assert_eq!(result.unwrap_err().status, 507);
             assert!(!extra.path(&data).exists());
             assert!(!descriptor.path(&data).exists());
-            fs::write(
-                state.join("node-budget.json"),
-                br#"{"slots":4,"limits":{"cpu":2,"diskMiB":1024,"memoryMiB":1024},"nativeModeProtocol":1}"#,
-            )?;
+            write_budget(&state, 1024)?;
         }
 
         if active && archive_only {
@@ -628,28 +607,23 @@ async fn cold_archive_child() -> Result<()> {
                 ..session.clone()
             };
             let interrupted = run();
-            let (result,())=step("stalled archive refused under a reduced budget",async {
+            let (result, ()) = step("stalled archive refused under a reduced budget", async {
                 tokio::join!(
-                    stage(&stalled,&interrupted,&descriptors,None,true,&stop),
+                    stage(&stalled, &interrupted, &descriptors, None, true, &stop),
                     async {
-                        let resume=requests.recv().await.unwrap();
+                        let resume = requests.recv().await.unwrap();
                         wait_for_partial(&data).await.unwrap();
-                        let _storage=disk::lock(&state).await.unwrap();
-                        fs::write(
-                            state.join("node-budget.json"),
-                            br#"{"slots":4,"limits":{"cpu":2,"diskMiB":896,"memoryMiB":1024},"nativeModeProtocol":1}"#,
-                        ).unwrap();
+                        let _storage = disk::lock(&state).await.unwrap();
+                        write_budget(&state, 896).unwrap();
                         resume.cancel();
                     }
                 )
-            }).await;
+            })
+            .await;
             assert_eq!(result.unwrap_err().status, 507);
             assert!(staging_tree(&data).is_none());
             assert!(!descriptor.path(&data).exists());
-            fs::write(
-                state.join("node-budget.json"),
-                br#"{"slots":4,"limits":{"cpu":2,"diskMiB":1024,"memoryMiB":1024},"nativeModeProtocol":1}"#,
-            )?;
+            write_budget(&state, 1024)?;
         }
 
         let stage_first = stage(&session, &root, &descriptors, None, archive_only, &stop);
@@ -827,10 +801,7 @@ async fn node_archive_retention_child() -> Result<()> {
     const CHUNK: usize = 1024 * 1024;
     let (data, state) = native_node()?;
     fs::create_dir(data.join("runs"))?;
-    fs::write(
-        state.join("node-budget.json"),
-        br#"{"slots":4,"limits":{"cpu":2,"diskMiB":65536,"memoryMiB":1024},"nativeModeProtocol":1}"#,
-    )?;
+    write_budget(&state, 65536)?;
     fs::write(
         state.join("native-active-allowances-only"),
         crate::nodes::component_runtime(),
@@ -898,11 +869,7 @@ async fn node_archive_retention_child() -> Result<()> {
             }
         }),
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let master = format!("http://{}", listener.local_addr()?)
-        .parse()
-        .unwrap();
-    tokio::spawn(async move { axum::serve(listener, manager).await.unwrap() });
+    let master = serve_manager(manager).await?;
 
     for (step, archive) in [
         ("A parent", &large),

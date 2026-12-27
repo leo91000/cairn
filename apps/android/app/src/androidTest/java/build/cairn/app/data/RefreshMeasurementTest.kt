@@ -12,6 +12,9 @@ import build.cairn.app.diagnostics.PerfOperation
 import build.cairn.app.diagnostics.PerfScreen
 import build.cairn.app.diagnostics.Performance
 import build.cairn.app.ui.ResourceSave
+import build.cairn.contracts.AgentReview
+import build.cairn.contracts.CreateAgentInput
+import build.cairn.contracts.createAgent
 import java.io.File
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
@@ -61,9 +64,14 @@ class RefreshMeasurementTest {
             try {
                 withTimeout(30000) { vm.state.first { it.ready && !it.busy } }
                 assertTrue(vm.state.value.session.authenticated)
-                val agent =
-                    vm.api.send<JsonObject>("POST", "/agents", body("name" to "Native measurement"))
-                val agentForm = wireJson.decodeFromJsonElement<Agent>(agent)
+                var agent =
+                    vm.api.createAgent(
+                        CreateAgentInput(
+                            settings = agentSettings(newAgent().copy(name = "Native measurement")),
+                            review = AgentReview(),
+                        )
+                    )
+                val id = agent.id
                 for (route in listOf("relay", "direct")) {
                     vm.api.closeStreams()
                     if (route == "direct") {
@@ -75,77 +83,67 @@ class RefreshMeasurementTest {
                             } while (vm.api.transport.route.value != "direct")
                         }
                     }
-                    for ((kind, record, strategy) in listOf(Triple("agents", agent, "global"))) {
-                        repeat(21) { index ->
-                            withContext(Dispatchers.Main) {
-                                Performance.mainThread = Looper.getMainLooper().thread
-                                Performance.store.clear()
-                                Performance.screen = PerfScreen.ATELIER
-                                Performance.connection =
-                                    if (route == "direct") PerfConnection.DIRECT
-                                    else PerfConnection.RELAY
-                                val id = record["id"]!!.jsonPrimitive.content
-                                val saving = ResourceSave(id)
-                                val editedName = "Native $kind $index"
-                                val started = System.nanoTime()
-                                saving.save(
-                                    vm.api,
-                                    "/$kind",
-                                    {
-                                        wireJson.encodeToJsonElement(
-                                            agentForm.copy(name = editedName)
-                                        )
-                                    },
-                                )
-                                val written = System.nanoTime()
-                                vm.refresh()
-                                assertTrue(
-                                    vm.state.value.agents.any {
-                                        it.id == id && it.name == editedName
+                    repeat(21) { index ->
+                        withContext(Dispatchers.Main) {
+                            Performance.mainThread = Looper.getMainLooper().thread
+                            Performance.store.clear()
+                            Performance.screen = PerfScreen.ATELIER
+                            Performance.connection =
+                                if (route == "direct") PerfConnection.DIRECT
+                                else PerfConnection.RELAY
+                            val saving = ResourceSave(id)
+                            val editedName = "Native agents $index"
+                            val started = System.nanoTime()
+                            saving.save(
+                                vm.api,
+                                "/agents",
+                                { agentSaveBody(agent.copy(name = editedName)) },
+                            )
+                            val written = System.nanoTime()
+                            vm.refresh()
+                            agent = vm.state.value.agents.single { it.id == id }
+                            assertEquals(editedName, agent.name)
+                            val finished = System.nanoTime()
+                            val snapshot = Performance.store.snapshot()
+                            assertEquals(route, vm.api.transport.route.value)
+                            // Resource calls above start on Main. Direct grant renewal runs
+                            // on IO and may overlap a sample; retain it in the raw snapshot.
+                            val writes =
+                                snapshot.operations
+                                    .filter { it.operation == PerfOperation.API_WRITE }
+                                    .sumOf { it.startedOnMainThread }
+                            val reads =
+                                snapshot.operations
+                                    .filter { it.operation == PerfOperation.API_READ }
+                                    .sumOf { it.startedOnMainThread }
+                            val allApiRequests =
+                                snapshot.operations
+                                    .filter {
+                                        it.operation == PerfOperation.API_READ ||
+                                            it.operation == PerfOperation.API_WRITE
                                     }
-                                )
-                                val finished = System.nanoTime()
-                                val snapshot = Performance.store.snapshot()
-                                assertEquals(route, vm.api.transport.route.value)
-                                // Resource calls above start on Main. Direct grant renewal runs
-                                // on IO and may overlap a sample; retain it in the raw snapshot.
-                                val writes =
-                                    snapshot.operations
-                                        .filter { it.operation == PerfOperation.API_WRITE }
-                                        .sumOf { it.startedOnMainThread }
-                                val reads =
-                                    snapshot.operations
-                                        .filter { it.operation == PerfOperation.API_READ }
-                                        .sumOf { it.startedOnMainThread }
-                                val allApiRequests =
-                                    snapshot.operations
-                                        .filter {
-                                            it.operation == PerfOperation.API_READ ||
-                                                it.operation == PerfOperation.API_WRITE
-                                        }
-                                        .sumOf { it.count }
-                                val expectedReads = if (strategy == "global") 9L else 2L
-                                assertEquals(1L, writes)
-                                assertEquals(expectedReads, reads)
-                                add(
-                                    buildJsonObject {
-                                        put("route", route)
-                                        put("resource", kind)
-                                        put("strategy", strategy)
-                                        put("first", index == 0)
-                                        put("applicationRequests", reads + writes)
-                                        put(
-                                            "backgroundApiRequests",
-                                            allApiRequests - reads - writes,
-                                        )
-                                        put("writeMs", (written - started) / 1e6)
-                                        put("totalMs", (finished - started) / 1e6)
-                                        put("performance", wireJson.encodeToJsonElement(snapshot))
-                                    }
-                                )
-                            }
-                            delay(2000)
+                                    .sumOf { it.count }
+                            val expectedReads = 4L + codingAgents.size
+                            assertEquals(1L, writes)
+                            assertEquals(expectedReads, reads)
+                            add(
+                                buildJsonObject {
+                                    put("route", route)
+                                    put("resource", "agents")
+                                    put("strategy", "global")
+                                    put("first", index == 0)
+                                    put("applicationRequests", reads + writes)
+                                    put(
+                                        "backgroundApiRequests",
+                                        allApiRequests - reads - writes,
+                                    )
+                                    put("writeMs", (written - started) / 1e6)
+                                    put("totalMs", (finished - started) / 1e6)
+                                    put("performance", wireJson.encodeToJsonElement(snapshot))
+                                }
+                            )
                         }
+                        delay(2000)
                     }
                 }
             } finally {

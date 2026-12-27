@@ -31,6 +31,33 @@ class MarkdownLinksTest {
 
     @Test fun `first tap opens a short link inside a listed table`() = tableLink("    ")
 
+    private fun recordLinks(opened: MutableList<String>) =
+        object : AbstractMarkwonPlugin() {
+            override fun configureConfiguration(builder: MarkwonConfiguration.Builder) {
+                builder.linkResolver { _, link -> opened.add(link) }
+            }
+        }
+
+    private fun View.measureAndLayout() {
+        measure(
+            View.MeasureSpec.makeMeasureSpec(800, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(500, View.MeasureSpec.EXACTLY),
+        )
+        layout(0, 0, 800, 500)
+    }
+
+    private fun View.tap(x: Float, y: Float) {
+        val time = SystemClock.uptimeMillis()
+        for ((action, delay) in listOf(MotionEvent.ACTION_DOWN to 0, MotionEvent.ACTION_UP to 50)) {
+            val event = MotionEvent.obtain(time, time + delay, action, x, y, 0)
+            try {
+                dispatchTouchEvent(event)
+            } finally {
+                event.recycle()
+            }
+        }
+    }
+
     private fun tableLink(nesting: String) {
         Robolectric.buildActivity(Activity::class.java).setup().use { controller ->
             val activity = controller.get()
@@ -38,15 +65,7 @@ class MarkdownLinksTest {
             val markwon =
                 Markwon.builder(activity)
                     .usePlugin(TablePlugin.create(markdownTableTheme(activity)))
-                    .usePlugin(
-                        object : AbstractMarkwonPlugin() {
-                            override fun configureConfiguration(
-                                builder: MarkwonConfiguration.Builder
-                            ) {
-                                builder.linkResolver { _, link -> opened.add(link) }
-                            }
-                        }
-                    )
+                    .usePlugin(recordLinks(opened))
                     .build()
             val view = MarkdownTextView(activity)
             activity.setContentView(view)
@@ -63,11 +82,7 @@ class MarkdownLinksTest {
             )
             val bitmap = Bitmap.createBitmap(800, 500, Bitmap.Config.ARGB_8888)
             repeat(3) {
-                view.measure(
-                    View.MeasureSpec.makeMeasureSpec(800, View.MeasureSpec.EXACTLY),
-                    View.MeasureSpec.makeMeasureSpec(500, View.MeasureSpec.EXACTLY),
-                )
-                view.layout(0, 0, 800, 500)
+                view.measureAndLayout()
                 view.draw(Canvas(bitmap))
                 org.robolectric.shadows.ShadowLooper.idleMainLooper()
             }
@@ -91,14 +106,7 @@ class MarkdownLinksTest {
                     (cell.getPrimaryHorizontal(content.getSpanStart(link)) +
                         cell.getPrimaryHorizontal(content.getSpanEnd(link))) / 2f
             val y = view.layout.getLineTop(line) + padding + extra + cell.getLineBottom(0) / 2f
-            val time = SystemClock.uptimeMillis()
-            for ((action, delay) in
-                listOf(MotionEvent.ACTION_DOWN to 0, MotionEvent.ACTION_UP to 50)) {
-                MotionEvent.obtain(time, time + delay, action, x, y, 0).let { event ->
-                    view.dispatchTouchEvent(event)
-                    event.recycle()
-                }
-            }
+            view.tap(x, y)
             assertEquals(
                 "Cell=${cell.text}, cellWidth=${row.cellWidth()}, line=$line, x=$x, y=$y, offset=${view.layout.getOffsetForHorizontal(line, x)}, span=${text.getSpanStart(row)}..${text.getSpanEnd(row)}",
                 listOf("https://example.com"),
@@ -113,18 +121,7 @@ class MarkdownLinksTest {
         Robolectric.buildActivity(Activity::class.java).setup().use { controller ->
             val activity = controller.get()
             val opened = mutableListOf<String>()
-            val markwon =
-                Markwon.builder(activity)
-                    .usePlugin(
-                        object : AbstractMarkwonPlugin() {
-                            override fun configureConfiguration(
-                                builder: MarkwonConfiguration.Builder
-                            ) {
-                                builder.linkResolver { _, link -> opened.add(link) }
-                            }
-                        }
-                    )
-                    .build()
+            val markwon = Markwon.builder(activity).usePlugin(recordLinks(opened)).build()
             val view = MarkdownTextView(activity)
             activity.setContentView(view)
             view.bind(
@@ -133,24 +130,13 @@ class MarkdownLinksTest {
                     .render("Texte [Documentation](https://example.com) suite")
                     .single(),
             )
-            view.measure(
-                View.MeasureSpec.makeMeasureSpec(800, View.MeasureSpec.EXACTLY),
-                View.MeasureSpec.makeMeasureSpec(500, View.MeasureSpec.EXACTLY),
-            )
-            view.layout(0, 0, 800, 500)
+            view.measureAndLayout()
             val text = view.text as Spanned
             val span = text.getSpans(0, text.length, ClickableSpan::class.java).single()
             val start = text.getSpanStart(span)
             val x = view.layout.getPrimaryHorizontal(start + 2)
             val y = view.layout.getLineBottom(0) / 2f
-            val time = SystemClock.uptimeMillis()
-            for ((action, delay) in
-                listOf(MotionEvent.ACTION_DOWN to 0, MotionEvent.ACTION_UP to 50)) {
-                MotionEvent.obtain(time, time + delay, action, x, y, 0).let { event ->
-                    view.dispatchTouchEvent(event)
-                    event.recycle()
-                }
-            }
+            view.tap(x, y)
             assertEquals(listOf("https://example.com"), opened)
             assertTrue(view.isTextSelectable)
         }

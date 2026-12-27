@@ -5,7 +5,6 @@
 
 local FAILED = "1Password request failed. Check the token, vault permissions, reference, and service account limits."
 
--- Runs `op` for one service account and returns its stdout.
 local function run_op(account, args, stdin)
     return cairn.exec.run({
         program = "op",
@@ -89,8 +88,7 @@ local function op(account, args, stdin)
         or string.find(error, "too many requests", 1, true) or string.find(error, "(429)", 1, true) then
         quota_failure(account, if stdin == nil then "read" else "write")
     end
-    cairn.fail(FAILED)
-    return result.stdout
+    return cairn.fail(FAILED)
 end
 
 local function decode(text)
@@ -101,32 +99,23 @@ local function decode(text)
     return value
 end
 
--- The service account named by the agent, among those granting it.
-local function account(input)
-    local id = input.arguments.account
-    for _, instance in input.instances do
-        if instance.id == id then
-            return id
-        end
-    end
-    cairn.fail("This 1Password account is not authorized.")
-    return id
-end
-
 local function allows_write(instance)
     return instance.settings ~= nil and instance.settings.allowWrite == true
 end
 
--- The same account, only when its owner allowed agents to write with it.
-local function writable_account(input)
-    local id = account(input)
+-- The service account named by the agent, among those granting it.
+local function account(input, require_write)
+    local id = input.arguments.account
+    local failure = "This 1Password account is not authorized."
     for _, instance in input.instances do
-        if instance.id == id and allows_write(instance) then
-            return id
+        if instance.id == id then
+            if not require_write or allows_write(instance) then
+                return id
+            end
+            failure = "Writing is disabled for this 1Password account. The owner can allow it in the service account's permissions."
         end
     end
-    cairn.fail("Writing is disabled for this 1Password account. The owner can allow it in the service account's permissions.")
-    return id
+    return cairn.fail(failure)
 end
 
 local function required(value, message)
@@ -163,20 +152,42 @@ end
 local FIELD_TYPES = { STRING = true, CONCEALED = true, EMAIL = true, URL = true, PHONE = true, OTP = true }
 local FIELDS_FORMAT = 'fields must be a JSON array of 1 to 32 {"field", "value", "type"?} objects with distinct fields.'
 
--- Field assignments: values are never echoed in errors.
-local function assignments(encoded)
+local function field_array(encoded, message)
     local ok, entries = pcall(cairn.json.decode, encoded)
     if not string.match(encoded, "^%s*%[") or not ok or type(entries) ~= "table" or #entries == 0 or #entries > 32 then
-        cairn.fail(FIELDS_FORMAT)
+        cairn.fail(message)
     end
-    local count = 0
-    for _ in entries do
-        count += 1
-    end
-    if count ~= #entries then
-        cairn.fail(FIELDS_FORMAT)
+    if not string.find(encoded, "null", 1, true) then
+        return entries
     end
 
+    -- JSON null becomes nil, so even a trailing null can disappear from the array.
+    -- In valid JSON only a null token can start with n outside a string.
+    local inside_string, escaped, depth = false, false, 0
+    for index = 1, #encoded do
+        local character = string.sub(encoded, index, index)
+        if escaped then
+            escaped = false
+        elseif inside_string and character == "\\" then
+            escaped = true
+        elseif character == '"' then
+            inside_string = not inside_string
+        elseif not inside_string then
+            if character == "[" or character == "{" then
+                depth += 1
+            elseif character == "]" or character == "}" then
+                depth -= 1
+            elseif depth == 1 and character == "n" then
+                cairn.fail(message)
+            end
+        end
+    end
+    return entries
+end
+
+-- Field assignments: values are never echoed in errors.
+local function assignments(encoded)
+    local entries = field_array(encoded, FIELDS_FORMAT)
     local seen = {}
     for _, entry in entries do
         local valid = type(entry) == "table" and type(entry.field) == "string" and entry.field ~= ""
@@ -190,36 +201,46 @@ local function assignments(encoded)
     return entries
 end
 
--- Applies assignments to an item's fields by ID, then label, then label ignoring case, so
--- "Password" still fills a template's built-in password. Unknown fields are added,
--- concealed unless a type is given; existing fields keep theirs, so an edit never reveals
--- a concealed value.
+local function resolve_field(fields, name, writing)
+    local ambiguous = if writing
+        then "A field to set is ambiguous. Use unique field IDs from the template or fields command."
+        else "A requested field is ambiguous. Use unique field IDs from the fields command."
+
+    local function find(matches)
+        local selected
+        for _, field in fields do
+            if not matches(field) then
+                continue
+            end
+            if selected then
+                cairn.fail(ambiguous)
+            end
+            selected = field
+        end
+        return selected
+    end
+
+    local exact = find(function(field) return field.id == name end)
+        or find(function(field) return field.label == name end)
+    if exact or not writing then
+        return exact
+    end
+
+    -- Writes allow "Password" to fill a template's built-in password.
+    local folded = string.lower(name)
+    return find(function(field)
+        return type(field.label) == "string" and string.lower(field.label) == folded
+    end)
+end
+
+-- New fields default to concealed. Existing fields keep their type so an edit
+-- never reveals a concealed value.
 local function assign(item, entries)
     item.fields = item.fields or cairn.array()
-    local matchers = {
-        function(field, name) return field.id == name end,
-        function(field, name) return field.label == name end,
-        function(field, name)
-            return type(field.label) == "string" and string.lower(field.label) == string.lower(name)
-        end,
-    }
     -- Entries are distinct by the field they resolve to, not only by how they name it.
     local assigned = {}
     for _, entry in entries do
-        local selected
-        for _, matches in matchers do
-            for _, field in item.fields do
-                if matches(field, entry.field) then
-                    if selected then
-                        cairn.fail("A field to set is ambiguous. Use unique field IDs from the template or fields command.")
-                    end
-                    selected = field
-                end
-            end
-            if selected then
-                break
-            end
-        end
+        local selected = resolve_field(item.fields, entry.field, true)
 
         if selected then
             if assigned[selected] then
@@ -277,29 +298,12 @@ end
 
 -- One item read for related credentials, without retaining plaintext or unrequested fields.
 operations["read-fields"] = function(input)
-    local encoded = input.arguments.fields
-    local ok, fields = pcall(cairn.json.decode, encoded)
-    if not string.match(encoded, "^%s*%[") or not ok or type(fields) ~= "table" or #fields == 0 or #fields > 32 then
-        cairn.fail("fields must be a JSON array of 1 to 32 distinct field IDs or labels.")
-    end
-    -- JSON null becomes nil in Luau and could otherwise disappear from the array.
-    local inside_string, escaped = false, false
-    for index = 1, #encoded do
-        local character = string.sub(encoded, index, index)
-        if escaped then
-            escaped = false
-        elseif inside_string and character == "\\" then
-            escaped = true
-        elseif character == '"' then
-            inside_string = not inside_string
-        elseif not inside_string and not string.match(character, "[%s%[%],]") then
-            cairn.fail("fields must be a JSON array of 1 to 32 distinct field IDs or labels.")
-        end
-    end
+    local message = "fields must be a JSON array of 1 to 32 distinct field IDs or labels."
+    local fields = field_array(input.arguments.fields, message)
     local requested = {}
     for _, name in fields do
         if type(name) ~= "string" or name == "" or #name > 200 or requested[name] then
-            cairn.fail("fields must be a JSON array of 1 to 32 distinct field IDs or labels.")
+            cairn.fail(message)
         end
         requested[name] = true
     end
@@ -309,20 +313,7 @@ operations["read-fields"] = function(input)
     }))
     local values = {}
     for _, name in fields do
-        local selected
-        for _, key in { "id", "label" } do
-            for _, field in item.fields or {} do
-                if field[key] == name then
-                    if selected then
-                        cairn.fail("A requested field is ambiguous. Use unique field IDs from the fields command.")
-                    end
-                    selected = field
-                end
-            end
-            if selected then
-                break
-            end
-        end
+        local selected = resolve_field(item.fields or {}, name, false)
         if not selected then
             cairn.fail("A requested field does not exist. Use the fields command to find its ID or label.")
         end
@@ -340,7 +331,7 @@ function operations.template(input)
 end
 
 operations["create-item"] = function(input)
-    local id = writable_account(input)
+    local id = account(input, true)
     local entries = if input.arguments.fields then assignments(input.arguments.fields) else {}
 
     -- The category's template carries its built-in fields, such as username and password.
@@ -365,7 +356,7 @@ local REWRITABLE = {
 }
 
 operations["set-fields"] = function(input)
-    local id = writable_account(input)
+    local id = account(input, true)
     local entries = assignments(input.arguments.fields)
 
     -- A cached copy could be stale, and the rewrite would undo newer changes.

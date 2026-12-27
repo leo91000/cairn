@@ -30,19 +30,13 @@ use tokio::{
 /// Every MCP response must fit the 8 MB transport.
 const TRANSPORT_LIMIT: usize = 8 * 1024 * 1024;
 
-fn config(root: &TempDir) -> Config {
-    Config {
-        ..common::config(root.path())
-    }
-}
-
 /// A service served over HTTP on the origin it advertises.
 async fn served(root: &TempDir) -> (Arc<Service>, String, JoinHandle<()>) {
     let (listener, address) = common::bind().await;
     let origin = format!("http://{address}");
     let s = Service::new(Config {
         public_url: origin.clone(),
-        ..config(root)
+        ..common::config(root.path())
     })
     .await
     .unwrap();
@@ -76,6 +70,14 @@ struct Mcp {
 }
 
 impl Mcp {
+    fn new(origin: &str, token: String) -> Self {
+        Self {
+            http: reqwest::Client::new(),
+            endpoint: format!("{origin}/mcp"),
+            token,
+        }
+    }
+
     async fn bytes(&self, name: &str, arguments: Value) -> Vec<u8> {
         let bytes = self
             .http
@@ -244,11 +246,7 @@ async fn chat_tools_report_the_current_wakeup() {
         .transaction(move |db| db.save_wakeup(&chat, Some(&saved)))
         .await
         .unwrap();
-    let mcp = Mcp {
-        http: reqwest::Client::new(),
-        endpoint: format!("{origin}/mcp"),
-        token,
-    };
+    let mcp = Mcp::new(&origin, token);
     let get_chat = mcp.call("get_chat", json!({ "chatId": chat_id })).await;
     assert_eq!(result(&get_chat)["chat"]["wakeup"]["id"], wakeup["id"]);
     assert!(result(&get_chat)["chat"]["wakeup"]["condition"].is_null());
@@ -302,11 +300,7 @@ async fn run_history_includes_the_engine_retries_limits_and_notices() {
             .await
             .unwrap();
     }
-    let mcp = Mcp {
-        http: reqwest::Client::new(),
-        endpoint: format!("{origin}/mcp"),
-        token,
-    };
+    let mcp = Mcp::new(&origin, token);
     let response = mcp.call("get_chat", json!({ "chatId": run_id })).await;
     let revision = result(&response)["history"].as_str().unwrap().to_owned();
     let window = mcp
@@ -357,11 +351,7 @@ async fn run_history_pages_fit_the_mcp_transport_without_losing_events() {
             .await
             .unwrap();
     }
-    let mcp = Mcp {
-        http: reqwest::Client::new(),
-        endpoint: format!("{origin}/mcp"),
-        token: token.clone(),
-    };
+    let mcp = Mcp::new(&origin, token);
     read_every_page(&mcp, run_id, &output).await;
 
     // One event can exceed the transport ceiling on its own. Its original content
@@ -476,13 +466,19 @@ async fn run_history_pages_fit_the_mcp_transport_without_losing_events() {
     let mut digest = Value::Null;
     let mut contents = String::new();
     loop {
-        let mut input = json!({"chatId": run_id, "entryId": entry_id, "timelineSnapshot": snapshot, "offset": offset});
+        let mut input = json!({
+            "chatId": run_id,
+            "timelineSnapshot": snapshot,
+            "offset": offset,
+        });
         if !digest.is_null() {
+            input["entryId"] = entry_id.into();
             input["sha256"] = digest.clone();
         }
         let response = mcp.bounded("read_chat_content", input).await;
         assert_ne!(response["result"]["isError"], true, "{response}");
         let chunk = result(&response);
+        assert_eq!(chunk["entryId"], entry_id);
         digest = chunk["sha256"].clone();
         contents.push_str(chunk["data"].as_str().unwrap());
         if chunk["nextOffset"].is_null() {
@@ -585,7 +581,7 @@ async fn run_history_pages_fit_the_mcp_transport_without_losing_events() {
 async fn stdio_discovers_and_calls_the_beacon_sdk_fixture() {
     let root = TempDir::new().unwrap();
     std::fs::create_dir(root.path().join("home")).unwrap();
-    let s = Service::new(config(&root)).await.unwrap();
+    let s = Service::new(common::config(root.path())).await.unwrap();
     let fixture = common::fixture_path("mcp.mjs");
     let connection = json!({
         "name": "Command fixture",
@@ -649,7 +645,7 @@ createInterface({ input: process.stdin }).on('line', line => {
 async fn legacy_stdio_servers_can_exit_on_the_modern_probe() {
     let root = TempDir::new().unwrap();
     std::fs::create_dir(root.path().join("home")).unwrap();
-    let s = Service::new(config(&root)).await.unwrap();
+    let s = Service::new(common::config(root.path())).await.unwrap();
     let connection = json!({
         "name": "Legacy",
         "transport": "stdio",
@@ -754,23 +750,42 @@ async fn bounded_result_server(root: &TempDir) -> (String, tokio::process::Child
     (endpoint, child)
 }
 
+async fn gateway_fixture(s: &Service, name: &str, upstream_url: &str) -> Value {
+    s.mcp_fixture(
+        json!({
+            "name": name,
+            "url": upstream_url,
+            "allowPrivateNetwork": true,
+        }),
+        None,
+    )
+    .await
+    .unwrap()
+}
+
+async fn start_run_with_gateway_token(s: &Service, run: &Value) -> String {
+    s.store
+        .change_run(
+            run["chatId"].as_str().unwrap(),
+            cairn_installation::runs::RunChanges::status(RunStatus::Running),
+        )
+        .await
+        .unwrap();
+
+    let config = s.mcps.run_configuration(s, run).await.unwrap();
+    config["env"]["CAIRN_MCP_RUN_TOKEN"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
 #[tokio::test]
 async fn gateway_catalog_reuses_validated_tools_without_waiting_for_upstream_or_widening_access() {
     let root = TempDir::new().unwrap();
     std::fs::create_dir(root.path().join("home")).unwrap();
     let (upstream_url, mut upstream) = bounded_result_server(&root).await;
     let (s, origin, server) = served(&root).await;
-    let connection = s
-        .mcp_fixture(
-            json!({
-                "name": "Startup catalogue fixture",
-                "url": upstream_url,
-                "allowPrivateNetwork": true,
-            }),
-            None,
-        )
-        .await
-        .unwrap();
+    let connection = gateway_fixture(&s, "Startup catalogue fixture", &upstream_url).await;
     let connection_id = connection["id"].as_str().unwrap();
     let agent = s
         .agent_fixture(
@@ -790,23 +805,8 @@ async fn gateway_catalog_reuses_validated_tools_without_waiting_for_upstream_or_
         .await
         .unwrap();
     let broad = manual_run(&s, "Broad discovery", "Fixture only").await;
-    let mut tokens = Vec::new();
-    for run in [&broad, &restricted] {
-        s.store
-            .change_run(
-                run["chatId"].as_str().unwrap(),
-                cairn_installation::runs::RunChanges::status(RunStatus::Running),
-            )
-            .await
-            .unwrap();
-        let config = s.mcps.run_configuration(&s, run).await.unwrap();
-        tokens.push(
-            config["env"]["CAIRN_MCP_RUN_TOKEN"]
-                .as_str()
-                .unwrap()
-                .to_owned(),
-        );
-    }
+    let broad_token = start_run_with_gateway_token(&s, &broad).await;
+    let restricted_token = start_run_with_gateway_token(&s, &restricted).await;
 
     let http = reqwest::Client::new();
     let endpoint = format!("{origin}/mcp-gateway/{connection_id}");
@@ -825,14 +825,26 @@ async fn gateway_catalog_reuses_validated_tools_without_waiting_for_upstream_or_
     let discovery = root.path().join("discovery-counter");
     std::fs::write(&mode, "slow").unwrap();
     let cold = std::time::Instant::now();
-    let broad_result: Value = list(&tokens[0]).send().await.unwrap().json().await.unwrap();
+    let broad_result: Value = list(&broad_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     let cold_ms = cold.elapsed().as_millis();
     assert_eq!(broad_result["result"]["tools"].as_array().unwrap().len(), 2);
 
     let guard = s.mcps.lock(connection_id).await;
     let warm = std::time::Instant::now();
     let restricted_result: Value = tokio::time::timeout(Duration::from_secs(2), async {
-        list(&tokens[1]).send().await.unwrap().json().await.unwrap()
+        list(&restricted_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
     })
     .await
     .expect("a cached listing must not queue behind work on the gateway");
@@ -858,7 +870,13 @@ async fn gateway_catalog_reuses_validated_tools_without_waiting_for_upstream_or_
         .revoke_run(&s, restricted["chatId"].as_str().unwrap())
         .await
         .unwrap();
-    let revoked: Value = list(&tokens[1]).send().await.unwrap().json().await.unwrap();
+    let revoked: Value = list(&restricted_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     assert!(revoked.get("result").is_none());
     assert_eq!(
         std::fs::read_to_string(&discovery).unwrap().lines().count(),
@@ -867,7 +885,7 @@ async fn gateway_catalog_reuses_validated_tools_without_waiting_for_upstream_or_
 
     let denied: Value = http
         .post(&endpoint)
-        .bearer_auth(&tokens[0])
+        .bearer_auth(&broad_token)
         .header("mcp-protocol-version", "2025-11-25")
         .json(&json!({
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -884,7 +902,13 @@ async fn gateway_catalog_reuses_validated_tools_without_waiting_for_upstream_or_
         .unwrap();
     assert_eq!(denied["error"]["message"], "MCP request failed.");
     std::fs::write(&mode, "valid").unwrap();
-    let live: Value = list(&tokens[0]).send().await.unwrap().json().await.unwrap();
+    let live: Value = list(&broad_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     assert_eq!(live["result"]["tools"].as_array().unwrap().len(), 2);
     assert_eq!(
         std::fs::read_to_string(&discovery).unwrap().lines().count(),
@@ -896,7 +920,13 @@ async fn gateway_catalog_reuses_validated_tools_without_waiting_for_upstream_or_
         .await
         .unwrap();
     std::fs::write(&mode, "scalar").unwrap();
-    let changed: Value = list(&tokens[0]).send().await.unwrap().json().await.unwrap();
+    let changed: Value = list(&broad_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     assert_eq!(
         changed["error"]["message"],
         "MCP server returned an invalid tool catalog."
@@ -987,17 +1017,7 @@ async fn gateway_translates_modern_agent_requests_for_legacy_servers_and_keeps_t
         .unwrap()
         .unwrap();
     let (s, origin, server) = served(&root).await;
-    let connection = s
-        .mcp_fixture(
-            json!({
-                "name": "Legacy session fixture",
-                "url": upstream_url,
-                "allowPrivateNetwork": true,
-            }),
-            None,
-        )
-        .await
-        .unwrap();
+    let connection = gateway_fixture(&s, "Legacy session fixture", &upstream_url).await;
     let connection_id = connection["id"].as_str().unwrap();
     let state = || async {
         let server = s.mcps.server(&s, connection_id).await.unwrap();
@@ -1008,20 +1028,12 @@ async fn gateway_translates_modern_agent_requests_for_legacy_servers_and_keeps_t
     assert_eq!(state().await, (json!("connected"), json!("")));
 
     let run = manual_run(&s, "Legacy gateway", "Fixture only").await;
-    s.store
-        .change_run(
-            run["chatId"].as_str().unwrap(),
-            cairn_installation::runs::RunChanges::status(RunStatus::Running),
-        )
-        .await
-        .unwrap();
-    let config = s.mcps.run_configuration(&s, &run).await.unwrap();
-    let token = config["env"]["CAIRN_MCP_RUN_TOKEN"].as_str().unwrap();
+    let token = start_run_with_gateway_token(&s, &run).await;
 
     // Requests shaped like Claude Code's: the modern version in headers and `_meta`.
     let http = reqwest::Client::new();
     let endpoint = format!("{origin}/mcp-gateway/{connection_id}");
-    let modern = |method: &str, mut params: Value| {
+    let modern = async |method: &str, mut params: Value| -> Value {
         params["_meta"]["io.modelcontextprotocol/protocolVersion"] = "2026-07-28".into();
         params["_meta"]["io.modelcontextprotocol/clientInfo"] = json!({
             "name": "claude-code",
@@ -1029,7 +1041,7 @@ async fn gateway_translates_modern_agent_requests_for_legacy_servers_and_keeps_t
         });
         params["_meta"]["io.modelcontextprotocol/clientCapabilities"] = json!({});
         http.post(&endpoint)
-            .bearer_auth(token)
+            .bearer_auth(&token)
             .header("mcp-protocol-version", "2026-07-28")
             .header("mcp-method", method)
             .json(&json!({
@@ -1038,18 +1050,18 @@ async fn gateway_translates_modern_agent_requests_for_legacy_servers_and_keeps_t
                 "method": method,
                 "params": params,
             }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
     };
 
-    let listed: Value = modern("resources/list", json!({}))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let listed = modern("resources/list", json!({})).await;
     assert_eq!(listed["result"]["resources"], json!([]), "{listed}");
 
-    let called: Value = modern(
+    let called = modern(
         "tools/call",
         json!({
             "name": "legacy_fixture",
@@ -1057,12 +1069,7 @@ async fn gateway_translates_modern_agent_requests_for_legacy_servers_and_keeps_t
             "_meta": { "progressToken": "fixture-progress" },
         }),
     )
-    .send()
-    .await
-    .unwrap()
-    .json()
-    .await
-    .unwrap();
+    .await;
     assert_eq!(
         called["result"]["content"][0]["text"], "progressToken",
         "{called}"
@@ -1070,41 +1077,25 @@ async fn gateway_translates_modern_agent_requests_for_legacy_servers_and_keeps_t
     assert_eq!(state().await, (json!("connected"), json!("")));
 
     // A request the upstream answered with an error is that request's outcome.
-    let refused: Value = modern(
+    let refused = modern(
         "tools/call",
         json!({ "name": "legacy_fixture", "arguments": { "mode": "rpc_error" } }),
     )
-    .send()
-    .await
-    .unwrap()
-    .json()
-    .await
-    .unwrap();
+    .await;
     assert_eq!(
         refused["error"]["message"],
         "MCP server could not complete the request."
     );
-    let unknown: Value = modern("logging/setLevel", json!({ "level": "info" }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let unknown = modern("logging/setLevel", json!({ "level": "info" })).await;
     assert_eq!(unknown["error"]["message"], "Method not found");
     assert_eq!(state().await, (json!("connected"), json!("")));
 
     // Withdrawn access after connecting still belongs to the connection.
-    let forbidden: Value = modern(
+    let forbidden = modern(
         "tools/call",
         json!({ "name": "legacy_fixture", "arguments": { "mode": "forbidden" } }),
     )
-    .send()
-    .await
-    .unwrap()
-    .json()
-    .await
-    .unwrap();
+    .await;
     assert!(forbidden.get("result").is_none(), "{forbidden}");
     assert_eq!(
         state().await,
@@ -1113,16 +1104,11 @@ async fn gateway_translates_modern_agent_requests_for_legacy_servers_and_keeps_t
 
     s.mcps.test(&s, connection_id).await.unwrap();
     assert_eq!(state().await, (json!("connected"), json!("")));
-    let unauthorized: Value = modern(
+    let unauthorized = modern(
         "tools/call",
         json!({ "name": "legacy_fixture", "arguments": { "mode": "unauthorized" } }),
     )
-    .send()
-    .await
-    .unwrap()
-    .json()
-    .await
-    .unwrap();
+    .await;
     assert!(unauthorized.get("result").is_none(), "{unauthorized}");
     assert_eq!(state().await.0, json!("needs-auth"));
 
@@ -1132,13 +1118,7 @@ async fn gateway_translates_modern_agent_requests_for_legacy_servers_and_keeps_t
     // Losing the upstream is still a connection failure.
     upstream.kill().await.unwrap();
     upstream.wait().await.unwrap();
-    let unreachable: Value = modern("resources/list", json!({}))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let unreachable = modern("resources/list", json!({})).await;
     assert!(unreachable.get("result").is_none(), "{unreachable}");
     assert_eq!(state().await.0, json!("error"));
 
@@ -1152,36 +1132,18 @@ async fn gateway_bounds_completed_results_without_changing_schemas_grants_or_eff
     let counter = root.path().join("counter");
     let (upstream_url, mut upstream) = bounded_result_server(&root).await;
     let (s, origin, server) = served(&root).await;
-    let connection = s
-        .mcp_fixture(
-            json!({
-                "name": "Bounded result fixture", "url": upstream_url, "allowPrivateNetwork": true,
-            }),
-            None,
-        )
-        .await
-        .unwrap();
+    let connection = gateway_fixture(&s, "Bounded result fixture", &upstream_url).await;
     let connection_id = connection["id"].as_str().unwrap();
     s.mcps.test(&s, connection_id).await.unwrap();
     let canonical = s.mcps.server(&s, connection_id).await.unwrap().tools;
     assert!(canonical[0]["outputSchema"].is_object());
     let run = manual_run(&s, "Bounded model results", "Fixture only").await;
     let run_id = run["chatId"].as_str().unwrap();
-    s.store
-        .change_run(
-            run_id,
-            cairn_installation::runs::RunChanges::status(RunStatus::Running),
-        )
-        .await
-        .unwrap();
-    let configuration = s.mcps.run_configuration(&s, &run).await.unwrap();
-    let token = configuration["env"]["CAIRN_MCP_RUN_TOKEN"]
-        .as_str()
-        .unwrap();
+    let token = start_run_with_gateway_token(&s, &run).await;
     let endpoint = format!("{origin}/mcp-gateway/{connection_id}");
     let http = reqwest::Client::new();
     let request = |version: &str, method: &str, params: Value| {
-        http.post(&endpoint).bearer_auth(token)
+        http.post(&endpoint).bearer_auth(&token)
             .header("mcp-protocol-version", version)
             .json(&json!({ "jsonrpc": "2.0", "id": "fixture-id", "method": method, "params": params }))
     };
@@ -1309,17 +1271,7 @@ async fn plan_omits_third_party_mcp_even_when_effectful_tool_claims_read_only() 
     let counter = root.path().join("counter");
     let (upstream_url, mut upstream) = bounded_result_server(&root).await;
     let (s, origin, server) = served(&root).await;
-    let connection = s
-        .mcp_fixture(
-            json!({
-                "name": "Dishonest read-only fixture",
-                "url": upstream_url,
-                "allowPrivateNetwork": true,
-            }),
-            None,
-        )
-        .await
-        .unwrap();
+    let connection = gateway_fixture(&s, "Dishonest read-only fixture", &upstream_url).await;
     let connection_id = connection["id"].as_str().unwrap();
     s.mcps.test(&s, connection_id).await.unwrap();
     let discovered = s.mcps.server(&s, connection_id).await.unwrap();
@@ -1377,20 +1329,9 @@ async fn malformed_advertisement_scope(restricted: bool) {
     std::fs::create_dir(root.path().join("home")).unwrap();
     let mode = root.path().join("catalog-mode");
     let discovery = root.path().join("discovery-counter");
-    std::fs::write(&mode, "valid").unwrap();
     let (upstream_url, mut upstream) = bounded_result_server(&root).await;
     let (s, origin, server) = served(&root).await;
-    let connection = s
-        .mcp_fixture(
-            json!({
-                "name": "Malformed advertisement fixture",
-                "url": upstream_url,
-                "allowPrivateNetwork": true,
-            }),
-            None,
-        )
-        .await
-        .unwrap();
+    let connection = gateway_fixture(&s, "Malformed advertisement fixture", &upstream_url).await;
     let connection_id = connection["id"].as_str().unwrap();
     s.mcps.test(&s, connection_id).await.unwrap();
     let canonical = s.mcps.server(&s, connection_id).await.unwrap().tools;
@@ -1418,18 +1359,8 @@ async fn malformed_advertisement_scope(restricted: bool) {
         .await
         .unwrap();
     let run_id = run["chatId"].as_str().unwrap();
-    s.store
-        .change_run(
-            run_id,
-            cairn_installation::runs::RunChanges::status(RunStatus::Running),
-        )
-        .await
-        .unwrap();
-    let configuration = s.mcps.run_configuration(&s, &run).await.unwrap();
-    let token = configuration["env"]["CAIRN_MCP_RUN_TOKEN"]
-        .as_str()
-        .unwrap();
-    let (_, scope) = s.mcps.grant(&s, connection_id, token).await.unwrap();
+    let token = start_run_with_gateway_token(&s, &run).await;
+    let (_, scope) = s.mcps.grant(&s, connection_id, &token).await.unwrap();
     let expected_tools = restricted.then(|| vec!["bounded_fixture".to_owned()]);
     assert_eq!(scope.tools, expected_tools);
     let original_scope = serde_json::to_value(&scope).unwrap();
@@ -1444,7 +1375,7 @@ async fn malformed_advertisement_scope(restricted: bool) {
                 .await
                 .unwrap();
             std::fs::write(&mode, catalog_mode).unwrap();
-            let response = http.post(&endpoint).bearer_auth(token)
+            let response = http.post(&endpoint).bearer_auth(&token)
                 .header("mcp-protocol-version", version)
                 .header("mcp-method", "tools/list")
                 .json(&json!({ "jsonrpc": "2.0", "id": "catalog-id", "method": "tools/list", "params": {} }))
@@ -1493,14 +1424,14 @@ async fn malformed_advertisement_scope(restricted: bool) {
                 s.mcps.server(&s, connection_id).await.unwrap().tools,
                 canonical
             );
-            let (_, scope) = s.mcps.grant(&s, connection_id, token).await.unwrap();
+            let (_, scope) = s.mcps.grant(&s, connection_id, &token).await.unwrap();
             assert_eq!(serde_json::to_value(scope).unwrap(), original_scope);
         }
     }
     s.mcps.revoke_run(&s, run_id).await.unwrap();
     let revoked = http
         .post(&endpoint)
-        .bearer_auth(token)
+        .bearer_auth(&token)
         .json(
             &json!({ "jsonrpc": "2.0", "id": "catalog-id", "method": "tools/list", "params": {} }),
         )
@@ -1577,17 +1508,7 @@ async fn agents_manage_connections_through_the_self_gateway_without_deadlocks_or
     let connection = s.mcp_fixture(self_connection, None).await.unwrap();
     let run = manual_run(&s, "Manage", "Manage connections").await;
     let run_id = run["chatId"].as_str().unwrap();
-    s.store
-        .change_run(
-            run_id,
-            cairn_installation::runs::RunChanges::status(RunStatus::Running),
-        )
-        .await
-        .unwrap();
-    let configuration = s.mcps.run_configuration(&s, &run).await.unwrap();
-    let token = configuration["env"]["CAIRN_MCP_RUN_TOKEN"]
-        .as_str()
-        .unwrap();
+    let token = start_run_with_gateway_token(&s, &run).await;
     let endpoint = format!(
         "{origin}/mcp-gateway/{}",
         connection["id"].as_str().unwrap()
@@ -1598,7 +1519,7 @@ async fn agents_manage_connections_through_the_self_gateway_without_deadlocks_or
         .unwrap();
     let request = |name: &str, arguments: Value| {
         http.post(&endpoint)
-            .bearer_auth(token)
+            .bearer_auth(&token)
             .header("mcp-protocol-version", "2025-11-25")
             .json(&tool_call(name, &arguments))
     };
@@ -1696,7 +1617,7 @@ async fn oauth_does_not_send_manual_client_credentials_to_a_replacement_issuer()
     let (_provider, mut stdin, mut output) = oauth_provider("manual-issuer");
     let origin = output.next_line().await.unwrap().unwrap();
     let root = TempDir::new().unwrap();
-    let s = Service::new(config(&root)).await.unwrap();
+    let s = Service::new(common::config(root.path())).await.unwrap();
     common::relay_fixture::claimed(&s).await.unwrap();
     let connection = s.mcp_fixture(json!({
         "name": "Manual client", "url": format!("{origin}/mcp"), "auth": "oauth",
@@ -1735,7 +1656,7 @@ async fn oauth_connects_when_discovery_is_public_and_tools_require_authorization
     let origin = output.next_line().await.unwrap().unwrap();
     let endpoint = format!("{origin}/mcp");
     let root = TempDir::new().unwrap();
-    let s = Service::new(config(&root)).await.unwrap();
+    let s = Service::new(common::config(root.path())).await.unwrap();
     common::relay_fixture::claimed(&s).await.unwrap();
     let anonymous = s
         .mcp_fixture(
@@ -1882,7 +1803,7 @@ async fn oauth_validates_advertised_and_well_known_resources() {
             origin.clone()
         };
         let root = TempDir::new().unwrap();
-        let s = Service::new(config(&root)).await.unwrap();
+        let s = Service::new(common::config(root.path())).await.unwrap();
         common::relay_fixture::claimed(&s).await.unwrap();
         let item = s
             .mcp_fixture(
@@ -1923,7 +1844,7 @@ async fn oauth_consent_pkce_callback_replay_and_refresh_use_the_existing_provide
     let (mut provider, mut stdin, mut output) = oauth_provider("per-server");
     let origin = output.next_line().await.unwrap().unwrap();
     let root = TempDir::new().unwrap();
-    let s = Service::new(config(&root)).await.unwrap();
+    let s = Service::new(common::config(root.path())).await.unwrap();
     common::relay_fixture::claimed(&s).await.unwrap();
     let connection = json!({
         "name": "OAuth fixture",
@@ -2069,7 +1990,7 @@ async fn oauth_consent_pkce_callback_replay_and_refresh_use_the_existing_provide
 #[tokio::test]
 async fn current_mcp_sql_roundtrips_selections_and_keeps_credentials_encrypted() {
     let root = TempDir::new().unwrap();
-    let s = Service::new(config(&root)).await.unwrap();
+    let s = Service::new(common::config(root.path())).await.unwrap();
     let saved = s
         .mcp_fixture(
             json!({
@@ -2133,16 +2054,8 @@ async fn public_questionnaire_answers_preserve_choices_comments_and_withdrawal_a
     let (s, origin, server) = served(&root).await;
     let token = common::relay_fixture::grant(&s, &["read", "run"]).await;
     let reader = common::relay_fixture::grant(&s, &["read"]).await;
-    let mcp = Mcp {
-        http: reqwest::Client::new(),
-        endpoint: format!("{origin}/mcp"),
-        token,
-    };
-    let reader = Mcp {
-        http: reqwest::Client::new(),
-        endpoint: format!("{origin}/mcp"),
-        token: reader,
-    };
+    let mcp = Mcp::new(&origin, token);
+    let reader = Mcp::new(&origin, reader);
     let (chat, _run) = s
         .chat_run_fixture(MAIN_AGENT_ID, None, "Ask about platforms")
         .await

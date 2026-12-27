@@ -181,7 +181,7 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Conversation> {
         agent_id: r.get(3)?,
         project_id: r.get(4)?,
         paused: r.get(5)?,
-        lifecycle: decode_enum(r, 6)?.unwrap_or_default(),
+        lifecycle: columns::tag(r, 6)?,
         created_at: r.get(7)?,
         updated_at: r.get(8)?,
         last_activity_at: r.get(9)?,
@@ -204,21 +204,6 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Conversation> {
         environment_error: r.get(26)?,
         environment_retry_after: r.get(27)?,
     })
-}
-
-fn decode_enum(r: &rusqlite::Row<'_>, i: usize) -> rusqlite::Result<Option<ConversationLifecycle>> {
-    let value: Option<String> = r.get(i)?;
-    value
-        .map(|value| {
-            ConversationLifecycle::parse(&value).ok_or_else(|| {
-                rusqlite::Error::InvalidColumnType(
-                    i,
-                    "lifecycle".into(),
-                    rusqlite::types::Type::Text,
-                )
-            })
-        })
-        .transpose()
 }
 
 const NATIVE_RESERVE_GIB: &str = "conversation-retention:native-reserve-gib";
@@ -331,16 +316,11 @@ impl Db<'_> {
     }
 
     pub fn delegated_conversations(&self, requester: &str) -> Result<Vec<Conversation>> {
-        self.read_consistent(|db| {
-            let mut records = db.0.prepare_cached(&format!("SELECT {COLUMNS} FROM conversations JOIN conversation_lineage l ON l.chat_id=conversations.id WHERE l.requester_chat_id=? ORDER BY persisted_at DESC,id"))?.query_map([requester],row)?.collect::<rusqlite::Result<Vec<_>>>()?;
-            let mut wakeups = db.wakeups(None)?;
-            let mut lineages = db.lineages()?;
-            for record in &mut records {
-                record.wakeup = wakeups.remove(&record.id);
-                record.requested_by = lineages.remove(&record.id);
-            }
-            Ok(records)
-        })
+        self.ordered_conversations(
+            "JOIN conversation_lineage l ON l.chat_id=conversations.id
+             WHERE l.requester_chat_id=? ORDER BY persisted_at DESC,id",
+            [requester],
+        )
     }
 
     pub fn chat_id_for_slug(&self, slug: &str) -> Result<Option<String>> {
@@ -497,16 +477,16 @@ impl Db<'_> {
     ) -> Result<Vec<Message>> {
         self.read_consistent(|db| {
             let filter = if message.is_some() {
-                "chat_id=?1 AND id=?2"
+                "m.chat_id=?1 AND m.id=?2"
             } else if undelivered {
-                "chat_id=?1 AND ?2 IS NULL AND status!='delivered'"
+                "m.chat_id=?1 AND ?2 IS NULL AND m.status!='delivered'"
             } else {
-                "chat_id=?1 AND ?2 IS NULL"
+                "m.chat_id=?1 AND ?2 IS NULL"
             };
             // A message a failed or stopped turn returned names the person it went back to.
-            let mut statement = db.0.prepare_cached(&format!("SELECT id,chat_id,revision,text,provider,model,reasoning,speed,mode,status,created_at,question_id,NULL,plan,CASE WHEN status='cancelled' THEN (SELECT json_extract(data,'$') FROM kv WHERE key='message-returned:'||chat_messages.id) END,
-                CASE WHEN status='cancelled' THEN (SELECT json_extract(data,'$') FROM kv WHERE key='message-approval:'||chat_messages.id) END
-                FROM chat_messages WHERE {filter} ORDER BY created_at,rowid"))?;
+            let mut statement = db.0.prepare_cached(&format!("SELECT id,chat_id,revision,text,provider,model,reasoning,speed,mode,status,created_at,question_id,NULL,plan,CASE WHEN status='cancelled' THEN (SELECT json_extract(data,'$') FROM kv WHERE key='message-returned:'||m.id) END,
+                CASE WHEN status='cancelled' THEN (SELECT json_extract(data,'$') FROM kv WHERE key='message-approval:'||m.id) END
+                FROM chat_messages m WHERE {filter} ORDER BY created_at,rowid"))?;
             let rows = statement
                 .query_map(params![chat, message], |r| {
                     let text: String = r.get(3)?;
@@ -538,14 +518,7 @@ impl Db<'_> {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             // One ordered relation read for the entire conversation, avoiding N+1 per message.
             let mut attachments = std::collections::HashMap::<String, Vec<ChatAttachment>>::new();
-            let attachment_filter = if message.is_some() {
-                "m.chat_id=?1 AND a.message_id=?2"
-            } else if undelivered {
-                "m.chat_id=?1 AND ?2 IS NULL AND m.status!='delivered'"
-            } else {
-                "m.chat_id=?1 AND ?2 IS NULL"
-            };
-            let mut statement = db.0.prepare_cached(&format!("SELECT a.message_id,a.attachment_id,a.chat_id,a.name,a.size,a.media_type,a.kind,a.width,a.height,a.digest,a.created_at FROM message_attachments a JOIN chat_messages m ON m.id=a.message_id WHERE {attachment_filter} ORDER BY a.message_id,a.position"))?;
+            let mut statement = db.0.prepare_cached(&format!("SELECT a.message_id,a.attachment_id,a.chat_id,a.name,a.size,a.media_type,a.kind,a.width,a.height,a.digest,a.created_at FROM message_attachments a JOIN chat_messages m ON m.id=a.message_id WHERE {filter} ORDER BY a.message_id,a.position"))?;
             for item in statement.query_map(params![chat, message], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -679,7 +652,6 @@ impl Store {
     }
 
     pub async fn save_conversation_boundary(&self, value: Value) -> Result<Value> {
-        let value = value.clone();
         self.transaction(move |db| db.save_conversation_boundary(&value))
             .await
     }

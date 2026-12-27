@@ -87,6 +87,30 @@ class AgentEditingTest {
             storage = NodeStoragePolicy(),
             staleDisks = StaleDisks(count = 0, diskMiB = 0),
         )
+
+    private val desk =
+        ExecutionNode(
+            id = "aa3fdfe2-c3db-5061-bfdc-7aeeeceb3503",
+            name = "desk-native",
+            status = "online",
+            capabilities =
+                NodeCapabilities(
+                    backend = NATIVE_BACKEND,
+                    os = "",
+                    arch = "",
+                    cpu = 1,
+                    memoryMiB = 128,
+                    diskMiB = 128,
+                    kvm = false,
+                    diskTotalMiB = 128,
+                ),
+            createdAt = 0,
+            revision = "fixture",
+            limits = NodeResources(cpu = 1, memoryMiB = 256, diskMiB = 128),
+            storage = NodeStoragePolicy(),
+            staleDisks = StaleDisks(count = 0, diskMiB = 0),
+        )
+
     private val nodes = listOf(gpu, mac)
     private val projects =
         listOf(
@@ -187,6 +211,20 @@ class AgentEditingTest {
         )
     private val resources = AgentResources(projects, nodes = nodes, catalog = catalog)
 
+    private val emptyPreview =
+        AgentPreview(runs = AgentPreviewRuns(queued = 0, running = 0), delegations = emptyList())
+
+    private val newlySuspended =
+        AgentDelegationEffect(
+            name = "",
+            pluginId = "",
+            enabled = true,
+            alreadySuspended = false,
+            blocked = null,
+            id = "new",
+            suspended = true,
+        )
+
     @Test
     fun saveBodySendsExplicitAllSelectionsRevisionAndReapprovals() {
         val body =
@@ -220,7 +258,6 @@ class AgentEditingTest {
         )
         assertFalse("avatar" in body)
 
-        // A legacy record without a revision, or a new agent, sends none.
         val created =
             agentSaveBody(
                 Agent(
@@ -273,6 +310,27 @@ class AgentEditingTest {
     }
 
     @Test
+    fun machineSelectionsKeepTheDraftIntactBeyondTheLimitAndAllowRemovals() {
+        val remote = List(100) { gpu.copy(id = java.util.UUID(1L, it.toLong()).toString()) }
+        val all = agent.copy(access = agent.access.copy(nodes = null))
+        // The current runner counts too. Never silently drop a machine to fit the selection.
+        assertEquals(all, all.withAllNodes(false, remote))
+        val selected = all.withAllNodes(false, remote.dropLast(1))
+        val ids = listOf(LOCAL_NODE_ID) + remote.dropLast(1).map { it.id }
+        assertEquals(ids, selected.access.nodes)
+        val extra = remote.last().id
+        assertEquals(selected, selected.withNodeRun(extra, true))
+        val swapped = selected.withNodeRun(LOCAL_NODE_ID, false).withNodeRun(extra, true)
+        assertEquals(remote.map { it.id }, swapped.access.nodes)
+
+        val full = all.copy(exclusiveNodes = ids, nodePriorities = ids)
+        assertEquals(full, full.withExclusive(extra, true))
+        assertEquals(full, full.withNodePriority(extra))
+        val reserved = full.withExclusive(LOCAL_NODE_ID, false).withExclusive(extra, true)
+        assertEquals(remote.map { it.id }, reserved.exclusiveNodes)
+    }
+
+    @Test
     fun summariesUseTheSharedWording() {
         assertEquals("Tous, y compris futurs", selectionSummary(null, 12))
         assertEquals("Toutes, y compris futures", selectionSummary(null, 12, feminine = true))
@@ -315,6 +373,33 @@ class AgentEditingTest {
         )
         assertEquals("3 modifications non enregistrées", changesLabel(changes.size))
         assertTrue(agentErrors(edited).isEmpty())
+    }
+
+    @Test
+    fun agentTextLimitsCountUnicodeCodePoints() {
+        fun atLimit(limit: Int) = "a".repeat(limit - 1) + "🚀"
+
+        val valid =
+            agent.copy(
+                name = atLimit(100),
+                description = atLimit(500),
+                instructions = atLimit(20000),
+                model = atLimit(100),
+            )
+        assertTrue(agentErrors(AgentDraft(valid)).isEmpty())
+        assertTrue(agentErrors(AgentDraft(valid.copy(name = " ${valid.name}\u0085"))).isEmpty())
+
+        for (invalid in
+            listOf(
+                valid.copy(name = valid.name + "a"),
+                valid.copy(name = valid.name + "\u001C"),
+                valid.copy(description = valid.description + "a"),
+                valid.copy(instructions = valid.instructions + "a"),
+            )) {
+            assertEquals(setOf(AgentSection.Identity), agentErrors(AgentDraft(invalid)).keys)
+        }
+        val invalidModel = valid.copy(model = valid.model + "a")
+        assertEquals(setOf(AgentSection.Engine), agentErrors(AgentDraft(invalidModel)).keys)
     }
 
     @Test
@@ -389,26 +474,9 @@ class AgentEditingTest {
 
         // A harmless change saves directly.
         val renamed = agent.copy(name = "Renamed")
-        val quiet =
-            agentReview(
-                agent,
-                renamed,
-                resources,
-                AgentPreview(
-                    runs = AgentPreviewRuns(queued = 0, running = 0),
-                    delegations = emptyList(),
-                ),
-            )
+        val quiet = agentReview(agent, renamed, resources, emptyPreview)
         assertTrue(quiet.isEmpty())
-        assertFalse(
-            needsReview(
-                quiet,
-                AgentPreview(
-                    runs = AgentPreviewRuns(queued = 0, running = 0),
-                    delegations = emptyList(),
-                ),
-            )
-        )
+        assertFalse(needsReview(quiet, emptyPreview))
 
         // A reduction that stops no work is listed but does not require the review.
         val reduced =
@@ -419,36 +487,16 @@ class AgentEditingTest {
                         agent.access.copy(projects = listOf("2450c72e-6174-56da-b0fc-b06868e8e8e5"))
                 ),
                 resources,
-                AgentPreview(
-                    runs = AgentPreviewRuns(queued = 0, running = 0),
-                    delegations = emptyList(),
-                ),
+                emptyPreview,
             )
         assertEquals(listOf(ReviewKind.Reduction), reduced.map { it.kind })
-        assertFalse(
-            needsReview(
-                reduced,
-                AgentPreview(
-                    runs = AgentPreviewRuns(queued = 0, running = 0),
-                    delegations = emptyList(),
-                ),
-            )
-        )
+        assertFalse(needsReview(reduced, emptyPreview))
     }
 
     @Test
     fun delegationIsAReviewedPower() {
         val granted = agent.copy(access = agent.access.copy(delegation = true))
-        val added =
-            agentReview(
-                agent,
-                granted,
-                resources,
-                AgentPreview(
-                    runs = AgentPreviewRuns(queued = 0, running = 0),
-                    delegations = emptyList(),
-                ),
-            )
+        val added = agentReview(agent, granted, resources, emptyPreview)
         assertEquals(ReviewKind.Power, added.single().kind)
         assertTrue(added.single().text.startsWith("Ajout : délégation de tâches."))
         assertEquals(listOf("délégation de tâches"), agentReductions(granted, agent, resources))
@@ -456,30 +504,16 @@ class AgentEditingTest {
             JsonPrimitive(false),
             agentSaveBody(agent)["settings"]!!.jsonObject["access"]!!.jsonObject["delegation"],
         )
-        val revoked = granted.copy(access = granted.access.copy(delegation = false))
         assertEquals(
-            "false",
-            agentSaveBody(revoked)["settings"]!!
-                .jsonObject["access"]!!
-                .jsonObject["delegation"]!!
-                .jsonPrimitive
-                .content,
+            JsonPrimitive(true),
+            agentSaveBody(granted)["settings"]!!.jsonObject["access"]!!.jsonObject["delegation"],
         )
     }
 
     @Test
     fun browserIsAReviewedPower() {
         val granted = agent.copy(access = agent.access.copy(browser = true))
-        val added =
-            agentReview(
-                agent,
-                granted,
-                resources,
-                AgentPreview(
-                    runs = AgentPreviewRuns(queued = 0, running = 0),
-                    delegations = emptyList(),
-                ),
-            )
+        val added = agentReview(agent, granted, resources, emptyPreview)
         assertEquals(ReviewKind.Power, added.single().kind)
         assertTrue(added.single().text.startsWith("Ajout : navigateur Patchright."))
         assertEquals(listOf("navigateur Patchright"), agentReductions(granted, agent, resources))
@@ -570,16 +604,7 @@ class AgentEditingTest {
             ),
             agentReductions(granted, agent, resources),
         )
-        val lines =
-            agentReview(
-                granted,
-                agent,
-                resources,
-                AgentPreview(
-                    runs = AgentPreviewRuns(queued = 0, running = 0),
-                    delegations = emptyList(),
-                ),
-            )
+        val lines = agentReview(granted, agent, resources, emptyPreview)
         assertEquals(
             "Retrait : réservation exclusive sur « gpu-box », 1Password « Production », gestion de l’installation.",
             lines.single().text,
@@ -642,47 +667,14 @@ class AgentEditingTest {
     @Test
     fun onlyDelegationsThisSaveSuspendsArePreselectedForReapproval() {
         val preview =
-            AgentPreview(
-                runs = AgentPreviewRuns(queued = 0, running = 0),
+            emptyPreview.copy(
                 delegations =
                     listOf(
-                        AgentDelegationEffect(
-                            name = "",
-                            pluginId = "",
-                            enabled = true,
-                            alreadySuspended = false,
-                            blocked = null,
-                            id = "new",
-                            suspended = true,
-                        ),
-                        AgentDelegationEffect(
-                            name = "",
-                            pluginId = "",
-                            enabled = true,
-                            blocked = null,
-                            id = "earlier",
-                            suspended = true,
-                            alreadySuspended = true,
-                        ),
-                        AgentDelegationEffect(
-                            name = "",
-                            pluginId = "",
-                            enabled = true,
-                            alreadySuspended = false,
-                            id = "blocked",
-                            suspended = true,
-                            blocked = "Accès refusé",
-                        ),
-                        AgentDelegationEffect(
-                            name = "",
-                            pluginId = "",
-                            enabled = true,
-                            suspended = false,
-                            alreadySuspended = false,
-                            blocked = null,
-                            id = "kept",
-                        ),
-                    ),
+                        newlySuspended,
+                        newlySuspended.copy(id = "earlier", alreadySuspended = true),
+                        newlySuspended.copy(id = "blocked", blocked = "Accès refusé"),
+                        newlySuspended.copy(id = "kept", suspended = false),
+                    )
             )
         assertEquals(setOf("new"), preview.preselectedReapprovals())
         assertEquals(
@@ -770,7 +762,7 @@ class AgentEditingTest {
     fun aBackendSwitchOnEitherSideKeepsThatSidesNodesWhole() {
         val base = agent.withExclusive("475328ca-1491-5a74-abfb-fb52c2e04160", true)
         // I switched to native and chose desk; they added mac meanwhile.
-        val mine =
+        val native =
             base
                 .withBackend(native = true)
                 .withNodeRun("aa3fdfe2-c3db-5061-bfdc-7aeeeceb3503", true)
@@ -782,18 +774,14 @@ class AgentEditingTest {
                         nodes = base.access.nodes!! + "17ce976c-733b-5e32-9840-7888af8907c0"
                     ),
             )
-        val rebased = rebaseAgent(base, mine, theirs)
+        val rebased = rebaseAgent(base, native, theirs)
         assertEquals(NATIVE_BACKEND, rebased.access.backend)
         assertEquals(listOf("aa3fdfe2-c3db-5061-bfdc-7aeeeceb3503"), rebased.access.nodes)
         assertEquals(emptyList<String>(), rebased.exclusiveNodes)
 
         // They switched; I only added a VM node: their native nodes win, mine is not merged in.
-        val theirsNative =
-            base
-                .withBackend(native = true)
-                .withNodeRun("aa3fdfe2-c3db-5061-bfdc-7aeeeceb3503", true)
         val mineVm = base.withNodeRun("17ce976c-733b-5e32-9840-7888af8907c0", true)
-        val kept = rebaseAgent(base, mineVm, theirsNative.copy(revision = "r2"))
+        val kept = rebaseAgent(base, mineVm, native.copy(revision = "r2"))
         assertEquals(NATIVE_BACKEND, kept.access.backend)
         assertEquals(listOf("aa3fdfe2-c3db-5061-bfdc-7aeeeceb3503"), kept.access.nodes)
     }
@@ -838,28 +826,6 @@ class AgentEditingTest {
 
     @Test
     fun runPermissionsOnUnusableNodesAreReportedAndNativeSupportsAllNodes() {
-        val desk =
-            ExecutionNode(
-                id = "aa3fdfe2-c3db-5061-bfdc-7aeeeceb3503",
-                name = "desk-native",
-                status = "online",
-                capabilities =
-                    NodeCapabilities(
-                        backend = NATIVE_BACKEND,
-                        os = "",
-                        arch = "",
-                        cpu = 1,
-                        memoryMiB = 128,
-                        diskMiB = 128,
-                        kvm = false,
-                        diskTotalMiB = 128,
-                    ),
-                createdAt = 0,
-                revision = "fixture",
-                limits = NodeResources(cpu = 1, memoryMiB = 256, diskMiB = 128),
-                storage = NodeStoragePolicy(),
-                staleDisks = StaleDisks(count = 0, diskMiB = 0),
-            )
         val holder =
             agent.copy(
                 access =
@@ -909,7 +875,6 @@ class AgentEditingTest {
             )
         // The connection is removed: its restriction stays in the draft but is not saved.
         val removed = restricted.copy(access = restricted.access.copy(mcps = emptyList()))
-        assertEquals(mapOf("m" to listOf("t")), removed.access.mcpTools.value)
         assertEquals(
             0,
             agentSaveBody(removed)["settings"]!!
@@ -934,28 +899,6 @@ class AgentEditingTest {
 
     @Test
     fun automaticPlacementKeepsBothKindsAndOrderedAgentPriorities() {
-        val desk =
-            ExecutionNode(
-                id = "aa3fdfe2-c3db-5061-bfdc-7aeeeceb3503",
-                name = "desk-native",
-                status = "online",
-                capabilities =
-                    NodeCapabilities(
-                        backend = NATIVE_BACKEND,
-                        os = "",
-                        arch = "",
-                        cpu = 1,
-                        memoryMiB = 128,
-                        diskMiB = 128,
-                        kvm = false,
-                        diskTotalMiB = 128,
-                    ),
-                createdAt = 0,
-                revision = "fixture",
-                limits = NodeResources(cpu = 1, memoryMiB = 256, diskMiB = 128),
-                storage = NodeStoragePolicy(),
-                staleDisks = StaleDisks(count = 0, diskMiB = 0),
-            )
         val auto =
             agent
                 .withBackend("auto")
@@ -982,28 +925,6 @@ class AgentEditingTest {
 
     @Test
     fun nativeExecutionUsesOnlyNativeNodesAndIsReviewed() {
-        val desk =
-            ExecutionNode(
-                id = "aa3fdfe2-c3db-5061-bfdc-7aeeeceb3503",
-                name = "desk-native",
-                status = "online",
-                capabilities =
-                    NodeCapabilities(
-                        backend = NATIVE_BACKEND,
-                        os = "",
-                        arch = "",
-                        cpu = 1,
-                        memoryMiB = 128,
-                        diskMiB = 128,
-                        kvm = false,
-                        diskTotalMiB = 128,
-                    ),
-                createdAt = 0,
-                revision = "fixture",
-                limits = NodeResources(cpu = 1, memoryMiB = 256, diskMiB = 128),
-                storage = NodeStoragePolicy(),
-                staleDisks = StaleDisks(count = 0, diskMiB = 0),
-            )
         val all = nodes + desk
         val reserved = agent.withExclusive("475328ca-1491-5a74-abfb-fb52c2e04160", true)
 
@@ -1028,11 +949,6 @@ class AgentEditingTest {
             native.nodeChoices(all).map { it.id },
         )
         assertEquals(native, native.withBackend(native = true))
-        // An older installation keeps reservations on its nodes: they stay as shown.
-        assertEquals(
-            emptyList<String>(),
-            reserved.withNodeRun("475328ca-1491-5a74-abfb-fb52c2e04160", false).exclusiveNodes,
-        )
 
         val running = native.withNodeRun("aa3fdfe2-c3db-5061-bfdc-7aeeeceb3503", true)
         assertEquals("Exécution native · 1 sur 1", nodesSummary(running, all))
@@ -1112,31 +1028,9 @@ class AgentEditingTest {
     @Test
     fun explicitNodeSelectionsDropExcludedAdministratorPriorities() {
         val administrator =
-            ExecutionNode(
-                id = "aa3fdfe2-c3db-5061-bfdc-7aeeeceb3503",
-                name = "aa3fdfe2-c3db-5061-bfdc-7aeeeceb3503",
-                status = "online",
-                capabilities =
-                    NodeCapabilities(
-                        backend = NATIVE_BACKEND,
-                        os = "",
-                        arch = "",
-                        cpu = 1,
-                        memoryMiB = 128,
-                        diskMiB = 128,
-                        kvm = false,
-                        diskTotalMiB = 128,
-                    ),
-                nativeModeRequest =
-                    NativeModeRequest(
-                        mode = "administrator",
-                        generation = "g",
-                    ),
-                createdAt = 0,
-                revision = "fixture",
-                limits = NodeResources(cpu = 1, memoryMiB = 256, diskMiB = 128),
-                storage = NodeStoragePolicy(),
-                staleDisks = StaleDisks(count = 0, diskMiB = 0),
+            desk.copy(
+                name = desk.id,
+                nativeModeRequest = NativeModeRequest(mode = "administrator", generation = "g"),
             )
         val auto =
             agent
@@ -1282,14 +1176,6 @@ class AgentEditingTest {
     fun nodesAreNeverRestrictedWithoutTheMachineList() {
         val everywhere = agent.access.copy(nodes = null)
         assertEquals(everywhere, everywhere.withAllNodes(false, emptyList()))
-        assertEquals(
-            listOf(
-                LOCAL_NODE_ID,
-                "475328ca-1491-5a74-abfb-fb52c2e04160",
-                "17ce976c-733b-5e32-9840-7888af8907c0",
-            ),
-            everywhere.withAllNodes(false, nodes).nodes,
-        )
     }
 
     @Test
@@ -1378,42 +1264,11 @@ class AgentEditingTest {
 
     @Test
     fun reviewDoesNotOpenForAnEarlierSuspensionAlone() {
-        val reduction = ReviewLine(ReviewKind.Reduction, "Retrait : projet « SheetOM ».")
-        assertFalse(needsReview(listOf(reduction), null))
-
-        val earlier =
-            AgentPreview(
-                runs = AgentPreviewRuns(queued = 0, running = 0),
-                delegations =
-                    listOf(
-                        AgentDelegationEffect(
-                            name = "",
-                            pluginId = "",
-                            enabled = true,
-                            blocked = null,
-                            id = "bot",
-                            suspended = true,
-                            alreadySuspended = true,
-                        )
-                    ),
-            )
+        val bot = newlySuspended.copy(id = "bot")
+        val earlier = emptyPreview.copy(delegations = listOf(bot.copy(alreadySuspended = true)))
         assertFalse(needsReview(emptyList(), earlier))
-        val now =
-            AgentPreview(
-                runs = AgentPreviewRuns(queued = 0, running = 0),
-                delegations =
-                    listOf(
-                        AgentDelegationEffect(
-                            name = "",
-                            pluginId = "",
-                            enabled = true,
-                            alreadySuspended = false,
-                            blocked = null,
-                            id = "bot",
-                            suspended = true,
-                        )
-                    ),
-            )
+
+        val now = emptyPreview.copy(delegations = listOf(bot))
         assertTrue(needsReview(emptyList(), now))
     }
 

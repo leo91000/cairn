@@ -1,8 +1,5 @@
 use crate::{config::id, native, nodes};
-use axum::{
-    Json, Router,
-    routing::{get, post},
-};
+use axum::{Router, routing::post};
 use serde_json::json;
 use std::{
     fs,
@@ -79,23 +76,12 @@ async fn project_child() {
     fs::create_dir_all(&target).unwrap();
     fs::write(target.join("old"), "private").unwrap();
 
-    fs::create_dir_all(&state).unwrap();
-    fs::write(
-        state.join("storage-policy.json"),
-        br#"{"reserveMiB":64,"reservePercent":1}"#,
+    let budget_server = nodes::executor::serve_staging_budget(
+        &data,
+        &state,
+        json!({ "availableBytes": 1_048_576, "usedBytes": 0 }),
     )
-    .unwrap();
-    fs::write(
-        state.join("node-budget.json"),
-        br#"{"nativeModeProtocol":1,"slots":1,"limits":{"cpu":1,"memoryMiB":1024,"diskMiB":1024}}"#,
-    )
-    .unwrap();
-    let budget = Router::new().route(
-        "/staging-budget",
-        get(|| async { Json(json!({ "availableBytes": 1048576, "usedBytes": 0 })) }),
-    );
-    let socket = tokio::net::UnixListener::bind(state.join("controller.sock")).unwrap();
-    tokio::spawn(async move { axum::serve(socket, budget).await.unwrap() });
+    .await;
 
     let app = Router::new().route(
         "/internal/node-workspace/{attempt}/seed",
@@ -208,5 +194,6 @@ async fn project_child() {
         .unwrap();
         assert_eq!(fs::read(target.join("old")).unwrap(), b"private");
     }
+    budget_server.abort();
     fs::write(fixture.join("complete"), []).unwrap();
 }

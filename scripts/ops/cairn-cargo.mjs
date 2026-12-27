@@ -88,7 +88,6 @@ function cargoConfigPresent() {
 }
 
 function scheduler(pool) {
-  env.MBX_SCHEDULER = 'true'
   env.MBX_SCHEDULER_PRESSURE = 'true'
   if (!Number.isSafeInteger(pool?.cpus) || pool.cpus < 1
     || !Number.isSafeInteger(pool?.memoryMiB) || pool.memoryMiB < 1) {

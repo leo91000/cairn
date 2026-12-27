@@ -545,13 +545,7 @@ async fn jobs_fixture(
         .unwrap();
     codex_credentials(&service,text(&account,"id"),json!({"access_token":"synthetic","refresh_token":"synthetic-refresh","account_id":"job-journey"})).await;
     let state = Arc::new(JobsController {
-        legacy: Arc::new(Controller {
-            data: service.config.data_dir.clone(),
-            plans: tokio::sync::Mutex::new(Vec::new()),
-            failures: 0,
-            slots: 4,
-            hold: AtomicBool::new(false),
-        }),
+        legacy: Arc::new(Controller::new(&fixture)),
         root: fixture.root.path().to_owned(),
         jobs: tokio::sync::Mutex::new(Registry::new(
             Path::new(env!("CARGO_BIN_EXE_cairn")),
@@ -593,22 +587,57 @@ async fn jobs_fixture(
         leases: AtomicUsize::new(0),
         receipt_requested: tokio::sync::Notify::new(),
     });
-    let (listener, address) = common::bind().await;
     drop(service);
-    common::reconfigure(&mut fixture.service, |config| {
-        config.runner_url = format!("http://{address}");
-    })
-    .await;
-    let server = common::serve(
-        listener,
-        Router::new()
-            .fallback(any(serve_jobs_controller))
-            .with_state(state.clone()),
-    );
+    let app = Router::new()
+        .route(
+            "/runs/{attempt}/artifact",
+            axum::routing::post(|| async { "# Fixture report" }),
+        )
+        .fallback(any(serve_jobs_controller))
+        .with_state(state.clone());
+    let server = fixture.serve_runner(app).await;
     cairn_installation::nodes::refresh_local(&fixture.service)
         .await
         .unwrap();
     (fixture, state, server)
+}
+
+#[tokio::test]
+async fn managed_worker_records_the_artifact_published_during_the_turn() {
+    let (mut fixture, state, server) = jobs_fixture(None).await;
+    let chat = fixture.start_chat(message("Publish a report")).await;
+    fixture.start().await;
+    let run = fixture.chat_run(&chat).await;
+    fixture
+        .until(&run, |run| run["sessionId"] == "fixture-session")
+        .await;
+
+    let plan = state.turns.lock().await[0].0.clone();
+    let report = workspace_call(
+        &plan,
+        "publish_artifact",
+        json!({
+            "path": "/tmp/report.md",
+            "title": "Fixture report",
+            "key": "report",
+        }),
+        71,
+    )
+    .await;
+    let artifact_id = report["id"].as_str().unwrap();
+    tokio::fs::write(state.root.join("finish-provider"), "")
+        .await
+        .unwrap();
+    let completed = fixture.until_finished(&run).await;
+    assert_eq!(completed["status"], RunStatus::Succeeded, "{completed}");
+    let events = fixture.events(&run, 500).await;
+    assert!(
+        events
+            .iter()
+            .any(|event| event["type"] == "artifact" && event["payload"]["id"] == artifact_id)
+    );
+    fixture.stop(false).await;
+    server.abort();
 }
 
 #[tokio::test]
@@ -1235,11 +1264,7 @@ async fn claude_without_a_terminal_frame_stops_before_resuming_its_job_wait() {
                 && run["workspace"].is_string()
         })
         .await;
-    fixture
-        .until_chat(&chat, async |detail| {
-            detail["messages"][0]["status"] == "delivered"
-        })
-        .await;
+    fixture.until_first_message_delivered(&chat).await;
 
     // The local provider fixture has no managed-job controller. Store the same
     // durable wait and receipt that a controller would leave for this run.
@@ -1745,13 +1770,9 @@ async fn verify_managed_job_wait(
     let turns = state.turns.lock().await;
     assert_eq!(turns.len(), 2);
     assert_eq!(turns[0].0["id"], turns[1].0["id"]);
-    assert!(
-        turns[1].0["chat"]
-            .to_string()
-            .contains("measurement-complete")
-    );
-    assert!(turns[1].0["chat"].to_string().contains("exitCode"));
     let resumed_input = turns[1].0["chat"].to_string();
+    assert!(resumed_input.contains("measurement-complete"));
+    assert!(resumed_input.contains("exitCode"));
     if shared_reserve_low {
         assert!(
             resumed_input.contains("shared work volume"),
@@ -1867,6 +1888,21 @@ enum ReceiptExit {
     Multipart,
 }
 
+async fn set_runner_deadline(fixture: &Fixture, mut plan: Value) -> i64 {
+    let deadline = fixture.clock.as_ref().unwrap().millis + 10_000;
+    let plan_path = fixture
+        .service
+        .config
+        .data_dir
+        .join("runner-plans")
+        .join(format!("{}.json", text(&plan, "id")));
+    plan["expires"] = deadline.into();
+    tokio::fs::write(plan_path, serde_json::to_vec(&plan).unwrap())
+        .await
+        .unwrap();
+    deadline
+}
+
 async fn check_shutdown_after_receipt(exit: ReceiptExit) {
     let (mut fixture, state, server) = jobs_fixture(Some(DeadlineCase::Completed)).await;
     let summary = match exit {
@@ -1886,19 +1922,7 @@ async fn check_shutdown_after_receipt(exit: ReceiptExit) {
         .until(&run, |run| run["sessionId"].is_string())
         .await;
     let plan = state.turns.lock().await[0].0.clone();
-    let clock = fixture.clock.as_mut().unwrap();
-    let deadline = clock.millis + 10_000;
-    let plan_path = fixture
-        .service
-        .config
-        .data_dir
-        .join("runner-plans")
-        .join(format!("{}.json", text(&plan, "id")));
-    let mut deadline_plan = plan;
-    deadline_plan["expires"] = deadline.into();
-    tokio::fs::write(plan_path, serde_json::to_vec(&deadline_plan).unwrap())
-        .await
-        .unwrap();
+    let deadline = set_runner_deadline(&fixture, plan).await;
     if exit == ReceiptExit::Multipart {
         let path = fixture.run_directory(&run).join("output/result.md");
         tokio::fs::write(path, summary).await.unwrap();
@@ -1998,19 +2022,7 @@ async fn check_background_deadline(case: DeadlineCase) {
     }
     // The controller's deadline comes before the wait's own timeout. Keep the
     // worker clock fixed until the provider receipt and its success are saved.
-    let clock = fixture.clock.as_ref().unwrap();
-    let deadline = clock.millis + 10_000;
-    let plan_path = fixture
-        .service
-        .config
-        .data_dir
-        .join("runner-plans")
-        .join(format!("{}.json", text(&plan, "id")));
-    let mut deadline_plan = plan.clone();
-    deadline_plan["expires"] = deadline.into();
-    tokio::fs::write(&plan_path, serde_json::to_vec(&deadline_plan).unwrap())
-        .await
-        .unwrap();
+    let deadline = set_runner_deadline(&fixture, plan).await;
     tokio::fs::write(state.root.join("finish-provider"), "")
         .await
         .unwrap();
@@ -2101,26 +2113,6 @@ async fn check_background_deadline(case: DeadlineCase) {
     if case == DeadlineCase::OfflineAtDeadline {
         fixture.start().await;
     }
-    let expected_status = match case {
-        DeadlineCase::Completed
-        | DeadlineCase::DisconnectedDuringActivity
-        | DeadlineCase::GatewayDuringActivity
-        | DeadlineCase::GatewayTimeoutDuringActivity
-        | DeadlineCase::RestartDuringFence
-        | DeadlineCase::OfflineAtDeadline
-        | DeadlineCase::RetiredNativeCleanup => "succeeded",
-        DeadlineCase::InvalidActivity
-        | DeadlineCase::InvalidClose
-        | DeadlineCase::MalformedClose
-        | DeadlineCase::UnexpectedCloseResponse
-        | DeadlineCase::Waiting
-        | DeadlineCase::FlushFailedOnDelete
-        | DeadlineCase::FlushFailedOnWait
-        | DeadlineCase::WaitingWithFlushFailure => "failed",
-        DeadlineCase::ShutdownDuringWait | DeadlineCase::ShutdownDuringWaitWithFlushFailure => {
-            unreachable!("shutdown verified while worker is stopped")
-        }
-    };
     let restarted = matches!(
         case,
         DeadlineCase::RestartDuringFence | DeadlineCase::OfflineAtDeadline
@@ -2141,7 +2133,6 @@ async fn check_background_deadline(case: DeadlineCase) {
     assert!(fixture.checkpoint(&run).await["heldEnvironment"].is_null());
 
     let retired = fixture.service.store.run(&run).await.unwrap();
-    assert_eq!(retired["status"], expected_status, "{}", retired["error"]);
     assert_eq!(retired["recoveryPending"], false);
     let control_fault = match case {
         DeadlineCase::InvalidActivity | DeadlineCase::InvalidClose => {
@@ -2152,21 +2143,26 @@ async fn check_background_deadline(case: DeadlineCase) {
         }
         _ => None,
     };
-    match case {
+    let expected_status = match case {
         DeadlineCase::InvalidActivity
         | DeadlineCase::InvalidClose
         | DeadlineCase::MalformedClose
         | DeadlineCase::UnexpectedCloseResponse => {
             assert_eq!(retired["error"], control_fault.unwrap());
+            "failed"
         }
-        DeadlineCase::Waiting => assert_eq!(
-            retired["error"],
-            "Environment background work reached its time limit."
-        ),
+        DeadlineCase::Waiting => {
+            assert_eq!(
+                retired["error"],
+                "Environment background work reached its time limit."
+            );
+            "failed"
+        }
         DeadlineCase::FlushFailedOnDelete
         | DeadlineCase::FlushFailedOnWait
         | DeadlineCase::WaitingWithFlushFailure => {
             assert!(text(&retired, "error").contains("filesystem could not be flushed"));
+            "failed"
         }
         DeadlineCase::Completed
         | DeadlineCase::DisconnectedDuringActivity
@@ -2178,11 +2174,13 @@ async fn check_background_deadline(case: DeadlineCase) {
             assert_eq!(retired["summary"], completed["summary"]);
             assert_eq!(retired["finishedAt"], completed["finishedAt"]);
             assert!(retired["error"].is_null());
+            "succeeded"
         }
         DeadlineCase::ShutdownDuringWait | DeadlineCase::ShutdownDuringWaitWithFlushFailure => {
             unreachable!("shutdown verified while worker is stopped")
         }
-    }
+    };
+    assert_eq!(retired["status"], expected_status, "{}", retired["error"]);
     assert_eq!(retired["sessionId"], completed["sessionId"]);
     assert_eq!(retired["workspace"], completed["workspace"]);
     let job_id = job_id.to_owned();

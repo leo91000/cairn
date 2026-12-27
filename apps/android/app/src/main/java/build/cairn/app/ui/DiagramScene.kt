@@ -11,8 +11,6 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 import kotlin.math.tan
 
-private val WORDS = Regex("$SPACE+")
-
 /** Break on explicit newlines, then between words to fit `max`, then inside long words. */
 internal fun wrapText(
     text: String,
@@ -24,7 +22,7 @@ internal fun wrapText(
     val lines = mutableListOf<String>()
     for (paragraph in text.split('\n')) {
         var line = ""
-        for (word in paragraph.split(WORDS).filter { it.isNotEmpty() }) {
+        for (word in paragraph.split(SPACES).filter { it.isNotEmpty() }) {
             val candidate = if (line.isNotEmpty()) "$line $word" else word
             if (measure.width(candidate, size, weight) <= max) {
                 line = candidate
@@ -41,42 +39,26 @@ internal fun wrapText(
             }
             val characters = offsets.size - 1
             var start = 0
+            fun fits(length: Int): Boolean {
+                val segment = word.substring(offsets[start], offsets[start + length])
+                return measure.width(segment, size, weight) <= max
+            }
+
             while (start < characters) {
                 val remaining = characters - start
                 var low = 1
                 var high = min(2, remaining)
                 // Grow from the start of each segment, never rescan the entire remaining word.
-                while (
-                    high < remaining &&
-                        measure.width(
-                            word.substring(offsets[start], offsets[start + high]),
-                            size,
-                            weight,
-                        ) <= max
-                ) {
+                while (high < remaining && fits(high)) {
                     low = high
                     high = min(high * 2, remaining)
                 }
-                if (
-                    measure.width(
-                        word.substring(offsets[start], offsets[start + high]),
-                        size,
-                        weight,
-                    ) <= max
-                ) {
+                if (fits(high)) {
                     low = high
                 } else {
                     while (high - low > 1) {
                         val middle = (low + high) / 2
-                        if (
-                            measure.width(
-                                word.substring(offsets[start], offsets[start + middle]),
-                                size,
-                                weight,
-                            ) <= max
-                        )
-                            low = middle
-                        else high = middle
+                        if (fits(middle)) low = middle else high = middle
                     }
                 }
                 val segment = word.substring(offsets[start], offsets[start + low])
@@ -105,6 +87,17 @@ internal fun textBlock(
     val width = lines.fold(0.0) { widest, line -> max(widest, measure.width(line, size, weight)) }
     return TextBlock(lines, width, lines.size * lineHeight(size))
 }
+
+internal fun sceneTitle(width: Double, titleBlock: TextBlock) =
+    TextItem(
+        x = width / 2,
+        y = MARGIN + titleBlock.height / 2,
+        lines = titleBlock.lines,
+        size = TITLE_FONT,
+        weight = 600,
+        anchor = TextAnchor.MIDDLE,
+        fill = diagramTone("ink"),
+    )
 
 /** `Math.min(...values)`: infinite when empty. */
 internal fun minimum(values: Iterable<Double>) = values.fold(Double.POSITIVE_INFINITY, ::min)
@@ -543,6 +536,22 @@ internal fun headInset(head: EdgeHead) =
         EdgeHead.NONE -> 0.0
     }
 
+/** Include cubic control points when bounding a path. */
+internal inline fun PathItem.forEachPoint(point: (Double, Double) -> Unit) {
+    for (command in d) {
+        when (command) {
+            is PathCommand.Move -> point(command.x, command.y)
+            is PathCommand.Line -> point(command.x, command.y)
+            is PathCommand.Cubic -> {
+                point(command.x1, command.y1)
+                point(command.x2, command.y2)
+                point(command.x, command.y)
+            }
+            PathCommand.Close -> Unit
+        }
+    }
+}
+
 /** Include every drawn primitive, including loop labels that extend beyond ranked nodes. */
 internal fun fitScene(scene: Scene, measure: TextMeasure): Scene {
     var left = 0.0
@@ -559,21 +568,9 @@ internal fun fitScene(scene: Scene, measure: TextMeasure): Scene {
         when (item) {
             is PathItem -> {
                 val stroke = (item.width ?: 0.0) / 2
-                fun point(x: Double, y: Double) {
+                item.forEachPoint { x, y ->
                     include(x - stroke, y - stroke)
                     include(x + stroke, y + stroke)
-                }
-                for (command in item.d) {
-                    when (command) {
-                        is PathCommand.Move -> point(command.x, command.y)
-                        is PathCommand.Line -> point(command.x, command.y)
-                        is PathCommand.Cubic -> {
-                            point(command.x1, command.y1)
-                            point(command.x2, command.y2)
-                            point(command.x, command.y)
-                        }
-                        PathCommand.Close -> Unit
-                    }
                 }
             }
             is TextItem -> {

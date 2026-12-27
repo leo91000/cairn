@@ -12,7 +12,7 @@ async fn legacy_statuses_cannot_satisfy_multiple_application_bindings() {
                 "required_status_checks": [{ "context": "CI", "integration_id": second_app }],
             } }],
         });
-        state(&f, &response);
+        f.github.state(&response);
         let result = wait_for::schedule(
             &f.s,
             &f.token,
@@ -26,7 +26,7 @@ async fn legacy_statuses_cannot_satisfy_multiple_application_bindings() {
         pending(&f);
         f.schedule(condition(&f)).await;
         f.finish().await;
-        state(&f, &response);
+        f.github.state(&response);
         conditions::poll_once(&f.s).await.unwrap();
         assert_eq!(
             f.s.chat_detail(&f.chat).await.unwrap()["wakeup"]["observation"]["state"],
@@ -42,10 +42,8 @@ async fn failures_bound_check_details_and_missing_names_with_full_counts() {
         .chain((1..500).map(|i| format!("Required {i}")))
         .collect();
     let required: Vec<_> = names.iter().map(String::as_str).collect();
-    state(
-        &f,
-        &json!({ "pr": pr(&[check("CI", "COMPLETED", Some("FAILURE"), true)], &required) }),
-    );
+    f.github
+        .state(&json!({ "pr": pr(&[check("CI", "COMPLETED", Some("FAILURE"), true)], &required) }));
     let result = f.schedule(condition(&f)).await;
     let observed = &result["observation"];
     assert_eq!(result["deferred"], false);
@@ -93,15 +91,9 @@ fn condition(f: &Fixture) -> Value {
     json!({ "type": "github_pr_checks", "projectId": f.project, "prNumber": 7, "headSha": SHA })
 }
 
-fn state(f: &Fixture, value: &Value) {
-    f.github.state(value);
-}
-
 pub(super) fn pending(f: &Fixture) {
-    state(
-        f,
-        &json!({ "pr": pr(&[check("CI", "IN_PROGRESS", None, true)], &["CI"]) }),
-    );
+    f.github
+        .state(&json!({ "pr": pr(&[check("CI", "IN_PROGRESS", None, true)], &["CI"]) }));
 }
 
 #[tokio::test]
@@ -121,13 +113,12 @@ async fn required_pr_checks_resume_once_without_waiting_for_optional_checks() {
         restarted.chat_detail(&f.chat).await.unwrap()["wakeup"],
         wait["wakeup"]
     );
-    state(
-        &f,
-        &json!({ "pr": pr(&[
-        check("CI", "COMPLETED", Some("SUCCESS"), true),
-        check("Optional", "IN_PROGRESS", None, false),
-    ], &["CI"]) }),
-    );
+    f.github.state(&json!({
+        "pr": pr(&[
+            check("CI", "COMPLETED", Some("SUCCESS"), true),
+            check("Optional", "IN_PROGRESS", None, false),
+        ], &["CI"]),
+    }));
     conditions::poll_once(&restarted).await.unwrap();
     let ready = restarted.chat_detail(&f.chat).await.unwrap();
     assert_eq!(
@@ -174,7 +165,7 @@ async fn missing_required_checks_and_wrong_apps_never_look_like_success() {
         } else if mode == "disabled_classic" {
             source["baseRef"]["branchProtectionRule"]["requiresStatusChecks"] = false.into();
         }
-        state(&f, &json!({ "pr": source, "rules": rules }));
+        f.github.state(&json!({ "pr": source, "rules": rules }));
         let result = f.schedule(condition(&f)).await;
         if mode == "disabled_classic" {
             assert_eq!(result["deferred"], false);
@@ -186,7 +177,10 @@ async fn missing_required_checks_and_wrong_apps_never_look_like_success() {
             assert_eq!(result["deferred"], true, "{mode}: {result}");
             f.finish().await;
             conditions::poll_once(&f.s).await.unwrap();
-            assert!(f.tick().await["wakeup"]["observation"].is_null());
+            let detail = f.tick().await;
+            let wakeup_id = result["wakeup"]["id"].as_str().unwrap();
+            assert_eq!(detail["wakeup"]["id"], wakeup_id, "{mode}: {detail}");
+            assert!(detail["wakeup"]["observation"].is_null());
         }
     }
 }
@@ -206,10 +200,9 @@ async fn required_failures_and_cancellations_wake_even_when_other_checks_are_mis
         } else {
             vec!["CI", "Not started"]
         };
-        state(
-            &f,
-            &json!({ "pr": pr(&[check("CI", "COMPLETED", Some(conclusion), true)], &required) }),
-        );
+        f.github.state(&json!({
+            "pr": pr(&[check("CI", "COMPLETED", Some(conclusion), true)], &required),
+        }));
         let result = f.schedule(condition(&f)).await;
         assert_eq!(result["deferred"], false);
         assert_eq!(
@@ -230,7 +223,7 @@ async fn legacy_status_contexts_follow_github_required_and_pending_states() {
     ] {
         let f = Fixture::new().await;
         let context = json!({ "__typename": "StatusContext", "context": "CI", "state": status, "isRequired": true });
-        state(&f, &json!({ "pr": pr(&[context], &["CI"]) }));
+        f.github.state(&json!({ "pr": pr(&[context], &["CI"]) }));
         let result = f.schedule(condition(&f)).await;
         assert_eq!(result["deferred"], !ready);
         if ready {
@@ -259,14 +252,15 @@ async fn pushes_and_closure_are_detected_during_the_final_identity_read_and_afte
             current["state"] = action.to_ascii_uppercase().into();
             "closed"
         };
-        state(&f, &json!({ "pr": initial, "finalPr": current }));
+        f.github
+            .state(&json!({ "pr": initial, "finalPr": current }));
         let result = f.schedule(condition(&f)).await;
         assert_eq!(result["deferred"], false);
         assert_eq!(result["observation"]["state"], expected);
         pending(&f);
         f.schedule(condition(&f)).await;
         f.finish().await;
-        state(&f, &json!({ "pr": current }));
+        f.github.state(&json!({ "pr": current }));
         let restarted = f.restart().await;
         conditions::poll_once(&restarted).await.unwrap();
         assert_eq!(
@@ -289,7 +283,8 @@ async fn check_pagination_and_limits_preserve_complete_head_bound_results() {
     let mut next = pr(&[check("CI", "COMPLETED", Some("SUCCESS"), true)], &["CI"]);
     next["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]["totalCount"] =
         101.into();
-    state(&f, &json!({ "pr": initial, "pages": { "page-two": next } }));
+    f.github
+        .state(&json!({ "pr": initial, "pages": { "page-two": next } }));
     assert_eq!(
         f.schedule(condition(&f)).await["observation"]["pluginResult"]["conclusion"],
         "success"
@@ -301,7 +296,7 @@ async fn check_pagination_and_limits_preserve_complete_head_bound_results() {
     );
     initial["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]["totalCount"] =
         501.into();
-    state(&f, &json!({ "pr": initial }));
+    f.github.state(&json!({ "pr": initial }));
     let result = wait_for::schedule(
         &f.s,
         &f.token,
@@ -316,12 +311,15 @@ async fn changed_rules_during_observation_stay_pending_and_branch_names_are_path
     let f = Fixture::new().await;
     let mut source = pr(&[check("CI", "COMPLETED", Some("SUCCESS"), true)], &["CI"]);
     source["baseRefName"] = "release/v1".into();
-    state(
-        &f,
-        &json!({ "pr": source, "rulesAfter": [{ "type": "required_status_checks", "parameters": {
-        "required_status_checks": [{ "context": "New check", "integration_id": null }],
-    } }] }),
-    );
+    f.github.state(&json!({
+        "pr": source,
+        "rulesAfter": [{
+            "type": "required_status_checks",
+            "parameters": {
+                "required_status_checks": [{ "context": "New check", "integration_id": null }],
+            },
+        }],
+    }));
     assert_eq!(f.schedule(condition(&f)).await["deferred"], true);
     assert!(f.calls().iter().any(|c| {
         c["path"]
@@ -333,7 +331,8 @@ async fn changed_rules_during_observation_stay_pending_and_branch_names_are_path
 #[tokio::test]
 async fn incomplete_graphql_results_never_expose_errors_or_schedule_success() {
     let f = Fixture::new().await;
-    state(&f, &json!({ "pr": pr(&[], &[]), "graphqlError": true }));
+    f.github
+        .state(&json!({ "pr": pr(&[], &[]), "graphqlError": true }));
     let result = wait_for::schedule(
         &f.s,
         &f.token,

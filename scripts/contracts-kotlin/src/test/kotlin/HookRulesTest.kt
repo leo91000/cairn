@@ -52,8 +52,7 @@ class HookRulesTest {
             assertIs<RuleNode.C>(json.decodeFromJsonElement<RuleNode>(branch.then.single()))
         assertIs<RuleAction.A>(action.action)
         assertEquals(wire, json.encodeToJsonElement(decoded))
-        val invalid =
-            wire.toString().replace("\"forEach\"", "\"while\"").replace("\"if\"", "\"while\"")
+        val invalid = wire.toString().replace("\"if\"", "\"while\"")
         assertFails { json.decodeFromString<CreateHookRuleInput>(invalid) }
     }
 

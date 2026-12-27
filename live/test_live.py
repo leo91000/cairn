@@ -169,7 +169,7 @@ class Live(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((decoded.width, decoded.height), (image.width, image.height))
                 await self.call("stop")
 
-    async def test_emulator_input_fits_phone_viewports(self):
+    async def emulator_viewer(self):
         worker = await self.start("android")
         encoder = av.CodecContext.create("png", "w")
         encoder.width, encoder.height = 360, 720
@@ -184,6 +184,10 @@ class Live(unittest.IsolatedAsyncioTestCase):
         viewer = await self.open_in_chromium(mobile=True)
         await viewer.get_by_text("Take control").click()
         await viewer.get_by_text("You have control", exact=True).wait_for()
+        return worker, viewer
+
+    async def test_emulator_input_fits_phone_viewports(self):
+        _, viewer = await self.emulator_viewer()
         for width in (320, 375, 390, 393, 412):
             await viewer.set_viewport_size({"width": width, "height": 844})
             field = await viewer.locator("#text").bounding_box()
@@ -191,6 +195,32 @@ class Live(unittest.IsolatedAsyncioTestCase):
             self.assertLessEqual(
                 await viewer.evaluate("document.documentElement.scrollWidth"), width
             )
+        await self.call("stop")
+
+    async def test_emulator_controls_send_explicit_values(self):
+        worker, viewer = await self.emulator_viewer()
+
+        async def expect_event(event):
+            command = await worker.receive_json(timeout=4)
+            self.assertEqual(command["event"], event)
+            await worker.send_json({"reference": command["reference"], "failed": False})
+
+        await viewer.locator("#size").press("Tab")
+        self.assertEqual(await viewer.evaluate("document.activeElement.id"), "dark")
+        for selector, value, event in (
+            ("#size", "reset", {"action": "resolution", "size": "reset"}),
+            ("#rotate", "0", {"action": "rotate", "rotation": 0}),
+            ("#dark", "light", {"action": "dark", "enabled": False}),
+        ):
+            control = viewer.locator(selector)
+            self.assertEqual(await control.input_value(), "")
+            await control.select_option(value)
+            await expect_event(event)
+
+        for coordinates in ("48,", "  ,2", "0, 2"):
+            viewer.once("dialog", lambda dialog, text=coordinates: dialog.accept(text))
+            await viewer.locator("#location").click()
+        await expect_event({"action": "location", "lat": 0, "lon": 2})
         await self.call("stop")
 
     async def test_access(self):
@@ -257,6 +287,7 @@ class Live(unittest.IsolatedAsyncioTestCase):
                 url = str(target.make_url("/"))
                 await self.call("input", event={"action": "navigate", "url": url})
                 self.assertEqual(self.session.node_address, url)
+                await self.call("input", 400, event={"action": "key", "key": "Delete"})
                 self.assertIn("jpeg", await self.call("frame"))
                 await self.call("stop")
                 await worker
@@ -291,6 +322,18 @@ class Live(unittest.IsolatedAsyncioTestCase):
         finally:
             await socket.close()
 
+    @contextlib.asynccontextmanager
+    async def web_proxy(self, app):
+        target = await self.stack.enter_async_context(TestServer(app))
+        socket = await self.start("web")
+        client = await self.stack.enter_async_context(connect.fixed_client())
+        worker = asyncio.create_task(connect.proxy(socket, client, target.port))
+        try:
+            yield worker
+        finally:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+
     async def test_same_origin_form_submission(self):
         async def form(request):
             return web.Response(
@@ -303,11 +346,7 @@ class Live(unittest.IsolatedAsyncioTestCase):
         app = web.Application()
         app.router.add_get("/", form)
         app.router.add_post("/", submit)
-        target = await self.stack.enter_async_context(TestServer(app))
-        socket = await self.start("web")
-        client = await self.stack.enter_async_context(connect.fixed_client())
-        worker = asyncio.create_task(connect.proxy(socket, client, target.port))
-        try:
+        async with self.web_proxy(app):
             viewer = await self.open_in_chromium()
             async with viewer.expect_response(
                 lambda r: r.request.method == "POST" and r.url.endswith("/")
@@ -317,9 +356,6 @@ class Live(unittest.IsolatedAsyncioTestCase):
             headers = await self.visitor()
             headers["Origin"] = "null"
             self.assertEqual((await self.public.post("/", headers=headers)).status, 403)
-        finally:
-            worker.cancel()
-            await asyncio.gather(worker, return_exceptions=True)
 
     async def test_websocket_stays_on_declared_target(self):
         unexpected = asyncio.Event()
@@ -337,19 +373,12 @@ class Live(unittest.IsolatedAsyncioTestCase):
 
         app = web.Application()
         app.router.add_get("/updates", redirect)
-        target = await self.stack.enter_async_context(TestServer(app))
-        socket = await self.start("web")
-        client = await self.stack.enter_async_context(connect.fixed_client())
-        worker = asyncio.create_task(connect.proxy(socket, client, target.port))
-        try:
+        async with self.web_proxy(app):
             headers = await self.visitor()
             with self.assertRaises(aiohttp.WSServerHandshakeError) as rejected:
                 await self.public.ws_connect("/updates", headers=headers)
             self.assertEqual(rejected.exception.status, 502)
             self.assertFalse(unexpected.is_set())
-        finally:
-            worker.cancel()
-            await asyncio.gather(worker, return_exceptions=True)
 
     async def test_slow_download_keeps_all_bytes_without_blocking_a_second_request(self):
         payload = b"abc12345" * (2**21)
@@ -359,11 +388,7 @@ class Live(unittest.IsolatedAsyncioTestCase):
 
         app = web.Application()
         app.router.add_get("/{path}", handler)
-        target = await self.stack.enter_async_context(TestServer(app))
-        socket = await self.start("web")
-        client = await self.stack.enter_async_context(connect.fixed_client())
-        worker = asyncio.create_task(connect.proxy(socket, client, target.port))
-        try:
+        async with self.web_proxy(app):
             headers = await self.visitor()
             async with asyncio.timeout(25):
                 async with self.public.get("/asset", headers=headers) as download:
@@ -372,9 +397,6 @@ class Live(unittest.IsolatedAsyncioTestCase):
                     async with self.public.get("/health", headers=headers) as health:
                         self.assertEqual(await health.read(), b"healthy")
                     self.assertEqual(await download.read(), payload)
-        finally:
-            worker.cancel()
-            await asyncio.gather(worker, return_exceptions=True)
 
     async def test_preview_http_stream_and_hot_reload(self):
         async def handler(request):
@@ -394,11 +416,7 @@ class Live(unittest.IsolatedAsyncioTestCase):
 
         app = web.Application()
         app.router.add_route("*", "/{tail:.*}", handler)
-        target = await self.stack.enter_async_context(TestServer(app))
-        socket = await self.start("web")
-        client = await self.stack.enter_async_context(connect.fixed_client())
-        worker = asyncio.create_task(connect.proxy(socket, client, target.port))
-        try:
+        async with self.web_proxy(app) as worker:
             headers = await self.visitor()
             headers["Authorization"] = "unused"
             async with asyncio.timeout(10):
@@ -416,9 +434,6 @@ class Live(unittest.IsolatedAsyncioTestCase):
                 await peer.close()
                 await self.call("stop")
                 await worker
-        finally:
-            worker.cancel()
-            await asyncio.gather(worker, return_exceptions=True)
 
     async def state(self, socket, expected):
         async with asyncio.timeout(10):
@@ -435,6 +450,7 @@ class Live(unittest.IsolatedAsyncioTestCase):
         await page.set_content("<input>")
         await page.locator("input").focus()
         await self.call("input", event={"action": "text", "text": "test"})
+        await self.call("input", 400, event={"action": "key", "key": "Delete"})
         self.assertEqual(await page.locator("input").input_value(), "test")
         socket = await self.public.ws_connect("/events", headers=await self.visitor())
         await self.state(socket, "watch")
@@ -552,7 +568,11 @@ class Live(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await viewer.locator("video").evaluate("el => el.videoWidth"), 1280)
         await viewer.locator("video").click()
         await viewer.keyboard.type("live")
-        await page.wait_for_function("document.querySelector('input').value === 'live'")
+        await viewer.keyboard.press("Shift+KeyA")
+        await page.wait_for_function("document.querySelector('input').value === 'liveA'")
+        self.assertEqual(await viewer.locator("#status").text_content(), "You have control")
+        await viewer.keyboard.press("Delete")
+        await viewer.get_by_text("Action failed").wait_for()
         viewer.on("dialog", lambda dialog: dialog.accept())
         await viewer.get_by_text("Return control", exact=True).click()
         await viewer.get_by_text("Watching", exact=True).wait_for()

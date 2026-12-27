@@ -6,16 +6,14 @@ use crate::common;
 
 use axum::{body::Body, http::StatusCode};
 use cairn_installation::{
-    api::dispatch,
     auth::{InstallationIdentity, InstallationRole},
     config::{MAIN_AGENT_ID, now},
-    http::Input,
     plugins::{connections::Connection, registry, runtime},
     rules::engine,
     service::Service,
     validation::text,
 };
-use common::github::Github;
+use common::github::{self, Github};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tempfile::TempDir;
@@ -41,17 +39,8 @@ struct Fixture {
 }
 
 async fn fixture() -> Fixture {
-    let root = TempDir::new().unwrap();
-    common::managed_codex_home(&root.path().join("home"));
-    let github = Github::start(root.path()).await;
-    let s = Service::new(cairn_installation::config::Config {
-        runner_url: "http://runner:4311".into(),
-        ..common::config(root.path())
-    })
-    .await
-    .unwrap();
-    github.attach(&s);
-    common::relay_fixture::claimed(&s).await.unwrap();
+    let github::Fixture { root, s, github } = github::fixture().await;
+
     for repository in ["octo/app", "octo/private"] {
         github.respond(
             &format!("repos/{repository}"),
@@ -82,25 +71,6 @@ async fn fixture() -> Fixture {
 }
 
 impl Fixture {
-    async fn grants(&self, method: &str, body: Value) -> Value {
-        dispatch(
-            &self.s,
-            &Input {
-                method: method.into(),
-                path: format!("/api/agents/{MAIN_AGENT_ID}/plugin-grants"),
-                query: std::collections::HashMap::default(),
-                headers: axum::http::HeaderMap::default(),
-                body,
-                identity: Some(InstallationIdentity::trusted(
-                    InstallationRole::Owner,
-                    OWNER,
-                )),
-            },
-        )
-        .await
-        .unwrap()
-    }
-
     /// The execution agent holds the hooks and reads it needs, for one repository only.
     async fn restrict_to(&self, repository: &str) {
         let resources = json!([{ "resourceType": "repository", "id": repository }]);
@@ -118,11 +88,20 @@ impl Fixture {
         .into_iter()
         .map(|(kind, name)| json!({ "kind": kind, "name": name, "resources": resources }))
         .collect();
-        let current = self
-            .grants("GET", json!({ "agentId": MAIN_AGENT_ID }))
-            .await;
-        self.grants(
+        self.grant_selected(contributions).await;
+    }
+
+    async fn grant_selected(&self, contributions: Vec<Value>) {
+        let path = format!("/api/agents/{MAIN_AGENT_ID}/plugin-grants");
+        let current =
+            common::owner_api_route(&self.s, "GET", &path, json!({ "agentId": MAIN_AGENT_ID }))
+                .await
+                .unwrap();
+
+        common::owner_api_route(
+            &self.s,
             "PUT",
+            &path,
             json!({
                 "agentId": MAIN_AGENT_ID,
                 "revision": current["revision"],
@@ -133,7 +112,8 @@ impl Fixture {
                 "runCredentialInstances": [],
             }),
         )
-        .await;
+        .await
+        .unwrap();
     }
 
     async fn call(&self, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
@@ -205,24 +185,10 @@ impl Fixture {
     }
 
     async fn allow_account_scan(&self) {
-        let current = self
-            .grants("GET", json!({ "agentId": MAIN_AGENT_ID }))
-            .await;
-        self.grants(
-            "PUT",
-            json!({
-                "agentId": MAIN_AGENT_ID,
-                "revision": current["revision"],
-                "grants": [{
-                    "instanceId": self.instance,
-                    "access": { "type": "selected", "contributions": [
-                        { "kind": "tool", "name": "github_my_pull_request_conflicts", "resources": [] },
-                        { "kind": "tool", "name": "github_confirm_pull_request_conflict", "resources": [] },
-                    ] },
-                }],
-                "runCredentialInstances": [],
-            }),
-        )
+        self.grant_selected(vec![
+            json!({ "kind": "tool", "name": "github_my_pull_request_conflicts", "resources": [] }),
+            json!({ "kind": "tool", "name": "github_confirm_pull_request_conflict", "resources": [] }),
+        ])
         .await;
     }
 
@@ -303,15 +269,7 @@ impl Fixture {
 
     async fn session(&self) -> cairn_plugin_host::Session {
         let connection = self.connection().await;
-        let package = registry::active(&self.s, "github").await.unwrap();
-        let worker = std::path::PathBuf::from(env!("CARGO_BIN_EXE_cairn"));
-        let mut session = self
-            .s
-            .plugins
-            .host
-            .start(&worker, &package.manifest, &package.source)
-            .await
-            .unwrap();
+        let (_, mut session) = common::start_plugin_session(&self.s, "github").await;
         runtime::begin(&self.s, &connection, &mut session)
             .await
             .unwrap();
@@ -394,23 +352,20 @@ impl Fixture {
 async fn scheduled_scan_finds_own_conflicts_across_pages_without_webhooks() {
     let f = fixture().await;
     let clock_rule = f
-        .clock_rule(with_instance(
-            json!([
-                { "type": "action", "id": "scan", "action": {
-                    "type": "callTool", "instanceId": "", "tool": "github_my_pull_request_conflicts",
-                    "input": { "owners": { "type": "literal", "value": ["octo"] } },
-                } },
-                { "type": "forEach", "id": "conflicts", "itemName": "pr",
-                    "items": formula("steps.scan.pullRequests"),
-                    "body": [confirm_candidate(), {
-                        "type": "if", "id": "confirmed", "condition": {
-                            "type": "formula", "expression": "steps.confirm.confirmed"
-                        }, "then": resolve("start", "pr")["then"], "otherwise": [],
-                    }],
-                },
-            ]),
-            &f.instance,
-        ))
+        .clock_rule(json!([
+            { "type": "action", "id": "scan", "action": {
+                "type": "callTool", "instanceId": f.instance, "tool": "github_my_pull_request_conflicts",
+                "input": { "owners": { "type": "literal", "value": ["octo"] } },
+            } },
+            { "type": "forEach", "id": "conflicts", "itemName": "pr",
+                "items": formula("steps.scan.pullRequests"),
+                "body": [confirm_candidate(&f.instance), {
+                    "type": "if", "id": "confirmed", "condition": {
+                        "type": "formula", "expression": "steps.confirm.confirmed"
+                    }, "then": resolve("start", "pr")["then"], "otherwise": [],
+                }],
+            },
+        ]))
         .await;
 
     // A grant limited to one repository does not authorize an account-wide tool.
@@ -598,23 +553,20 @@ async fn scheduled_scan_continues_across_read_and_conflict_limits() {
 
     let f = fixture().await;
     f.allow_account_scan().await;
-    let steps = with_instance(
-        json!([
-            { "type": "action", "id": "scan", "action": {
-                "type": "callTool", "instanceId": "", "tool": "github_my_pull_request_conflicts",
-                "input": {
-                    "owners": { "type": "literal", "value": ["octo"] },
-                    "cursor": formula("'cursor' in values ? values.cursor : ''"),
-                    "limit": { "type": "literal", "value": LIMIT },
-                },
-            } },
-            { "type": "action", "id": "advance", "action": {
-                "type": "storeValue", "scope": "rule", "name": "cursor",
-                "value": formula("steps.scan.nextCursor"),
-            } },
-        ]),
-        &f.instance,
-    );
+    let steps = json!([
+        { "type": "action", "id": "scan", "action": {
+            "type": "callTool", "instanceId": f.instance, "tool": "github_my_pull_request_conflicts",
+            "input": {
+                "owners": { "type": "literal", "value": ["octo"] },
+                "cursor": formula("'cursor' in values ? values.cursor : ''"),
+                "limit": { "type": "literal", "value": LIMIT },
+            },
+        } },
+        { "type": "action", "id": "advance", "action": {
+            "type": "storeValue", "scope": "rule", "name": "cursor",
+            "value": formula("steps.scan.nextCursor"),
+        } },
+    ]);
     // Allow one invocation per page, plus one to check that the scan restarts.
     let clock_rule = f
         .clock_rule_with_budget(steps, TOTAL.div_ceil(LIMIT) + 1)
@@ -697,9 +649,9 @@ async fn scheduled_scan_continues_across_read_and_conflict_limits() {
 async fn scheduled_scan_resumes_after_a_deferred_page_with_bounded_dispatch() {
     let f = fixture().await;
     f.allow_account_scan().await;
-    let rule = f.clock_rule(with_instance(json!([
+    let rule = f.clock_rule(json!([
         { "type": "action", "id": "scan", "action": {
-            "type": "callTool", "instanceId": "", "tool": "github_my_pull_request_conflicts",
+            "type": "callTool", "instanceId": f.instance, "tool": "github_my_pull_request_conflicts",
             "input": {
                 "owners": { "type": "literal", "value": ["octo"] },
                 "limit": { "type": "literal", "value": 2 },
@@ -708,7 +660,7 @@ async fn scheduled_scan_resumes_after_a_deferred_page_with_bounded_dispatch() {
         } },
         { "type": "forEach", "id": "candidates", "itemName": "pr",
             "items": formula("steps.scan.pullRequests"),
-            "body": [confirm_candidate(), {
+            "body": [confirm_candidate(&f.instance), {
                 "type": "if", "id": "confirmed", "condition": {
                     "type": "formula", "expression": "steps.confirm.confirmed"
                 }, "then": [resolve("start", "pr")], "otherwise": [],
@@ -718,7 +670,7 @@ async fn scheduled_scan_resumes_after_a_deferred_page_with_bounded_dispatch() {
             "type": "storeValue", "scope": "rule", "name": "cursor",
             "value": formula("steps.scan.nextCursor"),
         } },
-    ]), &f.instance)).await;
+    ])).await;
     let nodes: Vec<_> = (1..=5)
         .map(|number| {
             let state = if number <= 2 {
@@ -776,15 +728,15 @@ async fn scheduled_scan_resumes_after_a_deferred_page_with_bounded_dispatch() {
 async fn scheduled_confirmation_honors_a_secondary_limit_without_timing_headers() {
     let f = fixture().await;
     f.allow_account_scan().await;
-    let rule = f.clock_rule(with_instance(json!([
+    let rule = f.clock_rule(json!([
         { "type": "action", "id": "scan", "action": {
-            "type": "callTool", "instanceId": "", "tool": "github_my_pull_request_conflicts",
+            "type": "callTool", "instanceId": f.instance, "tool": "github_my_pull_request_conflicts",
             "input": { "owners": { "type": "literal", "value": ["octo"] } },
         } },
         { "type": "forEach", "id": "candidates", "itemName": "pr",
-            "items": formula("steps.scan.pullRequests"), "body": [confirm_candidate()],
+            "items": formula("steps.scan.pullRequests"), "body": [confirm_candidate(&f.instance)],
         },
-    ]), &f.instance)).await;
+    ])).await;
     f.github.state(&json!({
         "user": { "login": "ada" },
         "myPulls": [viewer_pull(12, "ada", H2, "CONFLICTING", "octo/app"),
@@ -842,12 +794,12 @@ async fn scheduled_confirmation_honors_a_secondary_limit_without_timing_headers(
 async fn scheduled_scan_honors_the_later_of_primary_reset_and_retry_after() {
     let f = fixture().await;
     f.allow_account_scan().await;
-    let rule = f.clock_rule(with_instance(json!([
+    let rule = f.clock_rule(json!([
         { "type": "action", "id": "scan", "action": {
-            "type": "callTool", "instanceId": "", "tool": "github_my_pull_request_conflicts",
+            "type": "callTool", "instanceId": f.instance, "tool": "github_my_pull_request_conflicts",
             "input": { "owners": { "type": "literal", "value": ["octo"] } },
         } },
-    ]), &f.instance)).await;
+    ])).await;
     f.github.state(&json!({ "graphqlPrimaryLimited": true }));
     let start = now();
     f.run_clock(&rule).await;
@@ -879,7 +831,7 @@ async fn scheduled_scan_honors_the_later_of_primary_reset_and_retry_after() {
 #[tokio::test]
 async fn scheduled_confirmation_requires_account_scope_and_the_connected_author() {
     let f = fixture().await;
-    let mut action = confirm_candidate();
+    let mut action = confirm_candidate(&f.instance);
     action["action"]["input"] = json!({
         "repository": { "type": "literal", "value": "octo/app" },
         "number": { "type": "literal", "value": 12 },
@@ -887,9 +839,7 @@ async fn scheduled_confirmation_requires_account_scope_and_the_connected_author(
         "baseSha": { "type": "literal", "value": B1 },
         "author": { "type": "literal", "value": "mallory" },
     });
-    let rule = f
-        .clock_rule(with_instance(json!([action]), &f.instance))
-        .await;
+    let rule = f.clock_rule(json!([action])).await;
     f.github.state(&json!({
         "user": { "login": "ada" },
         "myPulls": [viewer_pull(12, "mallory", H2, "CONFLICTING", "octo/app")],
@@ -918,9 +868,9 @@ async fn scheduled_confirmation_requires_account_scope_and_the_connected_author(
     );
 }
 
-fn confirm_candidate() -> Value {
+fn confirm_candidate(instance: &str) -> Value {
     json!({ "type": "action", "id": "confirm", "action": {
-        "type": "callTool", "instanceId": "", "tool": "github_confirm_pull_request_conflict",
+        "type": "callTool", "instanceId": instance, "tool": "github_confirm_pull_request_conflict",
         "input": {
             "repository": formula("pr.repository"), "number": formula("pr.number"),
             "headSha": formula("pr.headSha"), "baseSha": formula("pr.baseSha"),
@@ -1013,23 +963,6 @@ fn resolve(id: &str, pr: &str) -> Value {
         } }],
         "otherwise": [],
     })
-}
-
-fn with_instance(mut steps: Value, instance: &str) -> Value {
-    fn visit(value: &mut Value, instance: &str) {
-        match value {
-            Value::Object(fields) => {
-                if fields.get("type") == Some(&json!("callTool")) {
-                    fields.insert("instanceId".into(), instance.into());
-                }
-                fields.values_mut().for_each(|value| visit(value, instance));
-            }
-            Value::Array(items) => items.iter_mut().for_each(|value| visit(value, instance)),
-            _ => {}
-        }
-    }
-    visit(&mut steps, instance);
-    steps
 }
 
 fn completed_actions(triggerings: &[Value]) -> Vec<(String, Value)> {
@@ -1191,28 +1124,22 @@ async fn reads_outside_the_grant_or_unconfirmed_stop_before_any_agent() {
         .rule(
             "Reads elsewhere",
             "pull-request-opened",
-            with_instance(
-                json!([{ "type": "action", "id": "read", "action": {
-                    "type": "callTool", "instanceId": "", "tool": "github_pull_request",
-                    "input": { "repository": { "type": "literal", "value": "octo/private" },
-                        "number": formula("number") },
-                } }]),
-                &f.instance,
-            ),
+            json!([{ "type": "action", "id": "read", "action": {
+                "type": "callTool", "instanceId": f.instance, "tool": "github_pull_request",
+                "input": { "repository": { "type": "literal", "value": "octo/private" },
+                    "number": formula("number") },
+            } }]),
         )
         .await;
     let listing = f
         .rule(
             "Lists",
             "pull-request-synchronized",
-            with_instance(
-                json!([{ "type": "action", "id": "list", "action": {
-                    "type": "callTool", "instanceId": "", "tool": "github_open_pull_requests",
-                    "input": { "repository": formula("repository"), "base": formula("base"),
-                        "limit": { "type": "literal", "value": 3 } },
-                } }, resolve("start", "steps.list.pullRequests[0]")]),
-                &f.instance,
-            ),
+            json!([{ "type": "action", "id": "list", "action": {
+                "type": "callTool", "instanceId": f.instance, "tool": "github_open_pull_requests",
+                "input": { "repository": formula("repository"), "base": formula("base"),
+                    "limit": { "type": "literal", "value": 3 } },
+            } }, resolve("start", "steps.list.pullRequests[0]")]),
         )
         .await;
     let mut session = f.session().await;

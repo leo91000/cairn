@@ -1,5 +1,4 @@
 import build.cairn.contracts.*
-import java.io.File
 import kotlin.test.*
 import kotlinx.serialization.json.*
 
@@ -15,17 +14,9 @@ class PersonalSettingsTest {
 
     @Test
     fun personalStateAndSettingsRetainTheirWireMeaning() {
-        val root = File(System.getProperty("cairn.contractWire")).parentFile
-        val corpus =
-            json
-                .parseToJsonElement(
-                    File(root, "../../../tests/fixtures/personal-settings-contracts.json")
-                        .readText()
-                )
-                .jsonObject
+        val corpus = json.contractFixture("personal-settings-contracts.json")
         val marks = roundTrip<MarkReadInput>(corpus.getValue("marks"))
-        assertIs<ReadTarget>(marks[0].items[0].target)
-        assertIs<ReadTarget>(marks[0].items[1].target)
+        assertEquals(3, marks[0].items.size)
         val snoozes = roundTrip<SetConversationSnoozeInput>(corpus.getValue("snoozes"))
         assertIs<ConversationSnoozeAction.B>(snoozes[1].action)
         assertEquals(1761886400000L, (snoozes[0].action as ConversationSnoozeAction.A).until)
@@ -38,9 +29,7 @@ class PersonalSettingsTest {
                 json.decodeFromJsonElement<SetConversationSnoozeInput>(it)
             }
         }
-        // Kotlin enforces bounds and patterns its templates support; the server
-        // remains authoritative for list sizes.
-        corpus.getValue("invalidMarks").jsonArray.drop(1).forEach {
+        corpus.getValue("invalidMarks").jsonArray.forEach {
             assertFails(it.toString()) { json.decodeFromJsonElement<MarkReadInput>(it) }
         }
     }

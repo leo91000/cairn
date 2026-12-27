@@ -8,34 +8,33 @@ if (process.env.CAIRN_NATIVE_DISPOSABLE_HOST !== '1')
   throw new Error('Native quota qualification requires an explicitly designated disposable host.')
 
 isolateTestCredentials()
-const built = spawnSync('cargo', ['test', '--locked', '--workspace', '--lib', '--no-run', '--message-format=json'], {
-  encoding: 'utf8',
-  stdio: ['ignore', 'pipe', 'inherit'],
-  maxBuffer: 64 * 1024 * 1024,
-})
-if (built.error)
-  throw built.error
-if (built.status !== 0)
-  process.exit(built.status ?? 1)
 
-const records = built.stdout.split('\n').filter(Boolean).map(line => JSON.parse(line))
-const binary = records.find(record => record.reason === 'compiler-artifact' && record.target?.name === 'cairn_installation' && record.executable)?.executable
-if (!binary)
-  throw new Error('Cargo did not produce the isolated quota qualification executable.')
+function checkedSpawn(command, args, options = { stdio: 'inherit' }) {
+  const result = spawnSync(command, args, options)
+  if (result.error)
+    throw result.error
+  if (result.status !== 0)
+    process.exit(result.status ?? 1)
+  return result.stdout
+}
+
+function cargoExecutable(args, targetName, description) {
+  const output = checkedSpawn('cargo', [...args, '--message-format=json'], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'inherit'],
+    maxBuffer: 64 * 1024 * 1024,
+  })
+  const records = output.split('\n').filter(Boolean).map(line => JSON.parse(line))
+  const executable = records.find(record => record.reason === 'compiler-artifact' && record.target?.name === targetName && record.executable)?.executable
+  if (!executable)
+    throw new Error(`Cargo did not produce the ${description}.`)
+  return executable
+}
+
+const binary = cargoExecutable(['test', '--locked', '--workspace', '--lib', '--no-run'], 'cairn_installation', 'isolated quota qualification executable')
 // migrate-pool drives the installed runtime's offline pool subcommand.
 // Keep --workspace so Cargo reuses the unified feature graph built above.
-const runtime = spawnSync('cargo', ['build', '--locked', '--workspace', '--bin', 'cairn', '--message-format=json'], {
-  encoding: 'utf8',
-  stdio: ['ignore', 'pipe', 'inherit'],
-  maxBuffer: 64 * 1024 * 1024,
-})
-if (runtime.error)
-  throw runtime.error
-if (runtime.status !== 0)
-  process.exit(runtime.status ?? 1)
-const cairn = runtime.stdout.split('\n').filter(Boolean).map(line => JSON.parse(line)).find(record => record.reason === 'compiler-artifact' && record.target?.name === 'cairn' && record.executable)?.executable
-if (!cairn)
-  throw new Error('Cargo did not produce the native runtime used by the pool migration qualification.')
+const cairn = cargoExecutable(['build', '--locked', '--workspace', '--bin', 'cairn'], 'cairn', 'native runtime used by the pool migration qualification')
 
 const target = path.resolve('target')
 mkdirSync(target, { recursive: true })
@@ -52,8 +51,7 @@ const spareSelectionTests = [
   'kernel_scarce_room_goes_to_used_projects_without_rotation',
   'kernel_ready_spares_do_not_hide_the_backing_of_active_grants',
 ].map(name => `native::bases_warmer_tests::${name}`)
-// Every quota case runs on both supported pool filesystems: ext4, and XFS
-// with reflink as recommended for new nodes.
+
 const script = `
 set -euo pipefail
 binary=$1
@@ -101,29 +99,13 @@ for (const filesystem of ['ext4', 'xfs']) {
   const selected = [...tests, privilegedWriterTest, idmappedViewTest, spareClaimTest]
   if (filesystem === 'xfs')
     selected.push(reflinkReserveTest, 'native::dedupe::tests::kernel_sharing_is_private_and_counted_once', ...spareSelectionTests)
-  const result = spawnSync('sudo', ['-n', 'unshare', '--mount', '--propagation', 'private', 'bash', '-c', script, 'cairn-quota-qualification', binary, fixture, filesystem, ...selected], {
-    stdio: 'inherit',
-  })
-  if (result.error)
-    throw result.error
-  if (result.status !== 0)
-    process.exit(result.status ?? 1)
+  checkedSpawn('sudo', ['-n', 'unshare', '--mount', '--propagation', 'private', 'bash', '-c', script, 'cairn-quota-qualification', binary, fixture, filesystem, ...selected])
 }
 
 // The migrated pool is mounted by systemd units, so this case runs in the
 // host mount namespace with its own fixture paths and unit names.
-const fixtureDirectory = spawnSync('sudo', ['-n', 'mktemp', '-d', '/var/lib/cairn-pool-migration-XXXXXXXX'], {
+const migration = checkedSpawn('sudo', ['-n', 'mktemp', '-d', '/var/lib/cairn-pool-migration-XXXXXXXX'], {
   encoding: 'utf8',
   stdio: ['ignore', 'pipe', 'inherit'],
-})
-if (fixtureDirectory.error)
-  throw fixtureDirectory.error
-if (fixtureDirectory.status !== 0)
-  process.exit(fixtureDirectory.status ?? 1)
-const migration = fixtureDirectory.stdout.trim()
-const migrated = spawnSync('sudo', ['-n', 'env', 'CAIRN_NATIVE_DISPOSABLE_HOST=1', 'python3', '-B', 'scripts/tests/native_pool_migration_qualification.py', binary, cairn, migration], {
-  stdio: 'inherit',
-})
-if (migrated.error)
-  throw migrated.error
-process.exit(migrated.status ?? 1)
+}).trim()
+checkedSpawn('sudo', ['-n', 'env', 'CAIRN_NATIVE_DISPOSABLE_HOST=1', 'python3', '-B', 'scripts/tests/native_pool_migration_qualification.py', binary, cairn, migration])

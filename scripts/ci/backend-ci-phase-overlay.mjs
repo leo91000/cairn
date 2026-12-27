@@ -32,13 +32,11 @@ export function instrumentBackend(source) {
     observed = observed.replace(anchor, before ? insertion + anchor : anchor + insertion)
   }
 
+  let restored = observed
   for (const [anchor, insertion, before] of insertions)
-    observed = observed.replace(before ? insertion + anchor : anchor + insertion, anchor)
-  if (observed !== source)
+    restored = restored.replace(before ? insertion + anchor : anchor + insertion, anchor)
+  if (restored !== source)
     throw new Error('Backend diagnostic overlay was not insertion only')
-  observed = source
-  for (const [anchor, insertion, before] of insertions)
-    observed = observed.replace(anchor, before ? insertion + anchor : anchor + insertion)
   return prelude + observed
 }
 

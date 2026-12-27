@@ -6,7 +6,7 @@ import {
   nextTick,
   ref,
 } from 'vue'
-import { useRouter } from 'vue-router'
+import { isNavigationFailure, NavigationFailureType, useRouter } from 'vue-router'
 import { state } from '../api'
 import { ChevronRight } from '../icons'
 import { connectionTone, installationKey, routeLabel } from '../installation-context'
@@ -23,7 +23,7 @@ const props = defineProps<{
   project?: string | null
   returnFocus?: HTMLElement | (() => HTMLElement | undefined)
 }>()
-const emit = defineEmits<{ close: [] }>()
+const emit = defineEmits<{ close: [handingOffFocus?: boolean] }>()
 const router = useRouter()
 const focusDestination = inject(focusSettingsDestinationKey)
 const installation = inject(installationKey, null)
@@ -48,7 +48,7 @@ function select(id: string) {
 async function add(event: MouseEvent) {
   handingOffFocus = event.detail === 0
   try {
-    emit('close')
+    emit('close', handingOffFocus)
     await nextTick()
     await installation?.add(event)
   }
@@ -67,8 +67,9 @@ async function openSettings(event: MouseEvent) {
     const destination = '/settings/installation'
     // Keep the keyboard action focused while route guards decide whether to leave.
     const failure = await router.push(destination)
-    if (!failure && keyboard && router.currentRoute.value.path === destination) {
-      emit('close')
+    const arrived = !failure || isNavigationFailure(failure, NavigationFailureType.duplicated)
+    if (arrived && keyboard && router.currentRoute.value.path === destination) {
+      emit('close', handingOffFocus)
       await nextTick()
       if (router.currentRoute.value.path === destination)
         focusDestination?.()

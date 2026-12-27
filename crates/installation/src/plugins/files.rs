@@ -301,6 +301,23 @@ impl Files {
         })
     }
 
+    fn exceeds_byte_quota(
+        files: &HashMap<String, Arc<Mutex<File>>>,
+        connection: &Connection,
+        additional: usize,
+    ) -> bool {
+        let mut total = 0;
+        let mut own = 0;
+        for file in files.values() {
+            let file = file.lock().unwrap();
+            total += file.size;
+            if file.instance == connection.id {
+                own += file.size;
+            }
+        }
+        total + additional > 1024 * 1024 * 1024 || own + additional > 200 * 1024 * 1024
+    }
+
     pub fn create(
         &self,
         connection: &Connection,
@@ -320,19 +337,8 @@ impl Files {
         }
         let mut files = self.files.lock().unwrap();
         Self::prune(&mut files);
-        let mut total = 0;
-        let mut own = 0;
-        for file in files.values() {
-            let file = file.lock().unwrap();
-            total += file.size;
-            if file.instance == connection.id {
-                own += file.size;
-            }
-        }
-        if files.len() >= 256
-            || total + bytes.len() > 1024 * 1024 * 1024
-            || own + bytes.len() > 200 * 1024 * 1024
-        {
+        let exceeds_quota = Self::exceeds_byte_quota(&files, connection, bytes.len());
+        if files.len() >= 256 || exceeds_quota {
             return Err(Error::too_large(
                 "Transfer file quota exceeded. Remove unused files.",
             ));
@@ -453,15 +459,7 @@ impl Files {
             if bytes.len() > CHUNK {
                 return Err(Error::too_large("Append file data in chunks up to 64 KB."));
             }
-            let mut own = 0;
-            let mut total = 0;
-            for entry in files.values() {
-                let entry = entry.lock().unwrap();
-                total += entry.size;
-                if entry.instance == connection.id {
-                    own += entry.size;
-                }
-            }
+            let exceeds_quota = Self::exceeds_byte_quota(&files, connection, bytes.len());
             let mut file = file.lock().unwrap();
             if let Some(access) = access {
                 access.check(key, &file)?;
@@ -471,10 +469,7 @@ impl Files {
                     "Append at the current file size; do not repeat a confirmed chunk.",
                 ));
             }
-            if file.size + bytes.len() > MAX_BYTES
-                || own + bytes.len() > 200 * 1024 * 1024
-                || total + bytes.len() > 1024 * 1024 * 1024
-            {
+            if file.size + bytes.len() > MAX_BYTES || exceeds_quota {
                 return Err(Error::too_large("Transfer file quota exceeded."));
             }
             let revision = file.revision.checked_add(1).ok_or_else(|| {

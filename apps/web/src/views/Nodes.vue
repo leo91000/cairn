@@ -115,7 +115,6 @@ const enrollmentCommand = computed(() => {
   const origin = enrollment.value?.managerUrl
   return origin && enrollment.value?.os === 'linux' ? `sudo cairn node-enroll '${origin.replaceAll('\'', '\'\\\'\'')}' /var/lib/cairn-node/data/node` : ''
 })
-// Machines known when the code was created, to recognise the newly connected one.
 const error = ref('')
 const busy = ref(false)
 const recovery = ref<NodeRuntimeSettings | null>(null)
@@ -215,16 +214,17 @@ async function load() {
       return
     applied = request
     nodes.value = machineOrder(listed)
-    share(listed)
     runner.value = observeRunner(nodes.value, runner.value)
     unready.value = observeUnready(nodes.value, unready.value, Date.now(), fleetClock(nodes.value, runner.value), runner.value)
     loaded.value = true
     // An older answer does not hide a newer listing's failure.
-    if (request > failed)
+    if (request > failed) {
+      share(listed)
       refreshError.value = ''
+    }
   }
   catch (e) {
-    if (!disposed && request > applied) {
+    if (!disposed && request > applied && request > failed) {
       refreshError.value = (e as Error).message
       share(undefined)
       failed = request
@@ -386,8 +386,8 @@ function edit(node: ExecutionNode) {
   }
 
   tags.value = node.tags.join(', ')
-  memoryGiB.value = +(node.limits.memoryMiB / 1024).toFixed(2)
-  diskGiB.value = +(node.limits.diskMiB / 1024).toFixed(2)
+  memoryGiB.value = node.limits.memoryMiB / 1024
+  diskGiB.value = node.limits.diskMiB / 1024
 }
 
 function save() {
@@ -463,7 +463,8 @@ function saveGrants() {
 
     granting.value = null
     notify(`${node.name} is ready`)
-    await refresh()
+    // Workspace lists report their own errors. The grants have already succeeded.
+    await refresh().catch(() => {})
     offerRetirement(node.id)
   }, node.id)
 }

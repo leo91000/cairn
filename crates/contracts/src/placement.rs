@@ -16,33 +16,22 @@ pub struct ExecutionResources {
     pub disk_mi_b: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(rename_all = "lowercase")]
-pub enum ExclusiveState {
-    Queued,
-    Acquiring,
-    Acquired,
-    Releasing,
-    Released,
-    Failed,
-    Expired,
+wire_enum! {
+    #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+    pub enum ExclusiveState {
+        Queued => "queued",
+        Acquiring => "acquiring",
+        Acquired => "acquired",
+        Releasing => "releasing",
+        Released => "released",
+        Failed => "failed",
+        Expired => "expired",
+    }
 }
 
 impl ExclusiveState {
     pub fn terminal(self) -> bool {
         matches!(self, Self::Released | Self::Failed | Self::Expired)
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Queued => "queued",
-            Self::Acquiring => "acquiring",
-            Self::Acquired => "acquired",
-            Self::Releasing => "releasing",
-            Self::Released => "released",
-            Self::Failed => "failed",
-            Self::Expired => "expired",
-        }
     }
 }
 
@@ -289,10 +278,6 @@ mod tests {
             assert!(budget.validate().is_err());
             budget.validate_allocation().unwrap();
         }
-        for value in corpus["views"].as_array().unwrap() {
-            let reservation: ExclusiveReservation = serde_json::from_value(value.clone()).unwrap();
-            assert_eq!(serde_json::to_value(reservation).unwrap(), *value);
-        }
         let status_value = serde_json::json!({ "reservations": corpus["views"] });
         let status: ExclusiveStatusOutput = serde_json::from_value(status_value.clone()).unwrap();
         assert_eq!(serde_json::to_value(status).unwrap(), status_value);
@@ -301,13 +286,8 @@ mod tests {
             let input: MoveToNodeInput = serde_json::from_value(value.clone()).unwrap();
             input.validate().unwrap();
         }
-        for value in corpus["moveOperations"].as_array().unwrap() {
-            let operation: NodeMoveOperation = serde_json::from_value(value.clone()).unwrap();
-            assert_eq!(serde_json::to_value(operation).unwrap(), *value);
-        }
-        for value in corpus["invalidMoveOperations"].as_array().unwrap() {
-            assert!(serde_json::from_value::<NodeMoveOperation>(value.clone()).is_err());
-        }
+        fixtures::round_trip::<NodeMoveOperation>(&corpus["moveOperations"]);
+        fixtures::rejected::<NodeMoveOperation>(&corpus["invalidMoveOperations"]);
         for value in corpus["invalidMoves"].as_array().unwrap() {
             if let Ok(input) = serde_json::from_value::<MoveToNodeInput>(value.clone()) {
                 assert!(input.validate().is_err());

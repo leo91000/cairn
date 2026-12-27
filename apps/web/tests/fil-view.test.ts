@@ -299,7 +299,11 @@ describe('fil-view', () => {
     expect(filPreviewContainsPoint(undefined, 150, 280)).toBe(false)
   })
 
-  it.each(['row', 'section toggle', 'filter'])('reveals the focused %s when its Fil viewport shrinks', async (control) => {
+  it.each([
+    { control: 'row', viewport: 'shared' },
+    { control: 'section toggle', viewport: 'list' },
+    { control: 'filter', viewport: 'host' },
+  ])('reveals the focused $control when the $viewport Fil viewport shrinks', async ({ control, viewport }) => {
     const { revealFocusedFilControl } = await import('../src/fil-view')
 
     class Target {
@@ -321,10 +325,12 @@ describe('fil-view', () => {
       clientHeight: 463,
     } as unknown as HTMLElement
 
-    revealFocusedFilControl(fil, list, scroller, scroller)
+    const host = viewport === 'shared' ? scroller : { ...scroller, clientHeight: 520 }
+
+    revealFocusedFilControl(fil, list, scroller, host)
     expect(active.scrollIntoView).not.toHaveBeenCalled()
-    Object.assign(scroller, { clientHeight: 263 })
-    revealFocusedFilControl(fil, list, scroller, scroller)
+    Object.assign(viewport === 'host' ? host : scroller, { clientHeight: 263 })
+    revealFocusedFilControl(fil, list, scroller, host)
     expect(active.scrollIntoView).toHaveBeenCalledExactlyOnceWith({ block: 'nearest' })
   })
 

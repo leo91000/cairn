@@ -1,5 +1,5 @@
 use super::*;
-use crate::capabilities::ResumeContext;
+use crate::capabilities::{ResumeContext, decode};
 use serde_json::Value;
 
 crate::capabilities::operations! {
@@ -20,6 +20,8 @@ crate::capabilities::operations! {
         "What a rule may use: hooks with payload schemas, plugin tools with input schemas, action kinds, conditions, operators, Cairn CEL functions, variables, designatable agents and limits.";
     ValidateHookRule = "validate_hook_rule", "read" [outside], ValidateHookRuleInput => ValidateHookRuleOutput,
         "Validate without writing or performing actions. Pass definition with name, trigger, executionAgentId, limits, handler: {tools: [{instanceId, tool}], startAgentId?, projectId?}, steps: [], code: an async JavaScript body run per event with payload, event, values, now. Await cairn.startAgent({prompt,key?,author?,ifBound?,deduplicationKey?,unlessRuleWorking?}), cairn.callTool(instanceId,tool,input), cairn.storeValue(name,value,key?), cairn.ruleConversationWorking(), cairn.valueEquals(name,expected), cairn.wait(seconds), cairn.steerConversation(key,message), cairn.answerQuestion(key,answer), cairn.cancelConversation(key). Check problems and pass the returned definition to create_hook_rule or replace_hook_rule. Top-level code alone is the legacy builder.";
+    TryHookRule = "try_hook_rule", "read", TryHookRuleInput => TryHookRuleOutput,
+        "Show what a rule definition would do with up to 20 events, without performing any action: the latest events its source sent in the last seven days, those that led the creator's rules to act (every rule, for a definition without ruleId through cairn_installation), or the next occurrences of a schedule. Each trial lists the actions the rule would run with their evaluated inputs, supposing each succeeds, up to the point where the real result of one decides what follows (continues). Conversations, quotas and remembered values are read as they are now; hourly limits and tool refusals are not simulated. Pass the definition validate_hook_rule returned. Its events count as content of others: through cairn_installation, save the rule disabled first if this conversation must write it.";
     PreviewSchedule = "preview_schedule", "read" [outside], SchedulePreviewInput => SchedulePreviewOutput,
         "Preview the next scheduled occurrences of a 5-field cron expression in an IANA timezone.";
     CreateHookRule = "create_hook_rule", "manage" [outside], CreateHookRuleInput => HookRule,
@@ -42,10 +44,6 @@ crate::capabilities::operations! {
         "Install a plugin's rule template from one of its instances: check the parameters, then create its rules, all or none, as ordinary rules owned by the installer, with no link to the template. creationId makes retries return the same rules. Each rule carries its warnings. Installation agents follow the limits of create_hook_rule.";
     DeleteHookRule = "delete_hook_rule", "manage" [outside], HookRuleInput => DeleteHookRuleOutput,
         "Delete a rule and stop its triggerings in progress. Its creator or the installation owner does.";
-}
-
-fn decode<T: serde::de::DeserializeOwned>(input: Value) -> Result<T> {
-    serde_json::from_value(input).map_err(|error| Error::bad(error.to_string()))
 }
 
 impl RuleOperation {
@@ -105,6 +103,9 @@ impl RuleOperation {
             }
             RuleOperationId::ValidateHookRule => {
                 serde_json::to_value(validate(s, decode(input)?, actor).await?)?
+            }
+            RuleOperationId::TryHookRule => {
+                serde_json::to_value(try_rule(s, decode(input)?, actor).await?)?
             }
             RuleOperationId::PreviewSchedule => {
                 serde_json::to_value(preview_schedule(s, decode(input)?, actor).await?)?

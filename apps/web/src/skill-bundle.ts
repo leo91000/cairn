@@ -130,6 +130,10 @@ export function isInside(path: string, folder: string) {
   return path.startsWith(`${folder}/`)
 }
 
+export function skillPathsOverlap(left: string, right: string) {
+  return left === right || isInside(left, right) || isInside(right, left)
+}
+
 export type SkillFileKind = 'manifest' | 'markdown' | 'script' | 'image' | 'text' | 'binary'
 
 const imageTypes: Record<string, string> = {
@@ -348,7 +352,7 @@ function writeChange(file: DraftFile): SkillChange {
 export function skillChanges(original: SkillFile[], draft: DraftFile[]): SkillChange[] {
   const changes: SkillChange[] = deletedFiles(original, draft).map(file => ({ op: 'delete', path: file.path }))
   const occupied = new Set(draft.flatMap(file => file.origin === null ? [] : [file.origin]))
-  const targets = new Set(draft.map(file => file.path))
+  const targetRoots = new Set(draft.map(file => file.path.split('/', 1)[0]))
   const pending = draft
     .filter(file => file.origin !== null && file.origin !== file.path)
     .map(file => ({ from: file.origin!, to: file.path }))
@@ -376,10 +380,12 @@ export function skillChanges(original: SkillFile[], draft: DraftFile[]): SkillCh
       continue
     }
 
-    const blocked = pending[0]!
+    // Free a path that actually blocks a destination. Temporary names lie outside
+    // every destination tree, so each source can be parked at most once.
+    const blocked = pending.find(move => pending.some(other => skillPathsOverlap(move.from, other.to)))!
     let attempt = 1
     let temporary = `cairn-move-${attempt}`
-    while (taken(temporary) || targets.has(temporary)) {
+    while (taken(temporary) || targetRoots.has(temporary)) {
       attempt += 1
       temporary = `cairn-move-${attempt}`
     }

@@ -1,4 +1,3 @@
-use crate::common::run_fixture::DbRunFixture;
 use common::StoreAgentFixture;
 use common::run_fixture::*;
 
@@ -85,6 +84,22 @@ impl Fixture {
         .await
         .unwrap()["wakeup"]
             .clone()
+    }
+
+    async fn receive_scope_question(&self) -> String {
+        let question = "a".repeat(64);
+        self.service
+            .question_receive(
+                &self.run,
+                json!({
+                    "id": question,
+                    "blocking": false,
+                    "fields": [{ "id": "scope", "title": "Which scope?" }],
+                }),
+            )
+            .await
+            .unwrap();
+        question
     }
 
     async fn finish(&self) {
@@ -307,7 +322,7 @@ async fn scheduled_continuation_rechecks_permissions_before_reusing_the_workspac
 async fn user_input_cancel_and_deletion_prevent_obsolete_wakeups() {
     for action in ["message", "cancel", "delete", "failure"] {
         let f = Fixture::new().await;
-        f.schedule().await;
+        let wake = f.schedule().await;
         f.finish().await;
         f.due().await;
         match action {
@@ -345,8 +360,11 @@ async fn user_input_cancel_and_deletion_prevent_obsolete_wakeups() {
             );
         } else {
             assert_ne!(
-                detail["execution"]["chatExecution"]["messageId"],
-                detail["wakeup"]["id"]
+                detail["execution"]["chatExecution"]["messageId"]
+                    .as_str()
+                    .unwrap(),
+                wake["id"].as_str().unwrap(),
+                "{action}: {detail}"
             );
         }
         if action != "message" {
@@ -401,17 +419,6 @@ async fn failed_paused_turn_cannot_replay_its_wakeup_after_manual_resume() {
         assert!(f.service.chat_detail(&f.chat).await.unwrap()["wakeup"].is_null());
         f.service.chat_pause(&f.chat, false).await.unwrap();
         f.finish().await;
-        f.service
-            .store
-            .change_run(
-                &f.run,
-                cairn_installation::runs::RunChanges {
-                    recovery_pending: Some(false),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
 
         let finished = f.tick().await;
         assert_eq!(finished["execution"]["status"], "succeeded");
@@ -525,59 +532,37 @@ async fn earlier_follow_ups_start_in_order_once_a_person_replaces_the_wait() {
 
 #[tokio::test]
 async fn queued_follow_ups_are_not_held_by_a_wakeup_that_cannot_resume() {
-    let f = Fixture::new().await;
-    let follow_up = id();
-    f.service
-        .chat_send(&f.chat, json!({ "id": follow_up, "text": "Next request" }))
-        .await
-        .unwrap();
-    f.schedule().await;
-    f.finish().await;
-    // A wakeup scheduled by another turn cannot resume this one.
-    let mut chat = f.service.conversation_boundary(&f.chat).await.unwrap();
-    chat["wakeup"]["messageId"] = id().into();
-    f.service
-        .store
-        .save_conversation_boundary(chat)
-        .await
-        .unwrap();
+    for caller in [None, Some("person-account".into())] {
+        let f = Fixture::new().await;
+        let follow_up = id();
+        policy::CALLER
+            .scope(
+                caller,
+                f.service
+                    .chat_send(&f.chat, json!({ "id": follow_up, "text": "Next request" })),
+            )
+            .await
+            .unwrap();
+        f.schedule().await;
+        f.finish().await;
+        // A wakeup scheduled by another turn cannot resume this one.
+        let mut chat = f.service.conversation_boundary(&f.chat).await.unwrap();
+        chat["wakeup"]["messageId"] = id().into();
+        f.service
+            .store
+            .save_conversation_boundary(chat)
+            .await
+            .unwrap();
 
-    let detail = f.tick().await;
-    assert_eq!(
-        detail["execution"]["chatExecution"]["messageId"], follow_up,
-        "{detail}"
-    );
-    assert!(detail["wakeup"].is_null());
-    let input = text(&detail["execution"]["chatExecution"], "text");
-    assert!(!input.contains("scheduled wait"), "{input}");
-}
-
-#[tokio::test]
-async fn a_wakeup_that_cannot_resume_is_not_named_as_replaced_by_a_person() {
-    let f = Fixture::new().await;
-    let follow_up = id();
-    policy::CALLER
-        .scope(
-            Some("person-account".into()),
-            f.service
-                .chat_send(&f.chat, json!({ "id": follow_up, "text": "Next request" })),
-        )
-        .await
-        .unwrap();
-    f.schedule().await;
-    f.finish().await;
-    let mut chat = f.service.conversation_boundary(&f.chat).await.unwrap();
-    chat["wakeup"]["messageId"] = id().into();
-    f.service
-        .store
-        .save_conversation_boundary(chat)
-        .await
-        .unwrap();
-
-    let detail = f.tick().await;
-    assert_eq!(detail["execution"]["chatExecution"]["messageId"], follow_up);
-    let input = text(&detail["execution"]["chatExecution"], "text");
-    assert!(!input.contains("scheduled wait"), "{input}");
+        let detail = f.tick().await;
+        assert_eq!(
+            detail["execution"]["chatExecution"]["messageId"], follow_up,
+            "{detail}"
+        );
+        assert!(detail["wakeup"].is_null());
+        let input = text(&detail["execution"]["chatExecution"], "text");
+        assert!(!input.contains("scheduled wait"), "{input}");
+    }
 }
 
 #[tokio::test]
@@ -619,21 +604,10 @@ async fn delay_rejects_invalid_inputs_and_pending_steering() {
 async fn common_questionnaires_survive_replacing_the_native_session() {
     for provider in ["codex", "opencode", "claude"] {
         let f = Fixture::new().await;
-        let question = "a".repeat(64);
-        f.service
-            .question_receive(
-                &f.run,
-                json!({
-                    "id": question,
-                    "blocking": false,
-                    "fields": [{ "id": "scope", "title": "Which scope?" }],
-                }),
-            )
-            .await
-            .unwrap();
+        let question = f.receive_scope_question().await;
         f.service
             .store
-            .update_run_boundary_fixture(&f.run, json!({ "outcome": { "status": "blocked" } }))
+            .change_run_fixture(&f.run, json!({ "outcome": { "status": "blocked" } }))
             .await
             .unwrap();
         f.finish().await;
@@ -901,18 +875,7 @@ async fn switching_between_a_date_and_duration_replaces_the_request() {
 #[tokio::test]
 async fn idle_questionnaire_answers_continue_while_ordinary_followups_stay_paused() {
     let f = Fixture::new().await;
-    let question = "a".repeat(64);
-    f.service
-        .question_receive(
-            &f.run,
-            json!({
-                "id": question,
-                "blocking": false,
-                "fields": [{ "id": "scope", "title": "Which scope?" }],
-            }),
-        )
-        .await
-        .unwrap();
+    let question = f.receive_scope_question().await;
     f.finish().await;
     f.service.chat_pause(&f.chat, true).await.unwrap();
     let followup = id();

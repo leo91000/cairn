@@ -50,6 +50,16 @@ impl Drop for Fixture {
     }
 }
 
+async fn provision_account(s: &Service, name: &str, endpoint: &str) -> String {
+    let account = s.accounts.create(s, Provider::Codex, name).await.unwrap();
+    s.vault
+        .set(&format!("codex-account:{}", account.id), &tokens(endpoint))
+        .await
+        .unwrap();
+    s.accounts.refresh(s, &account.id).await.unwrap();
+    account.id
+}
+
 impl Fixture {
     async fn new(configured: bool) -> Self {
         Self::with_service(configured, None).await
@@ -72,22 +82,10 @@ impl Fixture {
             }),
         );
         let provider = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
-        let codex = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/fixtures/avatar-codex.mjs");
-        let config: Config = serde_json::from_value(json!({
-            "dataDir": root.path().join("data"),
-            "home": root.path().join("home"),
-            "workspaceRoots": [root.path()],
-            "publicUrl": "http://localhost:4310",
-            "host": "127.0.0.1",
-            "port": 0,
-            "codexBin": codex,
-            "concurrency": 1,
-            "logger": false,
-            "workerEnabled": false,
-            "runnerUrl": "",
-        }))
-        .unwrap();
+        let config = Config {
+            codex_bin: crate::common::fixture("avatar-codex.mjs"),
+            ..crate::common::config(root.path())
+        };
         let s = match service {
             Some(service) => {
                 let mut service = (*service).clone();
@@ -98,21 +96,7 @@ impl Fixture {
         };
         s.accounts.initialize(&s).await.unwrap();
         if configured {
-            let account = serde_json::to_value(
-                s.accounts
-                    .create(&s, Provider::Codex, "Portrait fixture")
-                    .await
-                    .unwrap(),
-            )
-            .unwrap();
-            s.vault
-                .set(
-                    &format!("codex-account:{}", text(&account, "id")),
-                    &tokens(&endpoint),
-                )
-                .await
-                .unwrap();
-            s.accounts.refresh(&s, text(&account, "id")).await.unwrap();
+            provision_account(&s, "Portrait fixture", &endpoint).await;
         }
         let app = crate::http::router(s.clone()).await.unwrap();
         Self {
@@ -125,20 +109,16 @@ impl Fixture {
         }
     }
 
+    async fn upload(&self, id: &str, bytes: Vec<u8>) -> Response {
+        self.request(
+            "POST",
+            &format!("/api/agents/{id}/avatar/upload"),
+            serde_json::to_vec(&json!({ "agentId": id, "data": STANDARD.encode(bytes) })).unwrap(),
+        )
+        .await
+    }
+
     async fn request(&self, method: &str, path: &str, bytes: Vec<u8>) -> Response {
-        let (method, path, bytes) = if method == "PUT" && path.ends_with("/avatar") {
-            let agent_id = path
-                .trim_start_matches("/api/agents/")
-                .trim_end_matches("/avatar");
-            (
-                "POST",
-                format!("{path}/upload"),
-                serde_json::to_vec(&json!({ "agentId": agent_id, "data": STANDARD.encode(bytes) }))
-                    .unwrap(),
-            )
-        } else {
-            (method, path.to_owned(), bytes)
-        };
         self.app
             .clone()
             .oneshot(
@@ -300,6 +280,24 @@ impl Fixture {
         })
     }
 
+    async fn assert_no_leases(&self) {
+        assert!(
+            self.s
+                .store
+                .read(|db| Ok(db.account_leases()?.is_empty()))
+                .await
+                .unwrap()
+        );
+    }
+
+    async fn wait_for_generation(&self) {
+        // next closes the tracker before returning the provider request.
+        let tasks = self.s.avatars.tasks.lock().await.clone();
+        tokio::time::timeout(Duration::from_secs(5), tasks.wait())
+            .await
+            .expect("Portrait generation did not finish");
+    }
+
     async fn next(&mut self) -> (Value, Reply) {
         let tasks = self.s.avatars.tasks.lock().await.clone();
         // Closing permits observation of an empty tracker; later generations may
@@ -415,15 +413,7 @@ async fn creation_is_nonblocking_and_portrait_survives_edits_with_private_authen
     reply.send(generated(png([50, 100, 180]))).unwrap();
     let ready = f.wait(id, "ready").await;
     assert_eq!(ready["name"], "Renamed agent");
-    for account in crate::account_fixture::account_values(f.s.accounts.list(&f.s).await.unwrap()) {
-        assert!(
-            f.s.accounts
-                .active(&f.s, text(&account, "id"))
-                .await
-                .unwrap()
-                .is_empty()
-        );
-    }
+    f.assert_no_leases().await;
     let current: Agent = serde_json::from_value(ready.clone()).unwrap();
     let mut input = cairn_contracts::ReplaceAgentInput {
         agent_id: current.id,
@@ -479,14 +469,21 @@ async fn creation_is_nonblocking_and_portrait_survives_edits_with_private_authen
         .clone()
         .oneshot(
             Request::builder()
-                .method("PUT")
-                .uri(url)
+                .method("POST")
+                .uri(format!("/api/agents/{id}/avatar/upload"))
+                .header("content-type", "application/json")
                 .header("host", "localhost:4310")
                 .extension(crate::auth::InstallationIdentity::trusted(
                     crate::auth::InstallationRole::Member,
                     "avatar-member-fixture",
                 ))
-                .body(Body::from(png([0, 0, 0])))
+                .body(Body::from(
+                    json!({
+                        "agentId": id,
+                        "data": STANDARD.encode(png([0, 0, 0])),
+                    })
+                    .to_string(),
+                ))
                 .unwrap(),
         )
         .await
@@ -497,23 +494,15 @@ async fn creation_is_nonblocking_and_portrait_survives_edits_with_private_authen
 #[tokio::test]
 async fn upload_wins_over_generation_and_invalid_images_preserve_the_previous_portrait() {
     let mut f = Fixture::new(true).await;
-    let idle_refs = Arc::strong_count(&f.s);
     let agent = f.create().await;
     let id = text(&agent, "id");
     let (_, reply) = f.next().await;
     let path = format!("/api/agents/{id}/avatar");
-    let uploaded = f.request("PUT", &path, png([255, 0, 0])).await;
+    let uploaded = f.upload(id, png([255, 0, 0])).await;
     assert_eq!(uploaded.status(), 200);
     let uploaded = body(uploaded).await;
     reply.send(generated(png([0, 0, 255]))).unwrap();
-    // Wait for both the provider request and its conditional completion to finish.
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while Arc::strong_count(&f.s) > idle_refs {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    f.wait_for_generation().await;
     assert_eq!(
         f.s.agent_snapshot(id).await.unwrap()["avatar"],
         uploaded["avatar"]
@@ -522,24 +511,14 @@ async fn upload_wins_over_generation_and_invalid_images_preserve_the_previous_po
         b"<svg onload='bad()'/>".to_vec(),
         b"\x89PNG\r\n\x1a\ncorrupt".to_vec(),
     ] {
-        assert_eq!(f.request("PUT", &path, bytes).await.status(), 400);
+        assert_eq!(f.upload(id, bytes).await.status(), 400);
     }
     let mut oversized = Cursor::new(Vec::new());
     image::RgbImage::new(1, 4097)
         .write_to(&mut oversized, image::ImageFormat::Png)
         .unwrap();
-    assert_eq!(
-        f.request("PUT", &path, oversized.into_inner())
-            .await
-            .status(),
-        400
-    );
-    assert_eq!(
-        f.request("PUT", &path, vec![0; MAX_UPLOAD + 1])
-            .await
-            .status(),
-        413
-    );
+    assert_eq!(f.upload(id, oversized.into_inner()).await.status(), 400);
+    assert_eq!(f.upload(id, vec![0; MAX_UPLOAD + 1]).await.status(), 413);
     let bytes = to_bytes(
         f.request("GET", &path, vec![]).await.into_body(),
         MAX_UPLOAD,
@@ -593,6 +572,7 @@ async fn regeneration_failure_keeps_the_image_and_does_not_expose_provider_error
     f.json("DELETE", &format!("/api/agents/{id}"), Value::Null)
         .await;
     reply.send(generated(png([0, 0, 0]))).unwrap();
+    f.wait_for_generation().await;
     assert!(f.s.store.agent_snapshot(id).await.unwrap().is_none());
     assert!(
         f.s.store
@@ -619,8 +599,7 @@ async fn uploads_work_without_provider_configuration_and_restart_never_rebills()
             .status(),
         503
     );
-    let path = format!("/api/agents/{id}/avatar");
-    let uploaded = body(f.request("PUT", &path, png([120, 80, 40])).await).await;
+    let uploaded = body(f.upload(id, png([120, 80, 40])).await).await;
     let mut interrupted = uploaded.clone();
     interrupted["avatar"]["status"] = "generating".into();
     f.s.store
@@ -665,17 +644,7 @@ async fn missing_or_invalid_images_fail_without_retry_and_release_the_account() 
         let failed = f.wait(text(&agent, "id"), "failed").await;
         assert!(failed["avatar"]["url"].is_null());
         assert!(f.requests.try_recv().is_err());
-        for account in
-            crate::account_fixture::account_values(f.s.accounts.list(&f.s).await.unwrap())
-        {
-            assert!(
-                f.s.accounts
-                    .active(&f.s, text(&account, "id"))
-                    .await
-                    .unwrap()
-                    .is_empty()
-            );
-        }
+        f.assert_no_leases().await;
     }
 }
 
@@ -704,15 +673,7 @@ async fn close_drains_running_and_queued_portraits_and_rejects_new_jobs() {
             "Codex process is still alive after close"
         );
     }
-    for account in f.s.store.account_fixtures().await.unwrap() {
-        assert!(
-            f.s.accounts
-                .active(&f.s, text(&account, "id"))
-                .await
-                .unwrap()
-                .is_empty()
-        );
-    }
+    f.assert_no_leases().await;
     assert!(
         tokio::fs::read_dir(f.s.config.data_dir.join("runs"))
             .await
@@ -784,24 +745,8 @@ async fn portrait_selection_respects_the_explicit_models_quota() {
         .save_account_fixture(limited.clone())
         .await
         .unwrap();
-    let available = serde_json::to_value(
-        f.s.accounts
-            .create(&f.s, Provider::Codex, "Available")
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    f.s.vault
-        .set(
-            &format!("codex-account:{}", text(&available, "id")),
-            &tokens(&format!("{}?available", f.endpoint)),
-        )
-        .await
-        .unwrap();
-    f.s.accounts
-        .refresh(&f.s, text(&available, "id"))
-        .await
-        .unwrap();
+    let available =
+        provision_account(&f.s, "Available", &format!("{}?available", f.endpoint)).await;
     let agent = f.create().await;
     let (request, reply) = f.next().await;
     assert_eq!(request["model"], "gpt-6-astra");
@@ -812,11 +757,7 @@ async fn portrait_selection_respects_the_explicit_models_quota() {
             .unwrap()
             .is_empty()
     );
-    let leases =
-        f.s.accounts
-            .active(&f.s, text(&available, "id"))
-            .await
-            .unwrap();
+    let leases = f.s.accounts.active(&f.s, &available).await.unwrap();
     assert_eq!(leases.len(), 1);
     assert_eq!(leases[0].model, "gpt-6-astra");
     reply.send(generated(png([10, 20, 30]))).unwrap();
@@ -877,15 +818,7 @@ async fn foreground_queue_and_deployment_prevent_starting_a_portrait() {
         let failed = f.wait(text(&agent, "id"), "failed").await;
         assert!(text(&failed["avatar"], "error").contains("yielded"));
         assert!(f.requests.try_recv().is_err());
-        for account in f.s.store.account_fixtures().await.unwrap() {
-            assert!(
-                f.s.accounts
-                    .active(&f.s, text(&account, "id"))
-                    .await
-                    .unwrap()
-                    .is_empty()
-            );
-        }
+        f.assert_no_leases().await;
     }
 }
 
@@ -897,17 +830,18 @@ async fn accepted_portraits_survive_normal_completion_but_not_revocation_before_
 
     for change in ["complete", "ancestry", "grant", "delete", "stop"] {
         let started = std::time::Instant::now();
+        let log_phase = |phase: &str| {
+            eprintln!(
+                "AVATAR_CASE case={change} phase={phase} elapsed_ms={}",
+                started.elapsed().as_millis()
+            );
+        };
+
         eprintln!("AVATAR_CASE case={change} phase=grant_setup elapsed_ms=0");
         let (grants, bearer) = Grants::delegated_manager().await;
-        eprintln!(
-            "AVATAR_CASE case={change} phase=account_setup elapsed_ms={}",
-            started.elapsed().as_millis()
-        );
+        log_phase("account_setup");
         let mut f = Fixture::with_service(true, Some(grants.s.clone())).await;
-        eprintln!(
-            "AVATAR_CASE case={change} phase=authority_setup elapsed_ms={}",
-            started.elapsed().as_millis()
-        );
+        log_phase("authority_setup");
         let caller = crate::installation_mcp::authorize(&f.s, &bearer)
             .await
             .unwrap();
@@ -925,23 +859,14 @@ async fn accepted_portraits_survive_normal_completion_but_not_revocation_before_
             .await
             .unwrap();
         let target = crate::config::MAIN_AGENT_ID;
-        eprintln!(
-            "AVATAR_CASE case={change} phase=generate_live elapsed_ms={}",
-            started.elapsed().as_millis()
-        );
+        log_phase("generate_live");
         f.s.avatars
             .generate_live(&f.s, target, authority)
             .await
             .unwrap();
-        eprintln!(
-            "AVATAR_CASE case={change} phase=provider_wait elapsed_ms={}",
-            started.elapsed().as_millis()
-        );
+        log_phase("provider_wait");
         let (_, reply) = f.next_case(target, change, &grants.posts, started).await;
-        eprintln!(
-            "AVATAR_CASE case={change} phase=case_mutation elapsed_ms={}",
-            started.elapsed().as_millis()
-        );
+        log_phase("case_mutation");
         f.s.store
             .change_run(
                 &source,
@@ -1002,10 +927,7 @@ async fn accepted_portraits_survive_normal_completion_but_not_revocation_before_
             change == "complete",
             "{change}"
         );
-        eprintln!(
-            "AVATAR_CASE case={change} phase=cleanup elapsed_ms={}",
-            started.elapsed().as_millis()
-        );
+        log_phase("cleanup");
         f.s.avatars.close().await;
     }
 }

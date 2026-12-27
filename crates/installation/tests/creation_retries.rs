@@ -84,15 +84,31 @@ async fn creation_identity_is_validated_and_cannot_replace_an_update_identity() 
         .agent_fixture(json!({ "name": "Original" }), None)
         .await
         .unwrap();
+    let original_id = original["id"].as_str().unwrap();
+    let path = format!("/api/agents/{original_id}");
+    let update = common::agent_fixture::agent_command(
+        &service,
+        json!({ "name": "Updated" }),
+        Some(original_id),
+    )
+    .await
+    .unwrap();
+
     let replacement_id = id();
-    let updated = service
-        .agent_fixture(
-            json!({ "name": "Updated", "creationId": replacement_id }),
-            original["id"].as_str(),
-        )
+    let mut invalid = update.clone();
+    invalid["creationId"] = json!(replacement_id);
+    let error = common::owner_api_route(&service, "PUT", &path, invalid)
+        .await
+        .unwrap_err();
+    assert_eq!(error.status, 400);
+    assert!(error.message.contains("creationId"), "{}", error.message);
+    assert_eq!(service.agent_snapshot(original_id).await.unwrap(), original);
+
+    let updated = common::owner_api_route(&service, "PUT", &path, update)
         .await
         .unwrap();
     assert_eq!(updated["id"], original["id"]);
+    assert_eq!(updated["name"], "Updated");
     assert!(
         service
             .store

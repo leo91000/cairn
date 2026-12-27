@@ -182,6 +182,15 @@ impl Fixture {
             .await
     }
 
+    async fn measured_push(&self, delivery: &str, before: &str, after: &str) -> Instant {
+        let started = Instant::now();
+        assert_eq!(
+            self.deliver(delivery, "main", before, after).await,
+            StatusCode::OK
+        );
+        started
+    }
+
     async fn deliver_as(
         &self,
         digest: &str,
@@ -284,7 +293,15 @@ impl Fixture {
     }
 
     async fn ready(&self, revision: &str, within: Duration) -> Option<Duration> {
-        let started = Instant::now();
+        self.ready_since(revision, Instant::now(), within).await
+    }
+
+    async fn ready_since(
+        &self,
+        revision: &str,
+        started: Instant,
+        within: Duration,
+    ) -> Option<Duration> {
         while started.elapsed() < within {
             if self.prepared().iter().any(|prepared| prepared == revision) {
                 return Some(started.elapsed());
@@ -541,11 +558,11 @@ async fn measure_push_to_ready() {
             f.start().await;
             tokio::time::sleep(Duration::from_millis(2_500 + 5_000 * index as u64)).await;
             let (before, after) = f.commit("push");
-            assert_eq!(
-                f.deliver("one", "main", &before, &after).await,
-                StatusCode::OK
-            );
-            let elapsed = f.ready(&after, Duration::from_secs(90)).await.unwrap();
+            let pushed = f.measured_push("one", &before, &after).await;
+            let elapsed = f
+                .ready_since(&after, pushed, Duration::from_secs(90))
+                .await
+                .unwrap();
             f.s.shutdown.cancel();
             elapsed.as_secs_f64() * 1000.0
         });
@@ -570,16 +587,21 @@ async fn measure_push_burst() {
     f.start().await;
     tokio::time::sleep(Duration::from_secs(2)).await;
     let (commands, (cpu, bytes), started) = (f.commands(), usage(), Instant::now());
-    let mut last = String::new();
+    let mut last = None;
     for push in 0..20 {
         let due = started + Duration::from_millis(500 * push);
         tokio::time::sleep_until(due.into()).await;
         let (before, after) = f.commit(&format!("push {push}"));
-        f.deliver(&format!("burst-{push}"), "main", &before, &after)
+        let pushed = f
+            .measured_push(&format!("burst-{push}"), &before, &after)
             .await;
-        last = after;
+        last = Some((after, pushed));
     }
-    let ready = f.ready(&last, Duration::from_secs(90)).await.unwrap();
+    let (revision, pushed) = last.unwrap();
+    let ready = f
+        .ready_since(&revision, pushed, Duration::from_secs(90))
+        .await
+        .unwrap();
     tokio::time::sleep_until((started + Duration::from_secs(75)).into()).await;
     let (after, now) = (f.commands(), usage());
     let ran = |name: &str| {
@@ -622,7 +644,7 @@ async fn measure_start_after_push() {
                 let due = begun + Duration::from_millis(3_000 * index as u64 + 14_000 * trial);
                 tokio::time::sleep_until(due.into()).await;
                 let (before, after) = f.commit(&format!("push {trial}"));
-                f.deliver(&format!("start-{trial}"), "main", &before, &after)
+                f.measured_push(&format!("start-{trial}"), &before, &after)
                     .await;
                 tokio::time::sleep(Duration::from_millis(delay)).await;
                 let run = json!({

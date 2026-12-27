@@ -111,7 +111,7 @@ pub async fn effect(s: &Service, context: &Context, method: &str, args: Value) -
         "files.create" | "files.append" | "files.read" | "files.delete" | "files.composeMime" => {
             let mut attachments = std::collections::BTreeMap::new();
             let access = if method == "files.composeMime" {
-                for attachment in args["attachments"].as_array().into_iter().flatten() {
+                for attachment in super::mime::attachments(&args)? {
                     let id = text(attachment, "id");
                     let access = s.plugins.files.authorize(s, context, id).await?;
                     attachments.insert(id.to_owned(), access);
@@ -386,17 +386,20 @@ pub(crate) async fn secrets(s: &Service, context: &Context) -> Result<Map<String
     }
 }
 
+pub(super) fn http_method(args: &Value) -> &str {
+    args["method"].as_str().unwrap_or("GET")
+}
+
 /// HTTPS to hosts the manifest lists. With `auth = true`, the host adds the
 /// connection's credential using the manifest's rule; scripts never see it.
 async fn http(s: &Service, context: &Context, args: &Value) -> Result<Value> {
-    let invalid = |message: &str| Error::bad(message.to_owned());
-    let method = match args["method"].as_str().unwrap_or("GET") {
+    let method = match http_method(args) {
         "GET" => reqwest::Method::GET,
         "POST" => reqwest::Method::POST,
         "PUT" => reqwest::Method::PUT,
         "PATCH" => reqwest::Method::PATCH,
         "DELETE" => reqwest::Method::DELETE,
-        _ => return Err(invalid("Unsupported HTTP method.")),
+        _ => return Err(Error::bad("Unsupported HTTP method.")),
     };
     let target = target(s, &context.manifest, text(args, "url"), "https")?;
     let mut request = s
@@ -406,7 +409,7 @@ async fn http(s: &Service, context: &Context, args: &Value) -> Result<Value> {
         .timeout(Duration::from_secs(15));
     if let Some(headers) = args["headers"].as_object() {
         if headers.len() > 10 {
-            return Err(invalid("Too many headers."));
+            return Err(Error::bad("Too many headers."));
         }
         for (name, value) in headers {
             let name = name.to_ascii_lowercase();
@@ -418,7 +421,7 @@ async fn http(s: &Service, context: &Context, args: &Value) -> Result<Value> {
                 "content-type" | "accept" | "user-agent" | "if-none-match" | "if-modified-since"
             ) || name.starts_with("x-");
             if !allowed || value.len() > 500 || value.chars().any(char::is_control) {
-                return Err(invalid("This header is not allowed."));
+                return Err(Error::bad("This header is not allowed."));
             }
             request = request.header(name, value);
         }
@@ -646,33 +649,12 @@ mod authorization_tests {
         f.marker("live-parent").await;
         f.set(json!([contribution("tool", "grant_probe_post", support())]))
             .await;
-        let package = super::super::registry::active(&f.s, "grant-probe")
-            .await
-            .unwrap();
-        let instance =
-            f.s.store
-                .plugin_instance(&f.instance)
-                .await
-                .unwrap()
-                .unwrap();
-        let snapshot = super::super::grant_authorization::Snapshot::capture(
-            &f.s,
+        let mut context = transfer_context(
+            &f,
             crate::config::MAIN_AGENT_ID,
-            None,
-            &package,
+            Some(("grant_probe_post", json!({ "thread": "support-thread" }))),
         )
-        .await
-        .unwrap();
-        let invocation = super::super::grant_authorization::Invocation::prepare(
-            &f.s,
-            snapshot.clone(),
-            instance.clone(),
-            PluginContributionKind::Tool,
-            "grant_probe_post",
-            &json!({ "thread": "support-thread" }),
-        )
-        .await
-        .unwrap();
+        .await;
         let moved = f.moved_parent.clone();
         let preparation =
             crate::capabilities::plugin_packages::Authority::default().with_guard(move |db| {
@@ -683,21 +665,12 @@ mod authorization_tests {
                 }
                 Ok(())
             });
-        let management = super::super::management::Authority::agent_action(
-            instance.clone(),
-            snapshot,
-            Some(invocation),
-        )
-        .with_preparation(Some(preparation));
-        let context = Context {
-            management: Some(management),
-            connection: instance,
-            manifest: package.manifest.clone(),
-            package_digest: Some(package.digest.clone()),
-            event: Value::Null,
-            link: None,
-            draft: None,
-        };
+        context.management = Some(
+            context
+                .management
+                .unwrap()
+                .with_preparation(Some(preparation)),
+        );
         let result = http(
             &f.s,
             &context,
@@ -721,7 +694,7 @@ mod authorization_tests {
         f.s.shutdown.cancel();
     }
 
-    async fn transfer_context(f: &Fixture, agent: &str, scoped: bool) -> Context {
+    async fn transfer_context(f: &Fixture, agent: &str, tool: Option<(&str, Value)>) -> Context {
         let package = super::super::registry::active(&f.s, "grant-probe")
             .await
             .unwrap();
@@ -735,15 +708,15 @@ mod authorization_tests {
             super::super::grant_authorization::Snapshot::capture(&f.s, agent, None, &package)
                 .await
                 .unwrap();
-        let invocation = if scoped {
+        let invocation = if let Some((name, input)) = tool {
             Some(
                 super::super::grant_authorization::Invocation::prepare(
                     &f.s,
                     snapshot.clone(),
                     connection.clone(),
                     PluginContributionKind::Tool,
-                    "grant_probe_post",
-                    &json!({"channel":"support"}),
+                    name,
+                    &input,
                 )
                 .await
                 .unwrap(),
@@ -776,7 +749,7 @@ mod authorization_tests {
                 f.s.agent_fixture(json!({ "plugins": [f.instance] }), Some(MAIN_AGENT_ID))
                     .await
                     .unwrap();
-                let context = transfer_context(&f, MAIN_AGENT_ID, false).await;
+                let context = transfer_context(&f, MAIN_AGENT_ID, None).await;
                 let bytes = json!({
                     "data": "synthetic original bytes",
                     "encoding": "text",
@@ -801,12 +774,13 @@ mod authorization_tests {
                         let agent = text(&other, "id");
                         f.set_for(agent, json!([contribution("instructions", "", json!([]))]))
                             .await;
-                        let other = transfer_context(&f, agent, false).await;
+                        let other = transfer_context(&f, agent, None).await;
                         effect(&f.s, &other, "files.create", bytes).await.unwrap()
                     }
                     _ => effect(&f.s, &context, "files.create", bytes).await.unwrap(),
                 };
-                let append_context = transfer_context(&f, MAIN_AGENT_ID, scoped).await;
+                let tool = scoped.then(|| ("grant_probe_post", json!({ "channel": "support" })));
+                let append_context = transfer_context(&f, MAIN_AGENT_ID, tool).await;
                 effect(
                     &f.s,
                     &append_context,
@@ -822,14 +796,14 @@ mod authorization_tests {
                     contributions.push(contribution("tool", "grant_probe_post", support()));
                 }
                 f.set(json!(contributions)).await;
-                let reader = transfer_context(&f, MAIN_AGENT_ID, false).await;
+                let reader = transfer_context(&f, MAIN_AGENT_ID, None).await;
                 let result = effect(&f.s, &reader, "files.read", json!({ "id": file["id"] })).await;
                 if original == "caller" {
                     result.expect("a raw uploader lost access to its own bytes");
                     if scoped {
                         f.set(json!([contribution("instructions", "", json!([]))]))
                             .await;
-                        let reader = transfer_context(&f, MAIN_AGENT_ID, false).await;
+                        let reader = transfer_context(&f, MAIN_AGENT_ID, None).await;
                         assert_eq!(
                             effect(&f.s, &reader, "files.read", json!({ "id": file["id"] }))
                                 .await
@@ -858,24 +832,14 @@ mod authorization_tests {
         f.s.agent_fixture(json!({ "plugins": [f.instance] }), Some(MAIN_AGENT_ID))
             .await
             .unwrap();
-        let first = transfer_context(&f, MAIN_AGENT_ID, true).await;
-        let mut second = transfer_context(&f, MAIN_AGENT_ID, false).await;
-        let snapshot = second.management.as_ref().unwrap().snapshot().unwrap();
-        let invocation = super::super::grant_authorization::Invocation::prepare(
-            &f.s,
-            snapshot.clone(),
-            second.connection.clone(),
-            PluginContributionKind::Tool,
-            "grant_probe_other",
-            &json!({}),
+        let first = transfer_context(
+            &f,
+            MAIN_AGENT_ID,
+            Some(("grant_probe_post", json!({ "channel": "support" }))),
         )
-        .await
-        .unwrap();
-        second.management = Some(super::super::management::Authority::agent_action(
-            second.connection.clone(),
-            snapshot,
-            Some(invocation),
-        ));
+        .await;
+        let second =
+            transfer_context(&f, MAIN_AGENT_ID, Some(("grant_probe_other", json!({})))).await;
         let file = effect(&f.s, &first, "files.create", json!({ "data": "" }))
             .await
             .unwrap();
@@ -973,7 +937,7 @@ mod authorization_tests {
             contribution("tool", "grant_probe_other", json!([])),
         ]))
         .await;
-        let reader = transfer_context(&f, MAIN_AGENT_ID, false).await;
+        let reader = transfer_context(&f, MAIN_AGENT_ID, None).await;
         assert_eq!(
             effect(&f.s, &reader, "files.read", json!({ "id": id }))
                 .await

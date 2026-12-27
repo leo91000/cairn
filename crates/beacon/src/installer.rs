@@ -26,24 +26,13 @@ pub fn router(origin: &str) -> Router {
     Router::new()
         .route(
             "/install.sh",
-            get(move || async move {
-                (
-                    [
-                        (header::CONTENT_TYPE, "text/x-shellscript; charset=utf-8"),
-                        (header::CACHE_CONTROL, "no-store"),
-                    ],
-                    script,
-                )
-            }),
+            get(move || async move { shell_script(script) }),
         )
         .route(
             "/install/node-host.py",
             get(|| async {
-                (
-                    [
-                        (header::CONTENT_TYPE, "text/x-python; charset=utf-8"),
-                        (header::CACHE_CONTROL, "no-store"),
-                    ],
+                asset(
+                    "text/x-python; charset=utf-8",
                     include_str!("../../../deploy/nodes/host.py"),
                 )
             }),
@@ -51,11 +40,8 @@ pub fn router(origin: &str) -> Router {
         .route(
             "/install/host.py",
             get(|| async {
-                (
-                    [
-                        (header::CONTENT_TYPE, "text/x-python; charset=utf-8"),
-                        (header::CACHE_CONTROL, "no-store"),
-                    ],
+                asset(
+                    "text/x-python; charset=utf-8",
                     include_str!("../../../deploy/installations/host.py"),
                 )
             }),
@@ -104,15 +90,7 @@ pub fn gateway_router(origin: &str, gateways: Gateways) -> Router {
         };
         router = router.route(
             path,
-            get(move || async move {
-                (
-                    [
-                        (header::CONTENT_TYPE, "application/octet-stream"),
-                        (header::CACHE_CONTROL, "no-store"),
-                    ],
-                    gateway,
-                )
-            }),
+            get(move || async move { asset("application/octet-stream", gateway) }),
         );
     }
     router
@@ -167,14 +145,18 @@ fn text(script: String) -> impl IntoResponse {
     )
 }
 
-fn shell_script(script: String) -> impl IntoResponse {
+fn asset(content_type: &'static str, body: impl IntoResponse) -> impl IntoResponse {
     (
         [
-            (header::CONTENT_TYPE, "text/x-shellscript; charset=utf-8"),
+            (header::CONTENT_TYPE, content_type),
             (header::CACHE_CONTROL, "no-store"),
         ],
-        script,
+        body,
     )
+}
+
+fn shell_script(script: String) -> impl IntoResponse {
+    asset("text/x-shellscript; charset=utf-8", script)
 }
 
 /// The operator explicitly selects an immutable, tested image; never follow `latest`.

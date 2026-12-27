@@ -20,7 +20,6 @@ local function truncate(value: string, limit: number): string
     return table.concat(output)
 end
 
--- Discord counts message length in UTF-16 code units.
 local function chunks(value: string): { string }
     local parts, current, units, count = {}, {}, 0, 0
     for _, code in utf8.codes(value) do
@@ -52,7 +51,6 @@ local function title(value: string): string
 end
 
 return {
-    LIMIT = LIMIT,
     withoutMention = text,
     truncate = truncate,
     chunks = chunks,

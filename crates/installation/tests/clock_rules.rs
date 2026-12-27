@@ -1,63 +1,51 @@
 //! Clock rule scheduling, overlap, manual triggering and outcome reporting.
-use crate::common;
+use crate::{common, relay_app::App};
 
-use axum::{Router, body::Body, http::StatusCode};
+use axum::{Router, http::StatusCode};
 use cairn_installation::{
     config::{MAIN_AGENT_ID, id, now},
     validation::text,
 };
-use common::{ProjectFixture, RelayContext, relay_fixture::router, run_fixture::DbRunFixture};
+use common::{ProjectFixture, RelayContext, run_fixture::DbRunFixture};
 use rusqlite::params;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tempfile::TempDir;
 
-struct App {
-    _root: TempDir,
-    router: Router,
-    service: Arc<cairn_installation::service::Service>,
-    owner: RelayContext,
-    member: RelayContext,
-}
-
 impl App {
-    async fn new() -> Self {
+    async fn with_home() -> Self {
         let root = TempDir::new().unwrap();
         std::fs::create_dir_all(root.path().join("home")).unwrap();
-        let service = cairn_installation::service::Service::new(common::config(root.path()))
-            .await
-            .unwrap();
-        let router = router(service.clone()).await.unwrap();
-        let owner = RelayContext::new(&common::relay_fixture::context(&service).await);
-        let member = RelayContext::new(
-            &common::relay_fixture::member_context(&service, "fixture-member").await,
-        );
-        Self {
-            _root: root,
-            router,
-            service,
-            owner,
-            member,
-        }
+        Self::from_root(root).await
     }
 
-    async fn request(
-        &self,
-        who: &RelayContext,
-        method: &str,
-        path: &str,
-        body: Value,
-    ) -> (StatusCode, Value) {
-        let request = who
-            .authorize(common::request(method, path))
-            .header("content-type", "application/json")
-            .body(Body::from(body.to_string()))
-            .unwrap();
-        let response = common::send(&self.router, request).await;
-        (response.status(), common::read_json(response).await)
+    async fn create_rule(&self, who: &RelayContext, definition: &Value) -> Value {
+        let (status, rule) = self
+            .request(
+                who,
+                "POST",
+                "/api/hook-rules",
+                json!({ "definition": definition }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{rule}");
+        rule
     }
 
     async fn wait_for_clock_admission(&self, rule: &str, scheduled: i64) {
+        let rule_id = rule.to_owned();
+        self.service
+            .store
+            .transaction(move |db| {
+                db.0.execute(
+                    "UPDATE hook_rule_schedules SET next_run=?1 WHERE rule_id=?2",
+                    params![scheduled, rule_id],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
         common::eventually(
             std::time::Duration::from_secs(20),
             std::time::Duration::from_millis(20),
@@ -122,10 +110,11 @@ fn schedule_rule_definition(name: &str, trigger: &Value) -> Value {
 
 #[tokio::test]
 async fn clock_preview_and_rule_creation_enforce_schedule_input_limits() {
-    let app = App::new().await;
+    let app = App::with_home().await;
     let preview = "/api/hook-rules/schedule/preview";
     let long_cron = format!("{}0 * * * *", "0,".repeat(50));
     for input in [
+        json!({ "cron": "not a cron", "timezone": "UTC", "count": 3 }),
         json!({ "cron": long_cron, "timezone": "UTC", "count": 3 }),
         json!({ "cron": "0 9 * * *", "timezone": "UTC", "count": 0 }),
         json!({ "cron": "0 9 * * *", "timezone": "UTC", "count": 21 }),
@@ -135,16 +124,14 @@ async fn clock_preview_and_rule_creation_enforce_schedule_input_limits() {
         let (status, result) = app.request(&app.owner, "POST", preview, input).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{result}");
     }
-    let (status, result) = app
-        .request(
-            &app.owner,
-            "POST",
-            preview,
-            json!({ "cron": "0 9 * * *", "timezone": "UTC", "count": 20 }),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{result}");
-    assert_eq!(result["occurrences"].as_array().unwrap().len(), 20);
+
+    for (timezone, count) in [("UTC", 20), ("Europe/Paris", 3)] {
+        let input = json!({ "cron": "0 9 * * *", "timezone": timezone, "count": count });
+        let (status, result) = app.request(&app.owner, "POST", preview, input).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(result["occurrences"].as_array().unwrap().len(), count);
+    }
+
     let (status, result) = app
         .request(&app.owner, "POST", preview, json!({ "cron": "0 9 * * *" }))
         .await;
@@ -181,7 +168,7 @@ async fn clock_preview_and_rule_creation_enforce_schedule_input_limits() {
 async fn a_period_lists_past_runs_and_coming_occurrences_to_every_member() {
     const HOUR: i64 = 3_600_000;
     const DAY: i64 = 24 * HOUR;
-    let app = App::new().await;
+    let app = App::with_home().await;
     let create = async |name: &str, trigger: Value, enabled: bool| {
         let definition = schedule_rule_definition(name, &trigger);
         let input = json!({ "definition": definition, "enabled": enabled });
@@ -289,7 +276,7 @@ async fn a_period_lists_past_runs_and_coming_occurrences_to_every_member() {
 
 #[tokio::test]
 async fn clock_rejects_dates_outside_the_rfc3339_year_range() {
-    let app = App::new().await;
+    let app = App::with_home().await;
     let trigger = json!({
         "type": "clock",
         "at": cairn_contracts::MAX_CLOCK_DATE_MILLIS + 1,
@@ -308,7 +295,7 @@ async fn clock_rejects_dates_outside_the_rfc3339_year_range() {
 
 #[tokio::test]
 async fn clock_rules_start_or_reuse_a_keyed_conversation_once_per_revision() {
-    let app = App::new().await;
+    let app = App::with_home().await;
     let mut definition = schedule_rule_definition(
         "Check pull requests every half hour",
         &json!({ "type": "clock", "at": now() + 3_600_000, "timezone": "UTC" }),
@@ -325,15 +312,7 @@ async fn clock_rules_start_or_reuse_a_keyed_conversation_once_per_revision() {
             "deduplicationKey": { "type": "literal", "value": "head-a:base-a" }
         }
     }]);
-    let (status, created) = app
-        .request(
-            &app.owner,
-            "POST",
-            "/api/hook-rules",
-            json!({ "definition": definition }),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{created}");
+    let created = app.create_rule(&app.owner, &definition).await;
     let rule_id = text(&created, "id").to_owned();
     let rule_path = format!("/api/hook-rules/{rule_id}");
     let run_path = format!("{rule_path}/run");
@@ -382,7 +361,7 @@ async fn clock_rules_start_or_reuse_a_keyed_conversation_once_per_revision() {
 
 #[tokio::test]
 async fn clock_rules_cannot_directly_steer_a_conversation() {
-    let app = App::new().await;
+    let app = App::with_home().await;
     let mut definition = schedule_rule_definition(
         "Fresh daily conversation",
         &json!({ "type": "clock", "cron": "0 9 * * *", "timezone": "UTC" }),
@@ -419,7 +398,7 @@ async fn clock_rules_cannot_directly_steer_a_conversation() {
 
 #[tokio::test]
 async fn a_past_one_shot_cannot_create_an_automatic_run() {
-    let app = App::new().await;
+    let app = App::with_home().await;
     let definition = schedule_rule_definition(
         "Past schedule",
         &json!({ "type": "clock", "at": now() - 60_000, "timezone": "UTC" }),
@@ -480,7 +459,7 @@ async fn a_past_one_shot_cannot_create_an_automatic_run() {
 
 #[tokio::test]
 async fn a_deleted_clock_rule_keeps_its_conversation_origin_identity() {
-    let app = App::new().await;
+    let app = App::with_home().await;
     let creation = id();
     let trigger = json!({ "type": "clock", "cron": "0 9 * * *", "timezone": "UTC" });
     let definition = schedule_rule_definition("Original schedule", &trigger);
@@ -537,11 +516,11 @@ async fn a_deleted_clock_rule_keeps_its_conversation_origin_identity() {
 
 #[tokio::test]
 async fn clock_rules_prevent_removing_their_selected_project() {
-    let app = App::new().await;
+    let app = App::with_home().await;
     let project = app
         .service
         .project_fixture(
-            json!({ "name": "Used by Clock", "path": app._root.path() }),
+            json!({ "name": "Used by Clock", "path": app.root.path() }),
             None,
         )
         .await
@@ -551,15 +530,7 @@ async fn clock_rules_prevent_removing_their_selected_project() {
         &json!({ "type": "clock", "cron": "0 9 * * *", "timezone": "UTC" }),
     );
     definition["steps"][0]["then"][0]["action"]["projectId"] = project["id"].clone();
-    let (status, rule) = app
-        .request(
-            &app.owner,
-            "POST",
-            "/api/hook-rules",
-            json!({ "definition": definition }),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{rule}");
+    app.create_rule(&app.owner, &definition).await;
     // The list names the project, so its page can show the rules that start work there.
     let (_, listed) = app
         .request(&app.owner, "GET", "/api/hook-rules", Value::Null)
@@ -579,22 +550,14 @@ async fn clock_rules_prevent_removing_their_selected_project() {
 
 #[tokio::test]
 async fn run_now_requires_the_shared_body_before_starting_a_schedule() {
-    let app = App::new().await;
+    let app = App::with_home().await;
     let mut rules = Vec::new();
     for name in ["First rule", "Second rule"] {
         let definition = schedule_rule_definition(
             name,
             &json!({ "type": "clock", "cron": "0 9 * * *", "timezone": "UTC" }),
         );
-        let (status, rule) = app
-            .request(
-                &app.owner,
-                "POST",
-                "/api/hook-rules",
-                json!({ "definition": definition }),
-            )
-            .await;
-        assert_eq!(status, StatusCode::OK, "{rule}");
+        let rule = app.create_rule(&app.owner, &definition).await;
         rules.push(text(&rule, "id").to_owned());
     }
 
@@ -633,22 +596,14 @@ async fn run_now_requires_the_shared_body_before_starting_a_schedule() {
 
 #[tokio::test]
 async fn run_now_checks_the_current_membership_before_admission() {
-    let app = App::new().await;
+    let app = App::with_home().await;
     let member = "fixture-member";
     common::relay_fixture::allow_member(&app.service, member, MAIN_AGENT_ID).await;
     let definition = schedule_rule_definition(
         "Member's schedule",
         &json!({ "type": "clock", "cron": "0 9 * * *", "timezone": "UTC" }),
     );
-    let (status, rule) = app
-        .request(
-            &app.member,
-            "POST",
-            "/api/hook-rules",
-            json!({ "definition": definition }),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{rule}");
+    let rule = app.create_rule(&app.member, &definition).await;
     let rule_id = text(&rule, "id").to_owned();
     let path = format!("/api/hook-rules/{rule_id}/run");
 
@@ -692,20 +647,12 @@ async fn run_now_checks_the_current_membership_before_admission() {
 
 #[tokio::test]
 async fn run_now_records_a_capacity_refusal() {
-    let app = App::new().await;
+    let app = App::with_home().await;
     let definition = schedule_rule_definition(
         "Busy schedule",
         &json!({ "type": "clock", "cron": "0 9 * * *", "timezone": "UTC" }),
     );
-    let (status, rule) = app
-        .request(
-            &app.owner,
-            "POST",
-            "/api/hook-rules",
-            json!({ "definition": definition }),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{rule}");
+    let rule = app.create_rule(&app.owner, &definition).await;
     let rule_id = text(&rule, "id").to_owned();
     let queued_rule = rule_id.clone();
     app.service
@@ -777,29 +724,7 @@ async fn handler_clock_rule_skips_working_conversations_in_the_launch() {
 }
 
 async fn check_clock_overlap(handler: Option<&str>) {
-    let app = App::new().await;
-
-    // 1. Preview schedule validates cron + timezone.
-    let (status, preview) = app
-        .request(
-            &app.owner,
-            "POST",
-            "/api/hook-rules/schedule/preview",
-            json!({ "cron": "0 9 * * *", "timezone": "Europe/Paris", "count": 3 }),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{preview}");
-    assert_eq!(preview["occurrences"].as_array().unwrap().len(), 3);
-
-    let (status, _) = app
-        .request(
-            &app.owner,
-            "POST",
-            "/api/hook-rules/schedule/preview",
-            json!({ "cron": "not a cron", "timezone": "UTC", "count": 3 }),
-        )
-        .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let app = App::with_home().await;
 
     // Keep the next automatic occurrence clear of the manual overlap checks.
     let hour = (now() / 3_600_000 + 6) % 24;
@@ -815,35 +740,12 @@ async fn check_clock_overlap(handler: Option<&str>) {
         def["steps"] = json!([]);
         def["code"] = json!(code);
     }
-    let (status, created) = app
-        .request(
-            &app.owner,
-            "POST",
-            "/api/hook-rules",
-            json!({ "definition": def }),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{created}");
+    let created = app.create_rule(&app.owner, &def).await;
     let rule_id = text(&created, "id").to_owned();
-    assert!(created["nextRun"].as_i64().is_some());
     assert_eq!(created["allowed"]["runNow"], true);
 
     // Simulate two missed occurrences and catch up only once.
     let missed = created["nextRun"].as_i64().unwrap() - 2 * 86_400_000;
-    let rule_id_db = rule_id.clone();
-    app.service
-        .store
-        .transaction(move |db| {
-            db.0.execute(
-                "UPDATE hook_rule_schedules SET next_run=?1 WHERE rule_id=?2",
-                params![missed, rule_id_db],
-            )?;
-            Ok(())
-        })
-        .await
-        .unwrap();
-
-    // Tick the rules engine: should emit exactly ONE catch-up triggering and start 1 conversation.
     app.wait_for_clock_admission(&rule_id, missed).await;
     if handler.is_some() {
         let rule = rule_id.clone();
@@ -1080,7 +982,7 @@ async fn check_clock_overlap(handler: Option<&str>) {
 
 #[tokio::test]
 async fn a_clock_brief_at_the_maximum_length_can_be_edited_and_duplicated() {
-    let app = App::new().await;
+    let app = App::with_home().await;
     let mut definition = schedule_rule_definition(
         "Preserve the full brief",
         &json!({ "type": "clock", "cron": "0 9 * * *", "timezone": "UTC" }),
@@ -1138,7 +1040,7 @@ async fn a_clock_brief_at_the_maximum_length_can_be_edited_and_duplicated() {
 
 #[tokio::test]
 async fn clock_single_date_fires_once_and_never_repeats() {
-    let app = App::new().await;
+    let app = App::with_home().await;
     let target = now() + 60_000;
     let ambiguous = schedule_rule_definition(
         "Invalid clock",
@@ -1159,33 +1061,12 @@ async fn clock_single_date_fires_once_and_never_repeats() {
         &json!({ "type": "clock", "at": target, "timezone": "UTC" }),
     );
     def["steps"][0]["then"][0]["action"]["prompt"]["value"] = "/clear is part of my brief".into();
-    let (status, created) = app
-        .request(
-            &app.owner,
-            "POST",
-            "/api/hook-rules",
-            json!({ "definition": def }),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{created}");
+    let created = app.create_rule(&app.owner, &def).await;
     let rule_id = text(&created, "id").to_owned();
     assert_eq!(created["nextRun"], target);
 
     // Move next_run into the past so it is due now.
     let due = now() - 1000;
-    let rule_id_db = rule_id.clone();
-    app.service
-        .store
-        .transaction(move |db| {
-            db.0.execute(
-                "UPDATE hook_rule_schedules SET next_run=?1 WHERE rule_id=?2",
-                params![due, rule_id_db],
-            )?;
-            Ok(())
-        })
-        .await
-        .unwrap();
-
     app.wait_for_clock_admission(&rule_id, due).await;
 
     let (_, detail) = app
@@ -1253,7 +1134,7 @@ fn report_outcome_rejects_needs_input_and_accepts_completed_or_blocked() {
 
 #[tokio::test]
 async fn automatic_clock_admission_requires_live_beacon_authority_for_all_owner_versions() {
-    let app = App::new().await;
+    let app = App::with_home().await;
     let scheduled = now() - 3_600_000;
     let mut rules = Vec::new();
     for source in ["app", "publicMcp"] {
@@ -1261,15 +1142,7 @@ async fn automatic_clock_admission_requires_live_beacon_authority_for_all_owner_
             "Scheduled review",
             &json!({ "type": "clock", "cron": "*/5 * * * *", "timezone": "UTC" }),
         );
-        let (status, rule) = app
-            .request(
-                &app.owner,
-                "POST",
-                "/api/hook-rules",
-                json!({ "definition": definition }),
-            )
-            .await;
-        assert_eq!(status, StatusCode::OK, "{rule}");
+        let rule = app.create_rule(&app.owner, &definition).await;
         let rule_id = text(&rule, "id").to_owned();
         rules.push(rule_id.clone());
         app.service
@@ -1290,13 +1163,14 @@ async fn automatic_clock_admission_requires_live_beacon_authority_for_all_owner_
     }
 
     let contacted = Arc::new(tokio::sync::Notify::new());
-    let revoke = Arc::new(tokio::sync::Notify::new());
+    let revoke = Arc::new(tokio::sync::Mutex::new(()));
+    let pending = revoke.lock().await;
     let route = axum::routing::get({
         let contacted = contacted.clone();
         let revoke = revoke.clone();
         move || async move {
             contacted.notify_one();
-            revoke.notified().await;
+            let _released = revoke.lock().await;
             StatusCode::UNAUTHORIZED
         }
     });
@@ -1322,22 +1196,37 @@ async fn automatic_clock_admission_requires_live_beacon_authority_for_all_owner_
     tokio::time::timeout(bound, contacted.notified())
         .await
         .unwrap();
-    revoke.notify_one();
+    drop(pending);
+
+    // Admission holds the authors lock through its final write. A second check
+    // can finish only after admission has handled the first rejection.
+    let error = tokio::time::timeout(bound, app.service.synchronize_task_authors())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.status, 401);
+
     for rule in rules {
-        let (status, detail) = app
+        let path = format!("/api/hook-rules/{rule}");
+        let (status, detail) = app.request(&app.owner, "GET", &path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        assert_eq!(detail["nextRun"], scheduled);
+
+        let (status, history) = app
             .request(
                 &app.owner,
                 "GET",
-                &format!("/api/hook-rules/{rule}"),
+                &format!("{path}/triggerings"),
                 Value::Null,
             )
             .await;
-        assert_eq!(status, StatusCode::OK, "{detail}");
-        assert_eq!(detail["nextRun"], scheduled);
+        assert_eq!(status, StatusCode::OK, "{history}");
+        assert_eq!(history["triggerings"], json!([]));
     }
-    let (_, chats) = app
+    let (status, chats) = app
         .request(&app.owner, "GET", "/api/chats", Value::Null)
         .await;
+    assert_eq!(status, StatusCode::OK, "{chats}");
     assert!(chats.as_array().unwrap().is_empty());
     beacon.abort();
 }

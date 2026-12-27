@@ -95,20 +95,11 @@ mod tests {
         let corpus: serde_json::Value =
             serde_json::from_str(include_str!("../../../tests/fixtures/model-contracts.json"))
                 .unwrap();
-        for value in corpus["catalogs"].as_array().unwrap() {
-            let catalog: ModelCatalog = serde_json::from_value(value.clone()).unwrap();
-            assert_eq!(
-                serde_json::from_value::<ModelCatalog>(serde_json::to_value(&catalog).unwrap())
-                    .unwrap(),
-                catalog
-            );
-        }
+        fixtures::normalized_round_trip::<ModelCatalog>(&corpus["catalogs"]);
         for value in corpus["inputs"].as_array().unwrap() {
             assert!(serde_json::from_value::<ListModelsInput>(value.clone()).is_ok());
         }
-        for value in corpus["invalidInputs"].as_array().unwrap() {
-            assert!(serde_json::from_value::<ListModelsInput>(value.clone()).is_err());
-        }
+        fixtures::rejected::<ListModelsInput>(&corpus["invalidInputs"]);
         let unknown: CodingAgentModel =
             serde_json::from_value(serde_json::json!({"model":"old"})).unwrap();
         assert_eq!(unknown.service_tiers, None);

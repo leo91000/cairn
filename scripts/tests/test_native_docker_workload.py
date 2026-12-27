@@ -146,7 +146,7 @@ else:
 
     def test_retained_bind_rejects_a_replaced_directory_after_mount_success(self):
         import os
-        import tempfile
+
         with tempfile.TemporaryDirectory(prefix='native-bind-') as temporary:
             original, replacement = Path(temporary) / 'original', Path(temporary) / 'replacement'
             original.mkdir()
@@ -168,8 +168,6 @@ else:
         self.assertEqual(environment['PATH'].split(':'), ['/usr/sbin', '/usr/bin', '/sbin', '/bin'])
         # Ubuntu keeps iptables-save in /usr/sbin, whereas systemd's compiled
         # default can omit it. A real subprocess lookup models that split.
-        import os
-        import tempfile
         with tempfile.TemporaryDirectory(prefix='native-tool-path-') as root:
             root = Path(root)
             for directory in ['usr/sbin', 'usr/bin', 'sbin', 'bin']:

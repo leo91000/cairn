@@ -83,6 +83,10 @@ crate::capabilities::operations! {
         "Read complete sanitized chat metadata/messages/questions, or a single raw event (eventId) or timeline card (entryId or timelineSnapshot), as bounded UTF-8 JSON text chunks. With entryId of an assistant reply, supply tableIndex (zero-based) for spreadsheet-safe CSV instead. Start at offset 0; concatenate data and pass nextOffset plus sha256 until nextOffset is null. Restart if content changes. Saved private answers are redacted.";
 }
 
+fn normalize<T: serde::de::DeserializeOwned + serde::Serialize>(input: Value) -> Result<Value> {
+    Ok(serde_json::to_value(decode::<T>(input)?)?)
+}
+
 impl ChatOperation {
     pub(crate) fn mcp_descriptor(&self) -> Value {
         let mut operation = self.descriptor();
@@ -137,7 +141,9 @@ impl ChatOperation {
         };
         let mut delivery = Delivery::AsRequested;
         let args = match self.id {
-            ChatOperationId::ListChatQuestions => {
+            ChatOperationId::ListChatQuestions
+            | ChatOperationId::ListChatSideQuestions
+            | ChatOperationId::GetChat => {
                 let input: GetChatInput = decode(input)?;
                 if !(1..=100).contains(&input.limit) {
                     return Err(Error::bad("Choose a limit from 1 to 100."));
@@ -156,13 +162,6 @@ impl ChatOperation {
                 let input: ChatQuestionInput = decode(input)?;
                 if input.question_id.is_empty() || input.question_id.chars().count() > 200 {
                     return Err(Error::bad("Invalid question identity."));
-                }
-                serde_json::to_value(input)?
-            }
-            ChatOperationId::ListChatSideQuestions => {
-                let input: GetChatInput = decode(input)?;
-                if !(1..=100).contains(&input.limit) {
-                    return Err(Error::bad("Choose a limit from 1 to 100."));
                 }
                 serde_json::to_value(input)?
             }
@@ -193,10 +192,9 @@ impl ChatOperation {
                     crate::installation_mcp::management_authorization(s, bearer.as_deref()).await?;
                 return s.save_conversation_retention_live(policy, authorize).await;
             }
-            ChatOperationId::GetChatCodingAgentOptions => {
-                let input: ChatInput = decode(input)?;
-                serde_json::to_value(input)?
-            }
+            ChatOperationId::GetChatCodingAgentOptions
+            | ChatOperationId::StopChat
+            | ChatOperationId::CompactChat => normalize::<ChatInput>(input)?,
             ChatOperationId::SwitchChatCodingAgent => {
                 let input: SwitchChatCodingAgentInput = decode(input)?;
                 if input.turn_id.is_empty() || input.turn_id.chars().count() > 200 {
@@ -211,21 +209,8 @@ impl ChatOperation {
                 }
                 serde_json::to_value(input)?
             }
-            ChatOperationId::GetChat => {
-                let input: GetChatInput = decode(input)?;
-                if !(1..=100).contains(&input.limit) {
-                    return Err(Error::bad("Choose a limit from 1 to 100."));
-                }
-                serde_json::to_value(input)?
-            }
-            ChatOperationId::ForkChat => {
-                let input: ForkChatInput = decode(input)?;
-                serde_json::to_value(input)?
-            }
-            ChatOperationId::CreateChat => {
-                let input: CreateChatInput = decode(input)?;
-                serde_json::to_value(input)?
-            }
+            ChatOperationId::ForkChat => normalize::<ForkChatInput>(input)?,
+            ChatOperationId::CreateChat => normalize::<CreateChatInput>(input)?,
             ChatOperationId::SendChatMessage => {
                 // Decoding fills an omitted mode with the apps' queue default.
                 let omitted = input["message"].get("mode").is_none();
@@ -238,50 +223,15 @@ impl ChatOperation {
                 }
                 serde_json::to_value(input)?
             }
-            ChatOperationId::EditChatMessage => {
-                let input: EditChatMessageInput = decode(input)?;
-                serde_json::to_value(input)?
-            }
-            ChatOperationId::ResolveChatDelivery => {
-                let input: ResolveChatDeliveryInput = decode(input)?;
-                serde_json::to_value(input)?
-            }
-            ChatOperationId::DeleteChatMessage => {
-                let input: ChatMessageReference = decode(input)?;
-                serde_json::to_value(input)?
-            }
-            ChatOperationId::RenameChat => {
-                let input: RenameChatInput = decode(input)?;
-                serde_json::to_value(input)?
-            }
-            ChatOperationId::SetChatPaused => {
-                let input: SetChatPausedInput = decode(input)?;
-                serde_json::to_value(input)?
-            }
-            ChatOperationId::StopChat => {
-                let input: ChatInput = decode(input)?;
-                serde_json::to_value(input)?
-            }
-            ChatOperationId::CompactChat => {
-                let input: ChatInput = decode(input)?;
-                serde_json::to_value(input)?
-            }
-            ChatOperationId::UpdateChatFollowup => {
-                let input: UpdateChatFollowupInput = decode(input)?;
-                serde_json::to_value(input)?
-            }
-            ChatOperationId::UpdateChatGoal => {
-                let input: UpdateChatGoalInput = decode(input)?;
-                serde_json::to_value(input)?
-            }
-            ChatOperationId::DeleteChat => {
-                let input: ConfirmChatInput = decode(input)?;
-                serde_json::to_value(input)?
-            }
-            ChatOperationId::ResumeChat => {
-                let input: ResumeChatInput = decode(input)?;
-                serde_json::to_value(input)?
-            }
+            ChatOperationId::EditChatMessage => normalize::<EditChatMessageInput>(input)?,
+            ChatOperationId::ResolveChatDelivery => normalize::<ResolveChatDeliveryInput>(input)?,
+            ChatOperationId::DeleteChatMessage => normalize::<ChatMessageReference>(input)?,
+            ChatOperationId::RenameChat => normalize::<RenameChatInput>(input)?,
+            ChatOperationId::SetChatPaused => normalize::<SetChatPausedInput>(input)?,
+            ChatOperationId::UpdateChatFollowup => normalize::<UpdateChatFollowupInput>(input)?,
+            ChatOperationId::UpdateChatGoal => normalize::<UpdateChatGoalInput>(input)?,
+            ChatOperationId::DeleteChat => normalize::<ConfirmChatInput>(input)?,
+            ChatOperationId::ResumeChat => normalize::<ResumeChatInput>(input)?,
             ChatOperationId::ResumeChatWait => {
                 let input: ResumeChatWaitInput = decode(input)?;
                 if input.wakeup_id.is_empty() || input.wakeup_id.chars().count() > 200 {

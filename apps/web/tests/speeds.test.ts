@@ -104,7 +104,6 @@ describe('codex speeds', () => {
     const unavailableInheritedSpeed = pickerAppliedSpeed('codex', deep, '', 'priority')
     expect(savedSpeed).toBe('priority')
     expect(unavailableInheritedSpeed).toBe('standard')
-    expect(unavailableInheritedSpeed).not.toBe(savedSpeed)
     expect(pickerAppliedSpeed('codex', deep, 'standard', 'priority')).toBe('standard')
     expect(pickerAppliedSpeed('codex', model({ model: 'unknown' }), '', 'priority')).toBe('priority')
     expect(resumeSelectionSpeed('codex', deep, '', 'priority')).toBe('standard')

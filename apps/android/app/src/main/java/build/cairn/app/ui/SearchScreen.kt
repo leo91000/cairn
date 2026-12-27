@@ -143,22 +143,25 @@ fun SearchScreen(
     val live = rememberLive(vm, state, "/chats/stream")
     var query by rememberSaveable { mutableStateOf("") }
     var scope by rememberSaveable { mutableStateOf<String?>(null) }
-    var rules by remember(vm.api.cacheScope) { mutableStateOf(emptyList<JsonObject>()) }
+    var rules by remember(vm.api.cacheScope) { mutableStateOf<List<JsonObject>?>(null) }
+    var rulesUnavailable by remember(vm.api.cacheScope) { mutableStateOf(false) }
     LaunchedEffect(vm.api.cacheScope) {
         try {
             val output: JsonObject = vm.api.get("/hook-rules")
             rules = output.list("rules").map { it.jsonObject }
         } catch (e: Exception) {
             if (e is CancellationException) throw e
-            // The rest of the workspace can still be searched.
+            rulesUnavailable = true
         }
     }
     val focus = remember { FocusRequester() }
     LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
     val hits =
         remember(query, live.state?.chats, state, rules) {
-            searchWorkspace(query, live.state?.chats.orEmpty(), state, rules)
+            searchWorkspace(query, live.state?.chats.orEmpty(), state, rules.orEmpty())
         }
+    val missingRules = rules == null && (scope == null || scope == SearchKind.RULE.name)
+    val showRulesError = missingRules && rulesUnavailable
     val shown = hits.filter { scope == null || it.kind.name == scope }
     val topAgent = hits.firstOrNull { it.kind == SearchKind.AGENT }
     Column(Modifier.fillMaxSize()) {
@@ -229,7 +232,11 @@ fun SearchScreen(
                 SignalChip(
                     kind.label,
                     scope == kind.name,
-                    hits.count { it.kind == kind }.takeIf { query.isNotBlank() },
+                    hits
+                        .count { it.kind == kind }
+                        .takeIf {
+                            query.isNotBlank() && (kind != SearchKind.RULE || rules != null)
+                        },
                 ) {
                     scope = if (scope == kind.name) null else kind.name
                 }
@@ -239,7 +246,15 @@ fun SearchScreen(
             Modifier.weight(1f).imePadding(),
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 24.dp),
         ) {
-            if (query.isBlank())
+            if (showRulesError)
+                item {
+                    Notice(
+                        "La recherche dans les règles est indisponible.",
+                        Modifier.padding(vertical = 12.dp),
+                        tone = NoticeTone.WARNING,
+                    )
+                }
+            if (query.isBlank() && !showRulesError)
                 item {
                     Text(
                         "Conversations, agents, règles, projets et skills.",
@@ -252,23 +267,22 @@ fun SearchScreen(
                 item(key = "actions") {
                     Eyebrow("Actions", Modifier.padding(start = 4.dp, top = 16.dp, bottom = 8.dp))
                     SignalCard(Modifier.fillMaxWidth(), padding = PaddingValues(6.dp)) {
-                        topAgent?.let {
-                            ActionRow(
-                                CairnIcons.Plus,
-                                MaterialTheme.colorScheme.primary,
-                                MaterialTheme.colorScheme.onPrimary,
-                                "Nouvelle conversation avec ${it.title}",
-                                "Agent",
-                            ) {
-                                newChat(it.id)
-                            }
+                        ActionRow(
+                            CairnIcons.Plus,
+                            MaterialTheme.colorScheme.primary,
+                            MaterialTheme.colorScheme.onPrimary,
+                            "Nouvelle conversation avec ${topAgent.title}",
+                            "Agent",
+                        ) {
+                            newChat(topAgent.id)
                         }
                     }
                 }
-            if (query.isNotBlank() && shown.isEmpty())
+            if (query.isNotBlank() && shown.isEmpty() && !showRulesError)
                 item {
                     Text(
-                        "Aucun résultat pour « ${query.trim()} ».",
+                        if (missingRules) "Chargement des règles…"
+                        else "Aucun résultat pour « ${query.trim()} ».",
                         Modifier.padding(horizontal = 4.dp, vertical = 24.dp),
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -307,12 +321,10 @@ private fun ActionRow(
     content: Color,
     title: String,
     detail: String,
-    enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
     Surface(
         onClick = onClick,
-        enabled = enabled,
         shape = RoundedCornerShape(17.dp),
         color = Color.Transparent,
     ) {

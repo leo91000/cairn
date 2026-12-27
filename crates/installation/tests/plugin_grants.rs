@@ -16,7 +16,7 @@ use std::sync::{
 
 use crate::fixture;
 
-use fixture::{Fixture, contribution, running_conversation, support};
+use fixture::{Fixture, OperationState, contribution, running_conversation, support};
 
 #[tokio::test]
 async fn delegated_cli_help_never_calls_resource_resolvers_and_keeps_the_parent_ceiling() {
@@ -93,6 +93,21 @@ async fn cli_help_lists_only_live_command_grants_without_host_effects() {
     let detail = agents::command(&f.s, &f.bearer, &package).await.unwrap();
     assert!(text(&detail, "value").contains("post [<channel>]"));
     assert!(!text(&detail, "value").contains("grant_probe_other"));
+    assert!(!text(&detail, "value").contains("archive"));
+
+    let archive_help = json!({
+        "plugin": "grant-probe",
+        "command": "archive",
+        "args": ["--help"],
+    });
+    assert_eq!(
+        agents::command(&f.s, &f.bearer, &archive_help)
+            .await
+            .unwrap_err()
+            .status,
+        403
+    );
+
     let detail = agents::command(
         &f.s,
         &f.bearer,
@@ -141,7 +156,8 @@ async fn tools_commands_and_hooks_resolve_every_designation_and_reject_contradic
     ] {
         agents::call_tool(&f.s, &f.bearer, "grant_probe_post", &input)
             .await
-            .unwrap();
+            .unwrap()
+            .expect("grant_probe_post must resolve");
         grant_authorization::authorize_hook_delivery(
             &f.s,
             MAIN_AGENT_ID,
@@ -311,6 +327,8 @@ async fn grant_replacement_is_revision_guarded_public_manage_and_installation_re
         .await;
     assert_ne!(read["result"]["isError"], true, "{read}");
     let current = f.api("GET", json!({})).await.unwrap();
+    assert_eq!(read["result"]["structuredContent"]["result"], current);
+
     let reduced = f
         .mcp(
             "/mcp-installation",
@@ -333,10 +351,8 @@ async fn grant_replacement_is_revision_guarded_public_manage_and_installation_re
     );
 }
 
-#[tokio::test]
-async fn instances_are_filtered_when_another_grants_a_different_contribution() {
-    let f = Fixture::new().await;
-    let second = common::save_plugin(
+async fn save_second_probe(f: &Fixture) -> Value {
+    common::save_plugin(
         &f.s,
         "grant-probe",
         &json!({
@@ -346,7 +362,13 @@ async fn instances_are_filtered_when_another_grants_a_different_contribution() {
         None,
     )
     .await
-    .unwrap();
+    .unwrap()
+}
+
+#[tokio::test]
+async fn instances_are_filtered_when_another_grants_a_different_contribution() {
+    let f = Fixture::new().await;
+    let second = save_second_probe(&f).await;
     let current = f.api("GET", json!({})).await.unwrap();
     f.api(
         "PUT",
@@ -407,7 +429,8 @@ async fn instances_are_filtered_when_another_grants_a_different_contribution() {
         }),
     )
     .await
-    .unwrap();
+    .unwrap()
+    .expect("grant_probe_post must resolve");
 }
 
 #[tokio::test]
@@ -470,33 +493,10 @@ async fn delegated_plugin_instructions_recheck_the_requesters_contribution_grant
     f.set_for(requester_id, instruction.clone()).await;
     f.set_for(child_id, instruction).await;
 
-    let parent =
-        f.s.chat_create(json!({ "agentId": requester_id }))
-            .await
-            .unwrap();
-    let parent_id = text(&parent, "id");
-    f.s.chat_send(
-        parent_id,
-        json!({
-            "id": cairn_installation::config::id(),
-            "text": "Delegate",
-        }),
-    )
-    .await
-    .unwrap();
-    let parent_token = running_conversation(&f.s, parent_id).await;
-    let task = cairn_installation::delegation::delegate(
-        &f.s,
-        &parent_token,
-        &json!({
-            "agentId": child_id,
-            "task": "Use the plugin",
-        }),
-    )
-    .await
-    .unwrap();
-    let child_chat = text(&task, "chatId");
-    let child_token = running_conversation(&f.s, child_chat).await;
+    let (_, child_chat) = f
+        .delegate_pending(requester_id, child_id, "Use the plugin")
+        .await;
+    let child_token = running_conversation(&f.s, &child_chat).await;
     let run = cairn_installation::project_workspaces::authorize(&f.s, &child_token)
         .await
         .unwrap();
@@ -536,32 +536,10 @@ async fn delegated_descendant_grants_are_resolved_and_rechecked_after_requester_
         )]),
     )
     .await;
-    let parent =
-        f.s.chat_create(json!({"agentId":MAIN_AGENT_ID}))
-            .await
-            .unwrap();
-    let parent_id = text(&parent, "id");
-    f.s.chat_send(
-        parent_id,
-        json!({
-            "id": cairn_installation::config::id(),
-            "text": "Delegate",
-        }),
-    )
-    .await
-    .unwrap();
-    let parent_token = running_conversation(&f.s, parent_id).await;
-    let task = cairn_installation::delegation::delegate(
-        &f.s,
-        &parent_token,
-        &json!({
-            "agentId": child_id,
-            "task": "Use support",
-        }),
-    )
-    .await
-    .unwrap();
-    let child_token = running_conversation(&f.s, text(&task, "chatId")).await;
+    let (_, child_chat) = f
+        .delegate_pending(MAIN_AGENT_ID, child_id, "Use support")
+        .await;
+    let child_token = running_conversation(&f.s, &child_chat).await;
     let leaf = cairn_installation::delegation::delegate(
         &f.s,
         &child_token,
@@ -580,7 +558,8 @@ async fn delegated_descendant_grants_are_resolved_and_rechecked_after_requester_
         &json!({"thread":"support-thread"}),
     )
     .await
-    .unwrap();
+    .unwrap()
+    .expect("grant_probe_post must resolve");
     let effects = f.posts.load(Ordering::SeqCst);
     f.set(json!([contribution(
         "tool",
@@ -742,13 +721,7 @@ async fn resource_grants_reject_an_unmatched_ancestor_in_a_batch() {
     assert_eq!(f.posts.load(Ordering::SeqCst), 0);
 }
 
-#[tokio::test]
-async fn legacy_full_grant_sync_clears_supplier_across_package_without_run_credentials() {
-    let f = Fixture::new().await;
-    f.s.agent_fixture(json!({ "plugins": [f.instance] }), Some(MAIN_AGENT_ID))
-        .await
-        .unwrap();
-
+async fn select_initial_supplier(f: &Fixture) {
     let current = f.api("GET", json!({})).await.unwrap();
     assert_eq!(current["runCredentialInstances"], json!([]));
     f.api(
@@ -762,6 +735,38 @@ async fn legacy_full_grant_sync_clears_supplier_across_package_without_run_crede
     )
     .await
     .unwrap();
+}
+
+async fn reintroduce_run_credentials(f: &Fixture) {
+    f.publish_with_source(
+        &json!({
+            "id": "grant-probe",
+            "name": "Grant probe",
+            "version": "3",
+            "apiVersion": 2,
+            "capabilities": [],
+            "agentAccess": {},
+            "runCredentials": {
+                "files": [{
+                    "path": ".config/probe/value",
+                    "content": "reintroduced",
+                }],
+            },
+        }),
+        "return {}",
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn legacy_full_grant_sync_clears_supplier_across_package_without_run_credentials() {
+    let f = Fixture::new().await;
+    f.s.agent_fixture(json!({ "plugins": [f.instance] }), Some(MAIN_AGENT_ID))
+        .await
+        .unwrap();
+
+    select_initial_supplier(&f).await;
 
     let selected = cairn_installation::plugins::run_credentials::for_run(&f.s, MAIN_AGENT_ID, &[])
         .await
@@ -771,55 +776,20 @@ async fn legacy_full_grant_sync_clears_supplier_across_package_without_run_crede
         vec![(".config/probe/value".into(), "first".into())]
     );
 
-    let without_credentials = common::package_install(
-        &f.s,
+    f.publish_with_source(
         &json!({
-            "manifest": {
-                "id": "grant-probe",
-                "name": "Grant probe",
-                "version": "2",
-                "apiVersion": 2,
-                "capabilities": [],
-            },
-            "source": "return {}",
+            "id": "grant-probe",
+            "name": "Grant probe",
+            "version": "2",
+            "apiVersion": 2,
+            "capabilities": [],
         }),
-    )
-    .await
-    .unwrap();
-    common::package_approve(
-        &f.s,
-        "grant-probe",
-        "2",
-        text(&without_credentials, "digest"),
+        "return {}",
     )
     .await
     .unwrap();
 
-    let with_credentials = common::package_install(
-        &f.s,
-        &json!({
-            "manifest": {
-                "id": "grant-probe",
-                "name": "Grant probe",
-                "version": "3",
-                "apiVersion": 2,
-                "capabilities": [],
-                "agentAccess": {},
-                "runCredentials": {
-                    "files": [{
-                        "path": ".config/probe/value",
-                        "content": "reintroduced",
-                    }],
-                },
-            },
-            "source": "return {}",
-        }),
-    )
-    .await
-    .unwrap();
-    common::package_approve(&f.s, "grant-probe", "3", text(&with_credentials, "digest"))
-        .await
-        .unwrap();
+    reintroduce_run_credentials(&f).await;
 
     assert!(
         cairn_installation::plugins::run_credentials::for_run(&f.s, MAIN_AGENT_ID, &[])
@@ -834,83 +804,25 @@ async fn legacy_full_grant_sync_clears_supplier_across_package_without_run_crede
 #[tokio::test]
 async fn empty_explicit_supplier_choice_survives_later_legacy_profile_saves() {
     let f = Fixture::new().await;
-    let without_credentials = common::package_install(
-        &f.s,
+    f.publish_with_source(
         &json!({
-            "manifest": {
-                "id": "grant-probe",
-                "name": "Grant probe",
-                "version": "2",
-                "apiVersion": 2,
-                "capabilities": [],
-                "agentAccess": {},
-                "instructions": "Probe instructions",
-            },
-            "source": "return {}",
+            "id": "grant-probe",
+            "name": "Grant probe",
+            "version": "2",
+            "apiVersion": 2,
+            "capabilities": [],
+            "agentAccess": {},
+            "instructions": "Probe instructions",
         }),
-    )
-    .await
-    .unwrap();
-    common::package_approve(
-        &f.s,
-        "grant-probe",
-        "2",
-        text(&without_credentials, "digest"),
+        "return {}",
     )
     .await
     .unwrap();
 
-    let current = f
-        .api("GET", json!({ "agentId": MAIN_AGENT_ID }))
-        .await
-        .unwrap();
-    f.api(
-        "PUT",
-        json!({
-            "agentId": MAIN_AGENT_ID,
-            "revision": current["revision"],
-            "grants": [{
-                "instanceId": f.instance,
-                "access": {
-                    "type": "selected",
-                    "contributions": [{
-                        "kind": "instructions",
-                        "name": "",
-                        "resources": [],
-                    }],
-                },
-            }],
-            "runCredentialInstances": [],
-        }),
-    )
-    .await
-    .unwrap();
+    f.set(json!([contribution("instructions", "", json!([]))]))
+        .await;
 
-    let with_credentials = common::package_install(
-        &f.s,
-        &json!({
-            "manifest": {
-                "id": "grant-probe",
-                "name": "Grant probe",
-                "version": "3",
-                "apiVersion": 2,
-                "capabilities": [],
-                "agentAccess": {},
-                "runCredentials": {
-                    "files": [{
-                        "path": ".config/probe/value",
-                        "content": "reintroduced",
-                    }],
-                },
-            },
-            "source": "return {}",
-        }),
-    )
-    .await
-    .unwrap();
-    common::package_approve(&f.s, "grant-probe", "3", text(&with_credentials, "digest"))
-        .await
-        .unwrap();
+    reintroduce_run_credentials(&f).await;
 
     f.s.agent_fixture(json!({ "plugins": [f.instance] }), Some(MAIN_AGENT_ID))
         .await
@@ -933,19 +845,7 @@ async fn legacy_full_grant_sync_preserves_supplier_while_package_is_unavailable(
         .await
         .unwrap();
 
-    let current = f.api("GET", json!({})).await.unwrap();
-    assert_eq!(current["runCredentialInstances"], json!([]));
-    f.api(
-        "PUT",
-        json!({
-            "agentId": MAIN_AGENT_ID,
-            "revision": current["revision"],
-            "grants": current["grants"],
-            "runCredentialInstances": [f.instance],
-        }),
-    )
-    .await
-    .unwrap();
+    select_initial_supplier(&f).await;
 
     let path = f.s.config.data_dir.join("plugins/grant-probe/1/main.luau");
     let original = std::fs::read(&path).unwrap();
@@ -1013,31 +913,33 @@ async fn installation_can_narrow_a_resource_to_its_descendant_but_cannot_reverse
     assert_eq!(widened["result"]["isError"], true, "{widened}");
 }
 
+async fn download_transfer(f: &Fixture, mut designation: Value) -> String {
+    designation["download"] = true.into();
+    let response = agents::call_tool(&f.s, &f.bearer, "grant_probe_post", &designation)
+        .await
+        .unwrap()
+        .unwrap();
+    response["file"]["id"].as_str().unwrap().to_owned()
+}
+
+fn read_transfer(f: &Fixture, id: &str) -> Value {
+    json!({
+        "plugin": "grant-probe",
+        "file": {
+            "method": "read",
+            "instance": f.instance,
+            "id": id,
+        },
+    })
+}
+
 #[tokio::test]
 async fn transfer_reads_reauthorize_the_producing_contribution_and_resources() {
     let f = Fixture::new().await;
     f.set(json!([contribution("tool", "grant_probe_post", support())]))
         .await;
-    let response = agents::call_tool(
-        &f.s,
-        &f.bearer,
-        "grant_probe_post",
-        &json!({
-            "channel": "support",
-            "download": true,
-        }),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    let transfer = json!({
-        "plugin": "grant-probe",
-        "file": {
-            "method": "read",
-            "instance": f.instance,
-            "id": response["file"]["id"],
-        },
-    });
+    let file = download_transfer(&f, json!({ "channel": "support" })).await;
+    let transfer = read_transfer(&f, &file);
     let read = agents::command(&f.s, &f.bearer, &transfer).await.unwrap();
     assert_eq!(read["value"]["data"], "b2s");
     f.set(json!([contribution(
@@ -1055,17 +957,7 @@ async fn transfer_reads_reauthorize_the_producing_contribution_and_resources() {
 #[tokio::test]
 async fn unavailable_existing_grants_and_their_supplier_survive_other_reductions() {
     let f = Fixture::new().await;
-    let second = common::save_plugin(
-        &f.s,
-        "grant-probe",
-        &json!({
-            "name": "Second",
-            "enabled": true,
-        }),
-        None,
-    )
-    .await
-    .unwrap();
+    let second = save_second_probe(&f).await;
     let full = |id: &Value| {
         json!({
             "instanceId": id,
@@ -1173,71 +1065,8 @@ async fn merges_accept_semantically_covered_descendant_grants() {
     );
 }
 
-#[derive(Clone, Copy)]
-enum DiagnosticCase {
-    ResourceCeiling,
-}
-
-impl DiagnosticCase {
-    fn label(self) -> &'static str {
-        match self {
-            Self::ResourceCeiling => "resource_ceiling",
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum OperationState {
-    Running,
-    Completed,
-    Failed,
-    Cancelled,
-    Missing,
-    Other,
-}
-
-impl OperationState {
-    fn from_value(value: &Value) -> Self {
-        match value["state"].as_str() {
-            Some("running") => Self::Running,
-            Some("completed") => Self::Completed,
-            Some("failed") => Self::Failed,
-            Some("cancelled") => Self::Cancelled,
-            None => Self::Missing,
-            Some(_) => Self::Other,
-        }
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Running => "running",
-            Self::Completed => "completed",
-            Self::Failed => "failed",
-            Self::Cancelled => "cancelled",
-            Self::Missing => "missing",
-            Self::Other => "other",
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum WaitPhase {
-    EffectEntry,
-    TerminalState,
-}
-
-impl WaitPhase {
-    fn label(self) -> &'static str {
-        match self {
-            Self::EffectEntry => "effect_entry",
-            Self::TerminalState => "terminal_state",
-        }
-    }
-}
-
 #[tokio::test]
 async fn deferred_resource_effects_retain_the_delegation_resource_ceiling() {
-    let case = DiagnosticCase::ResourceCeiling;
     let f = Fixture::new().await;
     f.s.agent_fixture(
         json!({ "access": { "delegation": true } }),
@@ -1245,53 +1074,11 @@ async fn deferred_resource_effects_retain_the_delegation_resource_ceiling() {
     )
     .await
     .unwrap();
-    let child =
-        f.s.agent_fixture(
-            json!({
-                "name": "Child",
-                "access": { "installation": true },
-            }),
-            None,
-        )
-        .await
-        .unwrap();
-    let child_id = text(&child, "id");
-    f.set(json!([contribution("tool", "grant_probe_post", support())]))
+    let child_id = f.support_thread_child().await;
+    let (_, child_chat) = f
+        .delegate_pending(MAIN_AGENT_ID, &child_id, "Read resources")
         .await;
-    f.set_for(
-        child_id,
-        json!([contribution(
-            "tool",
-            "grant_probe_post",
-            json!([{ "resourceType": "thread", "id": "support-thread" }])
-        )]),
-    )
-    .await;
-    let parent =
-        f.s.chat_create(json!({ "agentId": MAIN_AGENT_ID }))
-            .await
-            .unwrap();
-    f.s.chat_send(
-        text(&parent, "id"),
-        json!({
-            "id": cairn_installation::config::id(),
-            "text": "Delegate",
-        }),
-    )
-    .await
-    .unwrap();
-    let parent_token = running_conversation(&f.s, text(&parent, "id")).await;
-    let task = cairn_installation::delegation::delegate(
-        &f.s,
-        &parent_token,
-        &json!({
-            "agentId": child_id,
-            "task": "Read resources",
-        }),
-    )
-    .await
-    .unwrap();
-    let child_token = running_conversation(&f.s, text(&task, "chatId")).await;
+    let child_token = running_conversation(&f.s, &child_chat).await;
     f.pause.store(true, Ordering::SeqCst);
     let started = f
         .mcp(
@@ -1325,10 +1112,7 @@ async fn deferred_resource_effects_retain_the_delegation_resource_ceiling() {
             Err(_) => OperationState::Missing,
         };
         panic!(
-            "case={} phase={} elapsed_ms={} timeout_ms=5000 operation_state={}",
-            case.label(),
-            WaitPhase::EffectEntry.label(),
-            elapsed_ms,
+            "case=resource_ceiling phase=effect_entry elapsed_ms={elapsed_ms} timeout_ms=5000 operation_state={}",
             operation_state.label(),
         );
     }
@@ -1358,10 +1142,7 @@ async fn deferred_resource_effects_retain_the_delegation_resource_ceiling() {
     .unwrap_or_else(|_| {
         let elapsed_ms = phase_started.elapsed().as_millis();
         panic!(
-            "case={} phase={} elapsed_ms={} timeout_ms=5000 operation_state={}",
-            case.label(),
-            WaitPhase::TerminalState.label(),
-            elapsed_ms,
+            "case=resource_ceiling phase=terminal_state elapsed_ms={elapsed_ms} timeout_ms=5000 operation_state={}",
             operation_state.label(),
         );
     });
@@ -1424,31 +1205,8 @@ async fn cross_agent_descendant_reductions_keep_the_callers_instance_boundary() 
 #[tokio::test]
 async fn nested_coverage_effects_stop_when_the_calling_token_is_revoked() {
     let f = Fixture::new().await;
-    let child =
-        f.s.agent_fixture(
-            json!({
-                "name": "Child",
-                "access": { "installation": true },
-            }),
-            None,
-        )
-        .await
-        .unwrap();
-    let child_id = text(&child, "id");
-    f.set(json!([contribution("tool", "grant_probe_post", support())]))
-        .await;
-    f.set_for(
-        child_id,
-        json!([contribution(
-            "tool",
-            "grant_probe_post",
-            json!([
-                { "resourceType": "thread", "id": "support-thread" },
-            ])
-        )]),
-    )
-    .await;
-    let (chat, token) = f.delegated(MAIN_AGENT_ID, child_id).await;
+    let child_id = f.support_thread_child().await;
+    let (chat, token) = f.delegated(MAIN_AGENT_ID, &child_id).await;
     let run = f.s.chat_detail(&chat).await.unwrap()["execution"].clone();
     f.marker("resolver-effects").await;
     f.pause.store(true, Ordering::SeqCst);
@@ -1476,35 +1234,17 @@ async fn appending_a_protected_transfer_retains_its_source_authority() {
         contribution("tool", "grant_probe_other", json!([])),
     ]);
     f.set(grants).await;
-    let original = agents::call_tool(
-        &f.s,
-        &f.bearer,
-        "grant_probe_post",
-        &json!({
-            "channel": "support",
-            "download": true,
-        }),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    let original = download_transfer(&f, json!({ "channel": "support" })).await;
     let copied = agents::call_tool(
         &f.s,
         &f.bearer,
         "grant_probe_other",
-        &json!({ "copy": original["file"]["id"] }),
+        &json!({ "copy": original }),
     )
     .await
     .unwrap()
     .unwrap();
-    let request = json!({
-        "plugin": "grant-probe",
-        "file": {
-            "method": "read",
-            "instance": f.instance,
-            "id": copied["id"],
-        },
-    });
+    let request = read_transfer(&f, copied["id"].as_str().unwrap());
     assert_eq!(
         agents::command(&f.s, &f.bearer, &request).await.unwrap()["value"]["data"],
         "b2s"
@@ -1530,31 +1270,8 @@ async fn gateway_calls_recheck_the_requesters_resource_coverage() {
         )
         .await
         .unwrap();
-    let child =
-        f.s.agent_fixture(
-            json!({
-                "name": "Child",
-                "access": { "installation": true },
-            }),
-            None,
-        )
-        .await
-        .unwrap();
-    let child_id = text(&child, "id");
-    f.set(json!([contribution("tool", "grant_probe_post", support())]))
-        .await;
-    f.set_for(
-        child_id,
-        json!([contribution(
-            "tool",
-            "grant_probe_post",
-            json!([
-                { "resourceType": "thread", "id": "support-thread" },
-            ])
-        )]),
-    )
-    .await;
-    let (_, token) = f.delegated(MAIN_AGENT_ID, child_id).await;
+    let child_id = f.support_thread_child().await;
+    let (_, token) = f.delegated(MAIN_AGENT_ID, &child_id).await;
     assert!(
         f.s.mcps
             .grant(&f.s, text(&remote, "id"), &token)
@@ -1587,6 +1304,21 @@ async fn gateway_calls_recheck_the_requesters_resource_coverage() {
     assert_eq!(f.posts.load(Ordering::SeqCst), 0);
 }
 
+async fn schedule_probe_wait(f: &Fixture, token: &str) {
+    let scheduled = cairn_installation::waits::schedule(
+        &f.s,
+        token,
+        &json!({
+            "conditions": [{ "type": "grant-probe_ready", "pluginId": "grant-probe" }],
+            "reason": "Wait for probe",
+            "timeoutSeconds": 600,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(scheduled["deferred"], true, "{scheduled}");
+}
+
 #[tokio::test]
 async fn cancelled_conversation_observations_stop_before_the_next_host_effect() {
     let f = Fixture::new().await;
@@ -1597,17 +1329,7 @@ async fn cancelled_conversation_observations_stop_before_the_next_host_effect() 
         .await
         .unwrap();
     f.marker("condition-pending").await;
-    let scheduled = cairn_installation::waits::schedule(
-        &f.s,
-        &f.bearer,
-        &json!({
-            "conditions": [{ "type": "grant-probe_ready", "pluginId": "grant-probe" }],
-            "reason": "Wait for probe", "timeoutSeconds": 600,
-        }),
-    )
-    .await
-    .unwrap();
-    assert_eq!(scheduled["deferred"], true, "{scheduled}");
+    schedule_probe_wait(&f, &f.bearer).await;
     f.s.store
         .change_run(
             &f.run,
@@ -1675,17 +1397,7 @@ async fn condition_watchers_keep_distinct_requester_authority() {
     let (second_chat, second_token) = f.delegated(other_id, child_id).await;
     f.marker("condition-pending").await;
     for (chat, token) in [(&first_chat, &first_token), (&second_chat, &second_token)] {
-        let result = cairn_installation::waits::schedule(
-            &f.s,
-            token,
-            &json!({
-                "conditions": [{ "type": "grant-probe_ready", "pluginId": "grant-probe" }],
-                "reason": "Wait for probe", "timeoutSeconds": 600,
-            }),
-        )
-        .await
-        .unwrap();
-        assert_eq!(result["deferred"], true, "{result}");
+        schedule_probe_wait(&f, token).await;
         let run = f.s.chat_detail(chat).await.unwrap()["execution"].clone();
         f.s.store
             .change_run(
@@ -1854,7 +1566,8 @@ async fn requester_deletion_stops_the_turn_without_blocking_a_fresh_authorized_t
         &json!({ "channel": "support" }),
     )
     .await
-    .unwrap();
+    .unwrap()
+    .expect("grant_probe_post must resolve");
     f.s.chat_delete(parent, true).await.unwrap();
     let stopped =
         f.s.store
@@ -1910,34 +1623,11 @@ async fn deleting_an_idle_requester_pauses_its_unstarted_delegated_work() {
         f.s.agent_fixture(json!({ "name": "Child" }), None)
             .await
             .unwrap();
-    let parent =
-        f.s.chat_create(json!({ "agentId": MAIN_AGENT_ID }))
-            .await
-            .unwrap();
-    let parent_id = text(&parent, "id");
-    f.s.chat_send(
-        parent_id,
-        json!({
-            "id": cairn_installation::config::id(),
-            "text": "Delegate",
-        }),
-    )
-    .await
-    .unwrap();
-    let token = running_conversation(&f.s, parent_id).await;
-    let task = cairn_installation::delegation::delegate(
-        &f.s,
-        &token,
-        &json!({
-            "agentId": child["id"],
-            "task": "Pending task",
-        }),
-    )
-    .await
-    .unwrap();
-    let child_id = text(&task, "chatId");
-    assert!(f.s.chat_detail(child_id).await.unwrap()["execution"].is_null());
-    let parent_run = f.s.chat_detail(parent_id).await.unwrap()["execution"].clone();
+    let (parent_id, child_id) = f
+        .delegate_pending(MAIN_AGENT_ID, text(&child, "id"), "Pending task")
+        .await;
+    assert!(f.s.chat_detail(&child_id).await.unwrap()["execution"].is_null());
+    let parent_run = f.s.chat_detail(&parent_id).await.unwrap()["execution"].clone();
     f.s.store
         .change_run(
             text(&parent_run, "chatId"),
@@ -1950,43 +1640,27 @@ async fn deleting_an_idle_requester_pauses_its_unstarted_delegated_work() {
         .await
         .unwrap();
     assert_eq!(
-        f.s.chat_delete(parent_id, false).await.unwrap_err().status,
+        f.s.chat_delete(&parent_id, false).await.unwrap_err().status,
         409
     );
-    assert_eq!(f.s.chat_detail(child_id).await.unwrap()["paused"], false);
-    f.s.chat_delete(parent_id, true).await.unwrap();
-    assert_eq!(f.s.chat_detail(child_id).await.unwrap()["paused"], true);
+    assert_eq!(f.s.chat_detail(&child_id).await.unwrap()["paused"], false);
+    f.s.chat_delete(&parent_id, true).await.unwrap();
+    assert_eq!(f.s.chat_detail(&child_id).await.unwrap()["paused"], true);
     f.s.chat_tick(&std::collections::HashSet::new())
         .await
         .unwrap();
-    assert!(f.s.chat_detail(child_id).await.unwrap()["execution"].is_null());
+    assert!(f.s.chat_detail(&child_id).await.unwrap()["execution"].is_null());
     assert_eq!(f.s.store.run(&f.run).await.unwrap()["status"], "running");
 }
 
 #[tokio::test]
 async fn merge_rechecks_previously_resolved_instances_before_publication() {
     let f = Fixture::new().await;
-    let second = common::save_plugin(
-        &f.s,
-        "grant-probe",
-        &json!({
-            "name": "Second",
-            "enabled": true,
-        }),
-        None,
-    )
-    .await
-    .unwrap();
+    let second = save_second_probe(&f).await;
     let mut ids = [f.instance.clone(), text(&second, "id").to_owned()];
     ids.sort();
     let [first, last] = ids;
-    let mut held = f.s.store.plugin_instance(&last).await.unwrap().unwrap();
-    held.settings["marker"] = "resolver-effects".into();
-    held.revision = cairn_installation::config::id();
-    f.s.store
-        .transaction(move |db| db.save_plugin_instance(&held))
-        .await
-        .unwrap();
+    f.marker_for(&last, "resolver-effects").await;
     let source =
         f.s.agent_fixture(json!({ "name": "Source" }), None)
             .await
@@ -2045,13 +1719,7 @@ async fn merge_rechecks_previously_resolved_instances_before_publication() {
         .unwrap();
     // A's coverage completed. B's resolver is held open. Change A without
     // changing either profile revision, then let the coverage operation finish.
-    let mut changed = f.s.store.plugin_instance(&first).await.unwrap().unwrap();
-    changed.settings["marker"] = "different-parent".into();
-    changed.revision = cairn_installation::config::id();
-    f.s.store
-        .transaction(move |db| db.save_plugin_instance(&changed))
-        .await
-        .unwrap();
+    f.marker_for(&first, "different-parent").await;
     f.release.notify_one();
     assert!(
         merge.await.unwrap().is_err(),
@@ -2106,28 +1774,8 @@ async fn gateway_reresolves_external_ancestry_after_discovery_without_a_local_re
         )
         .await
         .unwrap();
-    let child =
-        f.s.agent_fixture(
-            json!({
-                "name": "Child",
-                "access": { "installation": true },
-            }),
-            None,
-        )
-        .await
-        .unwrap();
-    f.set(json!([contribution("tool", "grant_probe_post", support())]))
-        .await;
-    f.set_for(
-        text(&child, "id"),
-        json!([contribution(
-            "tool",
-            "grant_probe_post",
-            json!([{ "resourceType": "thread", "id": "support-thread" }])
-        )]),
-    )
-    .await;
-    let (_, token) = f.delegated(MAIN_AGENT_ID, text(&child, "id")).await;
+    let child_id = f.support_thread_child().await;
+    let (_, token) = f.delegated(MAIN_AGENT_ID, &child_id).await;
     let before =
         f.s.store
             .plugin_instance(&f.instance)
@@ -2188,19 +1836,8 @@ async fn consuming_a_transfer_rechecks_its_source_after_an_async_effect() {
         contribution("tool", "grant_probe_other", json!([])),
     ]))
     .await;
-    let original = agents::call_tool(
-        &f.s,
-        &f.bearer,
-        "grant_probe_post",
-        &json!({
-            "thread": "support-thread",
-            "download": true,
-        }),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    let input = json!({ "consume": original["file"]["id"] });
+    let original = download_transfer(&f, json!({ "thread": "support-thread" })).await;
+    let input = json!({ "consume": original });
     let action = agents::call_tool(&f.s, &f.bearer, "grant_probe_other", &input);
     let move_source = async {
         tokio::time::timeout(std::time::Duration::from_secs(10), f.entered.notified())
@@ -2216,6 +1853,37 @@ async fn consuming_a_transfer_rechecks_its_source_after_an_async_effect() {
         "protected bytes escaped after source ancestry changed"
     );
     assert!(result.is_err(), "{result:?}");
+}
+
+async fn retain_full_grant_without_supplier(f: &Fixture, current: &Value, instance: &Value) {
+    f.api(
+        "PUT",
+        json!({
+            "agentId": MAIN_AGENT_ID,
+            "revision": current["revision"],
+            "grants": [{
+                "instanceId": instance["id"],
+                "access": { "type": "full" },
+            }],
+            "runCredentialInstances": [],
+        }),
+    )
+    .await
+    .unwrap();
+}
+
+async fn save_settings_only(f: &Fixture, instance: &Value) {
+    common::save_plugin(
+        &f.s,
+        "grant-probe",
+        &json!({
+            "name": "Only settings changed",
+            "enabled": true,
+        }),
+        Some(text(instance, "id")),
+    )
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -2246,36 +1914,14 @@ async fn explicit_setup_grant_can_choose_after_removal_without_profile_or_settin
     .await
     .unwrap();
     let current = f.api("GET", json!({})).await.unwrap();
-    f.api(
-        "PUT",
-        json!({
-            "agentId": MAIN_AGENT_ID,
-            "revision": current["revision"],
-            "grants": [{
-                "instanceId": retained["id"],
-                "access": { "type": "full" },
-            }],
-            "runCredentialInstances": [],
-        }),
-    )
-    .await
-    .unwrap();
+    retain_full_grant_without_supplier(&f, &current, &retained).await;
     f.s.agent_fixture(
         json!({ "name": "Renamed after removal" }),
         Some(MAIN_AGENT_ID),
     )
     .await
     .unwrap();
-    common::save_plugin(
-        &f.s,
-        "grant-probe",
-        &json!({
-            "name": "Only settings changed", "enabled": true,
-        }),
-        Some(text(&retained, "id")),
-    )
-    .await
-    .unwrap();
+    save_settings_only(&f, &retained).await;
     assert_eq!(
         f.api("GET", json!({})).await.unwrap()["runCredentialInstances"],
         json!([])
@@ -2314,30 +1960,8 @@ async fn explicit_setup_grant_can_choose_after_removal_without_profile_or_settin
     .unwrap();
     let current = f.api("GET", json!({})).await.unwrap();
     assert_eq!(current["runCredentialInstances"], json!([second["id"]]));
-    f.api(
-        "PUT",
-        json!({
-            "agentId": MAIN_AGENT_ID,
-            "revision": current["revision"],
-            "grants": [{
-                "instanceId": third["id"],
-                "access": { "type": "full" },
-            }],
-            "runCredentialInstances": [],
-        }),
-    )
-    .await
-    .unwrap();
-    common::save_plugin(
-        &f.s,
-        "grant-probe",
-        &json!({
-            "name": "Only settings changed", "enabled": true,
-        }),
-        Some(text(&third, "id")),
-    )
-    .await
-    .unwrap();
+    retain_full_grant_without_supplier(&f, &current, &third).await;
+    save_settings_only(&f, &third).await;
     assert_eq!(
         f.api("GET", json!({})).await.unwrap()["runCredentialInstances"],
         json!([])

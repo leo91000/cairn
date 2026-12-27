@@ -16,6 +16,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { expect, test } from '@playwright/test'
 import { openSettings } from './navigation'
 import { relayProtocolVersion } from './relay-protocol'
+import { addVirtualAuthenticator } from './virtual-authenticator'
 
 // Claim journeys must leave the automatic claim variable absent, even when inherited.
 function claimProcess(binary: string, args: string[], env: NodeJS.ProcessEnv) {
@@ -263,18 +264,7 @@ test('claims, detaches and reclaims the same private installation through the ap
     await expect.poll(() => messages.length).toBe(1)
     await page.getByLabel('Email code').fill(messages[0]!.match(/\b\d{8}\b/)![0])
     await page.getByRole('button', { name: 'Sign in', exact: true }).click()
-    const cdp = await page.context().newCDPSession(page)
-    await cdp.send('WebAuthn.enable')
-    await cdp.send('WebAuthn.addVirtualAuthenticator', {
-      options: {
-        protocol: 'ctap2',
-        transport: 'internal',
-        hasResidentKey: true,
-        hasUserVerification: true,
-        isUserVerified: true,
-        automaticPresenceSimulation: true,
-      },
-    })
+    await addVirtualAuthenticator(page)
     await page.getByRole('button', { name: 'Sign-in methods', exact: true }).click()
     await page.getByLabel('Passkey name').fill('Claim key')
     await page.getByRole('button', { name: 'Add passkey', exact: true }).click()

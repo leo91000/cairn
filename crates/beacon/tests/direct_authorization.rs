@@ -34,8 +34,8 @@ async fn filter_tunnel_with_pause(
 
     relay.stop.cancel();
     (&mut relay.connector).await.unwrap().unwrap();
-    let policy_origin = relay.app.url.clone();
-    let beacon = relay.app.url.replace("http:", "ws:");
+    let policy_origin = relay.beacon_origin.clone();
+    let beacon = policy_origin.replace("http:", "ws:");
     let routes = axum::Router::new().route("/api/relay/{installation}/connect", get(move |Path(id): Path<String>, headers: HeaderMap, upgrade: WebSocketUpgrade| {
         let beacon = beacon.clone();
         let filter = filter.clone();
@@ -108,7 +108,7 @@ async fn filter_tunnel_with_pause(
         }),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let origin = format!("http://localhost:{}", listener.local_addr().unwrap().port());
+    let origin = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move {
         axum::serve(listener, routes).await.unwrap();
     });
@@ -132,18 +132,54 @@ async fn filter_tunnel_with_pause(
         relay.stop.clone(),
         relay.direct.clone(),
     ));
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while relay.get("/chats").response_status().await != StatusCode::OK {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap();
+    relay.wait_for_chats().await.unwrap();
     server
 }
 
 fn fingerprint() -> String {
     format!("sha-256 {}", vec!["AB"; 32].join(":"))
+}
+
+// These tests send one signal at a time. Read through keepalives and chunk
+// boundaries before considering a signal delivered.
+async fn signal_event(
+    events: &mut reqwest::Response,
+) -> Result<String, tokio::time::error::Elapsed> {
+    tokio::time::timeout(Duration::from_secs(1), async {
+        let mut received = Vec::new();
+        loop {
+            let chunk = events
+                .chunk()
+                .await
+                .unwrap()
+                .expect("signaling stream ended");
+            received.extend_from_slice(&chunk);
+
+            while let Some(end) = received.windows(2).position(|pair| pair == b"\n\n") {
+                let event = String::from_utf8(received.drain(..end + 2).collect()).unwrap();
+                if event.lines().any(|line| line == "event: signal") {
+                    return event;
+                }
+            }
+        }
+    })
+    .await
+}
+
+#[tokio::test]
+async fn signal_event_skips_keepalives_and_waits_for_the_complete_event() {
+    let chunks = futures_util::stream::iter([
+        Ok::<_, std::io::Error>(":\n\nevent: sig"),
+        Ok("nal\ndata: {\"kind\":\"ans"),
+        Ok("wer\"}\n"),
+        Ok("\n"),
+    ]);
+    let response = axum::http::Response::new(reqwest::Body::wrap_stream(chunks));
+    let mut events = reqwest::Response::from(response);
+    assert_eq!(
+        signal_event(&mut events).await.unwrap(),
+        "event: signal\ndata: {\"kind\":\"answer\"}\n\n"
+    );
 }
 
 #[tokio::test]
@@ -186,12 +222,10 @@ async fn signaling_keeps_early_answers_and_admits_only_one_reader_per_connection
     let request = || relay.app.client.get(&route).header("cookie", &relay.cookie);
     let mut reader = request().response().await;
     assert_eq!(reader.status(), StatusCode::OK);
-    let chunk = tokio::time::timeout(Duration::from_secs(1), reader.chunk())
+    let event = signal_event(&mut reader)
         .await
-        .expect("answer sent before subscription must remain queued")
-        .unwrap()
-        .unwrap();
-    assert!(String::from_utf8_lossy(&chunk).contains("answer"));
+        .expect("answer sent before subscription must remain queued");
+    assert!(event.contains("answer"));
     request()
         .expect_status(StatusCode::SERVICE_UNAVAILABLE)
         .await;
@@ -211,12 +245,12 @@ async fn signaling_keeps_early_answers_and_admits_only_one_reader_per_connection
         .direct
         .send_signal(&grant.claims.connection_id, answer)
         .unwrap();
-    let chunk = tokio::time::timeout(Duration::from_secs(1), reopened.chunk())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert!(String::from_utf8_lossy(&chunk).contains("answer"));
+    assert!(
+        signal_event(&mut reopened)
+            .await
+            .unwrap()
+            .contains("answer")
+    );
     drop(reopened);
     relay.close().await;
     proxy.abort();
@@ -477,13 +511,7 @@ async fn only_current_owner_or_member_sessions_can_obtain_a_grant() {
     let route = format!("/api/installations/{id}/direct/authorize");
     let members = stream_accounts(&relay).await;
     let member_cookie = &members[1];
-    let member_session: Value = relay
-        .app
-        .client
-        .get(format!("{}/api/account/session", relay.app.url))
-        .header("cookie", member_cookie)
-        .response_json()
-        .await;
+    let member_session = relay.app.cookie_session(member_cookie).await;
     let member_grant = authorization(&relay, member_cookie, &member_session).await;
     assert_eq!(member_grant.claims.role, cairn_protocol::Role::Member);
     let lease = relay
@@ -577,10 +605,29 @@ async fn only_current_owner_or_member_sessions_can_obtain_a_grant() {
     relay.close().await;
 }
 
-#[tokio::test]
-async fn session_expiration_closes_the_lease_and_sends_only_session_revocation() {
+async fn assert_session_revocation(
+    events: &mut tokio::sync::broadcast::Receiver<cairn_installation::direct::DirectEvent>,
+    expected_session: &str,
+    context: &str,
+) {
     use cairn_installation::direct::DirectEvent;
     use cairn_protocol::direct::DirectRevocation;
+
+    let event = tokio::time::timeout(Duration::from_secs(1), events.recv())
+        .await
+        .expect(context)
+        .unwrap();
+    match event {
+        DirectEvent::Revoked(DirectRevocation::Session { session_id }) => {
+            assert_eq!(session_id, expected_session, "{context}");
+        }
+        _ => panic!("{context}"),
+    }
+    assert!(events.try_recv().is_err(), "{context}");
+}
+
+#[tokio::test]
+async fn session_expiration_closes_the_lease_and_sends_only_session_revocation() {
     let relay = RelayedInstallation::new(axum::Router::new()).await;
     sqlx_core::query::query(
         "UPDATE web_sessions SET expires_at = clock_timestamp() + interval '3 seconds'",
@@ -597,17 +644,12 @@ async fn session_expiration_closes_the_lease_and_sends_only_session_revocation()
     tokio::time::timeout(std::time::Duration::from_secs(4), lease.closed.cancelled())
         .await
         .unwrap();
-    let event = tokio::time::timeout(std::time::Duration::from_secs(1), events.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    match event {
-        DirectEvent::Revoked(DirectRevocation::Session { session_id }) => {
-            assert_eq!(session_id, grant.claims.session_id);
-        }
-        _ => panic!("expiry must send only the expired session scope"),
-    }
-    assert!(events.try_recv().is_err());
+    assert_session_revocation(
+        &mut events,
+        &grant.claims.session_id,
+        "expiry must send only the expired session scope",
+    )
+    .await;
     assert!(
         relay
             .direct
@@ -620,8 +662,6 @@ async fn session_expiration_closes_the_lease_and_sends_only_session_revocation()
 
 #[tokio::test]
 async fn session_revocation_preserves_other_devices_and_denies_further_grants_or_renewal() {
-    use cairn_installation::direct::DirectEvent;
-    use cairn_protocol::direct::DirectRevocation;
     use common::login;
     for revoke_others in [false, true] {
         let relay = RelayedInstallation::new(axum::Router::new()).await;
@@ -671,17 +711,12 @@ async fn session_revocation_preserves_other_devices_and_denies_further_grants_or
         tokio::time::timeout(Duration::from_secs(1), lease.closed.cancelled())
             .await
             .unwrap();
-        let event = tokio::time::timeout(Duration::from_secs(1), events.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        match event {
-            DirectEvent::Revoked(DirectRevocation::Session { session_id }) => {
-                assert_eq!(session_id, grant.claims.session_id);
-            }
-            _ => panic!("session revocation must send only the targeted public session"),
-        }
-        assert!(events.try_recv().is_err());
+        assert_session_revocation(
+            &mut events,
+            &grant.claims.session_id,
+            "session revocation must send only the targeted public session",
+        )
+        .await;
         assert!(!owner_lease.closed.is_cancelled());
         for route in [
             renew_route,
@@ -988,26 +1023,11 @@ async fn direct_capacity_is_bounded_without_using_fallback_request_or_stream_slo
     let invitation: Value = response.json().await.unwrap();
     relay
         .app
-        .authenticated(
-            &cookie,
-            &session,
-            Method::POST,
-            &format!(
-                "/api/account/invitations/{}/accept",
-                invitation["id"].as_str().unwrap()
-            ),
-        )
-        .expect_status(StatusCode::NO_CONTENT)
+        .accept_browser_invitation(&cookie, &session, &invitation)
         .await;
     cookies.push(cookie);
     for cookie in &cookies {
-        let session: Value = relay
-            .app
-            .client
-            .get(format!("{}/api/account/session", relay.app.url))
-            .header("cookie", cookie)
-            .response_json()
-            .await;
+        let session = relay.app.cookie_session(cookie).await;
         for _ in 0..8 {
             authorization(&relay, cookie, &session).await;
         }
@@ -1035,16 +1055,7 @@ async fn direct_capacity_is_bounded_without_using_fallback_request_or_stream_slo
         .await;
     relay
         .app
-        .authenticated(
-            &foreign_cookie,
-            &foreign_session,
-            Method::POST,
-            &format!(
-                "/api/account/invitations/{}/accept",
-                invitation["id"].as_str().unwrap()
-            ),
-        )
-        .expect_status(StatusCode::NO_CONTENT)
+        .accept_browser_invitation(&foreign_cookie, &foreign_session, &invitation)
         .await;
     let response = relay
         .app
@@ -1158,18 +1169,12 @@ async fn offers_answers_and_ice_cross_both_peers_as_metadata_only() {
             .direct
             .send_signal(&grant.claims.connection_id, signal)
             .unwrap();
-        let mut received = String::new();
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while !received.contains("\n\n") {
-                received.push_str(&String::from_utf8_lossy(
-                    &client_events.chunk().await.unwrap().unwrap(),
-                ));
-            }
-        })
-        .await
-        .unwrap();
-        assert!(received.contains("event: signal"));
-        assert!(received.contains(&expected));
+        assert!(
+            signal_event(&mut client_events)
+                .await
+                .unwrap()
+                .contains(&expected)
+        );
     }
     drop(client_events);
     relay.close().await;
@@ -1228,9 +1233,7 @@ async fn access_changes_advance_generation_before_a_new_grant_is_accepted() {
 
 #[tokio::test]
 async fn a_lost_renewal_acknowledgement_does_not_hide_the_peer_from_logout() {
-    use cairn_installation::direct::DirectEvent;
     use cairn_protocol::Frame;
-    use cairn_protocol::direct::DirectRevocation;
     let mut relay = RelayedInstallation::new(axum::Router::new()).await;
     let lose_ack = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let losing = lose_ack.clone();
@@ -1274,17 +1277,12 @@ async fn a_lost_renewal_acknowledgement_does_not_hide_the_peer_from_logout() {
     tokio::time::timeout(Duration::from_secs(1), lease.closed.cancelled())
         .await
         .unwrap();
-    let event = tokio::time::timeout(Duration::from_secs(1), events.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    match event {
-        DirectEvent::Revoked(DirectRevocation::Session { session_id }) => {
-            assert_eq!(session_id, grant.claims.session_id);
-        }
-        _ => panic!("lost renewal acknowledgement must preserve session-scoped revocation"),
-    }
-    assert!(events.try_recv().is_err());
+    assert_session_revocation(
+        &mut events,
+        &grant.claims.session_id,
+        "lost renewal acknowledgement must preserve session-scoped revocation",
+    )
+    .await;
     relay.close().await;
     proxy.abort();
 }
@@ -1315,12 +1313,12 @@ async fn installation_signaling_has_a_separate_bounded_budget() {
             .direct
             .send_signal(&grant.claims.connection_id, candidate())
             .unwrap();
-        let chunk = tokio::time::timeout(Duration::from_secs(1), events.chunk())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        assert!(String::from_utf8_lossy(&chunk).contains("candidate:"));
+        assert!(
+            signal_event(&mut events)
+                .await
+                .unwrap()
+                .contains("candidate:")
+        );
     }
     assert!(
         relay
@@ -1382,9 +1380,6 @@ async fn tunnel_loss_without_reconnection_keeps_established_peers_until_grant_ex
 
 #[tokio::test]
 async fn beacon_restart_closes_old_leases_and_new_grants_remain_revocable() {
-    use cairn_installation::direct::DirectEvent;
-    use cairn_protocol::direct::DirectRevocation;
-
     let mut relay = RelayedInstallation::new(axum::Router::new()).await;
     let grant = authorization(&relay, &relay.cookie, &relay.session).await;
     let waiting = authorization(&relay, &relay.cookie, &relay.session).await;
@@ -1410,42 +1405,17 @@ async fn beacon_restart_closes_old_leases_and_new_grants_remain_revocable() {
     // Keep the persisted accounts, sessions and machine credential, but recreate
     // the beacon process's relay state at the same origin. The real connector
     // must reconnect without restarting the installation or replacing its leases.
-    let port = reqwest::Url::parse(&relay.app.url).unwrap().port().unwrap();
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
-        .await
-        .unwrap();
-    relay.app.relay = cairn_beacon::Relay::default();
-    let (app, _) = cairn_beacon::router(cairn_beacon::BeaconConfig {
-        relay: relay.app.relay.clone(),
-        ..cairn_beacon::BeaconConfig::new(
-            relay.app.pool.clone(),
-            relay.app.mail.clone(),
-            cairn_beacon::InstallationHosts::new(&relay.app.url, false).unwrap(),
-        )
-    })
-    .await
-    .unwrap();
-    relay.app.server = tokio::spawn(async move {
-        axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-        )
-        .await
-        .unwrap();
-    });
+    relay.app.rebind_beacon(Duration::ZERO).await;
 
     tokio::time::timeout(Duration::from_secs(5), lease.closed.cancelled())
         .await
         .expect("the new signing key must close peers authorized by the old process");
     assert!(grant.claims.expires_at > cairn_protocol::direct::unix_time());
     assert!(events.try_recv().is_err(), "key replacement is not logout");
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while relay.get("/chats").response_status().await != StatusCode::OK {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("the fallback relay must recover after the beacon restart");
+    relay
+        .wait_for_chats()
+        .await
+        .expect("the fallback relay must recover after the beacon restart");
     assert!(
         relay
             .direct
@@ -1479,17 +1449,12 @@ async fn beacon_restart_closes_old_leases_and_new_grants_remain_revocable() {
     tokio::time::timeout(Duration::from_secs(1), fresh_lease.closed.cancelled())
         .await
         .expect("logout after restart must still revoke the new peer immediately");
-    match tokio::time::timeout(Duration::from_secs(1), events.recv())
-        .await
-        .unwrap()
-        .unwrap()
-    {
-        DirectEvent::Revoked(DirectRevocation::Session { session_id }) => {
-            assert_eq!(session_id, fresh.claims.session_id);
-        }
-        _ => panic!("logout must revoke only its public session identifier"),
-    }
-    assert!(events.try_recv().is_err());
+    assert_session_revocation(
+        &mut events,
+        &fresh.claims.session_id,
+        "logout must revoke only its public session identifier",
+    )
+    .await;
     assert!(!relay.installation.shutdown.is_cancelled());
     relay.close().await;
 }
@@ -1570,13 +1535,7 @@ async fn one_members_signaling_budget_does_not_block_the_owner_and_refusals_are_
     let relay = RelayedInstallation::new(axum::Router::new()).await;
     let cookies = stream_accounts(&relay).await;
     let member_cookie = &cookies[1];
-    let member_session: Value = relay
-        .app
-        .client
-        .get(format!("{}/api/account/session", relay.app.url))
-        .header("cookie", member_cookie)
-        .response_json()
-        .await;
+    let member_session = relay.app.cookie_session(member_cookie).await;
     let member = authorization(&relay, member_cookie, &member_session).await;
     let owner = authorization(&relay, &relay.cookie, &relay.session).await;
     let candidate = || DirectSignal::Candidate {
@@ -1598,17 +1557,17 @@ async fn one_members_signaling_budget_does_not_block_the_owner_and_refusals_are_
         .header("cookie", member_cookie)
         .response()
         .await;
+    assert_eq!(member_events.status(), StatusCode::OK);
     for _ in 0..120 {
         relay
             .direct
             .send_signal(&member.claims.connection_id, candidate())
             .unwrap();
         assert!(
-            tokio::time::timeout(Duration::from_secs(1), member_events.chunk())
+            signal_event(&mut member_events)
                 .await
                 .unwrap()
-                .unwrap()
-                .is_some()
+                .contains("candidate:")
         );
     }
     let mut installation_events = relay.direct.subscribe();
@@ -1739,8 +1698,12 @@ async fn saturated_direct_signaling_preserves_credited_fallback_streams() {
         StatusCode::SERVICE_UNAVAILABLE,
         "a saturated direct queue must refuse control work without borrowing credit capacity"
     );
-    while signals.join_next().await.is_some() {}
-    while renewals.join_next().await.is_some() {}
+    while let Some(result) = signals.join_next().await {
+        result.unwrap();
+    }
+    while let Some(result) = renewals.join_next().await {
+        result.unwrap();
+    }
     let mut received = 0;
     tokio::time::timeout(Duration::from_secs(5), async {
         while received < 8 * cairn_protocol::MAX_STREAM_CHUNK {

@@ -1,22 +1,16 @@
 package build.cairn.app.ui
 
 import android.app.Application
-import androidx.compose.foundation.layout.*
-import androidx.compose.material3.Surface
-import androidx.compose.runtime.*
-import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
-import androidx.lifecycle.*
-import androidx.lifecycle.compose.LocalLifecycleOwner
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ApplicationProvider
 import build.cairn.app.data.*
+import build.cairn.app.initializeSynchronousWorkManager
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
-import kotlinx.coroutines.flow.first
 import okhttp3.mockwebserver.*
 import org.junit.Assert.*
 import org.junit.Rule
@@ -32,21 +26,10 @@ import org.robolectric.annotation.GraphicsMode
 class ScrollResumeTest {
     @get:Rule val compose = createComposeRule()
 
-    private class Owner : LifecycleOwner {
-        val registry = LifecycleRegistry(this)
-        override val lifecycle: Lifecycle
-            get() = registry
-    }
-
     @Test
     fun `history opens atomically and foreground resumes cursor and reading position`() {
         val app = ApplicationProvider.getApplicationContext<Application>()
-        androidx.work.testing.WorkManagerTestInitHelper.initializeTestWorkManager(
-            app,
-            androidx.work.Configuration.Builder()
-                .setExecutor(androidx.work.testing.SynchronousExecutor())
-                .build(),
-        )
+        initializeSynchronousWorkManager(app)
         try {
             MockWebServer().use { server ->
                 val requests = CopyOnWriteArrayList<String>()
@@ -116,51 +99,13 @@ class ScrollResumeTest {
                                     .setBody(history + keepalive)
                                     .throttleBody(16384, 2, TimeUnit.SECONDS)
                             }
-                            val result =
-                                when (request.path?.substringBefore('?')) {
-                                    "/api/installations" -> beaconInstallationsFixture()
-                                    "/api/account/session" -> beaconAccountFixture("fixture")
-                                    "/api/installations/fixture/api/projects" ->
-                                        """{"projects":[]}"""
-                                    "/api/installations/fixture/api/agents" -> """{"agents":[]}"""
-                                    "/api/installations/fixture/api/skills" -> "[]"
-                                    "/api/installations/fixture/api/mcps" -> """{"mcps":[]}"""
-                                    else -> "{}"
-                                }
-                            return MockResponse()
-                                .setHeader("Content-Type", "application/json")
-                                .setBody(result)
+
+                            return historyFallbackResponse(request.path?.substringBefore('?'))
                         }
                     }
                 server.start()
-                val vm = CairnViewModel(app, MemoryVault(), beaconOrigin = "")
-                lateinit var owner: Owner
-                var opened by mutableStateOf(true)
-                compose.setContent {
-                    val workspace by vm.state.collectAsStateWithLifecycle()
-                    LaunchedEffect(Unit) {
-                        vm.state.first { it.ready }
-                        vm.connect(server.url("/").toString())
-                    }
-                    val testOwner = remember {
-                        Owner().also { it.registry.currentState = Lifecycle.State.RESUMED }
-                    }
-                    owner = testOwner
-                    if (workspace.session.authenticated && opened) {
-                        CompositionLocalProvider(LocalLifecycleOwner provides testOwner) {
-                            CairnTheme("dark") {
-                                Surface(Modifier.fillMaxSize()) {
-                                    ChatScreen(
-                                        vm,
-                                        workspace,
-                                        "aa61a476-87e5-5034-b813-8a63564107d7",
-                                        openChat = {},
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
+                val fixture = ScrollResumeFixture(compose, app, server)
+
                 fun visible(number: Int): Boolean =
                     compose
                         .onAllNodesWithText("Message %03d".format(number), substring = true)
@@ -214,10 +159,10 @@ class ScrollResumeTest {
                     assertFalse(visible(40))
                 }
                 waitLast(verifyOpening = true)
-                compose.runOnIdle { owner.registry.currentState = Lifecycle.State.CREATED }
-                compose.waitUntil(5000) { vm.api.streamCalls.isEmpty() }
+                compose.runOnIdle { fixture.lifecycle.currentState = Lifecycle.State.CREATED }
+                compose.waitUntil(5000) { fixture.vm.api.streamCalls.isEmpty() }
                 assertTrue(visible(60))
-                compose.runOnIdle { owner.registry.currentState = Lifecycle.State.RESUMED }
+                compose.runOnIdle { fixture.lifecycle.currentState = Lifecycle.State.RESUMED }
                 compose.waitUntil(5000) {
                     compose.waitForIdle()
                     requests.size == 2
@@ -231,10 +176,10 @@ class ScrollResumeTest {
                     requests[1],
                 )
                 // Reopening from the feed restores the cached tail before its first visible frame.
-                compose.runOnIdle { opened = false }
+                compose.runOnIdle { fixture.opened = false }
                 compose.waitForIdle()
-                compose.waitUntil(5000) { vm.api.streamCalls.isEmpty() }
-                compose.runOnIdle { opened = true }
+                compose.waitUntil(5000) { fixture.vm.api.streamCalls.isEmpty() }
+                compose.runOnIdle { fixture.opened = true }
                 waitLast(verifyOpening = true)
                 compose.waitUntil(5000) {
                     compose.waitForIdle()
@@ -285,36 +230,32 @@ class ScrollResumeTest {
                         .config[SemanticsProperties.VerticalScrollAxisRange]
                         .value()
                 val before = position()
-                compose.runOnIdle { owner.registry.currentState = Lifecycle.State.CREATED }
-                compose.waitUntil(5000) { vm.api.streamCalls.isEmpty() }
-                compose.runOnIdle { owner.registry.currentState = Lifecycle.State.RESUMED }
-                compose.waitUntil(5000) {
+                fun assertResumePosition(requestCount: Int) {
+                    compose.waitUntil(5000) {
+                        compose.waitForIdle()
+                        requests.size == requestCount
+                    }
+                    Thread.sleep(300)
                     compose.waitForIdle()
-                    requests.size == 4
+                    assertEquals(before, position(), 0.01f)
+                    assertEquals(
+                        "/api/installations/fixture/api/chats/aa61a476-87e5-5034-b813-8a63564107d7/stream?after=60&history=v2%3Afixture%3A1&window=1",
+                        requests[requestCount - 1],
+                    )
                 }
-                Thread.sleep(300)
+
+                compose.runOnIdle { fixture.lifecycle.currentState = Lifecycle.State.CREATED }
+                compose.waitUntil(5000) { fixture.vm.api.streamCalls.isEmpty() }
+                compose.runOnIdle { fixture.lifecycle.currentState = Lifecycle.State.RESUMED }
+                assertResumePosition(4)
+
+                compose.runOnIdle { fixture.opened = false }
                 compose.waitForIdle()
-                assertEquals(before, position(), 0.01f)
-                assertEquals(
-                    "/api/installations/fixture/api/chats/aa61a476-87e5-5034-b813-8a63564107d7/stream?after=60&history=v2%3Afixture%3A1&window=1",
-                    requests[3],
-                )
-                compose.runOnIdle { opened = false }
+                compose.waitUntil(5000) { fixture.vm.api.streamCalls.isEmpty() }
+                compose.runOnIdle { fixture.opened = true }
                 compose.waitForIdle()
-                compose.waitUntil(5000) { vm.api.streamCalls.isEmpty() }
-                compose.runOnIdle { opened = true }
-                compose.waitForIdle()
-                compose.waitUntil(5000) {
-                    compose.waitForIdle()
-                    requests.size == 5
-                }
-                Thread.sleep(300)
-                compose.waitForIdle()
-                assertEquals(before, position(), 0.01f)
-                assertEquals(
-                    "/api/installations/fixture/api/chats/aa61a476-87e5-5034-b813-8a63564107d7/stream?after=60&history=v2%3Afixture%3A1&window=1",
-                    requests[4],
-                )
+                assertResumePosition(5)
+
                 // Keep a real drag active long enough for the fade-out to finish.
                 val history = compose.onNodeWithTag("conversation-history")
                 history.performTouchInput {
@@ -336,10 +277,10 @@ class ScrollResumeTest {
                 waitLast()
                 compose.onNodeWithContentDescription("Derniers messages").assertDoesNotExist()
                 compose.runOnIdle {
-                    owner.registry.currentState = Lifecycle.State.DESTROYED
-                    opened = false
+                    fixture.lifecycle.currentState = Lifecycle.State.DESTROYED
+                    fixture.opened = false
                 }
-                vm.api.closeStreams()
+                fixture.vm.api.closeStreams()
             }
         } finally {
             androidx.work.testing.WorkManagerTestInitHelper.closeWorkDatabase()

@@ -5,10 +5,7 @@ export const LOCAL_NODE_ID = '00000000-0000-4000-8000-000000000002'
 
 export function diskCapacity(node: ExecutionNode): number {
   const total = node.capabilities.diskTotalMiB
-  if (total !== undefined && total > 0)
-    return total
-
-  return node.capabilities.diskMiB
+  return total > 0 ? total : node.capabilities.diskMiB
 }
 
 export function nativeModeLabel(mode: NativeMode) {
@@ -257,7 +254,7 @@ export function nodeHealth(node: ExecutionNode, now = Date.now(), clock: number 
   // With trusted people chosen, disabled native execution is the owner's off switch, like pausing new work.
   if (native && !node.nativeEnabled && node.nativeAccounts?.length)
     return { state: 'paused', label: 'Paused', detail: 'Native execution is disabled' }
-  if (native && (!node.nativeEnabled || !node.nativeAccounts?.length))
+  if (native && !node.nativeAccounts?.length)
     return { state: 'setup', label: 'Setup needed', detail: 'Enable native execution and choose trusted people' }
   if (!node.agents?.length)
     return { state: 'setup', label: 'Setup needed', detail: 'No agent can use this machine yet' }
@@ -292,7 +289,7 @@ export interface FleetSummary {
 export function fleetSummary(nodes: ExecutionNode[], now = Date.now(), clock: number | null = null, runner: RunnerObservation | null = null, unready: UnreadyObservations | null = null): FleetSummary {
   const active = nodes.filter(node => !node.revoked)
   const healths = active.map(node => nodeHealth(node, now, clock, runner, unready))
-  const live = active.filter((node, index) => (node.local || node.status === 'online') && healths[index].state !== 'offline' && !runnerStale(node, clock, runner))
+  const live = active.filter((node, index) => healths[index].state !== 'offline' && !runnerStale(node, clock, runner))
   return {
     machines: active.length,
     connected: live.length,

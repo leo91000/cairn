@@ -371,21 +371,21 @@ private fun RuleRow(
                 else MaterialTheme.colorScheme.onSurfaceVariant,
             trailing =
                 if (canToggleRule(rule)) {
-                    {
-                        Switch(
-                            checked = rule.list("blocks").isEmpty(),
-                            onCheckedChange = { toggle() },
-                            enabled = !busy,
-                            modifier =
-                                Modifier.semantics {
-                                    contentDescription = "Activer ${rule.text("name")}"
-                                },
-                        )
-                    }
+                    { RuleSwitch(rule, busy, toggle) }
                 } else null,
             onClick = open,
         )
     }
+}
+
+@Composable
+internal fun RuleSwitch(rule: JsonObject, busy: Boolean, toggle: () -> Unit) {
+    Switch(
+        checked = rule.list("blocks").isEmpty(),
+        onCheckedChange = { toggle() },
+        enabled = !busy,
+        modifier = Modifier.semantics { contentDescription = "Activer ${rule.text("name")}" },
+    )
 }
 
 /** What starts the rule, or what stopped it. */

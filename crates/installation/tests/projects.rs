@@ -55,22 +55,16 @@ async fn project_http_replacements_are_complete_revision_checked_and_owner_only(
         "revision": first["revision"],
         "settings": { "name": "Updated", "path": root.path(), "sourceMode": "local" },
     });
-    let (left, right) = tokio::join!(
+    let replace = || {
         http(
             &s,
             InstallationRole::Owner,
             "PUT",
             &path,
-            replacement.clone()
-        ),
-        http(
-            &s,
-            InstallationRole::Owner,
-            "PUT",
-            &path,
-            replacement.clone()
-        ),
-    );
+            replacement.clone(),
+        )
+    };
+    let (left, right) = tokio::join!(replace(), replace());
     assert!(matches!(
         (left.0, right.0),
         (StatusCode::OK, StatusCode::CONFLICT) | (StatusCode::CONFLICT, StatusCode::OK)

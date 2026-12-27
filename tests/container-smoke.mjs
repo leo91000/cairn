@@ -7,6 +7,7 @@ import { setTimeout } from 'node:timers/promises'
 import { promisify } from 'node:util'
 import agentWire from '../packages/contracts/generated/agent-wire.json' with { type: 'json' }
 import { startBeacon } from './beacon-smoke.mjs'
+import { cleanupSmoke } from './smoke-cleanup.mjs'
 
 const exec = promisify(execFile)
 const name = `cairn-smoke-${randomUUID().slice(0, 8)}`
@@ -28,6 +29,7 @@ async function main() {
     })
   }
 
+  let cleaned
   try {
     await docker(
       'run',
@@ -191,9 +193,6 @@ async function main() {
     const beaconPage = await fetch(beacon.origin)
     assert.equal(beaconPage.status, 200)
     assert.match(await beaconPage.text(), /Cairn/)
-    process.stdout.write(
-      'Container smoke passed: non-root, CLI tools, Chromium/Firefox/WebKit, relay-only access and persistent data through the Beacon across restart.\n',
-    )
   }
   catch (error) {
     const logs = await docker('logs', '--tail', '50', name).catch(() => null)
@@ -202,10 +201,17 @@ async function main() {
     throw error
   }
   finally {
-    await docker('rm', '-f', name).catch(() => {})
-    await docker('volume', 'rm', ...volumes).catch(() => {})
-    await beacon.stop()
+    cleaned = await cleanupSmoke({
+      'remove installation container': () => docker('rm', '-f', name),
+      'remove installation volumes': () => docker('volume', 'rm', ...volumes),
+      'stop Beacon': () => beacon.stop(),
+    })
   }
+
+  assert.ok(cleaned, 'Installation smoke cleanup failed')
+  process.stdout.write(
+    'Container smoke passed: non-root, CLI tools, Chromium/Firefox/WebKit, relay-only access and persistent data through the Beacon across restart.\n',
+  )
 }
 
 main().catch((error) => {

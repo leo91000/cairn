@@ -92,8 +92,12 @@ describe('engine watch', () => {
     expect(markdown).toContain('**Breaking change candidate** — `The old method is gone`')
     expect(markdown).toContain('**New capability** — `MCP supports image tools`')
     expect(markdown).toContain('narrowing the stream-json fallback')
-    expect(markdown.indexOf('**P1**')).toBeLessThan(markdown.indexOf('**P2**'))
-    expect(markdown.indexOf('**P2**')).toBeLessThan(markdown.indexOf('**P3**'))
+
+    const [p1, p2, p3] = ['**P1**', '**P2**', '**P3**'].map(label => markdown.indexOf(label))
+    expect(p1).toBeGreaterThan(-1)
+    expect(p1).toBeLessThan(p2)
+    expect(p2).toBeLessThan(p3)
+
     expect(calls).toHaveLength(15)
     for (const { url, options } of calls) {
       expect(options.redirect).toBe('manual')

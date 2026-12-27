@@ -252,14 +252,7 @@ class CairnApi(
                 }
             }
 
-    suspend inline fun <reified T> get(path: String): T {
-        val response = request("GET", path)
-        return withContext(Dispatchers.Default) {
-            Performance.measure(PerfOperation.JSON_DECODE) {
-                wireJson.decodeFromString<T>(response)
-            }
-        }
-    }
+    suspend inline fun <reified T> get(path: String): T = send("GET", path)
 
     suspend inline fun <reified T> send(
         method: String,
@@ -339,9 +332,7 @@ class CairnApi(
         exchange(builder("/agents/${segment(id)}/avatar?v=${segment(revision)}").get().build()) {
             response ->
             checkResponse(response)
-            val bytes = response.body.byteStream().use { readPortraitBytes(it, 512 * 1024) }
-            require(bytes.size <= 512 * 1024) { "Le portrait est trop volumineux." }
-            bytes
+            response.body.byteStream().use { readPortraitBytes(it, 512 * 1024) }
         }
 
     suspend fun uploadAgentPortrait(id: String, bytes: ByteArray): Agent {
@@ -442,10 +433,14 @@ private fun Response.withConnectionErrors(): Response {
     return newBuilder().body(wrapped).build()
 }
 
-/** Imports, skill batches and staged uploads may clone or transfer several megabytes. */
+/**
+ * Imports, skill batches and staged uploads may clone or transfer several megabytes; trying a rule
+ * may take the installation more than 15 seconds.
+ */
 internal fun longRequest(path: String): Boolean {
     val route = path.substringBefore('?')
     return route == "/projects/import" ||
+        route == "/hook-rules/try" ||
         route == "/skills/uploads" ||
         (route.startsWith("/skills/") &&
             (route.endsWith("/import") ||
@@ -467,13 +462,19 @@ internal fun checkResponse(response: Response) {
     )
 }
 
-internal fun readPortraitBytes(input: java.io.InputStream, maxBytes: Int): ByteArray {
+internal fun readPortraitBytes(input: java.io.InputStream, maxBytes: Int): ByteArray =
+    input.readBoundedBytes(maxBytes) { IllegalArgumentException("L’image est trop volumineuse.") }
+
+internal fun java.io.InputStream.readBoundedBytes(
+    maxBytes: Int,
+    tooLarge: () -> Exception,
+): ByteArray {
     val output = java.io.ByteArrayOutputStream()
     val buffer = ByteArray(8192)
     while (true) {
-        val count = input.read(buffer)
+        val count = read(buffer)
         if (count < 0) break
-        require(output.size() + count <= maxBytes) { "L’image est trop volumineuse." }
+        if (output.size() + count > maxBytes) throw tooLarge()
         output.write(buffer, 0, count)
     }
     return output.toByteArray()

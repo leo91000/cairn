@@ -21,7 +21,11 @@ data class UpdateState(
     val ready: File? = null,
     val showDialog: Boolean = false,
     val message: String? = null,
-)
+) {
+    // A recheck can replace the displayed release before its download completes.
+    internal val downloadTarget: AppUpdate?
+        get() = if (checking || downloading || installing || ready != null) null else available
+}
 
 class UpdateViewModel(application: Application) : AndroidViewModel(application) {
     private val client = AppUpdateClient(application)
@@ -70,8 +74,7 @@ class UpdateViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun download() {
-        val update = mutable.value.available ?: return
-        if (mutable.value.downloading) return
+        val update = mutable.value.downloadTarget ?: return
         mutable.update { it.copy(downloading = true, progress = 0, message = null) }
         viewModelScope.launch {
             try {

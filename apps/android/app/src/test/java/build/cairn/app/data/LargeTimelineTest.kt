@@ -9,6 +9,7 @@ import kotlinx.serialization.encodeToString
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -17,6 +18,34 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
 class LargeTimelineTest {
+    private fun content(json: String, entryId: String? = null, eventId: Long? = null) =
+        ChatContentOutput(
+            chatId = "chat",
+            data = json,
+            encoding = "utf-8",
+            entryId = entryId,
+            eventId = eventId,
+            format = "json",
+            nextOffset = null,
+            offset = 0,
+            sha256 = "a".repeat(64),
+            totalBytes = json.toByteArray(Charsets.UTF_8).size.toLong(),
+        )
+
+    private fun MockWebServer.enqueueContent(content: ChatContentOutput) {
+        enqueue(MockResponse().setBody(wireJson.encodeToString(content)))
+    }
+
+    private fun MockWebServer.enqueueChunks(content: ChatContentOutput): Long {
+        val split = content.data.indexOf("🦊")
+        val first = content.data.substring(0, split)
+        val second = content.data.substring(split)
+        val next = first.toByteArray(Charsets.UTF_8).size.toLong()
+        enqueueContent(content.copy(data = first, nextOffset = next))
+        enqueueContent(content.copy(data = second, offset = next))
+        return next
+    }
+
     @Test
     fun `older stream baselines do not corrupt a newer fetched card`() {
         fun card(revision: Long, text: String): TimelineCard =
@@ -45,30 +74,9 @@ class LargeTimelineTest {
     fun `loads utf8 chunks before returning the card`() = runTest {
         val json =
             """{"id":"message:1:é","chatId":"chat","position":1,"revision":2,"source":2,"turn":1,"attempt":0,"createdAt":1,"updatedAt":2,"content":{"kind":"agentMessage","itemId":"é","text":"🦊 résultat","state":"done"}}"""
-        val split = json.indexOf("🦊")
-        val first = json.substring(0, split)
-        val second = json.substring(split)
-        val next = first.toByteArray(Charsets.UTF_8).size.toLong()
-        val total = json.toByteArray(Charsets.UTF_8).size.toLong()
-        val digest = "a".repeat(64)
+        val cardContent = content(json, entryId = "message:1:é")
         MockWebServer().use { server ->
-            fun response(offset: Long, data: String, continuation: Long?) =
-                wireJson.encodeToString(
-                    ChatContentOutput(
-                        chatId = "chat",
-                        data = data,
-                        encoding = "utf-8",
-                        entryId = "message:1:é",
-                        eventId = null,
-                        format = "json",
-                        nextOffset = continuation,
-                        offset = offset,
-                        sha256 = digest,
-                        totalBytes = total,
-                    )
-                )
-            server.enqueue(MockResponse().setBody(response(0, first, next)))
-            server.enqueue(MockResponse().setBody(response(next, second, null)))
+            val next = server.enqueueChunks(cardContent)
             val api = CairnApi(server.url("/"), MemoryVault())
             val shell =
                 wireJson.decodeFromString<TimelineCard>(
@@ -87,7 +95,7 @@ class LargeTimelineTest {
                     server.takeRequest().body.readUtf8()
                 )
             assertEquals(next, secondRequest.offset)
-            assertEquals(digest, secondRequest.sha256)
+            assertEquals(cardContent.sha256, secondRequest.sha256)
         }
     }
 
@@ -98,29 +106,9 @@ class LargeTimelineTest {
                 wireJson.decodeFromString<ChatEvent>(
                     """{"id":8,"chatId":"chat","createdAt":1,"type":"item.completed","text":"🦊 approach","payload":{"item":{"id":"p","type":"proposed_plan","text":"🦊 approach"},"parent_tool_use_id":"child","request_id":"request"}}"""
                 )
-            val json = wireJson.encodeToString(event)
-            val split = json.indexOf("🦊")
-            val first = json.substring(0, split)
-            val second = json.substring(split)
-            val next = first.toByteArray(Charsets.UTF_8).size.toLong()
-            val total = json.toByteArray(Charsets.UTF_8).size.toLong()
+            val eventContent = content(wireJson.encodeToString(event), eventId = event.id)
             MockWebServer().use { server ->
-                fun response(offset: Long, data: String, continuation: Long?) =
-                    wireJson.encodeToString(
-                        ChatContentOutput(
-                            chatId = "chat",
-                            data = data,
-                            encoding = "utf-8",
-                            eventId = 8,
-                            format = "json",
-                            nextOffset = continuation,
-                            offset = offset,
-                            sha256 = "a".repeat(64),
-                            totalBytes = total,
-                        )
-                    )
-                server.enqueue(MockResponse().setBody(response(0, first, next)))
-                server.enqueue(MockResponse().setBody(response(next, second, null)))
+                server.enqueueChunks(eventContent)
                 val api = CairnApi(server.url("/"), MemoryVault())
                 val preview =
                     event.copy(
@@ -140,13 +128,15 @@ class LargeTimelineTest {
                 assertEquals("/api/chats/chat/event-content", server.takeRequest().path)
                 val request =
                     wireJson.parseToJsonElement(server.takeRequest().body.readUtf8()).toString()
-                org.junit.Assert.assertTrue(request.contains("\"sha256\":\"${"a".repeat(64)}\""))
-                // An incomplete chunk must fail before the caller can accept the frame/cursor.
-                server.enqueue(MockResponse().setBody(response(0, "x", null)))
-                org.junit.Assert.assertTrue(
-                    runCatching { api.readLargeEvents("/chats/chat/stream", listOf(preview)) }
-                        .isFailure
-                )
+                assertTrue(request.contains("\"sha256\":\"${eventContent.sha256}\""))
+
+                // A valid final event must still fail if the declared length requires more data.
+                server.enqueueContent(eventContent.copy(totalBytes = eventContent.totalBytes + 1))
+                val failure = runCatching {
+                    api.readLargeEvents("/chats/chat/stream", listOf(preview))
+                }
+                    .exceptionOrNull()
+                assertTrue(failure is IllegalArgumentException)
             }
         }
 }

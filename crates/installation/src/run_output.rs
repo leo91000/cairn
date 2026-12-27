@@ -551,8 +551,6 @@ pub const INTERACTIVE: &str = "This is an interactive chat. Use cairn_workspace.
     turn, including one resumed by a wait, that ends without a blocked report retires earlier \
     questions: report blocked while you still need an answer.";
 
-pub(crate) const RESUME_PROMPT: &str = "Continue the same task from the saved conversation and current workspace. Execution was interrupted. Resume the original task from its last completed step. Preserve completed work and verify external effects before repeating any action.";
-
 pub fn prompt(run: &Value, _chat: bool) -> String {
     // Set at launch from the plugins granting this run's agent (`agents::with_instructions`).
     let plugins = if run["isolated"] == true {
@@ -605,7 +603,8 @@ pub fn prompt(run: &Value, _chat: bool) -> String {
          unavailable (including detached delegations), report the limitation.\n\n"
     };
     let skills = skill_index(&run["snapshot"]["skills"]);
-    let native = crate::native::policy::native(&run["snapshot"]["agent"]);
+    let access = policy(&run["snapshot"]["agent"]);
+    let native = access["backend"] == "native";
     let storage = if native && run["nativeOs"] == "macos" {
         "Use $TMPDIR for temporary files: Cairn deletes it with the execution environment, while /tmp belongs to the whole Mac. \
             Keep SDKs and build caches (including DerivedData and Cargo target directories) in the managed home or workspace. \
@@ -622,7 +621,6 @@ pub fn prompt(run: &Value, _chat: bool) -> String {
     } else {
         ""
     };
-    let access = policy(&run["snapshot"]["agent"]);
     let docker = if run["isolated"] == true
         && access["backend"] == "firecracker"
         && matches!(
@@ -689,7 +687,7 @@ pub fn prompt(run: &Value, _chat: bool) -> String {
     };
     let browser = if run["nativeOs"] != "windows"
         && !crate::chats::planning(run)
-        && crate::service::policy(&run["snapshot"]["agent"])["browser"] == true
+        && access["browser"] == true
     {
         crate::browser_profiles::INSTRUCTIONS
     } else {
@@ -742,12 +740,11 @@ pub fn prompt(run: &Value, _chat: bool) -> String {
         ) {
             (true, "requester") => format!(" {}", crate::delegation::INSTRUCTIONS),
             (true, "delegated") => {
-                let tools =
-                    if crate::service::policy(&run["snapshot"]["agent"])["delegation"] == true {
-                        crate::delegation::INSTRUCTIONS
-                    } else {
-                        "You cannot use cairn_workspace.delegate_task to start another Cairn task."
-                    };
+                let tools = if access["delegation"] == true {
+                    crate::delegation::INSTRUCTIONS
+                } else {
+                    "You cannot use cairn_workspace.delegate_task to start another Cairn task."
+                };
                 format!(" {} {tools}", crate::delegation::DELEGATED_INSTRUCTIONS)
             }
             _ => String::new(),

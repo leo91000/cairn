@@ -5,16 +5,16 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.test.core.app.ApplicationProvider
 import build.cairn.app.data.*
-import java.io.File
+import build.cairn.app.initializeSynchronousWorkManager
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.flow.first
 import kotlinx.serialization.json.*
 import okhttp3.mockwebserver.*
@@ -34,12 +34,7 @@ class ContextCompactionJourneyTest {
 
     @org.junit.Before
     fun initializeWork() {
-        androidx.work.testing.WorkManagerTestInitHelper.initializeTestWorkManager(
-            ApplicationProvider.getApplicationContext<Application>(),
-            androidx.work.Configuration.Builder()
-                .setExecutor(androidx.work.testing.SynchronousExecutor())
-                .build(),
-        )
+        initializeSynchronousWorkManager(ApplicationProvider.getApplicationContext<Application>())
     }
 
     @org.junit.After
@@ -59,7 +54,20 @@ class ContextCompactionJourneyTest {
         MockWebServer().use { server ->
             val chatId = "00000000-0000-4000-8000-000000000099"
             val calls = CopyOnWriteArrayList<Pair<String, String>>()
-            val renames = CopyOnWriteArrayList<String>()
+            val reads = AtomicInteger()
+            val rejectRenames = AtomicBoolean()
+            data class RenameAttempt(val read: Int, val body: JsonObject)
+            val renames = CopyOnWriteArrayList<RenameAttempt>()
+
+            fun assertRename(index: Int, title: String) {
+                val (read, body) = renames[index]
+                val previousRead = renames.getOrNull(index - 1)?.read ?: 0
+                assertTrue("PUT ${index + 1} needs a fresh GET", read > previousRead)
+                assertEquals("read-$read", body["revision"]!!.jsonPrimitive.content)
+                assertEquals(title, body["title"]!!.jsonPrimitive.content)
+                assertEquals(chatId, body["chatId"]!!.jsonPrimitive.content)
+            }
+
             val deleted = AtomicBoolean()
             // The title the installation holds, which another client may have changed.
             val serverTitle = java.util.concurrent.atomic.AtomicReference<String?>(null)
@@ -155,18 +163,6 @@ class ContextCompactionJourneyTest {
                             ),
                     ),
                 )
-            fun stream(state: LiveState, events: List<ChatEvent> = emptyList()): MockResponse {
-                val body =
-                    "event: batch\nid: ${events.lastOrNull()?.id ?: 0}\ndata: ${wireJson.encodeToString(timelineBatch(events, state, false, false))}\n\n"
-                return MockResponse()
-                    .setHeader("Content-Type", "text/event-stream")
-                    .setBody(body + ": keepalive\n\n")
-                    .throttleBody(
-                        body.toByteArray().size.toLong(),
-                        1,
-                        java.util.concurrent.TimeUnit.SECONDS,
-                    )
-            }
             server.dispatcher =
                 object : Dispatcher() {
                     override fun dispatch(request: RecordedRequest): MockResponse {
@@ -189,22 +185,21 @@ class ContextCompactionJourneyTest {
                                 .setHeader("Content-Type", "application/json")
                                 .setBody(
                                     wireJson.encodeToString(
-                                        chat.copy(title = serverTitle.get() ?: chat.title)
+                                        chat.copy(
+                                            title = serverTitle.get() ?: chat.title,
+                                            revision = "read-${reads.incrementAndGet()}",
+                                        )
                                     )
                                 )
                         if (
                             method == "PUT" &&
                                 path == "/api/installations/fixture/api/chats/$chatId"
                         ) {
-                            val body = request.body.readUtf8()
-                            renames += body
-                            val title =
-                                wireJson
-                                    .parseToJsonElement(body)
-                                    .jsonObject["title"]!!
-                                    .jsonPrimitive
-                                    .content
-                            if (title == "Titre concurrent")
+                            val body =
+                                wireJson.parseToJsonElement(request.body.readUtf8()).jsonObject
+                            renames += RenameAttempt(reads.get(), body)
+                            val title = body["title"]!!.jsonPrimitive.content
+                            if (rejectRenames.get())
                                 return MockResponse()
                                     .setResponseCode(409)
                                     .setHeader("Content-Type", "application/json")
@@ -222,26 +217,7 @@ class ContextCompactionJourneyTest {
                                 "/api/installations/fixture/api/agents" ->
                                     wireJson.encodeToString(
                                         build.cairn.contracts.ListAgentsOutput(
-                                            listOf(
-                                                Agent(
-                                                    exclusiveNodes = emptyList(),
-                                                    plugins = emptyList(),
-                                                    revision = "",
-                                                    createdAt = 0,
-                                                    access =
-                                                        AccessPolicy(
-                                                            mcpTools =
-                                                                build.cairn.contracts.McpTools(
-                                                                    emptyMap()
-                                                                ),
-                                                            projects = null,
-                                                            skills = null,
-                                                            mcps = null,
-                                                        ),
-                                                    id = MAIN_AGENT_ID,
-                                                    name = "Cairn",
-                                                )
-                                            )
+                                            listOf(mainAgentFixture("Cairn"))
                                         )
                                     )
                                 "/api/installations/fixture/api/projects" -> """{"projects":[]}"""
@@ -250,9 +226,9 @@ class ContextCompactionJourneyTest {
                                 "/api/installations/fixture/api/overview" ->
                                     installationOverviewFixture()
                                 "/api/installations/fixture/api/chats/stream" ->
-                                    return stream(LiveState(chats = listOf(chat)))
+                                    return journeyTimelineStream(LiveState(chats = listOf(chat)))
                                 "/api/installations/fixture/api/chats/$chatId/stream" ->
-                                    return stream(
+                                    return journeyTimelineStream(
                                         LiveState(chat = chat, execution = chat.execution),
                                         events,
                                     )
@@ -332,7 +308,7 @@ class ContextCompactionJourneyTest {
                     .onAllNodesWithText("Refactorise le module de paiement")
                     .onFirst()
                     .assertExists()
-                screenshot("context-compaction")
+                compose.screenshot("context-compaction", settle = true)
 
                 // The menu holds this conversation's options only, starting with its context.
                 compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
@@ -346,10 +322,10 @@ class ContextCompactionJourneyTest {
                     .onNodeWithText("Détails de la conversation")
                     .performScrollTo()
                     .performClick()
-                waitText("Contexte : 150 000 sur 200 000 jetons (75 %)")
+                compose.waitForJourneyText("Contexte : 150 000 sur 200 000 jetons (75 %)")
                 compose.onNodeWithText("120 000 jetons lus depuis le cache").assertExists()
                 compose.onNodeWithText("Mesuré sur la dernière requête du modèle").assertExists()
-                screenshot("context-details")
+                compose.screenshot("context-details", settle = true)
                 compose
                     .onNodeWithContentDescription("Fermer Détails de la conversation")
                     .performClick()
@@ -366,8 +342,10 @@ class ContextCompactionJourneyTest {
                     .performScrollTo()
                     .assertIsEnabled()
                     .performClick()
-                waitText("Compacter le contexte de l’agent ?")
-                screenshot("context-compaction-confirm", dialog = true)
+                compose.waitForJourneyText("Compacter le contexte de l’agent ?")
+                compose.screenshot("context-compaction-confirm", settle = true) {
+                    onNode(isDialog())
+                }
                 assertTrue(calls.none { it.second.endsWith("/compact") })
                 compose.onNodeWithText("Confirmer").performClick()
                 compose.waitUntil(10000) { calls.any { it.second.endsWith("/compact") } }
@@ -381,7 +359,7 @@ class ContextCompactionJourneyTest {
                 // Renaming sends the trimmed title with the revision it was read at.
                 compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
                 compose.onNodeWithContentDescription("Renommer").performClick()
-                waitText("Renommer la conversation")
+                compose.waitForJourneyText("Renommer la conversation")
                 // The compact request may still be finishing after the server saw the POST.
                 // Wait for the editable field before checking the unchanged title.
                 compose.waitUntil(10000) {
@@ -396,14 +374,14 @@ class ContextCompactionJourneyTest {
                 compose.onNodeWithText("Enregistrer").assertIsNotEnabled()
                 // A longer title stays in the field and says why it cannot be saved.
                 compose.onNodeWithTag("rename-title").performTextReplacement("é".repeat(91))
-                waitText("90 caractères au plus (91 actuellement).")
+                compose.waitForJourneyText("90 caractères au plus (91 actuellement).")
                 compose.onNodeWithText("Enregistrer").assertIsNotEnabled()
                 // A title that changed meanwhile, found when saving, is named before saving
                 // replaces it.
                 serverTitle.set("Titre automatique")
                 compose.onNodeWithTag("rename-title").performTextReplacement("Notes 0.53")
                 compose.onNodeWithText("Enregistrer").assertIsEnabled().performClick()
-                waitText(
+                compose.waitForJourneyText(
                     "Le titre est devenu « Titre automatique » entre-temps ; enregistrer le remplace."
                 )
                 assertTrue(renames.isEmpty())
@@ -418,28 +396,26 @@ class ContextCompactionJourneyTest {
                         .fetchSemanticsNodes()
                         .isEmpty()
                 }
-                assertEquals(
-                    "Notes 0.53",
-                    wireJson
-                        .parseToJsonElement(renames.single())
-                        .jsonObject["title"]!!
-                        .jsonPrimitive
-                        .content,
-                )
+                assertEquals(1, renames.size)
+                assertRename(0, "Notes 0.53")
                 serverTitle.set(null)
                 compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
                 compose.onNodeWithContentDescription("Renommer").performClick()
-                waitText("Renommer la conversation")
+                compose.waitForJourneyText("Renommer la conversation")
                 // A rename refused again after reading the conversation once more is reported, and
                 // its error does not follow the sheet once closed.
+                rejectRenames.set(true)
                 compose.onNodeWithTag("rename-title").performTextReplacement("Titre concurrent")
                 compose.onNodeWithText("Enregistrer").assertIsEnabled().performClick()
-                waitText("This conversation changed. Reload before renaming.")
+                compose.waitForJourneyText("This conversation changed. Reload before renaming.")
                 assertEquals(3, renames.size)
+                assertRename(1, "Titre concurrent")
+                assertRename(2, "Titre concurrent")
+                rejectRenames.set(false)
                 compose.onNodeWithText("Annuler").performClick()
                 compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
                 compose.onNodeWithContentDescription("Renommer").performClick()
-                waitText("Renommer la conversation")
+                compose.waitForJourneyText("Renommer la conversation")
                 compose
                     .onAllNodesWithText("This conversation changed. Reload before renaming.")
                     .assertCountEquals(0)
@@ -453,10 +429,7 @@ class ContextCompactionJourneyTest {
                         .isEmpty()
                 }
                 assertEquals(4, renames.size)
-                val rename = wireJson.parseToJsonElement(renames.last()).jsonObject
-                assertEquals("Notes de version", rename["title"]!!.jsonPrimitive.content)
-                assertEquals(chat.revision, rename["revision"]!!.jsonPrimitive.content)
-                assertEquals(chatId, rename["chatId"]!!.jsonPrimitive.content)
+                assertRename(3, "Notes de version")
 
                 // Revoking access retires an open directing confirmation without sending it.
                 compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
@@ -465,7 +438,7 @@ class ContextCompactionJourneyTest {
                     .performScrollTo()
                     .assertIsEnabled()
                     .performClick()
-                waitText("Compacter le contexte de l’agent ?")
+                compose.waitForJourneyText("Compacter le contexte de l’agent ?")
                 compose.runOnIdle { accessRevoked = true }
                 compose.waitUntil(10000) {
                     compose
@@ -479,7 +452,7 @@ class ContextCompactionJourneyTest {
                 compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
                 compose.onNodeWithText("Compacter").assertDoesNotExist()
                 compose.onNodeWithContentDescription("Renommer").assertIsEnabled().performClick()
-                waitText("Renommer la conversation")
+                compose.waitForJourneyText("Renommer la conversation")
                 compose.onNodeWithTag("rename-title").performTextReplacement("Titre du membre")
                 compose.onNodeWithText("Enregistrer").assertIsEnabled().performClick()
                 compose.waitUntil(10000) {
@@ -489,14 +462,7 @@ class ContextCompactionJourneyTest {
                         .isEmpty()
                 }
                 assertEquals(5, renames.size)
-                assertEquals(
-                    "Titre du membre",
-                    wireJson
-                        .parseToJsonElement(renames.last())
-                        .jsonObject["title"]!!
-                        .jsonPrimitive
-                        .content,
-                )
+                assertRename(4, "Titre du membre")
                 assertEquals(1, calls.count { it.second.endsWith("/compact") })
 
                 // A chat purged by another client may first be observed as a 404.
@@ -517,24 +483,5 @@ class ContextCompactionJourneyTest {
                 vm.api.closeStreams()
             }
         }
-    }
-
-    private fun waitText(text: String) {
-        compose.waitUntil(10000) {
-            compose.onAllNodesWithText(text).fetchSemanticsNodes().isNotEmpty()
-        }
-    }
-
-    private fun screenshot(name: String, dialog: Boolean = false) {
-        val dir = System.getProperty("cairn.screenshots.dir") ?: return
-        File(dir).mkdirs()
-        (if (dialog) compose.onNode(isDialog()) else compose.onRoot())
-            .captureToImage()
-            .asAndroidBitmap()
-            .let { bitmap ->
-                File(dir, "$name.png").outputStream().use {
-                    bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
-                }
-            }
     }
 }

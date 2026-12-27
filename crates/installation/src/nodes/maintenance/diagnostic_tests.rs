@@ -1,9 +1,10 @@
 use super::*;
 use crate::{
-    attempt_fixture::{DbAttemptFixture, StoreAttemptFixture},
+    attempt_fixture::DbAttemptFixture,
     config::{Config, id},
     node_fixture::StoreNodeFixture,
     run_fixture::DbRunFixture,
+    test_capture::Capture,
 };
 use axum::{Router, http::StatusCode, response::IntoResponse};
 use std::{
@@ -15,20 +16,6 @@ use std::{
 };
 
 use tracing_subscriber::{Layer, layer::SubscriberExt};
-
-#[derive(Clone, Default)]
-struct Capture(Arc<Mutex<Vec<u8>>>);
-
-impl Write for Capture {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
 
 #[derive(Clone)]
 struct PanickingWriter {
@@ -143,10 +130,7 @@ async fn native_capture_retry_report_child() {
             .json()
             .with_ansi(false)
             .with_env_filter("info")
-            .with_writer({
-                let capture = capture.clone();
-                move || capture.clone()
-            })
+            .with_writer(capture.clone())
             .finish(),
     )
     .unwrap();
@@ -164,10 +148,7 @@ async fn layered_capture_retry_report_child() {
     let formatting = tracing_subscriber::fmt::layer()
         .json()
         .with_ansi(false)
-        .with_writer({
-            let capture = capture.clone();
-            move || capture.clone()
-        })
+        .with_writer(capture.clone())
         .with_filter(tracing_subscriber::filter::filter_fn(|metadata| {
             metadata.is_event() || metadata.name() == "private_fixture_parent"
         }));
@@ -193,10 +174,7 @@ async fn panicking_filter_report_child() {
     let formatting = tracing_subscriber::fmt::layer()
         .json()
         .with_ansi(false)
-        .with_writer({
-            let capture = capture.clone();
-            move || capture.clone()
-        })
+        .with_writer(capture.clone())
         .with_filter(tracing_subscriber::filter::dynamic_filter_fn(
             move |metadata, _| {
                 if metadata.target() == "cairn_performance"
@@ -297,18 +275,9 @@ async fn actual_drain_reports(
                 tokio::time::sleep(Duration::from_millis(5)).await;
                 return StatusCode::NO_CONTENT.into_response();
             }
-            if request.uri().path().ends_with("/health") {
-                return axum::Json(json!({
-                    "status": "ok",
-                }))
-                .into_response();
-            }
             if request.uri().path().ends_with("/snapshot-completed") {
-                return if observed.fetch_add(1, Ordering::SeqCst) < 2 {
-                    StatusCode::CONFLICT.into_response()
-                } else {
-                    StatusCode::SERVICE_UNAVAILABLE.into_response()
-                };
+                observed.fetch_add(1, Ordering::SeqCst);
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
             }
             StatusCode::NOT_FOUND.into_response()
         }
@@ -371,23 +340,10 @@ async fn actual_drain_reports(
         })
         .await
         .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let bytes = capture.0.lock().unwrap().clone();
-                if bytes
-                    .windows(b"node_maintenance_drain".len())
-                    .any(|window| window == b"node_maintenance_drain")
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .unwrap();
         service.shutdown.cancel();
         peer.abort();
         assert!(flushed);
+        assert!(capture.text().contains("node_maintenance_drain"));
         assert!(admitted.into_iter().all(|accepted| accepted));
         assert!(full_rejected);
         let drops: Vec<u64> = delivered.try_iter().collect();
@@ -413,26 +369,16 @@ async fn actual_drain_reports(
         "Diagnostic filter failure must preserve readiness and task cleanup"
     );
     assert_eq!(captures.load(Ordering::SeqCst), 0);
-    assert_eq!(
+    assert!(
         service
             .store
-            .attempt_fixture(&attempt)
+            .attempt(&attempt)
             .await
             .unwrap()
-            .unwrap()["released"],
-        true
+            .unwrap()
+            .released
     );
-    assert!(crate::performance::flush(Duration::from_secs(5)));
-    let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
-    let reports: Vec<Value> = logs
-        .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .filter(|row| row["fields"]["operation"] == "node_maintenance_drain")
-        .collect();
-    for report in &reports {
-        assert!(report.get("span").is_none());
-        assert!(report.get("spans").is_none());
-    }
+    let reports = reports(&capture);
     if suppress_summary {
         assert!(reports.is_empty());
         let current = service.node_boundary(&node).await.unwrap();
@@ -471,21 +417,21 @@ async fn actual_drain_reports(
 
     // Both existing release paths retain their order and durable ownership change.
     for backend in ["native", "firecracker"] {
-        capture.0.lock().unwrap().clear();
+        capture.clear();
         let (_, attempt, node) = add_attempt(&service, backend, false, false).await;
         assert!(
             prepare(&service, &node, Duration::from_secs(5))
                 .await
                 .is_null()
         );
-        assert_eq!(
+        assert!(
             service
                 .store
-                .attempt_fixture(&attempt)
+                .attempt(&attempt)
                 .await
                 .unwrap()
-                .unwrap()["released"],
-            true
+                .unwrap()
+                .released
         );
         let report = drain_report(&capture);
         assert_eq!(report["outcome"], "completed");
@@ -493,7 +439,7 @@ async fn actual_drain_reports(
         assert_eq!(report["placement_releases"], 1);
     }
 
-    capture.0.lock().unwrap().clear();
+    capture.clear();
     mode.store(1, Ordering::SeqCst);
     let (_, attempt, node) = add_attempt(&service, "native", false, false).await;
     assert!(
@@ -501,21 +447,21 @@ async fn actual_drain_reports(
             .await
             .is_null()
     );
-    assert_ne!(
-        service
+    assert!(
+        !service
             .store
-            .attempt_fixture(&attempt)
+            .attempt(&attempt)
             .await
             .unwrap()
-            .unwrap()["released"],
-        true
+            .unwrap()
+            .released
     );
     let failed = drain_report(&capture);
     assert_eq!(failed["outcome"], "error");
     assert_eq!(failed["pause_failures"], 1);
     assert_eq!(failed["placement_releases"], 0);
 
-    capture.0.lock().unwrap().clear();
+    capture.clear();
     let (_, _, node) = add_attempt(&service, "native", false, true).await;
     assert!(
         prepare(&service, &node, Duration::from_secs(5))
@@ -528,7 +474,7 @@ async fn actual_drain_reports(
     assert_eq!(stale["placement_releases"], 0);
 
     for cancel in [false, true] {
-        capture.0.lock().unwrap().clear();
+        capture.clear();
         mode.store(2, Ordering::SeqCst);
         let (_, attempt, node) = add_attempt(&service, "native", false, false).await;
         let owner = service.clone();
@@ -555,32 +501,38 @@ async fn actual_drain_reports(
         if !cancel {
             assert!(stopped["pause_request_ms"].as_u64().unwrap() >= 4000);
         }
-        assert_ne!(
-            service
+        assert!(
+            !service
                 .store
-                .attempt_fixture(&attempt)
+                .attempt(&attempt)
                 .await
                 .unwrap()
-                .unwrap()["released"],
-            true
+                .unwrap()
+                .released
         );
     }
     service.shutdown.cancel();
     peer.abort();
 }
 
-fn drain_report(capture: &Capture) -> Value {
+fn reports(capture: &Capture) -> Vec<Value> {
     assert!(crate::performance::flush(Duration::from_secs(5)));
-    let bytes = capture.0.lock().unwrap().clone();
-    let logs = String::from_utf8(bytes).unwrap();
+    let logs = capture.text();
     let reports: Vec<Value> = logs
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
         .filter(|row| row["fields"]["operation"] == "node_maintenance_drain")
         .collect();
+    for report in &reports {
+        assert!(report.get("span").is_none());
+        assert!(report.get("spans").is_none());
+    }
+    reports
+}
+
+fn drain_report(capture: &Capture) -> Value {
+    let reports = reports(capture);
     assert_eq!(reports.len(), 1);
-    assert!(reports[0].get("span").is_none());
-    assert!(reports[0].get("spans").is_none());
     let encoded = reports[0].to_string();
     assert!(!encoded.contains("private-context-must-not-escape"));
     let fields = reports[0]["fields"].clone();
@@ -662,10 +614,7 @@ fn event_only_filter_report_child() {
     let formatting = tracing_subscriber::fmt::layer()
         .json()
         .with_ansi(false)
-        .with_writer({
-            let capture = capture.clone();
-            move || capture.clone()
-        })
+        .with_writer(capture.clone())
         .with_filter(tracing_subscriber::filter::filter_fn(|metadata| {
             metadata.is_event() || metadata.name() == "private_fixture_parent"
         }));

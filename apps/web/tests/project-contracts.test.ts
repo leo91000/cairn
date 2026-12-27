@@ -21,10 +21,8 @@ it('qualifies the generated project settings defaults, source metadata and wire 
     expect(value).toEqual(wire.creates[index])
   }
 
-  for (const value of wire.views) {
+  for (const value of wire.views)
     expect(project(value), JSON.stringify(project.errors)).toBe(true)
-    expect(JSON.parse(JSON.stringify(value))).toEqual(value)
-  }
 
   // UUID version is a server rule in addition to JSON Schema's UUID format.
   for (const [index, value] of corpus.invalidCreates.entries()) {

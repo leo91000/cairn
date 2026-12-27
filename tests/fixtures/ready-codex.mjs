@@ -19,6 +19,30 @@ import path from 'node:path'
 import process from 'node:process'
 import { setTimeout } from 'node:timers/promises'
 
+function matchesTransport(stderr, requests) {
+  const intervals = stderr.split('\n')
+    .filter(line => line.includes('operation="codex_transport"') && line.includes('endpoint="responses"'))
+    .map(line => ({
+      started: Number(line.match(/request_started_at_ms=(\d+)/)?.[1]),
+      completed: Number(line.match(/completed_at_ms=(\d+)/)?.[1]),
+    }))
+    .sort((a, b) => a.completed - b.completed)
+  if (intervals.length !== requests.length)
+    return false
+
+  // Assign the earliest available request to the interval ending first.
+  // Batches can arrive out of order and the 100 ms tolerances can overlap.
+  const remaining = requests.map(request => request.atUnixMs).sort((a, b) => a - b)
+  for (const { started, completed } of intervals) {
+    const index = remaining.findIndex(at => started <= at + 100 && completed >= at - 100)
+    if (index < 0)
+      return false
+    remaining.splice(index, 1)
+  }
+
+  return true
+}
+
 async function main() {
   const [adapter, native] = process.argv.slice(2)
   assert.ok(adapter && native, 'Provide the Rust adapter and real native Codex executable')
@@ -37,7 +61,7 @@ async function main() {
   let service
   let nativePid
   let broker
-  let credentialsIssued = 0
+  let logins = 0
   const runId = randomUUID()
 
   const server = createServer(async (request, response) => {
@@ -265,6 +289,7 @@ async function main() {
         args: resident || !bearer ? [] : ['-c', `mcp_servers.fixture={url="${endpoint}/mcp",http_headers={Authorization="${bearer}"}}`],
         ...(resume ? { sessionId: thread } : {}),
       }
+      const loginsBefore = logins
       const launched = launch(['chat', codex], { ...environment, ...(resident ? { CAIRN_CODEX_SERVICE: socket } : {}) })
       launched.child.stdin.end(JSON.stringify(plan))
       const code = await launched.done
@@ -294,9 +319,10 @@ async function main() {
       }
 
       if (resume)
-        assert.match(model.input, /READY_ADAPTER_OK/, 'Earlier context was recovered')
+        assert.ok(model.input.includes(`Remember ${samples.at(-1).label},`), 'The previous prompt was recovered')
 
       if (resident) {
+        assert.ok(logins > loginsBefore, `${label}: resident attempt acquires its own account access`)
         const children = (await readFile(`/proc/${service.child.pid}/task/${service.child.pid}/children`, 'utf8')).trim().split(/\s+/).filter(Boolean)
         assert.deepEqual(children, [nativePid], 'The same native process survives every lease')
         assert.ok(service.stderr().split('\n').some(line => line.includes('codex_rpc') && line.includes(plan.attemptId)), 'Resident native RPC timing retains its attempt correlation')
@@ -348,8 +374,9 @@ async function main() {
         input += bytes
         if (!input.includes('\n'))
           return
-        JSON.parse(input.trim())
-        credentialsIssued++
+        if (JSON.parse(input.trim()).refresh === false)
+          logins++
+
         client.end(`${JSON.stringify({ accessToken, chatgptAccountId: 'synthetic-pool-account', chatgptPlanType: 'plus' })}\n`)
       })
     })
@@ -358,34 +385,19 @@ async function main() {
     await turn('ready-first', 'Bearer alpha', true, false)
     await turn('ready-resume', 'Bearer beta', true, true)
     await turn('ready-remove-mcp', null, true, true)
-    assert.ok(credentialsIssued >= 3, 'Every resident attempt acquires its own account access')
-    const exported = (request) => {
-      const transport = service.stderr().split('\n').filter(line => line.includes('operation="codex_transport"') && line.includes('endpoint="responses"'))
-      return transport.some((line) => {
-        const started = Number(line.match(/request_started_at_ms=(\d+)/)?.[1])
-        const completed = Number(line.match(/completed_at_ms=(\d+)/)?.[1])
-        return started <= request.atUnixMs + 100 && completed >= request.atUnixMs - 100
-      })
-    }
 
     const requests = modelRequests.filter(request => request.label !== 'cold')
     // The native SDK batches asynchronously. Test its export while it is alive;
     // SIGTERM can drop its final batch and must not delay production shutdown.
     const exportDeadline = performance.now() + 5000
-    const lastRequest = requests.at(-1)
-    assert.ok(lastRequest)
-    while (!exported(lastRequest) && performance.now() < exportDeadline)
+    assert.ok(requests.length > 0)
+    while (!matchesTransport(service.stderr(), requests) && performance.now() < exportDeadline)
       await setTimeout(10)
-    assert.ok(exported(lastRequest), 'Live native exports its last model request asynchronously')
-    const transport = service.stderr().split('\n').filter(line => line.includes('operation="codex_transport"') && line.includes('endpoint="responses"'))
-    for (const line of transport) {
-      const started = Number(line.match(/request_started_at_ms=(\d+)/)?.[1])
-      const completed = Number(line.match(/completed_at_ms=(\d+)/)?.[1])
-      assert.ok(requests.some(request => started <= request.atUnixMs + 100 && completed >= request.atUnixMs - 100), 'Every reported native interval brackets a real model request, independently of export batching')
-    }
+    assert.ok(matchesTransport(service.stderr(), requests), 'Live native exports a distinct interval for every model request')
 
     service.child.kill('SIGTERM')
     assert.equal(await service.done, 0, service.stderr().slice(-3000))
+    assert.ok(matchesTransport(service.stderr(), requests), 'Every exported interval brackets a distinct model request')
     assert.ok(!service.stderr().includes('Bearer alpha') && !service.stderr().includes('Bearer beta'), 'Instrumentation never records gateway credentials')
 
     await assert.rejects(access(`/proc/${nativePid}`), { code: 'ENOENT' })
@@ -399,7 +411,7 @@ async function main() {
       sameNativeProcess: true,
       nativeReapedOnShutdown: true,
       nativeRequestTimingsObserved: true,
-      syntheticAccountLeases: credentialsIssued,
+      syntheticAccountLeases: logins,
       pluginShellLeasesRenewed: true,
       removedPluginTokenAbsent: true,
     }, null, 2)}\n`)

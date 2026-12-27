@@ -1,4 +1,5 @@
 import type { ConversationExecution } from '../../../packages/contracts/generated/typescript/ConversationExecution'
+import type { AnalyticsConfig } from '../src/analytics'
 import {
   describe,
   expect,
@@ -36,12 +37,21 @@ function fakePostHog(options?: { distinctId?: string, identified?: boolean }) {
       optedOut = defaultOptOut
     }),
     get_distinct_id: vi.fn(() => distinctId),
-    get_property: vi.fn((key: string) => (key === '$user_state' ? (identified ? 'identified' : 'anonymous') : undefined)),
     _isIdentified: vi.fn(() => identified),
     has_opted_out_capturing: vi.fn(() => optedOut),
     opt_in_capturing: vi.fn(() => { optedOut = false }),
     opt_out_capturing: vi.fn(() => { optedOut = true }),
   }
+}
+
+function enabledRuntime(sdk: ReturnType<typeof fakePostHog>, initialConfig: AnalyticsConfig | null, buildId?: string) {
+  return createAnalyticsRuntime({
+    loadSdk: vi.fn(async () => sdk as any),
+    initialConfig,
+    readPreference: () => true,
+    writePreference: vi.fn(),
+    buildId,
+  })
 }
 
 describe('analytics', () => {
@@ -330,13 +340,7 @@ describe('analytics', () => {
 
   it('tracks initial route views and deduplicates repeated screen transitions', async () => {
     const sdk = fakePostHog()
-    const runtime = createAnalyticsRuntime({
-      loadSdk: vi.fn(async () => sdk as any),
-      initialConfig: { apiKey: 'phc_test_route' },
-      readPreference: () => true,
-      writePreference: vi.fn(),
-      buildId: 'test-build',
-    })
+    const runtime = enabledRuntime(sdk, { apiKey: 'phc_test_route' }, 'test-build')
     const listeners: Array<(to: any, from: any, failure?: unknown) => void> = []
     runtime.attachRouter({
       afterEach(fn: (to: any, from: any, failure?: unknown) => void) {
@@ -365,12 +369,7 @@ describe('analytics', () => {
     staleSwitchSdk.identify.mockImplementation((id: string) => {
       switchOrder.push(`identify:${id}`)
     })
-    const switchRuntime = createAnalyticsRuntime({
-      loadSdk: vi.fn(async () => staleSwitchSdk as any),
-      initialConfig: { apiKey: 'phc_test_switch' },
-      readPreference: () => true,
-      writePreference: vi.fn(),
-    })
+    const switchRuntime = enabledRuntime(staleSwitchSdk, { apiKey: 'phc_test_switch' })
     switchRuntime.identify('acc-2', 'two@example.test')
     await vi.waitFor(() => {
       expect(staleSwitchSdk.identify).toHaveBeenCalledWith('acc-2', { email: 'two@example.test' })
@@ -379,12 +378,7 @@ describe('analytics', () => {
 
     // Reloading as the same already-identified account must NOT call reset.
     const sameAccountSdk = fakePostHog({ distinctId: 'acc-1', identified: true })
-    const sameRuntime = createAnalyticsRuntime({
-      loadSdk: vi.fn(async () => sameAccountSdk as any),
-      initialConfig: { apiKey: 'phc_test_same' },
-      readPreference: () => true,
-      writePreference: vi.fn(),
-    })
+    const sameRuntime = enabledRuntime(sameAccountSdk, { apiKey: 'phc_test_same' })
     sameRuntime.identify('acc-1', 'one@example.test')
     await vi.waitFor(() => {
       expect(sameAccountSdk.identify).toHaveBeenCalledWith('acc-1', { email: 'one@example.test' })
@@ -400,12 +394,7 @@ describe('analytics', () => {
     staleUnauthSdk.capture.mockImplementation((event: string) => {
       unauthOrder.push(`capture:${event}`)
     })
-    const unauthRuntime = createAnalyticsRuntime({
-      loadSdk: vi.fn(async () => staleUnauthSdk as any),
-      initialConfig: null,
-      readPreference: () => true,
-      writePreference: vi.fn(),
-    })
+    const unauthRuntime = enabledRuntime(staleUnauthSdk, null)
     unauthRuntime.resetIfIdentified()
     unauthRuntime.configure({ apiKey: 'phc_test_unauth' })
     unauthRuntime.trackScreen('sign_in')
@@ -416,12 +405,7 @@ describe('analytics', () => {
 
     // Fresh anonymous visitor keeps their anonymous distinct_id across sign_in.
     const anonSdk = fakePostHog({ distinctId: 'anon-1', identified: false })
-    const anonRuntime = createAnalyticsRuntime({
-      loadSdk: vi.fn(async () => anonSdk as any),
-      initialConfig: { apiKey: 'phc_test_anon' },
-      readPreference: () => true,
-      writePreference: vi.fn(),
-    })
+    const anonRuntime = enabledRuntime(anonSdk, { apiKey: 'phc_test_anon' })
     anonRuntime.resetIfIdentified()
     anonRuntime.trackScreen('sign_in')
     await vi.waitFor(() => {

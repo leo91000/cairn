@@ -31,8 +31,6 @@ export async function mockPluginCommand(page: Page, pattern: string, handler: (r
       get(target, property) {
         if (property === 'postDataJSON')
           return () => data
-        if (property === 'url')
-          return () => logicalUrl
         const value = Reflect.get(target, property)
         return typeof value === 'function' ? value.bind(target) : value
       },

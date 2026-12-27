@@ -429,30 +429,20 @@ fn completed_server_resends_final_flight_only_for_a_repeated_finished() -> TestR
 
     // ClientHello -> HelloVerifyRequest -> ClientHello -> server flight 4 ->
     // client flight 5, which completes the server.
-    transfer(
-        &mut association.client,
-        &mut association.server,
-        association.client_addr,
-        association.start,
-    )?;
-    transfer(
-        &mut association.server,
-        &mut association.client,
-        association.server_addr,
-        association.start,
-    )?;
-    transfer(
-        &mut association.client,
-        &mut association.server,
-        association.client_addr,
-        association.start,
-    )?;
-    transfer(
-        &mut association.server,
-        &mut association.client,
-        association.server_addr,
-        association.start,
-    )?;
+    for _ in 0..2 {
+        transfer(
+            &mut association.client,
+            &mut association.server,
+            association.client_addr,
+            association.start,
+        )?;
+        transfer(
+            &mut association.server,
+            &mut association.client,
+            association.server_addr,
+            association.start,
+        )?;
+    }
 
     let server_completed = transfer_recorded(
         &mut association.client,

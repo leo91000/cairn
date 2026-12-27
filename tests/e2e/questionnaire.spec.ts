@@ -1,25 +1,15 @@
+import type { Page } from '@playwright/test'
 import type {} from '../../scripts/fixtures/questionnaire'
-import process from 'node:process'
 import { expect, test } from '@playwright/test'
-import tailwindcss from '@tailwindcss/vite'
-import vue from '@vitejs/plugin-vue'
-import { createServer } from 'vite'
+import { useViteFixture } from './vite-fixture'
 
-let server: Awaited<ReturnType<typeof createServer>>
-let address: string
-test.beforeAll(async () => {
-  server = await createServer({
-    configFile: false,
-    root: process.cwd(),
-    plugins: [vue(), tailwindcss()],
-    server: { host: '127.0.0.1', port: 0 },
-    logLevel: 'error',
-  })
-  await server.listen()
-  address = server.resolvedUrls!.local[0]!
-})
-test.afterAll(async () => server?.close())
+const fixtureUrl = useViteFixture('questionnaire.html')
 test.setTimeout(60_000)
+
+test.beforeEach(async ({ page }) => {
+  await page.goto(fixtureUrl())
+  await page.waitForFunction(() => window.questionnaire)
+})
 
 for (const highlighted of [false, true]) {
   test(`revoking access dismisses ${highlighted ? 'a highlighted' : 'an opened'} question until a fresh action`, async ({ page }) => {
@@ -28,8 +18,6 @@ for (const highlighted of [false, true]) {
       mutations.push(new URL(route.request().url()).pathname.split('/').at(-1)!)
       await route.fulfill({ json: { status: 'answering' } })
     })
-    await page.goto(`${address}scripts/fixtures/questionnaire.html`)
-    await page.waitForFunction(() => window.questionnaire)
     await page.evaluate((highlighted) => {
       window.questionnaire([{ id: 'plan', title: 'Which plan?' }])
       if (highlighted)
@@ -87,8 +75,6 @@ for (const width of [1440, 390]) {
       answer = route.request().postDataJSON()
       await route.fulfill({ json: { status: 'answering' } })
     })
-    await page.goto(`${address}scripts/fixtures/questionnaire.html`)
-    await page.waitForFunction(() => window.questionnaire)
     await page.evaluate(() => window.questionnaire([
       {
         id: 'platforms',
@@ -128,8 +114,6 @@ for (const width of [1440, 390]) {
 }
 
 test('single choice supports a comment and can be cleared for a text-only alternative', async ({ page }) => {
-  await page.goto(`${address}scripts/fixtures/questionnaire.html`)
-  await page.waitForFunction(() => window.questionnaire)
   await page.evaluate(() => window.questionnaire([{ id: 'plan', title: 'Which plan?', options: [{ id: 'small', label: 'Small' }, { id: 'large', label: 'Large' }] }]))
   await page.getByRole('button', { name: 'Answer', exact: true }).click()
   await page.getByRole('radio', { name: 'Small', exact: true }).check()
@@ -142,8 +126,6 @@ test('single choice supports a comment and can be cleared for a text-only altern
 })
 
 test('submitted answers have a readable conversation summary', async ({ page }) => {
-  await page.goto(`${address}scripts/fixtures/questionnaire.html`)
-  await page.waitForFunction(() => window.questionnaireHistory)
   await page.evaluate(() => window.questionnaireHistory(`My answers to your questions:\n\n${JSON.stringify([{
     questionId: 'platforms',
     question: 'Which platforms?',
@@ -163,8 +145,6 @@ test('generated defaults use single selection for both cards and submission', as
     answer = route.request().postDataJSON()
     await route.fulfill({ json: { status: 'answering' } })
   })
-  await page.goto(`${address}scripts/fixtures/questionnaire.html`)
-  await page.waitForFunction(() => window.questionnaire)
   await page.evaluate(() => window.questionnaire([{
     id: 'filters',
     title: 'Which editor?',
@@ -189,8 +169,6 @@ test('generated defaults use single selection for both cards and submission', as
 
 for (const invalid of ['missing IDs', 'duplicate IDs']) {
   test(`unsupported questions with ${invalid} cannot produce an ambiguous answer`, async ({ page }) => {
-    await page.goto(`${address}scripts/fixtures/questionnaire.html`)
-    await page.waitForFunction(() => window.questionnaireRaw)
     await page.evaluate(invalid => window.questionnaireRaw([{
       id: 'filters',
       title: 'Which editor?',
@@ -215,8 +193,6 @@ test('in place of the composer a questionnaire goes one question at a time and c
     answer = route.request().postDataJSON()
     await route.fulfill({ json: { status: 'answering' } })
   })
-  await page.goto(`${address}scripts/fixtures/questionnaire.html`)
-  await page.waitForFunction(() => window.questionnaire)
   await page.evaluate(() => {
     window.questionnaireInline()
     window.questionnaire([
@@ -262,8 +238,6 @@ test('in place of the composer a questionnaire goes one question at a time and c
 })
 
 test('a question that arrives while a message is being written waits in its banner', async ({ page }) => {
-  await page.goto(`${address}scripts/fixtures/questionnaire.html`)
-  await page.waitForFunction(() => window.questionnaire)
   await page.evaluate(() => {
     window.questionnaireInline(true)
     window.questionnaire([{ id: 'plan', title: 'Which plan?' }])
@@ -273,8 +247,6 @@ test('a question that arrives while a message is being written waits in its bann
 })
 
 test('the composer comes back when the conversation with an open question is left', async ({ page }) => {
-  await page.goto(`${address}scripts/fixtures/questionnaire.html`)
-  await page.waitForFunction(() => window.questionnaire)
   await page.evaluate(() => {
     window.questionnaireInline()
     window.questionnaire([{ id: 'plan', title: 'Which plan?' }])
@@ -289,8 +261,6 @@ test('the composer comes back when the conversation with an open question is lef
 })
 
 test('an answer being prepared waits for the person who looks at another page, except a secret', async ({ page }) => {
-  await page.goto(`${address}scripts/fixtures/questionnaire.html`)
-  await page.waitForFunction(() => window.questionnaire)
   await page.evaluate(() => {
     window.questionnaireInline()
     window.questionnaire([
@@ -332,8 +302,6 @@ test('an answer being prepared waits for the person who looks at another page, e
 })
 
 test('a question left open does not open the one of a conversation where a message is being written', async ({ page }) => {
-  await page.goto(`${address}scripts/fixtures/questionnaire.html`)
-  await page.waitForFunction(() => window.questionnaire)
   await page.evaluate(() => {
     window.questionnaireInline()
     window.questionnaire([{ id: 'plan', title: 'Which plan?' }])
@@ -356,25 +324,36 @@ test('a question left open does not open the one of a conversation where a messa
   await expect(card).toContainText('Which plan?')
 })
 
+async function submitDelayedAnswer(page: Page, { refused, addNextQuestion = false }: { refused: boolean, addNextQuestion?: boolean }) {
+  const release = Promise.withResolvers<void>()
+  await page.route('**/api/chats/chat/questions/question/answer', async (route) => {
+    await release.promise
+    await route.fulfill(refused ? { status: 503, json: { error: 'The installation is busy' } } : { json: { status: 'answering' } })
+  })
+  await page.evaluate((addNextQuestion) => {
+    window.questionnaireInline()
+    window.questionnaireKeep()
+    window.questionnaire([{ id: 'plan', title: 'Which plan?' }])
+    if (addNextQuestion)
+      window.questionnaireAdd('color', 'Which color?')
+  }, addNextQuestion)
+  const card = page.getByRole('form', { name: 'Designer asks' })
+  const answer = card.getByRole('textbox', { name: 'Your answer', exact: true })
+  await answer.fill('The short one')
+  const settled = page.waitForResponse('**/questions/question/answer')
+  await card.getByRole('button', { name: 'Send answer', exact: true }).click()
+
+  async function finishAnswer() {
+    release.resolve()
+    await (await settled).finished()
+  }
+
+  return { card, answer, finishAnswer }
+}
+
 for (const refused of [false, true]) {
   test(`${refused ? 'a refused' : 'an accepted'} answer leaves the question of the conversation opened meanwhile alone`, async ({ page }) => {
-    const release = Promise.withResolvers<void>()
-    await page.route('**/api/chats/chat/questions/question/answer', async (route) => {
-      await release.promise
-      await route.fulfill(refused ? { status: 503, json: { error: 'The installation is busy' } } : { json: { status: 'answering' } })
-    })
-    await page.goto(`${address}scripts/fixtures/questionnaire.html`)
-    await page.waitForFunction(() => window.questionnaire)
-    await page.evaluate(() => {
-      window.questionnaireInline()
-      window.questionnaireKeep()
-      window.questionnaire([{ id: 'plan', title: 'Which plan?' }])
-    })
-    const card = page.getByRole('form', { name: 'Designer asks' })
-    const answer = card.getByRole('textbox', { name: 'Your answer', exact: true })
-    await answer.fill('The short one')
-    const settled = page.waitForResponse('**/questions/question/answer')
-    await card.getByRole('button', { name: 'Send answer', exact: true }).click()
+    const { card, answer, finishAnswer } = await submitDelayedAnswer(page, { refused })
     await expect(card.getByRole('button', { name: 'Sending…', exact: true })).toBeDisabled()
 
     await page.evaluate(() => window.questionnaire([{ id: 'color', title: 'Which color?' }], 'other'))
@@ -382,8 +361,7 @@ for (const refused of [false, true]) {
     await answer.fill('Green')
     await expect(card.getByRole('button', { name: 'Send answer', exact: true })).toBeEnabled()
 
-    release.resolve()
-    await (await settled).finished()
+    await finishAnswer()
     await page.keyboard.type(' or blue')
     await expect(answer).toHaveValue('Green or blue')
     await expect(answer).toBeFocused()
@@ -400,29 +378,11 @@ for (const refused of [false, true]) {
 
 for (const refused of [false, true]) {
   test(`${refused ? 'a refused' : 'an accepted'} answer leaves the next question of the same conversation to the person`, async ({ page }) => {
-    const release = Promise.withResolvers<void>()
-    await page.route('**/api/chats/chat/questions/question/answer', async (route) => {
-      await release.promise
-      await route.fulfill(refused ? { status: 503, json: { error: 'The installation is busy' } } : { json: { status: 'answering' } })
-    })
-    await page.goto(`${address}scripts/fixtures/questionnaire.html`)
-    await page.waitForFunction(() => window.questionnaire)
-    await page.evaluate(() => {
-      window.questionnaireInline()
-      window.questionnaireKeep()
-      window.questionnaire([{ id: 'plan', title: 'Which plan?' }])
-      window.questionnaireAdd('color', 'Which color?')
-    })
-    const card = page.getByRole('form', { name: 'Designer asks' })
-    const answer = card.getByRole('textbox', { name: 'Your answer', exact: true })
-    await answer.fill('The short one')
-    const settled = page.waitForResponse('**/questions/question/answer')
-    await card.getByRole('button', { name: 'Send answer', exact: true }).click()
+    const { card, answer, finishAnswer } = await submitDelayedAnswer(page, { refused, addNextQuestion: true })
     await card.getByRole('button', { name: 'Next question', exact: true }).click()
     await answer.fill('Green')
 
-    release.resolve()
-    await (await settled).finished()
+    await finishAnswer()
     await page.keyboard.type(' or blue')
     await expect(card).toContainText('Which color?')
     await expect(answer).toHaveValue('Green or blue')
@@ -432,8 +392,6 @@ for (const refused of [false, true]) {
 
 test('a question settled elsewhere closes, and the next one opens only when asked for', async ({ page }) => {
   await page.route('**/api/chats/chat/questions/color/answer', route => route.fulfill({ json: { status: 'answering' } }))
-  await page.goto(`${address}scripts/fixtures/questionnaire.html`)
-  await page.waitForFunction(() => window.questionnaire)
   await page.evaluate(() => {
     window.questionnaireInline()
     window.questionnaireKeep()
@@ -465,8 +423,6 @@ test('a question settled elsewhere closes, and the next one opens only when aske
 })
 
 test('a question that arrives while a composer button has the focus waits in its banner', async ({ page }) => {
-  await page.goto(`${address}scripts/fixtures/questionnaire.html`)
-  await page.waitForFunction(() => window.questionnaire)
   await page.evaluate(() => window.questionnaireInline())
   const attach = page.getByRole('button', { name: 'Attach', exact: true })
   await attach.focus()
@@ -477,8 +433,6 @@ test('a question that arrives while a composer button has the focus waits in its
 })
 
 test('a new question opens itself, not the one set aside, and never replaces the one being answered', async ({ page }) => {
-  await page.goto(`${address}scripts/fixtures/questionnaire.html`)
-  await page.waitForFunction(() => window.questionnaire)
   await page.evaluate(() => {
     window.questionnaireInline()
     window.questionnaire([{ id: 'plan', title: 'Which plan?' }])
@@ -505,8 +459,6 @@ test('a new question opens itself, not the one set aside, and never replaces the
 })
 
 test('a question opens with its conversation even when the message field had the focus', async ({ page }) => {
-  await page.goto(`${address}scripts/fixtures/questionnaire.html`)
-  await page.waitForFunction(() => window.questionnaire)
   await page.evaluate(() => {
     window.questionnaireInline()
     window.questionnaire([{ id: 'plan', title: 'Which plan?' }])
@@ -521,8 +473,6 @@ test('a question opens with its conversation even when the message field had the
 })
 
 test('a question opened from a link takes the focus', async ({ page }) => {
-  await page.goto(`${address}scripts/fixtures/questionnaire.html`)
-  await page.waitForFunction(() => window.questionnaire)
   await page.evaluate(() => {
     window.questionnaireInline(true)
     window.questionnaireHighlight('question')
@@ -540,8 +490,6 @@ test('sending from the keyboard keeps the focus on a refusal and returns it to t
   await page.route('**/api/chats/chat/questions/question/answer', route => refuse
     ? route.fulfill({ status: 503, json: { error: 'The installation is busy' } })
     : route.fulfill({ json: { status: 'answering' } }))
-  await page.goto(`${address}scripts/fixtures/questionnaire.html`)
-  await page.waitForFunction(() => window.questionnaire)
   await page.evaluate(() => {
     window.questionnaireInline()
     window.questionnaire([{ id: 'plan', title: 'Which plan?' }])

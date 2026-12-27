@@ -3,6 +3,7 @@ package build.cairn.app.data
 import kotlinx.serialization.json.JsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PluginPackagesTest {
@@ -36,7 +37,12 @@ class PluginPackagesTest {
 
     @Test
     fun boundsASelectedFileBeforeReadingTheWholeStream() {
-        val input = java.io.ByteArrayInputStream(ByteArray(458_753))
-        assertThrows(IllegalArgumentException::class.java) { readPluginFile(input) }
+        val limit = 458_752
+        val justOver = java.io.ByteArrayInputStream(ByteArray(limit + 1))
+        assertThrows(IllegalArgumentException::class.java) { readPluginFile(justOver) }
+
+        val oversized = java.io.ByteArrayInputStream(ByteArray(limit * 2))
+        assertThrows(IllegalArgumentException::class.java) { readPluginFile(oversized) }
+        assertTrue(oversized.available() > 0)
     }
 }

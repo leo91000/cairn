@@ -91,7 +91,7 @@ internal class NativeDirect(private val api: CairnApi, context: Context) {
         network = next
         synchronized(retry) {
             generation.incrementAndGet()
-            retry.networkChanged()
+            retry.reset()
         }
         restart.set(true)
         active.get()?.fail()
@@ -304,7 +304,7 @@ internal class NativeDirect(private val api: CairnApi, context: Context) {
                                             !failed.isCompleted &&
                                                 System.currentTimeMillis() < expires.get()
                                         ) {
-                                            retry.connected()
+                                            retry.reset()
                                             api.transport.attach(traffic!!)
                                             opened.complete(Unit)
                                         } else fail()
