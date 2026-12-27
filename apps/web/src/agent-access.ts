@@ -2,6 +2,7 @@ import type { Agent, Project, Skill } from '../../../packages/contracts/contract
 import type { McpView } from '../../../packages/contracts/mcp'
 import type { ExecutionNode } from '../../../packages/contracts/nodes'
 import type { PluginConnection, PluginEntry } from './plugins'
+import { providers } from '../../../packages/contracts/accounts'
 import { MAIN_AGENT_ID } from '../../../packages/contracts/constants'
 import { LOCAL_NODE_ID } from '../../../packages/contracts/nodes'
 
@@ -581,6 +582,16 @@ function sameFallback(left: AgentDraft, right: AgentDraft) {
   if (!first || !second)
     return first === second
   return (['provider', 'model', 'reasoning', 'speed'] as const).every(key => first[key] === second[key])
+}
+
+/**
+ * The coding agents a new fallback can start on. A second one helps most: its accounts do not share
+ * the first one's limits. Antigravity only runs with YOLO access.
+ */
+export function fallbackCandidates(draft: AgentDraft) {
+  return (Object.keys(providers) as AgentDraft['provider'][])
+    .filter(provider => provider !== draft.provider && !providers[provider].requiresModel
+      && (provider !== 'antigravity' || draft.access.sandbox === 'yolo'))
 }
 
 /** Why the chosen fallback could never take over from the first model. */

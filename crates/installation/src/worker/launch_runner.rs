@@ -2794,8 +2794,7 @@ impl Execution<'_> {
             return error.to_owned();
         }
         if !saved.last_error().is_empty() {
-            let error = saved.native_start_failure(saved.last_error());
-            return self.checkpoint.with_fallback_refusal(error);
+            return saved.native_start_failure(saved.last_error()).to_owned();
         }
         // A conversation shows what continues it: its returned message or its held queue (ADR-0091).
         match exit.code {

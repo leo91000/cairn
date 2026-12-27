@@ -2854,31 +2854,6 @@ async fn a_second_reason_joins_the_wait_and_leaves_it() {
 }
 
 #[tokio::test]
-async fn a_turn_that_ends_says_why_its_fallback_could_not_take_it() {
-    let root = tempfile::tempdir().unwrap();
-    let (service, mut run) = preparation_fixture(root.path()).await;
-    let id = text(&run, "chatId").to_owned();
-    let mut saved = RunCheckpoint::fresh(None);
-    saved.last_error = Some(Some("Claude AI usage limit reached".into()));
-    let checkpoint = Checkpoint::new(service.store.clone(), id, saved.clone());
-    let mut fixture = ExecutionFixture::new(None);
-    let execution = fixture.execution(&service, &checkpoint, &mut run, root.path().join("run"));
-    let exit = Exit {
-        code: Some(1),
-        exhausted: true,
-        ..Default::default()
-    };
-    let error = || execution.failure_message(RunStatus::Failed, &exit, &saved, true);
-    assert_eq!(error(), "Claude AI usage limit reached");
-
-    checkpoint.refuse_fallback("The fallback, Codex, is not available either: paused.".into());
-    assert_eq!(
-        error(),
-        "Claude AI usage limit reached. The fallback, Codex, is not available either: paused."
-    );
-}
-
-#[tokio::test]
 async fn expiration_retires_materialized_admission_rejected_before_checkpoint_publication() {
     use crate::{agent_fixture::StoreAgentFixture, node_fixture::StoreNodeFixture};
     use axum::{Router, http::StatusCode, response::IntoResponse};

@@ -999,9 +999,9 @@ pub async fn reply(
             Turn::Stopped { failed: false } => Ok(Some(Reply { text: "Stopped. Write again to continue.".into(), status: "cancelled", files: Vec::new() })),
             Turn::Stopped { failed: true } => Ok(Some(Reply { text: "The agent could not finish this request. Review the conversation in Cairn.".into(), status: "failed", files: Vec::new() })),
             Turn::Done { delivered, end, run, status } => {
-                // A retried or resumed turn answers with its last attempt.
+                // A retried, resumed or moved turn answers with its last attempt.
                 let answered: i64 = db.0.query_row(
-                    "SELECT COALESCE(MAX(id), ?2) FROM events WHERE chat_id=?1 AND type IN ('retry.scheduled','chat.wakeup') AND id>?2 AND id<?3",
+                    "SELECT COALESCE(MAX(id), ?2) FROM events WHERE chat_id=?1 AND (type IN ('retry.scheduled','chat.wakeup') OR type='status' AND json_extract(payload,'$.switchedTurnId') IS NOT NULL) AND id>?2 AND id<?3",
                     rusqlite::params![run, delivered, end], |row| row.get(0),
                 )?;
                 let final_text: Option<String> = db.0.query_row(

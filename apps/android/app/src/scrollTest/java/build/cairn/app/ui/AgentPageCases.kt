@@ -868,6 +868,33 @@ abstract class AgentPageCases {
     }
 
     @Test
+    fun aRecoveredCreationIsNotGivenAnUnconnectedFallback() {
+        journey("", prepare = { it.loseCreation.set(true) }) { fixture ->
+            open(AgentSection.Identity)
+            compose.onNodeWithText("Nom").performTextReplacement("Nouvel agent")
+            back()
+            compose.onNodeWithText("Créer l’agent").performClick()
+            waitForText("Sauvegarde de l’agent non confirmée", substring = true)
+            val sent = fixture.saved.size
+
+            open(AgentSection.Engine)
+            val switch = hasContentDescription("Modèle de secours") and isToggleable()
+            compose.onNode(switch).performScrollTo().performClick().assertIsOn()
+            back()
+            fixture.modelConnections["claude"] = false
+            waitForEnabled("Créer l’agent")
+            compose.onNodeWithText("Créer l’agent").performClick()
+            waitForText(
+                "Connectez Claude Code ou choisissez un autre assistant de code.",
+                substring = true,
+            )
+            // Only the first creation was sent again, without the fallback.
+            assertEquals(sent + 1, fixture.saved.size)
+            assertNull(fixture.saved.last().second["settings"]!!.jsonObject["fallback"])
+        }
+    }
+
+    @Test
     fun aNewAgentCannotKeepAnUnavailableCodingAgent() {
         journey("", prepare = { it.modelConnections["codex"] = false }) { fixture ->
             open(AgentSection.Identity)

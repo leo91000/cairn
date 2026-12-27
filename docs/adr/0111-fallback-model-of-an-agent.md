@@ -50,5 +50,6 @@ These turns still wait, and the next message uses the fallback if it is needed:
 - a turn that fails in an environment kept alive while another account of the first model
   can take it.
 
-When the fallback cannot run either, the turn waits for the first model, or ends as it would
-without a fallback, and says both reasons.
+When no account of the fallback is ready either, the turn waits for the first model and gives
+both reasons. Without a saved session, or in an environment kept alive, it ends instead with
+its coding agent's own error; the run log says why the fallback did not take it.

@@ -173,6 +173,40 @@ it('saves a new fallback only once its coding agent is connected', async () => {
   expect(profileRequests).toHaveLength(2)
 })
 
+it('checks a fallback added after an unconfirmed creation once the agent is recovered', async () => {
+  const catalog = { connected: false }
+  const claude = { catalog, checkConnection: async () => {}, connection: { failed: false } }
+  const created = {
+    ...agentAccess.newAgentDraft(),
+    id: 'agent',
+    name: 'Agent',
+    revision: 'r1',
+    createdAt: 0,
+  }
+  const savedId = vue.ref('')
+  const { page, profileRequests } = pageSetup({}, {
+    '../models': { modelCatalogs: { claude } },
+    '../../../../packages/contracts/accounts': accounts,
+    'vue-router': { useRoute: () => ({ params: { id: 'new' }, query: {} }), useRouter: () => ({}), onBeforeRouteLeave() {} },
+    '../resourceSave': {
+      useResourceSave: () => ({
+        savedId,
+        pendingCreation: vue.ref(true),
+        async save({ onCreated, update }: any) {
+          onCreated(created)
+          savedId.value = created.id
+          return update(created.id)
+        },
+      }),
+    },
+  })
+  page.draft.value.fallback = claudeFallback
+  await page.commit([])
+  expect(page.serverError.value).toContain('or choose another coding agent.')
+  expect(page.agent.value.id).toBe('agent')
+  expect(profileRequests).toHaveLength(0)
+})
+
 it('removes the fallback a recovered creation still has', () => {
   const { page } = pageSetup()
   expect(page.body().settings.fallback).toBeUndefined()

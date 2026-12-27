@@ -949,6 +949,25 @@ impl Driver for Codex {
         crate::models::account_supports(s, id, model, speed).await
     }
 
+    /// Monitoring redeems a banked reset within seconds of a limit, unless Codex refused it.
+    async fn restoring(&self, s: &Service, account: &Account) -> Result<bool> {
+        let usage = account.usage();
+        let low =
+            account.exhausted.is_some() || usage.remaining("").is_some_and(|left| left <= RESET_AT);
+        let expected = match account.reset_error.as_deref().unwrap_or_default() {
+            "" => true,
+            RESET_PENDING => account
+                .exhausted
+                .as_ref()
+                .is_some_and(|limit| now() - limit.at < super::UNREAD_FOR),
+            _ => false,
+        };
+        Ok(low
+            && expected
+            && (usage.available_resets() > 0
+                || s.store.kv(&reset_key(&account.id)).await?.is_some()))
+    }
+
     async fn prepare(&self, _s: &Service, _id: &str, home: &Path) -> Result<()> {
         private_dir(home).await?;
         atomic_write(&home.join("cairn-managed-auth"), b"1").await?;

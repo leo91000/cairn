@@ -142,12 +142,12 @@ private constructor(
 
     /**
      * The model chosen for a message is kept for the next ones. Once the conversation has left it
-     * for its fallback, at [movedAt], a choice that [returns] to it goes; only a new one goes back.
+     * for its fallback, at [movedAt], a choice [leftBehind] with it goes; only a new one goes back.
      */
-    fun followFallback(movedAt: Long, returns: Boolean) {
+    fun followFallback(movedAt: Long, leftBehind: Boolean) {
         if (movedAt == fallbackAt) return
         fallbackAt = movedAt
-        if (!returns) return
+        if (!leftBehind) return
         provider = ""
         model = ""
         reasoning = ""

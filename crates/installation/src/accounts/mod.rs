@@ -137,6 +137,11 @@ pub trait Driver: Send + Sync {
         true
     }
 
+    /// Whether usage the account banked is about to end its limit.
+    async fn restoring(&self, _s: &Service, _account: &Account) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Prepares `home` for a lease. Refresh credentials never enter it.
     async fn prepare(&self, s: &Service, id: &str, home: &Path) -> Result<()>;
 
@@ -205,6 +210,8 @@ pub struct Accounts {
     locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     initialized: OnceCell<()>,
     attempted: Mutex<HashMap<String, i64>>,
+    /// When each account began to fail its readings for a reason other than its sign-in.
+    unread: std::sync::Mutex<HashMap<String, i64>>,
     polling: Mutex<()>,
     antigravity_quota: std::sync::Mutex<antigravity::QuotaReads>,
     selection: Mutex<()>,
@@ -408,12 +415,9 @@ fn unread(provider: Provider) -> String {
 /// How long an account can stay unreadable before it counts as signed out.
 const UNREAD_FOR: i64 = 10 * 60_000;
 
-/// Whether the account only failed its last readings, and may answer the next one.
-fn may_recover(account: &Account) -> bool {
-    account.enabled
-        && account.state == AccountState::Error
-        && account.error == unread(account.provider)
-        && account.checked_at.is_some_and(|at| now() - at < UNREAD_FOR)
+/// Whether the last reading of the account failed for a reason other than its sign-in.
+fn is_unread(account: &Account) -> bool {
+    account.state == AccountState::Error && account.error == unread(account.provider)
 }
 
 fn running(leases: &[Lease], id: &str) -> usize {
@@ -437,6 +441,28 @@ pub(crate) async fn remove_directory(path: &Path) -> Result<()> {
 }
 
 impl Accounts {
+    /// Records when the readings of an account began to fail.
+    pub fn unread_since(&self, id: &str, at: i64) {
+        self.unread
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id.into(), at);
+    }
+
+    /// Whether the account only failed its last readings, and may answer the next one. After a
+    /// restart, its first failed reading starts the time again.
+    fn may_recover(&self, account: &Account) -> bool {
+        let unread = self
+            .unread
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        account.enabled
+            && is_unread(account)
+            && unread
+                .get(&account.id)
+                .is_none_or(|at| now() - at < UNREAD_FOR)
+    }
+
     pub async fn initialize(&self, s: &Service) -> Result<()> {
         self.initialized
             .get_or_try_init(|| async {
@@ -772,7 +798,7 @@ impl Accounts {
         let model = provider.run_model(model);
         driver.warm(s, model).await?;
         let accounts = self.of(s, provider).await?;
-        if accounts.iter().any(may_recover) {
+        if accounts.iter().any(|account| self.may_recover(account)) {
             return Ok(None);
         }
         let mut active = false;
@@ -786,7 +812,7 @@ impl Accounts {
                 continue;
             }
             compatible = true;
-            if !limited(account, driver, model) {
+            if !limited(account, driver, model) || driver.restoring(s, account).await? {
                 return Ok(None);
             }
         }
@@ -797,6 +823,32 @@ impl Accounts {
         } else {
             Some(Unavailable::Model)
         })
+    }
+
+    /// Why no account can run `model` now, unless one only lacks a free slot. Unlike
+    /// [`Accounts::unavailable`], an account nobody can tell about is not enough.
+    pub(crate) async fn not_ready(
+        &self,
+        s: &Service,
+        provider: Provider,
+        model: &str,
+    ) -> Result<Option<&'static str>> {
+        if let Some(unavailable) = self.unavailable(s, provider, model).await? {
+            return Ok(Some(unavailable.explanation()));
+        }
+        let driver = provider.driver();
+        if !driver.managed(s).await? {
+            return Ok(None);
+        }
+        let model = provider.run_model(model);
+        for account in self.of(s, provider).await? {
+            if schedulable(&account, driver, model)
+                && driver.supports(s, &account.id, model, "").await?
+            {
+                return Ok(None);
+            }
+        }
+        Ok(Some("no account ready yet"))
     }
 
     /// Whether runs of `provider` wait for the user to connect, reconnect or resume an account.
@@ -965,6 +1017,16 @@ impl Accounts {
                 return Ok(());
             }
             let mut account = self.account(s, id).await?;
+            if error.status >= 500 {
+                let since = is_unread(&account).then(|| {
+                    self.unread
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .get(id)
+                        .copied()
+                });
+                self.unread_since(id, since.flatten().unwrap_or_else(now));
+            }
             account.state = AccountState::Error;
             account.error = if error.status < 500 {
                 error.message

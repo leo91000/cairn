@@ -944,6 +944,11 @@ async function requireCodingAgentConnection(value: AgentDraft['provider']) {
     throw new Error(`Connect ${codingAgents[value].label} in Connections or choose another coding agent.`)
 }
 
+async function requireFallbackConnection(next: { provider: AgentDraft['provider'] } | null, saved: { provider: AgentDraft['provider'] } | null) {
+  if (next && next.provider !== saved?.provider)
+    await requireCodingAgentConnection(next.provider)
+}
+
 function differentPermissions(before: AgentDraft, after: AgentDraft) {
   return changes(before, after).some(section => !['identity', 'model', 'advanced'].includes(section))
 }
@@ -951,6 +956,7 @@ function differentPermissions(before: AgentDraft, after: AgentDraft) {
 async function retryAgentCreation(input: CreateAgentInput, latest: (id: string) => CreateAgentInput, remember: (settings: AgentDraft) => void): Promise<Agent> {
   async function submitReviewed(reviewed: CreateAgentInput) {
     await requireCodingAgentConnection(reviewed.settings.provider)
+    await requireFallbackConnection(fallbackOf(reviewed.settings), null)
     creation.replacePendingCreation(reviewed)
     remember(reviewed.settings)
     return createAgent(api, reviewed)
@@ -1014,9 +1020,9 @@ async function commit(reapprove: string[], reviewed = review.value?.reviewed ?? 
   const profileChanged = isNew.value || changes(saved.value, submitted).length > 0 || reapprove.length > 0
   let result: Agent
   try {
-    const fallback = fallbackOf(submitted)
-    if (fallback && fallback.provider !== fallbackOf(saved.value)?.provider && !creation.pendingCreation.value)
-      await requireCodingAgentConnection(fallback.provider)
+    // A creation still to confirm is recovered first: its new fallback is checked with the update.
+    if (!creation.pendingCreation.value)
+      await requireFallbackConnection(fallbackOf(submitted), fallbackOf(saved.value))
 
     if (isNew.value) {
       const replaying = creation.pendingCreation.value
@@ -1042,6 +1048,8 @@ async function commit(reapprove: string[], reviewed = review.value?.reviewed ?? 
           const input = body(reapprove, nativeNodes, submitted)
           if (input.settings.provider !== agent.value?.provider)
             await requireCodingAgentConnection(input.settings.provider)
+          if (replaying)
+            await requireFallbackConnection(fallbackOf(submitted), fallbackOf(saved.value))
           return replaceAgent(api, input)
         },
         // A replayed creation updates the agent it created, at that agent's revision.

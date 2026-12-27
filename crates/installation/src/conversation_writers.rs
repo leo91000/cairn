@@ -357,6 +357,13 @@ pub(crate) fn record_message_before_change(db: &Db<'_>, message: &Message) -> Re
     Ok(())
 }
 
+/// Cairn changed only the model choices of `before`: what was attested about it still holds.
+pub(crate) fn keep_attestation(db: &Db<'_>, before: &Message, after: &Message) -> Result<()> {
+    db.0.prepare_cached("UPDATE conversation_entry_writers SET digest=? WHERE message_id=? AND chat_id=? AND digest=?")?
+        .execute(params![entry_digest(after)?, before.id, before.chat_id, entry_digest(before)?])?;
+    Ok(())
+}
+
 /// Attests who wrote a message as it is now stored: sent, edited or answered.
 pub(crate) fn record_message(
     db: &Db<'_>,

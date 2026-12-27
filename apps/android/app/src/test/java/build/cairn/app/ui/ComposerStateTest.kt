@@ -291,23 +291,23 @@ class ComposerStateTest {
             )
         }
         choose()
-        composer.followFallback(movedAt = 1, returns = true)
+        composer.followFallback(movedAt = 1, leftBehind = true)
         assertEquals("", composer.model)
         assertEquals("", composer.reasoning)
         assertEquals("claude", composer.sentProvider("claude"))
 
         // Chosen since: it stays, also when the page opens again on its draft.
         choose()
-        composer.followFallback(movedAt = 1, returns = true)
+        composer.followFallback(movedAt = 1, leftBehind = true)
         assertEquals("gpt-6-sol", composer.model)
         val reopened = ComposerState(composer.draft(page = null))
-        reopened.followFallback(movedAt = 1, returns = true)
+        reopened.followFallback(movedAt = 1, leftBehind = true)
         assertEquals("gpt-6-sol", reopened.model)
 
         // The message sent with it moved again. Another model is no way back, and stays.
-        reopened.followFallback(movedAt = 2, returns = true)
+        reopened.followFallback(movedAt = 2, leftBehind = true)
         assertEquals("", reopened.model)
-        composer.followFallback(movedAt = 2, returns = false)
+        composer.followFallback(movedAt = 2, leftBehind = false)
         assertEquals("gpt-6-sol", composer.model)
     }
 

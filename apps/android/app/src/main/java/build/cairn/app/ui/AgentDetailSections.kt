@@ -1021,13 +1021,18 @@ private fun FallbackChoice(
         fallback != null,
         enabled = !state.busy,
         help =
-            "Utilisé quand aucun compte ne peut utiliser le premier modèle : sa limite d’utilisation est atteinte, ou ses comptes sont déconnectés ou en pause. Une tâche change de modèle avant de commencer, ou en cours de route quand son quota s’épuise.\n\nLa conversation reste ensuite sur ce modèle jusqu’à ce que vous choisissiez de revenir. Les nouvelles conversations commencent sur le premier modèle.",
+            "Utilisé quand aucun compte ne peut utiliser le premier modèle : sa limite d’utilisation est atteinte, ses comptes sont déconnectés ou en pause, ou aucun ne le propose. Une tâche change de modèle avant de commencer, ou en cours de route quand son quota s’épuise.\n\nLa conversation reste ensuite sur ce modèle jusqu’à ce que vous choisissiez de revenir. Les nouvelles conversations commencent sur le premier modèle.",
     ) { on ->
         change {
             if (on)
                 saved?.chosenFallback
                     ?: AgentFallback(
-                        provider = suggestedFallback(agent.provider, state.modelCatalogs)
+                        provider =
+                            suggestedFallback(
+                                agent.provider,
+                                state.modelCatalogs,
+                                yolo = agent.access.sandbox == "yolo",
+                            )
                     )
             else null
         }
@@ -1066,9 +1071,18 @@ private fun FallbackChoice(
     }
 }
 
-/** A second coding agent helps most: its accounts do not share the first one's limits. */
-internal fun suggestedFallback(provider: String, catalogs: Map<String, ModelCatalog>): String {
-    val others = codingAgents.filter { it.provider != provider && !it.requiresModel }
+/**
+ * A second coding agent helps most: its accounts do not share the first one's limits. Antigravity
+ * only runs with [yolo] access.
+ */
+internal fun suggestedFallback(
+    provider: String,
+    catalogs: Map<String, ModelCatalog>,
+    yolo: Boolean,
+): String {
+    val others = codingAgents.filter {
+        it.provider != provider && !it.requiresModel && (yolo || it.provider != "antigravity")
+    }
     return (others.find { catalogs[it.provider]?.connected == true } ?: others.first()).provider
 }
 

@@ -1606,7 +1606,13 @@ impl Execution<'_> {
                         .await?;
                     return Ok(Attempt::Finished);
                 }
-                Outcome::Unavailable(reason) => self.checkpoint.refuse_fallback(reason),
+                Outcome::Unavailable(reason) => {
+                    // The turn ends with its coding agent's own error, which clients recognize.
+                    let id = self.id.clone();
+                    s.store
+                        .transaction(move |db| db.event(&id, &EventKind::Status, &reason, None))
+                        .await?;
+                }
                 Outcome::Unchanged => {}
             }
         }

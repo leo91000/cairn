@@ -342,6 +342,11 @@ private fun AgentPage(
         }
     }
 
+    suspend fun requireFallbackConnection(next: AgentFallback?, saved: AgentFallback?) {
+        val provider = next?.provider ?: return
+        if (provider != saved?.provider) requireCodingAgentConnection(provider)
+    }
+
     fun withSettings(agent: Agent, settings: build.cairn.contracts.AgentSettings) =
         agent.copy(
             name = settings.name,
@@ -382,6 +387,10 @@ private fun AgentPage(
 
         suspend fun submitReviewed(input: CreateAgentInput): Agent {
             requireCodingAgentConnection(input.settings.provider)
+            requireFallbackConnection(
+                withSettings(baseline, input.settings).chosenFallback,
+                saved = null,
+            )
             creation.replacePendingCreation(wireJson.encodeToJsonElement(input).jsonObject)
             rememberSubmission(input)
             return vm.api.createAgent(input)
@@ -423,13 +432,10 @@ private fun AgentPage(
             if (creating) creation.id.isBlank() && !creation.pendingCreation
             else edited.provider != baseline.provider
         if (needsConnection) requireCodingAgentConnection(edited.provider)
-        val fallback = edited.chosenFallback?.provider
-        if (
-            fallback != null &&
-                fallback != baseline.chosenFallback?.provider &&
-                !creation.pendingCreation
-        )
-            requireCodingAgentConnection(fallback)
+        // A creation still to confirm is recovered first: its new fallback is checked with the
+        // update.
+        if (!creation.pendingCreation)
+            requireFallbackConnection(edited.chosenFallback, baseline.chosenFallback)
 
         // Explicit reapproval uses the revision-checked profile API, including grant-only edits.
         val profilePending =
@@ -521,6 +527,11 @@ private fun AgentPage(
                                         } else {
                                             if (edited.provider != baseline.provider)
                                                 requireCodingAgentConnection(edited.provider)
+                                            if (replaying)
+                                                requireFallbackConnection(
+                                                    edited.chosenFallback,
+                                                    baseline.chosenFallback,
+                                                )
                                             vm.api.replaceAgent(
                                                 wireJson.decodeFromJsonElement<ReplaceAgentInput>(
                                                     payload

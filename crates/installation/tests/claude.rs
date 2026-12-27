@@ -4021,6 +4021,37 @@ async fn opus_windows_limit_every_model_that_runs_opus() {
 }
 
 #[tokio::test]
+async fn a_new_limit_is_read_at_once_and_leaves_the_other_models_running() {
+    let root = TempDir::new().unwrap();
+    let s = Service::new(config(&root)).await.unwrap();
+    let id = connected(&s).await;
+    let home = accounts::claude::account_home(&s.config, &id);
+    let usage = |opus: u32| {
+        let payload = json!({
+            "rate_limits_available": true,
+            "rate_limits": {
+                "seven_day": { "utilization": 20 },
+                "seven_day_opus": { "utilization": opus },
+            },
+        });
+        std::fs::write(home.join("fixture-usage.json"), payload.to_string()).unwrap();
+    };
+    usage(90);
+    reset_usage_backoff(&s, &id).await;
+    s.accounts.refresh(&s, &id).await.unwrap();
+
+    usage(100);
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    s.accounts.exhausted(&s, &id, "opus").await.unwrap();
+    assert!(acquire(&s, FIRST_RUN, "sonnet").await.is_err());
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    s.accounts.refresh(&s, &id).await.unwrap();
+    assert!(acquire(&s, FIRST_RUN, "opus").await.is_err());
+    let lease = acquire(&s, FIRST_RUN, "sonnet").await.unwrap().unwrap();
+    s.accounts.release(&s, &lease).await.unwrap();
+}
+
+#[tokio::test]
 async fn implicit_default_uses_its_family_for_account_ranking_and_recovery() {
     let root = TempDir::new().unwrap();
     let s = Service::new(config(&root)).await.unwrap();

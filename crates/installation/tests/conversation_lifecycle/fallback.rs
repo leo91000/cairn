@@ -43,12 +43,23 @@ fn exhausted() -> Value {
     json!({ "usage": usage(100) })
 }
 
-/// An account whose last readings failed, without a word about its sign-in.
-fn unreadable(read_at: i64) -> Value {
+/// A Codex account whose last readings failed, without a word about its sign-in.
+fn unreadable() -> Value {
     json!({
         "state": "error",
         "error": "Unable to read this Codex account. Reconnect it and try again.",
-        "checkedAt": read_at,
+        "checkedAt": now() - 3_600_000,
+    })
+}
+
+/// A Codex account at its limit, with a banked reset Codex last answered with `error`.
+fn banked(error: &str) -> Value {
+    let mut usage = usage(100);
+    usage["resets"] = json!({ "available": 1 });
+    json!({
+        "usage": usage,
+        "exhausted": { "at": now() - 1000, "model": "gpt-6-sol", "usage": null },
+        "resetError": error,
     })
 }
 
@@ -139,15 +150,23 @@ async fn an_unavailable_model_moves_the_turn_and_tells_why() {
         ),
         (
             "account",
-            unreadable(now() - 660_000),
+            unreadable(),
             "Codex: no account signed in and active. Switching to the agent's fallback, Claude Code.",
+        ),
+        (
+            "usage",
+            banked("Banked reset is not eligible yet; checking again automatically."),
+            "Codex: usage limit reached. Switching to the agent's fallback, Claude Code.",
         ),
     ] {
         let app = with_fallback(
             json!({ "provider": "claude", "model": "opus", "reasoning": "high", "speed": "" }),
         )
         .await;
-        account(&app, Provider::Codex, changes).await;
+        let first = account(&app, Provider::Codex, changes).await;
+        app.service
+            .accounts
+            .unread_since(text(&first, "id"), now() - 660_000);
         account(&app, Provider::Claude, json!({})).await;
 
         let (path, run_id, run) = send(&app, json!({})).await;
@@ -188,8 +207,11 @@ async fn a_busy_or_unknown_account_keeps_the_turn_waiting_for_its_model() {
             json!({ "usage": { "checkedAt": now() - 600_000 } }),
             json!({ "enabled": false }),
         ),
-        // Its last reading failed a moment ago: the next one can succeed.
-        (unreadable(now() - 60_000), json!({ "enabled": false })),
+        // Its readings began to fail a moment ago, long after the last good one: the next can
+        // succeed.
+        (unreadable(), json!({ "enabled": false })),
+        // Its banked reset is about to end the limit.
+        (banked(""), json!({ "enabled": false })),
         // Another account still has usage, and only lacks a free slot.
         (exhausted(), json!({ "maxConcurrentRuns": 1 })),
     ] {
@@ -305,6 +327,34 @@ async fn codex_without_an_account_or_a_host_login_is_no_fallback() {
 }
 
 #[tokio::test]
+async fn a_turn_never_moves_to_an_account_nobody_can_tell_about() {
+    let app = with_fallback(json!({ "provider": "claude" })).await;
+    configure(
+        &app,
+        json!({ "provider": "claude", "model": "", "fallback": { "provider": "codex" } }),
+    )
+    .await;
+    account(&app, Provider::Claude, exhausted()).await;
+    let second = account(&app, Provider::Codex, unreadable()).await;
+    let (_, run_id, run) = send(&app, json!({})).await;
+    assert!(run["cancelRequestedAt"].is_null(), "{run}");
+    assert!(
+        text(&run, "accountWaitReason")
+            .ends_with("The fallback, Codex, is not available either: no account ready yet."),
+        "{run}"
+    );
+
+    // Its next reading succeeds: it takes the waiting turn.
+    let mut read = second;
+    read["state"] = "ready".into();
+    read["error"] = "".into();
+    app.service.store.save_account_fixture(read).await.unwrap();
+    app.service.worker.tick(&app.service).await.unwrap();
+    let run = app.service.store.run(&run_id).await.unwrap();
+    assert!(run["cancelRequestedAt"].is_number(), "{run}");
+}
+
+#[tokio::test]
 async fn waiting_messages_written_for_the_first_model_follow_the_conversation() {
     let app = with_fallback(json!({ "provider": "claude", "model": "opus" })).await;
     account(&app, Provider::Codex, exhausted()).await;
@@ -349,6 +399,33 @@ async fn waiting_messages_written_for_the_first_model_follow_the_conversation() 
         ],
         "{detail}"
     );
+
+    // Cairn made these changes: removing the messages still finds them as their person left them.
+    for message in &detail["messages"].as_array().unwrap()[1..] {
+        let (status, body) = app
+            .request(
+                "DELETE",
+                &format!("{path}/messages/{}", text(message, "id")),
+                json!({}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let chat = text(&chat, "id").to_owned();
+    let (person, reached): (Option<String>, Option<String>) = app
+        .service
+        .store
+        .read(move |db| {
+            Ok(db.0.query_row(
+                "SELECT account_id,reached_by FROM conversation_writers WHERE chat_id=?",
+                [chat],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert!(person.is_some());
+    assert_eq!(reached, None);
 }
 
 #[tokio::test]

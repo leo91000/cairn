@@ -990,12 +990,16 @@ async fn verify_fallback_during_a_turn(
         .unwrap();
     let completed = fixture.until_finished(&run).await;
     if !available {
-        let reasons = format!(
-            "Claude AI usage limit reached. The fallback, {}, is not available either: no account signed in and active.",
+        assert_eq!(completed["error"], "Claude AI usage limit reached");
+        let refusal = format!(
+            "The fallback, {}, is not available either: no account signed in and active.",
             second.label()
         );
-        let error = text(&completed, "error");
-        assert_eq!(error, reasons);
+        let events = fixture.events(&run, 500).await;
+        let logged = events
+            .iter()
+            .filter(|event| event["type"] == "status" && event["text"] == refusal);
+        assert_eq!(logged.count(), 1, "{events:#?}");
         assert_eq!(completed["snapshot"]["agent"]["provider"], first.as_str());
         fixture.stop(false).await;
         server.abort();

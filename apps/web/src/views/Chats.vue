@@ -68,7 +68,12 @@ import {
   returnedMessages,
   scheduledWakeup,
 } from '../chat-delivery'
-import { chatFallbackNotice, firstModelSelection, returnsToFirstModel } from '../chat-fallback'
+import {
+  chatFallbackNotice,
+  firstModelSelection,
+  leftWithFirstModel,
+  returnsToFirstModel,
+} from '../chat-fallback'
 import {
   chatListCarried,
   chatPlanEnabled,
@@ -2096,7 +2101,9 @@ function edit(message: ChatMessage) {
 // The model chosen for a message is kept for the next ones. Once the conversation has left that
 // model for its fallback, only a new choice goes back.
 watch(() => detail.value && { id: detail.value.id, at: chatFallback.value?.at }, (current, previous) => {
-  if (!current?.at || current.id !== previous?.id || current.at === previous.at || !returning.value)
+  if (!chatFallback.value || !current?.at || current.id !== previous?.id || current.at === previous.at)
+    return
+  if (!leftWithFirstModel(chatFallback.value, { provider: chosenProvider.value, model: model.value }))
     return
   const unchanged = !!editing.value && editContents() === originalEdit
   switchedCodingAgent('')

@@ -181,11 +181,15 @@ pub(crate) async fn start(s: &Service, id: &str, cause: Cause) -> Result<Outcome
         return Ok(Outcome::Unchanged);
     };
     let provider = target(&selected.to)?;
-    if let Some(second) = self::unavailable(s, &selected.to).await? {
+    // A move happens once: only to a model that can take the turn as soon as a slot frees.
+    if let Some(second) = s
+        .accounts
+        .not_ready(s, provider, &selected.to.model)
+        .await?
+    {
         return Ok(Outcome::Unavailable(format!(
-            "{SECOND_REASON}{}, is not available either: {}.",
+            "{SECOND_REASON}{}, is not available either: {second}.",
             provider.label(),
-            second.explanation(),
         )));
     }
     let source = target(&selected.from)?;
@@ -287,6 +291,7 @@ pub(super) fn carry_queue(db: &Db<'_>, chat: &str, turn: &str, from: &ChatFallba
         if !waits || message.id == turn || !same {
             continue;
         }
+        let before = message.clone();
         if message.model.is_empty() || message.model == from.model {
             message.provider.clear();
             message.model.clear();
@@ -297,6 +302,7 @@ pub(super) fn carry_queue(db: &Db<'_>, chat: &str, turn: &str, from: &ChatFallba
             message.provider = source.as_str().into();
         }
         db.save_message(&message)?;
+        crate::conversation_writers::keep_attestation(db, &before, &message)?;
     }
     Ok(())
 }

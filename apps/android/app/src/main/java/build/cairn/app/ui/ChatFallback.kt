@@ -42,9 +42,9 @@ internal fun chatFallbackNotice(
         reason =
             when (fallback.reason) {
                 "usage" -> "$first a atteint sa limite d’utilisation."
-                "account" -> "Aucun compte $label n’est connecté et actif."
+                "account" -> "Aucun compte $label n’était connecté et actif."
                 else ->
-                    "Aucun compte $label ne propose ${if (fallback.model.isBlank()) "son modèle" else modelName(fallback.model)}."
+                    "Aucun compte $label ne proposait ${if (fallback.model.isBlank()) "son modèle" else modelName(fallback.model)}."
             },
         first = first,
     )
@@ -60,21 +60,35 @@ internal fun returnsToFirstModel(
         (chosen.model == fallback.model ||
             (fallback.provider != current.provider && chosen.model.isBlank()))
 
+/**
+ * Whether choices made before the move were for the model the conversation left: they go with it,
+ * as for a queued message. A choice of another model or coding agent stays.
+ */
+internal fun leftWithFirstModel(fallback: ChatFallback, chosen: ChosenModel): Boolean =
+    chosen.provider == fallback.provider &&
+        (chosen.model.isBlank() || chosen.model == fallback.model)
+
 /** The speed that sends the next message as the first model ran; empty would inherit another. */
 internal fun firstModelSpeed(fallback: ChatFallback): String =
     if (fallback.provider == "codex") fallback.speed.ifBlank { STANDARD_SPEED } else ""
 
+private val secondReason = Regex("The fallback, (.+), is not available either: (.+)\\.$")
+
+/** The server's wait [reason] with its fallback's part in French. */
+internal fun translatedFallback(reason: String): String {
+    val second = fallbackUnavailable(reason) ?: return reason
+    return secondReason.replace(reason.trim(), Regex.escapeReplacement(second))
+}
+
 /** Why the agent's fallback did not take over either, from the server's wait [reason]. */
 internal fun fallbackUnavailable(reason: String?): String? {
-    val (name, cause) =
-        Regex("The fallback, (.+), is not available either: (.+)\\.$")
-            .find(reason.orEmpty().trim())
-            ?.destructured ?: return null
+    val (name, cause) = secondReason.find(reason.orEmpty().trim())?.destructured ?: return null
     val why =
         when (cause) {
             "usage limit reached" -> "limite d’utilisation atteinte"
             "no account signed in and active" -> "aucun compte connecté et actif"
             "no account offers this model" -> "aucun compte ne propose ce modèle"
+            "no account ready yet" -> "aucun compte n’est encore prêt"
             else -> cause
         }
     return "Le modèle de secours, $name, n’est pas disponible non plus : $why."

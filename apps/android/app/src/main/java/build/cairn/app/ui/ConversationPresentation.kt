@@ -136,7 +136,7 @@ internal fun chatWaitNotice(
         return ChatWaitNotice("Machine indisponible. $next")
     }
     val reason = execution.accountWaitReason?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-    val provider = execution.accountRequired ?: return ChatWaitNotice(reason)
+    val provider = execution.accountRequired ?: return ChatWaitNotice(translatedFallback(reason))
     return ChatWaitNotice(
         listOfNotNull(
                 "Connectez ou réactivez un compte ${providerLabel(provider)} dans Connexions.",

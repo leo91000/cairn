@@ -11,6 +11,7 @@ import {
   chosenFallback,
   draftOf,
   errorSection,
+  fallbackCandidates,
   fallbackProblem,
   grantableConnection,
   grantablePackages,
@@ -917,6 +918,12 @@ it('edits the Codex speed with the model and preserves it when rebasing', () => 
   const rebased = rebaseDraft(saved, mine, theirs)
   expect(rebased).toMatchObject({ speed: 'priority', reasoning: 'low' })
   expect(errorSection('Speed applies only to Codex agents. Remove it or choose Codex.')).toBe('model')
+})
+
+it('proposes a fallback the agent can run', () => {
+  const agent = newAgentDraft()
+  expect(fallbackCandidates(agent)).toEqual(['claude', 'antigravity'])
+  expect(fallbackCandidates({ ...agent, provider: 'claude', access: { ...agent.access, sandbox: 'read-only' } })).toEqual(['codex'])
 })
 
 it('saves, removes and merges the fallback model', () => {

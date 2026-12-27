@@ -1,10 +1,13 @@
 <script setup lang="ts">
-import type { Provider } from '../../../../packages/contracts/accounts'
 import type { Agent } from '../../../../packages/contracts/generated/typescript/Agent'
 import type { AgentDraft } from '../agent-access'
 import { computed, onMounted, ref } from 'vue'
-import { providers } from '../../../../packages/contracts/accounts'
-import { chosenFallback, fallbackOf, fallbackProblem } from '../agent-access'
+import {
+  chosenFallback,
+  fallbackCandidates,
+  fallbackOf,
+  fallbackProblem,
+} from '../agent-access'
 import { modelCatalogs } from '../models'
 import AssistantPicker from './AssistantPicker.vue'
 import UiHelp from './UiHelp.vue'
@@ -21,7 +24,7 @@ const props = defineProps<{
 }>()
 const draft = defineModel<AgentDraft>({ required: true })
 const TITLE = 'Fallback model'
-const help = 'Used when no account can run the first model: its usage limit is reached, or its accounts are signed out or paused. A task switches before it starts, or partway through when its usage runs out.\n\nThe conversation then stays on this model until you choose to go back. New conversations start on the first model.'
+const help = 'Used when no account can run the first model: its usage limit is reached, its accounts are signed out or paused, or none of them offers it. A task switches before it starts, or partway through when its usage runs out.\n\nThe conversation then stays on this model until you choose to go back. New conversations start on the first model.'
 
 const fallback = computed(() => fallbackOf(draft.value))
 const problem = computed(() => props.reported ? '' : fallbackProblem(draft.value))
@@ -39,9 +42,7 @@ function set(choice: Partial<Choice> | null) {
   })
 }
 
-/** A second coding agent helps most: its accounts do not share the first one's limits. */
-const candidates = computed(() => (Object.keys(providers) as Provider[])
-  .filter(provider => provider !== draft.value.provider && !providers[provider].requiresModel))
+const candidates = computed(() => fallbackCandidates(draft.value))
 
 function checkCandidates() {
   return Promise.all(candidates.value

@@ -22,8 +22,8 @@ export function chatFallbackNotice(fallback: ChatFallback, current: ChosenModel,
   const first = same ? modelName(fallback.model) : label
   const reasons = {
     usage: `${first} reached its usage limit.`,
-    account: `No ${label} account is signed in and active.`,
-    model: `No ${label} account offers ${fallback.model ? modelName(fallback.model) : 'its model'}.`,
+    account: `No ${label} account was signed in and active.`,
+    model: `No ${label} account offered ${fallback.model ? modelName(fallback.model) : 'its model'}.`,
   }
   return {
     title: `Continuing on ${same ? modelName(current.model) : providers[current.provider].label}`,
@@ -39,6 +39,14 @@ export function returnsToFirstModel(fallback: ChatFallback, current: ChosenModel
   return fallback.provider === current.provider
     ? chosen.model === fallback.model
     : !chosen.model || chosen.model === fallback.model
+}
+
+/**
+ * Whether choices made before the move were for the model the conversation left: they go with it,
+ * as for a queued message. A choice of another model or coding agent stays.
+ */
+export function leftWithFirstModel(fallback: ChatFallback, chosen: ChosenModel) {
+  return chosen.provider === fallback.provider && (!chosen.model || chosen.model === fallback.model)
 }
 
 /** The choices that send the next message to the first model, as it ran. */
