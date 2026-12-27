@@ -161,13 +161,16 @@ fn touch(chat: &mut Conversation) {
 
 /// Same text, agent settings and attachments.
 fn same_content(a: &Message, b: &Message) -> bool {
-    a.text == b.text
+    same_request(a, b)
         && a.provider == b.provider
         && a.model == b.model
         && a.reasoning == b.reasoning
-        && a.plan == b.plan
         && a.speed == b.speed
-        && a.attachments == b.attachments
+}
+
+/// Same text and attachments, whatever the model.
+fn same_request(a: &Message, b: &Message) -> bool {
+    a.text == b.text && a.plan == b.plan && a.attachments == b.attachments
 }
 
 // Other domains still accept a JSON projection; current conversation decisions
@@ -1119,11 +1122,10 @@ pub(crate) fn send_with_delivery(
         let same_answer = answer
             .as_ref()
             .is_none_or(|(question, _)| existing.question_id.as_deref() == Some(&question.id));
+        // A move to the fallback rewrote the choices of waiting messages: the rest still tells
+        // a retry, whatever its client knew of the move.
         let same_message = same_content(existing, &values)
-            || db
-                .run(chat_id)?
-                .and_then(|run| fallback::carried_message(&run, &values))
-                .is_some_and(|carried| same_content(existing, &carried));
+            || same_request(existing, &values) && fallback::moved(db, chat_id)?;
         if !same_message || !same_answer {
             return Err(Error::conflict(
                 "This message identifier has already been used.",

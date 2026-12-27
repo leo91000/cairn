@@ -25,7 +25,8 @@ a person who chose the first model during the turn would be overruled.
 The conversation then stays on the fallback, and shows why with a button to go back.
 Returning on its own at the next reset would change the model between two messages without a
 word, and start a new session each time. New conversations start on the first model. Messages
-queued for the first model follow, or the next one would leave the fallback by itself.
+queued for the first model follow, or the next one would leave the fallback by itself. A move
+someone stops before it ends does not count.
 
 The fallback has the access of its agent, and both models are saved with it. Two models of one
 coding agent must be named: a default can change and become the other one. The choice lives
@@ -43,12 +44,14 @@ This cannot guarantee that nothing is done twice.
 
 A plan turn only moves to a coding agent that can plan.
 
-These turns still wait, and the next message uses the fallback if it is needed:
+These turns do not move. They wait for the first model, or end with the error they would have
+without a fallback, and the next message uses the fallback if it is needed:
 
 - an Antigravity turn that already started, when running it again could repeat its effects;
 - a turn resumed from a scheduled wait whose launch is claimed;
 - a turn that fails in an environment kept alive while another account of the first model
-  can take it.
+  can take it;
+- a turn whose authorized nodes cannot run the fallback, such as Antigravity on Windows.
 
 When no account of the fallback is ready either, the turn waits for the first model and gives
 both reasons. Without a saved session, or in an environment kept alive, it ends instead with

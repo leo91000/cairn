@@ -453,7 +453,7 @@ async fn advance(
                 return Ok(());
             };
             let (chat, run) = pending_turn(db, &id, &current.turn_id)?;
-            let fallback = super::fallback::automatic(&pending)
+            let mut fallback = super::fallback::automatic(&pending)
                 .then(|| super::fallback::applied(&run))
                 .flatten();
             // The provider ended this turn before the switch was accepted, and its
@@ -468,6 +468,9 @@ async fn advance(
                 || RunCheckpoint::wait_launch_claimed_in(db, &run)?
                 || RunCheckpoint::native_replay_refused_in(db, &id)?
             {
+                if fallback.is_some() {
+                    super::fallback::undo(db, &id)?;
+                }
                 return settle_in(db, current);
             }
             let target = Provider::parse(&pending.provider)?;
@@ -538,8 +541,9 @@ async fn advance(
                 None,
             )?;
             crate::conversation_writers::record_relaunch(db, run_id, text(&chat, "id"))?;
-            if let Some(applied) = &fallback {
-                super::fallback::carry_queue(db, &id, &current.turn_id, &applied.from)?;
+            if let Some(applied) = &mut fallback {
+                applied.relaunched(text(&snapshot["snapshot"]["agent"], "model"));
+                super::fallback::carry_queue(db, &id, applied)?;
             }
             db.change_run(
                 run_id,
@@ -549,11 +553,7 @@ async fn advance(
                     account_id: Some(None),
                     account_name: Some(None),
                     retry: Some(None),
-                    boundary: fallback.map(|mut applied| {
-                        applied.active = true;
-                        applied.to.model = text(&snapshot["snapshot"]["agent"], "model").to_owned();
-                        json!({ super::fallback::BOUNDARY: applied })
-                    }),
+                    boundary: fallback.map(|applied| json!({ super::fallback::BOUNDARY: applied })),
                     ..Default::default()
                 },
             )?;
@@ -578,7 +578,8 @@ pub(crate) fn cancel_in(db: &Db<'_>, chat_id: &str) -> Result<()> {
     match db.engine_switch(chat_id)? {
         // Its turn did not move: once resumed, it can still continue on the fallback.
         Some(state) if state.pending && super::fallback::automatic(&state) => {
-            db.forget_engine_switch(&state)
+            db.forget_engine_switch(&state)?;
+            super::fallback::undo(db, chat_id)
         }
         Some(state) => settle_in(db, state),
         None => Ok(()),

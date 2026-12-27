@@ -1060,7 +1060,7 @@ internal fun ChatPage(
     LaunchedEffect(movedAt) {
         val fallback = chat?.fallback ?: return@LaunchedEffect
         val chosen = ChosenModel(chosenProvider, composer.model)
-        composer.followFallback(fallback.at, leftWithFirstModel(fallback, chosen))
+        composer.followFallback(fallback, chosen)
     }
     /** The next message goes back to the model the conversation left; writing it comes next. */
     fun returnToFirstModel(first: ChatFallback) {

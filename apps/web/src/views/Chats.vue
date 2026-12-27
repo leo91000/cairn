@@ -1287,8 +1287,17 @@ let compositionGeneration = 0
 onBeforeUnmount(() => {
   compositionGeneration++
 })
+// Leaves the model of a message to its conversation.
+const noChoices = {
+  provider: '',
+  model: '',
+  reasoning: '',
+  speed: '',
+} as const
 let submission: {
   key: string
+  // Its key once the conversation has left its model for the fallback.
+  movedKey: string
   message: ChatMessageInput & { provider: Provider | '' }
 } | undefined
 
@@ -1487,13 +1496,15 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
     }
     // Retain the id after a network failure only for the same target and content. The mode is
     // no part of it: the first try may have started the turn that a second one joins.
-    const submissionKey = JSON.stringify({
+    const keyOf = (choices = {}) => JSON.stringify({
       chatId: chat.id,
       editing: editingMessage,
       ...content,
+      ...choices,
       mode: '',
       provider: '',
     })
+    const submissionKey = keyOf()
     // Another coding agent makes another message. A first try left it to the server when the
     // agent was not read, as this one may: without a choice, it is the same message.
     const firstProvider = submission?.message.provider
@@ -1501,6 +1512,7 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
     if (submission?.key !== submissionKey || !repeats) {
       submission = {
         key: submissionKey,
+        movedKey: keyOf(noChoices),
         message: { id: crypto.randomUUID(), ...content },
       }
     }
@@ -2103,6 +2115,9 @@ function edit(message: ChatMessage) {
 watch(() => detail.value && { id: detail.value.id, at: chatFallback.value?.at }, (current, previous) => {
   if (!chatFallback.value || !current?.at || current.id !== previous?.id || current.at === previous.at)
     return
+  // A send whose response was lost follows too: tried again, it stays the same message.
+  if (submission && leftWithFirstModel(chatFallback.value, { provider: submission.message.provider || chatFallback.value.provider, model: submission.message.model }))
+    submission = { key: submission.movedKey, movedKey: submission.movedKey, message: { ...submission.message, ...noChoices } }
   if (!leftWithFirstModel(chatFallback.value, { provider: chosenProvider.value, model: model.value }))
     return
   const unchanged = !!editing.value && editContents() === originalEdit

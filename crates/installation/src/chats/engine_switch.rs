@@ -102,6 +102,17 @@ impl Db<'_> {
         Ok(())
     }
 
+    /// Whether a request named like `prefix` moved this conversation lately.
+    pub(super) fn engine_switched_by(&self, chat: &str, prefix: &str) -> Result<bool> {
+        Ok(self
+            .0
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM conversation_engine_switches
+                 WHERE chat_id=?1 AND substr(request_id,1,length(?2))=?2 AND pending=0)",
+            )?
+            .query_row(params![chat, prefix], |row| row.get(0))?)
+    }
+
     /// Removes a request together with its receipt, as if nobody had made it.
     pub(super) fn forget_engine_switch(&self, value: &EngineSwitch) -> Result<()> {
         self.0

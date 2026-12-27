@@ -3,7 +3,7 @@
 //! The switch itself is the one a person can ask for when a quota blocks a turn: it is
 //! accepted durably, fences the previous execution and relaunches the same turn.
 use super::{
-    Message, coding_agent::RECEIPT_TTL_MS, engine_switch::EngineSwitch, is_compaction, planning,
+    coding_agent::RECEIPT_TTL_MS, engine_switch::EngineSwitch, is_compaction, planning,
     turns::set_speed,
 };
 use crate::{
@@ -36,6 +36,18 @@ pub(super) struct Applied {
     pub(super) to: AgentFallback,
     /// Whether the turn was relaunched on the fallback.
     pub(super) active: bool,
+    /// The earlier switch the conversation still runs on, until this one relaunches the turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous: Option<Box<Applied>>,
+}
+
+impl Applied {
+    /// The turn runs on the fallback from now on, with `model` once its defaults are resolved.
+    pub(super) fn relaunched(&mut self, model: &str) {
+        self.active = true;
+        self.to.model = model.to_owned();
+        self.previous = None;
+    }
 }
 
 /// Why a turn may continue elsewhere.
@@ -65,6 +77,11 @@ struct Candidate {
 
 pub(super) fn automatic(switch: &EngineSwitch) -> bool {
     switch.request_id.starts_with(REQUEST)
+}
+
+/// Whether an automatic switch may have changed the choices of this conversation's messages.
+pub(super) fn moved(db: &Db<'_>, chat: &str) -> Result<bool> {
+    db.engine_switched_by(chat, REQUEST)
 }
 
 /// The agent as it runs on `choice`, with the same access.
@@ -106,7 +123,7 @@ pub(crate) async fn configured(s: &Service, chat: &str) -> Result<bool> {
 
 /// The turn and the models it would leave and join, when nothing forbids running its
 /// message again on another one.
-fn candidate(db: &Db<'_>, id: &str, cause: Cause) -> Result<Option<Candidate>> {
+fn candidate(db: &Db<'_>, id: &str, cause: Cause, configured: bool) -> Result<Option<Candidate>> {
     let Some(to) = configured_in(db, id)? else {
         return Ok(None);
     };
@@ -164,6 +181,7 @@ fn candidate(db: &Db<'_>, id: &str, cause: Cause) -> Result<Option<Candidate>> {
     let live = db.agent_snapshot(text(agent, "id"))?;
     if target.adapter().validate_agent(&replacement).is_err()
         || !live.is_some_and(|live| crate::service::covers(&live, &replacement))
+        || crate::nodes::placement::strands(db, &run, &replacement, configured)?
     {
         return Ok(None);
     }
@@ -174,7 +192,12 @@ fn candidate(db: &Db<'_>, id: &str, cause: Cause) -> Result<Option<Candidate>> {
 /// Full slots, unknown usage and momentary refusals never move it.
 pub(crate) async fn start(s: &Service, id: &str, cause: Cause) -> Result<Outcome> {
     let key = id.to_owned();
-    let Some(selected) = s.store.read(move |db| candidate(db, &key, cause)).await? else {
+    let configured = !s.config.runner_url.is_empty();
+    let Some(selected) = s
+        .store
+        .read(move |db| candidate(db, &key, cause, configured))
+        .await?
+    else {
         return Ok(Outcome::Unchanged);
     };
     let Some(unavailable) = unavailable(s, &selected.from).await? else {
@@ -193,7 +216,7 @@ pub(crate) async fn start(s: &Service, id: &str, cause: Cause) -> Result<Outcome
         )));
     }
     let source = target(&selected.from)?;
-    let applied = Applied {
+    let mut applied = Applied {
         from: ChatFallback {
             provider: source.into(),
             model: selected.from.model.clone(),
@@ -208,6 +231,7 @@ pub(crate) async fn start(s: &Service, id: &str, cause: Cause) -> Result<Outcome
         },
         to: selected.to.clone(),
         active: false,
+        previous: None,
     };
     let message = format!(
         "{}: {}. Switching to the agent's fallback, {}.",
@@ -221,7 +245,7 @@ pub(crate) async fn start(s: &Service, id: &str, cause: Cause) -> Result<Outcome
     let started = s
         .store
         .transaction(move |db| {
-            if candidate(db, &chat_id, cause)?.as_ref() != Some(&selected) {
+            if candidate(db, &chat_id, cause, configured)?.as_ref() != Some(&selected) {
                 return Ok(false);
             }
             db.save_engine_switch(&EngineSwitch {
@@ -236,6 +260,7 @@ pub(crate) async fn start(s: &Service, id: &str, cause: Cause) -> Result<Outcome
                 receipt_expires_at: now() + RECEIPT_TTL_MS,
                 current_expires_at: None,
             })?;
+            applied.previous = db.run(&chat_id)?.as_ref().and_then(current).map(Box::new);
             db.change_run(
                 &chat_id,
                 crate::runs::RunChanges {
@@ -278,48 +303,61 @@ pub(super) fn applied(run: &Value) -> Option<Applied> {
     serde_json::from_value(run[BOUNDARY].clone()).ok()
 }
 
-/// Messages written before the switch name the model they were written for. One written for
-/// the model that stopped follows the conversation; any other choice stays. Returns whether
-/// the message had to change.
-fn follow(message: &mut Message, from: &ChatFallback) -> bool {
-    let source = Provider::from(from.provider);
-    if !message.provider.is_empty() && message.provider != source.as_str() {
-        return false;
-    }
-    if message.model.is_empty() || message.model == from.model {
-        message.provider.clear();
-        message.model.clear();
-        message.reasoning.clear();
-        message.speed.clear();
-    } else {
-        // Its model belongs to the coding agent the conversation leaves.
-        message.provider = source.as_str().into();
-    }
-    true
+/// Forgets a switch that ended before it relaunched its turn: the conversation runs where it
+/// did, and still says so when an earlier switch brought it there.
+pub(super) fn undo(db: &Db<'_>, chat: &str) -> Result<()> {
+    let Some(applied) = db
+        .run(chat)?
+        .as_ref()
+        .and_then(applied)
+        .filter(|applied| !applied.active)
+    else {
+        return Ok(());
+    };
+    db.change_run(
+        chat,
+        crate::runs::RunChanges {
+            boundary: Some(json!({ BOUNDARY: applied.previous })),
+            ..Default::default()
+        },
+    )?;
+    Ok(())
 }
 
-pub(super) fn carry_queue(db: &Db<'_>, chat: &str, turn: &str, from: &ChatFallback) -> Result<()> {
+/// Messages waiting at the switch name the model they were written for. One written for the
+/// model that stopped follows the conversation, as does the turn's own, which can still come
+/// back to its author. Any other choice stays.
+pub(super) fn carry_queue(db: &Db<'_>, chat: &str, applied: &Applied) -> Result<()> {
+    let source = Provider::from(applied.from.provider);
     for mut message in db.conversation_messages(chat)? {
         let waits = matches!(
             message.status,
             MessageStatus::Queued | MessageStatus::Sending
         );
-        let before = message.clone();
-        if !waits || message.id == turn || !follow(&mut message, from) {
+        let same = message.provider.is_empty() || message.provider == source.as_str();
+        if !waits || !same {
             continue;
+        }
+        let before = message.clone();
+        if message.model.is_empty() {
+            // It named no model: it runs on the conversation's.
+            message.provider.clear();
+            message.reasoning.clear();
+            message.speed.clear();
+        } else if message.model == applied.from.model {
+            // Named, or a message ahead of it that keeps another model would lend it its own.
+            message.provider = target(&applied.to)?.as_str().into();
+            message.model.clone_from(&applied.to.model);
+            message.reasoning.clone_from(&applied.to.reasoning);
+            message.speed.clone_from(&applied.to.speed);
+        } else {
+            // Its model belongs to the coding agent the conversation leaves.
+            message.provider = source.as_str().into();
         }
         db.save_message(&message)?;
         crate::conversation_writers::keep_attestation(db, &before, &message)?;
     }
     Ok(())
-}
-
-/// `message` as [`carry_queue`] stored it, for a client that sends it again after the move.
-pub(super) fn carried_message(run: &Value, message: &Message) -> Option<Message> {
-    let applied = applied(run).filter(|applied| applied.active)?;
-    let mut message = message.clone();
-    follow(&mut message, &applied.from);
-    Some(message)
 }
 
 /// Whether `agent` still runs on the fallback `applied` moved the conversation to.
@@ -337,9 +375,12 @@ pub(super) fn carried(run: &Value, next: &Value) -> Value {
         .unwrap_or(Value::Null)
 }
 
+/// The switch that brought the conversation where it runs.
+fn current(run: &Value) -> Option<Applied> {
+    applied(run).filter(|applied| applied.active && stays(applied, &run["snapshot"]["agent"]))
+}
+
 /// The model to go back to, while the conversation runs on its agent's fallback.
 pub(super) fn view(run: &Value) -> Option<ChatFallback> {
-    applied(run)
-        .filter(|applied| applied.active && stays(applied, &run["snapshot"]["agent"]))
-        .map(|applied| applied.from)
+    current(run).map(|applied| applied.from)
 }

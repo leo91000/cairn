@@ -1,7 +1,10 @@
 //! A turn continues on its agent's fallback model when no account can run its own.
 use super::*;
 use crate::common::agent_fixture::AgentFixture;
-use cairn_installation::config::{MAIN_AGENT_ID, now};
+use cairn_installation::{
+    config::{MAIN_AGENT_ID, now},
+    nodes::LOCAL_NODE_ID,
+};
 
 /// An account whose confirmed usage leaves `used` percent spent.
 async fn account(app: &App, provider: Provider, changes: Value) -> Value {
@@ -374,7 +377,8 @@ async fn a_turn_never_moves_to_an_account_nobody_can_tell_about() {
 
 #[tokio::test]
 async fn waiting_messages_written_for_the_first_model_follow_the_conversation() {
-    let app = with_fallback(json!({ "provider": "claude", "model": "opus" })).await;
+    let app =
+        with_fallback(json!({ "provider": "claude", "model": "opus", "reasoning": "high" })).await;
     account(&app, Provider::Codex, exhausted()).await;
     account(&app, Provider::Claude, json!({})).await;
     let chat = app.create_chat().await;
@@ -383,8 +387,8 @@ async fn waiting_messages_written_for_the_first_model_follow_the_conversation() 
     for message in [
         json!({ "text": "First" }),
         json!({ "text": "Same coding agent", "provider": "codex" }),
-        json!({ "text": "Same model", "provider": "codex", "model": "gpt-6-sol", "reasoning": "low", "speed": "fast" }),
         json!({ "text": "Another model", "model": "gpt-6-luna" }),
+        json!({ "text": "Same model", "provider": "codex", "model": "gpt-6-sol", "reasoning": "low", "speed": "fast" }),
         json!({ "text": "Another coding agent", "provider": "antigravity" }),
     ] {
         let mut input = json!({ "id": id(), "mode": "queue" });
@@ -413,8 +417,9 @@ async fn waiting_messages_written_for_the_first_model_follow_the_conversation() 
         choices,
         [
             ["", "", "", ""],
-            ["", "", "", ""],
             ["codex", "gpt-6-luna", "", ""],
+            // Named: the message ahead of it keeps another model, which it would take over.
+            ["claude", "opus", "high", ""],
             ["antigravity", "", "", ""],
         ],
         "{detail}"
@@ -428,7 +433,7 @@ async fn waiting_messages_written_for_the_first_model_follow_the_conversation() 
         assert_eq!(status, StatusCode::OK, "{input} {body}");
     }
     let mut other = sent[2].clone();
-    other["model"] = "gpt-6-luna".into();
+    other["text"] = "Another request".into();
     let (status, body) = app
         .request("POST", &format!("{path}/messages"), other)
         .await;
@@ -600,6 +605,108 @@ async fn a_move_someone_stops_can_start_again_once_the_turn_resumes() {
         "{detail}"
     );
     switched(&app, &run_id, Provider::Claude).await;
+}
+
+#[tokio::test]
+async fn a_message_returned_after_the_move_comes_back_for_the_fallback() {
+    let app = with_fallback(json!({ "provider": "claude", "model": "opus" })).await;
+    account(&app, Provider::Codex, exhausted()).await;
+    account(&app, Provider::Claude, json!({})).await;
+    let (path, run_id, _) = send(&app, json!({ "provider": "codex" })).await;
+    switched(&app, &run_id, Provider::Claude).await;
+
+    let (status, body) = app
+        .request("POST", &format!("{path}/stop"), json!({}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    app.service.worker.tick(&app.service).await.unwrap();
+    common::eventually(
+        std::time::Duration::from_secs(5),
+        std::time::Duration::from_millis(20),
+        async || {
+            let run = app.service.store.run(&run_id).await.unwrap();
+            (run["status"] == "cancelled").then_some(())
+        },
+    )
+    .await;
+    app.tick().await;
+    let detail = app.get(&path).await.1;
+    assert!(detail["messages"][0]["returnedTo"].is_string(), "{detail}");
+    assert_eq!(detail["messages"][0]["provider"], "");
+    assert_eq!(detail["fallback"]["provider"], "codex");
+}
+
+#[tokio::test]
+async fn stopping_a_second_move_keeps_the_way_back_to_the_first_model() {
+    let app = with_fallback(json!({ "provider": "claude", "model": "opus" })).await;
+    account(&app, Provider::Codex, exhausted()).await;
+    account(&app, Provider::Claude, json!({})).await;
+    let (path, run_id, _) = send(&app, json!({})).await;
+    switched(&app, &run_id, Provider::Claude).await;
+
+    // The next turn chose another model of the fallback's coding agent, now out of usage.
+    let turn = id();
+    let mut run = app.service.store.run(&run_id).await.unwrap();
+    run["snapshot"]["agent"]["model"] = "sonnet".into();
+    run["chatExecution"]["messageId"] = turn.clone().into();
+    app.service
+        .store
+        .change_run_fixture(
+            &run_id,
+            json!({ "snapshot": run["snapshot"], "chatExecution": run["chatExecution"] }),
+        )
+        .await
+        .unwrap();
+    for mut saved in app.service.store.account_fixtures().await.unwrap() {
+        if saved["provider"] == "claude" {
+            saved["enabled"] = true.into();
+            saved["usage"] = json!({
+                "allowed": true,
+                "checkedAt": now(),
+                "attemptedAt": now(),
+                "windows": [
+                    { "id": "all", "usedPercent": 20, "models": [] },
+                    { "id": "sonnet", "usedPercent": 100, "models": ["sonnet"] },
+                ],
+                "resets": null,
+            });
+            app.service.store.save_account_fixture(saved).await.unwrap();
+        }
+    }
+    assert_eq!(app.get(&path).await.1["fallback"]["provider"], "codex");
+    app.service.worker.tick(&app.service).await.unwrap();
+    let detail = app.get(&path).await.1;
+    assert_eq!(detail["codingAgentSwitch"]["automatic"], true, "{detail}");
+
+    let (status, body) = app
+        .request("POST", &format!("{path}/stop"), json!({}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let detail = app.get(&path).await.1;
+    assert!(detail["codingAgentSwitch"].is_null(), "{detail}");
+    assert_eq!(detail["fallback"]["provider"], "codex", "{detail}");
+}
+
+#[tokio::test]
+async fn a_turn_never_moves_to_a_coding_agent_its_nodes_cannot_run() {
+    for (os, moves) in [("windows", false), ("linux", true)] {
+        let app = with_fallback(json!({ "provider": "antigravity" })).await;
+        app.service
+            .store
+            .put_node_fixture(json!({
+                "id": LOCAL_NODE_ID,
+                "local": true,
+                "accepting": true,
+                "capabilities": { "os": os, "backend": "firecracker" },
+            }))
+            .await
+            .unwrap();
+        account(&app, Provider::Codex, exhausted()).await;
+        account(&app, Provider::Antigravity, json!({})).await;
+
+        let (_, _, run) = send(&app, json!({})).await;
+        assert_eq!(run["cancelRequestedAt"].is_number(), moves, "{os}: {run}");
+    }
 }
 
 #[tokio::test]

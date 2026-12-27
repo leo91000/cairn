@@ -493,6 +493,26 @@ pub(crate) async fn destinations(s: &Service, runs: Vec<String>) -> Result<Vec<(
         .await
 }
 
+/// Whether `run` has an authorized node now, and would have none as `agent`. A node that is
+/// full or away still counts.
+pub(crate) fn strands(db: &Db<'_>, run: &Value, agent: &Value, configured: bool) -> Result<bool> {
+    let Some(live) = db.agent_snapshot(super::run_agent(run))? else {
+        return Ok(false);
+    };
+    let access = policy(&live);
+    let checkpoint = placement_checkpoint(db, run, &db.attempts()?)?;
+    let nodes = db.nodes_boundary()?;
+    let reachable = |run: &Value| {
+        let request = Request::new(run, &access, &checkpoint);
+        nodes
+            .iter()
+            .any(|node| request.allowed_destination(node, configured))
+    };
+    let mut moved = run.clone();
+    moved["snapshot"]["agent"] = agent.clone();
+    Ok(reachable(run) && !reachable(&moved))
+}
+
 /// The environment that `run` continues, without what no longer binds it.
 fn placement_checkpoint(db: &Db<'_>, run: &Value, attempts: &[Attempt]) -> Result<Value> {
     let mut checkpoint = if run["environmentExpired"] == true {

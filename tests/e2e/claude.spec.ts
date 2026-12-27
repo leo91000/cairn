@@ -296,6 +296,7 @@ test('an agent’s fallback takes over an exhausted model, and the conversation 
   await workspace.api('/api/accounts/refresh', 'POST')
   const agent = workspace.service.agent({ name: 'Two models', provider: 'claude' })
 
+  await useRelayForHttpMocks(page)
   await signIn(page, `/agents/${agent.id}`)
   await openAgentSection(page, 'Model')
   const section = page.getByRole('region', { name: 'Model', exact: true })
@@ -347,16 +348,28 @@ test('an agent’s fallback takes over an exhausted model, and the conversation 
   const composer = page.getByRole('textbox', { name: 'Message', exact: true })
   await expect(composer).toBeFocused()
   await composer.fill('Go on with the first model.')
+  // Its answer is lost: the message stays in the composer.
+  await page.route(`**/chats/${chat.id}/messages`, async (route) => {
+    await route.fetch()
+    await route.abort('failed')
+  }, { times: 1 })
   await page.getByRole('button', { name: 'Send', exact: true }).click()
-  await expect.poll(() => workspace.service.store.chatMessages(chat.id)
-    .find((message: { text: string }) => message.text === 'Go on with the first model.')
-    ?.provider, { timeout: 15000 }).toBe('claude')
+  const sent = () => workspace.service.store.chatMessages(chat.id)
+    .filter((message: { text: string }) => message.text === 'Go on with the first model.')
+  await expect.poll(() => sent().length, { timeout: 15000 }).toBe(1)
 
   // Claude Code still has no usage left: the conversation moves again, and the next message
   // stays there until someone chooses to go back once more.
   await expect.poll(provider, { timeout: 30000 }).toBe('codex')
   await expect(notice.getByRole('status')).toHaveText('Claude Code reached its usage limit.')
   await expect(notice.getByRole('button', { name: 'Return to Claude Code', exact: true })).toBeVisible()
+
+  // Sent again after the move, it is still the same message.
+  await expect(composer).toHaveValue('Go on with the first model.')
+  await page.getByRole('button', { name: 'Send', exact: true }).click()
+  await expect(composer).toHaveValue('')
+  expect(sent()).toHaveLength(1)
+  expect(await provider()).toBe('codex')
 
   // Removing the fallback is said to the server, which keeps one that is only left out.
   await page.goto(workspacePath(`/agents/${agent.id}`))
