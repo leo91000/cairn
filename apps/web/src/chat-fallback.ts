@@ -49,6 +49,23 @@ export function leftWithFirstModel(fallback: ChatFallback, chosen: ChosenModel) 
   return chosen.provider === fallback.provider && (!chosen.model || chosen.model === fallback.model)
 }
 
+/** The last move seen in the open conversation. */
+export interface SeenMove {
+  chat: string
+  at?: number
+}
+
+/**
+ * What is seen after `current`, and whether it is a new move. The notice of a move leaves while a
+ * queued message runs on another model, and comes back after it: that is still the same move.
+ */
+export function followMove(seen: SeenMove | null, current: SeenMove): { seen: SeenMove, moved: boolean } {
+  if (seen?.chat !== current.chat)
+    return { seen: current, moved: false }
+  const moved = !!current.at && current.at !== seen.at
+  return { seen: moved ? current : seen, moved }
+}
+
 /** The choices that send the next message to the first model, as it ran. */
 export function firstModelSelection(fallback: ChatFallback) {
   return {

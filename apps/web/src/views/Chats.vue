@@ -8,6 +8,7 @@ import type {
 import type { ChatGoalAction } from '../../../../packages/contracts/generated/typescript/ChatGoalAction'
 import type { ChatMessageInput } from '../../../../packages/contracts/generated/typescript/ChatMessageInput'
 import type { ResumeExecutionSelection } from '../../../../packages/contracts/generated/typescript/ResumeExecutionSelection'
+import type { SeenMove } from '../chat-fallback'
 import type { LiveWait } from '../chat-wait'
 import type { ConversationAction } from '../components/ConversationPanel.vue'
 import type { CachedHistory } from '../history-cache'
@@ -72,6 +73,7 @@ import {
 import {
   chatFallbackNotice,
   firstModelSelection,
+  followMove,
   leftWithFirstModel,
   returnsToFirstModel,
 } from '../chat-fallback'
@@ -2114,8 +2116,13 @@ function edit(message: ChatMessage) {
 
 // The model chosen for a message is kept for the next ones. Once the conversation has left that
 // model for its fallback, only a new choice goes back.
-watch(() => detail.value && { id: detail.value.id, at: chatFallback.value?.at }, (current, previous) => {
-  if (!chatFallback.value || !current?.at || current.id !== previous?.id || current.at === previous.at)
+let seenMove: SeenMove | null = null
+watch(() => detail.value && { chat: detail.value.id, at: chatFallback.value?.at }, (current) => {
+  if (!current)
+    return
+  const { seen, moved } = followMove(seenMove, current)
+  seenMove = seen
+  if (!moved || !chatFallback.value)
     return
   // A send whose response was lost follows too: tried again, it stays the same message.
   if (submission && leftWithFirstModel(chatFallback.value, { provider: submission.message.provider || chatFallback.value.provider, model: submission.message.model }))

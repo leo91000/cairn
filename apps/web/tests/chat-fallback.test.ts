@@ -1,9 +1,11 @@
 import type { ChatFallback } from '../../../packages/contracts/generated/typescript/ChatFallback'
 import type { CodingAgentModel } from '../../../packages/contracts/models'
+import type { SeenMove } from '../src/chat-fallback'
 import { describe, expect, it } from 'vitest'
 import {
   chatFallbackNotice,
   firstModelSelection,
+  followMove,
   leftWithFirstModel,
   returnsToFirstModel,
 } from '../src/chat-fallback'
@@ -64,6 +66,25 @@ describe('a conversation on its agent’s fallback', () => {
     expect(leftWithFirstModel(from(), { provider: 'codex', model: '' })).toBe(true)
     expect(leftWithFirstModel(from(), luna)).toBe(false)
     expect(leftWithFirstModel(from(), { provider: 'claude', model: '' })).toBe(false)
+  })
+
+  it('takes a move as new once, even when its notice leaves and comes back', () => {
+    let seen: SeenMove | null = null
+    const moves = [
+      ['one', 1],
+      ['one', 1],
+      ['one', undefined],
+      ['one', 1],
+      ['one', 2],
+      ['two', 1],
+      ['two', undefined],
+      ['two', 3],
+    ] as const
+    expect(moves.map(([chat, at]) => {
+      const next = followMove(seen, { chat, at })
+      seen = next.seen
+      return next.moved
+    })).toEqual([false, false, false, false, true, false, false, true])
   })
 
   it('knows when the next message already goes back', () => {

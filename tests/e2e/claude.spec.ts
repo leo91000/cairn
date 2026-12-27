@@ -371,6 +371,25 @@ test('an agent’s fallback takes over an exhausted model, and the conversation 
   expect(sent()).toHaveLength(1)
   expect(await provider()).toBe('codex')
 
+  // A queued message for another model hides the notice while it runs. The same move, shown
+  // again, keeps what was chosen since.
+  const chosen = notice.getByRole('status')
+  await notice.getByRole('button', { name: 'Return to Claude Code', exact: true }).click()
+  await expect(chosen).toHaveText('Your next message returns to Claude Code.')
+  const { codingAgentFallback } = workspace.service.store.run(chat.id)!
+  expect(codingAgentFallback).toBeTruthy()
+  const show = async (move: unknown, title: string) => {
+    workspace.service.store.updateRun(chat.id, { codingAgentFallback: move })
+    // The fixture writes from another process: a change of the server itself reaches the page.
+    const { revision } = await workspace.api(`/api/chats/${chat.id}`)
+    await workspace.api(`/api/chats/${chat.id}`, 'PUT', { title, revision })
+  }
+
+  await show(null, 'On another model')
+  await expect(notice).toHaveCount(0)
+  await show(codingAgentFallback, 'Back on the fallback')
+  await expect(chosen).toHaveText('Your next message returns to Claude Code.')
+
   // Removing the fallback is said to the server, which keeps one that is only left out.
   await page.goto(workspacePath(`/agents/${agent.id}`))
   await openAgentSection(page, 'Model')
