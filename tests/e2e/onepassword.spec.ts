@@ -72,7 +72,25 @@ test('1Password service accounts are plugin instances with private tokens, grant
   await page.goto(workspacePath(`/agents/${MAIN_AGENT_ID}`))
   await openAgentSection(page, 'Secrets & plugins')
   const accounts1Password = page.getByRole('region', { name: '1Password · service accounts' })
+  await expect(accounts1Password.getByText('Secrets already read cannot be recalled.')).toBeVisible()
   await expectHelp(accounts1Password, '1Password · service accounts', 'No access by default, including Main')
+
+  // The keyboard reads the end of an explanation longer than the window.
+  await page.setViewportSize({ width: 390, height: 420 })
+  const about = accounts1Password.getByRole('button', { name: 'About 1Password · service accounts', exact: true })
+  const explanation = about.locator('xpath=following-sibling::*')
+  await about.focus()
+  await page.keyboard.press('Enter')
+  await expect(explanation).toBeVisible()
+  expect(await explanation.evaluate(element => element.scrollHeight > element.clientHeight)).toBe(true)
+  await page.keyboard.press('Tab')
+  await expect(explanation).toBeFocused()
+  await page.keyboard.press('End')
+  await expect.poll(() => explanation.evaluate(element => element.scrollHeight - element.clientHeight - element.scrollTop)).toBeLessThan(2)
+  await page.keyboard.press('Tab')
+  await expect(explanation).toBeHidden()
+  await page.setViewportSize({ width: 1440, height: 844 })
+
   await expect(accounts1Password.getByText('Not granted', { exact: true })).toBeVisible()
   await accounts1Password.getByRole('switch', { name: 'Access to 1Password Production secrets' }).check()
   for (const width of [1440, 390, 320]) {

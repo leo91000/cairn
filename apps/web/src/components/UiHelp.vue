@@ -108,7 +108,9 @@ function leave() {
 
 function blur(event: FocusEvent) {
   // Only the keyboard moves focus to another control without a press, which `outside` handles.
-  if (event.relatedTarget)
+  // A long explanation takes the focus itself, to be scrolled.
+  const next = event.relatedTarget as Node | null
+  if (next && !bubble.value?.contains(next) && !trigger.value?.contains(next))
     hide()
 }
 
@@ -157,6 +159,7 @@ onBeforeUnmount(hide)
       class="pointer-events-auto fixed inset-auto m-0 overflow-y-auto overscroll-contain rounded-xl border border-line bg-raised px-3.5 py-2.5 text-left text-[13px] leading-relaxed font-normal wrap-anywhere whitespace-pre-line text-ink normal-case shadow-[0_9px_25px_#0003]"
       @pointerenter="enter"
       @pointerleave="leave"
+      @blur="blur"
     ><slot>{{ text }}</slot></span>
   </span>
 </template>

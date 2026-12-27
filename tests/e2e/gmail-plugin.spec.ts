@@ -125,6 +125,7 @@ test('Gmail connects two explicit mailboxes with OAuth and saves no browser toke
   await editor.getByText('Fine-tune').click()
   await expect(editor.getByRole('checkbox', { name: /Send messages/ })).toBeChecked()
   await expect(editor.getByRole('checkbox', { name: /Permanently delete mail.*High risk/ })).not.toBeChecked()
+  await expect(editor.getByText('Bypasses the trash. Grants full access to the mailbox.')).toBeVisible()
   await capture('step-permissions', editor)
   await editor.getByRole('button', { name: 'Continue' }).click()
 

@@ -498,6 +498,7 @@ test('searches connected agents and keeps model settings outside the filtered li
   await expect(speeds.getByRole('radio')).toHaveText(['Standard', 'Fast', 'Ultra Fast'])
   const ultra = speeds.getByRole('radio', { name: 'Ultra Fast' })
   await ultra.click()
+  await expect(menu.getByText('Not confirmed by every Codex account')).toBeVisible()
   await expectHelp(menu, 'Speed', 'Not every Codex account confirms it')
   await menu.getByRole('radio', { name: 'Slow' }).click()
   await expect(ultra).toBeDisabled()

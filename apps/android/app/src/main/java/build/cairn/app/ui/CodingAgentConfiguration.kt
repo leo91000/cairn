@@ -344,11 +344,9 @@ internal fun CodingAgentConfigurationEditor(
                             maxLines = 24,
                             enabled = !saving,
                         )
-                        Note(
-                            if (checking) "Vérification…"
-                            else if (validation != null) "Corrigez le document avant d’enregistrer."
-                            else "Document valide."
-                        )
+                        if (checking) Note("Vérification…")
+                        else if (validation != null)
+                            Note("Corrigez le document avant d’enregistrer.")
                     } else {
                         Field(
                             "Rechercher un réglage",

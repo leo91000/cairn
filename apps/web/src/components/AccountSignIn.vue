@@ -400,7 +400,7 @@ async function close() {
             <UiHelp corner about="API key" :text="keyHelp" />
           </div>
           <p class="text-xs text-muted">
-            Encrypted, for this provider only.
+            Encrypted, for this provider only. Your plan and balance with it still apply.
           </p>
         </template>
         <template v-else>

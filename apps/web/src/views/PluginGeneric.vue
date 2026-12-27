@@ -171,7 +171,7 @@ const stepHelp = computed(() => {
   const presets = item?.shared && reuse.value ? [] : item?.presets ?? []
   return [
     item?.description,
-    ...presets.filter(preset => preset.description).map(preset => `${preset.title}: ${preset.description}`),
+    ...presets.filter(preset => preset.description && preset.risk !== 'high').map(preset => `${preset.title}: ${preset.description}`),
   ].filter(Boolean).join('\n\n')
 })
 const credentialLabel = computed(() => {

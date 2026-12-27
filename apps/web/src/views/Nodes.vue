@@ -1010,7 +1010,7 @@ function revoke() {
           <legend>Native execution</legend>
           <div class="mb-3 flex items-start gap-1">
             <p class="mb-0!">
-              Only selected agents and people may run here.
+              Only selected agents and people may run here. Removing access stops the affected work.
             </p>
             <UiHelp class="-my-0.5" about="Native execution" text="Only selected native agents and trusted people may run here. Disabling native execution or removing a person stops affected work after its lease expires." />
           </div>
@@ -1151,10 +1151,7 @@ function revoke() {
       @close="retiring = null"
     >
       <div class="node-form">
-        <div class="flex items-start gap-1">
-          <p>{{ retiring.next.name }} is ready. Revoke its previous {{ backendNames[nodeBackend(retiring.previous)] }} runtime to finish the switch.</p>
-          <UiHelp about="Finishing the switch" :text="`${retiring.next.name} now runs with the ${backendNames[nodeBackend(retiring.next)]} runtime. Revoke ${retiring.previous.name}, its previous ${backendNames[nodeBackend(retiring.previous)]} runtime, to finish the switch: it loses access to the master, and agents lose their permission to use it.`" />
-        </div>
+        <p>{{ retiring.next.name }} now runs with the {{ backendNames[nodeBackend(retiring.next)] }} runtime. Revoke {{ retiring.previous.name }}, its previous {{ backendNames[nodeBackend(retiring.previous)] }} runtime, to finish the switch: it loses access to the master, and agents lose their permission to use it.</p>
         <p v-if="retiring.previous.agents?.some(agent => !agent.allNodes)">
           Agents allowed on the previous runtime: {{ retiring.previous.agents.filter(agent => !agent.allNodes).map(agent => agent.name).join(', ') }}. To run them on the new one, set them to {{ backendNames[nodeBackend(retiring.next)] }} on their page and allow it.
           <RouterLink to="/agents" class="text-accent hover:underline phone:-my-3.5 phone:py-3.5">

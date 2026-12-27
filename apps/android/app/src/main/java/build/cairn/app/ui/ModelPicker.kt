@@ -1831,7 +1831,11 @@ private fun SpeedControl(
         )
     else if (tier != null) {
         Text(
-            tier.description.ifBlank { "Vitesse ${tier.name}" },
+            listOfNotNull(
+                    tier.description.ifBlank { "Vitesse ${tier.name}" },
+                    "Non confirmée par tous vos comptes Codex".takeIf { tier.limited },
+                )
+                .joinToString(" · "),
             style = MaterialTheme.typography.bodySmall,
             color = colors.onSurfaceVariant,
         )

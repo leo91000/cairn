@@ -80,7 +80,6 @@ class HelpTipTest {
         }
         if (typing) compose.onNode(hasSetTextAction()).performTextInput("Atelier")
         open()
-        compose.onAllNodes(isRoot()).printToString(20).let {}
         compose.onNodeWithText(tip, substring = true).assertExists()
     }
 }

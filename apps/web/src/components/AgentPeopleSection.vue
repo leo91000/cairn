@@ -53,6 +53,7 @@ const reason = computed(() => props.error === 'Members could not be loaded.' ? '
     <div class="flex min-w-0 items-center gap-1 rounded-xl bg-soft px-4.5 py-2.5 text-xs leading-relaxed">
       <p class="font-semibold text-ink">
         Whoever can use it gets everything it can do.
+        <span class="block font-normal text-muted">Everyone here still sees every conversation and can stop work.</span>
       </p>
       <UiHelp about="Who can use it" :text="useHelp" />
     </div>

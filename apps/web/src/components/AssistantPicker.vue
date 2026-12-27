@@ -1047,7 +1047,9 @@ onBeforeUnmount(() => removeEventListener('resize', place))
                 Codex’s catalog doesn’t list {{ speedLabel(currentSpeed, knownTiers) }} for this model, so its turns will likely run at Standard; each turn says how it runs.
               </p>
               <p v-else-if="appliedTier" class="text-2xs text-muted">
-                {{ appliedTier.description || `${appliedTier.name} speed` }} · <a
+                {{ appliedTier.description || `${appliedTier.name} speed` }}<template v-if="appliedTier.limited">
+                  · Not confirmed by every Codex account
+                </template> · <a
                   :href="speedUsageUrl"
                   target="_blank"
                   rel="noopener noreferrer"

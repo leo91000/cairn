@@ -779,6 +779,9 @@ onBeforeUnmount(() => {
                   <p v-if="matchesDescriptionOnly(field)" class="mt-1.5 text-xs leading-relaxed text-muted">
                     {{ field.description }}
                   </p>
+                  <p v-else-if="field.path === '/enableTerminalSandbox'" class="mt-1.5 text-xs leading-relaxed text-muted">
+                    Not a network or workspace boundary.
+                  </p>
                   <span v-if="agentId" class="mt-2 inline-flex items-center gap-1.5 text-xs font-medium" :class="field.inherited ? 'text-muted' : 'text-accent'"><span v-if="!field.inherited" class="size-1.5 rounded-full bg-current" />{{ field.inherited ? 'Inherited' : 'Personalized for this agent' }}</span>
                 </div>
                 <div class="min-w-0 self-center">

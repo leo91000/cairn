@@ -153,7 +153,7 @@ onMounted(() => run('list'))
       </label>
       <div v-if="sessions.length" class="flex items-start gap-1">
         <p class="text-xs text-muted">
-          Access lasts five minutes. Sign in only in the private browser: machines can see the others.
+          Access lasts five minutes. Closing a controlled session ends it. Sign in only in the private browser: machines can see the others.
         </p>
         <UiHelp class="-my-1" about="Live sessions" text="Access lasts up to five minutes. Reopen from here to reconnect. Closing a controlled session ends it. Use the private browser for sign-in. Machines can see test browsers, web previews and emulators." />
       </div>

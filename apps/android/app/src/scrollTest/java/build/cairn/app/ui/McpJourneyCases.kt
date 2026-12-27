@@ -2094,15 +2094,6 @@ abstract class McpJourneyCases {
                 )
             waitForText("Commande · s’exécute dans la VM de l’agent")
             explain("Ajouter un MCP")
-            compose.waitForIdle()
-            compose.onAllNodes(isRoot()).fetchSemanticsNodes().forEach {}
-            println(
-                "DBGTXT " +
-                    compose
-                        .onAllNodesWithText("Collez l’URL", substring = true)
-                        .fetchSemanticsNodes()
-                        .map { it.config }
-            )
             waitForText(
                 "Les tests de commande s’exécutent dans le dossier personnel du gestionnaire d’installation.",
                 substring = true,

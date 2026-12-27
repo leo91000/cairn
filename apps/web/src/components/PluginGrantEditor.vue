@@ -120,6 +120,9 @@ function supplier(on: boolean) {
       />
       <UiHelp :about="`Access to ${instanceName}`" :text="modeHelp" />
     </div>
+    <p v-if="mode === 'full'" class="text-xs text-muted">
+      Everything it offers, now and in the future.
+    </p>
     <div v-if="mode === 'selected'" class="grid gap-3">
       <div v-if="stale.length" role="alert" class="grid gap-2 rounded-lg border border-warning p-3">
         <p class="text-sm text-warning">

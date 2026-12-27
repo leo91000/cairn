@@ -116,11 +116,16 @@ function groupHelp(entry: PluginEntry) {
       class="min-w-0 overflow-hidden rounded-xl border border-line bg-surface"
       :aria-label="entry.id === 'onepassword' ? '1Password · service accounts' : entry.manifest?.name"
     >
-      <header class="flex items-center gap-1 border-b border-line px-5 py-3 phone:px-4">
-        <h3 class="text-sm! font-semibold">
-          {{ entry.id === 'onepassword' ? '1Password · service accounts' : entry.manifest?.name }}
-        </h3>
-        <UiHelp :about="entry.id === 'onepassword' ? '1Password · service accounts' : entry.manifest?.name ?? entry.id" :text="groupHelp(entry)" />
+      <header class="border-b border-line px-5 py-3 phone:px-4">
+        <div class="flex items-center gap-1">
+          <h3 class="text-sm! font-semibold">
+            {{ entry.id === 'onepassword' ? '1Password · service accounts' : entry.manifest?.name }}
+          </h3>
+          <UiHelp :about="entry.id === 'onepassword' ? '1Password · service accounts' : entry.manifest?.name ?? entry.id" :text="groupHelp(entry)" />
+        </div>
+        <p v-if="entry.id === 'onepassword'" class="text-xs text-muted">
+          No access by default, including Main. Secrets already read cannot be recalled.
+        </p>
       </header>
       <ul v-if="rows.length" class="divide-y divide-line">
         <li v-for="connection in rows" :key="connection.id" class="flex min-w-0 flex-wrap items-center gap-3 px-5 py-3 phone:px-4">
