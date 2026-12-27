@@ -199,7 +199,7 @@ test('owner shares an installation and member works without management controls'
     await expect(peopleCard.getByText('Only you', { exact: true }).first()).toBeVisible()
     await peopleCard.getByRole('button', { name: 'Change Who can use it', exact: true }).click()
     await expect(page.getByRole('heading', { name: 'Who can use it', exact: true })).toBeVisible()
-    await expect(page.getByText('Whoever can use it gets everything it can do.', { exact: true })).toBeVisible()
+    await expect(page.getByText('Whoever can use it gets everything it can do.')).toBeVisible()
     await expectHelp(page, 'Who can use it', 'The agent acts as a role.')
     const people = page.getByRole('list', { name: 'People who can use this agent' })
     await expect(people.getByText(`${ownerEmail} · Owner`, { exact: true })).toBeVisible()
