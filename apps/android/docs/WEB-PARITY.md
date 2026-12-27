@@ -74,6 +74,19 @@ enforces [ADR-0102](../../../docs/adr/0102-bounded-agent-administration.md).
   again** for it, checks a pending change again when its discard fails, and offers to reload
   a configuration changed elsewhere as soon as a check finds it.
 
+## Trying a rule before enabling it (2026-12-26)
+
+- **Try it** on the web and **Essayer** on Android show what a rule would do with recent events, or
+  on its next dates, without running any action. Both are in the rule's editor, for the version last
+  checked, and on the page of a saved rule for its creator and the owner. Changing the rule clears
+  the answer. The dates of a schedule are in its own time zone.
+- Each event says in one line what would happen; opening it shows the words the rule would use and what
+  it received. Both apps say when events were left out, because the rule may not receive them or
+  because trying them all is too long or too large, and what is not foreseen.
+- `try_hook_rule` is the same for HTTP, public MCP and `cairn_installation`. An installation not
+  updated yet refuses it, and both apps then ask to update it.
+- `rule_tried` sends `is_schedule`, `event_count` and `acting_count` on both, without any content.
+
 ## A page for each project (2026-12-26)
 
 - The web opens a project on its own page, as Android does: its current conversations and the latest

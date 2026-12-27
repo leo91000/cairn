@@ -94,7 +94,7 @@ function conditionTitle(condition: RuleCondition) {
   return own ? sentence(conditionWords(condition)) : conditionWords(condition)
 }
 
-function toolName(tool: string) {
+export function toolName(tool: string) {
   return sentence(tool.replace(/[_-]+/g, ' ').trim())
 }
 
@@ -142,7 +142,7 @@ function actionStep(action: RuleAction, { agent, catalog }: Names): Omit<FlowSte
   }
 }
 
-function waitWords(seconds: number) {
+export function waitWords(seconds: number) {
   const [size, unit] = seconds % 86400 === 0 ? [86400, 'day'] : seconds % 3600 === 0 ? [3600, 'hour'] : seconds % 60 === 0 ? [60, 'minute'] : [1, 'second']
   const count = seconds / Number(size)
   return `${count} ${unit}${count === 1 ? '' : 's'}`

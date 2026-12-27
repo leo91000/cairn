@@ -120,6 +120,14 @@ impl Db<'_> {
             params![instance, plugin, from, to, repositories],
         )?;
         self.0.execute(
+            "UPDATE plugin_hook_samples SET revision=?4 WHERE instance_id=?1 AND revision=?3 AND
+             (?2='gmail' OR (
+                (external_id LIKE 'github:%' OR (name='workflow-run-completed' AND external_id LIKE 'run:%')) AND
+                lower(json_extract(payload,'$.repository')) IN (SELECT value FROM json_each(?5))
+             ))",
+            params![instance, plugin, from, to, repositories],
+        )?;
+        self.0.execute(
             "UPDATE hook_rule_admissions SET event=json_set(event,'$.revision',?4)
              WHERE instance_id=?1 AND json_extract(event,'$.revision')=?3 AND
              (?2='gmail' OR (
@@ -150,8 +158,8 @@ impl Db<'_> {
     }
 
     /// Whether an enabled rule listens to this hook of the instance. A busy service emits
-    /// far more than rules use; nothing is recorded for a hook nobody listens to, so it
-    /// never fills the queue or the receipt ledger.
+    /// far more than rules use; an event nobody listens to is only kept among the latest ones
+    /// to try rules on, so it never fills the queue or the receipt ledger.
     pub(crate) fn plugin_hook_listened(&self, instance: &str, name: &str) -> Result<bool> {
         Ok(self.0.query_row(
             "SELECT EXISTS(SELECT 1 FROM hook_rule_uses u JOIN hook_rules r ON r.id=u.rule_id \
@@ -270,6 +278,14 @@ pub(crate) async fn emit(s: &Service, context: &Context, args: &Value) -> Result
     {
         return Err(Error::bad("Invalid hook ID or payload."));
     }
+
+    s.plugins.samples.note(
+        &context.connection.id,
+        &context.connection.revision,
+        external,
+        name,
+        payload,
+    );
     // Most of a busy service's events have no listener: they skip the publication lock
     // and the write transaction entirely.
     let listened = {

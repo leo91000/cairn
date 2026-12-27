@@ -1503,14 +1503,35 @@ isolatedWorkspaceTest.describe('touch configuration actions', () => {
       return { x, y }
     }
 
+    // A flick lasts 150 to 280 ms: on a busy machine it ends before the next touch, which is then an
+    // ordinary tap. Its frames stay at its first 50 ms until the returned function is called.
+    async function holdFlick() {
+      const native = await scroller.evaluateHandle((element, end) => {
+        const requestFrame = window.requestAnimationFrame
+        let limit = 0
+        window.requestAnimationFrame = (callback) => {
+          if (!limit && element.scrollTop >= end)
+            limit = performance.now() + 50
+          return requestFrame.call(window, now => callback(limit ? Math.min(now, limit) : now))
+        }
+
+        return requestFrame
+      }, start + flick)
+      return () => native.evaluate((requestFrame) => {
+        window.requestAnimationFrame = requestFrame
+      })
+    }
+
     for (const name of ['Discard', 'Save configuration']) {
       await field.fill('1000000')
       const button = actions.getByRole('button', { name, exact: true })
       await expect(button).toBeEnabled()
+      const releaseFlick = await holdFlick()
       const { x, y } = await startFlick(button, 12)
       await input.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] })
       await input.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x, y: y - 10 }] })
       await input.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+      await releaseFlick()
       await expect(button).toBeEnabled()
       await expect(field).toHaveValue('1000000')
       await expect(actions).toContainText('Unsaved changes')

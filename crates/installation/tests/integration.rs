@@ -36,6 +36,7 @@ mod guest_projects;
 mod hook_rule_conversations;
 mod hook_rule_engine;
 mod hook_rule_templates;
+mod hook_rule_trial;
 mod hook_rules;
 mod http;
 mod idle_window_startup;

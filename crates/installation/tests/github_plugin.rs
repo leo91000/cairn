@@ -1100,3 +1100,165 @@ async fn repository_webhooks_and_the_personal_notifications_feed_keep_their_hook
     );
     assert!(resolve("person", "ada").await.is_err());
 }
+
+/// The events kept to try rules, as they are once their maintenance pass wrote them.
+async fn kept(f: &Fixture) -> Vec<String> {
+    cairn_installation::plugins::runtime::tidy_hooks(&f.s)
+        .await
+        .unwrap();
+    f.s.store
+        .read(|db| {
+            let mut statement =
+                db.0.prepare("SELECT external_id FROM plugin_hook_samples ORDER BY external_id")?;
+            let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn events_no_rule_listens_to_are_sampled_without_slowing_the_others() {
+    let f = fixture().await;
+    for repository in ["octo/app", "octo/other"] {
+        f.github.respond(
+            &format!("repos/{repository}"),
+            &json!({ "full_name": repository }),
+        );
+    }
+    f.github
+        .respond("repos/octo/app/actions/runs/8", &json!({ "id": 8 }));
+    f.github.respond("user/repos?per_page=100&sort=pushed&direction=desc&affiliation=owner,collaborator,organization_member", &json!([{"full_name":"octo/app"},{"full_name":"octo/other"}]));
+    let mut settings = json!({ "watchRepositories": ["octo/app", "octo/other"] });
+    let saved = common::save_plugin(
+        &f.s,
+        "github",
+        &json!({ "name": "Rules", "enabled": true, "token": "gho_watch", "settings": settings }),
+        None,
+    )
+    .await
+    .unwrap();
+    let connection: connections::Connection = serde_json::from_value(saved).unwrap();
+    common::listen(&f.s.store, &connection.id, "issue-commented").await;
+    let package = registry::active(&f.s, "github").await.unwrap();
+    let worker = std::path::PathBuf::from(env!("CARGO_BIN_EXE_cairn"));
+    let mut session =
+        f.s.plugins
+            .host
+            .start(&worker, &package.manifest, &package.source)
+            .await
+            .unwrap();
+    cairn_installation::plugins::runtime::begin(&f.s, &connection, &mut session)
+        .await
+        .unwrap();
+    let event = |id: &str, name: &str, repository: &str, mut payload: Value| {
+        payload["sender"] = json!({ "login": "ada" });
+        json!({ "id": format!("github:{id}"), "name": name, "repository": repository, "payload": payload })
+    };
+    let push = |id: &str, repository: &str| {
+        let payload = json!({ "ref": "refs/heads/main", "after": "a".repeat(40), "commits": [] });
+        event(id, "push", repository, payload)
+    };
+    let comment = |id: &str| {
+        let payload = json!({
+            "action": "created", "issue": { "number": 12 },
+            "comment": { "body": "Looks good", "created_at": "2026-11-28T10:01:00Z" },
+        });
+        event(id, "issue_comment", "octo/app", payload)
+    };
+    let mut receive = async |event: Value| {
+        common::provider_event(&f.s.store, &connection, "provider-webhook", event).await;
+        tick(&f, &connection, &mut session).await;
+    };
+
+    // One event a minute of each hook, whose access costs one request.
+    receive(push("first", "octo/other")).await;
+    f.github.clear_calls();
+    receive(push("again", "octo/app")).await;
+    assert_eq!(kept(&f).await, ["github:first"]);
+    assert!(f.github.calls().is_empty(), "{:?}", f.github.calls());
+
+    // The request of a sample learns that few are left: only the samples wait.
+    f.github.state(&json!({ "rateLimitRemaining": 1 }));
+    let closed = json!({
+        "action": "closed", "number": 12,
+        "pull_request": { "number": 12, "title": "Add rules", "merged": true },
+    });
+    receive(event("closed", "pull_request", "octo/app", closed)).await;
+    f.github.state(&json!({}));
+    let run = json!({
+        "action": "completed",
+        "workflow_run": {
+            "id": 8, "run_attempt": 1, "status": "completed", "conclusion": "failure",
+            "head_sha": "a".repeat(40),
+        },
+    });
+    receive(event("run", "workflow_run", "octo/app", run)).await;
+    receive(comment("heard")).await;
+    assert_eq!(
+        kept(&f).await,
+        ["github:closed", "github:first", "github:heard"]
+    );
+    let queued = common::queued_hooks(&f.s.store, &connection.id).await;
+    assert_eq!(queued.len(), 1, "{queued:?}");
+    assert_eq!(queued[0]["id"], "github:heard");
+
+    // Settings that no longer watch a repository forget its events only.
+    settings["watchRepositories"] = json!(["octo/app"]);
+    common::save_plugin(
+        &f.s,
+        "github",
+        &json!({ "name": "Rules", "enabled": true, "settings": settings }),
+        Some(&connection.id),
+    )
+    .await
+    .unwrap();
+    assert_eq!(kept(&f).await, ["github:closed", "github:heard"]);
+}
+
+#[tokio::test]
+async fn a_sample_that_fails_is_lost_without_another_try() {
+    let f = fixture().await;
+    f.github.respond("user/repos?per_page=100&sort=pushed&direction=desc&affiliation=owner,collaborator,organization_member", &json!([{"full_name":"octo/app"}]));
+    let saved = common::save_plugin(
+        &f.s,
+        "github",
+        &json!({
+            "name": "Rules", "enabled": true, "token": "gho_watch",
+            "settings": { "watchRepositories": ["octo/app"] },
+        }),
+        None,
+    )
+    .await
+    .unwrap();
+    let connection: connections::Connection = serde_json::from_value(saved).unwrap();
+    let package = registry::active(&f.s, "github").await.unwrap();
+    let worker = std::path::PathBuf::from(env!("CARGO_BIN_EXE_cairn"));
+    let mut session =
+        f.s.plugins
+            .host
+            .start(&worker, &package.manifest, &package.source)
+            .await
+            .unwrap();
+    cairn_installation::plugins::runtime::begin(&f.s, &connection, &mut session)
+        .await
+        .unwrap();
+
+    // GitHub does not know the repository.
+    let push = json!({
+        "id": "github:lost", "name": "push", "repository": "octo/app",
+        "payload": { "ref": "refs/heads/main", "sender": { "login": "ada" } },
+    });
+    f.github.clear_calls();
+    common::provider_event(&f.s.store, &connection, "provider-webhook", push).await;
+    tick(&f, &connection, &mut session).await;
+    assert_eq!(f.github.calls().len(), 1);
+    assert!(kept(&f).await.is_empty());
+    let instance = connection.id.clone();
+    let waiting =
+        f.s.store
+            .read(move |db| db.plugin_events(&instance, i64::MAX))
+            .await
+            .unwrap();
+    assert!(waiting.is_empty());
+}

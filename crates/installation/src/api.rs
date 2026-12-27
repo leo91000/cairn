@@ -318,6 +318,7 @@ async fn rule_routes(s: &Arc<Service>, input: &Input, route: Route<'_>) -> Resul
             json!({ "agentId": query("agentId") }),
         ),
         ("POST", ["hook-rules", "validate"]) => ("validate_hook_rule", input.body.clone()),
+        ("POST", ["hook-rules", "try"]) => ("try_hook_rule", input.body.clone()),
         ("POST", ["hook-rules", "schedule", "preview"]) => ("preview_schedule", input.body.clone()),
         ("GET", ["hook-rules", "templates"]) => (
             "list_hook_rule_templates",

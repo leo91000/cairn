@@ -13,6 +13,38 @@ pub(super) fn pre_call_failure(error: Error) -> Result<Json> {
     }
 }
 
+/// The instance of a tool and its package, when the tool exists there and takes this input.
+pub(super) async fn callable(
+    s: &Service,
+    instance: &str,
+    tool: &str,
+    input: &Json,
+) -> Result<(
+    crate::plugins::connections::Connection,
+    crate::plugins::registry::Package,
+)> {
+    let connection = required(
+        s.store.plugin_instance(instance).await?,
+        "This plugin instance no longer exists.",
+    )?;
+    if !connection.enabled {
+        return Err(Error::conflict("This plugin instance is disabled."));
+    }
+    let package = crate::plugins::registry::active(s, &connection.plugin_id).await?;
+    let declaration = package.manifest.tool(tool).ok_or_else(|| {
+        Error::bad(format!(
+            "{} has no tool named {tool}.",
+            package.manifest.name
+        ))
+    })?;
+    let valid = jsonschema::validator_for(&declaration.input_schema)
+        .is_ok_and(|validator| validator.is_valid(input));
+    if !valid {
+        return Err(Error::bad(format!("The input does not fit {tool}.")));
+    }
+    Ok((connection, package))
+}
+
 pub(super) async fn call_tool(
     s: &Service,
     triggering: &str,
@@ -22,25 +54,7 @@ pub(super) async fn call_tool(
     input: &Json,
 ) -> Result<Json> {
     let prepared: Result<_> = async {
-        let connection = required(
-            s.store.plugin_instance(instance).await?,
-            "This plugin instance no longer exists.",
-        )?;
-        if !connection.enabled {
-            return Err(Error::conflict("This plugin instance is disabled."));
-        }
-        let package = crate::plugins::registry::active(s, &connection.plugin_id).await?;
-        let declaration = package.manifest.tool(tool).ok_or_else(|| {
-            Error::bad(format!(
-                "{} has no tool named {tool}.",
-                package.manifest.name
-            ))
-        })?;
-        let valid = jsonschema::validator_for(&declaration.input_schema)
-            .is_ok_and(|validator| validator.is_valid(input));
-        if !valid {
-            return Err(Error::bad(format!("The input does not fit {tool}.")));
-        }
+        let (connection, package) = callable(s, instance, tool, input).await?;
         let profile = required(
             s.store.agent_snapshot(agent).await?,
             "The execution agent no longer exists.",
@@ -247,13 +261,14 @@ pub(super) fn actions(nodes: &[RuleNode], ids: &mut Vec<String>) {
 }
 
 /// Walks to the next action and evaluates its input. A pending action keeps the input
-/// it was evaluated with.
+/// it was evaluated with. `unknown` names the actions a trial did not run.
 pub(super) fn plan(
     definition: &cairn_contracts::HookRuleDefinition,
     mut cursor: Cursor,
     pending: Option<Pending>,
     mut base: Variables,
     facts: &dyn Facts,
+    unknown: BTreeSet<String>,
 ) -> Plan {
     if let Err(error) = evaluate::check_deadline() {
         return Plan::Fail(error);
@@ -273,7 +288,7 @@ pub(super) fn plan(
     actions(steps, &mut ids);
     base.insert("steps", cursor.steps(&ids));
     let evaluator = match evaluate::Evaluator::new(&base) {
-        Ok(evaluator) => evaluator,
+        Ok(evaluator) => evaluator.without_results(unknown),
         Err(error) => return Plan::Fail(error),
     };
     let node = match cursor.advance(steps, &evaluator, facts) {
@@ -403,10 +418,26 @@ pub(super) struct EngineFacts {
     pub(super) rule: String,
     pub(super) creator: String,
     pub(super) triggering: String,
+    pub(super) unsure: bool,
+}
+
+impl EngineFacts {
+    fn known(&self) -> std::result::Result<(), String> {
+        if self.unsure {
+            return Err(UNKNOWN_RESULT.into());
+        }
+        Ok(())
+    }
 }
 
 impl Facts for EngineFacts {
     fn conversation(&self, key: &str) -> std::result::Result<Option<Option<String>>, String> {
+        self.known()?;
+        // A trial by an agent has no creator yet, whose conversations would count.
+        if self.creator.is_empty() {
+            return Err(UNKNOWN_RESULT.into());
+        }
+
         let (creator, key) = (self.creator.clone(), key.to_owned());
         self.runtime
             .block_on(
@@ -435,6 +466,7 @@ impl Facts for EngineFacts {
     }
 
     fn rule_conversation_working(&self) -> std::result::Result<bool, String> {
+        self.known()?;
         let rule = self.rule.clone();
         let working = self
             .runtime
@@ -518,6 +550,89 @@ pub(super) fn refuse(db: &Db<'_>, t: &Triggering, error: &str) -> Result<Step> {
     Ok(Step::Done)
 }
 
+/// Whether planning serves a triggering, or a trial whose actions never ran.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Mode {
+    Live,
+    Trial {
+        /// An earlier action would have changed the conversations.
+        unsure: bool,
+    },
+}
+
+/// Also thrown by `handler.js`: a trial cannot tell what follows.
+pub(super) use super::super::formula::UNKNOWN_RESULT;
+
+/// What a trial records for an action whose result nobody has.
+pub(super) fn unknown_result() -> Json {
+    json!({ "cairnUnknownResult": true })
+}
+
+/// The next action of a triggering, or how it ends. Reads, and never acts.
+pub(super) async fn plan_next(
+    s: &Service,
+    definition: &cairn_contracts::HookRuleDefinition,
+    triggering: &Triggering,
+    creator: &str,
+    values: Map<String, Json>,
+    mode: Mode,
+) -> Result<Plan> {
+    if let Some(handler) = &definition.handler {
+        return match handler::plan(s, definition, handler, triggering, values, mode).await {
+            Err(error) if mode != Mode::Live && error.status == 429 => Err(error),
+            plan => Ok(plan.unwrap_or_else(|error| Plan::Fail(error.message))),
+        };
+    }
+
+    let base = base(&triggering.event, values, triggering.created_at);
+    let (definition, cursor, pending) = (
+        definition.clone(),
+        triggering.cursor.clone(),
+        triggering.pending.clone(),
+    );
+    // A real result is never taken for the mark of a trial.
+    let unknown = match mode {
+        Mode::Live => BTreeSet::new(),
+        Mode::Trial { .. } => cursor
+            .steps
+            .iter()
+            .filter(|(_, result)| **result == unknown_result())
+            .map(|(id, _)| id.clone())
+            .collect(),
+    };
+    let deadline = std::time::Instant::now() + EVALUATION;
+    let facts = EngineFacts {
+        working: std::cell::Cell::default(),
+        store: s.store.clone(),
+        runtime: tokio::runtime::Handle::current(),
+        rule: triggering.rule_id.clone(),
+        creator: creator.to_owned(),
+        triggering: triggering.id.clone(),
+        unsure: mode == Mode::Trial { unsure: true },
+    };
+    let planned = tokio::time::timeout(
+        EVALUATION,
+        tokio::task::spawn_blocking(move || {
+            evaluate::with_deadline(deadline, || {
+                let planned = plan(&definition, cursor, pending, base, &facts, unknown);
+                if matches!(planned, Plan::Done)
+                    && let Some(chat) = facts.working.take()
+                {
+                    return Plan::Overlap(chat);
+                }
+                planned
+            })
+        }),
+    )
+    .await;
+    match planned {
+        Err(_) => Ok(Plan::Fail(
+            "Evaluating this step took more than 10 seconds.".into(),
+        )),
+        Ok(planned) => planned.map_err(Error::internal),
+    }
+}
+
 pub(super) async fn step(s: &Arc<Service>, id: &str) -> Result<Step> {
     let resumed = Instant::now();
     let Some(Loaded {
@@ -547,70 +662,32 @@ pub(super) async fn step(s: &Arc<Service>, id: &str) -> Result<Step> {
         return Ok(Step::Done);
     }
 
-    let planned = if let Some(handler) = &version.definition.handler {
-        let plan = handler::plan(s, &version.definition, handler, &triggering, values).await;
-        Ok(Ok(plan.unwrap_or_else(|error| Plan::Fail(error.message))))
-    } else {
-        let base = base(&triggering.event, values, triggering.created_at);
-        let (definition, cursor, pending) = (
-            version.definition.clone(),
-            triggering.cursor.clone(),
-            triggering.pending.clone(),
-        );
-        let deadline = std::time::Instant::now() + EVALUATION;
-        let facts = EngineFacts {
-            working: std::cell::Cell::default(),
-            store: s.store.clone(),
-            runtime: tokio::runtime::Handle::current(),
-            rule: row.id.clone(),
-            creator: row.creator_account_id.clone(),
-            triggering: triggering.id.clone(),
-        };
-        tokio::time::timeout(
-            EVALUATION,
-            tokio::task::spawn_blocking(move || {
-                evaluate::with_deadline(deadline, || {
-                    let planned = plan(&definition, cursor, pending, base, &facts);
-                    if matches!(planned, Plan::Done)
-                        && let Some(chat) = facts.working.take()
-                    {
-                        return Plan::Overlap(chat);
-                    }
-                    planned
-                })
-            }),
-        )
-        .await
-    };
+    let planned = plan_next(
+        s,
+        &version.definition,
+        &triggering,
+        &row.creator_account_id,
+        values,
+        Mode::Live,
+    )
+    .await?;
     let (node, input, cursor) = match planned {
-        Err(_) => {
-            let error = "Evaluating this step took more than 10 seconds.";
-            finish(
-                s,
-                triggering,
-                HookRuleTriggeringStatus::Failed,
-                Some(error.into()),
-            )
-            .await?;
-            return Ok(Step::Done);
-        }
-        Ok(Err(error)) => return Err(Error::internal(error)),
-        Ok(Ok(Plan::Overlap(chat))) => {
+        Plan::Overlap(chat) => {
             if triggering.actions == 0 {
                 triggering.cursor.overlap = Some(chat);
             }
             finish(s, triggering, HookRuleTriggeringStatus::Completed, None).await?;
             return Ok(Step::Done);
         }
-        Ok(Ok(Plan::Done)) => {
+        Plan::Done => {
             finish(s, triggering, HookRuleTriggeringStatus::Completed, None).await?;
             return Ok(Step::Done);
         }
-        Ok(Ok(Plan::Fail(error))) => {
+        Plan::Fail(error) => {
             finish(s, triggering, HookRuleTriggeringStatus::Failed, Some(error)).await?;
             return Ok(Step::Done);
         }
-        Ok(Ok(Plan::Act(acting))) => {
+        Plan::Act(acting) => {
             let Acting {
                 node,
                 input,
@@ -847,8 +924,7 @@ pub(super) async fn step(s: &Arc<Service>, id: &str) -> Result<Step> {
                 .await
         }
         RuleAction::StoreValue { name, .. } => {
-            if serde_json::to_vec(&input).map_or(true, |bytes| bytes.len() > 65_536) {
-                let error = format!("{}: a remembered value has at most 64 KiB.", node.id());
+            if let Err(error) = rememberable(&node, &input) {
                 finish(s, triggering, HookRuleTriggeringStatus::Failed, Some(error)).await?;
                 return Ok(Step::Done);
             }
@@ -875,7 +951,7 @@ pub(super) async fn step(s: &Arc<Service>, id: &str) -> Result<Step> {
                         params![row.id, name], |row| row.get(0),
                     )?;
                     if state_bytes as usize + input.to_string().len() > MAX_RULE_VALUES_BYTES {
-                        return refuse(db, &triggering, "This rule's remembered values exceed 1 MiB.");
+                        return refuse(db, &triggering, TOO_MANY_VALUES);
                     }
                     let mut stored = triggering.clone();
                     stored.cursor = cursor;
@@ -903,13 +979,12 @@ pub(super) async fn step(s: &Arc<Service>, id: &str) -> Result<Step> {
                 .await
         }
         RuleAction::Wait { .. } => {
-            let seconds = input.as_f64().filter(|seconds| {
-                (1.0..=f64::from(validation::MAX_WAIT_SECONDS)).contains(seconds)
-            });
-            let Some(seconds) = seconds else {
-                let error = format!("{}: wait from 1 second to 7 days.", node.id());
-                finish(s, triggering, HookRuleTriggeringStatus::Failed, Some(error)).await?;
-                return Ok(Step::Done);
+            let seconds = match wait_seconds(&node, &input) {
+                Ok(seconds) => seconds,
+                Err(error) => {
+                    finish(s, triggering, HookRuleTriggeringStatus::Failed, Some(error)).await?;
+                    return Ok(Step::Done);
+                }
             };
             s.store
                 .transaction(move |db| {
@@ -955,6 +1030,41 @@ pub(super) async fn step(s: &Arc<Service>, id: &str) -> Result<Step> {
                 .await
         }
     }
+}
+
+pub(super) fn wait_seconds(node: &RuleNode, input: &Json) -> std::result::Result<f64, String> {
+    input
+        .as_f64()
+        .filter(|seconds| (1.0..=f64::from(validation::MAX_WAIT_SECONDS)).contains(seconds))
+        .ok_or_else(|| format!("{}: wait from 1 second to 7 days.", node.id()))
+}
+
+const TOO_MANY_VALUES: &str = "This rule's remembered values exceed 1 MiB.";
+
+/// Why a rule could not remember these values together.
+pub(super) fn values_problem(
+    values: &Map<String, Json>,
+    handler: bool,
+) -> Result<std::result::Result<(), String>> {
+    if handler && let Some(problem) = snapshot_problem(values)? {
+        return Ok(Err(problem.message));
+    }
+    let bytes: usize = values.values().map(|value| value.to_string().len()).sum();
+    Ok(if bytes > MAX_RULE_VALUES_BYTES {
+        Err(TOO_MANY_VALUES.into())
+    } else {
+        Ok(())
+    })
+}
+
+pub(super) fn rememberable(node: &RuleNode, input: &Json) -> std::result::Result<(), String> {
+    if serde_json::to_vec(input).map_or(true, |bytes| bytes.len() > 65_536) {
+        return Err(format!(
+            "{}: a remembered value has at most 64 KiB.",
+            node.id()
+        ));
+    }
+    Ok(())
 }
 
 /// A conversation action and the triggering it belongs to.
@@ -1289,7 +1399,7 @@ fn summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<Summary> {
 }
 
 // A bad stored field affects just its record. Propagate query and storage failures.
-fn unreadable_field(error: &rusqlite::Error) -> bool {
+pub(super) fn unreadable_field(error: &rusqlite::Error) -> bool {
     matches!(
         error,
         rusqlite::Error::FromSqlConversionFailure(..)

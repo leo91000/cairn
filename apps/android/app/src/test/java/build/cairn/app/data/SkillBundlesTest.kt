@@ -627,12 +627,14 @@ class SkillBundlesTest {
     }
 
     @Test
-    fun skillRequestsUseTheLongTimeout() {
+    fun slowRequestsUseTheLongTimeout() {
         assertTrue(longRequest("/skills/global/review/bundle"))
         assertTrue(longRequest("/skills/uploads"))
         assertTrue(longRequest("/skills/global/import"))
         assertTrue(longRequest("/skills/p/review/source/update"))
         assertTrue(longRequest("/projects/import"))
+        assertTrue(longRequest("/hook-rules/try"))
+        assertFalse(longRequest("/hook-rules"))
         assertFalse(longRequest("/projects"))
         assertFalse(longRequest("/skills/global/review/file?path=bundle"))
     }

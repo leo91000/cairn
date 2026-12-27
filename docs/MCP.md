@@ -599,7 +599,7 @@ Keep the function body short and return only the fields you need.
 
 Hook rules ([guide](HOOK-RULES.md)) use the same definitions as HTTP and
 `cairn_installation`. `list_hook_rules`, `get_hook_rule`, `list_hook_rule_versions`,
-`get_hook_rule_catalog`, `validate_hook_rule`, `list_hook_rule_triggerings`,
+`get_hook_rule_catalog`, `validate_hook_rule`, `try_hook_rule`, `list_hook_rule_triggerings`,
 `get_hook_rule_triggering` and `list_hook_rule_runs` use the read scope. `create_hook_rule`,
 `replace_hook_rule`, `set_hook_rule_enabled`, `set_hook_rule_emergency_pause`,
 `lift_hook_rule_budget`, `duplicate_hook_rule` and `delete_hook_rule` use manage. A rule

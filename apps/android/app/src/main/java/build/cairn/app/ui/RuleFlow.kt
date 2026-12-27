@@ -118,7 +118,7 @@ private fun conditionTitle(condition: JsonElement?): String {
     return conditionWords(condition).let { if (own) sentence(it) else it }
 }
 
-private fun waitWords(seconds: Double): String {
+internal fun waitWords(seconds: Double): String {
     val whole = seconds.toLong()
     val (size, unit) =
         when {
@@ -142,7 +142,7 @@ internal class FlowNames(val agent: (String) -> String, val catalog: HookRuleCat
             ?.instanceName ?: "Plugin"
 }
 
-private fun toolTitle(call: JsonElement?) =
+internal fun toolTitle(call: JsonElement?) =
     sentence(call.text("tool").replace(Regex("[_-]+"), " ").trim())
 
 private fun actionStep(key: String, action: JsonElement?, names: FlowNames): FlowStep {

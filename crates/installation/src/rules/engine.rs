@@ -34,7 +34,7 @@ use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     sync::{Arc, Mutex},
     time::Instant,
 };
@@ -153,6 +153,7 @@ pub struct Engine {
     pub(crate) wake: tokio::sync::Notify,
     delivery_retries: Mutex<HashMap<(String, String), (Instant, u32)>>,
     maintenance: Mutex<Option<Instant>>,
+    pub(crate) trials: trial::Trials,
     clock_memberships: Mutex<clock::MembershipCheck>,
     last_resolution: Mutex<HashMap<String, Instant>>,
     last_execution: Mutex<HashMap<String, Instant>>,
@@ -206,6 +207,7 @@ mod handler;
 mod intake;
 mod steps;
 mod storage;
+pub(crate) mod trial;
 
 use intake::*;
 pub(crate) use steps::*;
@@ -302,21 +304,27 @@ pub(super) fn handler_snapshot_problem(
     rule: &str,
     update: Option<(&str, &Json)>,
 ) -> Result<Option<cairn_contracts::HookRuleProblem>> {
-    // Each JSON entry takes 67 bytes for an action or 68 for a predicate.
-    // Keep the existing allowance, including 524 bytes for the cursor envelope.
-    const JOURNAL_RESERVE: usize = validation::MAX_STEPS as usize * 68 + 524;
-
     let mut values = db.hook_rule_values(rule)?;
     if let Some((name, value)) = update {
         values.insert(name.to_owned(), value.clone());
     }
+    snapshot_problem(&values)
+}
+
+fn snapshot_problem(
+    values: &Map<String, Json>,
+) -> Result<Option<cairn_contracts::HookRuleProblem>> {
+    // Each JSON entry takes 67 bytes for an action or 68 for a predicate.
+    // Keep the existing allowance, including 524 bytes for the cursor envelope.
+    const JOURNAL_RESERVE: usize = validation::MAX_STEPS as usize * 68 + 524;
+
     let problem = |message: &str| {
         Some(cairn_contracts::HookRuleProblem {
             path: "/handler".into(),
             message: message.into(),
         })
     };
-    if serde_json::to_vec(&values)?.len() + JOURNAL_RESERVE > MAX_CURSOR_BYTES {
+    if serde_json::to_vec(values)?.len() + JOURNAL_RESERVE > MAX_CURSOR_BYTES {
         return Ok(problem(
             "The remembered values leave too little room for the handler's replay journal. Store smaller values.",
         ));

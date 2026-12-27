@@ -38,12 +38,12 @@ struct Pool {
 /// cover the live streams of several open tabs without queueing behind one page.
 const READERS: usize = 4;
 
-/// The schema this release writes. To change it, bump this version and
-/// `PREVIOUS_VERSION`, and replace the upgrade in the transaction of `Store::open`.
-pub(crate) const DATABASE_VERSION: i64 = 51;
+/// The schema this release writes. To change it, bump this version and extend the
+/// upgrade in the transaction of `Store::open`.
+pub(crate) const DATABASE_VERSION: i64 = 52;
 
-/// The only older schema this release opens, upgrading it in place.
-const PREVIOUS_VERSION: i64 = 50;
+/// The oldest schema this release opens, upgrading it in place: the last release's.
+const OLDEST_VERSION: i64 = 50;
 
 fn unsupported_version(version: i64) -> Error {
     if version > DATABASE_VERSION {
@@ -52,7 +52,7 @@ fn unsupported_version(version: i64) -> Error {
         ));
     }
     Error::bad(format!(
-        "Installation database schema {version} is not supported. This release requires schema {PREVIOUS_VERSION} or {DATABASE_VERSION}. Start Cairn v0.99.1 once to upgrade a database on schema 39 to 49, then retry."
+        "Installation database schema {version} is not supported. This release requires schema {OLDEST_VERSION} to {DATABASE_VERSION}. Start Cairn v0.99.1 once to upgrade a database on schema 39 to 49, then retry."
     ))
 }
 
@@ -124,7 +124,7 @@ impl Store {
         let fresh = !file.exists();
         let mut writer = Connection::open(&file)?;
         let version: i64 = writer.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if ![PREVIOUS_VERSION, DATABASE_VERSION].contains(&version) && !(fresh && version == 0) {
+        if !(OLDEST_VERSION..=DATABASE_VERSION).contains(&version) && !(fresh && version == 0) {
             return Err(unsupported_version(version));
         }
         writer.set_prepared_statement_cache_capacity(128);
@@ -137,10 +137,13 @@ impl Store {
             let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
 
             // Another process can finish creating or upgrading the database first.
-            if version == PREVIOUS_VERSION {
+            if (OLDEST_VERSION..DATABASE_VERSION).contains(&version) {
                 // Refuse a file without its tables before changing it.
                 crate::worker::jobs::ensure_unsettled_index(&tx)?;
-                tx.execute_batch(crate::chats::goals::SCHEMA)?;
+                if version == OLDEST_VERSION {
+                    tx.execute_batch(crate::chats::goals::SCHEMA)?;
+                }
+                tx.execute_batch(crate::plugins::samples::SCHEMA)?;
                 tx.pragma_update(None, "user_version", DATABASE_VERSION)?;
             } else if version != DATABASE_VERSION {
                 let empty = version == 0
@@ -168,6 +171,7 @@ CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY AUTOINCREMENT,created_at
                 tx.execute_batch(crate::plugins::state::SCHEMA)?;
                 tx.execute_batch(crate::plugins::queues::SCHEMA)?;
                 tx.execute_batch(crate::plugins::hooks::SCHEMA)?;
+                tx.execute_batch(crate::plugins::samples::SCHEMA)?;
                 crate::plugins::registry::initialize(&Db(&tx))?;
                 tx.execute_batch(crate::agent_grants::SCHEMA)?;
                 tx.execute_batch(crate::browser_profiles::SCHEMA)?;
@@ -1726,7 +1730,7 @@ mod schema_tests {
 
     #[test]
     fn other_versions_are_refused_without_changing_the_database() {
-        for version in [0, 39, PREVIOUS_VERSION - 1, DATABASE_VERSION + 1, 99] {
+        for version in [0, 39, OLDEST_VERSION - 1, DATABASE_VERSION + 1, 99] {
             let root = tempfile::tempdir().unwrap();
             let file = root.path().join("manager.db");
             let db = Connection::open(&file).unwrap();

@@ -1,7 +1,7 @@
 -- The Discord bot, entirely in Luau. Its Gateway session admits only messages for this
 -- bot (mentions, and with Message Content its threads) in the configured channel; Cairn
 -- keeps those of allowed people and checks every effect. It also emits what anyone does
--- in the server as hooks, kept only when a rule listens.
+-- in the server as hooks, kept when a rule listens or among the latest to try rules.
 local gateway = require("./gateway")
 local setup = require("./setup")
 local conversation = require("./conversation")

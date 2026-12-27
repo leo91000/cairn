@@ -495,7 +495,10 @@ impl Input {
             } else if path == "/api/plugins/packages" && parts.method == "POST" {
                 cairn_plugin_api::MAX_FRAME_BYTES
             } else if (parts.method == "POST"
-                && matches!(path, "/api/hook-rules" | "/api/hook-rules/validate"))
+                && matches!(
+                    path,
+                    "/api/hook-rules" | "/api/hook-rules/validate" | "/api/hook-rules/try"
+                ))
                 || (parts.method == "PUT" && path.starts_with("/api/hook-rules/"))
             {
                 crate::rules::validation::MAX_RULE_WRITE_BYTES
