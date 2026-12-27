@@ -47,7 +47,7 @@ CREATE TABLE instance_people(
 ) WITHOUT ROWID;
 ";
 
-const SELECT: &str = "SELECT i.id,i.plugin_id,i.name,i.enabled,i.revision,i.settings,i.secret_keys,i.owner_access_id,i.updated_at,d.agent_id,d.project_id,d.granted_access,d.native_authority,d.access_mode,d.max_messages_per_hour,d.max_per_person_per_hour FROM plugin_instances i LEFT JOIN external_delegations d ON d.instance_id=i.id";
+const SELECT: &str = "SELECT i.id,i.plugin_id,i.name,i.enabled,i.revision,i.settings,i.secret_keys,i.owner_access_id,i.updated_at,d.agent_id,d.project_id,d.granted_access,d.native_authority,d.access_mode,d.max_messages_per_hour,d.max_per_person_per_hour,EXISTS(SELECT 1 FROM kv WHERE key='plugin-unlimited:'||d.instance_id AND data='true') FROM plugin_instances i LEFT JOIN external_delegations d ON d.instance_id=i.id";
 
 fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Connection> {
     let mode: Option<String> = row.get(13)?;
@@ -70,6 +70,7 @@ fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Connection> {
             Some("everyone") => AccessMode::Everyone,
             _ => AccessMode::Allowlist,
         },
+        unlimited_messages: row.get(16)?,
         max_messages_per_hour: row.get::<_, Option<u32>>(14)?.unwrap_or(20),
         max_per_person_per_hour: row.get::<_, Option<u32>>(15)?.unwrap_or(5),
         user_ids: Vec::new(),
@@ -165,6 +166,13 @@ impl Db<'_> {
     pub fn save_plugin_instance(&self, instance: &Connection) -> Result<()> {
         self.write_atomic(|db| {
 db.0.prepare_cached("INSERT INTO plugin_instances(id,plugin_id,name,enabled,revision,settings,secret_keys,owner_access_id,updated_at) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,enabled=excluded.enabled,revision=excluded.revision,settings=excluded.settings,secret_keys=excluded.secret_keys,owner_access_id=excluded.owner_access_id,updated_at=excluded.updated_at")?.execute(params![instance.id,instance.plugin_id,instance.name,instance.enabled,instance.revision,serde_json::to_string(&instance.settings)?,serde_json::to_string(&instance.secret_keys)?,instance.owner_access_id,instance.updated_at])?;
+        // Keep this host policy separate from the plugin's editable settings.
+        let key = format!("plugin-unlimited:{}", instance.id);
+        if !instance.agent_id.is_empty() && instance.unlimited_messages {
+            db.set_as(&key, &true, None)?;
+        } else {
+            db.delete(&key)?;
+        }
         if instance.agent_id.is_empty() {
             db.0
                 .prepare_cached("DELETE FROM external_delegations WHERE instance_id=?")?
@@ -225,6 +233,7 @@ db.0.prepare_cached("INSERT INTO plugin_instances(id,plugin_id,name,enabled,revi
     }
 
     pub fn remove_plugin_instance(&self, id: &str) -> Result<()> {
+        self.delete(&format!("plugin-unlimited:{id}"))?;
         self.0
             .prepare_cached("DELETE FROM plugin_instances WHERE id=?")?
             .execute([id])?;

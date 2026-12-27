@@ -1,5 +1,11 @@
 # Android 0.6.0 / web parity
 
+## Bot feedback (2026-12-27)
+
+Web and Android render the Discord feedback switch from the same package.
+The people step on both platforms can remove hourly limits per bot. Both
+continue to show usage and hide the meter and per-person cap while unlimited.
+
 ## Audit corrections (2026-12-26)
 
 - **Conversations and activity.** Both clients preserve multiline drafts and avoid

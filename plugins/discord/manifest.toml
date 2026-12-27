@@ -1,6 +1,6 @@
 id = "discord"
 name = "Discord"
-version = "0.5.0"
+version = "0.6.0"
 description = "Mention a bot in your server to start a conversation with one of your agents, or let rules react to what happens in the server."
 apiVersion = 2
 capabilities = [
@@ -54,6 +54,7 @@ settings = [
   "channelId",
   "messageContent",
   "everyMessage",
+  "feedbackMode",
   "memberEvents",
 ]
 
@@ -101,6 +102,12 @@ key = "everyMessage"
 title = "Answer every message in the channel"
 type = "boolean"
 description = "For support channels: every new message is a request, and the agent stays silent when nothing is needed. Needs Message Content."
+
+[[settings]]
+key = "feedbackMode"
+title = "Start a thread for every feedback message"
+type = "boolean"
+description = "Process every message immediately. Direct replies and thread messages steer the current turn or continue the same conversation. Needs Message Content."
 
 [[settings]]
 key = "memberEvents"

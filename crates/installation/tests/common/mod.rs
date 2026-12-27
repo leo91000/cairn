@@ -748,6 +748,7 @@ pub fn instance_configuration(
         access_mode: instance.access_mode,
         user_ids: instance.user_ids.clone(),
         people: instance.people.clone(),
+        unlimited_messages: instance.unlimited_messages,
         max_messages_per_hour: instance.max_messages_per_hour,
         max_per_person_per_hour: instance.max_per_person_per_hour,
         agent_ids: None,

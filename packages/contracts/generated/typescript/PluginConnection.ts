@@ -24,6 +24,10 @@ export interface PluginConnection {
   accessMode: PluginAccessMode
   userIds: Array<string>
   people: Array<PluginLabel>
+  /**
+   * Disable both hourly caps. Pending work remains bounded.
+   */
+  unlimitedMessages: boolean
   maxMessagesPerHour: number
   maxPerPersonPerHour: number
   status: PluginStatus

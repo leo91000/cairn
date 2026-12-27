@@ -420,25 +420,31 @@ private fun InstanceCard(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                         Text(
-                            "${connection.usage.hour} / ${connection.maxMessagesPerHour} messages",
+                            if (connection.unlimitedMessages)
+                                "${connection.usage.hour} messages · sans plafond horaire"
+                            else
+                                "${connection.usage.hour} / ${connection.maxMessagesPerHour} messages",
                             style = MaterialTheme.typography.bodySmall,
                         )
                     }
-                    LinearProgressIndicator(
-                        progress = {
-                            (connection.usage.hour.toFloat() /
-                                    connection.maxMessagesPerHour.coerceAtLeast(1))
-                                .coerceIn(0f, 1f)
-                        },
-                        modifier = Modifier.fillMaxWidth().height(6.dp).clip(CircleShape),
-                        drawStopIndicator = {},
-                    )
+                    if (!connection.unlimitedMessages)
+                        LinearProgressIndicator(
+                            progress = {
+                                (connection.usage.hour.toFloat() /
+                                        connection.maxMessagesPerHour.coerceAtLeast(1))
+                                    .coerceIn(0f, 1f)
+                            },
+                            modifier = Modifier.fillMaxWidth().height(6.dp).clip(CircleShape),
+                            drawStopIndicator = {},
+                        )
                 }
                 Eyebrow(
                     "Qui peut l’utiliser · " +
                         when (connection.accessMode) {
                             "everyone" ->
-                                "tout le monde · ${connection.maxPerPersonPerHour ?: 5}/heure chacun"
+                                if (connection.unlimitedMessages) "tout le monde"
+                                else
+                                    "tout le monde · ${connection.maxPerPersonPerHour ?: 5}/heure chacun"
                             "requests" -> "validation à la demande"
                             else -> "personnes listées"
                         }

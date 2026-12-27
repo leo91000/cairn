@@ -62,6 +62,8 @@ pub struct Connection {
     pub access_mode: AccessMode,
     pub user_ids: Vec<String>,
     pub people: Vec<Label>,
+    #[serde(default)]
+    pub unlimited_messages: bool,
     pub max_messages_per_hour: u32,
     /// Hourly limit for each person when anyone can use the connection.
     pub max_per_person_per_hour: u32,
@@ -91,6 +93,7 @@ impl Connection {
             access_mode: AccessMode::Allowlist,
             user_ids: Vec::new(),
             people: Vec::new(),
+            unlimited_messages: false,
             max_messages_per_hour: 0,
             max_per_person_per_hour: DEFAULT_MAX_PER_PERSON_PER_HOUR,
             agent_ids: Vec::new(),
@@ -227,6 +230,7 @@ pub(crate) fn public_view(connection: &Connection) -> Result<cairn_contracts::Pl
         access_mode: connection.access_mode,
         user_ids: connection.user_ids.clone(),
         people: connection.people.clone(),
+        unlimited_messages: connection.unlimited_messages,
         max_messages_per_hour: connection.max_messages_per_hour,
         max_per_person_per_hour: connection.max_per_person_per_hour,
         ..Default::default()
@@ -963,6 +967,7 @@ where
         },
         user_ids: if delegates { user_ids } else { Vec::new() },
         people: if delegates { people } else { Vec::new() },
+        unlimited_messages: delegates && command.unlimited_messages,
         max_messages_per_hour: if delegates { limit } else { 20 },
         max_per_person_per_hour: if delegates {
             per_person

@@ -166,7 +166,12 @@ local function received(message: any)
     local content = settings.messageContent == true
     local referenced = message.referenced_message
     local repliesToBot = type(referenced) == "table" and type(referenced.author) == "table" and referenced.author.id == bot
-    local every = content and settings.everyMessage == true and channel == settings.channelId
+    local feedback = content and settings.feedbackMode == true
+    local every = content and (settings.everyMessage == true or feedback) and channel == settings.channelId
+    local reference = message.message_reference
+    local direct = feedback and every and message.type == 19 and type(reference) == "table"
+        and reference.channel_id == channel and (not reference.guild_id or reference.guild_id == settings.guildId)
+        and snowflake(reference.message_id)
     local addressed = message.guild_id == settings.guildId
         and (channel == settings.channelId or inThread)
         and message.webhook_id == nil
@@ -195,6 +200,8 @@ local function received(message: any)
             threadId = if inThread then channel else nil,
             mentioned = mentioned,
             everyMessage = every,
+            feedback = feedback,
+            parentMessage = if direct then reference.message_id else nil,
             replyToId = message.message_reference and message.message_reference.message_id,
         },
         body = { content = message.content, attachments = cairn.array(attachments) },

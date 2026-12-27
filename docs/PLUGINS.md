@@ -130,7 +130,8 @@ when it can also write, run commands or use MCP connections or plugins (GitHub,
 1Password…). The agent must be able to open the delegation's project. “Anyone” is
 meant for public channels such as customer support: it adds a per-person hourly
 limit, and lets only listed people or a conversation's starter answer for it or stop
-it. The
+it. Setting `unlimitedMessages` on a delegation disables both hourly limits.
+Usage still counts, and at most 20 deliveries can be pending at once. The
 connection is bound to the owner's current access and the agent's recorded policy.
 The web and Android render this delegation, the people allowed and pending requests,
 hourly usage and recent activity for every package with `conversations.submit`.
@@ -169,12 +170,15 @@ Events, all durable until handled (retried up to five times):
 A `reply` handler may return `{ retryAfter = seconds, state = … }` to be called again
 later, for example after a platform rate limit. Capabilities exposed to scripts:
 
-- `cairn.conversations.submit({ text, thread?, shared?, files?, reply? })`: only while
+- `cairn.conversations.submit({ text, thread?, shared?, replyTo?, preferSteer?, files?, reply? })`: only while
   handling `message`, on behalf of that message's author. The host applies quotas,
   deduplication and the conversation binding: by author and thread, or, with
   `shared = true`, one conversation per thread for everyone allowed. `files` are
   fetched from declared hosts (four, 10 MB each) and attached to the message. Writing
-  again resumes a stopped conversation.
+  again resumes a stopped conversation. With shared threads, `replyTo` looks up
+  another shared binding on the same connection. The submitted thread becomes
+  an alias for that conversation. Deliveries carry its original thread.
+  `preferSteer` joins a running turn when possible and queues otherwise.
 - `cairn.conversations.check({ conversation|thread })` checks the current person's
   control rights before collecting partial answers.
 - `cairn.conversations.answer({ conversation|thread, question, answers })` and
@@ -1188,9 +1192,14 @@ Adding a bot, on the web or Android:
    intent. “Read replies without a mention” (Message Content, enabled in the Portal
    too) also delivers replies in its threads or to the bot; “Answer every message in
    the channel” turns it on.
+   For feedback channels, “Start a thread for every feedback message” turns on
+   Message Content and immediately opens a thread for each top-level message.
+   Discord replies in the channel, including replies to replies, and messages
+   in that thread steer the active turn or continue the conversation. This mode
+   takes precedence over silent support handling.
 4. **People, agent and limits**, like every delegating plugin: approve people as they
    ask (recommended), only listed Discord user IDs, or anyone; any agent, with a
-   warning about the access it gives these people; an hourly limit.
+   warning about the access it gives these people; optional hourly limits.
 
 The transport worker follows Discord's Gateway lifecycle, checked against
 `@discordjs/ws`:

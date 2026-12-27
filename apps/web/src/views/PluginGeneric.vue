@@ -334,6 +334,7 @@ function edit(connection: PluginConnection | null) {
     token: '',
     agentId: connection?.agentId ?? '',
     accessMode: connection?.accessMode ?? 'requests',
+    unlimitedMessages: connection?.unlimitedMessages ?? false,
     maxMessagesPerHour: connection?.maxMessagesPerHour ?? 20,
     maxPerPersonPerHour: connection?.maxPerPersonPerHour ?? 5,
     enabled: connection?.enabled ?? true,
@@ -543,8 +544,9 @@ async function save() {
       accessMode: form.value.accessMode,
       userIds: people.value.map(item => item.id),
       people: people.value,
-      maxMessagesPerHour: Number(form.value.maxMessagesPerHour),
-      maxPerPersonPerHour: Number(form.value.maxPerPersonPerHour),
+      unlimitedMessages: form.value.unlimitedMessages,
+      maxMessagesPerHour: Number(form.value.maxMessagesPerHour) || 20,
+      maxPerPersonPerHour: Number(form.value.maxPerPersonPerHour) || 5,
       enabled: form.value.enabled,
       ...sharing.value,
       // New instances grant the chosen agents; editing keeps current grants.
@@ -809,8 +811,14 @@ onBeforeUnmount(() => {
                     This hour
                   </dt>
                   <dd class="mt-1 text-xs font-semibold">
-                    {{ connection.usage.hour }} / {{ connection.maxMessagesPerHour }} messages
+                    <template v-if="connection.unlimitedMessages">
+                      {{ connection.usage.hour }} messages · No hourly limit
+                    </template>
+                    <template v-else>
+                      {{ connection.usage.hour }} / {{ connection.maxMessagesPerHour }} messages
+                    </template>
                     <span
+                      v-if="!connection.unlimitedMessages"
                       class="mt-1.5 block h-1.5 overflow-hidden rounded-full bg-hover"
                       role="meter"
                       aria-label="Messages this hour"
@@ -839,7 +847,7 @@ onBeforeUnmount(() => {
               <section v-if="delegates">
                 <h3 class="text-xs! font-semibold">
                   <template v-if="connection.accessMode === 'everyone'">
-                    Anyone · {{ connection.maxPerPersonPerHour ?? 5 }}/hour each
+                    Anyone<span v-if="!connection.unlimitedMessages"> · {{ connection.maxPerPersonPerHour ?? 5 }}/hour each</span>
                   </template>
                   <template v-else>
                     {{ connection.userIds.length }} {{ connection.userIds.length === 1 ? 'person' : 'people' }} · {{ connection.accessMode === 'requests' ? 'approve as they ask' : 'only listed people' }}
@@ -1303,13 +1311,17 @@ onBeforeUnmount(() => {
               </fieldset>
               <UiHelp about="Answers as" text="People reach this agent with all of its access. Create a dedicated agent to limit what they can do." corner />
             </div>
-            <label>Messages per hour<input
+            <label class="flex! items-center gap-2">
+              <input v-model="form.unlimitedMessages" type="checkbox" class="w-auto!">
+              Remove hourly limits for this bot and each person
+            </label>
+            <label v-if="!form.unlimitedMessages">Messages per hour<input
               v-model="form.maxMessagesPerHour"
               type="number"
               min="1"
               max="100"
             ></label>
-            <label v-if="form.accessMode === 'everyone'">Messages per person per hour<input
+            <label v-if="!form.unlimitedMessages && form.accessMode === 'everyone'">Messages per person per hour<input
               v-model="form.maxPerPersonPerHour"
               type="number"
               min="1"

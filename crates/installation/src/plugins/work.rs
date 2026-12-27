@@ -291,17 +291,19 @@ fn limits(db: &Db<'_>, connection: &Connection, author: &str, time: i64) -> Resu
     };
     let rate_key = format!("plugin-rate:{}:{hour}", connection.id);
     let count = used(&rate_key)?;
-    if count >= u64::from(connection.max_messages_per_hour) {
+    if !connection.unlimited_messages && count >= u64::from(connection.max_messages_per_hour) {
         return Err(Error::too_many_requests(
             "Connection message limit reached.",
         ));
     }
     let mut counters = vec![(rate_key, count)];
-    // When anyone can write, nobody may use up the whole connection alone.
+    // Keep counting during an unlimited interval in case the owner restores the caps.
     if connection.access_mode == AccessMode::Everyone {
         let key = format!("plugin-rate:{}:{author}:{hour}", connection.id);
         let personal = used(&key)?;
-        if personal >= u64::from(connection.max_per_person_per_hour) {
+        if !connection.unlimited_messages
+            && personal >= u64::from(connection.max_per_person_per_hour)
+        {
             return Err(Error::too_many_requests("Personal message limit reached."));
         }
         counters.push((key, personal));
@@ -384,10 +386,17 @@ pub async fn submit(s: &Service, context: &Context, args: &Value) -> Result<Valu
     let content = text(args, "text").trim().to_owned();
     let thread = text(args, "thread").to_owned();
     let shared = args["shared"] == true;
+    let reply_to = text(args, "replyTo").to_owned();
+    let delivery = if args["preferSteer"] == true {
+        crate::chats::Delivery::PreferSteer
+    } else {
+        crate::chats::Delivery::AsRequested
+    };
     let reply = args.get("reply").cloned().unwrap_or(Value::Null);
     if content.len() > 50_000
         || thread.chars().count() > 200
         || (shared && thread.is_empty())
+        || (!reply_to.is_empty() && (!shared || reply_to.chars().count() > 200))
         || serde_json::to_string(&reply)?.len() > 4096
     {
         return Err(Error::bad("Invalid conversation message."));
@@ -417,7 +426,16 @@ pub async fn submit(s: &Service, context: &Context, args: &Value) -> Result<Valu
                 }
                 limits(db, &connection, &author, plugins.rate_limit_now())?;
                 let binding_key = binding(&connection, &author, &thread, shared);
-                let bound = db.kv(&binding_key)?.and_then(|value| value.as_str().map(str::to_owned));
+                // A direct reply names a previous shared message. Its own ID becomes
+                // an alias, so a reply to that reply still reaches the original thread.
+                // Never look up a personal binding through this path.
+                let parent = if reply_to.is_empty() {
+                    None
+                } else {
+                    db.kv(&binding(&connection, &author, &reply_to, true))?
+                };
+                let bound = parent.or(db.kv(&binding_key)?)
+                    .and_then(|value| value.as_str().map(str::to_owned));
                 let usable = bound
                     .as_deref()
                     .and_then(|id| db.conversation_boundary(id).ok().flatten())
@@ -451,20 +469,19 @@ pub async fn submit(s: &Service, context: &Context, args: &Value) -> Result<Valu
                 let chat_id = text(&chat, "id").to_owned();
                 db.set(&binding_key, &json!(chat_id), None)?;
                 let owner_key = format!("plugin-conversation:{chat_id}");
-                let started_by = db
-                    .kv(&owner_key)?
-                    .and_then(|owner| owner["startedBy"].as_str().map(str::to_owned))
-                    .unwrap_or_else(|| author.clone());
+                let owner = db.kv(&owner_key)?.unwrap_or_default();
+                let started_by = owner["startedBy"].as_str().unwrap_or(&author);
+                let root = owner["thread"].as_str().unwrap_or(&thread);
                 db.set(
                     &owner_key,
-                    &json!({ "connectionId": connection.id, "thread": thread, "startedBy": started_by }),
+                    &json!({ "connectionId": connection.id, "thread": root, "startedBy": started_by }),
                     None,
                 )?;
-                Ok(Ok(chat_id))
+                Ok(Ok((chat_id, root.to_owned())))
             })
             .await?
     };
-    let chat_id = match resolved {
+    let (chat_id, thread) = match resolved {
         Ok(chat_id) => chat_id,
         Err(receipt) => return Ok(receipt),
     };
@@ -554,11 +571,13 @@ pub async fn submit(s: &Service, context: &Context, args: &Value) -> Result<Valu
             }
             let counters = limits(db, &connection, &author, plugins.rate_limit_now())?;
             let message_id = id();
-            let queued = crate::chats::send_as_in(
-                db,
-                &chat_id,
-                json!({ "id": message_id, "text": content, "attachmentIds": attachment_ids }),
-                &origin,
+            let message = crate::chats::parse_message(json!({
+                "id": message_id,
+                "text": content,
+                "attachmentIds": attachment_ids,
+            }))?;
+            let queued = crate::chats::send_with_delivery(
+                db, &chat_id, message, None, &origin, delivery,
             )?;
             crate::admission_priority::record_plugin_person(db, &message_id)?;
             counters.increment(db)?;
@@ -980,6 +999,8 @@ fn read_turn<T>(
 /// during that turn. Never exports tools, reasoning or unrelated turns.
 #[derive(Debug)]
 pub struct Reply {
+    /// All messages that joined a single turn share this delivery nonce source.
+    pub response_id: String,
     pub text: String,
     pub status: &'static str,
     pub files: Vec<Value>,
@@ -996,8 +1017,8 @@ pub async fn reply(
     s.store.read(move |db| read_turn(db, &expected, &delivery, |db, _, phase| {
         match phase {
             Turn::Waiting | Turn::Working { .. } => Ok(None),
-            Turn::Stopped { failed: false } => Ok(Some(Reply { text: "Stopped. Write again to continue.".into(), status: "cancelled", files: Vec::new() })),
-            Turn::Stopped { failed: true } => Ok(Some(Reply { text: "The agent could not finish this request. Review the conversation in Cairn.".into(), status: "failed", files: Vec::new() })),
+            Turn::Stopped { failed: false } => Ok(Some(Reply { response_id: delivery.id.clone(), text: "Stopped. Write again to continue.".into(), status: "cancelled", files: Vec::new() })),
+            Turn::Stopped { failed: true } => Ok(Some(Reply { response_id: delivery.id.clone(), text: "The agent could not finish this request. Review the conversation in Cairn.".into(), status: "failed", files: Vec::new() })),
             Turn::Done { delivered, end, run, status } => {
                 // A retried, resumed or moved turn answers with its last attempt.
                 let answered: i64 = db.0.query_row(
@@ -1029,7 +1050,8 @@ pub async fn reply(
                         _ => "The agent finished without a text reply. Open the conversation in Cairn.",
                     }.into()
                 });
-                Ok(Some(Reply { text, status, files }))
+                let response_id = crate::auth::hex_digest(&format!("{run}:{end}"));
+                Ok(Some(Reply { response_id, text, status, files }))
             }
         }
     })).await

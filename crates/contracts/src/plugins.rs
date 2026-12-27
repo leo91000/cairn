@@ -149,6 +149,9 @@ pub struct PluginConnection {
     pub user_ids: Vec<String>,
     #[serde(default)]
     pub people: Vec<PluginLabel>,
+    /// Disable both hourly caps. Pending work remains bounded.
+    #[serde(default)]
+    pub unlimited_messages: bool,
     #[serde(default = "messages")]
     #[schemars(range(min = 1, max = 100))]
     pub max_messages_per_hour: u32,
@@ -203,6 +206,9 @@ pub struct PluginConfiguration {
     #[serde(default)]
     #[schemars(length(max = 100))]
     pub people: Vec<PluginLabel>,
+    /// Disable both hourly caps. Pending work remains bounded.
+    #[serde(default)]
+    pub unlimited_messages: bool,
     #[serde(default = "messages")]
     #[schemars(range(min = 1, max = 100))]
     pub max_messages_per_hour: u32,

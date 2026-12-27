@@ -8058,6 +8058,11 @@
             "null"
           ]
         },
+        "unlimitedMessages": {
+          "default": false,
+          "description": "Disable both hourly caps. Pending work remains bounded.",
+          "type": "boolean"
+        },
         "userIds": {
           "default": [],
           "items": {
@@ -18886,6 +18891,11 @@
         "status": {
           "$ref": "#/definitions/PluginStatus"
         },
+        "unlimitedMessages": {
+          "default": false,
+          "description": "Disable both hourly caps. Pending work remains bounded.",
+          "type": "boolean"
+        },
         "usage": {
           "$ref": "#/definitions/PluginUsage"
         },
@@ -18911,6 +18921,7 @@
         "accessMode",
         "userIds",
         "people",
+        "unlimitedMessages",
         "maxMessagesPerHour",
         "maxPerPersonPerHour",
         "status",

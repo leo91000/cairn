@@ -24,6 +24,7 @@ data class PluginConnection(
     val secretKeys: List<String> = listOf(),
     val settings: JsonObject,
     val status: PluginStatus,
+    val unlimitedMessages: Boolean = false,
     val usage: PluginUsage,
     val userIds: List<String> = listOf(),
 ) {

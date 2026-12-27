@@ -90,7 +90,7 @@ local function form(event: any): any
     local values = event.values or {}
     local options, derived, errors, view = {}, {}, {}, {}
     -- Answering every message needs the text of messages that don't mention the bot.
-    if values.everyMessage then
+    if values.everyMessage or values.feedbackMode then
         derived.messageContent = true
     end
     if event.submit then
@@ -176,7 +176,8 @@ return {
 
     view = function(event)
         local values = event.instance.settings
-        local listens = if values.everyMessage then "Every message in the channel"
+        local listens = if values.feedbackMode then "Every message, with immediate threads"
+            elseif values.everyMessage then "Every message in the channel"
             elseif values.messageContent then "Mentions, and replies in its threads"
             else "Mentions only"
         return {

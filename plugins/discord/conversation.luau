@@ -33,6 +33,16 @@ local function createThread(channel: string, message: string, name: string): str
     return if ok and response.status < 300 and response.json then response.json.id else nil
 end
 
+-- A direct channel reply can itself be a reply to another reply.
+-- The host resolves the whole chain before delivering any progress or answer.
+local function route(event: any)
+    local reply = event.reply
+    if reply.follow and event.thread ~= reply.message then
+        reply.channel = event.thread
+        reply.threaded = true
+    end
+end
+
 -- Progress and silent replies must never open a deferred thread.
 local function currentChannel(reply: any): string?
     return if reply.deferred then cairn.storage.get("thread:" .. reply.message) else reply.channel
@@ -169,9 +179,11 @@ return {
 
         -- In a support channel, messages that don't mention the bot are handled quietly:
         -- no reaction or thread until the agent decides an answer is needed.
-        local quiet = event.everyMessage and not event.mentioned and not event.threadId
+        local quiet = event.everyMessage and not event.feedback and not event.mentioned and not event.threadId
         local prompt = value
-        if event.everyMessage and not event.threadId then
+        if event.feedback then
+            prompt = "(Discord feedback from " .. event.author.name .. ")\n\n" .. value
+        elseif event.everyMessage and not event.threadId then
             prompt = "(Message from " .. event.author.name .. " in the Discord support channel. "
                 .. "If it needs no answer from you, reply with exactly " .. SILENT .. ".)\n\n" .. value
         end
@@ -182,7 +194,7 @@ return {
         else
             react(origin, event.id, EMOJI.seen, true)
         end
-        if not thread then
+        if not thread and not event.parentMessage then
             -- Each new request gets its own thread; without permission, stay in the channel.
             thread = createThread(event.channelId, event.id, title(value))
         end
@@ -193,11 +205,16 @@ return {
         local reply = if quiet
             then { channel = event.channelId, source = origin, message = event.id, deferred = true, title = title(value) }
             else { channel = thread or event.channelId, source = origin, message = event.id, threaded = thread ~= nil }
+        if event.parentMessage then
+            reply.follow = true
+        end
         local ok, code = pcall(cairn.conversations.submit, {
             text = prompt,
             files = files,
-            thread = thread or event.channelId,
-            shared = thread ~= nil,
+            thread = thread or (if event.feedback then event.id else event.channelId),
+            shared = thread ~= nil or event.feedback == true,
+            replyTo = event.parentMessage,
+            preferSteer = event.feedback == true,
             reply = reply,
         })
         if not ok and not quiet then
@@ -253,6 +270,7 @@ return {
 
     -- Every few seconds while the agent works: keep "typing…" visible and show the step.
     progress = function(event)
+        route(event)
         -- Quiet requests stay invisible until the agent decides to answer.
         local channel = currentChannel(event.reply)
         if not channel then
@@ -290,6 +308,7 @@ return {
     end,
 
     question = function(event)
+        route(event)
         local channel = destination(event.reply)
         local question = event.question
         local lines, rows, secret = { QUESTION_HEADING }, {}, false
@@ -366,6 +385,7 @@ return {
     end,
 
     reply = function(event)
+        route(event)
         local silent = string.match(event.text, "^%s*" .. SILENT .. "%s*$") ~= nil
         local channel = if silent then currentChannel(event.reply) else destination(event.reply)
         local key = "status:" .. event.deliveryId
@@ -404,7 +424,8 @@ return {
             table.insert(parts, skipped .. " more deliverable" .. (if skipped > 1 then "s are" else " is") .. " available in Cairn.")
         end
         local index = if event.state then event.state.chunk else 0
-        local nonce = string.sub((string.gsub(event.deliveryId, "-", "")), 1, 20)
+        -- Multiple messages may steer one turn. Discord should display its answer once.
+        local nonce = string.sub((string.gsub(event.responseId or event.deliveryId, "-", "")), 1, 20)
         while index < #parts do
             local body: any = {
                 content = parts[index + 1],

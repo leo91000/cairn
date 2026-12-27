@@ -28,6 +28,7 @@ data class PluginConfiguration(
     val sharedFrom: String? = null,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val token: String? = null,
+    val unlimitedMessages: Boolean = false,
     val userIds: List<String> = listOf(),
 ) {
     init {

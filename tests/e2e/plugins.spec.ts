@@ -209,6 +209,10 @@ test('Discord bots are set up through the package’s own form and keep the toke
   await expect(editor.getByRole('radio', { name: /#support/ })).toBeChecked()
   await editor.getByRole('button', { name: 'Who can talk to it' }).click()
   await editor.getByRole('radio', { name: /Only people I add/ }).check()
+  const unlimited = editor.getByRole('checkbox', { name: /Remove hourly limits/ })
+  await expect(unlimited).not.toBeChecked()
+  await unlimited.check()
+  await expect(editor.getByLabel('Messages per hour')).toHaveCount(0)
   await editor.getByLabel('Person’s ID').fill('300')
   await editor.getByRole('button', { name: 'Add', exact: true }).click()
   await editor.getByRole('button', { name: 'Agents for rules' }).click()
@@ -217,6 +221,8 @@ test('Discord bots are set up through the package’s own form and keep the toke
   await expect(bot.getByText('1 person · only listed people')).toBeVisible()
   const savedBot = (await workspace.api('/api/plugins')).connections[0]
   expect(savedBot.settings.channelName).toBe('support')
+  expect(savedBot.unlimitedMessages).toBe(true)
+  await expect(bot.getByText(/No hourly limit/)).toBeVisible()
 
   // The agent's page lists the delegation read-only; changing its access offers to reapprove it.
   const botId = savedBot.id
@@ -907,6 +913,7 @@ test('bot warnings include the current instance and new draft plugin grants', as
     secretKeys: [],
     usage: { hour: 0 },
     activity: [],
+    unlimitedMessages: false,
     maxMessagesPerHour: 20,
     maxPerPersonPerHour: 5,
   }

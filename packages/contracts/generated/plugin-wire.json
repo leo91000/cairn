@@ -27,6 +27,7 @@
           },
           "scope": true
         },
+        "unlimitedMessages": false,
         "userIds": []
       },
       "instanceId": null,
@@ -162,6 +163,7 @@
           "message": null,
           "state": "disconnected"
         },
+        "unlimitedMessages": false,
         "usage": {
           "hour": 0
         },
@@ -199,6 +201,7 @@
           "message": null,
           "state": "disconnected"
         },
+        "unlimitedMessages": false,
         "usage": {
           "hour": 0
         },
@@ -236,6 +239,7 @@
           "message": null,
           "state": "disconnected"
         },
+        "unlimitedMessages": false,
         "usage": {
           "hour": 0
         },

@@ -126,6 +126,7 @@ internal fun InstanceEditor(
             )
         }
     var person by remember(initial.id) { mutableStateOf("") }
+    var unlimited by remember(initial.id) { mutableStateOf(initial.unlimitedMessages) }
     var perHour by remember(initial.id) { mutableStateOf(initial.maxMessagesPerHour.toString()) }
     var perPerson by
         remember(initial.id) { mutableStateOf((initial.maxPerPersonPerHour ?: 5).toString()) }
@@ -423,6 +424,7 @@ internal fun InstanceEditor(
                 accessMode = accessMode,
                 userIds = people.map { it.id },
                 people = people,
+                unlimitedMessages = unlimited,
                 maxMessagesPerHour = perHour.toIntOrNull() ?: 20,
                 maxPerPersonPerHour = perPerson.toIntOrNull() ?: 5,
                 agentIds = grants.takeIf { creating && it.isNotEmpty() },
@@ -798,14 +800,21 @@ internal fun InstanceEditor(
                         agentId = it
                     }
                     Note("Les personnes auront tous les accès de cet agent.")
-                    Field(
-                        "Messages par heure",
-                        perHour,
-                        { perHour = it.filter(Char::isDigit).take(3) },
-                        enabled = !state.busy,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    )
-                    if (accessMode == "everyone")
+                    Toggle(
+                        "Supprimer les limites horaires du bot et de chaque personne",
+                        unlimited,
+                    ) {
+                        if (!state.busy) unlimited = it
+                    }
+                    if (!unlimited)
+                        Field(
+                            "Messages par heure",
+                            perHour,
+                            { perHour = it.filter(Char::isDigit).take(3) },
+                            enabled = !state.busy,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        )
+                    if (!unlimited && accessMode == "everyone")
                         Field(
                             "Messages par personne et par heure",
                             perPerson,

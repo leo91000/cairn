@@ -897,12 +897,18 @@ abstract class PluginsCases {
             continueSetup()
             // The bot's card behind the editor names the same agent.
             compose.onNode(hasText("Helper") and hasClickAction()).performScrollTo().performClick()
+            compose
+                .onNodeWithText("Supprimer les limites horaires du bot et de chaque personne")
+                .performScrollTo()
+                .performClick()
+            compose.onNodeWithText("Messages par heure").assertDoesNotExist()
             compose.onNodeWithText("Nom").performScrollTo().performTextInput("#support on Acme")
             capture("plugin-discord-setup")
             continueSetup("Enregistrer")
             compose.waitUntil(10000) { saved.isNotEmpty() }
             val payload = wireJson.parseToJsonElement(saved.single()).jsonObject
             assertEquals("synthetic_android_token", payload["token"]?.jsonPrimitive?.content)
+            assertEquals("true", payload["unlimitedMessages"]?.jsonPrimitive?.content)
             assertEquals(
                 buildJsonObject {
                     put("guildId", "100")

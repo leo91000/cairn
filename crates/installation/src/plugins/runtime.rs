@@ -372,6 +372,7 @@ pub async fn pump(s: &Service, connection: &Connection, session: &mut Session) -
             "conversation": delivery.chat_id,
             "userId": delivery.user_id,
             "thread": delivery.thread,
+            "responseId": reply.response_id,
             "text": reply.text,
             "status": reply.status,
             "files": reply.files,

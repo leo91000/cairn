@@ -953,6 +953,163 @@ async fn finish_turn(s: &Service, delivery: &Value, answer: &str) {
 }
 
 #[tokio::test]
+async fn discord_feedback_keeps_direct_and_nested_replies_on_the_original_turn() {
+    let (_root, s, original) = fixture().await;
+    let (mock, server) = mock(&s).await;
+    let mut setup = common::instance_configuration(&original);
+    setup["settings"]["feedbackMode"] = json!(true);
+    setup["accessMode"] = json!("everyone");
+    setup["maxMessagesPerHour"] = json!(1);
+    setup["maxPerPersonPerHour"] = json!(1);
+    setup["unlimitedMessages"] = json!(true);
+    let saved = common::save_plugin(&s, "discord", &setup, Some(&original.id))
+        .await
+        .unwrap();
+    assert_eq!(saved["settings"]["messageContent"], true);
+    let connection = s
+        .store
+        .plugin_instance(&original.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(connection.unlimited_messages);
+    let mut session = session(&s, "discord").await;
+    let feedback = |id: &str, user: &str, parent: Option<&str>| {
+        let mut event = message(id, user, "Feedback");
+        event["mentions"] = json!([]);
+        if let Some(parent) = parent {
+            event["type"] = json!(19);
+            event["message_reference"] = json!({ "message_id": parent, "channel_id": "200" });
+        }
+        event
+    };
+    assert!(
+        accept(&s, &connection, feedback("710", "301", None))
+            .await
+            .unwrap()
+    );
+    runtime::pump(&s, &connection, &mut session).await.unwrap();
+    let first = common::plugin_deliveries(&s.store).await.unwrap().remove(0);
+    assert_eq!(first["reply"]["channel"], "710");
+    let chat = text(&first, "chatId").to_owned();
+    start_delivery_turn(&s, &first).await;
+    s.store
+        .change_run(
+            &chat,
+            cairn_installation::runs::RunChanges::status(cairn_contracts::RunStatus::Running),
+        )
+        .await
+        .unwrap();
+    common::set_checkpoint(
+        &s.store,
+        &chat,
+        json!({ "launched": true, "launchedTurn": first["id"] }),
+    )
+    .await;
+    assert!(
+        accept(&s, &connection, feedback("711", "302", Some("710")))
+            .await
+            .unwrap()
+    );
+    runtime::pump(&s, &connection, &mut session).await.unwrap();
+    let messages = s
+        .store
+        .read({
+            let chat = chat.clone();
+            move |db| db.messages(&chat)
+        })
+        .await
+        .unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[1]["mode"], "steer");
+
+    // Both deliveries have the same final answer. The deterministic nonce lets
+    // Discord collapse the two attempts even when they arrive on different ticks.
+    s.store
+        .event(
+            &chat,
+            &EventKind::ChatUser,
+            "",
+            Some(json!({ "messageId": messages[1]["id"], "turnMessageId": first["id"] })),
+        )
+        .await
+        .unwrap();
+    complete_turn(&s, &chat, "Thanks for both details").await;
+    due(&s).await;
+    runtime::pump(&s, &connection, &mut session).await.unwrap();
+    let replies = mock.posts("/api/v10/channels/710/messages").await;
+    assert_eq!(replies.len(), 2);
+    assert_eq!(replies[0]["content"], "Thanks for both details");
+    assert_eq!(replies[0]["nonce"], replies[1]["nonce"]);
+    assert_eq!(replies[1]["enforce_nonce"], true);
+
+    s.store
+        .change_run(
+            &chat,
+            cairn_installation::runs::RunChanges::status(cairn_contracts::RunStatus::Succeeded),
+        )
+        .await
+        .unwrap();
+    assert!(
+        accept(&s, &connection, feedback("712", "301", Some("711")))
+            .await
+            .unwrap()
+    );
+    runtime::pump(&s, &connection, &mut session).await.unwrap();
+    let messages = s
+        .store
+        .read({
+            let chat = chat.clone();
+            move |db| db.messages(&chat)
+        })
+        .await
+        .unwrap();
+    assert_eq!(messages.len(), 3);
+    assert_eq!(messages[2]["mode"], "queue");
+    let nested = common::plugin_deliveries(&s.store).await.unwrap().remove(0);
+    assert_eq!(nested["thread"], "710");
+    let mut in_thread = feedback("713", "301", None);
+    in_thread["channel_id"] = json!("710");
+    assert!(
+        accept_in(&s, &connection, &["710"], in_thread)
+            .await
+            .unwrap()
+    );
+    runtime::pump(&s, &connection, &mut session).await.unwrap();
+    let linked = common::plugin_activity(&s.store).await.unwrap();
+    assert_eq!(linked.len(), 4);
+    assert!(linked.iter().all(|activity| activity["chatId"] == chat));
+    assert_eq!(
+        mock.called("POST", "/api/v10/channels/200/messages/").await,
+        1
+    );
+    assert!(
+        accept(&s, &connection, feedback("714", "301", None))
+            .await
+            .unwrap()
+    );
+    runtime::pump(&s, &connection, &mut session).await.unwrap();
+    let activity = common::plugin_activity(&s.store).await.unwrap();
+    assert_eq!(activity.len(), 5);
+    assert_eq!(activity.iter().filter(|a| a["chatId"] != chat).count(), 1);
+    let mut capped = common::instance_configuration(&connection);
+    capped["unlimitedMessages"] = json!(false);
+    common::save_plugin(&s, "discord", &capped, Some(&original.id))
+        .await
+        .unwrap();
+    assert!(
+        !s.store
+            .plugin_instance(&original.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .unlimited_messages
+    );
+    session.stop().await;
+    server.abort();
+}
+
+#[tokio::test]
 async fn public_support_channels_accept_any_agent_and_stay_quiet_when_nothing_is_needed() {
     let (_root, s, connection) = fixture().await;
     s.plugins.fix_rate_limit_time(now());
