@@ -16,32 +16,35 @@ lists under **Access**. The page keeps a single draft and reviews
 sensitive changes (new powers, secrets, reductions that stop work, suspended plugin
 delegations) before saving. Machines and plugin instances only list their agents.
 
-**Allow access to the current Cairn installation** is also opt-in, including for
+**Manage this installation** is also opt-in, including for
 Main and existing agents. The owner enables it in the web or Android agent editor.
 It automatically supplies `cairn_installation` to Codex and Claude Code, without
 a server URL, personal access token, or OAuth setup. This delegates the complete
 public management catalogue across the installation: agents, projects, global
 and project skills, MCP connections, conversations and run history. This authority applies
 even when the agent's direct resource, plugin or node permissions are restricted.
-It includes creating empty profiles, reducing permissions and managing other
-agents' work. Account administration remains outside the public MCP catalogue.
+It includes managing other agents and their work. Account administration
+remains outside the public MCP catalogue.
 
-**Create and administer agents** is a separate owner decision. Open **Agents**,
-select the trusted agent, open **Access** and, under **Elevated rights**, enable
-**Manage this installation** followed by **Create and administer agents**. Review and save.
-Start a new conversation as the owner. Use a direct conversation that meets the
+To grant access, start a direct conversation as the owner that meets the
 [writer requirements](HOOK-RULES.md#agents-with-installation-access).
+With **Manage this installation**, the agent can use `save_agent` and
+revision-guarded `replace_agent` to configure another idle agent within its
+own permissions. The owner's current rules can use that agent. Agents shared
+with members or bots, agents with saved browser sessions and agents with
+unfinished work remain protected. Use `replace_agent_plugin_grants` with the
+returned revision for selected contributions and `runCredentialInstances`.
+The caller must already hold the requested grants and selected supplier.
 
-The agent can now use `save_agent` and revision-guarded `replace_agent` to
-configure private agents within its own permissions. Include specific native
-nodes in `settings.access.nodes`, list preferences in `settings.nodePriorities`
-and explicitly list approved administrator machines in `review.nativeNodeReviews`.
-Use `replace_agent_plugin_grants` with the returned revision for selected
-contributions and `runCredentialInstances`. A full grant alone supplies no
-credentials. The agent cannot grant administration, give account access,
-elevate a host or reapprove a bot. Its existing node management rights are unchanged. Turning off administration prevents further grants.
-Review existing agents separately to remove rights already issued.
-See [ADR-0102](adr/0102-bounded-agent-administration.md).
+**Grant native administrator access** is a separate owner decision under
+**Agents → Access → Elevated rights**. This mode restricts all profile edits
+to eligible targets. To copy an existing host approval, select specific native
+nodes in `settings.access.nodes` and list the approved administrator machines
+in `review.nativeNodeReviews`. Turning off this option leaves ordinary grants
+available until installation management is disabled. Neither action removes
+previously issued grants. An agent cannot enable this option, share a profile
+with an account, elevate a host or reapprove a bot.
+See [ADR-0109](adr/0109-installation-agent-management.md).
 
 **Give work to other agents** (task delegation) is a narrower opt-in power in the same section. It gives a
 conversation's agent the `cairn_workspace` tools `delegate_task`, `task_status` and

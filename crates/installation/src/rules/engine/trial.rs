@@ -14,8 +14,10 @@ use cairn_contracts::{
 use conversations::Stored;
 use std::time::Duration;
 
-/// Events tried, among as many kept from the source and as many rules received.
+/// Events tried, among those kept from the source and those that rules received.
 const EVENTS: usize = 20;
+/// Received events looked at, since the agent may not receive some of them.
+const HISTORY: usize = 100;
 const OCCURRENCES: usize = 3;
 const ACTIONS: usize = 50;
 /// After this long, the remaining events are left out.
@@ -248,7 +250,7 @@ fn history(
          AND json_extract(t.event,'$.instanceId') IS ?3 \
          GROUP BY t.event_id ORDER BY max(t.created_at) DESC LIMIT ?4",
     )?;
-    let rows = statement.query_map(params![creator, hook, instance, EVENTS as i64], |row| {
+    let rows = statement.query_map(params![creator, hook, instance, HISTORY as i64], |row| {
         crate::store::columns::json::<Json>(row, 0)
     })?;
     let mut events = Vec::new();
@@ -366,6 +368,9 @@ async fn attempt(
                 skipped = true;
                 Ok(json!({ "started": false, "skipped": true }))
             }
+            _ if let Some(problem) = conversations::too_many_authors(&acting.cursor) => {
+                Err(problem)
+            }
             RuleAction::StoreValue {
                 scope: RuleValueScope::Rule,
                 name,
@@ -467,15 +472,17 @@ async fn foreseen(
     input: &Json,
     stored: &[Stored],
 ) -> Result<std::result::Result<Option<Json>, String>> {
+    let depth = conversations::chain_depth(event).saturating_add(1);
+    if let Err(error) = conversations::admissible(depth, action, input) {
+        return Ok(Err(error.message));
+    }
+
     let met = match creator(trying).filter(|_| !unsure) {
         Some(creator) => {
-            let depth = conversations::chain_depth(event).saturating_add(1);
             let (action, input, stored) = (action.clone(), input.clone(), stored.to_vec());
             let met = s
                 .store
-                .read(move |db| {
-                    conversations::foreseen(db, &creator, depth, &action, &input, &stored)
-                })
+                .read(move |db| conversations::foreseen(db, &creator, &action, &input, &stored))
                 .await;
             match met {
                 Ok(silent) => Ok(silent),
@@ -494,13 +501,14 @@ async fn foreseen(
     Ok(met)
 }
 
-/// The checks of the engine on a text it sends.
+/// The checks of the engine on what it sends or remembers.
 fn sendable(action: &RuleAction, input: &Json) -> std::result::Result<(), String> {
     match action {
         RuleAction::StartAgent { .. } => conversations::text_input(input, "prompt", "prompt"),
         RuleAction::SteerConversation { .. } => {
             conversations::text_input(input, "message", "message")
         }
+        RuleAction::StoreValue { .. } => conversations::encoded_value(&input["value"]),
         _ => return Ok(()),
     }
     .map(drop)

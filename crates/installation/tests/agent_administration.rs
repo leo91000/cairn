@@ -67,6 +67,115 @@ fn create(name: &str) -> Value {
 }
 
 #[tokio::test]
+async fn installation_access_can_provision_an_agent_and_add_skills_to_an_owners_rule_target() {
+    let f = Fixture::new().await;
+    let manager =
+        f.s.agent_fixture(
+            json!({
+                "name": "Omni", "access": { "installation": true, "delegation": true }
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let manager = text(&manager, "id");
+    let skill = "global/review";
+    let (status, saved) = f.put(OWNER, "/api/skills/global/review", json!({
+        "content": "---\nname: review\ndescription: Check changes\n---\nReview the project.\n"
+    })).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let bearer = conversation(&f, OWNER, manager).await;
+    let worker = call(&f, &bearer, "save_agent", create("wwbot")).await;
+    let target = text(&worker, "id");
+    let (status, rule) = f
+        .post(
+            OWNER,
+            "/api/hook-rules",
+            json!({
+                "definition": {
+                    "name": "Check PRs",
+                    "trigger": { "type": "clock", "cron": "0 9 * * 1", "timezone": "UTC" },
+                    "executionAgentId": target,
+                    "limits": cairn_contracts::HookRuleLimits::default(),
+                    "steps": [{
+                        "type": "action", "id": "start",
+                        "action": {
+                            "type": "startAgent", "agentId": target,
+                            "prompt": { "type": "literal", "value": "Check open PRs." }
+                        }
+                    }]
+                }
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{rule}");
+    let edit = common::agent_fixture::agent_command(
+        &f.s,
+        json!({
+            "access": { "skills": [skill] }
+        }),
+        Some(target),
+    )
+    .await
+    .unwrap();
+    common::relay_fixture::allow_member(&f.s, MEMBER, manager).await;
+    let member = conversation(&f, MEMBER, manager).await;
+    denied(&f, &member, "replace_agent", edit.clone()).await;
+    let (_, delegated) = f.delegated(manager, manager).await;
+    denied(&f, &delegated, "replace_agent", edit.clone()).await;
+    let mut excessive = edit.clone();
+    excessive["settings"]["access"]["browser"] = true.into();
+    denied(&f, &bearer, "replace_agent", excessive).await;
+
+    // A scheduled owner turn cannot grant permissions on the owner's behalf.
+    let (status, chat) = f
+        .post(OWNER, "/api/chats", json!({ "agentId": manager }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{chat}");
+    let chat = text(&chat, "id");
+    let at = now() + 1_000;
+    let (status, saved) = f
+        .post(
+            OWNER,
+            &format!("/api/chats/{chat}/followups"),
+            json!({ "id": id(), "action": "schedule", "at": at, "text": "Review changes." }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    while now() < at {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let scheduled = fixture::running_conversation(&f.s, chat).await;
+    denied(&f, &scheduled, "replace_agent", edit.clone()).await;
+
+    // A target waiting for a future message is not idle until it is cancelled.
+    let (status, chat) = f
+        .post(OWNER, "/api/chats", json!({ "agentId": target }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{chat}");
+    let path = format!("/api/chats/{}/followups", text(&chat, "id"));
+    let (status, pending) = f.post(
+        OWNER,
+        &path,
+        json!({ "id": id(), "action": "schedule", "at": now() + 60_000, "text": "Check the PR." }),
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{pending}");
+    denied(&f, &bearer, "replace_agent", edit.clone()).await;
+    let (status, cancelled) = f
+        .post(
+            OWNER,
+            &path,
+            json!({ "id": pending["id"], "revision": pending["revision"], "action": "cancel" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{cancelled}");
+
+    let updated = call(&f, &bearer, "replace_agent", edit.clone()).await;
+    assert_eq!(updated["access"]["skills"], json!([skill]));
+    denied(&f, &bearer, "replace_agent", edit).await;
+}
+
+#[tokio::test]
 async fn omni_creates_and_administers_a_private_native_claude_agent() {
     let f = Fixture::new().await;
     let github = github::Github::start(f._root.path()).await;
@@ -428,6 +537,11 @@ async fn only_an_owner_can_enable_administration_and_only_a_new_owner_turn_can_u
 
 #[tokio::test]
 async fn selected_grants_keep_their_roots_and_their_credential_supplier() {
+    check_grant_scope(true).await;
+    check_grant_scope(false).await;
+}
+
+async fn check_grant_scope(native_admin: bool) {
     let f = Fixture::new().await;
     let github = github::Github::start(f._root.path()).await;
     github.attach(&f.s);
@@ -435,7 +549,7 @@ async fn selected_grants_keep_their_roots_and_their_credential_supplier() {
         f.s.agent_fixture(
             json!({
                 "name": "Scoped manager",
-                "access": { "installation": true, "agentAdministration": true },
+                "access": { "installation": true, "agentAdministration": native_admin },
             }),
             None,
         )
@@ -500,9 +614,16 @@ async fn selected_grants_keep_their_roots_and_their_credential_supplier() {
             .unwrap()
             .contains(&scoped(fixture::support()))
     );
+    let another = call(&f, &bearer, "save_agent", create("Another")).await;
     f.remove_for(manager).await;
     let mut stale = command(scoped(fixture::support()), &first);
-    stale["revision"] = saved["revision"].clone();
+    if native_admin {
+        stale["revision"] = saved["revision"].clone();
+    } else {
+        // A no-op is still allowed for an ordinary manager. A new grant is not.
+        stale["agentId"] = another["id"].clone();
+        stale["revision"] = another["revision"].clone();
+    }
     denied(&f, &bearer, operation, stale).await;
 }
 
@@ -922,10 +1043,16 @@ async fn administrators_can_only_pass_on_issued_mcp_revisions_and_tools() {
         config["enabledTools"] = json!(["read"]);
         let server = f.s.mcp_fixture(config.clone(), None).await.unwrap();
         let connection = text(&server, "id");
-        let manager = f.s.agent_fixture(json!({
-            "name": "Manager",
-            "access": { "installation": true, "agentAdministration": true, "mcps": [connection] },
-        }), None).await.unwrap();
+        let manager =
+            f.s.agent_fixture(
+                json!({
+                    "name": "Manager",
+                    "access": { "installation": true, "mcps": [connection] },
+                }),
+                None,
+            )
+            .await
+            .unwrap();
         let bearer = conversation(&f, OWNER, text(&manager, "id")).await;
         let mut input = create("Worker");
         input["settings"]["access"]["mcps"] = json!([connection]);

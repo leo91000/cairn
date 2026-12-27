@@ -740,7 +740,7 @@ internal fun PowersSection(
     ) {
         Explained(
             "Droits élevés",
-            "Seul le propriétaire peut accorder ou retirer le pouvoir d’administrer des agents et les accès des comptes.",
+            "Seul le propriétaire peut autoriser cet agent à transmettre les droits administrateur natifs et gérer les accès des comptes.",
         ) {
             Text(
                 "Droits élevés",
@@ -751,23 +751,23 @@ internal fun PowersSection(
         }
         SwitchRow(
             "Gérer l’installation Cairn",
-            "Contrôle toute l’installation, même avec des accès restreints",
+            "Contrôle toute l’installation et peut transmettre ses droits à d’autres agents",
             access.installation,
             enabled = !saving && access.agentAdministration != true,
             power = true,
             help =
-                "Gérer les projets, skills, connexions MCP et conversations de toute l’installation, même avec des accès restreints. Ce droit seul permet de créer des profils vides et de réduire les permissions.",
+                "Gérer les projets, skills, connexions MCP et conversations de toute l’installation, même avec des accès restreints. Dans une conversation directe dont vous êtes le seul auteur, cet agent peut créer des agents et transmettre ses propres droits, y compris les identifiants de plugins, aux agents inactifs utilisés uniquement par vous et vos règles. Les droits accordés restent en place après révocation.",
         ) { on ->
             change { it.copy(installation = on) }
         }
         SwitchRow(
-            "Créer et administrer des agents",
-            "Peut donner ses droits à d’autres agents, sans confirmation",
+            "Accorder les droits administrateur natifs",
+            "Peut aussi accorder sudo sans mot de passe sur les machines approuvées",
             access.agentAdministration == true,
             enabled = !saving && access.installation,
             power = true,
             help =
-                "Nécessite la gestion de l’installation. Dans une nouvelle conversation dont vous êtes le seul auteur, cet agent peut accorder ses propres droits à des agents privés sans nouvelle confirmation, y compris les identifiants de plugins et sudo sans mot de passe sur les machines natives approuvées. Le retrait de ce pouvoir laisse les droits déjà accordés en place.",
+                "Nécessite la gestion de l’installation. Dans une conversation directe dont vous êtes le seul auteur, cet agent peut aussi accorder sudo sans mot de passe sur les machines natives approuvées. Ce mode limite toutes les modifications aux agents dont il couvre les accès. Le retrait de ce pouvoir laisse les droits déjà accordés en place.",
         ) { on ->
             change { it.copy(agentAdministration = on) }
         }
@@ -951,7 +951,34 @@ internal fun EngineSection(
 }
 
 @Composable
-internal fun AdvancedSection(timeout: String, change: (String) -> Unit) {
+internal fun AdvancedSection(
+    timeout: String,
+    mode: String = "autonomous",
+    setMode: (String) -> Unit = {},
+    change: (String) -> Unit,
+) {
+    Text("Relances dans la conversation", style = MaterialTheme.typography.titleMedium)
+    Surface(
+        shape = MaterialTheme.shapes.large,
+        color = MaterialTheme.colorScheme.surfaceContainer,
+    ) {
+        Column(Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
+            RadioRow(
+                "Autonome",
+                "L’agent programme les vérifications utiles. Vous pouvez les annuler.",
+                mode == "autonomous",
+            ) {
+                setMode("autonomous")
+            }
+            RadioRow("Demander", "Chaque proposition attend votre confirmation.", mode == "ask") {
+                setMode("ask")
+            }
+            RadioRow("Désactivé", "Vous seul pouvez programmer une relance.", mode == "disabled") {
+                setMode("disabled")
+            }
+        }
+    }
+    Text("Durée d’exécution", style = MaterialTheme.typography.titleMedium)
     val minutes = timeout.trim().toIntOrNull()
     Toggle("Sans limite de temps", minutes == 0) { change(if (it) "0" else "120") }
     if (minutes != 0)

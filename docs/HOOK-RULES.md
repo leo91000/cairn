@@ -265,7 +265,7 @@ the next occurrence and the rule's blocks unchanged.
 ### Trying a rule
 
 `try_hook_rule` shows what a definition would do, without running any of its actions
-([ADR-0109](adr/0109-recent-events-to-try-rules.md)). It takes a `definition`, saved or
+([ADR-0110](adr/0110-recent-events-to-try-rules.md)). It takes a `definition`, saved or
 not, and refuses one with a problem. Source for the legacy builder goes through
 `validate_hook_rule` first, which returns its definition.
 Up to 20 events are tried, newest first:
@@ -278,7 +278,7 @@ Up to 20 events are tried, newest first:
   notifications. Those of the last seconds can be lost even then. A GitHub webhook event no rule
   listens to is kept at most once a minute for each hook.
 - `history`: events of the triggerings that the creator's rules retain, or those of every
-  rule for a definition without `ruleId` through `cairn_installation`. An event that led to
+  rule for a definition without `ruleId` through `cairn_installation`, among the latest 100. An event that led to
   no action leaves none. Cairn hooks only have these.
 - `upcoming`: the next three dates of a schedule, or its single one.
 
@@ -287,7 +287,8 @@ with their evaluated inputs, supposing that each one succeeds. For a creator, an
 conversation of its key would refuse now is `failed`: none is bound to the key, or one
 already is without `ifBound: steer`, it is paused, its last turn failed, or it has no pending
 question. A value the rule could not remember with the others fails too, as does an input its
-tool does not take, or a tool whose instance is disabled. A start that would send nothing,
+tool does not take, a tool whose instance is disabled, or any action once more than 20 authors
+were examined. A start that would send nothing,
 because the conversation already received its `deduplicationKey` or waits for a person, is not
 an action. This is not known anymore after an action that would change conversations, which are
 then supposed to accept the next ones.

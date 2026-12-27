@@ -203,13 +203,21 @@ pub(super) fn author_triggerings(
     Ok(u32::try_from(count).unwrap_or(u32::MAX))
 }
 
+/// Why a triggering that examined these authors may not act.
+pub(super) fn too_many_authors(cursor: &Cursor) -> Option<String> {
+    (cursor.authors.len() > MAX_QUOTA_AUTHORS).then(|| {
+        format!(
+            "Quota conditions examined more than {MAX_QUOTA_AUTHORS} authors in one triggering."
+        )
+    })
+}
+
 /// Attributes an acting triggering to the authors its quota conditions examined.
 pub(super) fn record_authors(db: &Db<'_>, t: &Triggering) -> Result<()> {
-    if t.cursor.authors.len() > MAX_QUOTA_AUTHORS {
-        return Err(Error::bad(format!(
-            "Quota conditions examined more than {MAX_QUOTA_AUTHORS} authors in one triggering."
-        )));
+    if let Some(problem) = too_many_authors(&t.cursor) {
+        return Err(Error::bad(problem));
     }
+
     for author in &t.cursor.authors {
         db.0.prepare_cached(
             "INSERT OR IGNORE INTO hook_rule_author_triggerings VALUES(?1,?2,?3,?4)",
@@ -239,8 +247,17 @@ pub(super) fn origin_of(origin: &Origin) -> Json {
 /// Only a person's entry starts a new chain. Any other entry stays in the chain of the conversation, and of the
 /// run that caused it: an agent's delegated task, or `cairn_installation`.
 pub(crate) fn record_input(db: &Db<'_>, chat: &str, message: &str, origin: &Origin) -> Result<()> {
+    record_input_at_depth(db, chat, message, origin, origin_depth(db, origin)?)
+}
+
+pub(crate) fn record_input_at_depth(
+    db: &Db<'_>,
+    chat: &str,
+    message: &str,
+    origin: &Origin,
+    causing: u32,
+) -> Result<()> {
     let person = matches!(origin, Origin::Human(_) | Origin::PublicAccount(_));
-    let causing = origin_depth(db, origin)?;
     let (depth, tracked): (u32, bool) = db.0.query_row(
         "SELECT CASE WHEN ?2 THEN 0 ELSE max( \
            coalesce((SELECT depth FROM hook_rule_chain_depths WHERE chat_id=?1),0), \
@@ -300,7 +317,7 @@ pub(super) fn source_depth(db: &Db<'_>, chat_id: Option<&str>) -> Result<u32> {
     )?)
 }
 
-fn origin_depth(db: &Db<'_>, origin: &Origin) -> Result<u32> {
+pub(crate) fn origin_depth(db: &Db<'_>, origin: &Origin) -> Result<u32> {
     match origin {
         Origin::Run(run) | Origin::DelegatedTask(run) => source_depth(db, Some(run)),
         _ => Ok(0),
@@ -1146,6 +1163,16 @@ fn answer(db: &Db<'_>, acting: &Acting<'_>, input: &Json) -> Result<Json> {
     Ok(json!({ "conversationId": chat.id, "questionId": question.id, "messageId": reply.id }))
 }
 
+/// A value as a conversation keeps it, however much room is left.
+pub(super) fn encoded_value(value: &Json) -> Result<String> {
+    let encoded = value.to_string();
+    if encoded.len() > 65_536 {
+        return Err(Error::bad("A remembered value has at most 64 KiB."));
+    }
+
+    Ok(encoded)
+}
+
 /// A value as a conversation keeps it, within what it may hold. `written` gives the size of
 /// those a trial supposes it already keeps.
 fn storable(
@@ -1155,10 +1182,7 @@ fn storable(
     value: &Json,
     written: &BTreeMap<String, usize>,
 ) -> Result<String> {
-    let encoded = value.to_string();
-    if encoded.len() > 65_536 {
-        return Err(Error::bad("A remembered value has at most 64 KiB."));
-    }
+    let encoded = encoded_value(value)?;
     let mut others: i64 = db.0.query_row(
         "SELECT coalesce(sum(length(CAST(value AS BLOB))),0) FROM hook_rule_conversation_values WHERE chat_id=?1 AND name<>?2",
         params![chat, name],
@@ -1224,6 +1248,18 @@ pub(super) struct Stored {
     pub bytes: usize,
 }
 
+/// The checks of an action that depend on no conversation: how long its chain is, and
+/// whether it names one.
+pub(super) fn admissible(depth: u32, action: &RuleAction, input: &Json) -> Result<()> {
+    if !matches!(action, RuleAction::StoreValue { .. }) {
+        require_depth(depth)?;
+    }
+    if !matches!(action, RuleAction::StartAgent { .. }) {
+        text_input(input, "key", "conversation key")?;
+    }
+    Ok(())
+}
+
 /// What an action would meet in the conversations as they are, without reaching any: the
 /// error it would fail with, or the result of a start that would send nothing. `None` when
 /// nothing here stops it. `stored` are the values that earlier actions would have remembered
@@ -1231,14 +1267,10 @@ pub(super) struct Stored {
 pub(super) fn foreseen(
     db: &Db<'_>,
     creator: &Creator,
-    depth: u32,
     action: &RuleAction,
     input: &Json,
     stored: &[Stored],
 ) -> Result<Option<Json>> {
-    if !matches!(action, RuleAction::StoreValue { .. }) {
-        require_depth(depth)?;
-    }
     let start = matches!(action, RuleAction::StartAgent { .. });
     // A start takes any key its rule may give, as `start` reads it.
     let key = match input["key"].as_str() {

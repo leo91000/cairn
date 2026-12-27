@@ -131,7 +131,11 @@ fun agentChanges(original: Agent, draft: AgentDraft): List<AgentSection> {
                 edited.speed != original.speed
         )
             add(AgentSection.Engine)
-        if (draft.timeout.trim() != original.timeoutMinutes.toString()) add(AgentSection.Advanced)
+        if (
+            draft.timeout.trim() != original.timeoutMinutes.toString() ||
+                (edited.followupMode ?: "autonomous") != (original.followupMode ?: "autonomous")
+        )
+            add(AgentSection.Advanced)
         if (after.projects != before.projects) add(AgentSection.Projects)
         if (after.skills != before.skills) add(AgentSection.Skills)
         // Tool choices compare as sets: their order is not a change.
@@ -692,7 +696,7 @@ fun agentReductions(
         .filter { it !in edited.plugins }
         .forEach { id -> add(pluginGrantLabel(id, resources.catalog)) }
     if (before.agentAdministration == true && after.agentAdministration != true)
-        add("administration des agents")
+        add("octroi des droits administrateur natifs")
     if (before.installation && !after.installation) add("gestion de l’installation")
     if (before.delegation == true && after.delegation != true) add("délégation de tâches")
     if (before.browser && !after.browser) add("navigateur Patchright")
@@ -780,14 +784,14 @@ fun agentReview(
         add(
             ReviewLine(
                 ReviewKind.Power,
-                "Ajout : gestion de l’installation. Cet agent pourra créer des profils vides, réduire des permissions et gérer les projets, skills, connexions MCP et conversations de toute l’installation.",
+                "Ajout : gestion de l’installation. Cet agent pourra gérer les projets, skills, connexions MCP et conversations. Dans vos conversations directes, il pourra créer des agents et transmettre ses propres droits, y compris les identifiants de plugins, aux agents utilisés uniquement par vous et vos règles.",
             )
         )
     if (after.agentAdministration == true && before.agentAdministration != true)
         add(
             ReviewLine(
                 ReviewKind.Power,
-                "Ajout : administration des agents. Cet agent pourra accorder ses propres droits à des agents privés sans nouvelle confirmation, y compris la gestion de l’installation, les identifiants de plugins et sudo sans mot de passe sur les machines natives approuvées. Les droits accordés resteront en place après révocation.",
+                "Ajout : octroi des droits administrateur natifs. Cet agent pourra aussi accorder sudo sans mot de passe sur les machines natives approuvées. Les droits accordés resteront en place après révocation.",
             )
         )
     if (after.delegation == true && before.delegation != true)
@@ -824,7 +828,7 @@ fun agentReview(
         // The server reports work the change stops even when nothing listed here is removed.
         add(ReviewLine(ReviewKind.Reduction, "Accès modifié. ${runsSentence(runs)}"))
     if (audience != null && any { it.kind == ReviewKind.Power || it.kind == ReviewKind.Access })
-        add(audienceReviewLine(audience, after.agentAdministration == true))
+        add(audienceReviewLine(audience, after.installation))
 }
 
 /** Who the new rights reach, shown after every power or access the review lists. */
@@ -910,6 +914,7 @@ fun rebaseAgent(
         speed = pick(base.speed, mine.speed, theirs.speed),
         provider = pick(base.provider, mine.provider, theirs.provider),
         instructions = pick(base.instructions, mine.instructions, theirs.instructions),
+        followupMode = pick(base.followupMode, mine.followupMode, theirs.followupMode),
         timeoutMinutes = pick(base.timeoutMinutes, mine.timeoutMinutes, theirs.timeoutMinutes),
         exclusiveNodes = exclusive,
         nodePriorities =
@@ -1027,6 +1032,7 @@ fun agentSettings(agent: Agent, mcpIds: Set<String>? = null): build.cairn.contra
         speed = agent.speed,
         instructions = agent.instructions,
         timeoutMinutes = agent.timeoutMinutes,
+        followupMode = agent.followupMode,
         access = agent.access.withGrantedTools(mcpIds),
         exclusiveNodes = agent.exclusiveNodes,
         nodePriorities = agent.nodePriorities,

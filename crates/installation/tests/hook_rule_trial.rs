@@ -259,6 +259,39 @@ async fn an_input_its_tool_does_not_take_fails_in_a_trial_too() {
 }
 
 #[tokio::test]
+async fn a_rule_that_examines_too_many_authors_fails_in_a_trial_too() {
+    let f = granted().await;
+    keep(&f, "one", 1000, from("alice")).await;
+    for (count, outcome) in [(20, "acts"), (21, "failed")] {
+        let authors: Vec<_> = (1..=count).collect();
+        let steps = json!([
+            {
+                "type": "forEach", "id": "each", "itemName": "person",
+                "items": { "type": "formula", "expression": format!("{authors:?}") },
+                "body": [{
+                    "type": "if", "id": "allowed",
+                    "condition": {
+                        "type": "authorQuota",
+                        "author": { "type": "formula", "expression": "person" },
+                        "limit": 2, "windowMinutes": 60,
+                    },
+                    "then": [], "otherwise": [],
+                }],
+            },
+            action("post", post(&f)),
+        ]);
+        let output = tried(&f, definition(&f, steps)).await;
+        let trial = &output["trials"][0];
+        assert_eq!(trial["outcome"], outcome, "{output}");
+        assert_eq!(
+            text(trial, "error").contains("more than 20 authors"),
+            count > 20,
+            "{output}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_rule_written_as_code_is_tried_with_its_real_values() {
     let f = granted().await;
     f.s.code_mode.use_worker(env!("CARGO_BIN_EXE_cairn").into());
@@ -468,6 +501,42 @@ async fn a_trial_also_uses_events_the_creators_rules_received() {
     }
     let output = tried(&f, definition(&f, steps)).await;
     assert_eq!(output["trials"].as_array().unwrap().len(), 15, "{output}");
+
+    // Nor do those another rule received in a channel this agent may not read.
+    let (rule, instance) = (text(&second, "id").to_owned(), f.instance.clone());
+    f.s.store
+        .transaction(move |db| {
+            for count in 0..20 {
+                let event = json!({
+                    "id": format!("elsewhere-{count}"), "hook": "message", "instanceId": instance,
+                    "payload": {
+                        "channel": "general", "author": "alice", "large": count.to_string(),
+                    },
+                    "receivedAt": now() + 1000, "payloadFields": [],
+                });
+                db.0.execute(
+                    "INSERT INTO hook_rule_triggerings(id,rule_id,version,event_id,event,status,cursor,\
+                     in_flight,actions,tool_calls,verify,created_at,updated_at,finished_at,recorded_bytes) \
+                     VALUES(?1,?2,1,?1,?3,'completed','{}',0,0,0,0,?4,?4,?4,0)",
+                    rusqlite::params![
+                        cairn_installation::config::id(),
+                        rule,
+                        event.to_string(),
+                        now() + 1000,
+                    ],
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let output = tried(
+        &f,
+        definition(&f, when_alice(json!([action("post", post(&f))]))),
+    )
+    .await;
+    assert_eq!(output["trials"].as_array().unwrap().len(), 15, "{output}");
+    assert_eq!(output["withheld"], 40);
 }
 
 #[tokio::test]
@@ -788,6 +857,25 @@ async fn an_action_its_conversation_would_refuse_fails_in_a_trial_too() {
     let output = tried(&f, definition(&f, steps)).await;
     assert_eq!(kinds(&output["trials"][0]).len(), 2, "{output}");
     assert_eq!(output["trials"][0]["outcome"], "acts");
+
+    // What no conversation would take is still refused.
+    let payload = json!({ "channel": "support", "author": "alice", "large": "x".repeat(40_000) });
+    keep(&f, "large", 0, payload).await;
+    let mut large = remember("free");
+    large["value"] = json!({ "type": "template", "text": "{{large}}{{large}}" });
+    for (second, error) in [
+        (large, "at most 64 KiB"),
+        (on("steerConversation", " ", "message"), "conversation key"),
+    ] {
+        let steps = json!([
+            action("first", begin("free", json!({}))),
+            action("second", second)
+        ]);
+        let output = tried(&f, definition(&f, steps)).await;
+        let trial = &output["trials"][0];
+        assert_eq!(trial["outcome"], "failed", "{output}");
+        assert!(text(trial, "error").contains(error), "{output}");
+    }
 }
 
 #[tokio::test]
