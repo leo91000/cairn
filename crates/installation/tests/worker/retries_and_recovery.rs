@@ -817,13 +817,18 @@ async fn managed_provider_retries_do_not_spend_controller_recoveries() {
 }
 
 #[tokio::test]
-async fn confirmed_provider_failure_survives_later_output_truncation_and_restart() {
+async fn confirmed_provider_failure_survives_truncation_early_log_end_and_restart() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let resumed = Arc::new(AtomicBool::new(false));
     let mut fixture = Fixture::new().await;
     fixture.stop(false).await;
     let controller = Arc::new(Controller::new(&fixture));
     let app = Router::new()
         .fallback(any(
-            |state: State<Arc<Controller>>, request: Request| async move {
+            |state: State<Arc<Controller>>,
+             axum::Extension(resumed): axum::Extension<Arc<AtomicBool>>,
+             request: Request| async move {
                 let path = request.uri().path();
                 if let Some((attempt, turn)) = turn_receipt_path(path) {
                     return fixture_turn_receipt(attempt, turn, 1, 2);
@@ -833,6 +838,12 @@ async fn confirmed_provider_failure_survives_later_output_truncation_and_restart
                         .into_response();
                 }
                 if path.ends_with("/logs") {
+                    if fixture_log_offset(&request) == 1 {
+                        // The receipt promises a second record, but the resumed stream ends early.
+                        resumed.store(true, Ordering::SeqCst);
+                        let end = json!({ "type": "end", "offset": 1 });
+                        return fixture_log_response(Body::from(format!("{end}\n")));
+                    }
                     let output = format!(
                         "{}\n{}\n",
                         json!({ "type": "thread.started", "thread_id": "fixture-session" }),
@@ -842,14 +853,12 @@ async fn confirmed_provider_failure_survives_later_output_truncation_and_restart
                         }),
                     );
                     let packet = fixture_log_packet(output);
-                    if fixture_log_offset(&request) == 1 {
-                        return fixture_log_response(Body::from("{\"type\":"));
-                    }
                     return fixture_log_response(Body::from(format!("{packet}\n{{\"type\":")));
                 }
                 serve_controller(state, request).await
             },
         ))
+        .layer(axum::Extension(resumed.clone()))
         .with_state(controller.clone());
     let server = fixture.serve_runner(app).await;
     fixture.seed_codex_home().await;
@@ -859,6 +868,7 @@ async fn confirmed_provider_failure_survives_later_output_truncation_and_restart
         .await;
     let run_id = fixture.chat_run(&chat).await;
     let failed = fixture.until_finished(&run_id).await;
+    assert!(resumed.load(Ordering::SeqCst));
     assert_eq!(failed["status"], RunStatus::Failed, "{failed}");
     assert_eq!(failed["error"], "Provider busy");
     assert!(failed["retry"].is_null());

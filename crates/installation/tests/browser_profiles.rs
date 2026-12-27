@@ -263,7 +263,8 @@ async fn access_browser_parity_and_non_expansion_across_http_public_mcp_and_inst
     .await;
     assert_eq!(read_delete["result"]["isError"], true, "{read_delete}");
 
-    // cairn_installation cannot enable access.browser (non-expansion), neither on save nor replace.
+    // This manager cannot grant browser access it does not have.
+    let before = s.store.agents().await.unwrap();
     let expand_create = mcp_call(
         &app,
         "/mcp-installation",
@@ -316,12 +317,14 @@ async fn access_browser_parity_and_non_expansion_across_http_public_mcp_and_inst
             denial["result"]["content"][0]["text"]
                 .as_str()
                 .unwrap()
-                .contains("Only the installation owner can expand agent permissions."),
+                .contains("within the calling agent's permissions"),
             "{denial}"
         );
     }
 
-    // cairn_installation CAN reduce access.browser from true to false.
+    assert_eq!(s.store.agents().await.unwrap(), before);
+
+    // The manager can still remove browser access.
     let mut reduced_access = enabled_agent["access"].clone();
     reduced_access["browser"] = json!(false);
     let reduce_reply = mcp_call(
