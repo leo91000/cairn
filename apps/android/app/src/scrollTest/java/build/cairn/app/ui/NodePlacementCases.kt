@@ -1747,7 +1747,7 @@ abstract class NodePlacementCases {
             waitForEnabledConfirmation()
             compose
                 .onNodeWithText(
-                    "Les fichiers de travail de cette conversation seront perdus.",
+                    "Les fichiers de travail de toutes les conversations de cette machine seront perdus.",
                     substring = true,
                 )
                 .assertExists()

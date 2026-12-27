@@ -790,7 +790,7 @@ internal fun PowersSection(
         }
         SwitchRow(
             "Gérer l’installation Cairn",
-            "Contrôle toute l’installation et peut transmettre ses droits à d’autres agents, qui les gardent si vous le désactivez",
+            "Gère tous les agents, projets, skills, MCP et conversations, et peut transmettre ses droits à d’autres agents, qui les gardent si vous le désactivez",
             access.installation,
             enabled = !saving && access.agentAdministration != true,
             power = true,

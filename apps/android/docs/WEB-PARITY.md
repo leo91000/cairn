@@ -2191,7 +2191,7 @@ selected tools, commands, hooks, instructions, conditions, project/skill sources
 and run credentials. Searchable resource pickers use the resource listing and
 resolution APIs, show readable type hierarchies (« Servers › Channels ») and
 resolved root paths (« Team › #support ») with pagination, and retain selected
-roots across searches/types (« N/100 ressources racines sélectionnées »). Roots
+roots across searches/types (« N/100 ressources »). Roots
 cover descendants; other types remain unrestricted. Web embeds the picker; Android
 uses a native scrollable Material dialog. Both explain immediate effects,
 full-only shared setup reuse, project-bounded waits, and credentials voiding tool
