@@ -354,7 +354,7 @@ pub(super) async fn list(s: &Arc<Service>, id: &str, bearer: &str) -> Result<Val
 
     // Retain serialization for a cold discovery and reuse the result if another
     // authorized caller populated the catalogue while this one was queued.
-    let _guard = s.mcps.lock(id).await;
+    let guard = s.mcps.lock(id).await;
     let access = Access::for_grant(s, id, bearer).await?;
     let lookup = access.lookup(s).await?;
     let identity = lookup.identity;
@@ -363,7 +363,7 @@ pub(super) async fn list(s: &Arc<Service>, id: &str, bearer: &str) -> Result<Val
     }
 
     let changes = catalogs.listings.changes(id);
-    let tools = discover(s, &access).await;
+    let tools = discover(s, &access, &guard).await;
     access.authorize.recheck().await?;
     turn.land(identity, changes, &tools);
     tools.map(|tools| access.listing(&tools))
@@ -535,24 +535,44 @@ async fn read_tools(
     Ok(tools)
 }
 
-async fn discover(s: &Arc<Service>, access: &Access) -> Result<Arc<Vec<Value>>> {
+async fn discover(
+    s: &Arc<Service>,
+    access: &Access,
+    guard: &crate::mcps::ConnectionGuard,
+) -> Result<Arc<Vec<Value>>> {
     let mut timing =
         crate::performance::Operation::new("mcp_gateway_discovery", &access.server.id, "connect");
     let result = async {
         let client =
-            Client::connect_server_live(s, &access.server, access.authority.clone()).await?;
+            Client::connect_server_live(s, &access.server, access.authority.clone(), guard).await?;
+        let recovering =
+            access.server.uses_oauth() && client.sent_bearer() && !access.server.error.is_empty();
         let publication = client.catalogue_publication(s, &access.server);
         read_tools(client, &mut timing)
             .await
-            .map(|tools| (tools, publication))
+            .map(|tools| (tools, publication, recovering))
     }
     .await;
     timing.next("recheck");
     access.authorize.recheck().await?;
     match result {
-        Ok((tools, publication)) => {
+        Ok((tools, publication, recovering)) => {
             let tools = Arc::new(tools);
-            if let Some(publication) = publication {
+            // A fresh authenticated catalogue can clear an earlier failure.
+            // Cache hits and background reads never change connection health.
+            if recovering {
+                s.mcps
+                    .record_discovery_live(
+                        s,
+                        access.server.clone(),
+                        Ok(crate::mcp_client::DiscoveredCatalogue {
+                            tools: tools.as_ref().clone(),
+                            publication,
+                        }),
+                        access.authorize.clone(),
+                    )
+                    .await?;
+            } else if let Some(publication) = publication {
                 let candidate = cache_candidate(tools.clone());
                 let authorize = access.authorize.clone();
                 let id = access.server.id.clone();

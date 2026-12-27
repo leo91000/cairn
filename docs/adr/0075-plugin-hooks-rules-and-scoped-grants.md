@@ -1,3 +1,5 @@
+> [ADR-0112](0112-scheduled-prompt-refresh.md) allows a scheduled agent to refresh its own fixed launch prompt.
+>
 > [ADR-0102](0102-bounded-agent-administration.md) adds an owner-authorized exception for granting access to private agents within an execution’s own permissions.
 
 # Plugin hooks, no-code rules, and resource-scoped grants

@@ -914,7 +914,7 @@ async fn proxy(
     if let Some(listing) = gateway_catalog::listings::first_page(method, &params) {
         return gateway_catalog::listings::list(s, id, bearer, listing).await;
     }
-    let _guard = s.mcps.lock(id).await;
+    let guard = s.mcps.lock(id).await;
     let (server, scope, authority) = s.mcps.grant_authorized(s, id, bearer).await?;
     let authorize = crate::authorization::Authorization::live(s, authority.clone());
     if method == "tools/call" && !scope.allows(text(&params, "name")) {
@@ -924,7 +924,8 @@ async fn proxy(
     let mut connected = false;
     let result = async {
         let mut client =
-            crate::mcp_client::Client::connect_server_live(s, &server, authority.clone()).await?;
+            crate::mcp_client::Client::connect_server_live(s, &server, authority.clone(), &guard)
+                .await?;
         connected = true;
         let unsupported = match method {
             "resources/list" | "resources/templates/list" => {

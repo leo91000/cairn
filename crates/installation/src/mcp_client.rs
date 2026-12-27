@@ -1,6 +1,9 @@
 use crate::{
     error::{Error, Result},
-    mcps::record::{AuthKind, McpSecrets, McpServer},
+    mcps::{
+        ConnectionGuard,
+        record::{AuthKind, McpSecrets, McpServer},
+    },
     network,
     process::{Environment, command},
     rpc::{
@@ -139,15 +142,22 @@ impl Client {
     /// Connects with the stored credentials, refreshing OAuth tokens that expired
     /// or that the server rejects.
     pub async fn connect_server(s: &Service, server: &McpServer) -> Result<Self> {
-        Self::connect_authorized(s, server, Authorization::default()).await
+        let guard = s.mcps.lock(&server.id).await;
+        Self::connect_authorized(s, server, Authorization::default(), &guard).await
     }
 
     pub(crate) async fn connect_server_live(
         s: &Service,
         server: &McpServer,
         authority: crate::capabilities::plugin_packages::Authority,
+        guard: &ConnectionGuard,
     ) -> Result<Self> {
-        Self::connect_authorized(s, server, Authorization::live(s, authority)).await
+        // Agent startup can request several catalogues at once. Do not replay a
+        // rejected refresh token on every request. Explicit tests can still retry.
+        if server.uses_oauth() && server.error == crate::mcp_oauth::REFRESH_REJECTED {
+            return Err(Error::unauthorized(crate::mcp_oauth::REFRESH_REJECTED));
+        }
+        Self::connect_authorized(s, server, Authorization::live(s, authority), guard).await
     }
 
     /// Background discovery owns a credential snapshot. Refreshing OAuth is
@@ -198,31 +208,39 @@ impl Client {
         }
     }
 
-    pub(crate) async fn connect_authorized(
+    async fn connect_authorized(
         s: &Service,
         server: &McpServer,
         authorize: Authorization,
+        guard: &ConnectionGuard,
     ) -> Result<Self> {
         let authorize = authorize.for_service(s);
-        let refreshable =
-            |secrets: &McpSecrets| server.uses_oauth() && !secrets.refresh_token().is_empty();
-        let (mut secrets, mut credentials) = s.mcps.server_credentials(s, &server.id).await?;
-        let expired = secrets
-            .token_expires_at
-            .is_some_and(|time| time <= crate::config::now());
-        if expired && refreshable(&secrets) {
-            crate::mcp_oauth::refresh_authorized(s, server, authorize.clone()).await?;
-            (secrets, credentials) = s.mcps.server_credentials(s, &server.id).await?;
+        if let Some(client) = Self::connect_current(s, server, authorize.clone()).await? {
+            return Ok(client);
         }
+
+        // A provider can consume a single-use refresh token even if the caller
+        // stops waiting. Keep the lock and the original authorization through
+        // the commit, then let only a still-live caller open a session.
+        let rotation = {
+            let service = s.clone();
+            let server = server.clone();
+            let authorize = authorize.clone();
+            let guard = guard.clone();
+            tokio::spawn(async move {
+                let _guard = guard;
+                crate::mcp_oauth::refresh_authorized(&service, &server, authorize).await
+            })
+        };
+        rotation.await.map_err(Error::internal)??;
+
+        let (secrets, credentials) = s.mcps.server_credentials(s, &server.id).await?;
         authorize.recheck().await?;
-        let first = Self::open(s, server, &secrets, credentials, authorize.clone()).await;
-        if first.as_ref().is_err_and(Error::is_unauthorized) && refreshable(&secrets) {
-            crate::mcp_oauth::refresh_authorized(s, server, authorize.clone()).await?;
-            let (secrets, credentials) = s.mcps.server_credentials(s, &server.id).await?;
-            authorize.recheck().await?;
-            return Self::open(s, server, &secrets, credentials, authorize).await;
-        }
-        first
+        Self::open(s, server, &secrets, credentials, authorize).await
+    }
+
+    pub(crate) fn sent_bearer(&self) -> bool {
+        matches!(&self.transport, Transport::Http(http) if !http.bearer.is_empty())
     }
 
     /// Connects with the stored credentials as they are. Answers `None` when they
@@ -254,9 +272,10 @@ impl Client {
         s: &Service,
         server: &McpServer,
         authorize: Authorization,
+        guard: &ConnectionGuard,
     ) -> Result<DiscoveredCatalogue> {
         let authorize = authorize.for_service(s);
-        let mut client = Self::connect_authorized(s, server, authorize.clone()).await?;
+        let mut client = Self::connect_authorized(s, server, authorize.clone(), guard).await?;
         authorize.recheck().await?;
         let publication = client.catalogue_publication(s, server);
         let tools = client.discover().await;

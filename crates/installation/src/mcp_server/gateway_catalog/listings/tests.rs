@@ -9,7 +9,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
-use cairn_contracts::RunStatus;
+use cairn_contracts::{ConnectionState, RunStatus};
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use tokio::sync::Notify;
 
@@ -28,6 +28,8 @@ struct Upstream {
     accepted: std::sync::Mutex<String>,
     renewals: AtomicUsize,
     refuses_renewal: AtomicBool,
+    hold_renewal: AtomicBool,
+    temporary_status: std::sync::atomic::AtomicU16,
     hold_call: AtomicBool,
     hold_prompts: AtomicBool,
     hold_tools: AtomicBool,
@@ -93,12 +95,30 @@ impl Upstream {
         Json(json!({ "jsonrpc": "2.0", "id": request["id"], "result": result })).into_response()
     }
 
-    fn renew(&self) -> Response {
+    async fn renew(&self) -> Response {
+        let status = self.temporary_status.load(Ordering::SeqCst);
+        if status != 0 {
+            return StatusCode::from_u16(status).unwrap().into_response();
+        }
         if self.refuses_renewal.load(Ordering::SeqCst) {
-            return StatusCode::BAD_REQUEST.into_response();
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "invalid_grant" })),
+            )
+                .into_response();
         }
         let token = format!("token-{}", self.renewals.fetch_add(1, Ordering::SeqCst) + 1);
         self.accepted.lock().unwrap().clone_from(&token);
+        if self.hold_renewal.load(Ordering::SeqCst) {
+            self.hold().await;
+            return Json(json!({
+                "access_token": token,
+                "refresh_token": "rotated",
+                "token_type": "Bearer",
+                "expires_in": 3600,
+            }))
+            .into_response();
+        }
         Json(json!({ "access_token": token, "token_type": "Bearer", "expires_in": 3600 }))
             .into_response()
     }
@@ -173,7 +193,7 @@ impl Fixture {
                     async move { server.answer(headers, request).await }
                 }),
             )
-            .route("/token", post(move || async move { issuer.renew() }));
+            .route("/token", post(move || async move { issuer.renew().await }));
         let (listener, address) = crate::common::bind().await;
         crate::common::serve(listener, router);
 
@@ -460,6 +480,66 @@ async fn a_listing_renews_an_outdated_sign_in_once_and_is_stored() {
 }
 
 #[tokio::test]
+async fn cancelled_discovery_finishes_the_rotation_before_the_next_caller() {
+    let fixture = Fixture::signed_in(crate::config::now() - 1).await;
+    fixture.upstream.hold_renewal.store(true, Ordering::SeqCst);
+    {
+        let discovery = fixture.request("tools/list", json!({}));
+        tokio::select! {
+            () = fixture.upstream.entered() => {}
+            _ = discovery => panic!("the provider has not replied yet"),
+        }
+    }
+
+    // The provider already consumed the original refresh token.
+    fixture
+        .upstream
+        .refuses_renewal
+        .store(true, Ordering::SeqCst);
+    fixture.upstream.release.notify_one();
+    assert_eq!(fixture.first_prompt().await, "read-1");
+    let saved = fixture
+        .s
+        .mcps
+        .server_secrets(&fixture.s, &fixture.id)
+        .await
+        .unwrap();
+    assert!(saved.refresh_token() == "rotated");
+    assert_eq!(fixture.upstream.renewals.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn temporary_renewal_failure_clears_after_live_tool_discovery() {
+    let fixture = Fixture::signed_in(crate::config::now() - 1).await;
+    let read = async || {
+        fixture
+            .s
+            .mcps
+            .server(&fixture.s, &fixture.id)
+            .await
+            .unwrap()
+    };
+    for status in [429, 503] {
+        fixture
+            .upstream
+            .temporary_status
+            .store(status, Ordering::SeqCst);
+        assert!(fixture.request("tools/list", json!({})).await.is_err());
+        let failed = read().await;
+        assert_eq!(failed.state, ConnectionState::Error);
+        assert_eq!(failed.error, crate::mcp_oauth::PROVIDER_UNAVAILABLE);
+    }
+
+    fixture.upstream.temporary_status.store(0, Ordering::SeqCst);
+    fixture.request("tools/list", json!({})).await.unwrap();
+    let recovered = read().await;
+    assert_eq!(recovered.state, ConnectionState::Connected);
+    assert!(recovered.error.is_empty());
+    assert_eq!(recovered.tools[0]["name"], "act");
+    assert_eq!(fixture.upstream.renewals.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn a_late_failure_does_not_replace_what_a_newer_check_recorded() {
     let fixture = Fixture::new().await;
     let read = async || {
@@ -500,10 +580,7 @@ async fn a_late_failure_does_not_replace_what_a_newer_check_recorded() {
 
     fail(read().await).await;
     let failed = read().await.0;
-    assert_eq!(
-        failed.state,
-        crate::mcps::record::ConnectionState::NeedsAuth
-    );
+    assert_eq!(failed.state, ConnectionState::NeedsAuth);
     assert_eq!(failed.tools, tested.0.tools);
 }
 
@@ -563,11 +640,21 @@ async fn a_renewal_that_fails_keeps_the_tools_found_while_it_waited() {
         .server(&fixture.s, &fixture.id)
         .await
         .unwrap();
-    assert_eq!(
-        server.state,
-        crate::mcps::record::ConnectionState::NeedsAuth
-    );
+    assert_eq!(server.state, ConnectionState::NeedsAuth);
+    assert_eq!(server.error, crate::mcp_oauth::REFRESH_REJECTED);
     assert_eq!(server.tools[0]["name"], "found");
+
+    fixture
+        .upstream
+        .refuses_renewal
+        .store(false, Ordering::SeqCst);
+    assert!(fixture.request("tools/list", json!({})).await.is_err());
+    assert_eq!(fixture.upstream.renewals.load(Ordering::SeqCst), 0);
+
+    let tested = fixture.s.mcps.test(&fixture.s, &fixture.id).await.unwrap();
+    assert_eq!(tested.server.state, ConnectionState::Connected);
+    assert_eq!(fixture.upstream.renewals.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.first_prompt().await, "read-1");
 }
 
 #[tokio::test]
