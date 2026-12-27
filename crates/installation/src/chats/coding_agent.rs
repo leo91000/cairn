@@ -510,7 +510,11 @@ async fn advance(
             // Another model of the same coding agent resumes its session, which already
             // holds the history.
             let resumes = fallback.is_some() && same_provider && run["sessionId"].is_string();
-            let mut checkpoint = RunCheckpoint::load_in(db, run_id)?.unwrap_or_default();
+            // A turn still waiting for its first account has no checkpoint. It must say that it
+            // never launched: with the same coding agent, nothing else would.
+            let mut checkpoint = RunCheckpoint::load_in(db, run_id)?.unwrap_or_else(|| {
+                RunCheckpoint::fresh(crate::run_limits::budget_ms(&snapshot["snapshot"]["agent"]))
+            });
             checkpoint.retry_cause = Some(None);
             checkpoint.last_error = Some(None);
             checkpoint.store_in(db, run_id)?;

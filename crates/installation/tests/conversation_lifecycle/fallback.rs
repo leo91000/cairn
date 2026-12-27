@@ -887,6 +887,15 @@ async fn another_model_of_the_same_coding_agent_can_be_the_fallback() {
     .await;
     assert_eq!(run["snapshot"]["agent"]["provider"], "codex");
     assert_eq!(app.get(&path).await.1["fallback"]["model"], "gpt-6-sol");
+    // It never launched, and says so: Antigravity sends a relaunched message only on that proof.
+    let checkpoint = app
+        .service
+        .store
+        .read(move |db| db.checkpoint_boundary(&run_id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(checkpoint["launched"], false, "{checkpoint}");
 }
 
 #[tokio::test]
