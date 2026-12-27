@@ -430,6 +430,8 @@ async fn run() -> Result<(), String> {
     .route("/", shell_page.clone())
     .route("/index.html", shell_page.clone())
     .route("/beacon.html", shell_page.clone())
+    // This page only means something at a conversation link.
+    .route("/shared.html", shell_page.clone())
     .fallback_service(ServeDir::new(&web).fallback(shell_page))
     .layer(SetResponseHeaderLayer::if_not_present(
         header::CONTENT_SECURITY_POLICY,
@@ -440,6 +442,8 @@ async fn run() -> Result<(), String> {
         HeaderValue::from_static("DENY"),
     ));
 
+    app = shared_page.layer(app);
+
     // TLS terminates at the configured beacon origin's trusted proxy.
     if origin_url.scheme() == "https" {
         app = app.layer(SetResponseHeaderLayer::overriding(
@@ -448,9 +452,7 @@ async fn run() -> Result<(), String> {
         ));
     }
 
-    app = cairn_beacon::observe_performance_uploads(
-        hosts.layer(shared_page.layer(app), pool.clone()),
-    );
+    app = cairn_beacon::observe_performance_uploads(hosts.layer(app, pool.clone()));
 
     // Outermost: the user content host never reaches Beacon routes or the host guard.
     if let Some(content) = usercontent {

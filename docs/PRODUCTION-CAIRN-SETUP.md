@@ -88,7 +88,7 @@ once a release containing it is deployed, and that the shell carries
 `data-usercontent-origin`.
 Beacon rejects only its own host and parent or child hosts: never pick a sibling
 such as `files.example.com` for `app.example.com`, which shares the same site.
-Beacon serves only the loader page and `robots.txt` on
+Beacon serves only its two loader pages (`/` and `/shared/`) and `robots.txt` on
 that host. See [HTML pages](DELIVERABLES.md#html-pages).
 
 If Cloudflare proxying is enabled later, use Full (strict) TLS, allow WebSockets,

@@ -1325,6 +1325,47 @@ pub struct SharedMessage {
     pub next_offset: Option<u64>,
 }
 
+/// One version of a file as a conversation link publishes it: enough to show and download
+/// it, without the identifiers it has in its installation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SharedFile {
+    pub id: String,
+    /// Versions of one file have the same number.
+    #[ts(type = "number")]
+    pub file: u64,
+    /// Files published with one answer have the same number.
+    #[ts(type = "number")]
+    pub answer: u64,
+    #[ts(type = "number")]
+    pub version: u64,
+    pub title: String,
+    pub name: String,
+    #[ts(type = "'image' | 'video' | 'audio' | 'pdf' | 'markdown' | 'code' | 'file'")]
+    #[schemars(regex(pattern = "^(image|video|audio|pdf|markdown|code|file)$"))]
+    pub kind: String,
+    pub media_type: String,
+    #[ts(type = "number")]
+    pub size: u64,
+    #[ts(type = "number")]
+    pub created_at: i64,
+    #[ts(type = "'pending' | 'ready' | 'unavailable' | 'none'")]
+    #[schemars(regex(pattern = "^(pending|ready|unavailable|none)$"))]
+    pub preview_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable, type = "number")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable, type = "number")]
+    pub height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub duration: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub excerpt: Option<String>,
+}
+
 /// A page of what a conversation link publishes: messages and files, never activity.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -1338,7 +1379,7 @@ pub struct SharedConversation {
     #[ts(type = "number | null")]
     pub before: Option<i64>,
     /// Every published version, on the latest page only.
-    pub files: Vec<Deliverable>,
+    pub files: Vec<SharedFile>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]

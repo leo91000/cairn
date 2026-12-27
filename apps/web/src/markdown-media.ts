@@ -283,10 +283,10 @@ function prepareImage(image: HTMLImageElement, previews: MarkdownPreviews, resol
   // chat before resolving its ID, then rebuild the URL just like a new embed.
   const privateFile = /^\/api\/(?:installations\/[^/]+\/api\/)?(?:chats|runs)\/[^/]+\/artifacts\//i.test(url.pathname)
   if (sharedSource.value) {
-    // On the page of a conversation link, any address of one of its files names that file,
-    // and nothing else of Cairn is within its reader's reach.
+    // On the page of a conversation link, any address of one of its files names that file.
+    // Elsewhere in Cairn, its reader only reaches what is public.
     const target = artifactLink(url.href, window.location.origin)
-    if (target || privateFile || url.origin === window.location.origin) {
+    if (target || privateFile || (url.origin === window.location.origin && !url.pathname.startsWith('/api/public/'))) {
       showArtifact(image, image.alt, target ? resolve?.(target.id, 'url') : undefined, previews)
       return
     }

@@ -1,7 +1,7 @@
 import type { Deliverable } from '../../../packages/contracts/artifacts'
 import type { ActivityEntry } from './activity'
 import { artifactLink as sharedArtifactLink, artifactUrl as sharedArtifactUrl } from '../../../packages/contracts/artifacts'
-import { apiUrl, state } from './api'
+import { apiResourceUrl, apiUrl, state } from './api'
 import {
   FileCode,
   FileImage,
@@ -31,6 +31,11 @@ export function artifactIcon(item: Deliverable) {
   if (item.kind === 'video' || item.kind === 'audio')
     return Play
   return FileText
+}
+
+/** The address at which this page's reader opens a link that names a file. */
+export function artifactHref(link: string, id: string) {
+  return sharedSource.value ? sharedFileUrl(sharedSource.value, id) : apiResourceUrl(link)
 }
 
 export function artifactLink(link: string, origin: string) {

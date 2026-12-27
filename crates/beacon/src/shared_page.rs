@@ -83,9 +83,10 @@ worker-src {origin}/assets/ blob:; frame-src {frames}; base-uri 'none'; form-act
         for (name, value) in [
             (header::CONTENT_TYPE, "text/html; charset=utf-8"),
             (header::CACHE_CONTROL, "no-store"),
-            (header::VARY, "accept"),
+            (header::VARY, "sec-fetch-mode"),
             (header::REFERRER_POLICY, "no-referrer"),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::X_FRAME_OPTIONS, "DENY"),
         ] {
             headers.insert(name, HeaderValue::from_static(value));
         }
@@ -98,7 +99,8 @@ worker-src {origin}/assets/ blob:; frame-src {frames}; base-uri 'none'; form-act
 }
 
 /// A browser navigating to a conversation link, without the parameters that select
-/// data, an older page or the document for readers without scripts.
+/// data, an older page or the document for readers without scripts. Any other program,
+/// even one that accepts HTML, gets the document it can read.
 fn opens_conversation(request: &Request) -> bool {
     let conversation = matches!(
         request.uri().path().split('/').collect::<Vec<_>>().as_slice(),
@@ -107,12 +109,15 @@ fn opens_conversation(request: &Request) -> bool {
     );
     conversation
         && matches!(*request.method(), Method::GET | Method::HEAD)
-        && request.uri().query().is_none_or(str::is_empty)
+        && !request.uri().query().is_some_and(|query| {
+            url::form_urlencoded::parse(query.as_bytes()).any(|(name, _)| {
+                matches!(&*name, "plain" | "data" | "before" | "message" | "offset")
+            })
+        })
         && request
             .headers()
-            .get(header::ACCEPT)
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|accept| accept.contains("text/html"))
+            .get("sec-fetch-mode")
+            .is_some_and(|mode| mode == "navigate")
 }
 
 #[cfg(test)]
@@ -137,10 +142,11 @@ mod tests {
         format!("http://{address}")
     }
 
-    async fn read(url: String, accept: &str) -> reqwest::Response {
+    async fn read(url: String, mode: &str) -> reqwest::Response {
         reqwest::Client::new()
             .get(url)
-            .header("accept", accept)
+            .header("accept", "text/html")
+            .header("sec-fetch-mode", mode)
             .send()
             .await
             .unwrap()
@@ -151,7 +157,7 @@ mod tests {
         let usercontent =
             UserContent::new("https://content.example", "https://cairn.build", false).unwrap();
         let url = serve(Some(usercontent)).await;
-        let response = read(format!("{url}{LINK}"), "text/html,*/*;q=0.8").await;
+        let response = read(format!("{url}{LINK}?utm_source=mail"), "navigate").await;
         assert_eq!(response.status(), StatusCode::OK);
         let policy = response.headers()["content-security-policy"]
             .to_str()
@@ -186,18 +192,19 @@ mod tests {
     #[tokio::test]
     async fn other_readers_and_addresses_pass_through() {
         let url = serve(None).await;
-        for (path, accept) in [
-            (LINK.to_owned(), "*/*"),
-            (format!("{LINK}?data=1"), "text/html"),
-            (format!("{LINK}?plain=1"), "text/html"),
-            (format!("{LINK}/artifacts/file"), "text/html"),
+        for (path, mode) in [
+            (LINK.to_owned(), "cors"),
+            (format!("{LINK}?data=1"), "navigate"),
+            (format!("{LINK}?before=12"), "navigate"),
+            (format!("{LINK}?plain=1"), "navigate"),
+            (format!("{LINK}/artifacts/file"), "navigate"),
             (
                 "/api/public/installations/home/artifacts/token".into(),
-                "text/html",
+                "navigate",
             ),
         ] {
-            let response = read(format!("{url}{path}"), accept).await;
-            assert_eq!(response.text().await.unwrap(), "beacon", "{path} {accept}");
+            let response = read(format!("{url}{path}"), mode).await;
+            assert_eq!(response.text().await.unwrap(), "beacon", "{path} {mode}");
         }
     }
 
@@ -210,7 +217,7 @@ mod tests {
             ("/", false),
             ("/api/account/session", false),
         ] {
-            let response = read(format!("{url}{path}"), "*/*").await;
+            let response = read(format!("{url}{path}"), "cors").await;
             assert_eq!(
                 response
                     .headers()

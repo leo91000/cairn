@@ -414,7 +414,7 @@ async fn a_link_publishes_messages_and_files_as_data_and_nothing_else() {
         ),
         (
             "long",
-            format!("LONG_START{}LONG_END", "é".repeat(200_000)),
+            format!("LONG_START_{}LONG_END", "é".repeat(200_000)),
         ),
     ] {
         store
@@ -462,15 +462,45 @@ async fn a_link_publishes_messages_and_files_as_data_and_nothing_else() {
     let file = &shared["files"][0];
     assert_eq!(file["id"], artifact.as_str());
     assert_eq!(file["title"], "Report");
-    assert_eq!(file["url"], "");
-    for private in ["digest", "visibility", "publicToken", "publicUrl"] {
-        assert!(file[private].is_null(), "{private}: {file}");
-    }
+    // A new field must be published on purpose.
+    let fields = |value: &Value| {
+        value
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        fields(&shared),
+        ["before", "expiresAt", "files", "messages", "title"]
+    );
+    assert_eq!(
+        fields(&messages[1]),
+        ["createdAt", "id", "nextOffset", "role", "text"]
+    );
+    assert_eq!(
+        fields(file),
+        [
+            "answer",
+            "createdAt",
+            "file",
+            "id",
+            "kind",
+            "mediaType",
+            "name",
+            "previewStatus",
+            "size",
+            "title",
+            "version"
+        ]
+    );
+    assert!(!whole.contains(&chat));
 
     // The rest of a long reply continues where its section ended.
     let long = &messages[3];
     let start = long["text"].as_str().unwrap();
-    assert!(start.starts_with("LONG_START") && !start.contains("LONG_END"));
+    assert!(start.starts_with("LONG_START_é") && !start.contains("LONG_END"));
     let rest = data(
         &relay,
         &format!(
@@ -484,7 +514,7 @@ async fn a_link_publishes_messages_and_files_as_data_and_nothing_else() {
     assert_eq!(rest["nextOffset"], Value::Null);
     assert_eq!(
         format!("{start}{}", rest["text"].as_str().unwrap()),
-        format!("LONG_START{}LONG_END", "é".repeat(200_000))
+        format!("LONG_START_{}LONG_END", "é".repeat(200_000))
     );
 
     change(&relay, &chat, reqwest::Method::DELETE, json!({})).await;
@@ -530,9 +560,26 @@ async fn earlier_pages_count_messages_and_leave_the_files_to_the_latest() {
 
 #[tokio::test]
 async fn a_page_loads_many_files_at_once() {
-    let (relay, chat, _, artifact) = fixture().await;
+    let (relay, chat, run, artifact) = fixture().await;
     let response = change(&relay, &chat, reqwest::Method::PUT, json!({})).await;
     let share: Value = response.json().await.unwrap();
+    let shared: Value = relay
+        .app
+        .client
+        .put(format!(
+            "{}/chats/{run}/artifacts/{artifact}/visibility",
+            relay.base
+        ))
+        .header("cookie", &relay.cookie)
+        .header("origin", &relay.app.url)
+        .header("x-csrf-token", relay.session["csrf"].as_str().unwrap())
+        .json(&json!({ "visibility": "public" }))
+        .expect_status(StatusCode::OK)
+        .await
+        .json()
+        .await
+        .unwrap();
+    let public = shared["publicUrl"].as_str().unwrap().to_owned();
     let file = format!(
         "{}/artifacts/{artifact}",
         share["publicUrl"].as_str().unwrap()
@@ -544,8 +591,22 @@ async fn a_page_loads_many_files_at_once() {
         let status = response.status();
         assert_eq!(response.bytes().await.unwrap(), "private report bytes");
         status
-    }))
-    .await;
+    }));
+    // Meanwhile, the file's own public link never finds the installation busy.
+    let others = async {
+        for _ in 0..10 {
+            relay
+                .app
+                .client
+                .get(&public)
+                .expect_status(StatusCode::OK)
+                .await
+                .bytes()
+                .await
+                .unwrap();
+        }
+    };
+    let (statuses, ()) = tokio::join!(statuses, others);
     assert!(statuses.iter().all(|status| *status == StatusCode::OK));
     relay.close().await;
 }

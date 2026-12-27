@@ -6,7 +6,12 @@ import {
   vi,
 } from 'vitest'
 import { artifactLink, artifactUrl } from '../src/deliverables'
-import { continueSharedMessage, readSharedConversation, SharedReadError } from '../src/shared-conversation'
+import {
+  continueSharedMessage,
+  readSharedConversation,
+  sharedDeliverable,
+  SharedReadError,
+} from '../src/shared-conversation'
 import { sharedSource } from '../src/shared-source'
 
 const url = 'https://cairn.build/api/public/installations/home/conversations/token'
@@ -38,6 +43,50 @@ it('opens the shared files a message names, and leaves every other link alone', 
     expect(artifactLink(link, 'https://cairn.build'), link).toEqual(target)
   for (const link of ['/api/chats/chat-1/artifacts/other', 'https://example.test/artifacts/file-1', 'https://['])
     expect(artifactLink(link, 'https://cairn.build'), link).toBeNull()
+})
+
+it('tells the versions of a file and the files of an answer apart', () => {
+  const shared = {
+    version: 1,
+    title: 'Report',
+    name: 'report.md',
+    kind: 'markdown',
+    mediaType: 'text/markdown',
+    size: 1,
+    createdAt: 1,
+    previewStatus: 'none',
+  } as const
+  const [first, second, other] = [
+    {
+      ...shared,
+      id: 'a',
+      file: 0,
+      answer: 0,
+    },
+    {
+      ...shared,
+      id: 'b',
+      file: 0,
+      answer: 1,
+      version: 2,
+    },
+    {
+      ...shared,
+      id: 'c',
+      file: 1,
+      answer: 1,
+    },
+  ].map(sharedDeliverable)
+  expect(first!.key).toBe(second!.key)
+  expect(other!.key).not.toBe(second!.key)
+  expect(first!.messageId).not.toBe(second!.messageId)
+  expect(other!.messageId).toBe(second!.messageId)
+  expect(first).toMatchObject({
+    id: 'a',
+    title: 'Report',
+    url: '',
+    group: '',
+  })
 })
 
 function answer(status: number, body: unknown, type = 'application/json') {

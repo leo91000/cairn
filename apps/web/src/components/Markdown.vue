@@ -8,9 +8,9 @@ import {
   onBeforeUnmount,
   ref,
 } from 'vue'
-import { api, apiResourceUrl, notify } from '../api'
+import { api, notify } from '../api'
 import { clientPerformance } from '../client-performance'
-import { artifactLink } from '../deliverables'
+import { artifactHref, artifactLink } from '../deliverables'
 import { isDiagramLanguage } from '../diagram'
 import { DiagramCache, diagramFigure, diagramFonts } from '../diagram-svg'
 import { HighlightCache } from '../highlight-cache'
@@ -21,7 +21,7 @@ import { markdownHtml as vMarkdownHtml } from '../markdown-html'
 import { markdownMedia, MarkdownPreviews } from '../markdown-media'
 import { ArtifactViewer, DiagramViewer } from '../markdown-viewers'
 import { prepareReplyTables } from '../reply-tables'
-import { sharedFileUrl, sharedSource } from '../shared-source'
+import { sharedSource } from '../shared-source'
 import { streamCaret } from '../stream-caret'
 import { streamingText } from '../stream-text'
 import { iconBase } from '../ui'
@@ -288,7 +288,7 @@ const html = computed(() => clientPerformance.measure('MARKDOWN', () => {
     const href = link.getAttribute('href')!
     const file = artifactLink(href, window.location.origin)
     if (file)
-      link.setAttribute('href', sharedSource.value ? sharedFileUrl(sharedSource.value, file.id) : apiResourceUrl(href))
+      link.setAttribute('href', artifactHref(href, file.id))
     const figure = link.closest('figure.diagram')
     const generated = figure !== null && diagramFigures.has(figure)
     if (props.compactLinks && !generated && link.textContent === href) {

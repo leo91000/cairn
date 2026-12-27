@@ -9,7 +9,9 @@ A browser that opens the link now gets a page of the web app. It reads the conve
 data from the same address and draws it with the components of a conversation, so formatting,
 images, diagrams, PDFs and HTML pages look the same. The link does not change, and links
 already sent get the new page. It publishes what the old one did: messages, answers to
-questions and published files. It does not name the agent.
+questions and published files. It adds what the display needs: when each message and file was
+sent, and the dimensions, type and excerpt of files. It does not name the agent, and gives no
+identifier that locates the conversation in its installation.
 
 What a stranger's conversation contains must not meet the reader's own Cairn session. A
 subdomain or a second domain would separate them, but links already sent point at Beacon. The
@@ -24,5 +26,6 @@ nothing, and only shows what its own parent sends.
 The page is a separate build. Sharing chunks with the app would have started the account shell
 in it, or made the app heavier for everyone.
 
-The old document stays, for readers without scripts, for command-line tools, and when Beacon
-is newer than the installation. The installation still checks the link on every request.
+The old document stays, for readers without scripts, for programs that are not browsers, and
+when Beacon is newer than the installation. Beacon answers the page without asking the
+installation, which checks the link on every read of the conversation and its files.

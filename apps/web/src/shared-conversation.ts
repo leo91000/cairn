@@ -1,4 +1,6 @@
+import type { Deliverable } from '../../../packages/contracts/artifacts'
 import type { SharedConversation } from '../../../packages/contracts/generated/typescript/SharedConversation'
+import type { SharedFile } from '../../../packages/contracts/generated/typescript/SharedFile'
 import type { SharedMessage } from '../../../packages/contracts/generated/typescript/SharedMessage'
 
 /** Why a conversation link shows no conversation. */
@@ -37,4 +39,16 @@ export async function continueSharedMessage(url: string, message: SharedMessage)
   if (!next)
     throw new SharedReadError('failed')
   return { ...message, text: message.text + next.text, nextOffset: next.nextOffset }
+}
+
+/** A published file as Cairn's viewers know one. Its own address is the conversation link's. */
+export function sharedDeliverable({ file, answer, ...item }: SharedFile): Deliverable {
+  return {
+    ...item,
+    chatId: 'shared',
+    messageId: String(answer),
+    key: String(file),
+    group: '',
+    url: '',
+  }
 }

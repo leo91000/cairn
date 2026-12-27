@@ -55,7 +55,7 @@ struct Pending {
     _permit: OwnedSemaphorePermit,
     _stream_permit: Option<OwnedSemaphorePermit>,
     _account_stream_permit: Option<OwnedSemaphorePermit>,
-    _file_permit: Option<OwnedSemaphorePermit>,
+    _share_permit: Option<OwnedSemaphorePermit>,
     _mcp_permit: Option<OwnedSemaphorePermit>,
     // File bodies expire after a deadline without installation progress.
     file_activity: Option<tokio::time::Instant>,
@@ -83,6 +83,8 @@ struct Tunnel {
     slots: Arc<Semaphore>,
     stream_slots: Arc<Semaphore>,
     public_slots: Arc<Semaphore>,
+    // Shared conversations queue for these, and leave one public slot to other links.
+    conversation_slots: Arc<Semaphore>,
     file_slots: Arc<Semaphore>,
     // Each account's share of this installation's file slots.
     account_file_slots: Mutex<HashMap<String, Weak<Semaphore>>>,
@@ -434,6 +436,7 @@ async fn serve_socket(
         slots: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
         stream_slots: Arc::new(Semaphore::new(cairn_protocol::MAX_STREAMS)),
         public_slots: Arc::new(Semaphore::new(MAX_PUBLIC_IN_FLIGHT)),
+        conversation_slots: Arc::new(Semaphore::new(MAX_PUBLIC_IN_FLIGHT - 1)),
         file_slots: Arc::new(Semaphore::new(MAX_FILE_IN_FLIGHT)),
         account_file_slots: Mutex::new(HashMap::new()),
         node_requests,
@@ -1336,51 +1339,46 @@ async fn send(
     // file request queues for the account's share of this installation's file
     // slots rather than failing at once, within the request deadline.
     let waits_until = tokio::time::Instant::now() + service.relay.request_timeout();
-    let file_permit = if private_file && browser_session.is_some() {
-        let share = active_slots(&tunnel.account_file_slots, &account, MAX_FILES_PER_ACCOUNT);
-        let permit = tokio::time::timeout_at(waits_until, share.acquire_owned())
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .ok_or(ApiError::Http(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Account file capacity reached",
-            ))?;
-        Some(permit)
+    let share = if private_file && browser_session.is_some() {
+        Some((
+            active_slots(&tunnel.account_file_slots, &account, MAX_FILES_PER_ACCOUNT),
+            "Account file capacity reached",
+        ))
+    } else if public_file && target.starts_with("/api/shared-conversations/") {
+        // A page asks for its data and several images at once; they take turns.
+        Some((tunnel.conversation_slots.clone(), "Installation busy"))
     } else {
         None
     };
-    let permit = if private_file {
-        let slots = tunnel.file_slots.clone();
-        tokio::time::timeout_at(waits_until, slots.acquire_owned())
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .ok_or(ApiError::Http(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Installation file capacity reached",
-            ))?
-    } else if public_file && target.starts_with("/api/shared-conversations/") {
-        // A page asks for its data and several images at once; they take turns.
-        let slots = tunnel.public_slots.clone();
-        tokio::time::timeout_at(waits_until, slots.acquire_owned())
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .ok_or(ApiError::Http(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Installation busy",
-            ))?
+    let (slots, busy, queued) = if private_file {
+        (
+            &tunnel.file_slots,
+            "Installation file capacity reached",
+            true,
+        )
+    } else if public_file {
+        (&tunnel.public_slots, "Installation busy", share.is_some())
     } else {
-        let slots = if public_file {
-            &tunnel.public_slots
-        } else {
-            &tunnel.slots
-        };
+        (&tunnel.slots, "Installation busy", false)
+    };
+    let wait = |slots: Arc<Semaphore>, busy: &'static str| async move {
+        tokio::time::timeout_at(waits_until, slots.acquire_owned())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .ok_or(ApiError::Http(StatusCode::SERVICE_UNAVAILABLE, busy))
+    };
+    let share_permit = match share {
+        Some((share, busy)) => Some(wait(share, busy).await?),
+        None => None,
+    };
+    let permit = if queued {
+        wait(slots.clone(), busy).await?
+    } else {
         slots
             .clone()
             .try_acquire_owned()
-            .map_err(|_| ApiError::Http(StatusCode::SERVICE_UNAVAILABLE, "Installation busy"))?
+            .map_err(|_| ApiError::Http(StatusCode::SERVICE_UNAVAILABLE, busy))?
     };
     // The tunnel can close while a file waits.
     if *tunnel.stop.borrow() {
@@ -1559,7 +1557,7 @@ async fn send(
                 _permit: permit,
                 _stream_permit: stream_permit,
                 _account_stream_permit: account_stream_permit,
-                _file_permit: file_permit,
+                _share_permit: share_permit,
                 _mcp_permit: mcp_permit,
                 file_activity: file.then(tokio::time::Instant::now),
                 finished,

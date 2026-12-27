@@ -389,22 +389,25 @@ finite relay frame. The service never persists their contents.
 
 A conversation link is `/api/public/installations/{id}/conversations/{token}`. A browser
 that opens it gets `shared.html`, a page of the web app that draws the conversation as Cairn
-does (ADR-0113). The page reads `?data=1` at the same address, `&before=` for earlier
-messages and `&message=&offset=` for the rest of a long one, and its files under
-`/artifacts/{file}`. The installation checks the link on each of these requests.
+does (ADR-0113). The page is the same for every link. It then reads `?data=1` at the same
+address, `&before=` for earlier messages and `&message=&offset=` for the rest of a long one,
+and its files under `/artifacts/{file}`. The installation checks the link on each of these
+requests.
 
 The page is served with a sandbox CSP without `allow-same-origin`: it runs in an opaque
 origin, without the reader's cookies, storage or account API, and only runs scripts of the
 build. `/assets/` and `/pdfjs/` therefore answer `Access-Control-Allow-Origin: *`; they hold
 public build files.
 
-A request that does not accept `text/html`, or that has a query such as `?plain=1`, gets the
-installation's own document, without scripts. Browsers without scripts are sent to it, and so
-is the page when the installation is too old to answer with data.
+Beacon recognizes a browser by `Sec-Fetch-Mode: navigate`, which browsers send over HTTPS and
+to localhost. Every other reader, and any address with `?plain=1`, gets the installation's own
+document, without scripts. Browsers without scripts are sent to it, and so is the page when
+the installation is too old to answer with data.
 
-Every read of the page or its data counts toward the 30 public requests per minute of an
-address. Files of a conversation have their own 300 per minute, since one page can hold many
-images. Both wait for one of the installation's four public slots instead of failing at once.
+Reads of the data and of the plain document count toward the 30 public requests per minute of
+an address. Files of a conversation have their own 300 per minute, since one page can hold many
+images. These requests wait for a slot instead of failing at once, and take at most three of
+the installation's four public slots.
 
 External MCP clients use the beacon `/mcp` URL. Discovery is at
 `/.well-known/oauth-protected-resource/mcp` and

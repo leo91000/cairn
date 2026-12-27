@@ -8,7 +8,7 @@ import kotlinx.serialization.Serializable
 data class SharedConversation(
     val before: Long?,
     val expiresAt: Long,
-    val files: List<Deliverable>,
+    val files: List<SharedFile>,
     val messages: List<SharedMessage>,
     val title: String,
 ) {

@@ -16,6 +16,7 @@ interface SharedJourney {
   reply: (text: string) => void
   ask: (text: string) => void
   publish: (file: Pick<Deliverable, 'title' | 'name' | 'kind' | 'mediaType'> & Partial<Deliverable>, bytes: Uint8Array) => Promise<Deliverable>
+  publicLink: (id: string) => Promise<string>
   share: () => Promise<string>
   revoke: () => Promise<void>
 }
@@ -97,6 +98,11 @@ async function withSharedConversation(owner: Page, title: string, use: (journey:
         seed.store.insertArtifact(item)
         return item
       },
+      publicLink: async (id) => {
+        const response = await owner.request.put(`${api}/chats/${chatId}/artifacts/${id}/visibility`, { headers, data: { visibility: 'public' } })
+        expect(response.ok()).toBe(true)
+        return (await response.json()).publicUrl as string
+      },
       share,
       revoke: async () => {
         expect((await owner.request.delete(`${api}/chats/${chatId}/share`, { headers, data: {} })).ok()).toBe(true)
@@ -117,6 +123,7 @@ test('a conversation link shows the conversation as Cairn does, without the read
     ask,
     reply,
     publish,
+    publicLink,
     revoke,
   }) => {
     const chart = await publish({
@@ -164,11 +171,14 @@ test('a conversation link shows the conversation as Cairn does, without the read
       '```mermaid',
       'graph LR',
       '  Freeze --> Release --> Announce',
+      `  click Release "${new URL(link).origin}/api/chats/${chatId}/artifacts/${report.id}"`,
       '```',
       '',
       `![Mobile preview](artifact:${chart.id})`,
       '',
       `![Seat simulator](artifact:${prototype.id})`,
+      '',
+      `![Public chart](${await publicLink(chart.id)})`,
       '',
       `[Read the report](/api/chats/${chatId}/artifacts/${report.id})`,
       '',
@@ -199,6 +209,9 @@ test('a conversation link shows the conversation as Cairn does, without the read
     await image.scrollIntoViewIfNeeded()
     await expect.poll(() => image.evaluate((element: HTMLImageElement) => element.naturalWidth)).toBeGreaterThan(0)
 
+    const published = page.getByRole('img', { name: 'Public chart' })
+    await expect.poll(() => published.evaluate((element: HTMLImageElement) => element.naturalWidth)).toBeGreaterThan(0)
+
     // Nothing in the conversation runs, and the page has no origin of its own to reach Cairn from.
     expect(await page.evaluate(() => ({ origin: globalThis.origin, injected: 'injected' in window }))).toEqual({ origin: 'null', injected: false })
     expect(sent.filter(url => url !== link)).toEqual([])
@@ -206,6 +219,12 @@ test('a conversation link shows the conversation as Cairn does, without the read
     // An HTML page runs in place, on the user content origin.
     await page.getByRole('button', { name: 'Play HTML preview' }).click()
     await expect(page.frameLocator('iframe.live').getByText('Running null')).toBeVisible()
+
+    // An expanded diagram leads to the files of the link too.
+    await page.getByRole('button', { name: 'Open diagram' }).click()
+    const drawing = page.getByRole('dialog').locator('a[href]').first()
+    await expect(drawing).toHaveAttribute('href', `${link}/artifacts/${report.id}`)
+    await page.keyboard.press('Escape')
 
     // A file named by its private address opens here, read only.
     await page.getByRole('link', { name: 'Read the report' }).click()
@@ -260,6 +279,7 @@ test('a long shared conversation, a failed read and a reader without scripts', a
   test.setTimeout(120_000)
   await withSharedConversation(owner, 'A long conversation', async ({ link, ask, reply }) => {
     ask('The very first question')
+    ask('')
     for (let index = 0; index < 101; index++)
       reply(`Answer number ${index}`)
     const long = `Long answer ${'word '.repeat(60_000)}THE_END`
@@ -275,14 +295,28 @@ test('a long shared conversation, a failed read and a reader without scripts', a
     await page.getByRole('button', { name: 'Try again' }).click()
     await expect(page.getByRole('heading', { name: 'A long conversation' })).toBeVisible()
 
+    // The page reads like any other, keyboard and paper included.
+    await expect(page.getByRole('heading', { level: 1 })).toBeFocused()
+    await page.keyboard.press('PageDown')
+    await expect.poll(() => page.evaluate(() => window.scrollY)).toBeGreaterThan(0)
+
     await expect(page.getByText('The very first question')).toHaveCount(0)
     await page.getByRole('button', { name: 'Show earlier messages' }).click()
     await expect(page.getByText('The very first question')).toHaveCount(1)
     await expect(page.getByText('Answer number 0', { exact: true })).toHaveCount(1)
     await expect(page.getByRole('button', { name: 'Show earlier messages' })).toHaveCount(0)
+    await expect(page.getByText('Sent attachments, which this link does not share')).toHaveCount(1)
+    await expect(page.getByText(/^\d+ earlier messages added above$/)).toHaveCount(1)
+    await expect(page.locator('article:focus')).toContainText('Answer number')
 
     await expect(page.getByText('THE_END')).toHaveCount(0)
-    await page.getByRole('button', { name: 'Show more of this message' }).click()
+    const more = page.getByRole('button', { name: 'Show more of this message' })
+    await page.route(`${link}?data=1&message=*`, route => route.fulfill({ status: 429 }), { times: 1 })
+    await more.click()
+    await expect(page.getByRole('alert')).toHaveText('Too many requests')
+    await expect(more).toBeFocused()
+    await more.click()
+    await expect(page.getByRole('alert')).toHaveCount(0)
     await expect(page.getByText('THE_END')).toHaveCount(1)
     await expect(page.getByRole('button', { name: 'Show more of this message' })).toHaveCount(0)
 

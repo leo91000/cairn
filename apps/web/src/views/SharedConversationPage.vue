@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import type { Deliverable } from '../../../../packages/contracts/artifacts'
 import type { SharedConversation } from '../../../../packages/contracts/generated/typescript/SharedConversation'
 import type { SharedMessage } from '../../../../packages/contracts/generated/typescript/SharedMessage'
 import type { ActivityEntry } from '../activity'
@@ -28,7 +29,12 @@ import {
 } from '../icons'
 import { ArtifactViewer } from '../markdown-viewers'
 import { questionAnswerText } from '../question-answer'
-import { continueSharedMessage, readSharedConversation, SharedReadError } from '../shared-conversation'
+import {
+  continueSharedMessage,
+  readSharedConversation,
+  sharedDeliverable,
+  SharedReadError,
+} from '../shared-conversation'
 import { sharedSource } from '../shared-source'
 
 const url = window.location.origin + window.location.pathname.replace(/\/$/, '')
@@ -38,10 +44,15 @@ const failure = ref<SharedFailure>()
 const loadingOlder = ref(false)
 const continuing = ref('')
 const olderError = ref('')
-const continueError = ref('')
+const continueError = ref({ id: '', text: '' })
+// Said to screen readers once earlier messages are in place.
+const added = ref('')
+const files = ref<Deliverable[]>([])
 // An empty name opens the gallery of every file.
 const viewing = ref<string>()
-const scroller = ref<HTMLElement>()
+const title = ref<HTMLElement>()
+const retry = ref<HTMLElement>()
+const thread = ref<HTMLElement>()
 
 const failures: Record<SharedFailure, { title: string, detail: string, retry: boolean }> = {
   gone: {
@@ -71,6 +82,7 @@ function reason(error: unknown): SharedFailure {
 }
 
 async function load() {
+  const again = !!failure.value
   loading.value = true
   failure.value = undefined
   try {
@@ -80,14 +92,24 @@ async function load() {
       return
     }
 
-    sharedSource.value = { url, files: latest.files }
+    files.value = latest.files.map(sharedDeliverable)
+    sharedSource.value = { url, files: files.value }
     conversation.value = latest
     document.title = `${latest.title} · Cairn`
     loading.value = false
+    // The button that asked again is gone.
+    if (again) {
+      await nextTick()
+      title.value?.focus()
+    }
   }
   catch (error) {
     failure.value = reason(error)
     loading.value = false
+    if (again) {
+      await nextTick()
+      retry.value?.querySelector('button')?.focus()
+    }
   }
 }
 
@@ -97,17 +119,22 @@ async function loadOlder() {
     return
   loadingOlder.value = true
   olderError.value = ''
+  added.value = ''
   try {
     const older = await readSharedConversation(url, current.before)
     if (!older)
       throw new SharedReadError('failed')
     // The messages being read stay where they are.
-    const element = scroller.value
-    const fromEnd = element ? element.scrollHeight - element.scrollTop : 0
+    const page = document.documentElement
+    const first = thread.value?.querySelector<HTMLElement>('.chat-message')
+    const fromEnd = page.scrollHeight - page.scrollTop
     conversation.value = { ...current, messages: [...older.messages, ...conversation.value!.messages], before: older.before }
     await nextTick()
-    if (element)
-      element.scrollTop = element.scrollHeight - fromEnd
+    page.scrollTop = page.scrollHeight - fromEnd
+    added.value = `${older.messages.length} earlier messages added above`
+    // The last page takes the button away: go on from the message that followed it.
+    if (older.before === null)
+      first?.focus({ preventScroll: true })
   }
   catch (error) {
     olderError.value = failures[reason(error)].title
@@ -117,25 +144,27 @@ async function loadOlder() {
   }
 }
 
-async function readOn(message: SharedMessage) {
+async function readOn(message: SharedMessage, button: EventTarget | null) {
   if (continuing.value)
     return
+  const article = (button as HTMLElement).closest('article')
   continuing.value = message.id
-  continueError.value = ''
+  continueError.value = { id: '', text: '' }
   try {
     const longer = await continueSharedMessage(url, message)
     const current = conversation.value!
     conversation.value = { ...current, messages: current.messages.map(item => item.id === longer.id ? longer : item) }
+    if (longer.nextOffset === null)
+      article?.focus({ preventScroll: true })
   }
   catch (error) {
-    continueError.value = failures[reason(error)].title
+    continueError.value = { id: message.id, text: failures[reason(error)].title }
   }
   finally {
     continuing.value = ''
   }
 }
 
-const files = computed(() => conversation.value?.files ?? [])
 const latestFiles = computed(() => latestArtifacts(files.value))
 const messages = computed(() => new Map(conversation.value?.messages.map(message => [message.id, message])))
 const entries = computed(() => {
@@ -183,8 +212,8 @@ onMounted(() => {
 </script>
 
 <template>
-  <div ref="scroller" class="chat-page shared-page h-dvh overflow-y-auto bg-canvas text-ink [scrollbar-width:thin] [scrollbar-color:var(--color-control)_transparent]">
-    <header class="sticky top-0 z-20 bg-canvas">
+  <div class="chat-page shared-page min-h-dvh bg-canvas text-ink">
+    <header class="sticky top-0 z-20 bg-canvas print:static">
       <!-- As in Cairn, what scrolls under the header fades out. -->
       <span aria-hidden="true" class="pointer-events-none absolute inset-x-0 top-full h-5 bg-linear-to-b from-canvas to-transparent" />
       <div class="mx-auto flex h-15 w-full max-w-[804px] items-center gap-3 px-[34px] phone:px-4">
@@ -205,10 +234,10 @@ onMounted(() => {
     </header>
 
     <main v-if="conversation" class="activity-mount">
-      <div class="activity-conversation mx-auto w-full pb-16 phone:px-4!">
+      <div ref="thread" class="activity-conversation mx-auto w-full pb-16 phone:px-4!">
         <!-- Files bring their own rule. -->
         <div class="pt-4 pb-6" :class="{ 'border-b border-line': conversation.before !== null || entries[0]?.kind !== 'deliverables' }">
-          <h1 class="m-0! text-2xl! leading-tight! font-semibold tracking-[-0.02em]! wrap-anywhere">
+          <h1 ref="title" tabindex="-1" class="m-0! outline-none text-2xl! leading-tight! font-semibold tracking-[-0.02em]! wrap-anywhere">
             {{ conversation.title }}
           </h1>
           <p class="m-0! mt-3! flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-muted">
@@ -217,8 +246,11 @@ onMounted(() => {
           </p>
         </div>
 
+        <p class="sr-only" role="status">
+          {{ added }}
+        </p>
         <div v-if="conversation.before !== null" class="flex flex-col items-center gap-2 pt-5">
-          <UiButton size="small" :disabled="loadingOlder" @click="loadOlder">
+          <UiButton size="small" :aria-disabled="loadingOlder" @click="loadOlder">
             <Icon
               v-if="loadingOlder"
               :name="LoaderCircle"
@@ -235,10 +267,13 @@ onMounted(() => {
           <div v-if="entry.kind === 'deliverables'" class="my-3">
             <ArtifactRail :items="entry.files" @open="viewing = $event.id" />
           </div>
-          <article v-else-if="entry.kind === 'message' && entry.role === 'user'" class="activity-message chat-message ml-auto! flex w-fit max-w-[90%] flex-col items-end">
+          <article v-else-if="entry.kind === 'message' && entry.role === 'user'" tabindex="-1" class="activity-message chat-message outline-none ml-auto! flex w-fit max-w-[90%] flex-col items-end">
             <span class="sr-only">User</span>
             <div class="user-bubble w-fit max-w-full rounded-card rounded-br-sm">
-              <p class="ml-auto w-fit max-w-full whitespace-pre-wrap text-lg leading-normal wrap-anywhere" v-text="entry.text" />
+              <p v-if="entry.text" class="ml-auto w-fit max-w-full whitespace-pre-wrap text-lg leading-normal wrap-anywhere" v-text="entry.text" />
+              <p v-else class="m-0! text-sm text-muted">
+                Sent attachments, which this link does not share
+              </p>
               <p class="mt-1.5! mb-0! flex justify-end text-2xs text-muted">
                 <time :datetime="time(entry.time).datetime" :title="time(entry.time).title">{{ time(entry.time).label }}</time>
               </p>
@@ -247,13 +282,16 @@ onMounted(() => {
               v-if="messages.get(entry.id)?.nextOffset != null"
               size="small"
               class="mt-2"
-              :disabled="!!continuing"
-              @click="readOn(messages.get(entry.id)!)"
+              :aria-disabled="!!continuing"
+              @click="readOn(messages.get(entry.id)!, $event.currentTarget)"
             >
               {{ continuing === entry.id ? 'Loading…' : 'Show more of this message' }}
             </UiButton>
+            <p v-if="continueError.id === entry.id" role="alert" class="mt-2! mb-0! text-xs text-danger">
+              {{ continueError.text }}
+            </p>
           </article>
-          <article v-else-if="entry.kind === 'message'" class="activity-message chat-message rounded-card">
+          <article v-else-if="entry.kind === 'message'" tabindex="-1" class="activity-message chat-message rounded-card outline-none">
             <div class="reply-byline mb-1.5! flex items-center gap-2 text-xs text-muted">
               <span aria-hidden="true" class="reply-initial" data-initial="A" />
               <span class="truncate font-semibold text-ink">Agent</span>
@@ -267,17 +305,17 @@ onMounted(() => {
               v-if="messages.get(entry.id)?.nextOffset != null"
               size="small"
               class="mt-3"
-              :disabled="!!continuing"
-              @click="readOn(messages.get(entry.id)!)"
+              :aria-disabled="!!continuing"
+              @click="readOn(messages.get(entry.id)!, $event.currentTarget)"
             >
               {{ continuing === entry.id ? 'Loading…' : 'Show more of this message' }}
             </UiButton>
+            <p v-if="continueError.id === entry.id" role="alert" class="mt-2! mb-0! text-xs text-danger">
+              {{ continueError.text }}
+            </p>
           </article>
         </template>
 
-        <p v-if="continueError" role="alert" class="fixed right-0 bottom-6 left-0 z-20 mx-auto! w-fit max-w-[calc(100vw-30px)] rounded-card border border-line bg-raised px-4 py-2.5 text-xs text-danger shadow-md">
-          {{ continueError }}
-        </p>
         <p v-if="!entries.length" class="py-16 text-center text-sm text-muted">
           This conversation has no messages yet.
         </p>
@@ -291,7 +329,12 @@ onMounted(() => {
       <p v-if="loading" role="status" class="flex items-center gap-2.5 text-sm text-muted">
         <Icon :name="LoaderCircle" :size="17" class="animate-spin motion-reduce:animate-none" />Loading conversation…
       </p>
-      <div v-else-if="failure" role="alert" class="flex max-w-105 flex-col items-center text-center">
+      <div
+        v-else-if="failure"
+        ref="retry"
+        role="alert"
+        class="flex max-w-105 flex-col items-center text-center"
+      >
         <span class="mb-5 grid size-16 place-items-center rounded-[19px] border border-line bg-surface text-muted"><Icon :name="Link" :size="26" /></span>
         <h1 class="m-0! text-xl! leading-tight! font-semibold tracking-[-0.015em]!">
           {{ failures[failure].title }}

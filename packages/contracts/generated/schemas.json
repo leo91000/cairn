@@ -10527,7 +10527,7 @@
         "files": {
           "description": "Every published version, on the latest page only.",
           "items": {
-            "$ref": "#/definitions/Deliverable"
+            "$ref": "#/definitions/SharedFile"
           },
           "type": "array"
         },
@@ -10546,6 +10546,101 @@
         "expiresAt",
         "messages",
         "files"
+      ],
+      "type": "object"
+    },
+    "SharedFile": {
+      "additionalProperties": false,
+      "description": "One version of a file as a conversation link publishes it: enough to show and download\nit, without the identifiers it has in its installation.",
+      "properties": {
+        "answer": {
+          "description": "Files published with one answer have the same number.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "createdAt": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "duration": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "excerpt": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "file": {
+          "description": "Versions of one file have the same number.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "height": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "pattern": "^(image|video|audio|pdf|markdown|code|file)$",
+          "type": "string"
+        },
+        "mediaType": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "previewStatus": {
+          "pattern": "^(pending|ready|unavailable|none)$",
+          "type": "string"
+        },
+        "size": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "title": {
+          "type": "string"
+        },
+        "version": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "width": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "file",
+        "answer",
+        "version",
+        "title",
+        "name",
+        "kind",
+        "mediaType",
+        "size",
+        "createdAt",
+        "previewStatus"
       ],
       "type": "object"
     },
@@ -13106,6 +13201,7 @@
     "SetHookRuleEmergencyPauseInput": "deserialize",
     "SetHookRuleEnabledInput": "deserialize",
     "SharedConversation": "deserialize",
+    "SharedFile": "deserialize",
     "SharedMessage": "deserialize",
     "SideQuestionInput": "deserialize",
     "Skill": "deserialize",

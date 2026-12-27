@@ -16,9 +16,10 @@ use axum::{
 };
 use cairn_contracts::{
     ChatInput, ChatShare, ConversationLifecycle, Deliverable, SetChatShareInput,
-    SharedConversation, SharedMessage, TimelineContent, TimelineEntry,
+    SharedConversation, SharedFile, SharedMessage, TimelineContent, TimelineEntry,
 };
 use serde_json::Value;
+use std::collections::HashMap;
 
 const MISSING: &str = "Conversation link expired, revoked or unavailable.";
 
@@ -178,17 +179,37 @@ fn shared_message(entry: &TimelineEntry, offset: usize) -> Result<Option<SharedM
     }))
 }
 
-/// Readers fetch files through the conversation link alone: neither the file's own
-/// public link nor its private address leaves the installation.
-fn shared_file(file: Deliverable) -> Deliverable {
-    Deliverable {
-        digest: None,
-        url: String::new(),
-        visibility: None,
-        public_token: None,
-        public_url: None,
-        ..file
-    }
+/// Readers fetch files through the conversation link alone: neither a file's own public
+/// link nor its private address leaves the installation. Numbers stand for the keys that
+/// group its versions and the files of an answer.
+fn shared_files(files: Vec<Deliverable>) -> Vec<SharedFile> {
+    let (mut keys, mut answers) = (HashMap::new(), HashMap::new());
+    files
+        .into_iter()
+        .map(|file| {
+            let next = keys.len() as u64;
+            let series = *keys.entry(file.key).or_insert(next);
+            let next = answers.len() as u64;
+            let answer = *answers.entry(file.message_id).or_insert(next);
+            SharedFile {
+                id: file.id,
+                file: series,
+                answer,
+                version: file.version,
+                title: file.title,
+                name: file.name,
+                kind: file.kind,
+                media_type: file.media_type,
+                size: file.size,
+                created_at: file.created_at,
+                preview_status: file.preview_status,
+                width: file.width,
+                height: file.height,
+                duration: file.duration,
+                excerpt: file.excerpt,
+            }
+        })
+        .collect()
 }
 
 fn render_message(html: &mut String, entry: &TimelineEntry, offset: usize) -> Result<()> {
@@ -228,7 +249,7 @@ pub(crate) async fn http(
     }
     let token = token.to_owned();
     let artifact = artifact.map(str::to_owned);
-    let query: std::collections::HashMap<String, String> =
+    let query: HashMap<String, String> =
         serde_urlencoded::from_str(request.uri().query().unwrap_or(""))
             .map_err(|_| Error::bad("Invalid query."))?;
     let before = query
@@ -267,7 +288,7 @@ pub(crate) async fn http(
                     expires_at: share.expires_at.unwrap_or_default(),
                     before: cards.first().filter(|_| more).map(|first| first.position),
                     messages: cards.iter().filter_map(|card| shared_message(card, 0).transpose()).collect::<Result<_>>()?,
-                    files: if before == i64::MAX { db.artifacts(Some(run))?.into_iter().map(shared_file).collect() } else { Vec::new() },
+                    files: if before == i64::MAX { shared_files(db.artifacts(Some(run))?) } else { Vec::new() },
                 })?
             };
             return Ok((value, None));

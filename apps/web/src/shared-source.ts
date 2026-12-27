@@ -11,7 +11,7 @@ export function sharedFileUrl(source: { url: string }, id: string, action?: 'pre
   return `${source.url}/artifacts/${encodeURIComponent(id)}${action ? `?${action}=1` : ''}`
 }
 
-/** A message names a file by its private address or a public one; both end with its version. */
+/** A message names a file by its private address or through a conversation link; both end with its version. */
 export function sharedFile(files: Deliverable[], link: string) {
   try {
     const url = new URL(link, window.location.href)
