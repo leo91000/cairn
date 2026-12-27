@@ -60,13 +60,23 @@ worker-src {origin}/assets/ data:; frame-src {frames}; base-uri 'none'; form-act
                 let asset = ["/assets/", "/pdfjs/"]
                     .iter()
                     .any(|directory| request.uri().path().starts_with(directory));
+                let opaque = request
+                    .headers()
+                    .get(header::ORIGIN)
+                    .is_some_and(|origin| origin == "null");
                 let mut response = next.run(request).await;
-                // An opaque origin loads module scripts and fonts across origins.
                 if asset {
-                    response.headers_mut().insert(
-                        header::ACCESS_CONTROL_ALLOW_ORIGIN,
-                        HeaderValue::from_static("*"),
-                    );
+                    // An opaque origin loads module scripts and fonts across origins. No other
+                    // may: a tab left on an installation's old address would follow the redirect
+                    // and start a second copy of the app beside its own.
+                    let headers = response.headers_mut();
+                    headers.append(header::VARY, HeaderValue::from_static("origin"));
+                    if opaque {
+                        headers.insert(
+                            header::ACCESS_CONTROL_ALLOW_ORIGIN,
+                            HeaderValue::from_static("*"),
+                        );
+                    }
                 }
                 response
             }
@@ -220,20 +230,29 @@ mod tests {
     #[tokio::test]
     async fn only_built_assets_are_readable_from_the_opaque_origin() {
         let url = serve(None).await;
-        for (path, readable) in [
-            ("/assets/app.js", true),
-            ("/pdfjs/1/cmaps/a.bcmap", true),
-            ("/", false),
-            ("/api/account/session", false),
+        for (path, origin, readable) in [
+            ("/assets/app.js", "null", true),
+            ("/pdfjs/1/cmaps/a.bcmap", "null", true),
+            // The old address of a renamed installation redirects here.
+            ("/assets/app.js", "https://old.cairn.build", false),
+            ("/", "null", false),
+            ("/api/account/session", "null", false),
         ] {
-            let response = read(format!("{url}{path}"), "cors").await;
+            let response = reqwest::Client::new()
+                .get(format!("{url}{path}"))
+                .header("origin", origin)
+                .send()
+                .await
+                .unwrap();
+            let headers = response.headers();
             assert_eq!(
-                response
-                    .headers()
-                    .contains_key("access-control-allow-origin"),
+                headers.contains_key("access-control-allow-origin"),
                 readable,
-                "{path}"
+                "{path} {origin}"
             );
+            // A copy kept by the browser serves only the kind of origin it was sent to.
+            let varies = headers.get("vary").is_some_and(|vary| vary == "origin");
+            assert_eq!(varies, path != "/" && !path.starts_with("/api/"), "{path}");
         }
     }
 }

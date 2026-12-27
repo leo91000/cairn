@@ -396,8 +396,9 @@ requests.
 
 The page is served with a sandbox CSP without `allow-same-origin`: it runs in an opaque
 origin, without the reader's cookies, storage or account API, and only runs scripts of the
-build. `/assets/` and `/pdfjs/` therefore answer `Access-Control-Allow-Origin: *`; they hold
-public build files.
+build. `/assets/` and `/pdfjs/` therefore answer `Access-Control-Allow-Origin: *` to a request
+from an opaque origin (`Origin: null`), and to no other: a tab left on an installation's old
+address must fail to load the app's files from the new one, rather than start a second copy.
 
 Beacon recognizes a browser by `Sec-Fetch-Mode: navigate`, which browsers send over HTTPS and
 to localhost. Every other reader, and any address with `?plain=1`, gets the installation's own

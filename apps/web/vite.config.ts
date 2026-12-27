@@ -12,6 +12,11 @@ const pdfVersion = JSON.parse(readFileSync(path.join(pdfRoot, 'package.json'), '
 const page = (name: string) => fileURLToPath(new URL(name, import.meta.url))
 const pdfAssets = ['cmaps', 'standard_fonts', 'wasm'].flatMap(directory => readdirSync(path.join(pdfRoot, directory)).map(name => ({ source: path.join(pdfRoot, directory, name), target: `pdfjs/${pdfVersion}/${directory}/${name}` })))
 
+const proxy = {
+  '/api': { target: 'http://127.0.0.1:4311', ws: true },
+  '/oauth': 'http://127.0.0.1:4311',
+}
+
 // The page of a conversation link is built apart (`--mode shared`, after the app): sharing
 // chunks would start the account shell on that page, or weigh on the app's first load.
 export default defineConfig(({ mode }) => ({
@@ -42,12 +47,13 @@ export default defineConfig(({ mode }) => ({
   server: {
     port: 5178,
     proxy: {
-      '/api': { target: 'http://127.0.0.1:4311', ws: true },
-      '/oauth': 'http://127.0.0.1:4311',
+      ...proxy,
       // Beacon serves the page of a conversation link from the last build.
       '/assets': 'http://127.0.0.1:4311',
     },
   },
+  // A preview serves its own build.
+  preview: { proxy },
   build: {
     outDir: fileURLToPath(new URL('../../dist', import.meta.url)),
     emptyOutDir: mode !== 'shared',
