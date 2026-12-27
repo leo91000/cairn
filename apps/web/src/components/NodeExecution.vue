@@ -59,7 +59,7 @@ const storageShort: Record<string, string> = {
   'storage-observation': 'Checking storage',
 }
 const modes: { value: Mode, label: string }[] = [{ value: 'automatic', label: 'Automatic' }, { value: 'preferred', label: 'Prefer a machine' }, { value: 'fixed', label: 'Fix to a machine' }]
-const modeHelp: Record<Mode, string> = { automatic: 'Any free machine.', preferred: 'Falls back to another machine.', fixed: 'Waits for this machine.' }
+const modeHelp: Record<Mode, string> = { automatic: 'Any free authorized machine.', preferred: 'Falls back to another machine.', fixed: 'Waits for this machine.' }
 const placementHelp = [
   'Automatic: picks an authorized machine with a free slot and shared resource headroom.',
   'Prefer a machine: uses this machine when it is available, otherwise fails over to another.',

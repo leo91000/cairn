@@ -182,10 +182,14 @@ internal fun RuleLately(vm: CairnViewModel, ruleId: String) {
     SignalSection(
         "$HISTORY_DAYS derniers jours",
         help =
-            (if (output?.runs.orEmpty().any { it.skipped == true })
-                "Un lancement est ignoré tant qu’une conversation de la règle travaille encore.\n\n"
-            else "") +
-                "Certaines exécutions peuvent manquer : Cairn garde les 200 dernières de chaque règle.",
+            listOfNotNull(
+                    "Un lancement est ignoré tant qu’une conversation de la règle travaille encore."
+                        .takeIf { output?.runs.orEmpty().any { it.skipped == true } },
+                    "Certaines exécutions peuvent manquer : Cairn garde les 200 dernières de chaque règle."
+                        .takeIf { output?.runsTruncated.orEmpty().isNotEmpty() },
+                )
+                .joinToString("\n\n")
+                .takeIf { it.isNotEmpty() },
     )
     if (error.isNotEmpty())
         Column {
