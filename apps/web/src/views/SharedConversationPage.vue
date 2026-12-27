@@ -131,7 +131,7 @@ async function loadOlder() {
     conversation.value = { ...current, messages: [...older.messages, ...conversation.value!.messages], before: older.before }
     await nextTick()
     page.scrollTop = page.scrollHeight - fromEnd
-    added.value = `${older.messages.length} earlier messages added above`
+    added.value = `${older.messages.length} earlier ${older.messages.length === 1 ? 'message' : 'messages'} added above`
     // The last page takes the button away: go on from the message that followed it.
     if (older.before === null)
       first?.focus({ preventScroll: true })
@@ -175,9 +175,7 @@ const entries = computed(() => {
     text: message.answers ? questionAnswerText(message.text, message.id) : message.text,
     ...(message.role === 'user' ? { role: 'user' as const } : {}),
   })) ?? []
-  // Files older than the messages shown belong to the earlier pages.
-  const start = conversation.value?.before === null ? 0 : list[0]?.kind === 'message' ? list[0].time : 0
-  return deliveryEntries(list, files.value.filter(file => file.createdAt >= start))
+  return deliveryEntries(list, files.value)
 })
 
 function resolveArtifact(id: string) {

@@ -33,9 +33,11 @@ impl SharedPage {
         );
         // `sandbox` without `allow-same-origin` keeps the page in an opaque origin: what
         // a stranger's conversation contains never meets the reader's Cairn session.
+        // `allow-forms` lets the scripts of an HTML deliverable handle its forms, which a
+        // frame cannot regain; `form-action` still blocks every submission.
         // Scripts come from the build alone, never from the files a link publishes.
         let policy = format!(
-            "sandbox allow-scripts allow-downloads allow-popups allow-popups-to-escape-sandbox; \
+            "sandbox allow-scripts allow-forms allow-downloads allow-popups allow-popups-to-escape-sandbox; \
 default-src 'none'; script-src {origin}/assets/ {origin}/pdfjs/ {origin}/theme.js 'wasm-unsafe-eval'; \
 style-src {origin}/assets/ 'unsafe-inline'; font-src {origin}/assets/ data:; img-src {origin} https: data: blob:; \
 media-src {origin} blob:; connect-src {origin}/api/public/ {origin}/assets/ {origin}/pdfjs/; \
@@ -165,6 +167,7 @@ mod tests {
             .to_owned();
         assert!(policy.starts_with("sandbox allow-scripts "));
         assert!(!policy.contains("allow-same-origin"));
+        assert!(policy.contains(" allow-forms ") && policy.contains("; form-action 'none';"));
         // A published file must never be a script of the page.
         let scripts = policy
             .split(';')

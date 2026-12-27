@@ -146,7 +146,7 @@ test('a conversation link shows the conversation as Cairn does, without the read
       name: 'seats.html',
       kind: 'code',
       mediaType: 'text/html',
-    }, new TextEncoder().encode('<!doctype html><style>body{font:16px sans-serif;padding:24px}</style><h1>Seat simulator</h1><p id="out">Static</p><script>document.getElementById("out").textContent = "Running " + self.origin</script>'))
+    }, new TextEncoder().encode('<!doctype html><style>body{font:16px sans-serif;padding:24px}</style><h1>Seat simulator</h1><p id="out">Static</p><form><button>Book</button></form><script>const out = document.getElementById("out"); out.textContent = "Running " + self.origin; document.querySelector("form").onsubmit = (event) => { event.preventDefault(); out.textContent = "Booked" }</script>'))
     await publish({
       title: 'Printable plan',
       name: 'plan.pdf',
@@ -218,7 +218,10 @@ test('a conversation link shows the conversation as Cairn does, without the read
 
     // An HTML page runs in place, on the user content origin.
     await page.getByRole('button', { name: 'Play HTML preview' }).click()
-    await expect(page.frameLocator('iframe.live').getByText('Running null')).toBeVisible()
+    const running = page.frameLocator('iframe.live')
+    await expect(running.getByText('Running null')).toBeVisible()
+    await running.getByRole('button', { name: 'Book' }).click()
+    await expect(running.getByText('Booked')).toBeVisible()
 
     // An expanded diagram leads to the files of the link too.
     await page.getByRole('button', { name: 'Open diagram' }).click()
@@ -277,11 +280,23 @@ test('a conversation link shows the conversation as Cairn does, without the read
 
 test('a long shared conversation, a failed read and a reader without scripts', async ({ page: owner, browser }) => {
   test.setTimeout(120_000)
-  await withSharedConversation(owner, 'A long conversation', async ({ link, ask, reply }) => {
+  await withSharedConversation(owner, 'A long conversation', async ({
+    link,
+    ask,
+    reply,
+    publish,
+  }) => {
     ask('The very first question')
     ask('')
     for (let index = 0; index < 101; index++)
       reply(`Answer number ${index}`)
+    await publish({
+      title: 'Meeting notes',
+      name: 'notes.md',
+      kind: 'markdown',
+      mediaType: 'text/markdown',
+    }, new TextEncoder().encode('Notes'))
+    reply(['| City | Day |', '| --- | --- |', ...Array.from({ length: 60 }, (_, index) => `| City ${index} | ${index} |`)].join('\n'))
     const long = `Long answer ${'word '.repeat(60_000)}THE_END`
     reply(long)
 
@@ -299,6 +314,15 @@ test('a long shared conversation, a failed read and a reader without scripts', a
     await expect(page.getByRole('heading', { level: 1 })).toBeFocused()
     await page.keyboard.press('PageDown')
     await expect.poll(() => page.evaluate(() => window.scrollY)).toBeGreaterThan(0)
+
+    // The heading of a long table follows the page, below its header.
+    await page.getByRole('cell', { name: 'City 40' }).evaluate(element => element.scrollIntoView({ block: 'center' }))
+    await expect.poll(async () => Math.round((await page.getByRole('columnheader', { name: 'City' }).boundingBox())!.y)).toBe(60)
+
+    // A viewer that no longer loads says so.
+    await page.route('**/assets/ArtifactViewer-*.js', route => route.fulfill({ status: 404 }))
+    await page.getByRole('button', { name: 'Open Meeting notes' }).click()
+    await expect(page.getByText('This part of the page did not load.')).toBeVisible()
 
     await expect(page.getByText('The very first question')).toHaveCount(0)
     await page.getByRole('button', { name: 'Show earlier messages' }).click()

@@ -10,7 +10,7 @@ data from the same address and draws it with the components of a conversation, s
 images, diagrams, PDFs and HTML pages look the same. The link does not change, and links
 already sent get the new page. It publishes what the old one did: messages, answers to
 questions and published files. It adds what the display needs: when each message and file was
-sent, and the dimensions, type and excerpt of files. It does not name the agent, and gives no
+sent, and the type, dimensions, duration, preview state and excerpt of files. It does not name the agent, and gives no
 identifier that locates the conversation in its installation.
 
 What a stranger's conversation contains must not meet the reader's own Cairn session. A
