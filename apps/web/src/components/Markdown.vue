@@ -21,6 +21,7 @@ import { markdownHtml as vMarkdownHtml } from '../markdown-html'
 import { markdownMedia, MarkdownPreviews } from '../markdown-media'
 import { ArtifactViewer, DiagramViewer } from '../markdown-viewers'
 import { prepareReplyTables } from '../reply-tables'
+import { sharedFileUrl, sharedSource } from '../shared-source'
 import { streamCaret } from '../stream-caret'
 import { streamingText } from '../stream-text'
 import { iconBase } from '../ui'
@@ -116,7 +117,7 @@ async function openLink(event: MouseEvent) {
   unavailable.value = false
   error.value = ''
   try {
-    const items = await api<Deliverable[]>(`/chats/${target.chatId}/artifacts`, { signal: controller.signal })
+    const items = sharedSource.value?.files ?? await api<Deliverable[]>(`/chats/${target.chatId}/artifacts`, { signal: controller.signal })
     if (controller.signal.aborted)
       return
     if (!items.some(item => item.id === target.id && item.chatId === target.chatId)) {
@@ -285,8 +286,9 @@ const html = computed(() => clientPerformance.measure('MARKDOWN', () => {
     link.setAttribute('target', '_blank')
     link.setAttribute('rel', 'noopener noreferrer')
     const href = link.getAttribute('href')!
-    if (artifactLink(href, window.location.origin))
-      link.setAttribute('href', apiResourceUrl(href))
+    const file = artifactLink(href, window.location.origin)
+    if (file)
+      link.setAttribute('href', sharedSource.value ? sharedFileUrl(sharedSource.value, file.id) : apiResourceUrl(href))
     const figure = link.closest('figure.diagram')
     const generated = figure !== null && diagramFigures.has(figure)
     if (props.compactLinks && !generated && link.textContent === href) {

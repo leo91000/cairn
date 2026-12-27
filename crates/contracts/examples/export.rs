@@ -291,6 +291,8 @@ fn main() {
     export!(
         Deserialize,
         ChatShare,
+        SharedMessage,
+        SharedConversation,
         SetChatShareInput,
         ConversationRetention,
         SetConversationRetentionInput,

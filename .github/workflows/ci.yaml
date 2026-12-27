@@ -154,6 +154,7 @@ jobs:
         run: |
           cargo build --locked --workspace --bin cairn --bin cairn-beacon --example worker_fixture --example browser_fixture --example network_direct_client --example network_qualification --example native_storage_qualifier --example network_stun_server --example beacon_sql_fixture
           pnpm exec vite build --config apps/web/vite.config.ts
+          pnpm exec vite build --config apps/web/vite.config.ts --mode shared
           pnpm exec vite build --config tests/network-qualification.vite.ts
       - uses: actions/upload-artifact@v7.0.1
         with:
@@ -605,7 +606,9 @@ jobs:
         with:
           key: node-checks
       - name: Build the frontend used by installer and update fixtures
-        run: pnpm exec vite build --config apps/web/vite.config.ts
+        run: |
+          pnpm exec vite build --config apps/web/vite.config.ts
+          pnpm exec vite build --config apps/web/vite.config.ts --mode shared
       - name: Validate node supervisor and local disk runtime
         run: |
           pnpm validate:pr deploy

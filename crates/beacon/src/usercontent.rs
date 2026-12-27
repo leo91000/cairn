@@ -31,6 +31,8 @@ pub struct UserContent {
     authority: String,
     page: String,
     policy: HeaderValue,
+    shared_page: String,
+    shared_policy: HeaderValue,
     secure: bool,
 }
 
@@ -84,7 +86,12 @@ impl UserContent {
 
         Ok(Self {
             secure: origin.scheme() == "https",
-            page: loader(&beacon_origin, subdomains),
+            page: loader(&beacon_parents(&beacon_origin, subdomains)),
+            // A shared conversation runs in an opaque origin, which `frame-ancestors` cannot
+            // name. This loader is as isolated and holds nothing; it only answers its parent
+            // frame, so its address alone never shows someone else's page.
+            shared_page: loader("const allowed = origin => origin === 'null'"),
+            shared_policy: HeaderValue::from_static(ARTIFACT_POLICY),
             origin,
             authority,
             policy,
@@ -95,16 +102,18 @@ impl UserContent {
         self.origin.origin().ascii_serialization()
     }
 
+    /// Where the page of a shared conversation runs HTML deliverables.
+    pub(crate) fn shared_origin(&self) -> String {
+        format!("{}/shared", self.origin())
+    }
+
     /// Tell the browser shell where HTML deliverables run.
     pub fn shell(&self, html: &str) -> String {
-        html.replacen(
-            "id=\"app\"",
-            &format!(
-                "id=\"app\" data-usercontent-origin=\"{}\"",
-                escape_html(&self.origin())
-            ),
-            1,
-        )
+        shell(html, &self.origin())
+    }
+
+    pub(crate) fn shared_shell(&self, html: &str) -> String {
+        shell(html, &self.shared_origin())
     }
 
     /// Answer every request for the user content host before Beacon's own routes,
@@ -134,16 +143,22 @@ impl UserContent {
     fn respond(&self, request: &Request) -> Response {
         let head = request.method() == Method::HEAD;
         if !head && request.method() != Method::GET {
-            return self.harden(StatusCode::METHOD_NOT_ALLOWED.into_response());
+            return self.harden(StatusCode::METHOD_NOT_ALLOWED.into_response(), &self.policy);
         }
 
-        let (content_type, body) = match request.uri().path() {
-            "/" => ("text/html; charset=utf-8", self.page.clone()),
+        let (content_type, body, policy) = match request.uri().path() {
+            "/" => ("text/html; charset=utf-8", self.page.clone(), &self.policy),
+            "/shared/" => (
+                "text/html; charset=utf-8",
+                self.shared_page.clone(),
+                &self.shared_policy,
+            ),
             "/robots.txt" => (
                 "text/plain; charset=utf-8",
                 "User-agent: *\nDisallow: /\n".into(),
+                &self.policy,
             ),
-            _ => return self.harden(StatusCode::NOT_FOUND.into_response()),
+            _ => return self.harden(StatusCode::NOT_FOUND.into_response(), &self.policy),
         };
 
         let mut response = Response::new(if head {
@@ -154,12 +169,12 @@ impl UserContent {
         response
             .headers_mut()
             .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-        self.harden(response)
+        self.harden(response, policy)
     }
 
-    fn harden(&self, mut response: Response) -> Response {
+    fn harden(&self, mut response: Response, policy: &HeaderValue) -> Response {
         let headers = response.headers_mut();
-        headers.insert(header::CONTENT_SECURITY_POLICY, self.policy.clone());
+        headers.insert(header::CONTENT_SECURITY_POLICY, policy.clone());
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
         headers.insert(
             header::X_CONTENT_TYPE_OPTIONS,
@@ -217,18 +232,22 @@ fn parse_origin(value: &str, name: &str) -> Result<Url, String> {
     Ok(url)
 }
 
-/// The loader accepts one document, only from the Cairn page that framed it, then
-/// replaces itself with that document. Its listener disappears with `document.open`.
-fn loader(beacon_origin: &str, subdomains: bool) -> String {
+fn shell(html: &str, origin: &str) -> String {
+    html.replacen(
+        "id=\"app\"",
+        &format!(
+            "id=\"app\" data-usercontent-origin=\"{}\"",
+            escape_html(origin)
+        ),
+        1,
+    )
+}
+
+/// The loader's `allowed` check for Beacon and, with subdomains, an installation label.
+fn beacon_parents(beacon_origin: &str, subdomains: bool) -> String {
     let root = serde_json::to_string(beacon_origin).unwrap_or_else(|_| "\"\"".into());
     format!(
-        r#"<!doctype html>
-<html lang="en">
-<head><meta charset="utf-8"><title>Cairn deliverable</title></head>
-<body>
-<script>
-(() => {{
-  const root = new URL({root})
+        r#"const root = new URL({root})
   const subdomains = {subdomains}
   const allowed = (origin) => {{
     if (origin === root.origin)
@@ -245,11 +264,26 @@ fn loader(beacon_origin: &str, subdomains: bool) -> String {
     catch {{
       return false
     }}
-  }}
+  }}"#
+    )
+}
+
+/// The loader accepts one document, only from the Cairn page that framed it, then
+/// replaces itself with that document. Its listener disappears with `document.open`.
+/// `parents` defines `allowed`, the check on the framing page's origin.
+fn loader(parents: &str) -> String {
+    format!(
+        r#"<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Cairn deliverable</title></head>
+<body>
+<script>
+(() => {{
+  {parents}
   let rendered = false
   addEventListener('message', (event) => {{
     const data = event.data
-    if (rendered || event.source !== parent || !allowed(event.origin))
+    if (rendered || parent === window || event.source !== parent || !allowed(event.origin))
       return
     if (!data || data.type !== 'cairn:deliverable-render' || typeof data.html !== 'string')
       return
@@ -468,5 +502,33 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(beacon.text().await.unwrap(), "beacon");
+    }
+
+    #[tokio::test]
+    async fn a_shared_conversation_has_its_own_loader() {
+        let content =
+            UserContent::new("https://cairnusercontent.com", "https://cairn.build", false).unwrap();
+        assert_eq!(
+            content.shared_origin(),
+            "https://cairnusercontent.com/shared"
+        );
+        let url = serve(content).await;
+        let response = client()
+            .get(format!("{url}/shared/"))
+            .header("host", "cairnusercontent.com")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let policy = response.headers()["content-security-policy"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        // An opaque parent cannot be named; the page stays as isolated as Beacon's.
+        assert!(!policy.contains("frame-ancestors"));
+        assert!(policy.starts_with("sandbox allow-scripts allow-forms; default-src 'none'"));
+        let page = response.text().await.unwrap();
+        assert!(page.contains("const allowed = origin => origin === 'null'"));
+        assert!(page.contains("parent === window ||"));
     }
 }

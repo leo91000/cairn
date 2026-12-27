@@ -19,6 +19,7 @@ import {
   formatJson,
   parseDelimited,
 } from '../artifact-preview'
+import { writeClipboard } from '../clipboard'
 import {
   deliverableFrameUrl,
   feedDeliverableFrame,
@@ -41,6 +42,7 @@ import {
   X,
 } from '../icons'
 import { inertPage } from '../inert-page'
+import { sharedSource } from '../shared-source'
 import { iconButton } from '../ui'
 import ArtifactGallery from './ArtifactGallery.vue'
 import ArtifactImage from './ArtifactImage.vue'
@@ -284,7 +286,7 @@ function imageFailed() {
 
 async function copySource() {
   try {
-    await navigator.clipboard.writeText(content.value)
+    await writeClipboard(content.value)
     notify('Source copied.')
   }
   catch {
@@ -456,7 +458,7 @@ onBeforeUnmount(() => {
             <Icon :name="Trash2" :size="16" class="hover:text-danger" />
           </button>
           <button
-            v-if="current"
+            v-if="current && !sharedSource"
             :class="iconButton"
             aria-label="Share file"
             :aria-expanded="sharing"

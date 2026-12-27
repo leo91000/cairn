@@ -1,9 +1,10 @@
 import { onBeforeUnmount, ref } from 'vue'
 import { notify } from './api'
+import { writeClipboard } from './clipboard'
 
 export async function copyText(text: string) {
   try {
-    await navigator.clipboard.writeText(text)
+    await writeClipboard(text)
     return true
   }
   catch {

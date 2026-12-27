@@ -28,7 +28,8 @@ let generation = 0
 const base = `/pdfjs/${version}/`
 const loading = getDocument({
   url: props.url,
-  withCredentials: true,
+  // A shared conversation reads its files without a session, and without an origin.
+  withCredentials: globalThis.origin !== 'null',
   maxImageSize: 16_000_000,
   canvasMaxAreaInBytes: 64_000_000,
   cMapUrl: `${base}cmaps/`,

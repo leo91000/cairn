@@ -1304,6 +1304,43 @@ pub struct ChatShare {
     pub expires_at: Option<i64>,
 }
 
+/// One message as a conversation link publishes it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SharedMessage {
+    pub id: String,
+    /// Who wrote it.
+    #[ts(type = "'user' | 'agent'")]
+    #[schemars(regex(pattern = "^(user|agent)$"))]
+    pub role: String,
+    pub text: String,
+    /// The text answers questions the agent asked, in their stored form.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub answers: bool,
+    #[ts(type = "number")]
+    pub created_at: i64,
+    /// Where the text continues, when this section does not hold all of it.
+    #[ts(type = "number | null")]
+    pub next_offset: Option<u64>,
+}
+
+/// A page of what a conversation link publishes: messages and files, never activity.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SharedConversation {
+    pub title: String,
+    /// When the link stops working, in Unix milliseconds.
+    #[ts(type = "number")]
+    pub expires_at: i64,
+    pub messages: Vec<SharedMessage>,
+    /// Cursor of the earlier page, when older messages remain.
+    #[ts(type = "number | null")]
+    pub before: Option<i64>,
+    /// Every published version, on the latest page only.
+    pub files: Vec<Deliverable>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SetChatShareInput {

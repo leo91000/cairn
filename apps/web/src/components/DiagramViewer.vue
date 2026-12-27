@@ -9,6 +9,7 @@ import {
   watch,
 } from 'vue'
 import { apiResourceUrl } from '../api'
+import { writeClipboard } from '../clipboard'
 import { artifactLink } from '../deliverables'
 import { diagramKind } from '../diagram'
 import { diagramExport } from '../diagram-export'
@@ -210,7 +211,7 @@ function onKey(event: KeyboardEvent) {
 
 async function copySource() {
   try {
-    await navigator.clipboard.writeText(props.source)
+    await writeClipboard(props.source)
     copyFailed.value = false
     copied.value = true
     clearTimeout(copiedTimer)

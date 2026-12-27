@@ -386,3 +386,166 @@ async fn oversized_replies_remain_readable_in_bounded_utf8_sections() {
         .await;
     relay.close().await;
 }
+
+async fn data(relay: &RelayedInstallation, url: &str) -> Value {
+    let response = relay
+        .app
+        .client
+        .get(url)
+        .expect_status(StatusCode::OK)
+        .await;
+    assert_eq!(response.headers()["content-type"], "application/json");
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    assert_eq!(response.headers()["access-control-allow-origin"], "*");
+    assert!(!response.headers().contains_key("set-cookie"));
+    response.json().await.unwrap()
+}
+
+#[tokio::test]
+async fn a_link_publishes_messages_and_files_as_data_and_nothing_else() {
+    let (relay, chat, run, artifact) = fixture().await;
+    let store = &relay.installation.store;
+    for (id, text) in [
+        ("first", "First answer".to_owned()),
+        (
+            "archived",
+            "Before\n```cairn-ui\n{\"summary\":\"Forecast\",\"nodes\":[{\"value\":\"hidden\"}]}\n```"
+                .into(),
+        ),
+        (
+            "long",
+            format!("LONG_START{}LONG_END", "é".repeat(200_000)),
+        ),
+    ] {
+        store
+            .event(
+                &run,
+                &cairn_contracts::EventKind::ItemCompleted,
+                &text,
+                Some(json!({"type": "item.completed", "item": {"id": id, "type": "agent_message", "text": text}})),
+            )
+            .await
+            .unwrap();
+        store
+            .event(
+                &run,
+                &cairn_contracts::EventKind::ItemCompleted,
+                "",
+                Some(json!({"type": "item.completed", "item": {"id": format!("{id}-command"), "type": "command_execution", "command": "cat private-command", "aggregated_output": "private-output", "exit_code": 0, "status": "completed"}})),
+            )
+            .await
+            .unwrap();
+    }
+    let response = change(&relay, &chat, reqwest::Method::PUT, json!({})).await;
+    let share: Value = response.json().await.unwrap();
+    let url = share["publicUrl"].as_str().unwrap();
+
+    let shared = data(&relay, &format!("{url}?data=1")).await;
+    assert_eq!(shared["title"], "<script>alert('title')</script>");
+    assert_eq!(shared["expiresAt"], share["expiresAt"]);
+    assert_eq!(shared["before"], Value::Null);
+    let messages = shared["messages"].as_array().unwrap();
+    assert_eq!(
+        messages
+            .iter()
+            .map(|message| message["role"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["user", "agent", "agent", "agent"]
+    );
+    assert_eq!(messages[0]["text"], "<img src=x onerror=alert(1)>");
+    assert_eq!(messages[1]["text"], "First answer");
+    assert_eq!(messages[1]["nextOffset"], Value::Null);
+    assert_eq!(messages[2]["text"], "Before\n```text\nForecast\n```");
+    let whole = shared.to_string();
+    assert!(!whole.contains("private-") && !whole.contains("hidden"));
+
+    let file = &shared["files"][0];
+    assert_eq!(file["id"], artifact.as_str());
+    assert_eq!(file["title"], "Report");
+    assert_eq!(file["url"], "");
+    for private in ["digest", "visibility", "publicToken", "publicUrl"] {
+        assert!(file[private].is_null(), "{private}: {file}");
+    }
+
+    // The rest of a long reply continues where its section ended.
+    let long = &messages[3];
+    let start = long["text"].as_str().unwrap();
+    assert!(start.starts_with("LONG_START") && !start.contains("LONG_END"));
+    let rest = data(
+        &relay,
+        &format!(
+            "{url}?data=1&message={}&offset={}",
+            url::form_urlencoded::byte_serialize(long["id"].as_str().unwrap().as_bytes())
+                .collect::<String>(),
+            long["nextOffset"]
+        ),
+    )
+    .await;
+    assert_eq!(rest["nextOffset"], Value::Null);
+    assert_eq!(
+        format!("{start}{}", rest["text"].as_str().unwrap()),
+        format!("LONG_START{}LONG_END", "é".repeat(200_000))
+    );
+
+    change(&relay, &chat, reqwest::Method::DELETE, json!({})).await;
+    relay
+        .app
+        .client
+        .get(format!("{url}?data=1"))
+        .expect_status(StatusCode::NOT_FOUND)
+        .await;
+    relay.close().await;
+}
+
+#[tokio::test]
+async fn earlier_pages_count_messages_and_leave_the_files_to_the_latest() {
+    let (relay, chat, run, _) = fixture().await;
+    for index in 0..120 {
+        let text = format!("Answer {index}");
+        relay
+            .installation
+            .store
+            .event(
+                &run,
+                &cairn_contracts::EventKind::ItemCompleted,
+                &text,
+                Some(json!({"type": "item.completed", "item": {"id": format!("reply-{index}"), "type": "agent_message", "text": text}})),
+            )
+            .await
+            .unwrap();
+    }
+    let response = change(&relay, &chat, reqwest::Method::PUT, json!({})).await;
+    let share: Value = response.json().await.unwrap();
+    let url = share["publicUrl"].as_str().unwrap();
+    let latest = data(&relay, &format!("{url}?data=1")).await;
+    assert_eq!(latest["messages"].as_array().unwrap().len(), 100);
+    assert_eq!(latest["messages"][0]["text"], "Answer 20");
+    let earlier = data(&relay, &format!("{url}?data=1&before={}", latest["before"])).await;
+    assert_eq!(earlier["messages"].as_array().unwrap().len(), 21);
+    assert_eq!(earlier["messages"][20]["text"], "Answer 19");
+    assert_eq!(earlier["before"], Value::Null);
+    assert_eq!(earlier["files"], json!([]));
+    relay.close().await;
+}
+
+#[tokio::test]
+async fn a_page_loads_many_files_at_once() {
+    let (relay, chat, _, artifact) = fixture().await;
+    let response = change(&relay, &chat, reqwest::Method::PUT, json!({})).await;
+    let share: Value = response.json().await.unwrap();
+    let file = format!(
+        "{}/artifacts/{artifact}",
+        share["publicUrl"].as_str().unwrap()
+    );
+    // More than the four public requests an installation answers at once, and more
+    // than the thirty pages a reader opens in a minute.
+    let statuses = futures_util::future::join_all((0..40).map(|_| async {
+        let response = relay.app.client.get(&file).send().await.unwrap();
+        let status = response.status();
+        assert_eq!(response.bytes().await.unwrap(), "private report bytes");
+        status
+    }))
+    .await;
+    assert!(statuses.iter().all(|status| *status == StatusCode::OK));
+    relay.close().await;
+}

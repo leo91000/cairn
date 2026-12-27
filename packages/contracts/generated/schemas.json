@@ -10507,6 +10507,89 @@
       ],
       "type": "object"
     },
+    "SharedConversation": {
+      "additionalProperties": false,
+      "description": "A page of what a conversation link publishes: messages and files, never activity.",
+      "properties": {
+        "before": {
+          "description": "Cursor of the earlier page, when older messages remain.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "expiresAt": {
+          "description": "When the link stops working, in Unix milliseconds.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "files": {
+          "description": "Every published version, on the latest page only.",
+          "items": {
+            "$ref": "#/definitions/Deliverable"
+          },
+          "type": "array"
+        },
+        "messages": {
+          "items": {
+            "$ref": "#/definitions/SharedMessage"
+          },
+          "type": "array"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "title",
+        "expiresAt",
+        "messages",
+        "files"
+      ],
+      "type": "object"
+    },
+    "SharedMessage": {
+      "additionalProperties": false,
+      "description": "One message as a conversation link publishes it.",
+      "properties": {
+        "answers": {
+          "description": "The text answers questions the agent asked, in their stored form.",
+          "type": "boolean"
+        },
+        "createdAt": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "id": {
+          "type": "string"
+        },
+        "nextOffset": {
+          "description": "Where the text continues, when this section does not hold all of it.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "role": {
+          "description": "Who wrote it.",
+          "pattern": "^(user|agent)$",
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "role",
+        "text",
+        "createdAt"
+      ],
+      "type": "object"
+    },
     "SideQuestionInput": {
       "additionalProperties": false,
       "properties": {
@@ -13022,6 +13105,8 @@
     "SetConversationSnoozeOutput": "serialize",
     "SetHookRuleEmergencyPauseInput": "deserialize",
     "SetHookRuleEnabledInput": "deserialize",
+    "SharedConversation": "deserialize",
+    "SharedMessage": "deserialize",
     "SideQuestionInput": "deserialize",
     "Skill": "deserialize",
     "SkillArchiveChunk": "deserialize",

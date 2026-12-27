@@ -1,4 +1,5 @@
 import { notify } from './api'
+import { writeClipboard } from './clipboard'
 import { Copy, Maximize2, X } from './icons'
 import { cloneReplyTable, MarkdownPreviews } from './markdown-media'
 import { tableCsv, tableHtml } from './table-csv'
@@ -264,18 +265,8 @@ export class ReplyTables {
     }, { signal })
     controls.firstElementChild!.addEventListener('click', async () => {
       const rows = [...table.rows].map(row => [...row.cells].map(cell => cell.getAttribute('data-export') ?? cell.textContent))
-      const csv = tableCsv(rows)
       try {
-        if (typeof ClipboardItem === 'undefined' || !navigator.clipboard.write) {
-          await navigator.clipboard.writeText(csv)
-        }
-        else {
-          await navigator.clipboard.write([new ClipboardItem({
-            'text/plain': new Blob([csv], { type: 'text/plain' }),
-            'text/html': new Blob([tableHtml(rows)], { type: 'text/html' }),
-          })])
-        }
-
+        await writeClipboard(tableCsv(rows), tableHtml(rows))
         notify('Table copied as CSV')
       }
       catch { notify('Clipboard unavailable. Select the table to copy it.') }

@@ -5,6 +5,7 @@ import { beaconOrigin, installationSubdomains } from './beacon-location'
 import { artifactIcon, artifactLink, artifactUrl } from './deliverables'
 import { CircleAlert, Maximize2 } from './icons'
 import { DURATION } from './motion'
+import { sharedSource } from './shared-source'
 import { iconBase } from './ui'
 
 export type ArtifactResolver = (id: string, source: 'reference' | 'url') => Deliverable | undefined
@@ -280,7 +281,17 @@ function prepareImage(image: HTMLImageElement, previews: MarkdownPreviews, resol
 
   // Older replies embedded the private download URL. Match the installation and
   // chat before resolving its ID, then rebuild the URL just like a new embed.
-  if (/^\/api\/(?:installations\/[^/]+\/api\/)?(?:chats|runs)\/[^/]+\/artifacts\//i.test(url.pathname)) {
+  const privateFile = /^\/api\/(?:installations\/[^/]+\/api\/)?(?:chats|runs)\/[^/]+\/artifacts\//i.test(url.pathname)
+  if (sharedSource.value) {
+    // On the page of a conversation link, any address of one of its files names that file,
+    // and nothing else of Cairn is within its reader's reach.
+    const target = artifactLink(url.href, window.location.origin)
+    if (target || privateFile || url.origin === window.location.origin) {
+      showArtifact(image, image.alt, target ? resolve?.(target.id, 'url') : undefined, previews)
+      return
+    }
+  }
+  else if (privateFile) {
     const local = url.origin === window.location.origin || url.origin === beaconOrigin
     const sibling = installationSubdomains && url.hostname.endsWith(`.${new URL(beaconOrigin).hostname}`)
     if (local || sibling) {

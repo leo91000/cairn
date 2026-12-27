@@ -11,7 +11,7 @@
   "scripts": {
     "prepare": "simple-git-hooks",
     "dev": "concurrently -k 'cargo run --bin cairn-beacon' 'vite --config apps/web/vite.config.ts --host 127.0.0.1'",
-    "build": "vue-tsc --noEmit -p apps/web/tsconfig.json && vite --config apps/web/vite.config.ts build",
+    "build": "vue-tsc --noEmit -p apps/web/tsconfig.json && vite --config apps/web/vite.config.ts build && vite --config apps/web/vite.config.ts build --mode shared",
     "start": "target/release/cairn",
     "typecheck": "vue-tsc --noEmit -p apps/web/tsconfig.json",
     "test": "vitest run",

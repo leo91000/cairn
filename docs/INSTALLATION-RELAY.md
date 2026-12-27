@@ -330,7 +330,10 @@ transaction as ownership. Grant creation holds the installation ownership lock,
 so reclaiming the same machine never restores its previous MCP credentials.
 
 Public files have a separate pool of four requests at both tunnel ends. They do
-not consume the 32 authenticated API slots or the 24 live-stream slots. The
+not consume the 32 authenticated API slots or the 24 live-stream slots. Requests
+of a shared conversation wait for a slot at the Beacon, within the request deadline;
+other public files get 503 when all four are taken. The installation waits up to five
+seconds for its own slot, which can be released just after the Beacon's. The
 relay cancels a public download after 30 seconds without delivered file chunks,
 even if the recipient no longer polls the HTTP body. Public GET/HEAD payloads
 are ignored so a slow anonymous upload cannot hold an untracked slot. The

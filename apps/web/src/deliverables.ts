@@ -8,8 +8,11 @@ import {
   FileText,
   Play,
 } from './icons'
+import { sharedFile, sharedFileUrl, sharedSource } from './shared-source'
 
 export function artifactUrl(item: Deliverable, action?: 'preview' | 'download') {
+  if (sharedSource.value)
+    return sharedFileUrl(sharedSource.value, item.id, action)
   return apiUrl(sharedArtifactUrl(item, action).slice(4))
 }
 
@@ -31,6 +34,11 @@ export function artifactIcon(item: Deliverable) {
 }
 
 export function artifactLink(link: string, origin: string) {
+  if (sharedSource.value) {
+    const item = sharedFile(sharedSource.value.files, link)
+    return item ? { chatId: item.chatId, id: item.id } : null
+  }
+
   try {
     const url = new URL(link, origin)
     const prefix = apiUrl('')

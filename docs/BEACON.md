@@ -28,6 +28,8 @@ origin and proxies account requests, OAuth callbacks and relay WebSockets to
 `127.0.0.1:4311`. Run the installation separately with `cargo run --bin cairn` and
 claim it through the beacon account; its HTTP listener never hosts the web
 application. `PUBLIC_URL` continues to describe private installation traffic.
+The page of a [shared conversation](#shared-conversations) comes from the last `pnpm build`,
+without hot reload.
 
 `/privacy` is the public privacy policy, linked from the sign-in screen. The
 account shell renders it without loading the session or calling the account API.
@@ -382,6 +384,27 @@ installation cannot relax this policy. Downloads and byte ranges use the
 anonymous CORS policy (`Access-Control-Allow-Origin: *`, without credentials) and
 existing credit-controlled relay streams, including files larger than a
 finite relay frame. The service never persists their contents.
+
+### Shared conversations
+
+A conversation link is `/api/public/installations/{id}/conversations/{token}`. A browser
+that opens it gets `shared.html`, a page of the web app that draws the conversation as Cairn
+does (ADR-0113). The page reads `?data=1` at the same address, `&before=` for earlier
+messages and `&message=&offset=` for the rest of a long one, and its files under
+`/artifacts/{file}`. The installation checks the link on each of these requests.
+
+The page is served with a sandbox CSP without `allow-same-origin`: it runs in an opaque
+origin, without the reader's cookies, storage or account API, and only runs scripts of the
+build. `/assets/` and `/pdfjs/` therefore answer `Access-Control-Allow-Origin: *`; they hold
+public build files.
+
+A request that does not accept `text/html`, or that has a query such as `?plain=1`, gets the
+installation's own document, without scripts. Browsers without scripts are sent to it, and so
+is the page when the installation is too old to answer with data.
+
+Every read of the page or its data counts toward the 30 public requests per minute of an
+address. Files of a conversation have their own 300 per minute, since one page can hold many
+images. Both wait for one of the installation's four public slots instead of failing at once.
 
 External MCP clients use the beacon `/mcp` URL. Discovery is at
 `/.well-known/oauth-protected-resource/mcp` and

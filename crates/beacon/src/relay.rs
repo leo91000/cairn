@@ -1201,13 +1201,19 @@ pub(super) async fn public_artifact(
     if artifact.is_some_and(|artifact| uuid::Uuid::parse_str(artifact).is_err()) {
         return Err(PUBLIC_FILE_NOT_FOUND);
     }
+    // Reading a conversation loads its images too, so they have their own allowance.
+    let (allowance, maximum) = if conversation && artifact.is_some() {
+        ("public-conversation-file", 300)
+    } else {
+        ("public-file", 30)
+    };
     super::consume_limit(
         &service.pool,
         &format!(
-            "public-file:{}",
+            "{allowance}:{}",
             super::network::rate_limit_address(peer.ip())
         ),
-        30,
+        maximum,
     )
     .await?;
     if uuid::Uuid::parse_str(installation).is_err() || uuid::Uuid::parse_str(token).is_err() {
@@ -1354,6 +1360,17 @@ async fn send(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Installation file capacity reached",
             ))?
+    } else if public_file && target.starts_with("/api/shared-conversations/") {
+        // A page asks for its data and several images at once; they take turns.
+        let slots = tunnel.public_slots.clone();
+        tokio::time::timeout_at(waits_until, slots.acquire_owned())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .ok_or(ApiError::Http(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Installation busy",
+            ))?
     } else {
         let slots = if public_file {
             &tunnel.public_slots
@@ -1366,7 +1383,7 @@ async fn send(
             .map_err(|_| ApiError::Http(StatusCode::SERVICE_UNAVAILABLE, "Installation busy"))?
     };
     // The tunnel can close while a file waits.
-    if private_file && *tunnel.stop.borrow() {
+    if *tunnel.stop.borrow() {
         return Err(unavailable());
     }
 

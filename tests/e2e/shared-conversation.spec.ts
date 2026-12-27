@@ -1,0 +1,305 @@
+import type { Page } from '@playwright/test'
+import type { Deliverable } from '../../packages/contracts/artifacts'
+import { randomUUID } from 'node:crypto'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { join, resolve } from 'node:path'
+import process from 'node:process'
+import { expect, test } from '@playwright/test'
+import { beaconJourneyFixture } from './beacon-journey-fixture'
+import { executeBeaconSql } from './beacon-relay-fixture'
+import { NativeFixture } from './native-fixture'
+
+interface SharedJourney {
+  owner: Page
+  chatId: string
+  link: string
+  reply: (text: string) => void
+  ask: (text: string) => void
+  publish: (file: Pick<Deliverable, 'title' | 'name' | 'kind' | 'mediaType'> & Partial<Deliverable>, bytes: Uint8Array) => Promise<Deliverable>
+  share: () => Promise<string>
+  revoke: () => Promise<void>
+}
+
+/** An owner's conversation behind a real Beacon, with its user content origin and one conversation link. */
+async function withSharedConversation(owner: Page, title: string, use: (journey: SharedJourney) => Promise<void>) {
+  // Chromium and WebKit projects may run at once locally, and so may the tests of this file.
+  const port = 4460 + (test.info().project.name.includes('webkit') ? 10 : 0) + test.info().parallelIndex % 10
+  const url = `http://localhost:${port}`
+  const database = new URL(process.env.CAIRN_BEACON_TEST_DATABASE_URL!)
+  const schema = `shared_${randomUUID().replaceAll('-', '')}`
+  const isolated = new URL(database)
+  isolated.searchParams.set('options', `-c search_path=${schema}`)
+  executeBeaconSql(database, `CREATE SCHEMA ${schema}`)
+  const fixture = await beaconJourneyFixture(url, 'cairn-shared-')
+  const { root } = fixture
+  try {
+    await fixture.startBeacon({
+      CAIRN_BEACON_DATABASE_URL: isolated.toString(),
+      CAIRN_BEACON_USERCONTENT_ORIGIN: `http://127.0.0.1:${port}`,
+    })
+    await fixture.signIn(owner, `owner-${Date.now()}@example.test`)
+    await owner.getByRole('button', { name: 'Add an installation', exact: true }).click()
+    const code = await owner.getByLabel('Installation claim code').inputValue()
+    await Promise.all([mkdir(join(root, 'data', 'artifacts'), { recursive: true }), mkdir(join(root, 'home'), { recursive: true })])
+    const seed = new NativeFixture({ dataDir: join(root, 'data'), home: join(root, 'home'), workspaceRoots: [root] })
+    await fixture.startInstallation(owner, {
+      DATA_DIR: join(root, 'data'),
+      AGENT_HOME: join(root, 'home'),
+      WORKSPACE_ROOTS: root,
+      WORKER_ENABLED: 'false',
+      CODEX_BIN: resolve('tests/fixtures/codex.mjs'),
+      NODE_ENV: 'test',
+      PORT: '0',
+      CAIRN_BEACON_ORIGIN: url,
+      CAIRN_INSTALLATION_CLAIM_CODE: code,
+      CAIRN_INSTALLATION_NAME: 'Home',
+    }, 1)
+    const session = await (await owner.request.get(`${url}/api/account/session`)).json()
+    const api = `${url}/api/installations/${session.installations[0].id}/api`
+    const headers = { 'origin': url, 'x-csrf-token': session.csrf }
+    const created = await owner.request.post(`${api}/chats`, { headers, data: {} })
+    expect(created.ok()).toBe(true)
+    const chatId: string = (await created.json()).id
+    seed.chatRun(chatId, title)
+    seed.store.put('chats', { id: chatId, title })
+
+    const share = async () => {
+      const response = await owner.request.put(`${api}/chats/${chatId}/share`, { headers, data: { expiresInHours: 24 } })
+      expect(response.ok()).toBe(true)
+      return (await response.json()).publicUrl as string
+    }
+
+    await use({
+      owner,
+      chatId,
+      link: await share(),
+      reply: text => seed.store.event(chatId, 'item.completed', text, {
+        type: 'item.completed',
+        item: { id: randomUUID(), type: 'agent_message', text },
+      }),
+      ask: text => seed.store.event(chatId, 'chat.user', text),
+      publish: async (file, bytes) => {
+        const item: Deliverable = {
+          id: randomUUID(),
+          chatId,
+          messageId: null,
+          key: file.name,
+          version: 1,
+          size: bytes.length,
+          createdAt: Date.now(),
+          url: '',
+          group: '',
+          previewStatus: 'none',
+          visibility: 'private',
+          ...file,
+        }
+        await writeFile(join(root, 'data', 'artifacts', item.id), bytes)
+        seed.store.insertArtifact(item)
+        return item
+      },
+      share,
+      revoke: async () => {
+        expect((await owner.request.delete(`${api}/chats/${chatId}/share`, { headers, data: {} })).ok()).toBe(true)
+      },
+    })
+  }
+  finally {
+    await fixture.close()
+    executeBeaconSql(database, `DROP SCHEMA ${schema} CASCADE`)
+  }
+}
+
+test('a conversation link shows the conversation as Cairn does, without the reader\'s session', async ({ page: owner, browser }) => {
+  test.setTimeout(120_000)
+  await withSharedConversation(owner, 'Plan the spring launch', async ({
+    chatId,
+    link,
+    ask,
+    reply,
+    publish,
+    revoke,
+  }) => {
+    const chart = await publish({
+      title: 'Mobile preview',
+      name: 'mobile.png',
+      kind: 'image',
+      mediaType: 'image/png',
+      width: 390,
+      height: 844,
+    }, await readFile('docs/screenshots/chat-questions/questions-mobile-dark.png'))
+    const report = await publish({
+      title: 'Launch report',
+      name: 'report.md',
+      kind: 'markdown',
+      mediaType: 'text/markdown',
+      excerpt: '# Launch report',
+    }, new TextEncoder().encode('# Launch report\n\nEverything is **ready**.\n'))
+    const prototype = await publish({
+      title: 'Seat simulator',
+      name: 'seats.html',
+      kind: 'code',
+      mediaType: 'text/html',
+    }, new TextEncoder().encode('<!doctype html><style>body{font:16px sans-serif;padding:24px}</style><h1>Seat simulator</h1><p id="out">Static</p><script>document.getElementById("out").textContent = "Running " + self.origin</script>'))
+    await publish({
+      title: 'Printable plan',
+      name: 'plan.pdf',
+      kind: 'pdf',
+      mediaType: 'application/pdf',
+    }, await readFile('tests/fixtures/artifacts/review.pdf'))
+    ask('Can you prepare the spring launch?\nKeep it short.')
+    reply([
+      '## Launch plan',
+      '',
+      'Everything ships on **Tuesday**, in three steps.',
+      '',
+      '| Step | Owner | Date |',
+      '| --- | --- | --- |',
+      '| Freeze | Ana | 3 March |',
+      '| Release | Tom | 5 March |',
+      '',
+      '```ts',
+      'export const launch = { day: \'Tuesday\' }',
+      '```',
+      '',
+      '```mermaid',
+      'graph LR',
+      '  Freeze --> Release --> Announce',
+      '```',
+      '',
+      `![Mobile preview](artifact:${chart.id})`,
+      '',
+      `![Seat simulator](artifact:${prototype.id})`,
+      '',
+      `[Read the report](/api/chats/${chatId}/artifacts/${report.id})`,
+      '',
+      '<img src="x" onerror="window.injected = true"><script>window.injected = true</script>',
+    ].join('\n'))
+
+    // The reader is signed in to Cairn: the page must neither use nor reach that session.
+    const page = await owner.context().newPage()
+    const sent: string[] = []
+    page.on('request', request => void request.allHeaders().then((headers) => {
+      if (headers.cookie)
+        sent.push(request.url())
+    }))
+    await page.setViewportSize({ width: 1280, height: 900 })
+    const response = await page.goto(link)
+    expect(response!.headers()['content-security-policy']).toContain('sandbox allow-scripts')
+    expect(response!.headers()['x-robots-tag']).toContain('noindex')
+    await expect(page.getByRole('heading', { name: 'Plan the spring launch', level: 1 })).toBeVisible()
+    await expect(page).toHaveTitle('Plan the spring launch · Cairn')
+    await expect(page.getByText('Link expires')).toBeVisible()
+    await expect(page.locator('.user-bubble')).toContainText('Keep it short.')
+    await expect(page.getByRole('heading', { name: 'Launch plan' })).toBeVisible()
+    await expect(page.getByRole('cell', { name: 'Ana' })).toBeVisible()
+    await expect(page.locator('.reply-code .hljs-keyword').first()).toHaveText('export')
+    await expect(page.locator('figure.diagram svg').first()).toBeVisible()
+    await page.screenshot({ path: test.info().outputPath('shared-top.png'), animations: 'disabled' })
+    const image = page.getByRole('img', { name: 'Mobile preview' })
+    await image.scrollIntoViewIfNeeded()
+    await expect.poll(() => image.evaluate((element: HTMLImageElement) => element.naturalWidth)).toBeGreaterThan(0)
+
+    // Nothing in the conversation runs, and the page has no origin of its own to reach Cairn from.
+    expect(await page.evaluate(() => ({ origin: globalThis.origin, injected: 'injected' in window }))).toEqual({ origin: 'null', injected: false })
+    expect(sent.filter(url => url !== link)).toEqual([])
+
+    // An HTML page runs in place, on the user content origin.
+    await page.getByRole('button', { name: 'Play HTML preview' }).click()
+    await expect(page.frameLocator('iframe.live').getByText('Running null')).toBeVisible()
+
+    // A file named by its private address opens here, read only.
+    await page.getByRole('link', { name: 'Read the report' }).click()
+    const viewer = page.getByRole('dialog', { name: 'Deliverables viewer' })
+    await expect(viewer.getByText('Everything is ready.')).toBeVisible()
+    await expect(viewer.getByRole('link', { name: 'Download original' })).toHaveAttribute('href', `${link}/artifacts/${report.id}?download=1`)
+    await expect(viewer.getByRole('button', { name: /Share|Delete/ })).toHaveCount(0)
+    await viewer.getByRole('button', { name: 'Close viewer' }).click()
+
+    // Copying and the PDF reader work without an origin.
+    await page.getByRole('button', { name: 'Copy code' }).click()
+    await expect(page.getByText('Code copied')).toBeVisible()
+    // The clipboard has no permission to be read back: paste it elsewhere.
+    await owner.evaluate(() => document.body.append(document.createElement('textarea')))
+    const pasted = owner.locator('body > textarea')
+    await owner.bringToFront()
+    await pasted.press('ControlOrMeta+V')
+    await expect(pasted).toHaveValue('export const launch = { day: \'Tuesday\' }')
+    await page.bringToFront()
+    await page.getByRole('button', { name: 'Copy CSV' }).click()
+    await expect(page.getByText('Table copied as CSV')).toBeVisible()
+    await page.getByRole('button', { name: 'Open Printable plan' }).first().click()
+    await expect(viewer.getByText('Page 1 of 1')).toBeVisible()
+    await expect(viewer.getByRole('img', { name: 'Printable plan, page 1' })).toHaveAttribute('aria-busy', 'false')
+    await expect(viewer.getByRole('alert')).toHaveCount(0)
+    await page.screenshot({ path: test.info().outputPath('shared-pdf.png'), animations: 'disabled' })
+    await viewer.getByRole('button', { name: 'Close viewer' }).click()
+    await page.getByRole('button', { name: 'Files 4' }).click()
+    await expect(viewer.getByRole('button', { name: 'Open Launch report' })).toBeVisible()
+    await expect(viewer.getByRole('button', { name: 'Select files' })).toHaveCount(0)
+    await viewer.getByRole('button', { name: 'Close viewer' }).click()
+    await page.screenshot({ path: test.info().outputPath('shared-desktop.png'), animations: 'disabled' })
+
+    // A stranger on a phone, without any account.
+    const stranger = await browser.newContext({ viewport: { width: 390, height: 844 }, colorScheme: 'dark' })
+    const phone = await stranger.newPage()
+    await phone.goto(link)
+    await expect(phone.getByRole('heading', { name: 'Launch plan' })).toBeVisible()
+    await expect(phone.locator('html')).toHaveAttribute('data-theme', 'dark')
+    expect(await phone.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)
+    await phone.screenshot({ path: test.info().outputPath('shared-phone.png'), animations: 'disabled' })
+
+    await revoke()
+    await phone.reload()
+    await expect(phone.getByRole('heading', { name: 'This link no longer works' })).toBeVisible()
+    await phone.screenshot({ path: test.info().outputPath('shared-gone.png'), animations: 'disabled' })
+    await stranger.close()
+  })
+})
+
+test('a long shared conversation, a failed read and a reader without scripts', async ({ page: owner, browser }) => {
+  test.setTimeout(120_000)
+  await withSharedConversation(owner, 'A long conversation', async ({ link, ask, reply }) => {
+    ask('The very first question')
+    for (let index = 0; index < 101; index++)
+      reply(`Answer number ${index}`)
+    const long = `Long answer ${'word '.repeat(60_000)}THE_END`
+    reply(long)
+
+    const reader = await browser.newContext()
+    const page = await reader.newPage()
+    let failing = true
+    await page.route(`${link}?data=1`, route => failing ? route.fulfill({ status: 503, body: 'Installation busy' }) : route.fallback())
+    await page.goto(link)
+    await expect(page.getByRole('heading', { name: 'This conversation is out of reach' })).toBeVisible()
+    failing = false
+    await page.getByRole('button', { name: 'Try again' }).click()
+    await expect(page.getByRole('heading', { name: 'A long conversation' })).toBeVisible()
+
+    await expect(page.getByText('The very first question')).toHaveCount(0)
+    await page.getByRole('button', { name: 'Show earlier messages' }).click()
+    await expect(page.getByText('The very first question')).toHaveCount(1)
+    await expect(page.getByText('Answer number 0', { exact: true })).toHaveCount(1)
+    await expect(page.getByRole('button', { name: 'Show earlier messages' })).toHaveCount(0)
+
+    await expect(page.getByText('THE_END')).toHaveCount(0)
+    await page.getByRole('button', { name: 'Show more of this message' }).click()
+    await expect(page.getByText('THE_END')).toHaveCount(1)
+    await expect(page.getByRole('button', { name: 'Show more of this message' })).toHaveCount(0)
+
+    // An installation that predates this page answers with its own document.
+    await page.route(`${link}?data=1`, route => route.fulfill({ contentType: 'text/html', body: '<h1>Older installation</h1>' }))
+    await page.reload()
+    await expect(page).toHaveURL(`${link}?plain=1`)
+    await expect(page.getByRole('heading', { name: 'A long conversation' })).toBeVisible()
+    await reader.close()
+
+    const scriptless = await browser.newContext({ javaScriptEnabled: false })
+    const plain = await scriptless.newPage()
+    await plain.goto(link)
+    await expect(plain).toHaveURL(`${link}?plain=1`)
+    await expect(plain.getByText('Long answer word word')).toBeVisible()
+    await plain.getByRole('link', { name: 'Earlier messages' }).click()
+    await expect(plain.getByText('Answer number 100', { exact: true })).toBeVisible()
+    await scriptless.close()
+  })
+})
