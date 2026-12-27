@@ -741,7 +741,7 @@ const submitLabel = computed(() => {
 
 const pasteHelp = [
   'Enter a server URL or a command, or paste an mcpServers block from Claude, Cursor or VS Code.',
-  'Each server is tested right after it is added. Command tests run in the installation manager’s home directory.',
+  'Each server is tested right after it is added.',
   'Agents with access to all MCP servers can use new connections.',
 ].join('\n\n')
 
@@ -764,7 +764,7 @@ const footerHint = computed(() => {
       return 'Allow private network access for the servers that need it, or leave them out.'
     if (probingConfig.value)
       return slowConfig.value ? 'Some servers are slow to answer: they are added without a detected sign-in.' : 'Checking how each server signs in…'
-    return ''
+    return 'Agents with access to all MCP servers can use them.'
   }
 
   if (unresolvedSingle.value)
@@ -773,8 +773,10 @@ const footerHint = computed(() => {
     return `${name.value || 'The provider'} opens to approve access, then you come back here.`
   if (kind === 'command' && duplicateSingle.value)
     return 'Use a unique name for each environment variable.'
-  return ''
+  return parsed.value.kind === 'url' || kind === 'command' ? 'Agents with access to all MCP servers can use it.' : ''
 })
+// Adding starts a command at once, away from the agents' machines.
+const testsCommands = computed(() => single.value?.transport === 'stdio' || selectedDrafts.value.some(server => server.transport === 'stdio'))
 
 function chooseAuth(value: Auth) {
   auth.value = value
@@ -1209,6 +1211,9 @@ function endpoint(server: McpDraft) {
           >
             <span class="grid size-7.5 shrink-0 place-items-center rounded-lg bg-soft text-accent"><Icon :name="Braces" :size="15" /></span>
             <span><strong class="font-semibold">Client configuration</strong> <span class="text-muted">· {{ parsed.drafts.length }} {{ parsed.drafts.length === 1 ? 'server' : 'servers' }} found{{ parsed.skipped.length ? `, ${parsed.skipped.length} without a URL or command` : '' }}</span></span>
+          </p>
+          <p v-if="testsCommands" class="text-xs text-muted">
+            Adding {{ single ? 'it' : 'a command' }} starts it once in the installation manager’s home directory, outside any VM.
           </p>
         </div>
 

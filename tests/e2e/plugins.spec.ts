@@ -133,7 +133,16 @@ test('Discord bots are set up through the package’s own form and keep the toke
   await expect(dialog.getByRole('radio', { name: /#leadership/ })).toBeDisabled()
   await expect(dialog.getByText('The bot can’t read this channel')).toBeVisible()
   await dialog.getByRole('radio', { name: /#support/ }).check()
-  await expect(dialog.getByRole('checkbox', { name: /Read replies without a mention/ })).not.toBeChecked()
+  const replies = dialog.getByRole('checkbox', { name: /Read replies without a mention/ })
+  await expect(replies).not.toBeChecked()
+  // What a switch needs at the other service is written out once it is on.
+  const needed = dialog.locator('small', { hasText: 'Turn on Message Content for the bot in the Developer Portal first.' })
+  await expect(needed).toHaveCount(0)
+  await replies.check()
+  await expect(needed).toBeVisible()
+  await expect(replies).toHaveAccessibleDescription(/Turn on Message Content for the bot/)
+  await replies.uncheck()
+  await expect(needed).toHaveCount(0)
   await dialog.getByRole('button', { name: 'Continue' }).click()
 
   await expect(dialog.getByRole('heading', { name: 'Who can talk to it' })).toBeVisible()

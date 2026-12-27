@@ -1033,7 +1033,7 @@ test('switching a machine to native enrolls it again and retires the previous no
   const grant = page.getByRole('dialog', { name: 'Who can use “Workstation”?' })
   await grant.getByRole('button', { name: 'Later', exact: true }).click()
   const retire = page.getByRole('dialog', { name: 'Retire the previous Firecracker VM runtime?', exact: true })
-  await expect(retire).toContainText('it loses access to the master, and agents lose their permission to use it')
+  await expect(retire).toContainText('Workstation now runs with the native process runtime. Revoke Workstation, its previous Firecracker VM runtime, to finish the switch: it loses access to the master, and agents lose their permission to use it.')
   await expect(retire).toContainText('Agents allowed on the previous runtime: Main agent.')
   await expect(retire).toContainText('Conversations fixed to or preferring the previous runtime return to automatic placement.')
   await expect(retire.getByLabel('Previous runtime uninstall command')).toContainText('sudo docker rm -f cairn-execution-node')

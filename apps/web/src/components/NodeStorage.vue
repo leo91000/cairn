@@ -80,6 +80,7 @@ async function save() {
           corner
         />
       </div>
+      <p>Native work volumes can remove inactive environments to make room.</p>
       <p v-if="error" role="alert" class="text-coral">
         {{ error }}
       </p>

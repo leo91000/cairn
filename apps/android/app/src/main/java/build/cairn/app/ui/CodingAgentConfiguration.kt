@@ -359,8 +359,8 @@ internal fun CodingAgentConfigurationEditor(
                                 .map { it.inFrench() }
                                 .filter {
                                     search.isBlank() ||
-                                        "${it.label} ${it.path} ${it.description}"
-                                            .contains(search, ignoreCase = true)
+                                        it.named(search) ||
+                                        it.description.contains(search, ignoreCase = true)
                                 }
                                 .groupBy { it.group }
                         if (groups.isEmpty()) Note("Aucun réglage trouvé. Essayez le mode texte.")
@@ -368,13 +368,18 @@ internal fun CodingAgentConfigurationEditor(
                             Panel {
                                 Text(group, style = MaterialTheme.typography.titleMedium)
                                 for (field in fields) {
+                                    // Why this setting is listed, when only its explanation says
+                                    // it.
+                                    val found = search.isNotBlank() && !field.named(search)
                                     key(field.path, fieldRevision) {
                                         NativeConfigurationField(
                                             field,
                                             !saving,
                                             { change(field, it) },
+                                            explained = found,
                                         )
                                     }
+                                    if (found) Note(field.description)
                                     if (field.path == "/enableTerminalSandbox")
                                         Note("Ne limite ni le réseau ni l’espace de travail.")
                                     if (configuration.agentId != null)
@@ -485,18 +490,22 @@ internal fun CodingAgentConfigurationEditor(
         )
 }
 
+private fun CodingAgentSetting.named(words: String) =
+    "$label $path".contains(words, ignoreCase = true)
+
 @Composable
 private fun NativeConfigurationField(
     field: CodingAgentSetting,
     enabled: Boolean,
     change: (String) -> Unit,
+    explained: Boolean = false,
 ) {
     val selected =
         field.value?.let {
             runCatching { Json.parseToJsonElement(it).jsonPrimitive.content }.getOrDefault("")
         } ?: ""
     var entered by rememberSaveable(field.path, selected) { mutableStateOf(selected) }
-    val help = field.description.ifBlank { null }
+    val help = field.description.takeIf { it.isNotBlank() && !explained }
     if (field.kind == "select" || field.kind == "boolean") {
         val choices =
             listOf("" to "Automatique / héritée") +

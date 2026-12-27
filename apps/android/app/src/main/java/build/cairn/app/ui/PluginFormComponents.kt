@@ -272,8 +272,13 @@ internal fun PluginFields(
             }
             val read = if (field.dynamic) options[field.key] else null
             val choices = read ?: field.options
-            val warns = field.type == "boolean" && field.risk == "high"
-            val help = field.description.takeIf { it.isNotBlank() && !warns }
+            // What a high-risk switch allows stays written, and so does what a switch that is on
+            // does and needs, such as a setting to turn on at the other service first.
+            val written =
+                field.type == "boolean" &&
+                    field.description.isNotBlank() &&
+                    (field.risk == "high" || values[field.key] == "true")
+            val help = field.description.takeIf { it.isNotBlank() && !written }
             if (field.section.isNotBlank() && field.section != section) {
                 section = field.section
                 Eyebrow(field.section, Modifier.padding(top = 4.dp))
@@ -370,7 +375,7 @@ internal fun PluginFields(
                         help = help,
                     )
             }
-            val note = errors[field.key] ?: field.description.takeIf { it.isNotBlank() && warns }
+            val note = errors[field.key] ?: field.description.takeIf { written }
             if (note != null)
                 Text(
                     note,
@@ -686,15 +691,13 @@ internal fun PluginReview(
                                 .find { it.name == name }
                                 ?.description
                                 ?.takeIf { it.isNotBlank() }
-                        // A bare identifier says nothing to the person approving it.
-                        val unnamed = label == name
                         Surface(
                             shape = RoundedCornerShape(14.dp),
                             color = MaterialTheme.colorScheme.surfaceContainer,
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
-                                Explained(label, about.takeUnless { unnamed }) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
                                     Text(
                                         label,
                                         Modifier.weight(1f, fill = false),
@@ -705,7 +708,7 @@ internal fun PluginReview(
                                         Pill("Nouveau", signal.warningSoft, signal.warning)
                                     }
                                 }
-                                if (unnamed && about != null) Note(about)
+                                if (about != null) Note(about)
                             }
                         }
                     }

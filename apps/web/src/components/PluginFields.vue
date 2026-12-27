@@ -25,7 +25,7 @@ const uid = useId()
 const error = (field: SettingField) => pluginFieldAnswer(props.errors, field.key)
 const errorId = (field: SettingField) => `${uid}-${field.key}`
 const helpId = (field: SettingField) => `${uid}-${field.key}-help`
-const described = (field: SettingField) => [error(field) && errorId(field), (help(field) || warns(field)) && helpId(field)].filter(Boolean).join(' ') || undefined
+const described = (field: SettingField) => [error(field) && errorId(field), (help(field) || written(field)) && helpId(field)].filter(Boolean).join(' ') || undefined
 
 const sections = computed(() => {
   const groups: { title: string, fields: SettingField[] }[] = []
@@ -50,15 +50,16 @@ function shown(field: SettingField, option: FieldOption) {
   return field.dynamic || option.disabled ? option.description : undefined
 }
 
-// What a high-risk switch allows stays written.
-function warns(field: SettingField) {
-  return field.type === 'boolean' && field.risk === 'high' && !!field.description
+// What a high-risk switch allows stays written, and so does what a switch that is on does and
+// needs, such as a setting to turn on at the other service first.
+function written(field: SettingField) {
+  return field.type === 'boolean' && !!field.description && (field.risk === 'high' || values.value[field.key] === true)
 }
 
 function help(field: SettingField) {
   const list = field.type === 'select' ? choices(field) : []
   return [
-    warns(field) ? '' : field.description,
+    written(field) ? '' : field.description,
     ...list.filter(option => option.description && !shown(field, option)).map(option => `${option.label}: ${option.description}`),
   ].filter(Boolean).join('\n\n')
 }
@@ -90,24 +91,26 @@ function toggle(key: string, value: string, checked: boolean) {
       {{ section.title }}
     </legend>
     <template v-for="field in section.fields" :key="field.key">
-      <div v-if="field.type === 'boolean'" class="flex min-w-0 items-start gap-1">
-        <label class="grid! grid-cols-[auto_1fr] items-start gap-x-2! gap-y-0.5!">
-          <input
-            v-model="values[field.key]"
-            type="checkbox"
-            class="mt-0.5 w-auto!"
-            :aria-describedby="described(field)"
-            @change="changed(field)"
-          ><span class="flex flex-wrap items-center gap-1.5">{{ field.title }}<span v-if="field.risk" class="rounded-full px-2 py-px text-3xs font-semibold" :class="riskTones[field.risk]">{{ riskLabels[field.risk] }}</span></span>
-          <small v-if="warns(field)" :id="helpId(field)" class="col-start-2 font-normal">{{ field.description }}</small>
-        </label>
-        <UiHelp
-          v-if="help(field)"
-          :id="helpId(field)"
-          class="-mt-0.5"
-          :about="field.title"
-          :text="help(field)"
-        />
+      <div v-if="field.type === 'boolean'" class="grid min-w-0 gap-0.5">
+        <div class="flex min-w-0 items-start gap-1">
+          <label class="grid! grid-cols-[auto_1fr] items-start gap-x-2! gap-y-0.5!">
+            <input
+              v-model="values[field.key]"
+              type="checkbox"
+              class="mt-0.5 w-auto!"
+              :aria-describedby="described(field)"
+              @change="changed(field)"
+            ><span class="flex flex-wrap items-center gap-1.5">{{ field.title }}<span v-if="field.risk" class="rounded-full px-2 py-px text-3xs font-semibold" :class="riskTones[field.risk]">{{ riskLabels[field.risk] }}</span></span>
+          </label>
+          <UiHelp
+            v-if="help(field)"
+            :id="helpId(field)"
+            class="-mt-0.5"
+            :about="field.title"
+            :text="help(field)"
+          />
+        </div>
+        <small v-if="written(field)" :id="helpId(field)" class="ml-5.5 text-xs text-muted">{{ field.description }}</small>
       </div>
       <div v-else-if="field.type === 'multiselect'" class="relative min-w-0">
         <fieldset class="grid gap-1.5" :aria-label="field.title" :aria-describedby="described(field)">

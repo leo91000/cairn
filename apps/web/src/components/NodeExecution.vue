@@ -462,10 +462,9 @@ onUnmounted(() => {
           </p>
           <div v-if="run.status === 'running' && run.suspendedByExclusive" role="status" class="mt-2 rounded-lg border border-line p-2">
             <p>Suspended for exclusive work: {{ run.suspendedByExclusive.reason }}</p>
-            <div v-if="run.suspendedByExclusive.expiresAt" class="flex items-center gap-1">
-              <p>Ends at {{ new Date(run.suspendedByExclusive.expiresAt).toLocaleTimeString() }}, then resumes.</p>
-              <UiHelp about="Suspended for exclusive work" text="The reservation ends at this time. Work resumes automatically after release when its other pauses are cleared." />
-            </div>
+            <p v-if="run.suspendedByExclusive.expiresAt">
+              Ends at {{ new Date(run.suspendedByExclusive.expiresAt).toLocaleTimeString() }}. Work then resumes once its other pauses are cleared.
+            </p>
             <RouterLink :to="`/chats/${run.suspendedByExclusive.ownerChatId}`">
               View reservation owner
             </RouterLink>

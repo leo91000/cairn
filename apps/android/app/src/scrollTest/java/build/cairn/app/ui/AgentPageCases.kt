@@ -1294,7 +1294,11 @@ abstract class AgentPageCases {
             open(AgentSection.Plugins)
             waitForDescription("Accès à Production")
             compose.onAllNodesWithText("1Password · comptes de service").assertCountEquals(2)
-            compose.onAllNodesWithText("Aucun accès par défaut, Main compris").assertCountEquals(2)
+            compose
+                .onAllNodesWithText(
+                    "Aucun accès par défaut, Main compris. Un secret déjà lu ne peut pas être rappelé."
+                )
+                .assertCountEquals(2)
             compose.onNodeWithText("Compte désactivé").assertExists()
             compose
                 .onNodeWithText("Répond en tant que cet agent sur « #support »", substring = true)

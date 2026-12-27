@@ -2093,11 +2093,11 @@ abstract class McpJourneyCases {
                     "GITHUB_TOKEN=<token> LOG=info docker run -i --rm ghcr.io/github/github-mcp-server:v1"
                 )
             waitForText("Commande · s’exécute dans la VM de l’agent")
-            explain("Ajouter un MCP")
-            waitForText(
-                "Les tests de commande s’exécutent dans le dossier personnel du gestionnaire d’installation.",
-                substring = true,
-            )
+            compose
+                .onNodeWithText(
+                    "L’ajout la lance une fois dans le dossier personnel du gestionnaire d’installation, hors de toute VM."
+                )
+                .assertExists()
             compose.onNodeWithText("Github").assertExists()
             compose.onNodeWithText("Ajouter et tester").assertIsNotEnabled()
             compose

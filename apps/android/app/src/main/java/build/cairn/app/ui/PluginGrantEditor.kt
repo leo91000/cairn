@@ -288,25 +288,20 @@ fun PluginGrantEditor(
                                 Spacer(Modifier.width(12.dp))
                                 Explained(
                                     "${entry.name} · ${connection.name}",
-                                    listOfNotNull(
-                                            manifest.agentAccess?.description?.takeIf {
-                                                it.isNotBlank()
-                                            },
-                                            "Avec un compte accordé, l’agent peut lister les coffres, les éléments et les noms de champs, puis lire une valeur avec cairn plugin onepassword read. Il ne peut créer des éléments et modifier des champs qu’avec les comptes dont l’écriture est autorisée ; il ne supprime jamais d’élément.\n\nCe que le compte voit et écrit se règle dans 1Password : créez un autre compte de service pour d’autres droits.\n\nRetirer l’accès bloque immédiatement les lectures suivantes ; un secret déjà lu ne peut pas être rappelé."
-                                                .takeIf { entry.id == "onepassword" },
-                                        )
-                                        .joinToString("\n\n")
-                                        .ifEmpty { null },
+                                    "Avec un compte accordé, l’agent peut lister les coffres, les éléments et les noms de champs, puis lire une valeur avec cairn plugin onepassword read. Il ne peut créer des éléments et modifier des champs qu’avec les comptes dont l’écriture est autorisée ; il ne supprime jamais d’élément.\n\nCe que le compte voit et écrit se règle dans 1Password : créez un autre compte de service pour d’autres droits.\n\nRetirer l’accès bloque immédiatement les lectures suivantes ; un secret déjà lu ne peut pas être rappelé."
+                                        .takeIf { entry.id == "onepassword" },
                                     Modifier.weight(1f),
                                 ) {
                                     Text(connection.name, Modifier.weight(1f, fill = false))
                                 }
                             }
-                            if (entry.id == "onepassword")
-                                Text(
-                                    "Aucun accès par défaut, Main compris",
-                                    style = MaterialTheme.typography.bodySmall,
-                                )
+                            // What access gives stays written.
+                            val gives =
+                                if (entry.id == "onepassword")
+                                    "Aucun accès par défaut, Main compris. Un secret déjà lu ne peut pas être rappelé."
+                                else manifest.agentAccess?.description.orEmpty()
+                            if (gives.isNotBlank())
+                                Text(gives, style = MaterialTheme.typography.bodySmall)
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 ToneChip(connection.state())
                                 Spacer(Modifier.weight(1f))

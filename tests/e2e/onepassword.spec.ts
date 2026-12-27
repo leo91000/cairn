@@ -87,6 +87,13 @@ test('1Password service accounts are plugin instances with private tokens, grant
   await expect(explanation).toBeFocused()
   await page.keyboard.press('End')
   await expect.poll(() => explanation.evaluate(element => element.scrollHeight - element.clientHeight - element.scrollTop)).toBeLessThan(2)
+  // Closing it returns to its button; leaving it closes it.
+  await page.keyboard.press('Escape')
+  await expect(explanation).toBeHidden()
+  await expect(about).toBeFocused()
+  await page.keyboard.press('Enter')
+  await page.keyboard.press('Tab')
+  await expect(explanation).toBeFocused()
   await page.keyboard.press('Tab')
   await expect(explanation).toBeHidden()
   await page.setViewportSize({ width: 1440, height: 844 })

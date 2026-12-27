@@ -164,7 +164,7 @@ const reason = computed(() => props.error === 'Members could not be loaded.' ? '
       </UiAlert>
 
       <p v-if="!error" class="text-xs leading-relaxed text-muted">
-        Changes apply right away.
+        Changes apply right away, except to messages already queued. Without access, a member’s scheduled tasks are suspended.
       </p>
     </template>
   </div>

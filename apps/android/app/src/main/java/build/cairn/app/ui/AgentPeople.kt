@@ -307,6 +307,9 @@ internal fun PeopleSection(
             }
         }
     }
+    Note(
+        "Effet immédiat, sauf pour les messages déjà en file. Sans accès, les programmations d’un membre sont suspendues."
+    )
 }
 
 @Composable

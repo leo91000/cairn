@@ -536,7 +536,7 @@ internal fun NodesSection(
         enabled = editable,
         help =
             if (native || automatic)
-                "Chaque machine doit aussi activer l’exécution native et autoriser toutes les personnes qui dirigent la conversation."
+                "Chaque machine doit aussi activer l’exécution native et autoriser toutes les personnes qui dirigent la conversation. Une machine en mode administrateur demande votre validation sur sa fiche : l’accès à toutes les machines ne donne jamais root sans le dire."
             else "Les nouvelles machines seront utilisables par cet agent dès leur inscription.",
     ) { all ->
         change { it.withAllNodes(all, nodes) }
@@ -751,7 +751,7 @@ internal fun PowersSection(
         }
         SwitchRow(
             "Gérer l’installation Cairn",
-            "Contrôle toute l’installation et peut transmettre ses droits à d’autres agents",
+            "Contrôle toute l’installation et peut transmettre ses droits à d’autres agents, qui les gardent si vous le désactivez",
             access.installation,
             enabled = !saving && access.agentAdministration != true,
             power = true,

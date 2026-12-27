@@ -169,10 +169,10 @@ const sharing = computed(() => reuse.value ? { sharedFrom: reuse.value } : {})
 const stepHelp = computed(() => {
   const item = current.value
   const presets = item?.shared && reuse.value ? [] : item?.presets ?? []
-  return [
-    item?.description,
-    ...presets.filter(preset => preset.description && preset.risk !== 'high').map(preset => `${preset.title}: ${preset.description}`),
-  ].filter(Boolean).join('\n\n')
+  return presets
+    .filter(preset => preset.description && preset.risk !== 'high')
+    .map(preset => `${preset.title}: ${preset.description}`)
+    .join('\n\n')
 })
 const credentialLabel = computed(() => {
   const label = manifest.value?.credential?.label ?? ''
@@ -183,7 +183,6 @@ const talkHelp = [
   'Only people I add: everyone else is ignored without a trace.',
   'Anyone: everyone who can post in the channel, within an hourly limit per person.',
 ].join('\n\n')
-const grantHelp = (note: string) => [manifest.value?.agentAccess?.description, note].filter(Boolean).join('\n\n')
 const sharedKeys = computed(() => steps.value.filter(item => item.shared).flatMap(item => item.settings ?? []))
 // A package whose runs receive the instance's credentials gives each agent one instance.
 const onePerAgent = computed(() => Boolean(manifest.value?.runCredentials && Object.keys(manifest.value.runCredentials).some(key => key === 'files' || key === 'git')))
@@ -1037,6 +1036,9 @@ onBeforeUnmount(() => {
               </h3>
               <UiHelp v-if="stepHelp" :about="`Step ${step + 1}: ${current.title}`" :text="stepHelp" />
             </div>
+            <p v-if="current.description" class="mt-1 text-xs text-muted">
+              {{ current.description }}
+            </p>
           </header>
 
           <fieldset v-if="current.shared && sources.length && !editing" class="grid gap-1.5" :disabled="busy">
@@ -1325,7 +1327,10 @@ onBeforeUnmount(() => {
                   <span v-if="holder(agent)" class="rounded-full bg-hover px-2 py-px text-3xs font-semibold text-muted">Uses {{ holder(agent) }}</span>
                 </label>
               </fieldset>
-              <UiHelp about="Agents that can use it" :text="grantHelp('You can skip this: no agent can use it until you grant one here or on the agent’s page.')" corner />
+              <UiHelp about="Agents that can use it" text="You can skip this: no agent can use it until you grant one here or on the agent’s page." corner />
+              <p v-if="manifest.agentAccess.description" class="mt-1.5 text-xs text-muted">
+                {{ manifest.agentAccess.description }}
+              </p>
             </div>
             <section v-else class="grid gap-1.5 rounded-xl border border-line bg-inset px-4 py-3" aria-label="Agents">
               <div class="flex items-start justify-between gap-2">
@@ -1337,8 +1342,11 @@ onBeforeUnmount(() => {
                     No agent can use it yet.
                   </template>
                 </p>
-                <UiHelp class="-my-0.5" about="Authorized agents" :text="grantHelp('Change it from the Secrets & plugins section of each agent.')" />
+                <UiHelp class="-my-0.5" about="Authorized agents" text="Change it from the Secrets & plugins section of each agent." />
               </div>
+              <p v-if="manifest.agentAccess.description" class="text-2xs text-muted">
+                {{ manifest.agentAccess.description }}
+              </p>
               <p class="text-2xs text-muted">
                 <RouterLink to="/agents" class="text-accent hover:underline phone:-my-3.5 phone:inline-block phone:py-3.5">
                   Manage on agent pages ›

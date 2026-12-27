@@ -1095,7 +1095,10 @@ const accountState = computed(() => {
                     placeholder="e.g. npx"
                     class="font-mono"
                   ></label>
-                  <UiHelp about="Command" text="Commands run in the agent’s environment. Test starts the command in the manager’s home." corner />
+                  <UiHelp about="Command" text="Commands run in the agent’s environment." corner />
+                  <p class="mt-1 text-xs text-muted">
+                    Test starts it in the installation manager’s home directory, outside any VM.
+                  </p>
                 </div>
                 <fieldset class="grid min-w-0 gap-2.5 rounded-xl border border-line p-3.5">
                   <legend class="px-1 text-xs font-medium text-muted">

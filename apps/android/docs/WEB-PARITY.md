@@ -20,10 +20,11 @@ settings section in analytics. Machine credentials stay outside the apps.
   isolation, access and cost, what the diagnostics send, errors, states and
   confirmations.
 - Descriptions of a plugin's fields and of the coding agents' own settings, which come
-  with their manifests and descriptors, follow the same rule. Risky choices, reasons a
-  choice cannot be picked and the steps to follow on another site stay visible.
-- Each app words and places its short texts for its own layout; the "i" of both hold
-  the same facts.
+  with their manifests and descriptors, follow the same rule. What stays visible of a
+  plugin: what each step asks for, what an agent gets with access, risky choices, what
+  a switch that is on does and needs, and why a choice cannot be picked.
+- Each app words and places its texts for its own layout, so a fact can be on the page
+  in one and behind the "i" in the other.
 
 ## Agent management in owner conversations (2026-12-26)
 

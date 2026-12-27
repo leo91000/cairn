@@ -944,8 +944,10 @@ private fun ServerSection(
         { change(draft.copy(command = it)) },
         enabled = enabled,
         keyboardOptions = InputKeyboards.Literal,
-        help =
-            "Les commandes s’exécutent dans l’environnement de l’agent. Le test lance la commande dans le dossier personnel du gestionnaire.",
+        help = "Les commandes s’exécutent dans l’environnement de l’agent.",
+    )
+    Note(
+        "Le test la lance dans le dossier personnel du gestionnaire d’installation, hors de toute VM."
     )
     draft.args.forEachIndexed { index, value ->
         Field(

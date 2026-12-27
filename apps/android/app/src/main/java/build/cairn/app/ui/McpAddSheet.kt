@@ -871,21 +871,21 @@ internal fun McpAddSheet(
                     probingConfig && slowConfig ->
                         "Certains serveurs répondent lentement : ils sont ajoutés sans connexion détectée."
                     probingConfig -> "Vérification de la connexion de chaque serveur…"
-                    else -> ""
+                    else -> "Les agents qui ont accès à tous les MCP pourront les utiliser."
                 }
             unresolvedSingle -> "Remplacez les paramètres d’exemple de l’adresse ou de la commande."
             signsIn && otherSignInPending -> "Terminez la connexion OAuth en cours."
             signsIn -> "${name.ifBlank { "Le fournisseur" }} va s’ouvrir pour l’autorisation."
             parsed is McpPaste.Command && duplicateSingle ->
                 "Utilisez un nom différent pour chaque variable d’environnement."
+            parsed is McpPaste.Url || parsed is McpPaste.Command ->
+                "Les agents qui ont accès à tous les MCP pourront l’utiliser."
             else -> ""
         }
     val addHelp =
-        listOfNotNull(
+        listOf(
                 "Collez l’URL d’un serveur, sa commande, ou un bloc mcpServers de Claude, Cursor ou VS Code.",
                 "Cairn teste chaque serveur juste après son ajout.",
-                "Les tests de commande s’exécutent dans le dossier personnel du gestionnaire d’installation."
-                    .takeIf { testsCommands },
                 "Les agents qui ont accès à tous les MCP peuvent utiliser les nouvelles connexions.",
             )
             .joinToString("\n\n")
@@ -1342,6 +1342,12 @@ internal fun McpAddSheet(
                         }
                     }
                 }
+
+                // Adding starts a command at once, away from the agents' machines.
+                if (testsCommands)
+                    Note(
+                        "${if (single != null) "L’ajout la" else "L’ajout d’une commande la"} lance une fois dans le dossier personnel du gestionnaire d’installation, hors de toute VM."
+                    )
 
                 if (single != null) {
                     existing(single)

@@ -122,6 +122,9 @@ async function save() {
           about="Free space target per native machine"
           text="Cairn tries to keep this much disk space available after active reservations. The default is 64 GiB. Cairn can remove inactive environments in the background. Use 0 to turn off the reserve. An inactivity delay of 0 suspends the reserve."
         />
+        <p class="mt-1 text-xs text-muted">
+          Cairn can remove inactive environments to keep this space free.
+        </p>
       </div>
       <UiButton type="submit" class="justify-self-start rounded-full" :disabled="busy || !valid">
         Save conversation retention

@@ -89,7 +89,14 @@ function supplierName(pluginId: string) {
 function groupHelp(entry: PluginEntry) {
   return entry.id === 'onepassword'
     ? 'No access by default, including Main.\n\nWith a granted account the agent can list vaults, items and field names, and read a value with “cairn plugin onepassword read”. It can create items and change fields only with accounts whose owner allowed writing; it never deletes items. What the account can see and write is set in 1Password; create another service account for different rights. Removing access blocks the next reads immediately; secrets already read cannot be recalled.'
-    : `Commands, tools and instructions from each instance.\n\n${entry.manifest?.agentAccess?.description || 'Agents with access receive this instance’s commands, tools and instructions.'}`
+    : 'Agents with access receive the commands, tools and instructions of the instance.'
+}
+
+// What access gives stays written.
+function groupAccess(entry: PluginEntry) {
+  return entry.id === 'onepassword'
+    ? 'No access by default, including Main. Secrets already read cannot be recalled.'
+    : entry.manifest?.agentAccess?.description
 }
 </script>
 
@@ -123,8 +130,8 @@ function groupHelp(entry: PluginEntry) {
           </h3>
           <UiHelp :about="entry.id === 'onepassword' ? '1Password · service accounts' : entry.manifest?.name ?? entry.id" :text="groupHelp(entry)" />
         </div>
-        <p v-if="entry.id === 'onepassword'" class="text-xs text-muted">
-          No access by default, including Main. Secrets already read cannot be recalled.
+        <p v-if="groupAccess(entry)" class="text-xs text-muted">
+          {{ groupAccess(entry) }}
         </p>
       </header>
       <ul v-if="rows.length" class="divide-y divide-line">

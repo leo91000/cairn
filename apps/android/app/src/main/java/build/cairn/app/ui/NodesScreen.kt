@@ -1038,6 +1038,9 @@ private fun NodeStorageEditor(
                     style = MaterialTheme.typography.titleSmall,
                 )
             }
+            Note(
+                "Un volume de travail natif peut supprimer les environnements inactifs pour faire de la place."
+            )
             Field(
                 "Espace libre minimum (Mio)",
                 reserve,

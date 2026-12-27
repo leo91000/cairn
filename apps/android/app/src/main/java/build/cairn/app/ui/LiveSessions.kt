@@ -179,7 +179,7 @@ internal fun LiveSessions(api: () -> CairnApi, chatId: String, close: () -> Unit
                         "Accès de 5 min. Fermer pendant le contrôle termine la session. Connectez-vous seulement dans le navigateur privé : la machine voit les autres.",
                         about = "Sessions Live",
                         help =
-                            "Accès de cinq minutes. Fermer pendant le contrôle termine la session.\n\nConnectez-vous dans le navigateur privé. La machine voit le navigateur de test, l’aperçu web et l’émulateur.",
+                            "Accès de cinq minutes. Rouvrez une session depuis cette liste pour vous reconnecter. Fermer pendant le contrôle termine la session.\n\nConnectez-vous dans le navigateur privé. La machine voit le navigateur de test, l’aperçu web et l’émulateur.",
                     )
             }
         },

@@ -969,6 +969,7 @@ test('adds, signs in, narrows tools and shows agent access for MCP connections o
     await commandInput.fill('OLD_TOKEN=synthetic npx other-mcp')
     await expect(dialog.getByLabel('Variable 1 name')).toHaveValue('OLD_TOKEN')
     await commandInput.fill('pnpm dlx example-mcp-server')
+    await expect(dialog.getByText('Adding it starts it once in the installation manager’s home directory, outside any VM.')).toBeVisible()
     await expect(dialog.getByLabel('Variable 1 name')).toHaveCount(0)
     await expect(dialog.getByLabel('Name', { exact: true })).toHaveValue('Example')
     // Run the failing connection test with an offline command.
@@ -2387,7 +2388,7 @@ test('only the exact pasted command keeps the values typed for it', async ({ pag
 
   await paste.fill('SERVICE_KEY=original-fixture npx tools --first')
   await dialog.getByRole('button', { name: 'About Server URL, command or JSON config', exact: true }).click()
-  await expect(dialog.getByText('Command tests run in the installation manager’s home directory.')).toBeVisible()
+  await expect(dialog.getByText('Each server is tested right after it is added.')).toBeVisible()
   await page.keyboard.press('Escape')
   await value.fill('edited-fixture')
 

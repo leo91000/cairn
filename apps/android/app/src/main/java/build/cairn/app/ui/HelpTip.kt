@@ -2,6 +2,8 @@ package build.cairn.app.ui
 
 import android.os.SystemClock
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
@@ -21,20 +23,22 @@ import androidx.compose.material3.TooltipAnchorPosition
 import androidx.compose.material3.TooltipDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Popup
+import kotlin.math.abs
 
-/** A second press on the "i" closes it first, as any press outside does; it must not reopen. */
-private const val REOPEN_AFTER_MS = 400L
+/** How far apart a press and the closing it causes may be reported, in either order. */
+private const val SAME_PRESS_MS = 400L
 
 /** How screen readers and tests name the "i" of [about]. */
 internal fun helpLabel(about: String) = "À propos : $about"
@@ -47,16 +51,30 @@ internal fun helpLabel(about: String) = "À propos : $about"
 @Composable
 internal fun HelpTip(about: String, text: String, modifier: Modifier = Modifier) {
     var open by remember { mutableStateOf(false) }
-    var closedAt by remember { mutableLongStateOf(-REOPEN_AFTER_MS) }
+    // A press on the "i" of an open explanation closes it first, as any press outside does.
+    // Its release must not open it again, however long the press lasts.
+    var closedAt by remember { mutableStateOf<Long?>(null) }
+    var pressedAt by remember { mutableStateOf<Long?>(null) }
+    val closedByPress = {
+        val pressed = pressedAt
+        val closed = closedAt
+        pressed != null && closed != null && abs(pressed - closed) < SAME_PRESS_MS
+    }
 
     BackHandler(open) { open = false }
 
     Box(modifier) {
         IconButton(
             onClick = {
-                if (open) open = false
-                else if (SystemClock.uptimeMillis() - closedAt >= REOPEN_AFTER_MS) open = true
-            }
+                open = !open && !closedByPress()
+                pressedAt = null
+            },
+            Modifier.pointerInput(Unit) {
+                awaitEachGesture {
+                    awaitFirstDown(false, PointerEventPass.Initial)
+                    pressedAt = SystemClock.uptimeMillis()
+                }
+            },
         ) {
             Icon(
                 CairnIcons.Info,

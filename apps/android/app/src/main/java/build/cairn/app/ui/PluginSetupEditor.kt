@@ -559,17 +559,12 @@ internal fun InstanceEditor(
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     if (steps.size > 1) Eyebrow("Étape ${index + 1} sur ${steps.size}")
                     val title = current.shownTitle(manifest)
-                    // A field of the step may carry the step's own name.
-                    Explained(
-                        if (steps.size > 1) "Étape ${index + 1} : $title" else title,
-                        current.description.takeIf { it.isNotBlank() },
-                    ) {
-                        Text(
-                            title,
-                            Modifier.weight(1f, fill = false).semantics { heading() },
-                            style = MaterialTheme.typography.titleLarge,
-                        )
-                    }
+                    Text(
+                        title,
+                        Modifier.semantics { heading() },
+                        style = MaterialTheme.typography.titleLarge,
+                    )
+                    if (current.description.isNotBlank()) Note(current.description)
                 }
 
                 if (current.shared && sources.isNotEmpty() && creating)
@@ -832,16 +827,10 @@ internal fun InstanceEditor(
 
                 if (current.kind == "agents")
                     manifest.agentAccess?.let { access ->
-                        fun explained(how: String) =
-                            listOf(access.description, how)
-                                .filter { it.isNotBlank() }
-                                .joinToString("\n\n")
                         if (creating) {
                             Explained(
                                 "Agents qui peuvent l’utiliser",
-                                explained(
-                                    "Vous pouvez passer cette étape : aucun agent ne peut l’utiliser tant que vous ne lui en donnez pas l’accès ici ou sur sa fiche."
-                                ),
+                                "Vous pouvez passer cette étape : aucun agent ne peut l’utiliser tant que vous ne lui en donnez pas l’accès ici ou sur sa fiche.",
                             ) {
                                 Text(
                                     "Agents qui peuvent l’utiliser (facultatif)",
@@ -849,6 +838,7 @@ internal fun InstanceEditor(
                                     style = MaterialTheme.typography.labelLarge,
                                 )
                             }
+                            if (access.description.isNotBlank()) Note(access.description)
                             state.agents.forEach { agent ->
                                 AgentGrant(
                                     agent.name,
@@ -866,9 +856,7 @@ internal fun InstanceEditor(
                                 }
                             Explained(
                                 "Agents autorisés",
-                                explained(
-                                    "Les accès se règlent sur la fiche de chaque agent (Secrets & plugins)."
-                                ),
+                                "Les accès se règlent sur la fiche de chaque agent (Secrets & plugins).",
                             ) {
                                 Text(
                                     if (names.isEmpty())
@@ -878,6 +866,7 @@ internal fun InstanceEditor(
                                     style = MaterialTheme.typography.bodyMedium,
                                 )
                             }
+                            if (access.description.isNotBlank()) Note(access.description)
                             TextButton(onClick = openAgents) {
                                 Text("Gérer sur les fiches agents ›")
                             }

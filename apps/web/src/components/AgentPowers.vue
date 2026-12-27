@@ -60,7 +60,7 @@ const powers = computed<Power[]>(() => [
     key: 'installation',
     icon: Shield,
     title: 'Manage this installation',
-    summary: 'It controls everything here and can pass its permissions on to other agents.',
+    summary: 'It controls everything here and can pass its permissions on to other agents, who keep them if you turn this off.',
     detail: 'Manage projects, skills, MCP connections and conversations across the installation. In a direct conversation written only by you, this agent can create agents and grant its own permissions, including plugin credentials, to idle agents used only by you and your rules. Grants remain after you turn this off.',
     strong: true,
     disabled: !!access.value.agentAdministration,

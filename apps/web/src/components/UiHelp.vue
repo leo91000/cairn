@@ -81,6 +81,9 @@ function hide() {
   document.removeEventListener('keydown', escape, true)
   stopTracking?.()
   stopTracking = undefined
+  // Closing what holds the focus would leave the keyboard nowhere.
+  if (bubble.value?.contains(document.activeElement))
+    trigger.value?.focus({ preventScroll: true })
   if (bubble.value?.matches(':popover-open'))
     bubble.value.hidePopover()
 }

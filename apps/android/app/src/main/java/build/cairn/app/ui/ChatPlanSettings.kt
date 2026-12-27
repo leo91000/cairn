@@ -54,7 +54,7 @@ internal fun ChatPlanSettings(
     Panel {
         Explained(
             "Mode Plan du chat",
-            "Autorise Plan dans le composeur pour cette installation. Désactivé par défaut. Avec Codex ou Claude Code, Plan explore et propose une approche avant votre choix de l’implémenter. Les demandes de plan déjà acceptées gardent leurs restrictions après désactivation.",
+            "Autorise Plan dans le composeur pour cette installation. Désactivé par défaut. Avec Codex, Claude Code ou Antigravity, Plan explore et propose une approche avant votre choix de l’implémenter. Les demandes de plan déjà acceptées gardent leurs restrictions après désactivation.",
         ) {
             Text(
                 "Mode Plan du chat",
