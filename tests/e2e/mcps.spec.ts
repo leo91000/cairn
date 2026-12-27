@@ -1192,7 +1192,7 @@ test('an import can stay anonymous after verifying an empty public tools catalog
   await expect(dialog).toContainText('Sign in to OAuth servers after adding them.')
   await dialog.getByRole('switch', { name: 'Use Imported without signing in' }).check()
   await expect(dialog.getByText('Sign in after')).toHaveCount(0)
-  await expect(dialog).toContainText('Servers without an OAuth sign-in are tested right after they are added.')
+  await expect(dialog).not.toContainText('Sign in to OAuth servers after adding them.')
   await dialog.getByRole('button', { name: 'Add MCP', exact: true }).click()
   await expect(dialog).toBeHidden()
   const saved = await workspace.api('/api/mcps') as { url: string }[]

@@ -85,7 +85,9 @@ internal fun TaskStorageSettings(
                 help =
                     "De 32 à 1 024 Gio ; 150 Gio par défaut. Les budgets et réserves de la machine restent applicables.",
             )
-            Note("32 à 1 024 Gio · 150 par défaut")
+            Note(
+                "32 à 1 024 Gio · 150 par défaut. Les environnements plus grands ne pourront plus grandir."
+            )
             Button(
                 enabled = !busy && valid && parsed != savedMaximum,
                 onClick = saveClick@{

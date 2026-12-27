@@ -95,7 +95,7 @@ onMounted(load)
         </UiButton>
       </div>
       <p class="text-[13px] leading-relaxed text-muted">
-        32–1,024 GiB.
+        32–1,024 GiB. Larger workspaces cannot grow further.
       </p>
     </form>
     <p v-else-if="busy" role="status" class="py-4 text-[13px] text-muted">

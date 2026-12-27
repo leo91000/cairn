@@ -1029,6 +1029,7 @@ for (const { automatic, expired } of [{ automatic: false, expired: false }, { au
     if (automatic) {
       await expect(page.getByRole('button', { name: 'Migrate this conversation…', exact: true })).toHaveCount(0)
       await page.getByRole('button', { name: 'Change environment again', exact: true }).click()
+      await expect(page.getByText('Changing to a Firecracker VM is optional.', { exact: true })).toBeVisible()
       await page.getByRole('button', { name: 'About Change execution backend', exact: true }).click()
       await expect(page.getByText('You can explicitly change this conversation to a Firecracker VM.', { exact: false })).toBeVisible()
     }

@@ -46,7 +46,8 @@ class HelpTipTest {
             }
         }
         compose.onNodeWithText(tip).assertDoesNotExist()
-        open()
+        // A real touch: it goes through the row, which must not take it.
+        compose.onNodeWithContentDescription(helpLabel("Réglage")).performClick()
         compose.onNodeWithText(tip).assertIsDisplayed()
         compose.runOnIdle { back() }
         compose.onNodeWithText(tip).assertDoesNotExist()

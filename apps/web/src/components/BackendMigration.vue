@@ -145,8 +145,8 @@ async function migrate() {
       <p v-if="state?.environmentExpired">
         The previous environment expired. Confirm {{ label }} to continue in the same conversation with an empty environment. History, uploads and published artifacts are retained.
       </p>
-      <p v-else-if="!state?.optional">
-        The agent now uses {{ label }}.
+      <p v-else>
+        {{ state?.optional ? `Changing to ${label} is optional.` : `The agent now uses ${label}.` }}
       </p>
       <p v-if="state?.reason" class="text-warning">
         {{ state.reason }}

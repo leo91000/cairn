@@ -597,7 +597,7 @@ fun NodesScreen(
                     "Cette machine perd immédiatement son accès au master et les agents ne peuvent plus l’utiliser."
                 )
                 append(
-                    " Les fichiers de travail de cette conversation seront perdus. L’historique, les pièces jointes et les artefacts sont conservés. Cela concerne toutes les conversations de cette machine. Leurs environnements expirent. Le prochain message crée un environnement vide sur une machine autorisée. Les conversations fixées à cette machine attendent un changement de placement."
+                    " Les fichiers de travail de toutes les conversations de cette machine seront perdus. L’historique, les pièces jointes et les artefacts sont conservés. Leurs environnements expirent. Le prochain message crée un environnement vide sur une machine autorisée. Les conversations fixées à cette machine attendent un changement de placement."
                 )
                 append(
                     "\n\nLes fichiers restent sur la machine. Pour la désinstaller, lancez dessus${if (node.windows) ", dans PowerShell ouvert en administrateur" else ""} :"
@@ -696,7 +696,7 @@ internal fun RetireNode(
             )
         }
         Text(
-            "Les fichiers de travail de cette conversation seront perdus. L’historique, les pièces jointes et les artefacts sont conservés. Cela concerne toutes les conversations de l’ancien runtime. Leurs environnements expirent. Le prochain message crée un environnement vide."
+            "Les fichiers de travail de toutes les conversations de l’ancien runtime seront perdus. L’historique, les pièces jointes et les artefacts sont conservés. Leurs environnements expirent. Le prochain message crée un environnement vide."
         )
         Text("Puis désinstallez l’ancien runtime sur la machine :")
         UninstallInstructions(
