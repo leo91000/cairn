@@ -19,6 +19,9 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import build.cairn.app.data.*
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 
 @Composable
 internal fun ScopeChoice(all: Boolean, feminine: Boolean, change: (Boolean) -> Unit) {
@@ -1015,27 +1018,36 @@ private fun FallbackChoice(
     change: ((AgentFallback?) -> AgentFallback?) -> Unit,
 ) {
     val fallback = agent.chosenFallback
+    val yolo = agent.access.sandbox == "yolo"
+    val candidates = fallbackCandidates(agent.provider, yolo)
+    // An account may have been added or removed since the catalogs were read.
+    val connections = remember(candidates) { CompletableDeferred<Map<String, ModelCatalog>>() }
+    LaunchedEffect(connections) {
+        val checked = candidates.map { provider ->
+            async { vm.refreshModels(provider, availabilityOnly = true)?.let { provider to it } }
+        }
+        connections.complete(checked.awaitAll().filterNotNull().toMap())
+    }
+    var starting by remember { mutableStateOf(false) }
+    val catalogs by rememberUpdatedState(state.modelCatalogs)
+    LaunchedEffect(starting, connections) {
+        if (!starting) return@LaunchedEffect
+        // Only a checked connection can be proposed.
+        val proposed =
+            suggestedFallback(agent.provider, catalogs + connections.await(), yolo = yolo)
+        change { it ?: AgentFallback(provider = proposed) }
+        starting = false
+    }
     SwitchRow(
         "Modèle de secours",
         "Prend le relais quand aucun compte ne peut utiliser le premier.",
-        fallback != null,
+        fallback != null || starting,
         enabled = !state.busy,
         help =
             "Utilisé quand aucun compte ne peut utiliser le premier modèle : sa limite d’utilisation est atteinte, ses comptes sont déconnectés ou en pause, ou aucun ne le propose. Une tâche change de modèle avant de commencer, ou en cours de route quand son quota s’épuise.\n\nLa conversation reste ensuite sur ce modèle jusqu’à ce que vous choisissiez de revenir. Les nouvelles conversations commencent sur le premier modèle.",
     ) { on ->
-        change {
-            if (on)
-                saved?.chosenFallback
-                    ?: AgentFallback(
-                        provider =
-                            suggestedFallback(
-                                agent.provider,
-                                state.modelCatalogs,
-                                yolo = agent.access.sandbox == "yolo",
-                            )
-                    )
-            else null
-        }
+        starting = on && saved?.chosenFallback == null
+        if (!starting) change { if (on) saved?.chosenFallback else null }
     }
     val provider = fallback?.provider ?: return
     val defaults = agent.codingAgentDefaults?.get(provider)
@@ -1072,18 +1084,23 @@ private fun FallbackChoice(
 }
 
 /**
- * A second coding agent helps most: its accounts do not share the first one's limits. Antigravity
- * only runs with [yolo] access.
+ * The coding agents a new fallback can start on. A second one helps most: its accounts do not share
+ * the first one's limits. Antigravity only runs with [yolo] access.
  */
+private fun fallbackCandidates(provider: String, yolo: Boolean) =
+    codingAgents
+        .filter {
+            it.provider != provider && !it.requiresModel && (yolo || it.provider != "antigravity")
+        }
+        .map { it.provider }
+
 internal fun suggestedFallback(
     provider: String,
     catalogs: Map<String, ModelCatalog>,
     yolo: Boolean,
 ): String {
-    val others = codingAgents.filter {
-        it.provider != provider && !it.requiresModel && (yolo || it.provider != "antigravity")
-    }
-    return (others.find { catalogs[it.provider]?.connected == true } ?: others.first()).provider
+    val others = fallbackCandidates(provider, yolo)
+    return others.find { catalogs[it]?.connected == true } ?: others.first()
 }
 
 @Composable

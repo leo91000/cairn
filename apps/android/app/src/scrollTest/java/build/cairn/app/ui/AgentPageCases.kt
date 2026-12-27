@@ -802,6 +802,7 @@ abstract class AgentPageCases {
             val switch = hasContentDescription("Modèle de secours") and isToggleable()
             compose.onNodeWithTag("fallback-model-picker").assertDoesNotExist()
             compose.onNode(switch).performScrollTo().assertIsOff().performClick().assertIsOn()
+            waitForFallback()
             // Another coding agent is proposed: the first one's limits do not reach it.
             compose
                 .onNodeWithTag("fallback-model-picker")
@@ -828,12 +829,34 @@ abstract class AgentPageCases {
         }
     }
 
+    /** The switch checks the connections before it proposes a coding agent. */
+    private fun waitForFallback() =
+        compose.waitUntil(15000) {
+            compose.onAllNodesWithTag("fallback-model-picker").fetchSemanticsNodes().isNotEmpty()
+        }
+
+    @Test
+    fun aNewFallbackStartsOnACodingAgentConnectedSinceTheAppOpened() {
+        journey(release.id) { fixture ->
+            fixture.modelConnections["claude"] = false
+            fixture.modelConnections["antigravity"] = true
+            open(AgentSection.Engine)
+            val switch = hasContentDescription("Modèle de secours") and isToggleable()
+            compose.onNode(switch).performScrollTo().performClick().assertIsOn()
+            waitForFallback()
+            compose
+                .onNodeWithTag("fallback-model-picker")
+                .assertContentDescriptionContains("Antigravity", substring = true)
+        }
+    }
+
     @Test
     fun aFallbackIsSavedOnlyOnceItsCodingAgentIsConnected() {
         journey(release.id) { fixture ->
             open(AgentSection.Engine)
             val switch = hasContentDescription("Modèle de secours") and isToggleable()
             compose.onNode(switch).performScrollTo().performClick().assertIsOn()
+            waitForFallback()
             back()
             fixture.modelConnections["claude"] = false
             compose.onNodeWithText("Enregistrer").performClick()
@@ -852,6 +875,7 @@ abstract class AgentPageCases {
             open(AgentSection.Engine)
             val switch = hasContentDescription("Modèle de secours") and isToggleable()
             compose.onNode(switch).performScrollTo().performClick().assertIsOn()
+            waitForFallback()
             back()
             compose.onNodeWithText("Créer l’agent").performClick()
             waitForText("Sauvegarde de l’agent non confirmée", substring = true)
@@ -880,6 +904,7 @@ abstract class AgentPageCases {
             open(AgentSection.Engine)
             val switch = hasContentDescription("Modèle de secours") and isToggleable()
             compose.onNode(switch).performScrollTo().performClick().assertIsOn()
+            waitForFallback()
             back()
             fixture.modelConnections["claude"] = false
             waitForEnabled("Créer l’agent")
