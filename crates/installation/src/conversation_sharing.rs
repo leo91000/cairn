@@ -157,7 +157,16 @@ fn section(
     )))
 }
 
-fn shared_message(entry: &TimelineEntry, offset: usize) -> Result<Option<SharedMessage>> {
+/// A message's identifier under one link. Its own carries counters of the installation.
+fn shared_id(token: &str, id: &str) -> String {
+    crate::auth::digest(&format!("{token}:{id}"))
+}
+
+fn shared_message(
+    token: &str,
+    entry: &TimelineEntry,
+    offset: usize,
+) -> Result<Option<SharedMessage>> {
     let Some((_, text, next)) = section(entry, offset, SHARED_MESSAGE_BYTES)? else {
         return Ok(None);
     };
@@ -170,7 +179,7 @@ fn shared_message(entry: &TimelineEntry, offset: usize) -> Result<Option<SharedM
         _ => ("agent", false, entry.created_at),
     };
     Ok(Some(SharedMessage {
-        id: entry.id.clone(),
+        id: shared_id(token, &entry.id),
         role: role.into(),
         text,
         answers,
@@ -279,15 +288,17 @@ pub(crate) async fn http(
         }
         if data {
             let value = if let Some(message) = message {
-                let entry = required(crate::timeline::entry(db, run, &message)?, MISSING)?;
-                serde_json::to_string(&required(shared_message(&entry, offset)?, MISSING)?)?
+                let ids = crate::timeline::message_ids(db, run)?;
+                let id = required(ids.into_iter().find(|id| shared_id(&token, id) == message), MISSING)?;
+                let entry = required(crate::timeline::entry(db, run, &id)?, MISSING)?;
+                serde_json::to_string(&required(shared_message(&token, &entry, offset)?, MISSING)?)?
             } else {
                 let (cards, more) = crate::timeline::messages(db, run, before, 100)?;
                 serde_json::to_string(&SharedConversation {
                     title: conversation.title,
                     expires_at: share.expires_at.unwrap_or_default(),
                     before: cards.first().filter(|_| more).map(|first| first.position),
-                    messages: cards.iter().filter_map(|card| shared_message(card, 0).transpose()).collect::<Result<_>>()?,
+                    messages: cards.iter().filter_map(|card| shared_message(&token, card, 0).transpose()).collect::<Result<_>>()?,
                     files: if before == i64::MAX { shared_files(db.artifacts(Some(run))?) } else { Vec::new() },
                 })?
             };

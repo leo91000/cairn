@@ -334,8 +334,8 @@ so reclaiming the same machine never restores its previous MCP credentials.
 Public files have a separate pool of four requests at both tunnel ends. They do
 not consume the 32 authenticated API slots or the 24 live-stream slots. Requests
 of a shared conversation wait for their turn at the Beacon, within the request
-deadline, and take at most three of them, of which two for original files; other public files get 503 when all four are
-taken. The installation waits up to five
+deadline, and take at most three of them, of which two for original files; other
+public files get 503 when all four are taken. The installation waits up to five
 seconds for its own slot, which can be released just after the Beacon's. The
 relay cancels a public download after 30 seconds without delivered file chunks,
 even if the recipient no longer polls the HTTP body. Public GET/HEAD payloads

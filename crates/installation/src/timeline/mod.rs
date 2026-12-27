@@ -691,6 +691,17 @@ pub(crate) fn page(
     Ok((cards, more))
 }
 
+/// Every message of a run, by identifier.
+pub(crate) fn message_ids(db: &Db<'_>, run: &str) -> Result<Vec<String>> {
+    Ok(db
+        .0
+        .prepare_cached(
+            "SELECT id FROM timeline_entries WHERE chat_id=?1 AND kind IN ('userMessage','agentMessage')",
+        )?
+        .query_map(params![run], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
 /// A page of messages alone, for readers who never see the activity between them.
 pub(crate) fn messages(
     db: &Db<'_>,

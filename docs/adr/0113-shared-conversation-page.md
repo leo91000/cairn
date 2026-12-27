@@ -10,8 +10,10 @@ data from the same address and draws it with the components of a conversation, s
 images, diagrams, PDFs and HTML pages look the same. The link does not change, and links
 already sent get the new page. It publishes what the old one did: messages, answers to
 questions and published files. It adds what the display needs: when each message and file was
-sent, which files came with one answer, and the type, dimensions, duration, preview state and excerpt of files. It does not name the agent, and gives no
-identifier that locates the conversation in its installation.
+sent, which files came with one answer or are versions of one file, and their type,
+dimensions, duration, preview state and excerpt. It does not name the agent. Messages have
+identifiers made for the link, since their own carry counters of the installation. Only the
+cursor of earlier messages is one of these counters, as in the old document.
 
 What a stranger's conversation contains must not meet the reader's own Cairn session. A
 subdomain or a second domain would separate them, but links already sent point at Beacon. The

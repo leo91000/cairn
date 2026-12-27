@@ -508,6 +508,11 @@ async fn a_link_publishes_messages_and_files_as_data_and_nothing_else() {
         ]
     );
     assert!(!whole.contains(&chat));
+    // Identifiers say nothing of the installation, whose own are counters and engine names.
+    for message in messages {
+        let id = message["id"].as_str().unwrap();
+        assert!(id.len() == 43 && !id.contains(':'), "{id}");
+    }
 
     // The rest of a long reply continues where its section ended.
     let long = &messages[3];

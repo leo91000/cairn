@@ -431,11 +431,11 @@ from authenticated API and live streams. Idle downloads are cancelled after 30
 seconds without file progress, independently of downstream reads. HTML and SVG
 are always served as attachments, and Content-Length is preserved for downloads,
 byte ranges and HEAD responses.
-Apart from the files of a shared conversation, public routes also allow at most 30
-requests per minute per resolved client across installations, using the existing persisted rate-limit module.
-Resolution follows the trusted proxy rules above, then the IPv6 /64 grouping;
-untrusted forwarding headers cannot choose a quota. Authenticated account
-routes use their own quotas.
+Public files and the reads of shared conversations, apart from their files, are also
+limited together to 30 requests per minute per resolved client across installations,
+using the existing persisted rate-limit module. Resolution follows the trusted proxy
+rules above, then the IPv6 /64 grouping; untrusted forwarding headers cannot choose a
+quota. Authenticated account routes use their own quotas.
 Dynamic registration permits ten attempts per minute per resolved client
 (IPv6 /64 or exact IPv4). Token exchange permits sixty. Account-level consent
 and per-grant call budgets remain separate. MCP authorization and personal
