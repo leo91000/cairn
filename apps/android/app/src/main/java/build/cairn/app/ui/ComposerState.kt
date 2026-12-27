@@ -95,6 +95,7 @@ private constructor(
     var reasoning by mutableStateOf(draft.reasoning)
     var speed by mutableStateOf(draft.speed)
     var planning by mutableStateOf(draft.plan)
+    private var fallbackAt by mutableStateOf(draft.fallbackAt)
 
     private var catalog by mutableStateOf(draft.catalog)
     private var catalogAsked by mutableStateOf(draft.catalogAsked)
@@ -137,6 +138,21 @@ private constructor(
         this.model = model
         this.reasoning = reasoning
         this.speed = speed
+    }
+
+    /**
+     * The model chosen for a message is kept for the next ones. Once the conversation has left it
+     * for its fallback, at [movedAt], a choice that [returns] to it goes; only a new one goes back.
+     */
+    fun followFallback(movedAt: Long, returns: Boolean) {
+        if (movedAt == fallbackAt) return
+        fallbackAt = movedAt
+        if (!returns) return
+        provider = ""
+        model = ""
+        reasoning = ""
+        speed = ""
+        forgetCatalog()
     }
 
     private fun forgetCatalog() {
@@ -199,6 +215,7 @@ private constructor(
             rejected = rejected,
             plan = planning,
             speed = speed,
+            fallbackAt = fallbackAt,
             target = ConversationTarget(agent, project).takeIf { page != null },
             page = page,
             created = createdId.takeIf { page != null },

@@ -440,6 +440,7 @@ fn advance(db: &Db<'_>, chat: &str, at: i64) -> Result<Option<Advanced>> {
              ('chat.user','chat.wakeup','turn.started','turn.completed','turn.failed','retry.scheduled') \
              OR (type='status' AND (text IN ('failed','cancelled','interrupted') \
              OR json_extract(payload,'$.chatOperation')='compact' \
+             OR json_type(payload,'$.switchedTurnId')='text' \
              OR json_type(payload,'$.hookRuleTurn')='object' \
              OR json_type(payload,'$.hookRuleDepth')='integer'))) ORDER BY id LIMIT ?3",
         )?
@@ -560,7 +561,7 @@ fn advance(db: &Db<'_>, chat: &str, at: i64) -> Result<Option<Advanced>> {
                 watch.failed = None;
                 watch.error = None;
             }
-            // Stopped to start again on another coding agent: the same turn goes on.
+            // Moving to another coding agent or account: the same turn goes on.
             "status" if payload[crate::chats::continuation::SWITCHED_TURN].is_string() => {
                 watch.failed = None;
                 watch.error = None;

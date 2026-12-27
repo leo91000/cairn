@@ -773,6 +773,9 @@
           "type": "string"
         }
       },
+      "required": [
+        "provider"
+      ],
       "type": "object"
     },
     "AgentInput": {

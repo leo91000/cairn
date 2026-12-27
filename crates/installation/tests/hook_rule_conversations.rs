@@ -970,13 +970,21 @@ async fn a_turn_that_moves_to_another_coding_agent_ends_once() {
             .unwrap();
     };
     let failure = json!({ "error": { "message": "Claude AI usage limit reached" } });
+    let switched = json!({ "switchedTurnId": message });
+    // Parked for another account, the turn goes on without a stop.
+    event(&f, &run, "turn.failed", "", Some(failure.clone())).await;
+    let waiting = "Usage exhausted. Waiting for an available Codex account to resume.";
+    event(&f, &run, "status", waiting, Some(switched.clone())).await;
+    event(&f, &run, "turn.started", "", None).await;
+    engine::tick(&f.s).await.unwrap();
+    assert!(triggerings(&f, &ended).await.is_empty());
+
     event(&f, &run, "turn.failed", "", Some(failure)).await;
     switch(true).await;
     f.s.store
         .change_run_fixture(&run, json!({ "status": "cancelled" }))
         .await
         .unwrap();
-    let switched = json!({ "switchedTurnId": message });
     event(&f, &run, "status", "cancelled", Some(switched)).await;
     engine::tick(&f.s).await.unwrap();
     assert!(triggerings(&f, &ended).await.is_empty());

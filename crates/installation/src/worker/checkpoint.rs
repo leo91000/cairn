@@ -2494,6 +2494,8 @@ pub struct Checkpoint {
     /// The current turn took an idle environment. Nothing else runs there, so
     /// this turn alone decides what its failure means.
     took_idle: AtomicBool,
+    /// Why the agent's fallback could not take the turn this execution ends.
+    fallback_refusal: SyncMutex<Option<String>>,
     administrative_pause_ms: AtomicU64,
     pause_observation: SyncMutex<(String, u64)>,
 }
@@ -2508,6 +2510,7 @@ impl Checkpoint {
             deadline_base: state.deadline(),
             budget_released: AtomicBool::new(false),
             took_idle: AtomicBool::new(false),
+            fallback_refusal: SyncMutex::new(None),
             administrative_pause_ms: AtomicU64::new(0),
             pause_observation: SyncMutex::new((previous.attempt, previous.total_ms)),
             state: Mutex::new(state),
@@ -2617,6 +2620,18 @@ impl Checkpoint {
 
     pub fn try_snapshot(&self) -> Option<RunCheckpoint> {
         self.state.try_lock().ok().map(|state| state.clone())
+    }
+
+    pub(super) fn refuse_fallback(&self, reason: String) {
+        *self.fallback_refusal.lock().unwrap() = Some(reason);
+    }
+
+    /// The error that ends the turn, with the reason its fallback could not take it.
+    pub(super) fn with_fallback_refusal(&self, error: &str) -> String {
+        match self.fallback_refusal.lock().unwrap().as_ref() {
+            Some(reason) => format!("{}. {reason}", error.trim_end_matches('.')),
+            None => error.to_owned(),
+        }
     }
 
     pub async fn snapshot(&self) -> RunCheckpoint {

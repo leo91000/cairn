@@ -9,7 +9,9 @@ has nobody to do so. The same happens when the accounts are signed out or paused
 An agent can name a second coding agent and model. A turn moves to it when no account can
 run the first one: the usage limit is reached, no account is signed in and active, or none
 offers the model. It moves before it starts, or partway through when the provider ends it for
-lack of usage. Full slots, unknown usage and passing refusals only make it wait, as before.
+lack of usage. Full slots, unknown usage, an unreadable model list and passing refusals only
+make it wait, as before. An account that stays unreadable for ten minutes counts as signed out:
+some coding agents answer a revoked sign-in and an outage alike.
 
 The move is the one a person already asks for from the quota card
 ([ADR-0061](0061-one-account-pool-for-coding-agents.md)). It is accepted durably, it stops
@@ -22,7 +24,8 @@ a person who chose the first model during the turn would be overruled.
 
 The conversation then stays on the fallback, and shows why with a button to go back.
 Returning on its own at the next reset would change the model between two messages without a
-word, and start a new session each time. New conversations start on the first model.
+word, and start a new session each time. New conversations start on the first model. Messages
+queued for the first model follow, or the next one would leave the fallback by itself.
 
 The fallback has the access of its agent, and both models are saved with it. Two models of one
 coding agent must be named: a default can change and become the other one. The choice lives
@@ -34,8 +37,8 @@ waits for it, but new ones start on it.
 
 ## Consequences
 
-The fallback reads the visible conversation, not the native session of the first
-model. Partway through, it is told to check external effects before it repeats an action.
+Another coding agent reads the visible conversation, not the native session of the first
+model. Another model of the same coding agent resumes that session. Partway through, it is told to check external effects before it repeats an action.
 This cannot guarantee that nothing is done twice.
 
 A plan turn only moves to a coding agent that can plan.
@@ -47,4 +50,5 @@ These turns still wait, and the next message uses the fallback if it is needed:
 - a turn that fails in an environment kept alive while another account of the first model
   can take it.
 
-When the fallback cannot run either, the turn waits for the first model and says both reasons.
+When the fallback cannot run either, the turn waits for the first model, or ends as it would
+without a fallback, and says both reasons.

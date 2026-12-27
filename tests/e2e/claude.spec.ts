@@ -336,6 +336,8 @@ test('an agent’s fallback takes over an exhausted model, and the conversation 
     await page.setViewportSize({ width, height: 900 })
     await page.emulateMedia({ colorScheme: theme })
     await expectSingleScroll(page)
+    const back = notice.getByRole('button', { name: 'Return to Claude Code', exact: true })
+    await expect(back).toHaveText(width > 900 ? 'Return to Claude Code' : 'Return', { useInnerText: true })
     await page.screenshot({ path: testInfo.outputPath(`fallback-chat-${width}-${theme}.png`), animations: 'disabled' })
   }
 
@@ -349,6 +351,12 @@ test('an agent’s fallback takes over an exhausted model, and the conversation 
   await expect.poll(() => workspace.service.store.chatMessages(chat.id)
     .find((message: { text: string }) => message.text === 'Go on with the first model.')
     ?.provider, { timeout: 15000 }).toBe('claude')
+
+  // Claude Code still has no usage left: the conversation moves again, and the next message
+  // stays there until someone chooses to go back once more.
+  await expect.poll(provider, { timeout: 30000 }).toBe('codex')
+  await expect(notice.getByRole('status')).toHaveText('Claude Code reached its usage limit.')
+  await expect(notice.getByRole('button', { name: 'Return to Claude Code', exact: true })).toBeVisible()
 
   // Removing the fallback is said to the server, which keeps one that is only left out.
   await page.goto(workspacePath(`/agents/${agent.id}`))

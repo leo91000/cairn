@@ -2,7 +2,7 @@
 import type { Provider } from '../../../../packages/contracts/accounts'
 import type { Agent } from '../../../../packages/contracts/generated/typescript/Agent'
 import type { AgentDraft } from '../agent-access'
-import { computed } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { providers } from '../../../../packages/contracts/accounts'
 import { chosenFallback, fallbackOf, fallbackProblem } from '../agent-access'
 import { modelCatalogs } from '../models'
@@ -40,9 +40,42 @@ function set(choice: Partial<Choice> | null) {
 }
 
 /** A second coding agent helps most: its accounts do not share the first one's limits. */
-function start() {
-  const others = (Object.keys(providers) as Provider[]).filter(provider => provider !== draft.value.provider && !providers[provider].requiresModel)
-  set(fallbackOf(props.saved) ?? { provider: others.find(provider => modelCatalogs[provider].catalog.connected) ?? others[0]! })
+const candidates = computed(() => (Object.keys(providers) as Provider[])
+  .filter(provider => provider !== draft.value.provider && !providers[provider].requiresModel))
+
+function checkCandidates() {
+  return Promise.all(candidates.value
+    .filter(provider => !modelCatalogs[provider].connection.loaded)
+    .map(provider => modelCatalogs[provider].checkConnection()))
+}
+
+onMounted(() => {
+  if (!fallback.value && !props.disabled)
+    void checkCandidates()
+})
+
+const starting = ref(false)
+
+async function start() {
+  if (starting.value)
+    return
+  const saved = fallbackOf(props.saved)
+  if (saved) {
+    set(saved)
+    return
+  }
+
+  // Only a checked connection can be proposed.
+  starting.value = true
+  await checkCandidates()
+  if (starting.value && !fallback.value)
+    set({ provider: candidates.value.find(provider => modelCatalogs[provider].catalog.connected) ?? candidates.value[0]! })
+  starting.value = false
+}
+
+function stop() {
+  starting.value = false
+  set(null)
 }
 
 /** The picker clears the other choices itself when the coding agent changes. */
@@ -75,10 +108,10 @@ const defaults = computed(() => fallback.value ? props.agent?.codingAgentDefault
         </p>
       </div>
       <UiSwitch
-        :model-value="!!fallback"
+        :model-value="!!fallback || starting"
         :label="TITLE"
         :disabled="disabled"
-        @update:model-value="$event ? start() : set(null)"
+        @update:model-value="$event ? start() : stop()"
       />
     </div>
     <AssistantPicker

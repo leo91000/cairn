@@ -551,7 +551,7 @@ async fn record_failure_for_revision(
         return Ok(());
     }
     let id = run_id.to_owned();
-    let summary = run_output::redact(&error.message, sensitive);
+    let summary = run_output::redact(&checkpoint.with_fallback_refusal(&error.message), sensitive);
     let unavailable = error.is_unavailable();
     // A lost or unreadable answer proves nothing about the delivery. A recognized
     // refusal or a revoked access ends the turn.
@@ -640,7 +640,8 @@ async fn record_failure_for_revision(
                     error: Some(None),
                     ..Default::default()
                 })?;
-                db.event(&id, &EventKind::Status, reason, None)?;
+                let moving = crate::chats::continuation::switched_turn(&run.boundary);
+                db.event(&id, &EventKind::Status, reason, moving.as_ref())?;
                 return Ok(());
             }
             let recover_controller = can_recover_controller(

@@ -46,6 +46,7 @@ import {
   audienceReviewLine,
   backendOf,
   changes,
+  chosenFallback,
   draftOf,
   effectiveExclusive,
   errorSection,
@@ -805,7 +806,8 @@ function body(reapprove: string[] = [], nativeNodes: string[] = [], settings = d
   return {
     agentId: agent.value?.id ?? id.value,
     revision: revision ?? '',
-    settings: profile,
+    // The agent a recovered creation finds can have a fallback removed here meanwhile.
+    settings: { ...profile, fallback: chosenFallback(agent.value ?? {}, fallbackOf(settings)) },
     review: { reapproveDelegations: reapprove, nativeNodeReviews: nativeNodes },
   }
 }
@@ -1012,6 +1014,10 @@ async function commit(reapprove: string[], reviewed = review.value?.reviewed ?? 
   const profileChanged = isNew.value || changes(saved.value, submitted).length > 0 || reapprove.length > 0
   let result: Agent
   try {
+    const fallback = fallbackOf(submitted)
+    if (fallback && fallback.provider !== fallbackOf(saved.value)?.provider && !creation.pendingCreation.value)
+      await requireCodingAgentConnection(fallback.provider)
+
     if (isNew.value) {
       const replaying = creation.pendingCreation.value
       if (!agent.value && !replaying)

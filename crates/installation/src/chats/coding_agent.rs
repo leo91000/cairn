@@ -537,6 +537,9 @@ async fn advance(
                 None,
             )?;
             crate::conversation_writers::record_relaunch(db, run_id, text(&chat, "id"))?;
+            if let Some(applied) = &fallback {
+                super::fallback::carry_queue(db, &id, &current.turn_id, &applied.from)?;
+            }
             db.change_run(
                 run_id,
                 crate::runs::RunChanges {

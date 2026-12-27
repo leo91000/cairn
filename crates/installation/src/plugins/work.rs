@@ -787,7 +787,8 @@ fn turn(db: &Db<'_>, connection: &Connection, delivery: &Delivery) -> Result<Tur
          WHERE e.chat_id=?1 AND e.id>?2
          AND (e.type IN ('turn.started','turn.completed','turn.failed','retry.scheduled')
               OR (e.type='chat.user' AND json_type(e.payload,'$.turnMessageId')='text')
-              OR (e.type='status' AND e.text IN ('failed','cancelled','interrupted'))
+              OR (e.type='status' AND (e.text IN ('failed','cancelled','interrupted')
+                  OR json_type(e.payload,'$.switchedTurnId')='text'))
               OR (e.type='chat.wakeup' AND EXISTS (
                   SELECT 1 FROM events stop WHERE stop.chat_id=e.chat_id AND stop.id<e.id
                     AND stop.type='status' AND stop.text='cancelled'

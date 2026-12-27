@@ -9,6 +9,7 @@ import {
 } from 'vitest'
 import * as vue from 'vue'
 import { compileScript, parse } from 'vue/compiler-sfc'
+import * as accounts from '../../../packages/contracts/accounts'
 import * as agentAccess from '../src/agent-access'
 import * as agentPageMeta from '../src/agent-page-meta'
 import * as agentUse from '../src/agent-use'
@@ -19,7 +20,7 @@ import * as stickySaveBar from '../src/sticky-save-bar'
 
 // Execute the actual page setup and save path without mounting its unrelated presentation.
 // API calls are observed at the generated-client boundary; draft/computed logic stays real.
-function pageSetup(preview: Record<string, unknown> = {}) {
+function pageSetup(preview: Record<string, unknown> = {}, modules: Record<string, any> = {}) {
   const source = readFileSync(new URL('../src/views/AgentPage.vue', import.meta.url), 'utf8')
   const script = compileScript(parse(source).descriptor, { id: 'agent-page-test' }).content
   const code = ts.transpileModule(script, {
@@ -76,8 +77,9 @@ function pageSetup(preview: Record<string, unknown> = {}) {
       refresh: async () => {},
       notify() {},
     },
-    '../resourceSave': { useResourceSave: () => ({}) },
+    '../resourceSave': { useResourceSave: () => ({ pendingCreation: vue.ref(false) }) },
     '../ui': { buttonVariants: {}, buttonSizes: {} },
+    ...modules,
   }
   const exports: any = {}
   vm.runInNewContext(code, {
@@ -137,6 +139,45 @@ it('keeps the previous suspension badge if the post-save advisory preview fails'
   await vue.nextTick()
   expect(previewAgent).toHaveBeenCalledTimes(2)
   expect(page.suspended.value).toEqual(['bot'])
+})
+
+const claudeFallback = {
+  provider: 'claude' as const,
+  model: 'opus',
+  reasoning: '',
+  speed: '',
+}
+
+it('saves a new fallback only once its coding agent is connected', async () => {
+  const catalog = { connected: false }
+  const checkConnection = vi.fn(async () => {})
+  const claude = { catalog, checkConnection, connection: { failed: false } }
+  const { page, profileRequests } = pageSetup({}, {
+    '../models': { modelCatalogs: { claude } },
+    '../../../../packages/contracts/accounts': accounts,
+  })
+  page.draft.value.fallback = claudeFallback
+  await page.commit([])
+  expect(page.serverError.value).toContain('or choose another coding agent.')
+  expect(profileRequests).toHaveLength(0)
+
+  catalog.connected = true
+  await page.commit([])
+  expect(profileRequests).toHaveLength(1)
+  expect(profileRequests[0].settings.fallback).toEqual(claudeFallback)
+
+  // Saved, it stays through a disconnection.
+  catalog.connected = false
+  page.draft.value.name = 'Edited'
+  await page.commit([])
+  expect(profileRequests).toHaveLength(2)
+})
+
+it('removes the fallback a recovered creation still has', () => {
+  const { page } = pageSetup()
+  expect(page.body().settings.fallback).toBeUndefined()
+  page.agent.value = { ...page.agent.value, fallback: claudeFallback }
+  expect(page.body().settings.fallback).toMatchObject({ provider: null })
 })
 
 it('ignores a late suspension preview from before the latest save', async () => {

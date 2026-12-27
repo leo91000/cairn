@@ -829,6 +829,45 @@ abstract class AgentPageCases {
     }
 
     @Test
+    fun aFallbackIsSavedOnlyOnceItsCodingAgentIsConnected() {
+        journey(release.id) { fixture ->
+            open(AgentSection.Engine)
+            val switch = hasContentDescription("Modèle de secours") and isToggleable()
+            compose.onNode(switch).performScrollTo().performClick().assertIsOn()
+            back()
+            fixture.modelConnections["claude"] = false
+            compose.onNodeWithText("Enregistrer").performClick()
+            confirmReview()
+            waitForText("Connectez Claude Code ou choisissez un autre assistant de code.")
+            assertTrue(fixture.saved.isEmpty())
+        }
+    }
+
+    @Test
+    fun aRecoveredCreationLosesTheFallbackRemovedMeanwhile() {
+        journey("", prepare = { it.loseCreation.set(true) }) { fixture ->
+            open(AgentSection.Identity)
+            compose.onNodeWithText("Nom").performTextReplacement("Nouvel agent")
+            back()
+            open(AgentSection.Engine)
+            val switch = hasContentDescription("Modèle de secours") and isToggleable()
+            compose.onNode(switch).performScrollTo().performClick().assertIsOn()
+            back()
+            compose.onNodeWithText("Créer l’agent").performClick()
+            waitForText("Sauvegarde de l’agent non confirmée", substring = true)
+
+            open(AgentSection.Engine)
+            compose.onNode(switch).performScrollTo().performClick().assertIsOff()
+            back()
+            waitForEnabled("Créer l’agent")
+            compose.onNodeWithText("Créer l’agent").performClick()
+            compose.waitUntil(15000) { fixture.saved.size == 3 }
+            val fallback = fixture.saved.last().second["settings"]!!.jsonObject["fallback"]
+            assertEquals(JsonNull, fallback!!.jsonObject["provider"])
+        }
+    }
+
+    @Test
     fun aNewAgentCannotKeepAnUnavailableCodingAgent() {
         journey("", prepare = { it.modelConnections["codex"] = false }) { fixture ->
             open(AgentSection.Identity)

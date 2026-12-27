@@ -1056,6 +1056,13 @@ internal fun ChatPage(
         if (compact && !writing) Analytics.track("conversation_composer_expanded")
         writing = true
     }
+    val movedAt = chat?.fallback?.at
+    LaunchedEffect(movedAt) {
+        val fallback = chat?.fallback ?: return@LaunchedEffect
+        val current = ChosenModel(currentProvider, conversationAssistant?.model.orEmpty())
+        val chosen = ChosenModel(chosenProvider, composer.model)
+        composer.followFallback(fallback.at, returnsToFirstModel(fallback, current, chosen))
+    }
     /** The next message goes back to the model the conversation left; writing it comes next. */
     fun returnToFirstModel(first: ChatFallback) {
         chooseProvider(first.provider)

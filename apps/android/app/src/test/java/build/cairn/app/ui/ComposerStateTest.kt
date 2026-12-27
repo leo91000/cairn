@@ -279,6 +279,39 @@ class ComposerStateTest {
     }
 
     @Test
+    fun `a model the conversation left for its fallback is chosen again only on purpose`() {
+        val composer = ComposerState(ChatDraft())
+        fun choose() {
+            composer.provider = "codex"
+            composer.choose(
+                "codex",
+                agentProvider = "codex",
+                model = "gpt-6-sol",
+                reasoning = "high",
+            )
+        }
+        choose()
+        composer.followFallback(movedAt = 1, returns = true)
+        assertEquals("", composer.model)
+        assertEquals("", composer.reasoning)
+        assertEquals("claude", composer.sentProvider("claude"))
+
+        // Chosen since: it stays, also when the page opens again on its draft.
+        choose()
+        composer.followFallback(movedAt = 1, returns = true)
+        assertEquals("gpt-6-sol", composer.model)
+        val reopened = ComposerState(composer.draft(page = null))
+        reopened.followFallback(movedAt = 1, returns = true)
+        assertEquals("gpt-6-sol", reopened.model)
+
+        // The message sent with it moved again. Another model is no way back, and stays.
+        reopened.followFallback(movedAt = 2, returns = true)
+        assertEquals("", reopened.model)
+        composer.followFallback(movedAt = 2, returns = false)
+        assertEquals("gpt-6-sol", composer.model)
+    }
+
+    @Test
     fun `a message brought back before the agent is read leaves its coding agent to the server`() {
         val message = ChatMessage(id = QUEUED, text = "Bonjour", model = "opus")
         val composer = ComposerState(ChatDraft())

@@ -16,7 +16,7 @@ use crate::{
     validation::text,
     worker::checkpoint::RunCheckpoint,
 };
-use cairn_contracts::{AgentFallback, ChatFallback, ChatFallbackReason, EventKind};
+use cairn_contracts::{AgentFallback, ChatFallback, ChatFallbackReason, EventKind, MessageStatus};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -24,6 +24,9 @@ use serde_json::{Value, json};
 pub(super) const BOUNDARY: &str = "codingAgentFallback";
 
 const REQUEST: &str = "fallback:";
+
+/// How the reason of [`Outcome::Unavailable`] starts, after the wait it is added to.
+pub(crate) const SECOND_REASON: &str = "The fallback, ";
 
 /// What moved a conversation, from acceptance until it leaves the fallback.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -74,7 +77,8 @@ pub(crate) fn selection(agent: &Value, choice: &AgentFallback) -> Result<Value> 
     Ok(agent)
 }
 
-/// The fallback saved on this conversation's agent.
+/// The fallback saved on this conversation's agent, with the choices it leaves to its
+/// defaults.
 fn configured_in(db: &Db<'_>, chat: &str) -> Result<Option<AgentFallback>> {
     let Some(chat) = db.conversation(chat)? else {
         return Ok(None);
@@ -84,9 +88,13 @@ fn configured_in(db: &Db<'_>, chat: &str) -> Result<Option<AgentFallback>> {
     {
         return Ok(None);
     }
-    Ok(db
+    let Some(saved) = db
         .kv_as::<AgentFallback>(&format!("agent-fallback:{}", chat.agent_id))?
-        .filter(|fallback| fallback.provider.is_some()))
+        .filter(|fallback| fallback.provider.is_some())
+    else {
+        return Ok(None);
+    };
+    crate::coding_agent_configuration::resolve_fallback(db, &chat.agent_id, &saved).map(Some)
 }
 
 pub(crate) async fn configured(s: &Service, chat: &str) -> Result<bool> {
@@ -175,7 +183,7 @@ pub(crate) async fn start(s: &Service, id: &str, cause: Cause) -> Result<Outcome
     let provider = target(&selected.to)?;
     if let Some(second) = self::unavailable(s, &selected.to).await? {
         return Ok(Outcome::Unavailable(format!(
-            "The fallback, {}, is not available either: {}.",
+            "{SECOND_REASON}{}, is not available either: {}.",
             provider.label(),
             second.explanation(),
         )));
@@ -232,7 +240,9 @@ pub(crate) async fn start(s: &Service, id: &str, cause: Cause) -> Result<Outcome
                     ..Default::default()
                 },
             )?;
-            db.event(&chat_id, &EventKind::Status, &message, None)?;
+            // A failure that ended the attempt did not end the turn.
+            let moving = json!({ super::continuation::SWITCHED_TURN: selected.turn_id });
+            db.event(&chat_id, &EventKind::Status, &message, Some(&moving))?;
             Ok(true)
         })
         .await?;
@@ -262,6 +272,33 @@ async fn unavailable(s: &Service, choice: &AgentFallback) -> Result<Option<Unava
 
 pub(super) fn applied(run: &Value) -> Option<Applied> {
     serde_json::from_value(run[BOUNDARY].clone()).ok()
+}
+
+/// Messages written before the switch name the model they were written for. One written for
+/// the model that stopped follows the conversation; any other choice stays.
+pub(super) fn carry_queue(db: &Db<'_>, chat: &str, turn: &str, from: &ChatFallback) -> Result<()> {
+    let source = Provider::from(from.provider);
+    for mut message in db.conversation_messages(chat)? {
+        let waits = matches!(
+            message.status,
+            MessageStatus::Queued | MessageStatus::Sending
+        );
+        let same = message.provider.is_empty() || message.provider == source.as_str();
+        if !waits || message.id == turn || !same {
+            continue;
+        }
+        if message.model.is_empty() || message.model == from.model {
+            message.provider.clear();
+            message.model.clear();
+            message.reasoning.clear();
+            message.speed.clear();
+        } else {
+            // Its model belongs to the coding agent the conversation leaves.
+            message.provider = source.as_str().into();
+        }
+        db.save_message(&message)?;
+    }
+    Ok(())
 }
 
 /// Whether `agent` still runs on the fallback `applied` moved the conversation to.

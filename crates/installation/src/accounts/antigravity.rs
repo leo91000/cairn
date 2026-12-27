@@ -826,6 +826,13 @@ impl Driver for Antigravity {
         true
     }
 
+    fn lists_models(&self, s: &Service, account: &Account, _model: &str) -> bool {
+        account
+            .model_provider
+            .as_deref()
+            .is_none_or(|kind| s.antigravity.lists(kind))
+    }
+
     async fn prepare(&self, _s: &Service, _id: &str, home: &Path) -> Result<()> {
         private_dir(home).await
     }

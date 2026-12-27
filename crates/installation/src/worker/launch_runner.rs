@@ -1,4 +1,5 @@
 use super::*;
+use crate::chats::fallback::{self, Cause, Outcome};
 use crate::platform::libc;
 
 async fn on_windows(s: &Service, node: &str) -> Result<bool> {
@@ -2346,23 +2347,19 @@ impl Execution<'_> {
     }
 
     /// Moves a turn its exhausted account ended to the agent's fallback, when it has one
-    /// and no other account can run its model. The turn then stops here.
-    pub(super) async fn fall_back(&self) -> Result<bool> {
-        use crate::chats::fallback::{self, Cause, Outcome};
+    /// and no other account can run its model. Once started, the turn stops here.
+    pub(super) async fn fall_back(&self) -> Result<Outcome> {
         let s = self.s;
         let Some(account) = self.account.as_ref() else {
-            return Ok(false);
+            return Ok(Outcome::Unchanged);
         };
         if !fallback::configured(s, &self.id).await? {
-            return Ok(false);
+            return Ok(Outcome::Unchanged);
         }
         let model = text(&self.run["snapshot"]["agent"], "model");
         s.accounts.exhausted(s, &account.account_id, model).await?;
         s.accounts.refresh(s, &account.account_id).await?;
-        Ok(matches!(
-            fallback::start(s, &self.id, Cause::Ended).await?,
-            Outcome::Started
-        ))
+        fallback::start(s, &self.id, Cause::Ended).await
     }
 
     /// Parks the exhausted account and waits for another one to continue the session.
@@ -2386,9 +2383,10 @@ impl Execution<'_> {
             ..Default::default()
         };
         let id = self.id.clone();
+        let moving = crate::chats::continuation::switched_turn(self.run);
         s.store.transaction(move |db| {
             db.change_run(&id, patch)?;
-            db.event(&id, &EventKind::Status, "Usage exhausted. Saving this session and restoring capacity or switching accounts.", None)
+            db.event(&id, &EventKind::Status, "Usage exhausted. Saving this session and restoring capacity or switching accounts.", moving.as_ref())
         }).await?;
         s.accounts.refresh(s, &previous.account_id).await?;
         self.wait_for_account(&model, None).await?;
@@ -2436,6 +2434,7 @@ impl Execution<'_> {
     ) -> Result<()> {
         let s = self.s;
         let mut needs_slot = false;
+        let mut second = None;
         while self.account.is_none()
             && !self.stopping()
             && !self.checkpoint.expired()
@@ -2465,12 +2464,14 @@ impl Execution<'_> {
                             s.worker.notify();
                         }
                         // Accepting the switch cancels this execution.
-                        crate::chats::fallback::start(
-                            s,
-                            &self.id,
-                            crate::chats::fallback::Cause::Waiting,
-                        )
-                        .await?;
+                        let reason = match fallback::start(s, &self.id, Cause::Waiting).await? {
+                            Outcome::Unavailable(reason) => Some(reason),
+                            Outcome::Started | Outcome::Unchanged => None,
+                        };
+                        if reason != second {
+                            self.report_second_reason(reason.clone()).await?;
+                            second = reason;
+                        }
                     }
                     Err(error) => return Err(error),
                 }
@@ -2482,6 +2483,36 @@ impl Execution<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Says beside the current wait why the fallback cannot take the turn either.
+    pub(super) async fn report_second_reason(&self, second: Option<String>) -> Result<()> {
+        let id = self.id.clone();
+        self.s
+            .store
+            .transaction(move |db| {
+                let Some(run) = db.run_state(&id)? else {
+                    return Ok(());
+                };
+                let waiting = run.account_wait_reason.unwrap_or_default();
+                let first = waiting
+                    .split_once(fallback::SECOND_REASON)
+                    .map_or(waiting.as_str(), |(first, _)| first.trim_end());
+                if first.is_empty() {
+                    return Ok(());
+                }
+                let reason = match second {
+                    Some(second) => format!("{first} {second}"),
+                    None => first.to_owned(),
+                };
+                let patch = crate::runs::RunChanges {
+                    account_wait_reason: Some(Some(reason)),
+                    ..Default::default()
+                };
+                db.change_run(&id, patch)?;
+                Ok(())
+            })
+            .await
     }
 
     pub(super) fn retained_completion<'saved>(
@@ -2763,7 +2794,8 @@ impl Execution<'_> {
             return error.to_owned();
         }
         if !saved.last_error().is_empty() {
-            return saved.native_start_failure(saved.last_error()).to_owned();
+            let error = saved.native_start_failure(saved.last_error());
+            return self.checkpoint.with_fallback_refusal(error);
         }
         // A conversation shows what continues it: its returned message or its held queue (ADR-0091).
         match exit.code {

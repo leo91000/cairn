@@ -423,6 +423,13 @@ private fun AgentPage(
             if (creating) creation.id.isBlank() && !creation.pendingCreation
             else edited.provider != baseline.provider
         if (needsConnection) requireCodingAgentConnection(edited.provider)
+        val fallback = edited.chosenFallback?.provider
+        if (
+            fallback != null &&
+                fallback != baseline.chosenFallback?.provider &&
+                !creation.pendingCreation
+        )
+            requireCodingAgentConnection(fallback)
 
         // Explicit reapproval uses the revision-checked profile API, including grant-only edits.
         val profilePending =
@@ -453,7 +460,16 @@ private fun AgentPage(
                                 "/agents",
                                 value = {
                                     agentSaveBody(
-                                        edited.copy(id = baseline.id, revision = baseline.revision),
+                                        // The agent a recovered creation finds can have a fallback
+                                        // removed here meanwhile.
+                                        withFallback(
+                                            edited.copy(
+                                                id = baseline.id,
+                                                revision = baseline.revision,
+                                            ),
+                                            baseline,
+                                            edited.chosenFallback,
+                                        ),
                                         approved,
                                         mcpIds,
                                         nativeNodeReviews = nativeNodes,

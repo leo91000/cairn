@@ -908,15 +908,38 @@ async fn verify_codex_credit_switch(manual: bool) {
 
 #[tokio::test]
 async fn a_codex_turn_without_usage_left_continues_on_the_fallback() {
-    verify_fallback_during_a_turn(Provider::Codex, Provider::Claude, "fail-codex-credits").await;
+    verify_fallback_during_a_turn(
+        Provider::Codex,
+        Provider::Claude,
+        "fail-codex-credits",
+        true,
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn a_claude_turn_without_usage_left_continues_on_the_fallback() {
-    verify_fallback_during_a_turn(Provider::Claude, Provider::Codex, "fail-claude-quota").await;
+    verify_fallback_during_a_turn(Provider::Claude, Provider::Codex, "fail-claude-quota", true)
+        .await;
 }
 
-async fn verify_fallback_during_a_turn(first: Provider, second: Provider, failure: &str) {
+#[tokio::test]
+async fn a_turn_stopped_in_a_live_environment_says_why_its_fallback_cannot_run() {
+    verify_fallback_during_a_turn(
+        Provider::Claude,
+        Provider::Codex,
+        "fail-claude-quota",
+        false,
+    )
+    .await;
+}
+
+async fn verify_fallback_during_a_turn(
+    first: Provider,
+    second: Provider,
+    failure: &str,
+    available: bool,
+) {
     let (mut fixture, state, server) = jobs_fixture(None).await;
     tokio::fs::write(state.root.join("usage.json"), "{}")
         .await
@@ -951,6 +974,14 @@ async fn verify_fallback_during_a_turn(first: Provider, second: Provider, failur
         .await;
     assert_eq!(running["snapshot"]["agent"]["provider"], first.as_str());
 
+    if !available {
+        for mut account in service.store.account_fixtures().await.unwrap() {
+            if account["provider"] == second.as_str() {
+                account["enabled"] = false.into();
+                service.store.save_account_fixture(account).await.unwrap();
+            }
+        }
+    }
     tokio::fs::write(state.root.join(failure), "")
         .await
         .unwrap();
@@ -958,6 +989,18 @@ async fn verify_fallback_during_a_turn(first: Provider, second: Provider, failur
         .await
         .unwrap();
     let completed = fixture.until_finished(&run).await;
+    if !available {
+        let reasons = format!(
+            "Claude AI usage limit reached. The fallback, {}, is not available either: no account signed in and active.",
+            second.label()
+        );
+        let error = text(&completed, "error");
+        assert_eq!(error, reasons);
+        assert_eq!(completed["snapshot"]["agent"]["provider"], first.as_str());
+        fixture.stop(false).await;
+        server.abort();
+        return;
+    }
     assert_eq!(
         completed["status"],
         RunStatus::Succeeded,
@@ -988,6 +1031,12 @@ async fn verify_fallback_during_a_turn(first: Provider, second: Provider, failur
         second.label()
     );
     assert_eq!(status(&switched).len(), 1, "{events:#?}");
+    let turn = &running["chatExecution"]["messageId"];
+    let marks = events
+        .iter()
+        .filter(|event| event["payload"]["switchedTurnId"] == *turn)
+        .count();
+    assert_eq!(marks, 2, "{events:#?}");
     // Codex parks the turn before it moves. Claude Code ends it in its live environment:
     // rules, plugins and delegating tasks read this stop as the same turn going on.
     let stopped = status("cancelled");

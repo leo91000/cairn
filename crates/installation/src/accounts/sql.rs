@@ -367,7 +367,7 @@ impl Db<'_> {
             |row| row.get(0),
         )?;
         if !account.is_active()
-            || account.exhausted.is_some()
+            || super::fenced(&account, account.provider.driver(), &lease.model)
             || used >= account.parallel_runs() as i64
             || account.provider != lease.provider
         {

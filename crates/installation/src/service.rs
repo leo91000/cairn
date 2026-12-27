@@ -351,8 +351,7 @@ impl Service {
                 return Err(Error::forbidden("An agent cannot increase follow-up autonomy."));
             }
             agent.settings.followup_mode = mode.map(str::to_owned);
-            keep_fallback(&mut agent.settings, current.as_ref());
-            validate_fallback(&agent)?;
+            keep_fallback(db, &agent.id.to_string(), &mut agent.settings, current.as_ref())?;
 
             let previous = current.as_ref().and_then(|profile| profile.settings.access.agent_administration);
             let requested = agent.settings.access.agent_administration.or(previous).filter(|enabled| *enabled);
@@ -492,21 +491,24 @@ impl Service {
             .settings
             .followup_mode
             .or(agent.settings.followup_mode.clone());
-        keep_fallback(&mut input.settings, Some(&agent));
         input.settings.access.agent_administration = input
             .settings
             .access
             .agent_administration
             .or(agent.settings.access.agent_administration)
             .filter(|enabled| *enabled);
+        let saved = agent.clone();
         agent.settings = input.settings;
         validate_profile(&agent)?;
-        validate_fallback(&agent)?;
         self.require_access_targets(&agent.settings.access).await?;
-        let validation_agent = agent.clone();
-        self.store
+        let agent = self
+            .store
             .read(move |db| {
-                crate::coding_agent_configuration::validate_profile(db, &validation_agent)
+                let mut agent = agent;
+                let id = agent.id.to_string();
+                keep_fallback(db, &id, &mut agent.settings, Some(&saved))?;
+                crate::coding_agent_configuration::validate_profile(db, &agent)?;
+                Ok(agent)
             })
             .await?;
         let agent = serde_json::to_value(&agent)?;
@@ -914,19 +916,30 @@ fn validate_profile(agent: &cairn_contracts::Agent) -> Result<()> {
 /// Omission keeps the saved fallback, unless the new settings can no longer use it: an
 /// editor that does not know the field could not repair it.
 fn keep_fallback(
+    db: &crate::store::Db<'_>,
+    agent_id: &str,
     settings: &mut cairn_contracts::AgentSettings,
     current: Option<&cairn_contracts::Agent>,
-) {
+) -> Result<()> {
     let Some(requested) = settings.fallback.take() else {
-        settings.fallback = current
-            .and_then(|agent| agent.settings.fallback.clone())
-            .filter(|saved| check_fallback(settings, saved).is_ok());
-        return;
+        let saved = current.and_then(|agent| agent.settings.fallback.clone());
+        if let Some(saved) = saved
+            && check_fallback(db, agent_id, settings, &saved).is_ok()
+        {
+            settings.fallback = Some(saved);
+        }
+        return Ok(());
     };
-    settings.fallback = requested.provider.is_some().then_some(requested);
+    if requested.provider.is_some() {
+        check_fallback(db, agent_id, settings, &requested)?;
+        settings.fallback = Some(requested);
+    }
+    Ok(())
 }
 
 fn check_fallback(
+    db: &crate::store::Db<'_>,
+    agent_id: &str,
     settings: &cairn_contracts::AgentSettings,
     fallback: &cairn_contracts::AgentFallback,
 ) -> Result<()> {
@@ -942,17 +955,12 @@ fn check_fallback(
             "Speed applies only to Codex. Remove it from the fallback model.",
         ));
     }
-    let agent = crate::chats::fallback::selection(&serde_json::to_value(settings)?, fallback)?;
+    // The defaults it follows can complete it, such as a model OpenCode needs.
+    let resolved = crate::coding_agent_configuration::resolve_fallback(db, agent_id, fallback)?;
+    let agent = crate::chats::fallback::selection(&serde_json::to_value(settings)?, &resolved)?;
     crate::provider::Provider::from(provider)
         .adapter()
         .validate_agent(&agent)
-}
-
-fn validate_fallback(agent: &cairn_contracts::Agent) -> Result<()> {
-    match &agent.settings.fallback {
-        Some(fallback) => check_fallback(&agent.settings, fallback),
-        None => Ok(()),
-    }
 }
 
 pub fn policy(agent: &Value) -> Value {

@@ -43,6 +43,15 @@ fn exhausted() -> Value {
     json!({ "usage": usage(100) })
 }
 
+/// An account whose last readings failed, without a word about its sign-in.
+fn unreadable(read_at: i64) -> Value {
+    json!({
+        "state": "error",
+        "error": "Unable to read this Codex account. Reconnect it and try again.",
+        "checkedAt": read_at,
+    })
+}
+
 async fn configure(app: &App, patch: Value) -> Value {
     app.service
         .agent_fixture(patch, Some(MAIN_AGENT_ID))
@@ -89,7 +98,7 @@ async fn switched(app: &App, run_id: &str, provider: Provider) -> Value {
     run
 }
 
-async fn statuses(app: &App, run_id: &str) -> Vec<String> {
+async fn statuses(app: &App, run_id: &str) -> Vec<(String, Option<Value>)> {
     let run_id = run_id.to_owned();
     let events = app
         .service
@@ -100,7 +109,13 @@ async fn statuses(app: &App, run_id: &str) -> Vec<String> {
     events
         .into_iter()
         .filter(|event| event.kind == EventKind::Status)
-        .map(|event| event.text)
+        .map(|event| {
+            let payload = event.payload.map(|payload| payload.get().to_owned());
+            (
+                event.text,
+                payload.map(|payload| serde_json::from_str(&payload).unwrap()),
+            )
+        })
         .collect()
 }
 
@@ -120,6 +135,11 @@ async fn an_unavailable_model_moves_the_turn_and_tells_why() {
         (
             "account",
             json!({ "state": "error" }),
+            "Codex: no account signed in and active. Switching to the agent's fallback, Claude Code.",
+        ),
+        (
+            "account",
+            unreadable(now() - 660_000),
             "Codex: no account signed in and active. Switching to the agent's fallback, Claude Code.",
         ),
     ] {
@@ -143,7 +163,13 @@ async fn an_unavailable_model_moves_the_turn_and_tells_why() {
             run["chatExecution"]["messageId"],
             detail["messages"][0]["id"]
         );
-        assert!(statuses(&app, &run_id).await.contains(&status.to_owned()));
+        // Rules and plugins read the mark: a failure before the move did not end the turn.
+        let mark = json!({ "switchedTurnId": run["chatExecution"]["messageId"] });
+        assert!(
+            statuses(&app, &run_id)
+                .await
+                .contains(&(status.to_owned(), Some(mark)))
+        );
 
         let detail = app.get(&path).await.1;
         assert!(detail["codingAgentSwitch"].is_null());
@@ -162,6 +188,8 @@ async fn a_busy_or_unknown_account_keeps_the_turn_waiting_for_its_model() {
             json!({ "usage": { "checkedAt": now() - 600_000 } }),
             json!({ "enabled": false }),
         ),
+        // Its last reading failed a moment ago: the next one can succeed.
+        (unreadable(now() - 60_000), json!({ "enabled": false })),
         // Another account still has usage, and only lacks a free slot.
         (exhausted(), json!({ "maxConcurrentRuns": 1 })),
     ] {
@@ -233,6 +261,130 @@ async fn without_a_usable_fallback_the_turn_waits_and_says_so() {
     app.service.worker.tick(&app.service).await.unwrap();
     switched(&app, &run_id, Provider::Claude).await;
     assert_eq!(app.get(&path).await.1["fallback"]["reason"], "usage");
+}
+
+#[tokio::test]
+async fn an_unknown_model_catalog_never_moves_the_turn() {
+    // OpenCode cannot list its models here: nobody knows what its account offers.
+    let app = with_fallback(json!({ "provider": "claude" })).await;
+    configure(
+        &app,
+        json!({ "provider": "opencode", "model": "auto/cat-jam-free" }),
+    )
+    .await;
+    account(
+        &app,
+        Provider::Opencode,
+        json!({ "modelProvider": "opencode" }),
+    )
+    .await;
+    account(&app, Provider::Claude, json!({})).await;
+    let (_, _, run) = send(&app, json!({})).await;
+    assert_eq!(run["snapshot"]["agent"]["provider"], "opencode");
+    assert!(run["cancelRequestedAt"].is_null(), "{run}");
+    assert!(run["accountWaitReason"].is_string(), "{run}");
+}
+
+#[tokio::test]
+async fn codex_without_an_account_or_a_host_login_is_no_fallback() {
+    let app = with_fallback(json!({ "provider": "claude" })).await;
+    configure(
+        &app,
+        json!({ "provider": "claude", "model": "", "fallback": { "provider": "codex" } }),
+    )
+    .await;
+    account(&app, Provider::Claude, exhausted()).await;
+    let (_, _, run) = send(&app, json!({})).await;
+    assert!(run["cancelRequestedAt"].is_null(), "{run}");
+    assert!(
+        text(&run, "accountWaitReason").ends_with(
+            "The fallback, Codex, is not available either: no account signed in and active."
+        ),
+        "{run}"
+    );
+}
+
+#[tokio::test]
+async fn waiting_messages_written_for_the_first_model_follow_the_conversation() {
+    let app = with_fallback(json!({ "provider": "claude", "model": "opus" })).await;
+    account(&app, Provider::Codex, exhausted()).await;
+    account(&app, Provider::Claude, json!({})).await;
+    let chat = app.create_chat().await;
+    let path = chat_path(&chat);
+    for message in [
+        json!({ "text": "First" }),
+        json!({ "text": "Same coding agent", "provider": "codex" }),
+        json!({ "text": "Same model", "provider": "codex", "model": "gpt-6-sol", "reasoning": "low", "speed": "fast" }),
+        json!({ "text": "Another model", "model": "gpt-6-luna" }),
+        json!({ "text": "Another coding agent", "provider": "antigravity" }),
+    ] {
+        let mut input = json!({ "id": id(), "mode": "queue" });
+        cairn_installation::store::merge(&mut input, &message);
+        let (status, body) = app
+            .request("POST", &format!("{path}/messages"), input)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    app.tick().await;
+    app.service.worker.tick(&app.service).await.unwrap();
+    switched(&app, text(&chat, "id"), Provider::Claude).await;
+
+    let detail = app.get(&path).await.1;
+    let choices = detail["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .skip(1)
+        .map(|message| {
+            ["provider", "model", "reasoning", "speed"].map(|field| text(message, field))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        choices,
+        [
+            ["", "", "", ""],
+            ["", "", "", ""],
+            ["codex", "gpt-6-luna", "", ""],
+            ["antigravity", "", "", ""],
+        ],
+        "{detail}"
+    );
+}
+
+#[tokio::test]
+async fn the_fallback_follows_the_defaults_of_its_coding_agent() {
+    let app = with_fallback(json!({ "provider": "claude", "model": "opus" })).await;
+    common::save_native_configuration(
+        &app.service,
+        "claude",
+        None,
+        r#"{"effortLevel":"low","model":"haiku"}"#,
+    )
+    .await;
+    account(&app, Provider::Codex, exhausted()).await;
+    account(&app, Provider::Claude, json!({})).await;
+    let (_, run_id, _) = send(&app, json!({})).await;
+    let run = switched(&app, &run_id, Provider::Claude).await;
+    assert_eq!(run["snapshot"]["agent"]["model"], "opus");
+    assert_eq!(run["snapshot"]["agent"]["reasoning"], "low");
+
+    // OpenCode needs a model: its default completes the choice, and without one it is refused.
+    let choice = json!({ "fallback": { "provider": "opencode" } });
+    let refused = app
+        .service
+        .agent_fixture(choice.clone(), Some(MAIN_AGENT_ID))
+        .await;
+    assert!(refused.is_err(), "{refused:?}");
+    common::save_native_configuration(
+        &app.service,
+        "opencode",
+        None,
+        r#"{"model":"opencode/cat-jam-free"}"#,
+    )
+    .await;
+    let saved = configure(&app, choice).await;
+    assert_eq!(saved["fallback"]["provider"], "opencode");
+    assert_eq!(saved["fallback"]["model"], "");
 }
 
 #[tokio::test]
@@ -380,21 +532,32 @@ async fn a_plan_turn_only_moves_to_a_coding_agent_that_can_keep_it() {
 #[tokio::test]
 async fn another_model_of_the_same_coding_agent_can_be_the_fallback() {
     let app = with_fallback(json!({ "provider": "codex", "model": "gpt-6-luna" })).await;
-    // Only the first model has a window of its own, and it is spent.
+    // Only the first model has a window of its own, and a turn just reached its limit.
+    let refused = json!({ "at": now() - 1000, "model": "gpt-6-sol", "usage": null });
     account(
         &app,
         Provider::Codex,
-        json!({ "exhausted": null, "usage": {
+        json!({ "exhausted": refused, "usage": {
             "allowed": true,
             "checkedAt": now(),
             "attemptedAt": now(),
-            "windows": [{ "id": "sol", "usedPercent": 100, "models": ["gpt-6-sol"] }],
+            "windows": [
+                { "id": "all", "usedPercent": 20, "models": [] },
+                { "id": "sol", "usedPercent": 100, "models": ["gpt-6-sol"] },
+            ],
             "resets": null,
         } }),
     )
     .await;
     let (path, run_id, run) = send(&app, json!({})).await;
     assert!(run["cancelRequestedAt"].is_number(), "{run}");
+    let lease = |model| {
+        app.service
+            .accounts
+            .acquire(&app.service, "other-run", Provider::Codex, model)
+    };
+    assert!(lease("gpt-6-sol").await.is_err());
+    lease("gpt-6-luna").await.unwrap().unwrap();
     app.disable_accounts().await;
     app.service.worker.tick(&app.service).await.unwrap();
     let run = common::eventually(
@@ -452,11 +615,8 @@ async fn an_agent_keeps_replaces_and_drops_its_fallback() {
         .unwrap()
         .unwrap();
     let mut settings = serde_json::to_value(&agent.settings).unwrap();
-    settings["provider"] = "claude".into();
-    settings["model"] = "opus".into();
-    settings.as_object_mut().unwrap().remove("fallback");
-    let (status, saved) = app
-        .request(
+    let put = async |settings: &Value| {
+        app.request(
             "PUT",
             &format!("/api/agents/{MAIN_AGENT_ID}"),
             json!({
@@ -466,7 +626,17 @@ async fn an_agent_keeps_replaces_and_drops_its_fallback() {
                 "review": { "nativeNodeReviews": [], "reapproveDelegations": [] },
             }),
         )
-        .await;
+        .await
+    };
+    // A forgotten provider is an error, not a removal.
+    settings["fallback"] = json!({ "model": "sonnet" });
+    let (status, refused) = put(&settings).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+
+    settings["provider"] = "claude".into();
+    settings["model"] = "opus".into();
+    settings.as_object_mut().unwrap().remove("fallback");
+    let (status, saved) = put(&settings).await;
     assert_eq!(status, StatusCode::OK, "{saved}");
     assert!(saved["fallback"].is_null(), "{saved}");
 

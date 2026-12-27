@@ -355,8 +355,16 @@ pub(super) fn stopping_for_wait(db: &Db<'_>, chat: &Conversation, run: &Value) -
     Ok(takeover_for_turn(db, &chat.id, run)?.is_some())
 }
 
-/// Marks the stop of a turn that starts again on another coding agent.
+/// Marks a turn that goes on elsewhere: on another coding agent, or on another account. The
+/// failure or stop before the mark did not end it.
 pub(crate) const SWITCHED_TURN: &str = "switchedTurnId";
+
+/// The mark of the current turn of `run`, for the event that announces the move.
+pub(crate) fn switched_turn(run: &Value) -> Option<Value> {
+    run["chatExecution"]["messageId"]
+        .as_str()
+        .map(|turn| json!({ SWITCHED_TURN: turn }))
+}
 
 /// Links the terminal event to this wakeup, so a plugin can follow the continuation
 /// once it launches. If Stop or new input replaced the wait, it reports cancellation.

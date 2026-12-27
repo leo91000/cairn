@@ -863,7 +863,7 @@ const chosenProvider = computed({
   set: (value: Provider) => { provider.value = value },
 })
 
-function switchedCodingAgent(value: Provider) {
+function switchedCodingAgent(value: Provider | '') {
   resumeReasoningIntent.value = { kind: 'untouched' }
   provider.value = value
   model.value = ''
@@ -968,9 +968,11 @@ function returnToFirstModel() {
   reasoning.value = first.reasoning
   speed.value = first.speed
   analytics.track('conversation_fallback_left', { coding_agent: first.provider })
-  // The button leaves with the choice: the message to send is next.
+  // The button leaves with the choice: the message to send is next, in the composer an open
+  // question may hide.
   writing.value = true
-  textarea.value?.focus()
+  questionCard.value?.setAside()
+  void nextTick(() => textarea.value?.focus())
 }
 
 function beginWriting() {
@@ -2091,6 +2093,17 @@ function edit(message: ChatMessage) {
   void nextTick(() => textarea.value?.focus())
 }
 
+// The model chosen for a message is kept for the next ones. Once the conversation has left that
+// model for its fallback, only a new choice goes back.
+watch(() => detail.value && { id: detail.value.id, at: chatFallback.value?.at }, (current, previous) => {
+  if (!current?.at || current.id !== previous?.id || current.at === previous.at || !returning.value)
+    return
+  const unchanged = !!editing.value && editContents() === originalEdit
+  switchedCodingAgent('')
+  if (unchanged)
+    originalEdit = editContents()
+})
+
 // A turn that failed or stopped returns the messages it never delivered to the person who wrote
 // them: they come back to their composer, ahead of any draft, and leave the conversation so no
 // other device restores them again. Restoring waits for an edit or a send to finish.
@@ -2795,7 +2808,7 @@ function key(event: KeyboardEvent) {
                   :aria-label="`Return to ${fallbackNotice.first}`"
                   @click="returnToFirstModel"
                 >
-                  Return<span class="hidden tablet:inline">&nbsp;to {{ fallbackNotice.first }}</span>
+                  Return<span class="tablet:hidden">&nbsp;to {{ fallbackNotice.first }}</span>
                 </UiButton>
               </template>
             </UiNotice>

@@ -1506,6 +1506,8 @@ data class ChatDraft(
     /** The next messages are plan turns until the user turns it off or implements a plan. */
     val plan: Boolean = false,
     val speed: String = "",
+    /** The move to a fallback model these choices already know of. */
+    val fallbackAt: Long = 0,
     /** Where an unsent new conversation will start; null for an existing one. */
     val target: ConversationTarget? = null,
     /** The new conversation page that writes this draft; another one still open no longer does. */

@@ -28,11 +28,13 @@ If a run hits a subscription usage limit and its session was saved, the worker r
 
 ## Fallback model
 
-An agent can name a second coding agent and model in its **Model** settings. A turn continues on it when no account can run the first one: their usage limit is reached, none is signed in and active, or none offers the model. The turn moves before it starts, or partway through when its usage runs out. It keeps its conversation, files and access, starts a new native session with the visible history, and moves at most once. A busy account, unknown usage or a passing refusal does not move it.
+An agent can name a second coding agent and model in its **Model** settings. A turn continues on it when no account can run the first one: their usage limit is reached, none is signed in and active, or none offers the model. The turn moves before it starts, or partway through when its usage runs out. It keeps its conversation, files and access, and moves at most once. Another coding agent starts a new native session with the visible history; another model of the same one resumes its session. A busy account, unknown usage, a model list that cannot be read or a passing refusal does not move it. An account whose usage cannot be read counts as signed out after ten minutes, unless its coding agent says so earlier.
 
-The conversation stays on the fallback until someone chooses another model, and `fallback` on the conversation names the first model and the reason (`usage`, `account` or `model`). New conversations start on the first model, and an account to reconnect stays marked in Connections. When the fallback cannot run either, the turn waits for the first model and gives both reasons.
+One account can run both models when each has a usage window of its own. The limit a turn reaches covers every model of the account until usage read afterwards shows that only the first one is spent.
 
-`fallback` is part of the agent settings in HTTP, public MCP and `cairn_installation`. Leave it out to keep the saved one; send `{"provider": null}` to remove it. Two models of the same coding agent must both be named. See [the decision and the turns that still wait](adr/0111-fallback-model-of-an-agent.md).
+The conversation stays on the fallback until someone chooses another model, and `fallback` on the conversation names the first model and the reason (`usage`, `account` or `model`). New conversations start on the first model, and an account to reconnect stays marked in Connections. Messages already queued for the first model follow the conversation; those that name another model keep it. When the fallback cannot run either, the turn waits for the first model, or ends as it would without a fallback, and gives both reasons.
+
+`fallback` is part of the agent settings in HTTP, public MCP and `cairn_installation`. Leave it out to keep the saved one; send `{"provider": null}` to remove it. Empty choices follow the defaults of the fallback's coding agent. Two models of the same coding agent must both be named. See [the decision and the turns that still wait](adr/0111-fallback-model-of-an-agent.md).
 
 ## Credentials
 

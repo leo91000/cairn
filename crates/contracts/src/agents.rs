@@ -106,11 +106,35 @@ impl Default for AccessPolicy {
     }
 }
 
+/// A nullable field that must be sent: leaving it out would read as null.
+fn stated<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::deserialize(deserializer)
+}
+
+/// The derived input schema leaves nullable fields optional.
+fn provider_required(schema: &mut schemars::Schema) {
+    let required = schema
+        .ensure_object()
+        .entry("required")
+        .or_insert_with(|| serde_json::json!([]));
+    if let Some(required) = required.as_array_mut()
+        && !required.iter().any(|field| field == "provider")
+    {
+        required.push("provider".into());
+    }
+}
+
 /// The second choice of an agent: a coding agent with its own model and settings.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(transform = provider_required)]
 pub struct AgentFallback {
     /// Null when the agent has no fallback.
+    #[serde(deserialize_with = "stated")]
     #[schemars(
         with = "Option<String>",
         pattern("^(codex|claude|opencode|antigravity)$")
