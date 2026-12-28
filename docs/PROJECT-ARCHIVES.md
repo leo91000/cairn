@@ -119,6 +119,27 @@ appears. The priority locks are visible across the connector and controller
 processes. Cancellation discards the incomplete download before releasing its
 locks. Heartbeat and lease renewal do not await downloads.
 
+### Interrupted transfers
+
+A start has 280 seconds to prepare on its node. A large archive on a slow link can
+need longer, and starts that need the same archive take turns. When a start that
+negotiated active allowances ends before its transfer does, the node keeps the bytes
+it received as `project-archives/.tmp.partial-<hash>`. The next start that needs this
+archive moves them into its own staging directory, hashes them and asks the manager for
+the rest with an `offset`. The manager repeats this offset in
+`x-cairn-archive-offset`. Without this header, as from an earlier manager, the node
+receives the complete archive again.
+
+Several starts can thus complete a transfer that none of them had time for. A start
+that runs out of time still fails, and is not retried for the user. A background
+download neither keeps nor continues a part.
+
+A part is never read as an archive: only the checksum of the complete ZIP publishes it.
+A part that leads to another checksum is discarded, as is one that a start has no room
+to complete. Parts count as used space, are evicted before any archive, and are removed
+an hour after their last transfer. A node keeps nothing when it cannot get the storage
+locks within two seconds. Earlier runtimes remove parts like any other temporary file.
+
 ## Preparing a pushed revision
 
 A signed `push` accepted from [a watched GitHub repository](PLUGINS.md) asks the
@@ -237,7 +258,8 @@ project is cloned again.
 
 Each manager checkout logs `project_archive_checkout` and each eviction logs
 `project_archive_eviction` under the `cairn_performance` target, with bytes and
-result or reason, but no project path or URL.
+result or reason, but no project path or URL. An interrupted transfer logs
+`project_archive_part` with its bytes, and `kept`, `resumed` or `repeated` as outcome.
 
 ## Starting without a manager checkout
 
@@ -366,7 +388,8 @@ Cache failure or an oversized archive falls back to complete file staging. A dam
 master cache is discarded and rebuilt from the currently authorized remote. Node
 archive staging errors remove partial pins and request a complete file seed;
 authorization failures remain failures. An unavailable archive catalogue never
-invalidates node leases. Invalid or interrupted downloads never become cache hits. Archive distribution checks
+invalidates node leases. Invalid or interrupted downloads never become cache hits.
+Archive distribution checks
 current agent project/node grants, backend, node admission and trusted native
 people; run-scoped downloads also retain the existing attempt/provenance checks.
 

@@ -88,6 +88,8 @@ pub(crate) struct Admission {
     policy: storage::policy::Policy,
     limit: u64,
     initial_target: u64,
+    /// Materialized before this writer started, so the reservation never held it.
+    initial_credit: u64,
     sampled: u64,
     reservation: u64,
     progress: Option<disk::PreparationProgress>,
@@ -188,6 +190,7 @@ impl Admission {
             state.join(crate::microvm::budget::FILE),
         )?);
         admission.negotiated_archive = negotiated;
+        admission.initial_credit = workspace::credit_bytes(target)?;
         Ok(admission)
     }
 
@@ -280,6 +283,7 @@ impl Admission {
             policy: policy.clone(),
             limit,
             initial_target,
+            initial_credit: 0,
             sampled: used,
             reservation: 0,
             progress: None,
@@ -482,7 +486,7 @@ impl Admission {
             let materialized = if self.archive_budget.is_some()
                 && let AllocationTarget::Tree(path) = &self.target
             {
-                workspace::credit_bytes(path)?
+                workspace::credit_bytes(path)?.saturating_sub(self.initial_credit)
             } else {
                 growth
             };

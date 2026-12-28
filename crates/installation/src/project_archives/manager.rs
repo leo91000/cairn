@@ -561,12 +561,22 @@ pub(crate) async fn catalog(s: &Service, node: &str) -> Result<Vec<CatalogueEntr
     Ok(result)
 }
 
-async fn response(file: std::fs::File) -> Result<Response> {
-    let length = file.metadata()?.len();
+/// Serves `file` from `offset`, which the response repeats: a node must not take the
+/// answer of a manager that ignored its request for the rest of the archive.
+async fn response(mut file: std::fs::File, offset: Option<u64>) -> Result<Response> {
+    use std::io::{Seek as _, SeekFrom};
+
+    let mut length = file.metadata()?.len();
+    let mut response = Response::builder();
+    if let Some(offset) = offset.filter(|offset| *offset <= length) {
+        file.seek(SeekFrom::Start(offset))?;
+        length -= offset;
+        response = response.header(ARCHIVE_OFFSET, offset);
+    }
     // Amortize Tokio's blocking file reads without allocating a full buffer for tiny archives.
     let capacity = length.clamp(1, 64 * 1024) as usize;
 
-    Response::builder()
+    response
         .header("content-type", "application/zip")
         .header("content-length", length)
         .body(Body::from_stream(
@@ -591,7 +601,7 @@ pub(crate) async fn serve_cached(
     let file = cached(&s.config.data_dir, &descriptor)
         .await?
         .ok_or_else(|| Error::not_found("Project archive was evicted."))?;
-    response(file).await
+    response(file, None).await
 }
 
 pub(crate) async fn serve_run(
@@ -635,7 +645,7 @@ pub(crate) async fn serve_run(
     if descriptor.hash != body["hash"] {
         return Err(Error::conflict("Project archive identity changed."));
     }
-    response(file).await
+    response(file, body["offset"].as_u64()).await
 }
 
 #[derive(Default)]
@@ -2151,7 +2161,7 @@ mod tests {
             let bytes: Vec<_> = (0..length).map(|i| (i % 251) as u8).collect();
             std::fs::write(archive.path(), &bytes).unwrap();
 
-            let reply = response(archive.reopen().unwrap()).await.unwrap();
+            let reply = response(archive.reopen().unwrap(), None).await.unwrap();
             assert_eq!(reply.headers()["content-type"], "application/zip");
             assert_eq!(reply.headers()["content-length"], length.to_string());
 
@@ -2159,6 +2169,26 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(body, bytes);
+
+            // A node continues from what it has, up to the complete archive.
+            for offset in [0, length / 2, length] {
+                let file = archive.reopen().unwrap();
+                let reply = response(file, Some(offset as u64)).await.unwrap();
+                let rest = length - offset;
+                assert_eq!(reply.headers()[ARCHIVE_OFFSET], offset.to_string());
+                assert_eq!(reply.headers()["content-length"], rest.to_string());
+
+                let body = axum::body::to_bytes(reply.into_body(), length)
+                    .await
+                    .unwrap();
+                assert_eq!(body, bytes[offset..]);
+            }
+
+            // Past the end, it gets everything, without the offset.
+            let file = archive.reopen().unwrap();
+            let reply = response(file, Some(length as u64 + 1)).await.unwrap();
+            assert!(!reply.headers().contains_key(ARCHIVE_OFFSET));
+            assert_eq!(reply.headers()["content-length"], length.to_string());
         }
     }
 
@@ -2170,7 +2200,7 @@ mod tests {
         let mut archive = tempfile::tempfile().unwrap();
         archive.set_len(8 * 1024 * 1024).unwrap();
         // The clone shares the file offset, so we can observe reads after dropping the body.
-        let mut body = response(archive.try_clone().unwrap())
+        let mut body = response(archive.try_clone().unwrap(), None)
             .await
             .unwrap()
             .into_body();
@@ -2188,7 +2218,7 @@ mod tests {
         let write_only = std::fs::File::create(archive.path()).unwrap();
         write_only.set_len(1).unwrap();
 
-        let body = response(write_only).await.unwrap().into_body();
+        let body = response(write_only, None).await.unwrap().into_body();
         assert!(axum::body::to_bytes(body, 1).await.is_err());
     }
 
