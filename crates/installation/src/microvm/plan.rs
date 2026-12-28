@@ -10,13 +10,20 @@ pub const CHAT_INBOX: &str = "/run/cairn-chat";
 /// Volatile runner code supplied by the current controller, outside the saved disk.
 pub const ENTRYPOINT: &str = "/run/cairn-entrypoint/cairn";
 
-/// Controller-compatible lifetime for a retained environment.
+/// Longest remaining lifetime a controller accepts, on its own clock.
 pub(crate) const MAX_ENVIRONMENT_MS: i64 = 13 * 3_600_000;
 
+/// How far a controller's clock may be behind the manager's. A plan can reach
+/// its controller within milliseconds, so a deadline at the exact limit would
+/// be refused by any controller whose clock is slightly late.
+pub(crate) const CONTROLLER_CLOCK_SKEW_MS: i64 = 5 * 60_000;
+
+/// Absolute deadline the manager writes in a plan, on the manager's clock.
 pub(crate) fn execution_deadline(deadline: Option<i64>, now: i64) -> i64 {
+    let longest = MAX_ENVIRONMENT_MS - CONTROLLER_CLOCK_SKEW_MS;
     deadline
         .unwrap_or(i64::MAX)
-        .min(now.saturating_add(MAX_ENVIRONMENT_MS))
+        .min(now.saturating_add(longest))
 }
 
 /// Typed view of the plan document. The document itself is forwarded unchanged

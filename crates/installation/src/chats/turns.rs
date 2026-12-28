@@ -785,12 +785,10 @@ pub(super) fn continue_run(
             .or_else(|| {
                 retired_wake.map(|wake| {
                     wake.deadline.unwrap_or_else(|| {
-                        let maximum = crate::microvm::plan::MAX_ENVIRONMENT_MS;
-                        now().saturating_add(
-                            crate::run_limits::budget_ms(agent)
-                                .unwrap_or(maximum)
-                                .min(maximum),
-                        )
+                        let at = now();
+                        let limit = crate::run_limits::budget_ms(agent)
+                            .map(|budget| at.saturating_add(budget));
+                        crate::microvm::plan::execution_deadline(limit, at)
                     })
                 })
             })

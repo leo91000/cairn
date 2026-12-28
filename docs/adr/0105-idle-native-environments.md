@@ -83,7 +83,8 @@ become idle if a later turn it held brought others.
 
 Delegated tasks and agents with a time limit keep no idle environment. A limit
 applies to one turn while the environment has one fixed deadline. For the same
-reason reuse stops when less than 12 of its 13 hours remain.
+reason reuse stops when less than 12 hours remain, about 55 minutes after the
+environment starts.
 
 An idle environment is not work. Stop and rules do not act on it. Closing it,
 moving the conversation or revoking the node does not fail the completed turn,

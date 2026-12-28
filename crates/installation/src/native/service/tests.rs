@@ -2275,6 +2275,41 @@ async fn recovered_start_has_the_same_durable_workspace_owner_refusal() {
     assert_workspace_owner_refusal(true).await;
 }
 
+/// A resumed conversation reaches the node a fraction of a second after the
+/// manager computed its deadline, sooner than ordinary clock differences.
+#[tokio::test]
+async fn an_unlimited_resume_starts_on_a_node_whose_clock_is_slightly_behind() {
+    let (_fixture, controller) = fixture().await;
+    let (run, id, _) = busy_disk_fixture(&controller).await;
+    tokio::fs::remove_file(controller.file(&id, "log"))
+        .await
+        .unwrap();
+    let manager = crate::config::now();
+    let expires = crate::microvm::plan::execution_deadline(None, manager);
+    stage_native_start(&controller, &run, &id, Some(expires), None).await;
+
+    // The busy workspace stops the start just after its plan is accepted.
+    let _owner = workspace::execution_ownership(&controller.state, &run)
+        .await
+        .unwrap();
+    let node = Arc::new(std::sync::atomic::AtomicI64::new(manager - 570));
+    let error = crate::config::TEST_NOW
+        .scope(
+            node,
+            route(
+                controller.clone(),
+                request(&format!("/runs/{id}"), &Value::Null),
+            ),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.code.as_deref(),
+        Some(crate::nodes::disk_capacity::NATIVE_WORKSPACE_BUSY),
+        "the plan itself must be accepted: {error:?}"
+    );
+}
+
 async fn assert_workspace_owner_refusal(recovered: bool) {
     let (_fixture, controller) = fixture().await;
     let (run, id, _) = busy_disk_fixture(&controller).await;
