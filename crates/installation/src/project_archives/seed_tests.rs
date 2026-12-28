@@ -134,12 +134,20 @@ impl Fixture {
     }
 
     async fn served(&self, prepared: &Prepared, hash: &str) -> Vec<u8> {
+        self.served_from(prepared, hash, None).await
+    }
+
+    async fn served_from(&self, prepared: &Prepared, hash: &str, offset: Option<usize>) -> Vec<u8> {
+        let mut request = json!({ "projectId": self.id(), "hash": hash });
+        if let Some(offset) = offset {
+            request["offset"] = offset.into();
+        }
         let response = super::super::serve_run(
             &self.s,
             &prepared.run,
             prepared.project_root.parent().unwrap(),
             &prepared.value,
-            &json!({ "projectId": self.id(), "hash": hash }),
+            &request,
         )
         .await
         .unwrap();
@@ -321,6 +329,10 @@ async fn a_pin_is_offered_served_and_expanded_after_eviction_without_the_remote(
     let offer = fixture.offered(&prepared).await.unwrap();
     let served = fixture.served(&prepared, &offer[0].hash).await;
     assert_eq!(blake3::hash(&served).to_hex().as_str(), offer[0].hash);
+    // A node that has the beginning gets only the rest.
+    let hash = &offer[0].hash;
+    let rest = fixture.served_from(&prepared, hash, Some(100)).await;
+    assert_eq!(rest, served[100..]);
     prepared.assert_pinned(&fixture);
 
     let (first, second) = tokio::join!(

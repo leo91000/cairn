@@ -1,4 +1,7 @@
 use super::{catalog::Catalog, *};
+
+pub(super) mod partial;
+
 use crate::platform::libc;
 #[cfg(windows)]
 use crate::platform::os::unix::fs::OpenOptionsExt as _;
@@ -158,6 +161,7 @@ async fn download_admitted(
     receive(
         tokio::fs::File::from_std(temporary.reopen()?),
         descriptor,
+        Received::default(),
         response,
         stop,
         &mut |bytes| admit(temporary.path(), bytes),
@@ -165,22 +169,33 @@ async fn download_admitted(
     .await?;
     crate::platform::fs::rename_fresh_async(temporary.path(), &descriptor.path(root)).await?;
     crate::platform::fs::sync_directory_async(&directory).await?;
+    partial::discard(root, &[descriptor])?;
     // Confirm the published archive is readable.
     drop(tokio::fs::File::open(descriptor.path(root)).await?);
     Ok(())
 }
 
+/// The beginning of an archive that `output` already holds.
+#[derive(Default)]
+struct Received {
+    bytes: u64,
+    hash: blake3::Hasher,
+}
+
 async fn receive(
     mut output: tokio::fs::File,
     descriptor: &Archive,
+    before: Received,
     response: reqwest::Response,
     stop: &CancellationToken,
     admit: &mut (impl FnMut(u64) -> Result<()> + Send),
 ) -> Result<()> {
     let received = async {
         let mut stream = response.bytes_stream();
-        let mut bytes = 0u64;
-        let mut hash = blake3::Hasher::new();
+        let Received {
+            mut bytes,
+            mut hash,
+        } = before;
         while let Some(chunk) = await_preparation(stop, async {
             tokio::time::timeout(std::time::Duration::from_secs(30), stream.next())
                 .await
@@ -201,7 +216,10 @@ async fn receive(
                 output.write_all(bytes).await?;
             }
         }
-        if bytes != descriptor.bytes || hash.finalize().to_hex().as_str() != descriptor.hash {
+        if bytes < descriptor.bytes {
+            return Err(Error::unavailable("Project archive download interrupted."));
+        }
+        if hash.finalize().to_hex().as_str() != descriptor.hash {
             return Err(Error::bad("Project archive checksum mismatch."));
         }
         Ok::<_, Error>(())
@@ -315,14 +333,15 @@ pub(crate) async fn stage(
             return Ok(Some(key.to_owned()));
         }
     }
-    let mut pins = stage_files(
+    // Large enough to leave little stack to a caller that holds several starts.
+    let mut pins = Box::pin(stage_files(
         session,
         root,
         descriptors,
         archive_only,
         stop,
         storage_guard,
-    )
+    ))
     .await?;
     for descriptor in descriptors {
         check_preparing(stop)?;
@@ -427,17 +446,68 @@ async fn stage_lock(
 async fn fetch_archive(
     session: &crate::nodes::executor::Session,
     descriptor: &Archive,
+    offset: u64,
     stop: &CancellationToken,
 ) -> Result<reqwest::Response> {
-    let selection = serde_json::json!({
+    let mut selection = serde_json::json!({
         "projectId": descriptor.project_id,
         "hash": descriptor.hash,
     });
+    if offset > 0 {
+        selection["offset"] = offset.into();
+    }
     await_preparation(
         stop,
         crate::nodes::workspace::fetch(session, "archive", &selection),
     )
     .await
+}
+
+/// Complete the staged file of `descriptor`, which already holds `kept` bytes.
+async fn receive_staged(
+    session: &crate::nodes::executor::Session,
+    descriptor: &Archive,
+    file: &Path,
+    kept: u64,
+    stop: &CancellationToken,
+    admission: &mut crate::native::ingress::Admission,
+) -> Result<()> {
+    let hash = partial::hash(file, kept, stop).await?;
+    let response = fetch_archive(session, descriptor, kept, stop).await?;
+    let resumed = response
+        .headers()
+        .get(ARCHIVE_OFFSET)
+        .and_then(|value| value.to_str().ok()?.parse::<u64>().ok());
+    // An earlier manager sends the whole archive again, over what is there.
+    let before = match resumed {
+        Some(offset) if offset == kept => Received { bytes: kept, hash },
+        Some(_) => return Err(Error::bad("Project archive offset changed.")),
+        None => Received::default(),
+    };
+    if kept > 0 {
+        tracing::info!(
+            target: "cairn_performance",
+            operation = "project_archive_part",
+            outcome = if before.bytes > 0 { "resumed" } else { "repeated" },
+            attempt_id = session.attempt,
+            bytes = kept,
+            total_bytes = descriptor.bytes,
+            "Interrupted project archive transfer found"
+        );
+    }
+    // Bytes that are written again already have their blocks.
+    let mut repeated = kept - before.bytes;
+    let output = partial::open(file, before.bytes)?;
+    let received = receive(output, descriptor, before, response, stop, &mut |bytes| {
+        let new = bytes.saturating_sub(repeated);
+        repeated = repeated.saturating_sub(bytes);
+        admission.admit_archive(new)
+    })
+    .await;
+    if received.as_ref().is_err_and(partial::is_damage) {
+        partial::empty(file)?;
+    }
+    received
 }
 
 async fn stage_files(
@@ -515,9 +585,15 @@ async fn stage_files(
     } else {
         Some(crate::native::disk::begin_independent_storage_write(&state).await?)
     };
+    // These bytes are used already, and the reservation will cover them.
+    let kept = partial::total(&data, &downloads)?;
+    let sample_with_parts = async |needed| {
+        let sample = await_preparation(stop, sample_for(needed)).await?;
+        Ok::<_, Error>(sample.beside(kept))
+    };
     let mut retried = false;
     let (staging, per_zip, peak, sample) = loop {
-        let sample = await_preparation(stop, sample_for(0)).await?;
+        let sample = sample_with_parts(0).await?;
         let staging = if downloads.is_empty() {
             None
         } else {
@@ -535,7 +611,9 @@ async fn stage_files(
             0
         };
         let peak = add_bytes(required, (downloads.len() as u64).saturating_mul(per_zip))?;
-        let minimum = if archive_only && active {
+        // Parts are lost on the serialized path. Make room for the reservation first.
+        let continues = kept > 0 && !retried;
+        let minimum = if archive_only && active || continues {
             peak
         } else {
             required
@@ -552,12 +630,16 @@ async fn stage_files(
         if crate::native::enabled() {
             stop_prefetch(&state).await?;
         }
-        let missing = await_preparation(stop, sample_for(minimum))
-            .await?
-            .lacks(minimum);
-        if missing > 0 {
+        let sample = sample_with_parts(minimum).await?;
+        for needed in [minimum, required] {
+            let missing = sample.lacks(needed);
+            if missing == 0 {
+                break;
+            }
             let inventory = Inventory::for_start(&data, &downloads).await?;
-            inventory.reclaim_covering(missing, 0).await?;
+            if inventory.reclaim_covering(missing, 0).await? > 0 {
+                break;
+            }
         }
         retried = true;
     };
@@ -565,11 +647,12 @@ async fn stage_files(
     let Some(staging) = staging else {
         return Ok(pins);
     };
-    let admission =
-        crate::native::ingress::Admission::archive_staging(&data, &state, staging.path(), active)?;
     let directory_credit =
         archive_directory_credit(crate::platform::fs::blocks(&staging.path().metadata()?));
-    let unwritten = peak - directory_credit;
+    let written = add_bytes(directory_credit, kept)?;
+    let admission =
+        crate::native::ingress::Admission::archive_staging(&data, &state, staging.path(), active)?;
+    let unwritten = peak - written;
     let reserved = if peak <= sample.available_bytes && admission.reserve_staging(unwritten)? {
         // Only ordinary placements have an existing manager-side promise
         // for encoded objects. A private tree keeps partials out of cache
@@ -581,7 +664,7 @@ async fn stage_files(
             &data,
             staging.path(),
             (!archive_only && active).then_some(session.attempt.as_str()),
-            directory_credit,
+            written,
         )
         .await?;
         let admission = admission.with_new_reservation(&reservation)?;
@@ -597,62 +680,76 @@ async fn stage_files(
 
     if let Some((mut reservation, mut admission)) = reserved {
         let staging = staging.keep();
-
-        // Peer admission scans the receipt before the whole data tree,
-        // deduplicating by inode. Keep every filename stable between scans,
-        // even while another ZIP in this batch is still downloading.
-        let mut first_credit = directory_credit;
-        for descriptor in &downloads {
-            check_preparing(stop)?;
-            admission.admit_archive(per_zip - std::mem::take(&mut first_credit))?;
-            tokio::fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .mode(0o600)
-                .open(staging.join(&descriptor.hash))
-                .await?;
-        }
-
-        drop(archive_guard);
-        drop(storage_guard);
-
-        let mut completed = directory_credit;
-        for descriptor in &downloads {
-            let response = fetch_archive(session, descriptor, stop).await?;
-            let file = tokio::fs::OpenOptions::new()
-                .write(true)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(staging.join(&descriptor.hash))
-                .await?;
-            receive(file, descriptor, response, stop, &mut |bytes| {
-                admission.admit_archive(bytes)
-            })
-            .await?;
-            completed += descriptor.bytes;
-            reservation.credit_completed(completed)?;
-        }
-
-        let _storage = stage_lock(session, stop).await?;
-        let _cache = await_preparation(stop, async { Ok(lock().lock().await) }).await?;
-        check_preparing(stop)?;
-        // The controller can lower its budget while storage is unlocked.
-        // Recheck actual usage, physical space and any legacy expansion.
-        let expansion = archive_staging_bytes(descriptors, &[], active)?;
-        admission.check_archive_commit(&staging, expansion)?;
-        reservation.publishing_links()?;
-        for descriptor in downloads {
-            check_preparing(stop)?;
-            Purpose::Start
-                .admit(&data, descriptor, sample.usable())
-                .await?;
-            check_preparing(stop)?;
-            // Never overwrite another publisher. The source stays in the
-            // receipt until all pins and the cache barrier have settled.
-            std::fs::hard_link(staging.join(&descriptor.hash), descriptor.path(&data))?;
-            for archive in &by_hash[&descriptor.hash] {
-                pins.link(&data, archive)?;
+        let published = async {
+            // The receipt is durable: a crash from here on removes these files.
+            let parts = reservation.moving_into_staging(|| {
+                let claim = |archive: &&Archive| partial::claim(&data, archive, &staging);
+                downloads.iter().map(claim).collect::<Result<Vec<_>>>()
+            })?;
+            if kept > 0 {
+                admission.adopt_staged(&staging)?;
             }
+
+            // Peer admission scans the receipt before the whole data tree,
+            // deduplicating by inode. Keep every filename stable between scans,
+            // even while another ZIP in this batch is still downloading.
+            let mut first_credit = directory_credit;
+            for (descriptor, part) in downloads.iter().zip(&parts) {
+                check_preparing(stop)?;
+                admission.admit_archive(per_zip - std::mem::take(&mut first_credit))?;
+                if *part > 0 {
+                    continue;
+                }
+                tokio::fs::OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .mode(0o600)
+                    .open(staging.join(&descriptor.hash))
+                    .await?;
+            }
+
+            drop(archive_guard);
+            drop(storage_guard);
+
+            let mut completed = written;
+            for (descriptor, part) in downloads.iter().zip(parts) {
+                let file = staging.join(&descriptor.hash);
+                receive_staged(session, descriptor, &file, part, stop, &mut admission).await?;
+                completed += descriptor.bytes - part;
+                reservation.credit_completed(completed)?;
+            }
+
+            let storage = stage_lock(session, stop).await?;
+            let cache = await_preparation(stop, async { Ok(lock().lock().await) }).await?;
+            check_preparing(stop)?;
+            // The controller can lower its budget while storage is unlocked.
+            // Recheck actual usage, physical space and any legacy expansion.
+            let expansion = archive_staging_bytes(descriptors, &[], active)?;
+            admission.check_archive_commit(&staging, expansion)?;
+            reservation.publishing_links()?;
+            for descriptor in &downloads {
+                check_preparing(stop)?;
+                Purpose::Start
+                    .admit(&data, descriptor, sample.usable())
+                    .await?;
+                check_preparing(stop)?;
+                // Never overwrite another publisher. The source stays in the
+                // receipt until all pins and the cache barrier have settled.
+                std::fs::hard_link(staging.join(&descriptor.hash), descriptor.path(&data))?;
+                for archive in &by_hash[&descriptor.hash] {
+                    pins.link(&data, archive)?;
+                }
+            }
+            Ok::<_, Error>((storage, cache))
         }
+        .await;
+        let (_storage, _cache) = match published {
+            Ok(guards) => guards,
+            Err(error) => {
+                partial::keep(session, &data, &downloads, &staging, &mut reservation).await;
+                return Err(error);
+            }
+        };
         crate::platform::fs::sync_directory_async(data.join("project-archives")).await?;
         drop(reservation);
     } else {
@@ -662,8 +759,9 @@ async fn stage_files(
         if archive_only && active {
             return Err(crate::native::ingress::capacity_refusal());
         }
+        partial::discard(&data, &downloads)?;
         for descriptor in downloads {
-            let response = fetch_archive(session, descriptor, stop).await?;
+            let response = fetch_archive(session, descriptor, 0, stop).await?;
             download(
                 &data,
                 descriptor,
@@ -682,9 +780,21 @@ async fn stage_files(
     Ok(pins)
 }
 
-/// Drop a stage that cannot complete. After a lack of space, `seed` is the size of
-/// the complete seed that replaces it: archives make room for it if they can.
-pub(crate) async fn abandon_stage(root: &Path, seed: Option<u64>, attempt: &str) -> Result<()> {
+/// The complete seed that replaces a stage.
+pub(crate) struct Seed<'a> {
+    pub bytes: u64,
+    /// What the stage was for. It can have left parts of them.
+    pub archives: &'a [Archive],
+    /// The stage lacked space, so other archives make room for the seed too.
+    pub evicts: bool,
+}
+
+/// Drop a stage that cannot complete. Archives make room for `seed` if they can.
+pub(crate) async fn abandon_stage(
+    root: &Path,
+    seed: Option<Seed<'_>>,
+    attempt: &str,
+) -> Result<()> {
     crate::native::bases::release_pin(root, attempt).await?;
     let _disk = if crate::native::enabled() {
         Some(
@@ -704,13 +814,28 @@ pub(crate) async fn abandon_stage(root: &Path, seed: Option<u64>, attempt: &str)
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
-    if let Some(bytes) = seed {
-        let sample = sample_for(bytes).await?;
-        let inventory = Inventory::read(&crate::nodes::node_data_dir()).await?;
-        if inventory.evictable_bytes() >= sample.lacks(bytes) {
-            // Files take whole blocks, which can double a tree of small ones.
-            let ample = sample.lacks(bytes.saturating_mul(2));
-            inventory.reclaim(ample, &[]).await?;
+    let Some(seed) = seed else {
+        return Ok(());
+    };
+    let data = crate::nodes::node_data_dir();
+    let archives = seed.archives.iter().collect::<Vec<_>>();
+    let parts = partial::total(&data, &archives)?;
+    if parts == 0 && !seed.evicts {
+        return Ok(());
+    }
+
+    let mut sample = sample_for(seed.bytes).await?;
+    // Files take whole blocks, which can double a tree of small ones.
+    let ample = seed.bytes.saturating_mul(2);
+    if sample.lacks(ample) > 0 {
+        // This start does not continue its own parts any more.
+        partial::discard(&data, &archives)?;
+        sample = sample.beside(parts);
+    }
+    if seed.evicts {
+        let inventory = Inventory::read(&data).await?;
+        if inventory.evictable_bytes() >= sample.lacks(seed.bytes) {
+            inventory.reclaim(sample.lacks(ample), &[]).await?;
         }
     }
     Ok(())
@@ -718,7 +843,7 @@ pub(crate) async fn abandon_stage(root: &Path, seed: Option<u64>, attempt: &str)
 
 /// How long a node keeps an archive after a newer one of its project was offered,
 /// and after its last use. Runs prepared just before a push still ask for it.
-const SUPERSEDED_GRACE: Duration = Duration::from_secs(60 * 60);
+pub(super) const SUPERSEDED_GRACE: Duration = Duration::from_secs(60 * 60);
 
 /// Follow the manager's catalogue: learn which projects are in use, drop
 /// obsolete archives, then preload missing ones.
@@ -1085,9 +1210,15 @@ impl Prefetch<'_> {
                 if !response.status().is_success() {
                     return Err(Error::unavailable("Project archive download rejected."));
                 }
-                receive(file, descriptor, response, &transfer, &mut |bytes| {
-                    admission.admit_archive(bytes)
-                })
+                let before = Received::default();
+                receive(
+                    file,
+                    descriptor,
+                    before,
+                    response,
+                    &transfer,
+                    &mut |bytes| admission.admit_archive(bytes),
+                )
                 .await
             };
             tokio::pin!(fetch);
@@ -1141,6 +1272,7 @@ impl Prefetch<'_> {
         }
         std::fs::hard_link(&target, &published)?;
         crate::platform::fs::sync_directory_async(self.root.join("project-archives")).await?;
+        partial::discard(self.root, &[descriptor])?;
         Ok(true)
     }
 }

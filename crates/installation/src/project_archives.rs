@@ -18,7 +18,7 @@ pub(crate) use manager::{
 };
 #[cfg(test)]
 pub(crate) use node::foreground_waiter;
-pub(crate) use node::{abandon_stage, prefetch, stage, stop_prefetch};
+pub(crate) use node::{Seed, abandon_stage, prefetch, stage, stop_prefetch};
 pub(crate) use requests::Requests;
 pub(crate) use seed::{is_pin, is_pinned_path, materialize, materialize_all, pinned_payload};
 
@@ -36,6 +36,8 @@ use std::{
 /// all cached archives is `retention::Budget`.
 pub(crate) const MAX_ARCHIVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const LOGICAL_BYTES: u64 = 32 * 1024 * 1024 * 1024;
+/// Where a response starts in the archive, when a node asked to continue a transfer.
+const ARCHIVE_OFFSET: &str = "x-cairn-archive-offset";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -254,14 +256,18 @@ pub(crate) async fn extract_cached_checked(
 }
 
 /// Called only with cache mutation serialized and before creating a new temp
-/// file. Killed downloads/builds must not leave immortal budget charges.
+/// file. Killed downloads/builds must not leave immortal budget charges. Parts of
+/// interrupted transfers stay, as entries that the cache can evict.
 async fn clean_interrupted_downloads(root: &Path) -> Result<u64> {
     let directory = root.join("project-archives");
     crate::skills::private_dir(&directory).await?;
     let mut entries = tokio::fs::read_dir(directory).await?;
     let mut freed = 0u64;
     while let Some(entry) = entries.next_entry().await? {
-        if entry.file_name().to_string_lossy().starts_with(".tmp")
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(".tmp")
+            && node::partial::hash_of(&name).is_none()
             && entry.file_type().await?.is_file()
         {
             let bytes = entry.metadata().await?.len();

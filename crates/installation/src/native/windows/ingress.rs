@@ -92,6 +92,11 @@ impl Admission {
     }
 
     #[expect(clippy::unnecessary_wraps, reason = "Linux can fail here")]
+    pub(crate) fn adopt_staged(&mut self, _target: &Path) -> Result<()> {
+        Ok(())
+    }
+
+    #[expect(clippy::unnecessary_wraps, reason = "Linux can fail here")]
     pub(crate) fn retarget_staging(&mut self, _target: &Path) -> Result<()> {
         Ok(())
     }

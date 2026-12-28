@@ -88,6 +88,8 @@ pub(crate) struct Admission {
     policy: storage::policy::Policy,
     limit: u64,
     initial_target: u64,
+    /// Adopted from an earlier writer, so the reservation never held it.
+    initial_credit: u64,
     sampled: u64,
     reservation: u64,
     progress: Option<disk::PreparationProgress>,
@@ -280,6 +282,7 @@ impl Admission {
             policy: policy.clone(),
             limit,
             initial_target,
+            initial_credit: 0,
             sampled: used,
             reservation: 0,
             progress: None,
@@ -373,6 +376,14 @@ impl Admission {
         current.progress = self.progress;
         current.observation.peer_reservations = current.peer_reservations()?;
         Ok(current)
+    }
+
+    /// The writer continues files that were moved into `target` since the sample.
+    /// Their blocks were in use before, and the receipt already credits them.
+    pub(crate) fn adopt_staged(&mut self, target: &Path) -> Result<()> {
+        self.initial_target = allocated(target)?;
+        self.initial_credit = workspace::credit_bytes(target)?;
+        Ok(())
     }
 
     pub(crate) fn retarget_staging(&mut self, target: &Path) -> Result<()> {
@@ -482,7 +493,7 @@ impl Admission {
             let materialized = if self.archive_budget.is_some()
                 && let AllocationTarget::Tree(path) = &self.target
             {
-                workspace::credit_bytes(path)?
+                workspace::credit_bytes(path)?.saturating_sub(self.initial_credit)
             } else {
                 growth
             };

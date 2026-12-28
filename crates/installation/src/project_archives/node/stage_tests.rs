@@ -7,13 +7,14 @@ use crate::{
 use axum::{
     Router,
     body::{Body, Bytes},
+    response::IntoResponse as _,
     routing::{get, post},
 };
 use std::{
     fs,
     sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -35,6 +36,16 @@ fn new_revisions_are_prefetched_beside_an_active_conversation() {
 #[test]
 fn preloads_do_not_replace_current_archives() {
     run_child("current_archives_child", &staging_tempdir(), CHILD_WATCHDOG);
+}
+
+#[test]
+fn starts_on_a_slow_link_share_the_progress_of_one_transfer() {
+    run_child("slow_link_child", &staging_tempdir(), CHILD_WATCHDOG);
+}
+
+#[test]
+fn a_kept_part_is_verified_and_survives_other_failures() {
+    run_child("kept_part_child", &staging_tempdir(), CHILD_WATCHDOG);
 }
 
 /// Where a child keeps its node: a tmpfs when there is one, so that its
@@ -483,9 +494,27 @@ async fn cold_archive_child() -> Result<()> {
     available.store(100, Ordering::Relaxed);
     abandon_stage(&first, None, &session.attempt).await?;
     assert!(cached.exists());
-    abandon_stage(&first, Some(106), &session.attempt).await?;
+    let seed = |bytes, evicts| {
+        Some(Seed {
+            bytes,
+            archives: std::slice::from_ref(&descriptor),
+            evicts,
+        })
+    };
+    abandon_stage(&first, seed(106, true), &session.attempt).await?;
     assert!(cached.exists());
-    abandon_stage(&first, Some(105), &session.attempt).await?;
+
+    // Its own part goes first, and also when the stage failed for another reason.
+    let directory = data.join("project-archives");
+    let part = directory.join(format!(".tmp.partial-{}", descriptor.hash));
+    fs::write(&part, b"part")?;
+    abandon_stage(&first, seed(50, false), &session.attempt).await?;
+    assert!(part.exists());
+    abandon_stage(&first, seed(51, false), &session.attempt).await?;
+    assert!(!part.exists());
+    assert!(cached.exists());
+
+    abandon_stage(&first, seed(105, true), &session.attempt).await?;
     assert!(!cached.exists());
     fs::remove_file(filler)?;
 
@@ -596,6 +625,8 @@ async fn cold_archive_child() -> Result<()> {
             assert_eq!(result.unwrap_err().status, 507);
             assert!(!extra.path(&data).exists());
             assert!(!descriptor.path(&data).exists());
+            // What was received stays for a start under a larger budget.
+            assert_eq!(remove_parts(&data)?, 2);
             write_budget(&state, 1024)?;
         }
 
@@ -623,6 +654,8 @@ async fn cold_archive_child() -> Result<()> {
             assert_eq!(result.unwrap_err().status, 507);
             assert!(staging_tree(&data).is_none());
             assert!(!descriptor.path(&data).exists());
+            // What was received stays for a start under a larger budget.
+            assert_eq!(remove_parts(&data)?, 2);
             write_budget(&state, 1024)?;
         }
 
@@ -697,6 +730,7 @@ async fn cold_archive_child() -> Result<()> {
                 "Node workspace preparation stopped."
             );
             assert!(!descriptor.path(&data).exists());
+            assert_eq!(remove_parts(&data)?, 2);
         } else {
             first?;
             for run in [root, other] {
@@ -713,6 +747,329 @@ async fn cold_archive_child() -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+/// What a slow link delivers before the deadline of one start.
+const PER_START: usize = 1024 * 1024;
+
+/// A manager behind a link that stalls once it has delivered its limit.
+struct Link {
+    contents: Bytes,
+    /// Where each transfer began.
+    offsets: Mutex<Vec<u64>>,
+    /// An earlier manager ignores the offset and sends the whole archive.
+    resumes: AtomicBool,
+    slow: AtomicBool,
+    /// As a gateway does while its manager restarts.
+    refuses: AtomicBool,
+}
+
+impl Link {
+    fn new(contents: &[u8]) -> Arc<Self> {
+        Arc::new(Self {
+            contents: Bytes::copy_from_slice(contents),
+            offsets: Mutex::default(),
+            resumes: AtomicBool::new(true),
+            slow: AtomicBool::new(true),
+            refuses: AtomicBool::new(false),
+        })
+    }
+
+    fn is_slow(&self) -> bool {
+        self.slow.load(Ordering::Relaxed)
+    }
+
+    fn offsets(&self) -> Vec<u64> {
+        std::mem::take(&mut self.offsets.lock().unwrap())
+    }
+
+    fn respond(&self, selection: &Value) -> axum::response::Response {
+        let offset = selection["offset"]
+            .as_u64()
+            .filter(|_| self.resumes.load(Ordering::Relaxed));
+        let start = offset.unwrap_or(0) as usize;
+        self.offsets.lock().unwrap().push(start as u64);
+        if self.refuses.load(Ordering::Relaxed) {
+            return axum::http::StatusCode::BAD_GATEWAY.into_response();
+        }
+
+        let whole = self.contents.len();
+        let end = if self.is_slow() {
+            whole.min(start + PER_START)
+        } else {
+            whole
+        };
+        let sent = self.contents.slice(start..end);
+        let first = futures_util::stream::once(async { Ok::<_, std::io::Error>(sent) });
+        let mut response = axum::response::Response::new(if end == whole {
+            Body::from_stream(first)
+        } else {
+            Body::from_stream(first.chain(futures_util::stream::pending()))
+        });
+        if let Some(offset) = offset {
+            response
+                .headers_mut()
+                .insert("x-cairn-archive-offset", offset.into());
+        }
+        response
+    }
+
+    fn manager(self: &Arc<Self>) -> Router {
+        let link = self.clone();
+        Router::new().route(
+            "/internal/node-workspace/{attempt}/archive",
+            post(move |axum::Json(selection): axum::Json<Value>| {
+                let response = link.respond(&selection);
+                async move { response }
+            }),
+        )
+    }
+
+    /// The start of a new conversation. On a slow link, its deadline passes once
+    /// the link has delivered all it can.
+    async fn start(&self, session: &Session, data: &Path, archive: &Archive) -> Result<Vec<u8>> {
+        let attempt = Session {
+            attempt: crate::config::id(),
+            ..session.clone()
+        };
+        let root = data.join("runs").join(crate::config::id());
+        let stop = CancellationToken::new();
+        let archives = std::slice::from_ref(archive);
+        let before = self.offsets.lock().unwrap().len();
+        let staged = stage(&attempt, &root, archives, None, false, &stop);
+        let deadline = async {
+            let delivered = || {
+                let start = *self.offsets.lock().unwrap().get(before)?;
+                let staged = staging_tree(data)?.join(&archive.hash);
+                Some(staged.metadata().ok()?.len() == start + PER_START as u64)
+            };
+            while !self.is_slow() || delivered() != Some(true) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            stop.cancel();
+            std::future::pending::<()>().await;
+        };
+        let staged = step("start of a conversation", async {
+            tokio::select! {
+                biased;
+                result = staged => result,
+                () = deadline => unreachable!(),
+            }
+        });
+        staged.await?;
+        Ok(fs::read(pin(&root.join("project-archives"), archive))?)
+    }
+}
+
+/// Parts of interrupted transfers in the cache.
+fn parts(data: &Path) -> Vec<PathBuf> {
+    fs::read_dir(data.join("project-archives"))
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .filter(|entry| entry.file_name().to_string_lossy().contains("partial"))
+        .map(|entry| entry.path())
+        .collect()
+}
+
+/// Leaves the next start nothing to continue. Returns how many parts there were.
+fn remove_parts(data: &Path) -> Result<usize> {
+    let parts = parts(data);
+    for part in &parts {
+        fs::remove_file(part)?;
+    }
+    Ok(parts.len())
+}
+
+/// Two and a half times what a slow link delivers to one start.
+fn large_archive() -> (Vec<u8>, Archive) {
+    let contents = (0..2 * PER_START + PER_START / 2)
+        .map(|index| (index / 7) as u8)
+        .collect::<Vec<_>>();
+    let archive = Archive {
+        hash: blake3::hash(&contents).to_hex().to_string(),
+        bytes: contents.len() as u64,
+        ..partrest_archive()
+    };
+    (contents, archive)
+}
+
+async fn negotiated_node(link: &Arc<Link>) -> Result<(PathBuf, Arc<AtomicU64>, Session)> {
+    let (data, state) = native_node()?;
+    fs::create_dir(data.join("runs"))?;
+    fs::write(
+        state.join("native-active-allowances-only"),
+        crate::nodes::component_runtime(),
+    )?;
+    let available = staging_controller(&state, 512 * disk::MIB)?;
+    let session = Session {
+        client: reqwest::Client::new(),
+        master: serve_manager(link.manager()).await?,
+        token: "fixture".into(),
+        attempt: crate::config::id(),
+    };
+    Ok((data, available, session))
+}
+
+#[tokio::test]
+#[ignore = "isolated native archive stage child"]
+async fn slow_link_child() -> Result<()> {
+    let (contents, archive) = large_archive();
+    let link = Link::new(&contents);
+    let (data, _available, session) = negotiated_node(&link).await?;
+
+    let mut staged = None;
+    for _ in 0..5 {
+        staged = link.start(&session, &data, &archive).await.ok();
+        if staged.is_some() {
+            break;
+        }
+    }
+    let part = PER_START as u64;
+    assert_eq!(link.offsets(), [0, part, 2 * part]);
+    assert!(staged.unwrap() == contents);
+    assert!(parts(&data).is_empty());
+
+    // A start that waits for the transfer of another one continues it as well.
+    fs::remove_file(archive.path(&data))?;
+    let queued = async {
+        while link.offsets.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        link.start(&session, &data, &archive).await
+    };
+    let (first, queued) = tokio::join!(link.start(&session, &data, &archive), queued);
+    assert!(first.is_err() && queued.is_err());
+    assert_eq!(link.offsets(), [0, part]);
+    assert_eq!(fs::metadata(&parts(&data)[0])?.len(), 2 * part);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "isolated native archive stage child"]
+async fn kept_part_child() -> Result<()> {
+    let (contents, archive) = large_archive();
+    let link = Link::new(&contents);
+    let (data, available, session) = negotiated_node(&link).await?;
+    let state = crate::native::state_dir();
+    let part = PER_START as u64;
+    let unit = disk::archive_allocation_unit(&data.join("runs"))?;
+    let peak = archive.bytes + archive_overhead(unit)?;
+    let interrupt = async || {
+        link.slow.store(true, Ordering::Relaxed);
+        let stopped = link.start(&session, &data, &archive).await.unwrap_err();
+        assert_eq!(stopped.message, "Node workspace preparation stopped.");
+        assert_eq!(link.offsets(), [0]);
+        link.slow.store(false, Ordering::Relaxed);
+
+        // Only the part is left, and nothing promises more space for it.
+        let kept = parts(&data);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(fs::metadata(&kept[0]).unwrap().len(), part);
+        assert!(!archive.path(&data).exists());
+        assert!(staging_tree(&data).is_none());
+        let receipts = fs::read_dir(state.join("native-preparations")).unwrap();
+        assert_eq!(receipts.count(), 0);
+        kept[0].clone()
+    };
+    // The next conversation needs another revision of the project first.
+    let forget = || fs::remove_file(archive.path(&data));
+
+    // A manager that does not know offsets sends everything again.
+    interrupt().await;
+    link.resumes.store(false, Ordering::Relaxed);
+    assert!(link.start(&session, &data, &archive).await? == contents);
+    assert_eq!(link.offsets(), [0]);
+    assert!(parts(&data).is_empty());
+    link.resumes.store(true, Ordering::Relaxed);
+    forget()?;
+
+    // A damaged part never becomes a cache entry, and is not used twice.
+    let kept = interrupt().await;
+    let mut damaged = fs::read(&kept)?;
+    damaged[0] ^= 1;
+    fs::write(&kept, damaged)?;
+    let refused = link.start(&session, &data, &archive).await.unwrap_err();
+    assert_eq!(refused.message, "Project archive checksum mismatch.");
+    assert_eq!(link.offsets(), [part]);
+    assert!(parts(&data).is_empty());
+    assert!(!archive.path(&data).exists());
+    assert!(link.start(&session, &data, &archive).await? == contents);
+    assert_eq!(link.offsets(), [0]);
+    forget()?;
+
+    // The part is already paid for: only the rest needs room.
+    interrupt().await;
+    available.store(peak - part, Ordering::Relaxed);
+    assert!(link.start(&session, &data, &archive).await? == contents);
+    assert_eq!(link.offsets(), [part]);
+    available.store(512 * disk::MIB, Ordering::Relaxed);
+    forget()?;
+
+    // Without room for the rest, an unused archive goes, but not the part.
+    let kept = interrupt().await;
+    let unrelated = data.join("project-archives/unrelated.zip");
+    fs::write(&unrelated, b"other")?;
+    available.store(archive.bytes - part - 5, Ordering::Relaxed);
+    let refused = link.start(&session, &data, &archive).await.unwrap_err();
+    assert_eq!(refused.status, 507);
+    assert!(link.offsets().is_empty());
+    assert!(!unrelated.exists());
+    assert_eq!(parts(&data), [kept]);
+    available.store(512 * disk::MIB, Ordering::Relaxed);
+
+    // A manager that cannot answer costs nothing either.
+    link.refuses.store(true, Ordering::Relaxed);
+    let refused = link.start(&session, &data, &archive).await.unwrap_err();
+    assert_eq!(refused.status, 502);
+    link.refuses.store(false, Ordering::Relaxed);
+    assert!(link.start(&session, &data, &archive).await? == contents);
+    assert_eq!(link.offsets(), [part, part]);
+    forget()?;
+
+    // Other work can take its space like that of any unused archive.
+    interrupt().await;
+    assert_eq!(reclaim_archives(&data, 1, &[]).await?, part);
+    assert!(parts(&data).is_empty());
+
+    // A start can end with everything received, while other work keeps the gate.
+    let attempt = Session {
+        attempt: crate::config::id(),
+        ..session.clone()
+    };
+    let root = data.join("runs").join(crate::config::id());
+    let stop = CancellationToken::new();
+    let archives = std::slice::from_ref(&archive);
+    let stopped = stage(&attempt, &root, archives, None, false, &stop);
+    let gate = async {
+        while link.offsets.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let gate = disk::lock(&state).await.unwrap();
+        let received = || {
+            let staged = staging_tree(&data)?.join(&archive.hash);
+            Some(staged.metadata().ok()?.len())
+        };
+        while received() != Some(archive.bytes) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        stop.cancel();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(parts(&data).is_empty());
+        drop(gate);
+    };
+    link.slow.store(false, Ordering::Relaxed);
+    let (stopped, ()) = step("interruption beside a held gate", async {
+        tokio::join!(stopped, gate)
+    })
+    .await;
+    assert_eq!(stopped.unwrap_err().status, 503);
+    assert_eq!(fs::metadata(&parts(&data)[0])?.len(), archive.bytes);
+    assert!(link.start(&session, &data, &archive).await? == contents);
+    assert_eq!(link.offsets(), [0, archive.bytes]);
+    assert!(parts(&data).is_empty());
+    let receipts = fs::read_dir(state.join("native-preparations"))?;
+    assert_eq!(receipts.count(), 0);
     Ok(())
 }
 

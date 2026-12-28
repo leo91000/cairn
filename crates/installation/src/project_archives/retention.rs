@@ -4,7 +4,11 @@
 //! and never evicts a current archive; only a start does, least recently used
 //! first. An archive that a run still links occupies its blocks whatever the
 //! cache does, so it is neither charged to a start nor evicted.
-use super::{Archive, MAX_ARCHIVE_BYTES, catalog::Catalog};
+use super::{
+    Archive, MAX_ARCHIVE_BYTES,
+    catalog::Catalog,
+    node::{SUPERSEDED_GRACE, partial},
+};
 use crate::error::{Error, Result};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -165,6 +169,8 @@ struct Entry {
     replaced: Option<Duration>,
     /// Linked by a run, or by a download that is being published.
     pinned: bool,
+    /// Only the beginning of an archive, from an interrupted transfer.
+    partial: bool,
     /// Keys of the projects whose index names it, on the manager.
     projects: Vec<String>,
 }
@@ -219,6 +225,12 @@ impl Inventory {
     /// other revisions before any other project loses its archive.
     pub(super) async fn for_start(root: &Path, wanted: &[&Archive]) -> Result<Self> {
         let mut inventory = Self::read(root).await?;
+        // The start continues these parts, and counts them as its own space.
+        let continued = |entry: &Entry| {
+            entry.partial && wanted.iter().any(|archive| archive.hash == entry.hash)
+        };
+        inventory.entries.retain(|entry| !continued(entry));
+
         if let Some(catalog) = Catalog::load(&root.join("project-archives")) {
             let replaced = catalog.giving_way_to(wanted);
             for entry in &mut inventory.entries {
@@ -239,7 +251,8 @@ impl Inventory {
     }
 
     fn holds_previous(&self, catalog: &Catalog, wanted: &[&Archive]) -> bool {
-        let mut hashes = self.entries.iter().map(|entry| &entry.hash);
+        let complete = self.entries.iter().filter(|entry| !entry.partial);
+        let mut hashes = complete.map(|entry| &entry.hash);
         hashes.any(|hash| wanted.iter().any(|next| catalog.precedes(hash, next)))
     }
 
@@ -250,7 +263,7 @@ impl Inventory {
     /// Time since the last use of each archive.
     pub(super) fn idle(&self) -> HashMap<String, Duration> {
         let now = SystemTime::now();
-        let entries = self.entries.iter();
+        let entries = self.entries.iter().filter(|entry| !entry.partial);
         entries
             .map(|entry| (entry.hash.clone(), idle(entry, now).unwrap_or_default()))
             .collect()
@@ -532,12 +545,17 @@ async fn remove(entries: Vec<&Entry>, reason: &str) -> Result<u64> {
 
 fn read(directory: &Path, manager: bool) -> Result<Inventory> {
     let mut entries = Vec::new();
+    let mut partials = Vec::new();
     let mut indexed = HashMap::<String, (Option<SystemTime>, Vec<String>)>::new();
     let mut held = HashMap::<String, Vec<String>>::new();
     let mut complete = true;
     for item in std::fs::read_dir(directory)? {
         let item = item?;
         let path = item.path();
+        if let Some(hash) = item.file_name().to_str().and_then(partial::hash_of) {
+            partials.extend(partial_entry(hash, &path)?);
+            continue;
+        }
         let extension = path.extension().and_then(|value| value.to_str());
         let Some(stem) = path.file_stem().and_then(|value| value.to_str()) else {
             continue;
@@ -582,6 +600,7 @@ fn read(directory: &Path, manager: bool) -> Result<Inventory> {
                 held: false,
                 replaced: None,
                 pinned: crate::platform::fs::links(&path, &metadata)? > 1,
+                partial: false,
                 projects: Vec::new(),
                 path,
             });
@@ -613,11 +632,41 @@ fn read(directory: &Path, manager: bool) -> Result<Inventory> {
             entry.replaced = catalog.replaced_for(&entry.hash);
         }
     }
+    entries.extend(partials);
     Ok(Inventory {
         entries,
         replacement: false,
         keep_free: free_space_target(directory),
     })
+}
+
+/// Someone waits for the archive of a recent part, so it has the place of one that was
+/// just used. It then leaves like one that was replaced when its transfer stopped: no
+/// start came back for it.
+fn partial_entry(hash: &str, path: &Path) -> Result<Option<Entry>> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    if !metadata.is_file() {
+        return Ok(None);
+    }
+    let used = metadata.modified()?;
+    let age = SystemTime::now().duration_since(used).ok();
+    Ok(Some(Entry {
+        path: path.to_owned(),
+        hash: hash.to_owned(),
+        bytes: metadata.len(),
+        used,
+        superseded: age.is_some_and(|age| age >= SUPERSEDED_GRACE),
+        held: false,
+        replaced: age,
+        // The transfer that keeps it still links it from its private directory.
+        pinned: crate::platform::fs::links(path, &metadata)? > 1,
+        partial: true,
+        projects: Vec::new(),
+    }))
 }
 
 pub(super) fn free_space_target(directory: &Path) -> u64 {

@@ -706,9 +706,13 @@ async fn fallback_seed(
         return Err(error);
     }
     // Without a seed to follow, giving up more archives would help nothing.
-    let seed = (error.status == 507 && !requires_archives).then(|| {
+    let seed = (!requires_archives).then(|| {
         let sizes = archives.iter().map(|archive| archive.logical_bytes);
-        sizes.fold(0, u64::saturating_add)
+        crate::project_archives::Seed {
+            bytes: sizes.fold(0, u64::saturating_add),
+            archives,
+            evicts: error.status == 507,
+        }
     });
     crate::project_archives::abandon_stage(root, seed, &session.attempt).await?;
     if requires_archives {

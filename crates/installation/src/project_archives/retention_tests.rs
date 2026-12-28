@@ -657,6 +657,54 @@ async fn reclaiming_a_large_archive_leaves_the_small_ones_it_makes_unnecessary()
     assert_eq!(cache.names(), ["recent", "small"]);
 }
 
+#[tokio::test]
+async fn a_part_keeps_the_place_of_a_used_archive_until_nothing_continues_it() {
+    let cache = Cache::new();
+    let part = |bytes, age| {
+        let complete = cache.add("part", bytes, age);
+        let path = complete.with_file_name(".tmp.partial-part");
+        std::fs::rename(complete, &path).unwrap();
+        path
+    };
+
+    // On a node short of space, a trim takes an idle archive before the part. A
+    // preload of another project takes neither.
+    cache.add("old", 3 * GIB / 2, hours(30));
+    let path = part(GIB, Duration::ZERO);
+    let inventory = cache.inventory().await;
+    let short = Usable::of_node(0);
+    let preload = inventory.admit_background(GIB, Budget::floor()).await;
+    assert_eq!(preload.unwrap_err().status, 413);
+    assert_eq!(inventory.trim(short).await.unwrap(), 3 * GIB / 2);
+    assert!(path.exists());
+    assert_eq!(cache.inventory().await.trim(short).await.unwrap(), 0);
+
+    // It is not a cached archive, but its space can serve other work.
+    let inventory = cache.inventory().await;
+    assert!(!inventory.idle().contains_key("part"));
+    assert_eq!(inventory.remove_replaced(hours(1)).await.unwrap(), 0);
+    let reclaimed = crate::project_archives::reclaim_archives(cache.data(), 1, &[]).await;
+    assert_eq!(reclaimed.unwrap(), GIB);
+    assert!(!path.exists());
+
+    // Nothing came back for it within the hour.
+    cache.add("old", GIB, hours(5));
+    part(MIB, hours(2));
+    let inventory = cache.inventory().await;
+    assert_eq!(superseded(&inventory), 1);
+    assert!(inventory.holds_replaced(hours(1)));
+    assert_eq!(inventory.remove_replaced(hours(1)).await.unwrap(), MIB);
+    assert!(!path.exists());
+    assert_eq!(cache.names(), ["old"]);
+
+    // A transfer that is still keeping it holds its blocks.
+    part(MIB, hours(2));
+    std::fs::hard_link(&path, cache.data().join("staged")).unwrap();
+    let inventory = cache.inventory().await;
+    assert_eq!(inventory.remove_replaced(hours(1)).await.unwrap(), 0);
+    assert!(path.exists());
+}
+
 fn offer(project: &str, hash: &str) -> CatalogueEntry {
     CatalogueEntry {
         archive: Archive {

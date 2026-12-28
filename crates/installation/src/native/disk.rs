@@ -793,6 +793,15 @@ impl Preparation {
         Ok(())
     }
 
+    /// Run `renames`, which move files that a usage scan counts into the staging
+    /// tree. A scan sees them all before or all after, never neither.
+    pub(crate) fn moving_into_staging<T>(&self, renames: impl FnOnce() -> Result<T>) -> Result<T> {
+        let receipts = self.path.parent().expect("preparation directory");
+        let inventory = ReceiptInventory(std::fs::File::open(receipts)?);
+        inventory.0.lock()?;
+        renames()
+    }
+
     /// Credit a cumulative, durably published portion of a multi-file copy.
     pub(crate) fn credit_completed(&self, bytes: u64) -> Result<()> {
         PreparationProgress {
@@ -1302,6 +1311,38 @@ mod tests {
         thread.join().unwrap();
         assert!(blocked && present);
         assert_eq!(usage_except(&data, &state, &peer.path)?, 3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_scan_never_misses_a_file_that_moves_into_staging() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let data = root.path().join("data");
+        let state = root.path().join("state");
+        let stage = data.join("runs/.cairn-seed-archive");
+        std::fs::create_dir_all(&stage)?;
+        std::fs::create_dir(&state)?;
+        std::fs::write(data.join("part"), b"zip")?;
+        let claim =
+            Preparation::reserve_staging(&state, &crate::config::id(), MIB, &data, &stage, None)
+                .await?;
+
+        let scan = ReceiptInventory::read(&state)?.unwrap();
+        let (from, to) = (data.join("part"), stage.join("object"));
+        let (done, moved) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let renamed = claim.moving_into_staging(|| Ok(std::fs::rename(from, to)?));
+            done.send(()).unwrap();
+            // The staging tree goes with its receipt.
+            (renamed, claim)
+        });
+        let blocked = moved.recv_timeout(Duration::from_millis(100)).is_err();
+        let present = data.join("part").exists();
+        drop(scan);
+        let (renamed, _claim) = thread.join().unwrap();
+        renamed?;
+        assert!(blocked && present);
+        assert!(stage.join("object").exists());
         Ok(())
     }
 
