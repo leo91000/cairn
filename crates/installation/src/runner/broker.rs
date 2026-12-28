@@ -1237,6 +1237,25 @@ mod tests {
         assert!(!valid(&plan(&json!(clock + MAX_ATTEMPT_MS + 60_000))));
     }
 
+    #[tokio::test]
+    async fn manager_environment_deadlines_tolerate_a_controller_clock_behind() {
+        use crate::microvm::plan::{CONTROLLER_CLOCK_SKEW_MS, execution_deadline};
+        let manager = now();
+        let accepted = async |behind: i64| {
+            let controller = Arc::new(std::sync::atomic::AtomicI64::new(manager - behind));
+            let plan = plan(&json!(execution_deadline(None, manager)));
+            crate::config::TEST_NOW
+                .scope(controller, async { valid(&plan) })
+                .await
+        };
+
+        for behind in [-60_000, 0, 1, 570, 60_000, CONTROLLER_CLOCK_SKEW_MS] {
+            assert!(accepted(behind).await, "controller {behind} ms behind");
+        }
+        // The tolerance stays bounded: a wrong clock is still refused.
+        assert!(!accepted(CONTROLLER_CLOCK_SKEW_MS + 1).await);
+    }
+
     #[test]
     fn an_unavailable_guest_is_reported_as_a_recoverable_interruption() {
         let disconnected =

@@ -227,7 +227,7 @@ async fn fixture(provider: Provider, window: Duration) -> Fixture {
     saved.held_environment = Some(HeldEnvironment {
         attempt: attempt.clone(),
         generation: "generation".into(),
-        expires_at: now() + crate::microvm::plan::MAX_ENVIRONMENT_MS,
+        expires_at: crate::microvm::plan::execution_deadline(None, now()),
     });
     let (chat, node_id, attempt_id) = (id.clone(), node.clone(), attempt.clone());
     let stored = saved.clone();
@@ -2124,7 +2124,7 @@ async fn consecutive_messages_of_one_person_keep_the_same_identity() {
                 saved.held_environment = Some(HeldEnvironment {
                     attempt: "attempt".into(),
                     generation: "generation".into(),
-                    expires_at: now() + crate::microvm::plan::MAX_ENVIRONMENT_MS,
+                    expires_at: crate::microvm::plan::execution_deadline(None, now()),
                 });
                 saved.store_in(db, &current)?;
                 if idle {

@@ -60,9 +60,11 @@ legacy journal conversion remains subject to that decision. Database version 36 
 conditions while preserving prior wakeups and observations; rollback requires
 a reader that understands that database version.
 
-The environment deadline is fixed at admission, capped at 13 hours (the existing controller deadline limit), and survives
-agent continuations without renewal. The environment keeps its physical node
-slot while releasing its provider account. A scheduler-queued continuation wins
+The environment deadline is fixed at admission and survives agent continuations
+without renewal. A controller refuses a deadline more than 13 hours ahead of its
+own clock. The manager caps deadlines at 12 hours 55 minutes, so a node whose
+clock is up to 5 minutes behind still accepts them. The environment keeps its
+physical node slot while releasing its provider account. A scheduler-queued continuation wins
 atomically over idle closure; cancellation and restart fence the original
 attempt and never send a job to its replacement. A missing start acknowledgement
 is reconciled by its original request identity rather than by issuing a command.
