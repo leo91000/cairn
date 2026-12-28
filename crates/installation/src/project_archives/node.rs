@@ -492,11 +492,19 @@ async fn receive_staged(
             "Interrupted project archive transfer found"
         );
     }
+    // Bytes that are written again already have their blocks.
+    let mut repeated = kept - before.bytes;
     let output = partial::open(file, before.bytes)?;
-    receive(output, descriptor, before, response, stop, &mut |bytes| {
-        admission.admit_archive(bytes)
+    let received = receive(output, descriptor, before, response, stop, &mut |bytes| {
+        let new = bytes.saturating_sub(repeated);
+        repeated = repeated.saturating_sub(bytes);
+        admission.admit_archive(new)
     })
-    .await
+    .await;
+    if received.as_ref().is_err_and(partial::is_damage) {
+        partial::empty(file)?;
+    }
+    received
 }
 
 async fn stage_files(
@@ -574,12 +582,15 @@ async fn stage_files(
     } else {
         Some(crate::native::disk::begin_independent_storage_write(&state).await?)
     };
+    // These bytes are used already, and the reservation will cover them.
+    let kept = partial::total(&data, &downloads)?;
+    let sample_with_parts = async |needed| {
+        let sample = await_preparation(stop, sample_for(needed)).await?;
+        Ok::<_, Error>(sample.beside(kept))
+    };
     let mut retried = false;
     let (staging, per_zip, peak, sample) = loop {
-        let mut sample = await_preparation(stop, sample_for(0)).await?;
-        // These bytes are used already, and the reservation will cover them.
-        let kept = partial::total(&data, &downloads)?;
-        sample.available_bytes = sample.available_bytes.saturating_add(kept);
+        let sample = sample_with_parts(0).await?;
         let staging = if downloads.is_empty() {
             None
         } else {
@@ -611,13 +622,10 @@ async fn stage_files(
         // A logical eviction need not release the same physical capacity.
         // Measure both times before the private directory takes any blocks.
         drop(staging);
-        partial::discard(&data, &downloads)?;
         if crate::native::enabled() {
             stop_prefetch(&state).await?;
         }
-        let missing = await_preparation(stop, sample_for(minimum))
-            .await?
-            .lacks(minimum);
+        let missing = sample_with_parts(minimum).await?.lacks(minimum);
         if missing > 0 {
             let inventory = Inventory::for_start(&data, &downloads).await?;
             inventory.reclaim_covering(missing, 0).await?;
@@ -630,11 +638,7 @@ async fn stage_files(
     };
     let directory_credit =
         archive_directory_credit(crate::platform::fs::blocks(&staging.path().metadata()?));
-    let mut kept = Vec::new();
-    for descriptor in &downloads {
-        kept.push(partial::claim(&data, descriptor, staging.path())?);
-    }
-    let written = add_bytes(directory_credit, kept.iter().sum())?;
+    let written = add_bytes(directory_credit, kept)?;
     let admission =
         crate::native::ingress::Admission::archive_staging(&data, &state, staging.path(), active)?;
     let unwritten = peak - written;
@@ -665,70 +669,76 @@ async fn stage_files(
 
     if let Some((mut reservation, mut admission)) = reserved {
         let staging = staging.keep();
-
-        // Peer admission scans the receipt before the whole data tree,
-        // deduplicating by inode. Keep every filename stable between scans,
-        // even while another ZIP in this batch is still downloading.
-        let mut first_credit = directory_credit;
-        for (descriptor, kept) in downloads.iter().zip(&kept) {
-            check_preparing(stop)?;
-            admission.admit_archive(per_zip - std::mem::take(&mut first_credit))?;
-            if *kept > 0 {
-                continue;
+        let published = async {
+            // The receipt is durable: a crash from here on removes these files.
+            let parts = reservation.moving_into_staging(|| {
+                let claim = |archive: &&Archive| partial::claim(&data, archive, &staging);
+                downloads.iter().map(claim).collect::<Result<Vec<_>>>()
+            })?;
+            if kept > 0 {
+                admission.adopt_staged(&staging)?;
             }
-            tokio::fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .mode(0o600)
-                .open(staging.join(&descriptor.hash))
-                .await?;
-        }
 
-        drop(archive_guard);
-        drop(storage_guard);
+            // Peer admission scans the receipt before the whole data tree,
+            // deduplicating by inode. Keep every filename stable between scans,
+            // even while another ZIP in this batch is still downloading.
+            let mut first_credit = directory_credit;
+            for (descriptor, part) in downloads.iter().zip(&parts) {
+                check_preparing(stop)?;
+                admission.admit_archive(per_zip - std::mem::take(&mut first_credit))?;
+                if *part > 0 {
+                    continue;
+                }
+                tokio::fs::OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .mode(0o600)
+                    .open(staging.join(&descriptor.hash))
+                    .await?;
+            }
 
-        let received = async {
+            drop(archive_guard);
+            drop(storage_guard);
+
             let mut completed = written;
-            for (descriptor, kept) in downloads.iter().zip(kept) {
+            for (descriptor, part) in downloads.iter().zip(parts) {
                 let file = staging.join(&descriptor.hash);
-                receive_staged(session, descriptor, &file, kept, stop, &mut admission).await?;
-                completed += descriptor.bytes - kept;
+                receive_staged(session, descriptor, &file, part, stop, &mut admission).await?;
+                completed += descriptor.bytes - part;
                 reservation.credit_completed(completed)?;
             }
 
             let storage = stage_lock(session, stop).await?;
             let cache = await_preparation(stop, async { Ok(lock().lock().await) }).await?;
             check_preparing(stop)?;
+            // The controller can lower its budget while storage is unlocked.
+            // Recheck actual usage, physical space and any legacy expansion.
+            let expansion = archive_staging_bytes(descriptors, &[], active)?;
+            admission.check_archive_commit(&staging, expansion)?;
+            reservation.publishing_links()?;
+            for descriptor in &downloads {
+                check_preparing(stop)?;
+                Purpose::Start
+                    .admit(&data, descriptor, sample.usable())
+                    .await?;
+                check_preparing(stop)?;
+                // Never overwrite another publisher. The source stays in the
+                // receipt until all pins and the cache barrier have settled.
+                std::fs::hard_link(staging.join(&descriptor.hash), descriptor.path(&data))?;
+                for archive in &by_hash[&descriptor.hash] {
+                    pins.link(&data, archive)?;
+                }
+            }
             Ok::<_, Error>((storage, cache))
         }
         .await;
-        let (_storage, _cache) = match received {
+        let (_storage, _cache) = match published {
             Ok(guards) => guards,
             Err(error) => {
-                if partial::survives(&error) {
-                    partial::keep(&data, &downloads, &staging, &mut reservation).await;
-                }
+                partial::keep(session, &data, &downloads, &staging, &mut reservation).await;
                 return Err(error);
             }
         };
-        // The controller can lower its budget while storage is unlocked.
-        // Recheck actual usage, physical space and any legacy expansion.
-        let expansion = archive_staging_bytes(descriptors, &[], active)?;
-        admission.check_archive_commit(&staging, expansion)?;
-        reservation.publishing_links()?;
-        for descriptor in downloads {
-            check_preparing(stop)?;
-            Purpose::Start
-                .admit(&data, descriptor, sample.usable())
-                .await?;
-            check_preparing(stop)?;
-            // Never overwrite another publisher. The source stays in the
-            // receipt until all pins and the cache barrier have settled.
-            std::fs::hard_link(staging.join(&descriptor.hash), descriptor.path(&data))?;
-            for archive in &by_hash[&descriptor.hash] {
-                pins.link(&data, archive)?;
-            }
-        }
         crate::platform::fs::sync_directory_async(data.join("project-archives")).await?;
         drop(reservation);
     } else {
@@ -738,6 +748,7 @@ async fn stage_files(
         if archive_only && active {
             return Err(crate::native::ingress::capacity_refusal());
         }
+        partial::discard(&data, &downloads)?;
         for descriptor in downloads {
             let response = fetch_archive(session, descriptor, 0, stop).await?;
             download(

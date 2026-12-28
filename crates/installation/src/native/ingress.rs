@@ -88,7 +88,7 @@ pub(crate) struct Admission {
     policy: storage::policy::Policy,
     limit: u64,
     initial_target: u64,
-    /// Materialized before this writer started, so the reservation never held it.
+    /// Adopted from an earlier writer, so the reservation never held it.
     initial_credit: u64,
     sampled: u64,
     reservation: u64,
@@ -190,7 +190,6 @@ impl Admission {
             state.join(crate::microvm::budget::FILE),
         )?);
         admission.negotiated_archive = negotiated;
-        admission.initial_credit = workspace::credit_bytes(target)?;
         Ok(admission)
     }
 
@@ -377,6 +376,14 @@ impl Admission {
         current.progress = self.progress;
         current.observation.peer_reservations = current.peer_reservations()?;
         Ok(current)
+    }
+
+    /// The writer continues files that were moved into `target` since the sample.
+    /// Their blocks were in use before, and the receipt already credits them.
+    pub(crate) fn adopt_staged(&mut self, target: &Path) -> Result<()> {
+        self.initial_target = allocated(target)?;
+        self.initial_credit = workspace::credit_bytes(target)?;
+        Ok(())
     }
 
     pub(crate) fn retarget_staging(&mut self, target: &Path) -> Result<()> {

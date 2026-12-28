@@ -7,6 +7,7 @@ use crate::{
 use axum::{
     Router,
     body::{Body, Bytes},
+    response::IntoResponse as _,
     routing::{get, post},
 };
 use std::{
@@ -43,7 +44,7 @@ fn starts_on_a_slow_link_share_the_progress_of_one_transfer() {
 }
 
 #[test]
-fn a_kept_part_is_never_trusted_and_never_holds_space() {
+fn a_kept_part_is_verified_and_survives_other_failures() {
     run_child("kept_part_child", &staging_tempdir(), CHILD_WATCHDOG);
 }
 
@@ -606,6 +607,8 @@ async fn cold_archive_child() -> Result<()> {
             assert_eq!(result.unwrap_err().status, 507);
             assert!(!extra.path(&data).exists());
             assert!(!descriptor.path(&data).exists());
+            // What was received stays for a start under a larger budget.
+            assert_eq!(remove_parts(&data)?, 2);
             write_budget(&state, 1024)?;
         }
 
@@ -633,6 +636,8 @@ async fn cold_archive_child() -> Result<()> {
             assert_eq!(result.unwrap_err().status, 507);
             assert!(staging_tree(&data).is_none());
             assert!(!descriptor.path(&data).exists());
+            // What was received stays for a start under a larger budget.
+            assert_eq!(remove_parts(&data)?, 2);
             write_budget(&state, 1024)?;
         }
 
@@ -707,10 +712,7 @@ async fn cold_archive_child() -> Result<()> {
                 "Node workspace preparation stopped."
             );
             assert!(!descriptor.path(&data).exists());
-            assert_eq!(parts(&data).len(), 2);
-            for part in parts(&data) {
-                fs::remove_file(part)?;
-            }
+            assert_eq!(remove_parts(&data)?, 2);
         } else {
             first?;
             for run in [root, other] {
@@ -741,6 +743,8 @@ struct Link {
     /// An earlier manager ignores the offset and sends the whole archive.
     resumes: AtomicBool,
     slow: AtomicBool,
+    /// As a gateway does while its manager restarts.
+    refuses: AtomicBool,
 }
 
 impl Link {
@@ -750,6 +754,7 @@ impl Link {
             offsets: Mutex::default(),
             resumes: AtomicBool::new(true),
             slow: AtomicBool::new(true),
+            refuses: AtomicBool::new(false),
         })
     }
 
@@ -767,6 +772,9 @@ impl Link {
             .filter(|_| self.resumes.load(Ordering::Relaxed));
         let start = offset.unwrap_or(0) as usize;
         self.offsets.lock().unwrap().push(start as u64);
+        if self.refuses.load(Ordering::Relaxed) {
+            return axum::http::StatusCode::BAD_GATEWAY.into_response();
+        }
 
         let whole = self.contents.len();
         let end = if self.is_slow() {
@@ -844,6 +852,15 @@ fn parts(data: &Path) -> Vec<PathBuf> {
         .filter(|entry| entry.file_name().to_string_lossy().contains("partial"))
         .map(|entry| entry.path())
         .collect()
+}
+
+/// Leaves the next start nothing to continue. Returns how many parts there were.
+fn remove_parts(data: &Path) -> Result<usize> {
+    let parts = parts(data);
+    for part in &parts {
+        fs::remove_file(part)?;
+    }
+    Ok(parts.len())
 }
 
 /// Two and a half times what a slow link delivers to one start.
@@ -958,39 +975,67 @@ async fn kept_part_child() -> Result<()> {
     available.store(512 * disk::MIB, Ordering::Relaxed);
     forget()?;
 
-    // Without that room, the part goes first.
-    interrupt().await;
-    available.store(0, Ordering::Relaxed);
+    // Without room for the rest, an unused archive goes, but not the part.
+    let kept = interrupt().await;
+    let unrelated = data.join("project-archives/unrelated.zip");
+    fs::write(&unrelated, b"other")?;
+    available.store(archive.bytes - part - 5, Ordering::Relaxed);
     let refused = link.start(&session, &data, &archive).await.unwrap_err();
     assert_eq!(refused.status, 507);
-    assert!(parts(&data).is_empty());
     assert!(link.offsets().is_empty());
+    assert!(!unrelated.exists());
+    assert_eq!(parts(&data), [kept]);
     available.store(512 * disk::MIB, Ordering::Relaxed);
+
+    // A manager that cannot answer costs nothing either.
+    link.refuses.store(true, Ordering::Relaxed);
+    let refused = link.start(&session, &data, &archive).await.unwrap_err();
+    assert_eq!(refused.status, 502);
+    link.refuses.store(false, Ordering::Relaxed);
+    assert!(link.start(&session, &data, &archive).await? == contents);
+    assert_eq!(link.offsets(), [part, part]);
+    forget()?;
 
     // Other work can take its space like that of any unused archive.
     interrupt().await;
     assert_eq!(reclaim_archives(&data, 1, &[]).await?, part);
     assert!(parts(&data).is_empty());
 
-    // Another operation that keeps the gate does not hold up the end of a start.
-    link.slow.store(true, Ordering::Relaxed);
-    let interrupted = async {
-        let stopped = link.start(&session, &data, &archive).await;
-        assert!(stopped.is_err());
+    // A start can end with everything received, while other work keeps the gate.
+    let attempt = Session {
+        attempt: crate::config::id(),
+        ..session.clone()
     };
+    let root = data.join("runs").join(crate::config::id());
+    let stop = CancellationToken::new();
+    let archives = std::slice::from_ref(&archive);
+    let stopped = stage(&attempt, &root, archives, None, false, &stop);
     let gate = async {
         while link.offsets.lock().unwrap().is_empty() {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
-        let _gate = disk::lock(&state).await.unwrap();
-        while staging_tree(&data).is_some() {
+        let gate = disk::lock(&state).await.unwrap();
+        let received = || {
+            let staged = staging_tree(&data)?.join(&archive.hash);
+            Some(staged.metadata().ok()?.len())
+        };
+        while received() != Some(archive.bytes) {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+        stop.cancel();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(parts(&data).is_empty());
+        drop(gate);
     };
-    step("interruption beside a held gate", async {
-        tokio::join!(interrupted, gate)
+    link.slow.store(false, Ordering::Relaxed);
+    let (stopped, ()) = step("interruption beside a held gate", async {
+        tokio::join!(stopped, gate)
     })
     .await;
+    assert_eq!(stopped.unwrap_err().status, 503);
+    assert_eq!(fs::metadata(&parts(&data)[0])?.len(), archive.bytes);
+    assert!(link.start(&session, &data, &archive).await? == contents);
+    assert_eq!(link.offsets(), [0, archive.bytes]);
     assert!(parts(&data).is_empty());
     let receipts = fs::read_dir(state.join("native-preparations"))?;
     assert_eq!(receipts.count(), 0);

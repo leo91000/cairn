@@ -228,6 +228,13 @@ impl StagingSample {
         }
     }
 
+    /// As if `bytes` that the caller already occupies were free.
+    pub(crate) fn beside(mut self, bytes: u64) -> Self {
+        self.available_bytes = self.available_bytes.saturating_add(bytes);
+        self.budget_bytes = self.budget_bytes.map(|budget| budget.saturating_add(bytes));
+        self
+    }
+
     /// What the archive cache may count on.
     pub(crate) fn usable(&self) -> crate::project_archives::Usable {
         crate::project_archives::Usable {

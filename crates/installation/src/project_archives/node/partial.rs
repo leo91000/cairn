@@ -13,8 +13,8 @@ use std::io::Seek as _;
 /// Runtimes that do not know parts remove `.tmp` files before they stage an archive.
 const PREFIX: &str = ".tmp.partial-";
 /// How long an interrupted transfer waits for the storage gate to keep its part.
-/// The end of its attempt waits for this.
-const GATE_WAIT: Duration = Duration::from_secs(2);
+/// Starts that need the same archive, and a user who stops this one, wait for it too.
+const GATE_WAIT: Duration = Duration::from_secs(20);
 
 /// The archive that a cache file holds a part of.
 pub(in crate::project_archives) fn hash_of(name: &str) -> Option<&str> {
@@ -45,7 +45,7 @@ pub(super) fn total(root: &Path, archives: &[&Archive]) -> Result<u64> {
     Ok(total)
 }
 
-/// Give up the parts of `archives` to make room.
+/// Remove the parts of `archives`.
 pub(super) fn discard(root: &Path, archives: &[&Archive]) -> Result<()> {
     for archive in archives {
         remove(&path(root, &archive.hash))?;
@@ -117,24 +117,58 @@ pub(super) fn open(file: &Path, offset: u64) -> Result<tokio::fs::File> {
     Ok(tokio::fs::File::from_std(file))
 }
 
-/// Whether the bytes received before `error` are still good.
-pub(super) fn survives(error: &Error) -> bool {
-    matches!(error.status, 503 | 504)
+/// Whether `error` proves that the received bytes are not those of the archive.
+/// After any other one, such as a stall, they are still good.
+pub(super) fn is_damage(error: &Error) -> bool {
+    matches!(error.status, 400 | 413)
+}
+
+/// Forget the received bytes of a staged file, which nothing can continue.
+pub(super) fn empty(file: &Path) -> Result<()> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(file)?
+        .set_len(0)?;
+    Ok(())
+}
+
+fn length(file: &Path) -> Result<u64> {
+    match file.metadata() {
+        Ok(file) => Ok(file.len()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// Keep what `staging` holds of `archives` for the next start. Best effort: without
 /// the storage gate, the next start begins again.
 pub(super) async fn keep(
+    session: &crate::nodes::executor::Session,
     root: &Path,
     archives: &[&Archive],
     staging: &Path,
     reservation: &mut Preparation,
 ) {
-    match try_keep(root, archives, staging, reservation).await {
+    let received = |archive: &&Archive| length(&staging.join(&archive.hash)).is_ok_and(|n| n > 0);
+    if !archives.iter().any(received) {
+        return;
+    }
+
+    let kept = tokio::time::timeout(GATE_WAIT, async {
+        // The start was stopped, but its bytes are worth a turn at the gate.
+        let storage = stage_lock(session, &CancellationToken::new()).await?;
+        Ok::<_, Error>((storage, lock().lock().await))
+    })
+    .await
+    .unwrap_or_else(|_| Err(Error::conflict("Native storage busy.")))
+    .and_then(|_guards| link(root, archives, staging, reservation));
+
+    match kept {
         Ok(bytes) => tracing::info!(
             target: "cairn_performance",
             operation = "project_archive_part",
             outcome = "kept",
+            attempt_id = session.attempt,
             bytes,
             "Interrupted project archive transfer kept"
         ),
@@ -146,53 +180,44 @@ pub(super) async fn keep(
     }
 }
 
-async fn try_keep(
+/// Caller owns the storage and cache locks.
+fn link(
     root: &Path,
     archives: &[&Archive],
     staging: &Path,
     reservation: &mut Preparation,
 ) -> Result<u64> {
-    // A crash must not leave a part whose length promises more than the disk holds.
-    let files = archives
-        .iter()
-        .map(|archive| staging.join(&archive.hash))
-        .collect::<Vec<_>>();
-    tokio::task::spawn_blocking(move || {
-        for file in files {
-            std::fs::OpenOptions::new()
-                .write(true)
-                .open(file)?
-                .sync_all()?;
-        }
-        Ok::<_, Error>(())
-    })
-    .await
-    .map_err(Error::internal)??;
-
-    let state = crate::native::state_dir();
-    let deadline = tokio::time::Instant::now() + GATE_WAIT;
-    let _guards = loop {
-        if let Some(guards) = background_guards(&state, "")? {
-            break guards;
-        }
-        if tokio::time::Instant::now() > deadline {
-            return Err(Error::conflict("Native storage busy."));
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    };
-
     reservation.publishing_links()?;
     let mut bytes = 0;
     for archive in archives {
+        // A start that failed later can have published it already.
+        if archive.path(root).try_exists()? {
+            continue;
+        }
         let staged = staging.join(&archive.hash);
-        let received = staged.metadata()?.len();
+        let received = length(&staged)?;
         if received == 0 {
             continue;
         }
+
         let part = path(root, &archive.hash);
         remove(&part)?;
         std::fs::hard_link(staged, part)?;
         bytes = add_bytes(bytes, received)?;
     }
     Ok(bytes)
+}
+
+#[test]
+fn only_wrong_bytes_are_given_up() {
+    for good in [
+        Error::timeout("stalled"),
+        Error::unavailable("stopped"),
+        Error::bad_gateway("refused"),
+        crate::native::ingress::capacity_refusal(),
+    ] {
+        assert!(!is_damage(&good));
+    }
+    assert!(is_damage(&Error::bad("checksum")));
+    assert!(is_damage(&Error::too_large("length")));
 }

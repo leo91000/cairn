@@ -123,22 +123,25 @@ locks. Heartbeat and lease renewal do not await downloads.
 
 A start has 280 seconds to prepare on its node. A large archive on a slow link can
 need longer, and starts that need the same archive take turns. When a start that
-negotiated active allowances ends before its transfer does, the node keeps the bytes
-it received as `project-archives/.tmp.partial-<hash>`. The next start that needs this
+could reserve the whole transfer ends before it does, the node keeps the bytes it
+received as `project-archives/.tmp.partial-<hash>`. The next start that needs this
 archive moves them into its own staging directory, hashes them and asks the manager for
 the rest with an `offset`. The manager repeats this offset in
 `x-cairn-archive-offset`. Without this header, as from an earlier manager, the node
 receives the complete archive again.
 
 Several starts can thus complete a transfer that none of them had time for. A start
-that runs out of time still fails, and is not retried for the user. A background
-download neither keeps nor continues a part.
+that runs out of time still fails, and is not retried for the user. Background
+downloads neither keep nor continue a part. A start that cannot reserve the transfer
+discards it and receives the complete archive.
 
 A part is never read as an archive: only the checksum of the complete ZIP publishes it.
-A part that leads to another checksum is discarded, as is one that a start has no room
-to complete. Parts count as used space, are evicted before any archive, and are removed
-an hour after their last transfer. A node keeps nothing when it cannot get the storage
-locks within two seconds. Earlier runtimes remove parts like any other temporary file.
+A part that leads to another checksum or length is discarded. After any other failure,
+such as a stall or a refused request, it is kept. Parts count as used space, are evicted
+like superseded archives, and are removed an hour after their last transfer. A start
+does not evict the parts it continues. It loses them when the connector is killed, or when
+it cannot get the storage locks within twenty seconds after its transfer stopped. Earlier
+runtimes remove parts like any other temporary file.
 
 ## Preparing a pushed revision
 

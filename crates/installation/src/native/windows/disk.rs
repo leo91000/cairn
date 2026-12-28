@@ -211,6 +211,12 @@ impl Preparation {
         Ok(())
     }
 
+    /// A scan that misses a renamed file is corrected by the next one.
+    #[expect(clippy::unused_self, reason = "Linux takes the inventory lock")]
+    pub(crate) fn moving_into_staging<T>(&self, renames: impl FnOnce() -> Result<T>) -> Result<T> {
+        renames()
+    }
+
     pub(crate) fn credit_completed(&self, bytes: u64) -> Result<()> {
         credit(&self.path, bytes)
     }

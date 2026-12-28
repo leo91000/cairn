@@ -221,6 +221,12 @@ impl Inventory {
     /// other revisions before any other project loses its archive.
     pub(super) async fn for_start(root: &Path, wanted: &[&Archive]) -> Result<Self> {
         let mut inventory = Self::read(root).await?;
+        // The start continues these parts, and counts them as its own space.
+        let continued = |entry: &Entry| {
+            entry.partial && wanted.iter().any(|archive| archive.hash == entry.hash)
+        };
+        inventory.entries.retain(|entry| !continued(entry));
+
         if let Some(catalog) = Catalog::load(&root.join("project-archives")) {
             let replaced = catalog.giving_way_to(wanted);
             for entry in &mut inventory.entries {
@@ -630,8 +636,8 @@ fn read(directory: &Path, manager: bool) -> Result<Inventory> {
     })
 }
 
-/// A part gives way before any archive, and leaves like one that was replaced when
-/// its transfer stopped: no start came back for it.
+/// A part gives way like a superseded archive, and leaves like one that was replaced
+/// when its transfer stopped: no start came back for it.
 fn partial_entry(hash: &str, path: &Path) -> Result<Option<Entry>> {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
