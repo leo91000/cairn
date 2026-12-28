@@ -4,7 +4,11 @@
 //! and never evicts a current archive; only a start does, least recently used
 //! first. An archive that a run still links occupies its blocks whatever the
 //! cache does, so it is neither charged to a start nor evicted.
-use super::{Archive, MAX_ARCHIVE_BYTES, catalog::Catalog, node::partial};
+use super::{
+    Archive, MAX_ARCHIVE_BYTES,
+    catalog::Catalog,
+    node::{SUPERSEDED_GRACE, partial},
+};
 use crate::error::{Error, Result};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -636,8 +640,9 @@ fn read(directory: &Path, manager: bool) -> Result<Inventory> {
     })
 }
 
-/// A part gives way like a superseded archive, and leaves like one that was replaced
-/// when its transfer stopped: no start came back for it.
+/// Someone waits for the archive of a recent part, so it has the place of one that was
+/// just used. It then leaves like one that was replaced when its transfer stopped: no
+/// start came back for it.
 fn partial_entry(hash: &str, path: &Path) -> Result<Option<Entry>> {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
@@ -648,14 +653,15 @@ fn partial_entry(hash: &str, path: &Path) -> Result<Option<Entry>> {
         return Ok(None);
     }
     let used = metadata.modified()?;
+    let age = SystemTime::now().duration_since(used).ok();
     Ok(Some(Entry {
         path: path.to_owned(),
         hash: hash.to_owned(),
         bytes: metadata.len(),
         used,
-        superseded: true,
+        superseded: age.is_some_and(|age| age >= SUPERSEDED_GRACE),
         held: false,
-        replaced: SystemTime::now().duration_since(used).ok(),
+        replaced: age,
         // The transfer that keeps it still links it from its private directory.
         pinned: crate::platform::fs::links(path, &metadata)? > 1,
         partial: true,

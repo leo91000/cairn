@@ -494,9 +494,27 @@ async fn cold_archive_child() -> Result<()> {
     available.store(100, Ordering::Relaxed);
     abandon_stage(&first, None, &session.attempt).await?;
     assert!(cached.exists());
-    abandon_stage(&first, Some(106), &session.attempt).await?;
+    let seed = |bytes, evicts| {
+        Some(Seed {
+            bytes,
+            archives: std::slice::from_ref(&descriptor),
+            evicts,
+        })
+    };
+    abandon_stage(&first, seed(106, true), &session.attempt).await?;
     assert!(cached.exists());
-    abandon_stage(&first, Some(105), &session.attempt).await?;
+
+    // Its own part goes first, and also when the stage failed for another reason.
+    let directory = data.join("project-archives");
+    let part = directory.join(format!(".tmp.partial-{}", descriptor.hash));
+    fs::write(&part, b"part")?;
+    abandon_stage(&first, seed(50, false), &session.attempt).await?;
+    assert!(part.exists());
+    abandon_stage(&first, seed(51, false), &session.attempt).await?;
+    assert!(!part.exists());
+    assert!(cached.exists());
+
+    abandon_stage(&first, seed(105, true), &session.attempt).await?;
     assert!(!cached.exists());
     fs::remove_file(filler)?;
 
@@ -911,6 +929,19 @@ async fn slow_link_child() -> Result<()> {
     assert_eq!(link.offsets(), [0, part, 2 * part]);
     assert!(staged.unwrap() == contents);
     assert!(parts(&data).is_empty());
+
+    // A start that waits for the transfer of another one continues it as well.
+    fs::remove_file(archive.path(&data))?;
+    let queued = async {
+        while link.offsets.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        link.start(&session, &data, &archive).await
+    };
+    let (first, queued) = tokio::join!(link.start(&session, &data, &archive), queued);
+    assert!(first.is_err() && queued.is_err());
+    assert_eq!(link.offsets(), [0, part]);
+    assert_eq!(fs::metadata(&parts(&data)[0])?.len(), 2 * part);
     Ok(())
 }
 

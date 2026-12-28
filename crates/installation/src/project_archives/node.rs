@@ -216,7 +216,10 @@ async fn receive(
                 output.write_all(bytes).await?;
             }
         }
-        if bytes != descriptor.bytes || hash.finalize().to_hex().as_str() != descriptor.hash {
+        if bytes < descriptor.bytes {
+            return Err(Error::unavailable("Project archive download interrupted."));
+        }
+        if hash.finalize().to_hex().as_str() != descriptor.hash {
             return Err(Error::bad("Project archive checksum mismatch."));
         }
         Ok::<_, Error>(())
@@ -608,7 +611,9 @@ async fn stage_files(
             0
         };
         let peak = add_bytes(required, (downloads.len() as u64).saturating_mul(per_zip))?;
-        let minimum = if archive_only && active {
+        // Parts are lost on the serialized path. Make room for the reservation first.
+        let continues = kept > 0 && !retried;
+        let minimum = if archive_only && active || continues {
             peak
         } else {
             required
@@ -625,10 +630,16 @@ async fn stage_files(
         if crate::native::enabled() {
             stop_prefetch(&state).await?;
         }
-        let missing = sample_with_parts(minimum).await?.lacks(minimum);
-        if missing > 0 {
+        let sample = sample_with_parts(minimum).await?;
+        for needed in [minimum, required] {
+            let missing = sample.lacks(needed);
+            if missing == 0 {
+                break;
+            }
             let inventory = Inventory::for_start(&data, &downloads).await?;
-            inventory.reclaim_covering(missing, 0).await?;
+            if inventory.reclaim_covering(missing, 0).await? > 0 {
+                break;
+            }
         }
         retried = true;
     };
@@ -769,9 +780,21 @@ async fn stage_files(
     Ok(pins)
 }
 
-/// Drop a stage that cannot complete. After a lack of space, `seed` is the size of
-/// the complete seed that replaces it: archives make room for it if they can.
-pub(crate) async fn abandon_stage(root: &Path, seed: Option<u64>, attempt: &str) -> Result<()> {
+/// The complete seed that replaces a stage.
+pub(crate) struct Seed<'a> {
+    pub bytes: u64,
+    /// What the stage was for. It can have left parts of them.
+    pub archives: &'a [Archive],
+    /// The stage lacked space, so other archives make room for the seed too.
+    pub evicts: bool,
+}
+
+/// Drop a stage that cannot complete. Archives make room for `seed` if they can.
+pub(crate) async fn abandon_stage(
+    root: &Path,
+    seed: Option<Seed<'_>>,
+    attempt: &str,
+) -> Result<()> {
     crate::native::bases::release_pin(root, attempt).await?;
     let _disk = if crate::native::enabled() {
         Some(
@@ -791,13 +814,28 @@ pub(crate) async fn abandon_stage(root: &Path, seed: Option<u64>, attempt: &str)
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
-    if let Some(bytes) = seed {
-        let sample = sample_for(bytes).await?;
-        let inventory = Inventory::read(&crate::nodes::node_data_dir()).await?;
-        if inventory.evictable_bytes() >= sample.lacks(bytes) {
-            // Files take whole blocks, which can double a tree of small ones.
-            let ample = sample.lacks(bytes.saturating_mul(2));
-            inventory.reclaim(ample, &[]).await?;
+    let Some(seed) = seed else {
+        return Ok(());
+    };
+    let data = crate::nodes::node_data_dir();
+    let archives = seed.archives.iter().collect::<Vec<_>>();
+    let parts = partial::total(&data, &archives)?;
+    if parts == 0 && !seed.evicts {
+        return Ok(());
+    }
+
+    let mut sample = sample_for(seed.bytes).await?;
+    // Files take whole blocks, which can double a tree of small ones.
+    let ample = seed.bytes.saturating_mul(2);
+    if sample.lacks(ample) > 0 {
+        // This start does not continue its own parts any more.
+        partial::discard(&data, &archives)?;
+        sample = sample.beside(parts);
+    }
+    if seed.evicts {
+        let inventory = Inventory::read(&data).await?;
+        if inventory.evictable_bytes() >= sample.lacks(seed.bytes) {
+            inventory.reclaim(sample.lacks(ample), &[]).await?;
         }
     }
     Ok(())
@@ -805,7 +843,7 @@ pub(crate) async fn abandon_stage(root: &Path, seed: Option<u64>, attempt: &str)
 
 /// How long a node keeps an archive after a newer one of its project was offered,
 /// and after its last use. Runs prepared just before a push still ask for it.
-const SUPERSEDED_GRACE: Duration = Duration::from_secs(60 * 60);
+pub(super) const SUPERSEDED_GRACE: Duration = Duration::from_secs(60 * 60);
 
 /// Follow the manager's catalogue: learn which projects are in use, drop
 /// obsolete archives, then preload missing ones.

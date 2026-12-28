@@ -137,11 +137,13 @@ discards it and receives the complete archive.
 
 A part is never read as an archive: only the checksum of the complete ZIP publishes it.
 A part that leads to another checksum or length is discarded. After any other failure,
-such as a stall or a refused request, it is kept. Parts count as used space, are evicted
-like superseded archives, and are removed an hour after their last transfer. A start
-does not evict the parts it continues. It loses them when the connector is killed, or when
-it cannot get the storage locks within twenty seconds after its transfer stopped. Earlier
-runtimes remove parts like any other temporary file.
+such as a stall or a refused request, it is kept. For an hour after its last transfer, a
+part has the place of an archive that was just used: idle archives are evicted before
+it, and background downloads never evict it. It is then removed. A start does not evict
+the parts it continues, unless it falls back to the complete seed and this seed needs
+their space. It loses them when the connector is killed, or when it cannot get the
+storage locks within twenty seconds after its transfer stopped. Earlier runtimes remove
+parts like any other temporary file.
 
 ## Preparing a pushed revision
 

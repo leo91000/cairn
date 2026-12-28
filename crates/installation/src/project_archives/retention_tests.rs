@@ -658,40 +658,47 @@ async fn reclaiming_a_large_archive_leaves_the_small_ones_it_makes_unnecessary()
 }
 
 #[tokio::test]
-async fn a_part_of_an_archive_gives_way_first_and_leaves_once_nothing_continues_it() {
+async fn a_part_keeps_the_place_of_a_used_archive_until_nothing_continues_it() {
     let cache = Cache::new();
-    let part = |age| {
-        let complete = cache.add("part", MIB, age);
+    let part = |bytes, age| {
+        let complete = cache.add("part", bytes, age);
         let path = complete.with_file_name(".tmp.partial-part");
         std::fs::rename(complete, &path).unwrap();
         path
     };
-    cache.add("old", GIB, hours(5));
 
-    // It is not a cached archive, but counts as used space.
-    let path = part(Duration::ZERO);
+    // On a node short of space, a trim takes an idle archive before the part. A
+    // preload of another project takes neither.
+    cache.add("old", 3 * GIB / 2, hours(30));
+    let path = part(GIB, Duration::ZERO);
     let inventory = cache.inventory().await;
-    assert_eq!(inventory.entries.len(), 2);
+    let short = Usable::of_node(0);
+    let preload = inventory.admit_background(GIB, Budget::floor()).await;
+    assert_eq!(preload.unwrap_err().status, 413);
+    assert_eq!(inventory.trim(short).await.unwrap(), 3 * GIB / 2);
+    assert!(path.exists());
+    assert_eq!(cache.inventory().await.trim(short).await.unwrap(), 0);
+
+    // It is not a cached archive, but its space can serve other work.
+    let inventory = cache.inventory().await;
     assert!(!inventory.idle().contains_key("part"));
-
-    // The next start can come for it within the grace period.
     assert_eq!(inventory.remove_replaced(hours(1)).await.unwrap(), 0);
-    part(hours(2));
-    let inventory = cache.inventory().await;
-    assert!(inventory.holds_replaced(hours(1)));
-    assert_eq!(inventory.remove_replaced(hours(1)).await.unwrap(), MIB);
+    let reclaimed = crate::project_archives::reclaim_archives(cache.data(), 1, &[]).await;
+    assert_eq!(reclaimed.unwrap(), GIB);
     assert!(!path.exists());
 
-    // Cleaning up after a killed transfer leaves it to the cache, which gives it up
-    // before an archive that has been idle longer.
-    part(Duration::ZERO);
-    let reclaimed = crate::project_archives::reclaim_archives(cache.data(), 1, &[]).await;
-    assert_eq!(reclaimed.unwrap(), MIB);
+    // Nothing came back for it within the hour.
+    cache.add("old", GIB, hours(5));
+    part(MIB, hours(2));
+    let inventory = cache.inventory().await;
+    assert_eq!(superseded(&inventory), 1);
+    assert!(inventory.holds_replaced(hours(1)));
+    assert_eq!(inventory.remove_replaced(hours(1)).await.unwrap(), MIB);
     assert!(!path.exists());
     assert_eq!(cache.names(), ["old"]);
 
     // A transfer that is still keeping it holds its blocks.
-    part(hours(2));
+    part(MIB, hours(2));
     std::fs::hard_link(&path, cache.data().join("staged")).unwrap();
     let inventory = cache.inventory().await;
     assert_eq!(inventory.remove_replaced(hours(1)).await.unwrap(), 0);
