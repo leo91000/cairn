@@ -773,16 +773,19 @@ internal fun AccountSignInSheet(
 ) {
     var provider by remember { mutableStateOf(initialProvider ?: "codex") }
     var name by remember { mutableStateOf(account?.name.orEmpty()) }
-    var apiKey by remember { mutableStateOf("") }
-    var modelProvider by remember { mutableStateOf(account?.modelProvider ?: "opencode") }
-    var keyProviders by remember { mutableStateOf<List<ApiKeyProvider>>(emptyList()) }
-    var providerError by remember { mutableStateOf("") }
-    var loadingProviders by remember { mutableStateOf(false) }
-    var providerMenu by remember { mutableStateOf(false) }
+    var apiKey by remember(provider) { mutableStateOf("") }
+    var modelProvider by
+        remember(provider) {
+            mutableStateOf(account?.modelProvider ?: if (provider == ACP) "" else "opencode")
+        }
+    var keyProviders by remember(provider) { mutableStateOf<List<ApiKeyProvider>>(emptyList()) }
+    var providerError by remember(provider) { mutableStateOf("") }
+    var loadingProviders by remember(provider) { mutableStateOf(false) }
+    var providerMenu by remember(provider) { mutableStateOf(false) }
     // Google Cloud credentials never enter saved instance state either.
-    var credentials by remember { mutableStateOf("") }
-    var project by remember { mutableStateOf("") }
-    var location by remember { mutableStateOf("") }
+    var credentials by remember(provider) { mutableStateOf("") }
+    var project by remember(provider) { mutableStateOf("") }
+    var location by remember(provider) { mutableStateOf("") }
     val agent = codingAgent(provider)
     val acp = provider == ACP
     // Antigravity offers its connection kinds natively: a key, Google Cloud or a Google account.
@@ -802,11 +805,6 @@ internal fun AccountSignInSheet(
             else -> !loadingProviders && keyProviders.isNotEmpty() && apiKey.isNotBlank()
         }
     LaunchedEffect(provider) {
-        apiKey = ""
-        credentials = ""
-        providerError = ""
-        keyProviders = emptyList()
-        if (acp) modelProvider = account?.modelProvider.orEmpty()
         if (antigravity && antigravityConnections.none { it.first == modelProvider })
             modelProvider = GEMINI_KEY
         loadingProviders = agent.apiKeys && !antigravity
