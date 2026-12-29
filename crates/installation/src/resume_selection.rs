@@ -210,6 +210,15 @@ pub(crate) fn validate_comparison_settings(
         speed: text(engine, "speed").into(),
         preserve_model: false,
     };
+    if !selection.speed.is_empty()
+        && selection.speed != crate::models::STANDARD_SPEED
+        && !model_row(catalog, provider, &selection.model)
+            .is_some_and(|(row, _)| row["serviceTiers"].is_array())
+    {
+        // Old cached rows without tier metadata can resume a saved turn
+        // but cannot establish a distinct speed for a new comparison.
+        return Err(Error::bad("Choose a speed offered for this model."));
+    }
     validate_catalog(provider, &Value::Null, &mut selection, catalog)
 }
 

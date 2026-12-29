@@ -794,9 +794,28 @@ async fn comparison_rejects_unavailable_effort_and_speed_before_publication() {
     let f = Fixture::new("local").await;
     let mut args = request(&f).await;
     args["candidates"][0]["reasoning"] = "high".into();
-    for field in ["reasoning", "speed"] {
+    for (field, value) in [
+        ("reasoning", "invented"),
+        ("speed", "invented"),
+        ("speed", "priority"),
+    ] {
+        if value == "priority" {
+            // A legacy cache entry lacks capability data for speed.
+            f.s.store
+                .set(
+                    "codex-models:",
+                    json!({
+                        "checkedAt": now(),
+                        "models": [{"model": "gpt-5.4"}],
+                    }),
+                    None,
+                )
+                .await
+                .unwrap();
+            args["candidates"][0]["reasoning"] = "".into();
+        }
         args["candidates"][1] = json!({"provider":"codex","model":"gpt-5.4"});
-        args["candidates"][1][field] = "invented".into();
+        args["candidates"][1][field] = value.into();
         let preview = json!({
             "agentId": args["agentId"],
             "projectId": args["projectId"],
