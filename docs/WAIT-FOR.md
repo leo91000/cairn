@@ -472,8 +472,10 @@ The GitHub plugin uses the account granted to the agent. Identical observers sha
 one check per agent, permissions, and project origin. Each batch contains at most
 16 targets and four concurrent observations, each in a Luau worker. The scheduler
 checks waits every 30 seconds, unless the plugin requests a longer delay. A
-workflow requires one call. A PR normally requires four, at most ten with
-pagination. One observation is bounded to 40 seconds.
+workflow or issue requires one call. Required checks for a PR normally take
+four calls, at most ten with pagination. A PR follow adds one final metadata
+read, for five calls normally and up to eleven with pagination. One observation
+is bounded to 40 seconds.
 
 A [GitHub webhook](https://docs.github.com/en/webhooks/webhook-events-and-payloads)
 configured in repository rules may advance the next observation of the matching

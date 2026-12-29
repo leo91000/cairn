@@ -129,8 +129,10 @@ impl Link {
             }
         }
         item.unavailable |= !available;
-        if item.unavailable {
+        if item.unavailable || item.checks.as_deref() != Some("success") {
             item.alerts.retain(|name| name != "success");
+        }
+        if item.unavailable {
             item.status = "unknown".into();
             item.head_sha = None;
             item.review = None;
@@ -1346,7 +1348,13 @@ fn prune_alerts(link: &mut Link, new_head: bool) {
         // favorable result to another commit or retain it after a failed rerun.
         person.alerts.retain(|name| match name.as_str() {
             "comments" | "closed" | "reopened" | "merged" => true,
-            "success" => !new_head && item.checks.as_deref() == Some("success"),
+            // An unreadable check hides the alert until the same head is
+            // confirmed again. It must not acknowledge it for the reader.
+            "success" => {
+                !new_head
+                    && item.status == "open"
+                    && matches!(item.checks.as_deref(), Some("success" | "unknown"))
+            }
             _ => !new_head,
         });
     }

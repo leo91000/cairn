@@ -459,6 +459,43 @@ async fn an_existing_conflict_triggers_at_activation_but_not_when_rearmed() {
 }
 
 #[tokio::test]
+async fn unreadable_checks_hide_success_until_reconfirmed_only_for_unacknowledged_readers() {
+    let f = Fixture::new().await;
+    conflict(&f).await;
+    let mut remind = item(&f, "remind");
+    remind["events"] = json!(["success"]);
+    for reader in ["alice", "bob"] {
+        change(&f, reader, remind.clone()).await;
+    }
+
+    let mut node = pr_checks::follow_pr();
+    let check = pr_checks::check("CI", "COMPLETED", Some("SUCCESS"), true);
+    node["commits"] = pr_checks::pr(&[check], &["CI"])["commits"].clone();
+    for (index, rules) in [json!([]), json!([{"type":"workflows"}]), json!([])]
+        .into_iter()
+        .enumerate()
+    {
+        f.github.state(&json!({"pr":node,"rules":rules}));
+        change(&f, "alice", item(&f, "refresh")).await;
+        poll_once(&f.s).await.unwrap();
+        let current = list(&f.s, "alice", &format!("chatId={}", f.chat)).await;
+        let expected = if index == 1 { "unknown" } else { "success" };
+        assert_eq!(current["links"][0]["checks"], expected);
+        for reader in ["alice", "bob"] {
+            let inbox = list(&f.s, reader, "alertsOnly=true").await;
+            if index == 1 || (index == 2 && reader == "bob") {
+                assert_eq!(inbox["links"], json!([]));
+            } else {
+                assert_eq!(inbox["links"][0]["alerts"], json!(["success"]));
+            }
+        }
+        if index == 0 {
+            change(&f, "bob", item(&f, "ack")).await;
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_failed_rerun_withdraws_an_unread_success() {
     let f = Fixture::new().await;
     conflict(&f).await;
