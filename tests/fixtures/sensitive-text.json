@@ -1,0 +1,95 @@
+[
+  {
+    "text": "textsk-proj-0123456789abcdefghij",
+    "matches": [
+      "sk-proj-0123456789abcdefghij"
+    ]
+  },
+  {
+    "text": "No secrets. Visit https://example.com or use op://vault/item/password. Task-abcdefghijklmnop.",
+    "matches": []
+  },
+  {
+    "text": "API_KEY=op://vault/item/field password: \"op://vault/item/password\"",
+    "matches": []
+  },
+  {
+    "text": "Sample ghp_0123456789abcdefghij.",
+    "matches": [
+      "ghp_0123456789abcdefghij"
+    ]
+  },
+  {
+    "text": "sk-short API_KEY=example Bearer token",
+    "matches": []
+  },
+  {
+    "text": "Keep before ghp_0123456789abcdefghij middle sk-proj-0123456789abcdefghij after.",
+    "matches": [
+      "ghp_0123456789abcdefghij",
+      "sk-proj-0123456789abcdefghij"
+    ]
+  },
+  {
+    "text": "First\nBearer FictitiousValue123==\nnext\nbearer FictitiousValue123==\nend",
+    "matches": [
+      "Bearer FictitiousValue123==",
+      "bearer FictitiousValue123=="
+    ]
+  },
+  {
+    "text": "Before\n-----BEGIN OPENSSH PRIVATE KEY-----\nSYNTHETIC\n-----END OPENSSH PRIVATE KEY-----\nafter",
+    "matches": [
+      "-----BEGIN OPENSSH PRIVATE KEY-----\nSYNTHETIC\n-----END OPENSSH PRIVATE KEY-----"
+    ]
+  },
+  {
+    "text": "-----BEGIN PRIVATE KEY-----\nsynthetic partial",
+    "matches": [
+      "-----BEGIN PRIVATE KEY-----\nsynthetic partial"
+    ]
+  },
+  {
+    "text": "AKIA0000000000000000 test sk_live_00000000000000000000 ops_syntheticServiceAccount",
+    "matches": [
+      "AKIA0000000000000000",
+      "sk_live_00000000000000000000",
+      "ops_syntheticServiceAccount"
+    ]
+  },
+  {
+    "text": "API_KEY=ghp_0123456789abcdefghij\npassword: \"synthetic example!\" TOKEN = not-a-real-value~x$",
+    "matches": [
+      "API_KEY=ghp_0123456789abcdefghij",
+      "password: \"synthetic example!\"",
+      "TOKEN = not-a-real-value~x$"
+    ]
+  },
+  {
+    "text": "eyJnotarealjwt.abcdefghijk.abcdefghijk",
+    "matches": [
+      "eyJnotarealjwt.abcdefghijk.abcdefghijk"
+    ]
+  },
+  {
+    "text": "API_KEY=ghp_0123456789abcdefghij,PASSWORD=syntheticXXXXXXXXXX",
+    "matches": [
+      "API_KEY=ghp_0123456789abcdefghij",
+      "PASSWORD=syntheticXXXXXXXXXX"
+    ]
+  },
+  {
+    "text": "password: \"synthetic\\\" example, and tail\"; secret='synthetic\\' example; and tail'",
+    "matches": [
+      "password: \"synthetic\\\" example, and tail\"",
+      "secret='synthetic\\' example; and tail'"
+    ]
+  },
+  {
+    "text": "TOKEN=synthetic-service-value;api_key=synthetic-test-value",
+    "matches": [
+      "TOKEN=synthetic-service-value",
+      "api_key=synthetic-test-value"
+    ]
+  }
+]

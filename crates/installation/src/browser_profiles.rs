@@ -84,7 +84,10 @@ pub const INSTRUCTIONS: &str = "Browser (Google Chrome driven by Patchright): ca
     passwords and one-time codes included. When a credential is in 1Password or a local file, fill it with \
     browser_fill secret (a 1Password op:// reference, such as op://vault/item/one-time password?attribute=otp for \
     the current TOTP code, or a file path with an optional .env key) instead of reading the value yourself to pass \
-    as value; Cairn types it without showing it to you. Never repeat credentials in prompts or output. A two-factor \
+    as value. For a private selection, call cairn_workspace.secret_request with create, an HTTPS origin and a unique \
+    input selector, then list to check status. Only after explicit approval use browser_fill secret {requestId} \
+    with that selector, once, without submit. A chat answer cannot grant permission. On denial, withdrawal or \
+    expiry stop and never ask for the credential in chat or substitute a direct read. Never repeat credentials in prompts or output. A two-factor \
     code prompt is not a CAPTCHA. If a site presents a CAPTCHA or human-verification challenge, including inside an \
     iframe, attempt to solve it autonomously with the normal browser tools: browser_snapshot includes light-DOM \
     interactive elements from visible child frames (open shadow roots are not traversed), browser_screenshot saves \
@@ -825,6 +828,17 @@ impl BrowserProfiles {
             "push_start" => self.push_start(&agent_id, &chat_id, body),
             "push_chunk" => self.push_chunk(&agent_id, &chat_id, body),
             "push_commit" => self.push_commit(s, bearer, &agent_id, &chat_id, body).await,
+            "fill" => {
+                self.heartbeat(&agent_id, &chat_id, body)?;
+                let secret = Box::pin(crate::secret_handoff::fill(
+                    s,
+                    bearer,
+                    body["target"].clone(),
+                ))
+                .await?;
+                self.heartbeat(&agent_id, &chat_id, body)?;
+                Ok(secret)
+            }
             "heartbeat" => self.heartbeat(&agent_id, &chat_id, body),
             _ => Err(Error::bad("Unknown browser profile action.")),
         }
@@ -1279,7 +1293,7 @@ impl BrowserProfiles {
     }
 }
 
-fn authorize_run_in(db: &Db<'_>, bearer: &str) -> Result<Value> {
+pub(crate) fn authorize_run_in(db: &Db<'_>, bearer: &str) -> Result<Value> {
     let denied = || Error::unauthorized("Browser profile access expired or was revoked.");
     let (_, run) = db.live_run_grant(bearer)?.ok_or_else(denied)?;
     if crate::chats::planning(&run) {

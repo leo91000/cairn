@@ -694,6 +694,7 @@ internal fun restoredComposer(
     returned: List<ChatMessage>,
     draft: String,
     goal: build.cairn.contracts.ChatGoal? = null,
+    review: SensitiveDraft = SensitiveDraft(),
 ): RestoredComposer {
     val first = returned.firstOrNull()
     // A restore repeated after a reload does not add a block the draft already holds whole.
@@ -704,8 +705,11 @@ internal fun restoredComposer(
 
     val texts =
         returned
-            .map { commandText(it.text, goal) }
-            .filter { it.isNotEmpty() && !alreadyRestored(it) }
+            .mapNotNull { message ->
+                val text = commandText(message.text, goal)
+                if (text.isEmpty() || alreadyRestored(text)) null
+                else review.captureReturned(message.id, text, ::alreadyRestored)
+            }
             .sortedBy { goalCommand(it) == null }
     return RestoredComposer(
         text = (texts + draft.trim()).filter { it.isNotEmpty() }.joinToString("\n\n"),

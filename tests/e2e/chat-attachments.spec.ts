@@ -168,7 +168,7 @@ test('uploads images and files, previews them and preserves attachments while ed
   // The ＋ button offers photos, the camera and any file.
   await page.getByRole('button', { name: 'Add images or files', exact: true }).click()
   const attachMenu = page.getByRole('menu', { name: 'Attach' })
-  await expect(attachMenu.getByRole('menuitem')).toHaveText(['Photos', 'Camera', 'Files'])
+  await expect(attachMenu.getByRole('menuitem')).toHaveText(['Photos', 'Camera', 'Files', 'Hide next paste'])
   await page.keyboard.press('Escape')
   await expect(attachMenu).toBeHidden()
   await expect(page.getByRole('button', { name: 'Add images or files', exact: true })).toBeFocused()
@@ -320,4 +320,71 @@ test('uploads images and files, previews them and preserves attachments while ed
   await expect(page.getByRole('button', { name: 'Send', exact: true })).toBeDisabled()
   await tray.getByRole('button', { name: 'Remove large.dat' }).click()
   await expect(page.getByRole('button', { name: 'Send', exact: true })).toBeEnabled()
+})
+
+test('pasted secrets are replaced before the first draft write and need explicit confirmation to leave', async ({ page, workspace }, testInfo) => {
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  await workspace.api(`/api/chats/${chat.id}/pause`, 'POST', { paused: true })
+  const fixture = 'sk-proj-0123456789abcdefghij'
+  const manual = 'unrecognized example'
+  await page.addInitScript(({ fixture, manual }) => {
+    const save = Storage.prototype.setItem
+    Storage.prototype.setItem = function (key, value) {
+      if (String(value).includes(fixture) || String(value).includes(manual))
+        document.documentElement.dataset.unsafeDraft = 'true'
+      return save.call(this, key, value)
+    }
+  }, { fixture, manual })
+  await signIn(page, `/chats/${chat.id}`)
+  const composer = page.getByRole('textbox', { name: 'Message', exact: true })
+  // Wait for the paused chat, including the switch from its provisional draft.
+  const queue = page.getByRole('button', { name: 'Queue', exact: true })
+  await expect(queue).toBeVisible()
+  const paste = (text: string) => composer.evaluate((field, text) => {
+    const clipboardData = new DataTransfer()
+    clipboardData.setData('text/plain', text)
+    const event = new Event('paste', { bubbles: true, cancelable: true })
+    Object.defineProperty(event, 'clipboardData', { value: clipboardData })
+    return !field.dispatchEvent(event)
+  }, text)
+  await composer.fill('Link https://example.com')
+  expect(await paste(`${fixture}\nmiddle ${fixture}`)).toBe(true)
+  expect(await paste(` then ${fixture} end`)).toBe(true)
+  const safe = 'Link https://example.com⟦hidden 1⟧\nmiddle ⟦hidden 2⟧ then ⟦hidden 3⟧ end'
+  await expect(composer).toHaveValue(safe)
+  await expect(page.getByRole('checkbox', { name: /Not a secret/ })).toHaveCount(3)
+  await page.getByRole('checkbox', { name: /hidden 2/ }).check()
+  await page.locator('.chat-composer').screenshot({ path: testInfo.outputPath('private-paste.png') })
+  await expect(page.locator('html')).not.toHaveAttribute('data-unsafe-draft', 'true')
+  page.once('dialog', dialog => dialog.dismiss())
+  await queue.click()
+  await expect(composer).toHaveValue(safe)
+  await expect(page.getByRole('checkbox', { name: /hidden 2/ })).not.toBeChecked()
+  expect(workspace.service.store.chatMessages(chat.id)).toHaveLength(0)
+  await page.reload()
+  await expect(queue).toBeVisible()
+  await expect(composer).toHaveValue(safe)
+  await expect(page.getByRole('checkbox', { name: /Not a secret/ })).toHaveCount(0)
+  await composer.focus()
+  await page.getByRole('button', { name: 'Add images or files', exact: true }).click()
+  await page.getByRole('menuitem', { name: 'Hide next paste' }).click()
+  await composer.evaluate((field: HTMLTextAreaElement) => field.setSelectionRange(field.value.length, field.value.length))
+  expect(await paste(manual)).toBe(true)
+  await expect(composer).toHaveValue(`${safe}⟦hidden 4⟧`)
+  await expect(page.getByRole('checkbox', { name: /hidden 4/ })).toHaveCount(1)
+  await expect(page.locator('html')).not.toHaveAttribute('data-unsafe-draft', 'true')
+  await page.getByRole('button', { name: 'Remove ⟦hidden 2⟧' }).click()
+  const redacted = `${safe.replace('⟦hidden 2⟧', '')}⟦hidden 4⟧`
+  await expect(composer).toHaveValue(redacted)
+  await queue.click()
+  await expect.poll(() => workspace.service.store.chatMessages(chat.id)).toHaveLength(1)
+  expect((await workspace.api(`/api/chats/${chat.id}`)).messages[0].text).toBe(redacted)
+
+  await expect(composer).toHaveValue('')
+  await composer.fill('password="" then follow-up')
+  await composer.evaluate((field: HTMLTextAreaElement) => field.setSelectionRange(10, 10))
+  expect(await paste(fixture)).toBe(true)
+  expect(await paste(fixture)).toBe(true)
+  await expect(composer).toHaveValue(/^⟦hidden \d+⟧⟦hidden \d+⟧ then follow-up$/)
+  await expect(page.locator('html')).not.toHaveAttribute('data-unsafe-draft', 'true')
 })

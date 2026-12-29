@@ -49,6 +49,7 @@ import {
   packProfileDirectory,
   pullProfile,
   pushProfile,
+  readApprovedSecret,
   releaseProfileLease,
   unpackProfileArchive,
   waitForProfileFlush,
@@ -541,11 +542,17 @@ function snapshotFrame(target, {
   })
 }
 
-// browser_fill secret: exactly one source, either a 1Password reference
+// browser_fill secret: exactly one private request, 1Password reference
 // ({ reference, accountId? }) or a local file ({ file, key? }).
 function validateSecretSource(secret) {
   if (!secret || typeof secret !== 'object' || Array.isArray(secret))
     throw new Error('secret must be an object: { reference, accountId? } or { file, key? }.')
+  if (secret.requestId !== undefined) {
+    if (Object.keys(secret).length !== 1 || typeof secret.requestId !== 'string' || !/^[a-f0-9-]{36}$/i.test(secret.requestId))
+      throw new Error('Provide only a private request UUID.')
+    return
+  }
+
   const hasReference = secret.reference !== undefined
   const hasFile = secret.file !== undefined
   if (hasReference === hasFile)
@@ -572,6 +579,7 @@ export class BrowserSession {
       releaseProfileLease,
     }
     this.readSecret = options.readSecret || readSecretReference
+    this.readApproved = options.readApproved || readApprovedSecret
     this.redactor = new SecretRedactor()
 
     this.context = null
@@ -2016,12 +2024,17 @@ export class BrowserSession {
     })
   }
 
-  async markSecretTarget(page, frame, locator, timeoutMs) {
-    const marker = randomUUID()
-    await locator.evaluate((el, token) => {
-      if (typeof el.setAttribute === 'function')
-        el.setAttribute('data-cairn-target', token)
-    }, marker, { timeout: timeoutMs }).catch(() => {})
+  async guardSecretTarget(page, frame, locator, timeoutMs, { mark }) {
+    // Approved fills hold a node handle. They never need a DOM marker that
+    // could be copied to a replacement field while the provider responds.
+    const marker = mark ? randomUUID() : null
+    if (marker) {
+      await locator.evaluate((el, token) => {
+        if (typeof el.setAttribute === 'function')
+          el.setAttribute('data-cairn-target', token)
+      }, marker, { timeout: timeoutMs }).catch(() => {})
+    }
+
     let frameDocument = null
     if (frame !== page) {
       try {
@@ -2120,6 +2133,63 @@ export class BrowserSession {
     }, guard.marker, { timeout: 500 }).catch(() => {})
   }
 
+  // Hold a node handle across the provider read. Re-resolving a selector or
+  // marker after navigation could type a private value into a different field.
+  async fillApproved(guard, locator, selector, requestId) {
+    const url = new URL(guard.pageUrl)
+    if (url.protocol !== 'https:' || guard.frame !== guard.page)
+      throw new Error('Private fills require an HTTPS page and a top-level input.')
+
+    const field = await locator.elementHandle({ timeout: guard.timeoutMs })
+    const destination = { pageOrigin: url.origin, selector }
+    // A framework may reuse a disabled input for another field when it becomes
+    // editable. Check and write synchronously in one browser task. A separate
+    // actionability wait could outlive both the selector and the document check.
+    const apply = async value => await this.isGuardedDocumentCurrent(guard)
+      && await field.evaluate((el, target) => {
+        const candidates = document.querySelectorAll(target.selector)
+        if (location.origin !== target.pageOrigin || !(el instanceof HTMLInputElement)
+          || !el.isConnected || candidates.length !== 1 || candidates[0] !== el
+          || el.readOnly || el.matches(':disabled') || el.closest('[inert], [aria-disabled="true"]')
+          || !['password', 'text', 'email', 'tel', 'search', 'url', 'number'].includes(el.type)
+          || !el.getClientRects().length || getComputedStyle(el).visibility !== 'visible') {
+          return false
+        }
+
+        if (typeof target.value === 'string') {
+          // Use the native setter so controlled inputs see the subsequent input event.
+          const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set
+          setter.call(el, target.value)
+          el.setAttribute('data-cairn-secret', '1')
+          if (el.value !== target.value) {
+            setter.call(el, '')
+            return false
+          }
+
+          el.dispatchEvent(new Event('input', { bubbles: true, composed: true }))
+          el.dispatchEvent(new Event('change', { bubbles: true }))
+        }
+
+        return true
+      }, { ...destination, value }).catch(() => false)
+    try {
+      if (!await apply())
+        throw new Error('Choose a unique, editable top-level input on the approved site.')
+
+      const text = await this.readApproved({ leaseId: this.leaseId, requestId, ...destination })
+      this.redactor.remember(text)
+      await this.checkAuthority()
+      if (!await apply(text))
+        throw new Error('The private fill target changed or is unavailable. Check request status before retrying.')
+
+      this.dirty = true
+      return { ok: true, filledFromSecret: true }
+    }
+    finally {
+      await field.dispose().catch(() => {})
+    }
+  }
+
   async fill({
     ref,
     selector,
@@ -2133,6 +2203,8 @@ export class BrowserSession {
     const isSecret = secret !== undefined
     if (isSecret)
       validateSecretSource(secret)
+    if (secret?.requestId && (ref || !selector || submit))
+      throw new Error('Use the approved CSS selector without ref or submit.')
     const page = await this.ensureOpen()
     const resolved = await this.resolveLocator(page, { ref, selector, timeoutMs })
     let locator = resolved.locator
@@ -2149,10 +2221,13 @@ export class BrowserSession {
     }
 
     const guard = isSecret
-      ? await this.markSecretTarget(page, resolved.frame, locator, timeoutMs)
+      ? await this.guardSecretTarget(page, resolved.frame, locator, timeoutMs, { mark: !secret.requestId })
       : null
 
     try {
+      if (secret?.requestId)
+        return await this.fillApproved(guard, locator, selector, secret.requestId)
+
       let text = value
       if (isSecret) {
         text = secret.file !== undefined
@@ -2191,7 +2266,7 @@ export class BrowserSession {
         await this.submitSecret(guard, resolved.locator, timeoutMs)
     }
     finally {
-      if (guard)
+      if (guard?.marker)
         await this.clearTargetMarker(guard)
     }
 

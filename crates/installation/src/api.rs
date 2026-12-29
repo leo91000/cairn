@@ -29,6 +29,37 @@ pub async fn dispatch(s: &Arc<Service>, input: &Input) -> Result<Value> {
 }
 
 async fn dispatch_inner(s: &Arc<Service>, input: &Input) -> Result<Value> {
+    if input.method == "POST"
+        && matches!(
+            input.path.as_str(),
+            "/api/secret-requests" | "/api/secret-references"
+        )
+    {
+        let owner = input.identity.as_ref().is_some_and(|identity| {
+            identity.role == crate::auth::InstallationRole::Owner && identity.mcp_scopes.is_none()
+        });
+        if !owner {
+            return Err(Error::forbidden(
+                "Private browser requests require the installation owner.",
+            ));
+        }
+        let auth = crate::authorization::Authorization::default();
+        return match input.path.as_str() {
+            "/api/secret-references" => {
+                Box::pin(crate::secret_handoff::references(
+                    s,
+                    input.body.clone(),
+                    None,
+                    auth,
+                ))
+                .await
+            }
+            _ if input.body["action"] == "list" => {
+                crate::secret_handoff::manage(s, input.body.clone(), auth).await
+            }
+            _ => crate::secret_handoff::decide(s, input.body.clone()).await,
+        };
+    }
     if under(&input.path, "/api/nodes") {
         return crate::nodes::admin(s, input).await;
     }
@@ -551,6 +582,7 @@ async fn chat_routes(s: &Arc<Service>, input: &Input, route: Route<'_>) -> Resul
                     matches!(
                         key.as_str(),
                         "text"
+                            | "allowSensitiveText"
                             | "attachmentIds"
                             | "mode"
                             | "provider"
