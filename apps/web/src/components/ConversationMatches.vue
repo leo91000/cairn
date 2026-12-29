@@ -34,6 +34,7 @@ const {
   selected,
   passage,
   newer,
+  activityChanged,
   current,
   index,
   error,
@@ -62,6 +63,10 @@ const original = ref('')
 watch(selected, () => {
   observed.value = current.value
   original.value = version.value
+})
+watch(version, (value) => {
+  if (selected.value && value !== original.value)
+    activityChanged()
 })
 watch(passage, async (hit) => {
   if (!hit)

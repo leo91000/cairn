@@ -48,6 +48,13 @@ export function useConversationSearch(input: Ref<SearchChatsInput>, items: Ref<F
 
   onScopeDispose(cancel)
 
+  function activityChanged() {
+    // Preserve this obligation across Next/Previous, even if the new
+    // occurrence belongs to another conversation with no recent activity.
+    reloadOnReturn = true
+    newer.value = true
+  }
+
   // A streaming reply can advance without changing the chat summary. Check the
   // revision while the reader is visible, without replacing the text under it.
   watch(passage, (hit, _, cleanup) => {
@@ -68,7 +75,7 @@ export function useConversationSearch(input: Ref<SearchChatsInput>, items: Ref<F
           open: hit.anchor,
         })
         if (!signal.aborted && (response.stale || response.latestRevision !== observed))
-          newer.value = true
+          activityChanged()
       }
       catch { /* The next visible interval will try again. */ }
       finally {
@@ -142,10 +149,11 @@ export function useConversationSearch(input: Ref<SearchChatsInput>, items: Ref<F
           return
         if (response.stale) {
           error.value = open ? changed : 'These results changed. Search again to see the latest matches.'
-          if (open)
-            matches.value = matches.value.filter(hit => anchorKey(hit.anchor) !== anchorKey(open))
-          else
-            nextCursor.value = null
+          // A replaced revision may account for several hits across multiple
+          // pages. Restart from the same filters instead of reusing its cursor.
+          matches.value = []
+          nextCursor.value = null
+          reloadOnReturn = !!selected.value
           return
         }
 
@@ -241,6 +249,7 @@ export function useConversationSearch(input: Ref<SearchChatsInput>, items: Ref<F
     selected,
     passage,
     newer,
+    activityChanged,
     current,
     index,
     error,

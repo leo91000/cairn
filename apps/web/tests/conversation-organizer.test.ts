@@ -134,15 +134,51 @@ it('continues past empty pages and revalidates the precise anchor without report
   scope.stop()
 })
 
-it('rejects a stale occurrence and can return directly to the remaining results', async () => {
-  mocks.api.mockResolvedValueOnce(page([hit(0), hit(1)])).mockResolvedValueOnce({ ...page([]), stale: true })
-  const { search, scope } = start()
+it.each(['open', 'poll', 'continuation'])('retires all excerpts of a stale revision on %s and keeps the filters', async (step) => {
+  vi.stubGlobal('document', { hidden: false })
+  const stale = { ...page([]), stale: true }
+  const replacement = hit(0)
+  replacement.anchor.revision = 'v2'
+  const results = Array.from({ length: 20 }, (_, i) => hit(i))
+  mocks.api.mockResolvedValueOnce(page(results, 'old cursor'))
+  if (step === 'poll') {
+    mocks.api.mockResolvedValueOnce({ ...page([hit(0)]), latestRevision: '17' })
+    mocks.apiOnce.mockResolvedValueOnce(stale)
+  }
+  else {
+    mocks.api.mockResolvedValueOnce(stale)
+  }
+
+  mocks.api.mockResolvedValueOnce(page([replacement]))
+  const { search, scope, input } = start(true, [item('chat')], ['chat'])
   await vi.advanceTimersByTimeAsync(300)
-  await search.load(hit(0).anchor)
-  expect(search.error.value).toMatch(/changed/)
-  expect(search.passage.value).toBeUndefined()
-  search.back()
-  expect(search.hits.value).toEqual([hit(1)])
+
+  if (step === 'continuation') {
+    await search.load()
+    expect(search.hits.value).toEqual([])
+    expect(search.nextCursor.value).toBeNull()
+    expect(search.error.value).toMatch(/changed/)
+    search.refresh()
+  }
+  else {
+    await search.load(hit(0).anchor)
+    if (step === 'poll') {
+      await vi.advanceTimersByTimeAsync(6000)
+      expect(search.newer.value).toBe(true)
+      expect(search.passage.value).toEqual(hit(0))
+    }
+    else {
+      expect(search.error.value).toMatch(/changed/)
+      expect(search.passage.value).toBeUndefined()
+    }
+
+    search.back()
+  }
+
+  expect(search.hits.value).toEqual([])
+  await vi.advanceTimersByTimeAsync(1)
+  expect(search.hits.value).toEqual([replacement])
+  expect(JSON.parse(mocks.api.mock.calls.at(-1)![1].body)).toEqual(input.value)
   scope.stop()
 })
 
@@ -252,6 +288,7 @@ it('checks visible live passages without shifting text, acknowledging work or tr
   vi.stubGlobal('document', tab)
   mocks.api.mockResolvedValueOnce(page([hit(0)])).mockResolvedValueOnce({ ...page([hit(0)]), latestRevision: '17' })
   mocks.apiOnce.mockResolvedValueOnce({ ...page([hit(1)]), latestRevision: '18' })
+  mocks.api.mockResolvedValueOnce(page([hit(1)]))
   const { search, scope } = start(true)
   await vi.advanceTimersByTimeAsync(300)
   await search.load(hit(0).anchor)
