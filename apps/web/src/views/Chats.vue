@@ -13,6 +13,7 @@ import type { LiveWait } from '../chat-wait'
 import type { ConversationAction } from '../components/ConversationPanel.vue'
 import type { CachedHistory } from '../history-cache'
 import type { ResumeReasoningIntent } from '../speeds'
+import type { VisualSource } from '../visual-context'
 import {
   computed,
   inject,
@@ -127,6 +128,8 @@ import SubagentPanel from '../components/SubagentPanel.vue'
 import UiAlert from '../components/UiAlert.vue'
 import UiButton from '../components/UiButton.vue'
 import UiNotice from '../components/UiNotice.vue'
+import VisualComparison from '../components/VisualComparison.vue'
+import VisualEditor from '../components/VisualEditor.vue'
 import { contextNeedsAttention, contextSummary } from '../context-usage'
 import { drawerSwipe } from '../conversation-drawers'
 import { useConversationSide } from '../conversation-side'
@@ -654,6 +657,9 @@ const {
   attachmentStates,
   dragging,
   attachmentsBlocked,
+  editableImages,
+  imageSource,
+  saveImage,
   removeAttachment,
   clearAttachments,
   addFiles,
@@ -1045,6 +1051,58 @@ const vocabularyKey = computed(() => projectVocabularyKey(draftScope, (detail.va
 const suggestedTerms = computed(() => [...new Set([headerProject.value, ...skillNames.value])]
   .filter((term): term is string => !!term && term.length <= 80 && !/[=\r\n]/.test(term))
   .slice(0, 12))
+
+const visual = shallowRef<VisualSource>()
+const comparing = ref(false)
+const canEditImage = computed(() => !busy.value && !inactive.value && targetReady.value && !readOnly.value && !noAgent.value && !state.signingOut)
+const canCapture = computed(() => canEditImage.value && state.installationRole === 'owner' && attachments.value.length < MAX_ATTACHMENTS)
+const visualName = computed(() => {
+  const prefix = visual.value?.id ? 'annotated' : 'live'
+  let number = 1
+  const names = new Set(attachments.value.map(item => item.name))
+  while (names.has(`${prefix}-${number}.png`))
+    number++
+  return `${prefix}-${number}.png`
+})
+
+watch([dictationTarget, editing, canEditImage], () => {
+  visual.value = undefined
+  comparing.value = false
+})
+
+function annotate(id: string) {
+  const file = imageSource(id)
+  if (canEditImage.value && file)
+    visual.value = { file, id }
+}
+
+function capture(source: VisualSource) {
+  showLive.value = false
+  if (canCapture.value)
+    visual.value = source
+}
+
+function appendComment(comment: string) {
+  const next = [draft.value, comment].filter(Boolean).join('\n\n')
+  if (!canEditImage.value || next.length > 50000)
+    return 'Check access and keep the draft under 50,000 characters.'
+  draft.value = next
+}
+
+function attachVisual(source: VisualSource, file: File, comment: string) {
+  if (!canEditImage.value || visual.value !== source || (!source.id && !canCapture.value))
+    return 'Draft unavailable.'
+  const line = comment && `${file.name} — ${comment}`
+  if (line && draft.value.length + line.length + 2 > 50000)
+    return 'Shorten the comment to keep this draft under 50,000 characters.'
+  const problem = saveImage(source, file)
+  if (problem)
+    return problem
+  if (line)
+    appendComment(line)
+  visual.value = undefined
+  beginWriting()
+}
 
 function dictate() {
   const field = composerForm.value?.querySelector('textarea')
@@ -2332,7 +2390,23 @@ function key(event: KeyboardEvent) {
     v-if="showLive && detail"
     :key="detail.id"
     :chat-id="detail.id"
+    :can-capture="canCapture"
+    @capture="capture"
     @close="showLive = false"
+  />
+  <VisualEditor
+    v-if="visual"
+    :source="visual"
+    :filename="visualName"
+    :attach="attachVisual"
+    @close="visual = undefined"
+  />
+  <VisualComparison
+    v-if="comparing && editableImages.length >= 2"
+    :images="editableImages"
+    :previews="previews"
+    :append="appendComment"
+    @close="comparing = false"
   />
   <ConversationSharing
     v-if="sharing && detail"
@@ -2996,10 +3070,20 @@ function key(event: KeyboardEvent) {
                   :attachments="attachments"
                   :previews="previews"
                   :states="attachmentStates"
+                  :editable-images="editableImages"
                   :disabled="busy"
                   class="mb-1.5"
+                  @annotate="annotate"
                   @remove="removeAttachment"
                 />
+                <UiButton
+                  v-if="editableImages.length >= 2"
+                  size="small"
+                  :disabled="!canEditImage"
+                  @click="comparing = true"
+                >
+                  Compare images
+                </UiButton>
                 <p
                   v-if="planBlocked"
                   role="status"

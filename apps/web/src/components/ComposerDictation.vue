@@ -132,6 +132,11 @@ watch([current, () => props.draft], ([session, draft]) => {
   }
 })
 
+watch(() => [state.accountId, state.installationId, state.signingOut, state.authenticated], () => {
+  for (const session of sessions.values())
+    discard(session)
+}, { flush: 'sync' })
+
 function visibilityChanged() {
   if (document.hidden)
     pause(current.value)
@@ -301,6 +306,19 @@ async function transcribe(session: Session) {
   const audio = encodeAudio(session.audio)
   session.audio.fill(0)
   session.audio = undefined
+  const requestId = crypto.randomUUID()
+  const { accountId, installationId } = state
+  const cancel = () => {
+    if (state.accountId !== accountId || state.installationId !== installationId)
+      return
+    void apiOnce(`/chats/${session.chatId}/dictation`, {
+      method: 'POST',
+      signal: AbortSignal.timeout(10000),
+      body: JSON.stringify({ chatId: session.chatId, action: 'cancel', requestId }),
+    }).catch(() => {})
+  }
+
+  session.controller.signal.addEventListener('abort', cancel, { once: true })
   try {
     const result = await apiOnce<{ text: string }>(`/chats/${session.chatId}/dictation`, {
       method: 'POST',
@@ -308,14 +326,17 @@ async function transcribe(session: Session) {
       body: JSON.stringify({
         chatId: session.chatId,
         action: 'transcribe',
+        requestId,
         nodeId: session.node.id,
         audio,
         consent: true,
       }),
     })
+    session.controller.signal.removeEventListener('abort', cancel)
     review(session, result.text)
   }
   catch {
+    session.controller.signal.removeEventListener('abort', cancel)
     fail(session, 'Node transcription failed. Check node availability or choose another destination.')
   }
 }

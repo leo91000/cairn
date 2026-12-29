@@ -1,3 +1,4 @@
+import type { Page } from '@playwright/test'
 import { Buffer } from 'node:buffer'
 import { readFileSync } from 'node:fs'
 import {
@@ -9,6 +10,7 @@ import {
   test,
   useRelayForHttpMocks,
 } from './fixtures'
+import { filList, showWholeFil } from './navigation'
 
 test('unconfirmed deliveries preserve an image-only resend and leave the draft alone', async ({ page, workspace }) => {
   const chat = await workspace.api('/api/chats', 'POST', {})
@@ -320,4 +322,339 @@ test('uploads images and files, previews them and preserves attachments while ed
   await expect(page.getByRole('button', { name: 'Send', exact: true })).toBeDisabled()
   await tray.getByRole('button', { name: 'Remove large.dat' }).click()
   await expect(page.getByRole('button', { name: 'Send', exact: true })).toBeEnabled()
+})
+
+async function openDictation(page: Page) {
+  await page.getByRole('button', { name: 'Add images or files', exact: true }).click()
+  await page.getByRole('menuitem', { name: 'French dictation' }).click()
+  return page.getByRole('dialog', { name: 'French dictation' })
+}
+
+// Synthetic API boundaries only. No test opens a real microphone.
+async function mockSpeech(page: Page) {
+  await page.addInitScript(() => {
+    const permission = Object.assign(new EventTarget(), { state: 'granted' })
+    Object.defineProperty(navigator, 'permissions', { configurable: true, value: { query: async () => permission } })
+    window.addEventListener('revoke-microphone', () => {
+      permission.state = 'denied'
+      permission.dispatchEvent(new Event('change'))
+    })
+
+    class Engine {
+      static available = async ({ langs, processLocally }: { langs: string[], processLocally: boolean }) => langs[0] === 'fr-FR' && processLocally ? 'available' : 'unavailable'
+      local = false
+      lang = ''
+      get processLocally() { return this.local }
+      set processLocally(local: boolean) { this.local = local }
+      onstart = () => {}
+      onend = () => {}
+      onresult = (_: unknown) => {}
+      abort() {}
+      start() {
+        if (!this.processLocally || this.lang !== 'fr-FR')
+          throw new Error('French local recognition required')
+        this.onstart()
+      }
+
+      stop() {
+        window.addEventListener('deliver-transcript', () => {
+          this.onresult({ results: [{ isFinal: true, 0: { transcript: 'carne et a c p' } }] })
+          this.onend()
+        }, { once: true })
+      }
+    }
+
+    Object.defineProperty(window, 'SpeechRecognition', { configurable: true, value: Engine })
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: {
+        getUserMedia: async () => {
+          const track = {
+            stop() {
+              document.documentElement.dataset.micClosed = 'true'
+            },
+          }
+          return { getAudioTracks: () => [track], getTracks: () => [track] }
+        },
+      },
+    })
+
+    class Context {
+      sampleRate = 16000
+      audioWorklet = { addModule: async () => {} }
+      async resume() {}
+      async close() {}
+      createMediaStreamSource() {
+        return { connect: () => ({ connect() {} }) }
+      }
+    }
+
+    class Worklet {
+      port = {
+        onmessage: (_: unknown) => {},
+        postMessage: () => this.port.onmessage({ data: new Float32Array([0, 0.5, 0, -0.5]) }),
+      }
+    }
+
+    Object.defineProperty(window, 'AudioContext', { configurable: true, value: Context })
+    Object.defineProperty(window, 'AudioWorkletNode', { configurable: true, value: Worklet })
+  })
+}
+
+test('French local dictation follows edits and returns only to the original draft', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await useRelayForHttpMocks(page)
+  const first = await workspace.api('/api/chats', 'POST', {})
+  const second = await workspace.api('/api/chats', 'POST', {})
+  for (const [chat, title] of [[first, 'Dictation target'], [second, 'Separate draft']] as const) {
+    workspace.service.store.put('chats', { id: chat.id, title })
+    workspace.service.chatRun(chat.id, title)
+  }
+
+  await mockSpeech(page)
+  const requests: string[] = []
+  await page.route('**/dictation', (route) => {
+    requests.push(route.request().postDataJSON().action)
+    return route.fulfill({ json: { nodes: [] } })
+  })
+
+  await signIn(page, `/chats/${first.slug}`)
+  await showWholeFil(page)
+  const message = page.getByRole('textbox', { name: 'Message', exact: true })
+  await message.fill('Test ici.')
+  await message.evaluate((element: HTMLTextAreaElement) => element.setSelectionRange(4, 4))
+  const dialog = await openDictation(page)
+  await dialog.getByText(/^Vocabulary/).click()
+  await dialog.getByLabel('Project vocabulary').fill('carne=Cairn\na c p=ACP')
+  await dialog.getByRole('button', { name: 'Dictate on this device' }).click()
+  await expect(page.getByRole('button', { name: 'Stop dictation' })).toBeVisible()
+  await message.fill('Autre test ici.')
+  const row = (id: string) => filList(page).locator(`[data-fil-key="chat:${id}"]`)
+  await row(second.id).click()
+  await expect(page).toHaveURL(new RegExp(`/chats/${second.slug}$`))
+  await message.fill('Independent')
+  await page.evaluate(() => window.dispatchEvent(new Event('deliver-transcript')))
+  await expect(page.getByText('Review French dictation', { exact: true })).toBeHidden()
+  await expect(message).toHaveValue('Independent')
+  await row(first.id).click()
+  await page.getByRole('button', { name: 'Review', exact: true }).click()
+  const transcript = dialog.getByLabel('Reviewed transcript')
+  await expect(transcript).toHaveValue('Cairn et ACP')
+  await dialog.getByRole('button', { name: 'Restore original' }).click()
+  await expect(transcript).toHaveValue('carne et a c p')
+  await transcript.fill('Cairn et ACP')
+  await test.info().attach('dictation-review', { body: await dialog.screenshot({ animations: 'disabled' }), contentType: 'image/png' })
+  await dialog.getByRole('button', { name: 'Insert into draft' }).click()
+  await expect(message).toHaveValue('Autre test Cairn et ACP ici.')
+  expect(requests).not.toContain('transcribe')
+})
+
+test('node dictation requires a second confirmation and cancels in-flight audio on permission loss', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  await mockSpeech(page)
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  const records: Record<string, unknown>[] = []
+  const pending = Promise.withResolvers<void>()
+  await page.route('**/dictation', async (route) => {
+    const body = route.request().postDataJSON()
+    records.push(body)
+    if (body.action === 'transcribe') {
+      await pending.promise
+      return route.fulfill({ json: { text: 'Late transcript' } }).catch(() => {})
+    }
+
+    return route.fulfill({ json: { nodes: [{ id: 'fixture', name: 'Studio' }] } })
+  })
+  try {
+    await signIn(page, `/chats/${chat.id}`)
+    const message = page.getByRole('textbox', { name: 'Message', exact: true })
+    await message.fill('Before')
+    const dialog = await openDictation(page)
+    await dialog.getByRole('button', { name: 'Record for Studio' }).click()
+    await page.getByRole('button', { name: 'Stop dictation' }).click()
+    await page.getByRole('button', { name: 'Confirm destination' }).click()
+    await expect(page.locator('html')).toHaveAttribute('data-mic-closed', 'true')
+    expect(records.map(body => body.action)).toEqual(['status'])
+    await dialog.getByRole('button', { name: 'Send audio to Studio' }).click()
+    await expect.poll(() => records.length).toBe(2)
+    expect(records[1]).toMatchObject({
+      action: 'transcribe',
+      nodeId: 'fixture',
+      consent: true,
+      requestId: expect.any(String),
+      audio: 'AAAAQAAAAMA=',
+    })
+    await page.evaluate(() => window.dispatchEvent(new Event('revoke-microphone')))
+    await expect.poll(() => records.at(-1)).toEqual({ chatId: chat.id, action: 'cancel', requestId: records[1].requestId })
+    pending.resolve()
+    await expect(page.getByText('Dictation failed', { exact: true })).toBeVisible()
+    await expect(message).toHaveValue('Before')
+  }
+  finally {
+    pending.resolve()
+  }
+})
+
+async function syntheticImage(page: Page, type: string) {
+  return page.evaluate((type) => {
+    const canvas = document.createElement('canvas')
+    canvas.width = 400
+    canvas.height = 200
+    const context = canvas.getContext('2d')!
+    context.fillStyle = '#fff'
+    context.fillRect(0, 0, canvas.width, canvas.height)
+    context.fillStyle = '#183976'
+    context.fillRect(40, 20, 120, 40)
+    context.fillStyle = '#fff'
+    context.font = '16px sans-serif'
+    context.fillText('Continue', 65, 45)
+    context.fillStyle = '#213046'
+    context.fillText('Demo account', 41, 90)
+    return canvas.toDataURL(type).split(',')[1]
+  }, type)
+}
+
+test('redacted images upload only flattened pixels and retry with the same attachment', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  await workspace.api(`/api/chats/${chat.id}/pause`, 'POST', { paused: true })
+  await signIn(page, `/chats/${chat.id}`)
+  const uploads: string[] = []
+  await page.route(/\/attachments\/[^/?]+\?name=/, (route) => {
+    uploads.push(route.request().url())
+    if (uploads.length === 1)
+      return route.fulfill({ status: 503, json: { error: 'Temporary upload failure' } })
+    return route.continue()
+  })
+
+  const marker = Buffer.from('original-private-metadata')
+  const image = Buffer.from(await syntheticImage(page, 'image/png'), 'base64')
+  await page.getByLabel('Attach files', { exact: true }).setInputFiles({
+    name: 'original.png',
+    mimeType: 'image/png',
+    buffer: Buffer.concat([image, marker]),
+  })
+  await page.getByRole('button', { name: 'Annotate original.png' }).click()
+  const editor = page.getByRole('dialog', { name: 'Annotate image' })
+  await expect(editor.getByRole('button', { name: 'Replace in draft' })).toBeEnabled()
+  await editor.getByRole('button', { name: 'Redact' }).click()
+  await page.setViewportSize({ width: 390, height: 844 })
+  await editor.getByRole('combobox', { name: 'Zoom' }).selectOption({ label: '2×' })
+  const box = (await editor.locator('canvas').boundingBox())!
+  await page.mouse.move(box.x + box.width * 0.05, box.y + box.height * 0.34)
+  await page.mouse.down()
+  await page.mouse.move(box.x + box.width * 0.44, box.y + box.height * 0.53)
+  await page.mouse.up()
+  await expect(editor.getByRole('button', { name: 'Undo' })).toBeEnabled()
+  await page.setViewportSize({ width: 844, height: 390 })
+  await editor.getByRole('button', { name: 'Replace in draft' }).click()
+  await expect(page.getByRole('button', { name: 'Preview annotated-1.png' })).toBeVisible()
+  expect(uploads).toHaveLength(0)
+  const queue = page.getByRole('button', { name: 'Queue', exact: true })
+  await queue.click()
+  await expect(page.getByText('Temporary upload failure')).toBeVisible()
+  await queue.click()
+  await expect.poll(() => workspace.service.store.chatMessages(chat.id)).toHaveLength(1)
+  expect(uploads).toHaveLength(2)
+  expect(uploads[0]).toBe(uploads[1])
+  expect(uploads[0]).toContain('name=annotated-1.png')
+  const response = await page.request.get(`${uploads[0].split('?')[0]}/stream`)
+  expect(response.ok()).toBe(true)
+  const uploaded = await response.body()
+  expect(uploaded.includes(marker)).toBe(false)
+  const pixels = await page.evaluate(async (data) => {
+    const bytes = Uint8Array.from(atob(data), value => value.charCodeAt(0))
+    const bitmap = await createImageBitmap(new Blob([bytes], { type: 'image/png' }))
+    const canvas = document.createElement('canvas')
+    canvas.width = bitmap.width
+    canvas.height = bitmap.height
+    const context = canvas.getContext('2d')!
+    context.drawImage(bitmap, 0, 0)
+    return [80, 260].map(x => [...context.getImageData(x, 80, 1, 1).data])
+  }, uploaded.toString('base64'))
+  expect(pixels).toEqual([[0, 0, 0, 255], [255, 255, 255, 255]])
+})
+
+test('Live captures respect control, select a historical element and compare draft images locally', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  await signIn(page, `/chats/${chat.id}`)
+  const jpeg = await syntheticImage(page, 'image/jpeg')
+  const id = '1'.repeat(32)
+  let controlled = true
+  const actions: Record<string, unknown>[] = []
+  await page.route('**/live', (route) => {
+    const body = route.request().postDataJSON()
+    if (body.action === 'list') {
+      return route.fulfill({
+        json: {
+          sessions: [{
+            id,
+            title: 'Preview',
+            kind: 'browser',
+            remaining: 600,
+            ready: true,
+            controlled,
+          }],
+        },
+      })
+    }
+
+    actions.push(body)
+    return route.fulfill({
+      json: {
+        jpeg,
+        elements: [{
+          x: 0.1,
+          y: 0.1,
+          width: 0.3,
+          height: 0.2,
+        }],
+      },
+    })
+  })
+
+  const open = async () => {
+    await page.getByRole('button', { name: 'Add images or files' }).click()
+    await page.getByRole('menuitem', { name: 'Live capture' }).click()
+  }
+
+  await open()
+  const capture = page.getByRole('button', { name: 'Capture for draft' })
+  await expect(capture).toBeDisabled()
+  await expect(page.getByLabel('Browser viewport')).toBeDisabled()
+  controlled = false
+  await page.getByRole('dialog', { name: 'Live sessions' }).getByRole('button', { name: 'Refresh' }).click()
+  await expect(capture).toBeEnabled()
+  await capture.click()
+  const editor = page.getByRole('dialog', { name: 'Annotate image' })
+  const attach = editor.getByRole('button', { name: 'Attach to draft' })
+  await expect(attach).toBeEnabled()
+  await editor.getByRole('button', { name: 'Element' }).click()
+  const bounds = (await editor.locator('canvas').boundingBox())!
+  await page.mouse.click(bounds.x + bounds.width * 0.2, bounds.y + bounds.height * 0.2)
+  await expect(editor.getByRole('button', { name: 'Undo' })).toBeEnabled()
+  await editor.getByLabel('Draft comment').fill('Review the button contrast.')
+  await test.info().attach('live-annotation', { body: await editor.screenshot({ animations: 'disabled' }), contentType: 'image/png' })
+  await attach.click()
+  await expect(page.getByRole('button', { name: 'Preview live-1.png' })).toBeVisible()
+  await open()
+  await page.getByLabel('Browser viewport').selectOption('tablet')
+  await page.getByRole('button', { name: 'Resize and capture' }).click()
+  await attach.click()
+  await page.getByRole('button', { name: 'Compare images' }).click()
+  await page.getByLabel('After comment').fill('Check the new spacing.')
+  await page.getByRole('button', { name: 'Add comparison to draft' }).click()
+  const message = page.getByRole('textbox', { name: 'Message', exact: true })
+  await expect(message).toHaveValue(/Review the button contrast\.[\s\S]+Check the new spacing\./)
+  expect(actions).toEqual([
+    { chatId: chat.id, id, action: 'frame' },
+    {
+      chatId: chat.id,
+      id,
+      action: 'input',
+      event: { action: 'viewport', size: 'tablet' },
+    },
+  ])
+  expect(workspace.service.store.chatMessages(chat.id)).toHaveLength(0)
 })

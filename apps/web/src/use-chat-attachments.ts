@@ -1,10 +1,12 @@
 import type { Ref } from 'vue'
 import type { ChatAttachment } from '../../../packages/contracts/chats'
 import type { DraftState } from './attachments'
+import type { VisualSource } from './visual-context'
 import {
   computed,
   onBeforeUnmount,
   provide,
+  reactive,
   ref,
 } from 'vue'
 import { apiUpload } from './api'
@@ -36,6 +38,12 @@ export function useChatAttachments({
   // Per-item upload state: uploading during send, failed (retried by the next send), or rejected locally.
   const attachmentStates = ref<Record<string, DraftState>>({})
   const files = new Map<string, File>()
+  // A failed upload may have reached the server. Redaction is only offered
+  // before the first attempt so its promise about the original remains true.
+  const attempted = reactive(new Set<string>())
+  const editableImages = computed(() => attachments.value.filter(item =>
+    item.kind === 'image' && !!previews.value[item.id] && files.has(item.id) && !attempted.has(item.id)))
+  const imageSource = (id: string) => files.get(id)
   // The conversation each file was stored in: another one needs its own copy.
   const uploaded = new Map<string, string>()
   const dragging = ref(0)
@@ -48,6 +56,7 @@ export function useChatAttachments({
     delete previews.value[id]
     delete attachmentStates.value[id]
     files.delete(id)
+    attempted.delete(id)
     uploaded.delete(id)
     attachments.value = attachments.value.filter(attachment => attachment.id !== id)
   }
@@ -90,6 +99,39 @@ export function useChatAttachments({
         previews.value[id] = URL.createObjectURL(file)
       attachments.value.push(attachment)
     }
+  }
+
+  function saveImage(source: VisualSource, file: File) {
+    if (busy.value || !canAdd())
+      return 'Draft unavailable.'
+    const position = attachments.value.findIndex(item => item.id === source.id)
+    if (source.id && (position < 0 || files.get(source.id) !== source.file || attempted.has(source.id)))
+      return 'The original image is no longer editable.'
+
+    const remaining = attachments.value.filter(item => item.id !== source.id)
+    const selection = validateSelection(remaining.map(item => ({
+      size: item.size,
+      rejected: attachmentStates.value[item.id]?.status === 'rejected',
+    })), [file])
+    if (selection.error || selection.rejected[0])
+      return selection.error || selection.rejected[0]!
+
+    const id = crypto.randomUUID()
+    const preview = URL.createObjectURL(file)
+    if (source.id)
+      removeAttachment(source.id)
+    files.set(id, file)
+    previews.value[id] = preview
+    attachments.value.splice(source.id ? position : attachments.value.length, 0, {
+      id,
+      name: file.name,
+      size: file.size,
+      kind: 'image',
+      mediaType: file.type,
+      chatId: '',
+      digest: '',
+      createdAt: 0,
+    })
   }
 
   // An attachment already sent in this chat goes back into the draft as the same record; it has
@@ -141,8 +183,11 @@ export function useChatAttachments({
   async function uploadAttachments(chatId: string, selectedAttachments: ChatAttachment[], currentComposition: () => boolean) {
     // Items without a local file (reused or already sent records) are never uploaded again.
     const pendingUploads = selectedAttachments.filter(attachment => files.has(attachment.id) && uploaded.get(attachment.id) !== chatId)
-    for (const attachment of pendingUploads)
+    for (const attachment of pendingUploads) {
+      attempted.add(attachment.id)
       attachmentStates.value[attachment.id] = { status: 'uploading' }
+    }
+
     const results = await Promise.allSettled(pendingUploads.map(async (attachment) => {
       try {
         const saved = await apiUpload<ChatAttachment>(`/chats/${chatId}/attachments/${attachment.id}?name=${encodeURIComponent(attachment.name)}`, files.get(attachment.id)!, {
@@ -177,6 +222,9 @@ export function useChatAttachments({
     attachmentStates,
     dragging,
     attachmentsBlocked,
+    editableImages,
+    imageSource,
+    saveImage,
     removeAttachment,
     clearAttachments,
     addFiles,
