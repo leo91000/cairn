@@ -367,7 +367,12 @@ it('links followed GitHub issues and PRs without treating them as workflows', as
 it('shows shared GitHub failures and changed heads in resolved wait cards', async () => {
   const follow: ChatWakeup = {
     ...wakeup,
-    condition: { type: 'plugin', conditionType: 'github_follow', pluginId: 'github', input: { kind: 'pull', number: 7 } },
+    condition: {
+      type: 'plugin',
+      conditionType: 'github_follow',
+      pluginId: 'github',
+      input: { kind: 'pull', number: 7 },
+    },
   }
   for (const [state, tone, title, detail] of [
     ['completed', 'error', 'PR #7 · open', 'failures'],
