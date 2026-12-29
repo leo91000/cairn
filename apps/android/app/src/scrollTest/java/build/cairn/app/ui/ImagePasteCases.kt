@@ -440,6 +440,12 @@ abstract class ImagePasteCases {
                 return
             }
             if (sensitive) {
+                // Only the detail stream supplies this title here. Loading the target clears
+                // sensitive values pasted while the composer was already visible.
+                val title =
+                    compose.onNodeWithContentDescription("Titre de la conversation : ${chat.title}")
+                compose.waitUntil(10_000) { title.isDisplayed() }
+
                 val field = compose.onNode(hasSetTextAction())
                 val first = "ghp_0123456789abcdefghij"
                 val second = "Bearer SyntheticFixture000"
