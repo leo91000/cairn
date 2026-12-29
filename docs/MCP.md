@@ -256,9 +256,9 @@ to run sequentially, or two to allow overlap. Each trial consumes its own
 provider quota and uses the agent's usual run limits.
 
 Both public MCP and `cairn_installation` expose the same operations. The
-public grant needs `manage` for preview, both `manage` and `run` for launch
-and updates, and `read` for
-results. Discover connected models with `list_models` first. Availability
+public grant needs `manage` for preview, `read` for results, and all three
+scopes (`manage`, `run`, `read`) for launch and updates, which also return
+the complete results. Discover connected models with `list_models` first. Availability
 and quota can change after the preview.
 
 1. Call `preview_model_comparison` with `agentId`, `projectId` and two

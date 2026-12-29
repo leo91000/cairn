@@ -48,7 +48,7 @@ pub(crate) struct Authority {
     owner: Option<cairn_protocol::TaskAuthorGrant>,
     public_credential: Option<String>,
     public_scope: Option<&'static str>,
-    additional_public_scope: Option<&'static str>,
+    additional_public_scopes: Vec<&'static str>,
     guard: Option<Arc<LocalGuard>>,
     recheck_guard: Option<Arc<RecheckGuard>>,
     member: Option<Arc<MemberAgent>>,
@@ -278,7 +278,7 @@ impl Authority {
     }
 
     pub(crate) fn also_require_public_scope(mut self, scope: &'static str) -> Self {
-        self.additional_public_scope = Some(scope);
+        self.additional_public_scopes.push(scope);
         self
     }
 
@@ -336,10 +336,10 @@ impl Authority {
         if let Some(credential) = &self.public_credential {
             let required_scope = self.public_scope.unwrap_or("manage");
             crate::relay::authorize_plugin_mcp_scope(s, credential, required_scope).await?;
-            if let Some(additional) = self.additional_public_scope
-                && additional != required_scope
-            {
-                crate::relay::authorize_plugin_mcp_scope(s, credential, additional).await?;
+            for &additional in &self.additional_public_scopes {
+                if additional != required_scope {
+                    crate::relay::authorize_plugin_mcp_scope(s, credential, additional).await?;
+                }
             }
         }
         if let Some(expected) = &self.owner {
@@ -751,7 +751,7 @@ impl PluginPackageOperation {
                             "A current public MCP authorization is required.",
                         ));
                     }
-                    authority.additional_public_scope = Some("read");
+                    authority.additional_public_scopes.push("read");
                 }
                 if result_authority.is_some()
                     && public_resource_read.is_some()

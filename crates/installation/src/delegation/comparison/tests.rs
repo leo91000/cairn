@@ -422,14 +422,17 @@ async fn public_grant(s: &Service, revoke_after_capture: Option<&'static str>) {
 }
 
 #[tokio::test]
-async fn losing_either_public_scope_during_capture_prevents_publication() {
-    for revoked in ["manage", "run"] {
+async fn losing_any_public_scope_during_capture_prevents_publication() {
+    for revoked in ["manage", "run", "read"] {
         let f = Fixture::new("local").await;
         let args = request(&f).await;
         public_grant(&f.s, Some(revoked)).await;
         let error = Box::pin(crate::mcp_server::operation(
             &f.s,
-            ResumeContext::Public(vec!["manage".into(), "run".into()], Some(DIGEST.into())),
+            ResumeContext::Public(
+                vec!["manage".into(), "run".into(), "read".into()],
+                Some(DIGEST.into()),
+            ),
             "start_model_comparison",
             args,
         ))
@@ -464,7 +467,7 @@ async fn tools_share_the_same_result_and_recheck_grants() {
             .status,
         403
     );
-    for scope in ["manage", "run"] {
+    for scope in ["manage read", "run read", "manage run"] {
         assert_eq!(
             public(scope, "start_model_comparison", args.clone())
                 .await
@@ -473,10 +476,10 @@ async fn tools_share_the_same_result_and_recheck_grants() {
             403
         );
     }
-    let started = public("manage run", "start_model_comparison", args.clone())
+    let started = public("manage run read", "start_model_comparison", args.clone())
         .await
         .unwrap();
-    for scope in ["manage", "run"] {
+    for scope in ["manage read", "run read", "manage run"] {
         assert_eq!(
             public(
                 scope,
@@ -496,6 +499,24 @@ async fn tools_share_the_same_result_and_recheck_grants() {
             .unwrap(),
         started
     );
+    let [first, _] = candidates(&started);
+    f.s.chat_tick(&HashSet::new()).await.unwrap();
+    finish(&f.s, &first, RunStatus::Succeeded, &report().to_string()).await;
+    for (name, input) in [
+        ("start_model_comparison", args.clone()),
+        (
+            "update_model_comparison",
+            json!({"chatId":started["chatId"], "action":"stop"}),
+        ),
+    ] {
+        assert_eq!(
+            public("manage run", name, input).await.unwrap_err().status,
+            403
+        );
+    }
+    let unchanged = read(&f.s, &started["chatId"]).await;
+    assert_eq!(unchanged["stopped"], false);
+    assert_eq!(unchanged["candidates"][0]["report"], report()["summary"]);
     let caller =
         f.s.store
             .put_agent_fixture(json!({
@@ -1377,7 +1398,10 @@ async fn both_mcp_workers_can_resume_git_preparation_without_a_background_launch
             .unwrap();
     let bearer = bearer_for_agent(&f.s, text(&agent, "id"), "Compare models").await;
     for auth in [
-        Caller::Public(vec!["manage".into(), "run".into()], Some(DIGEST.into())),
+        Caller::Public(
+            vec!["manage".into(), "run".into(), "read".into()],
+            Some(DIGEST.into()),
+        ),
         Caller::Installation(bearer),
     ] {
         let args = request(&f).await;
@@ -1573,6 +1597,26 @@ async fn a_blocker_preserves_partial_evidence_and_never_invents_results() {
             assert_eq!(result["files"], report()["files"]);
             assert_eq!(result["changedTests"], true);
             assert_eq!(result["added"], 1);
+            let child = a.clone();
+            f.s.store
+                .transaction(move |db| {
+                    db.save_question(&serde_json::from_value(json!({
+                        "id": id(),
+                        "chatId": child,
+                        "runId": child,
+                        "status": "pending",
+                        "blocking": true,
+                        "fields": [{"id":"field","title":"Question"}],
+                    }))?)?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let pending = read(&f.s, &started["chatId"]).await;
+            let mut expected = result.clone();
+            expected["state"] = "question".into();
+            expected["canChoose"] = false.into();
+            assert_eq!(pending["candidates"][0], expected);
         } else {
             assert_eq!(
                 result["report"].as_str(),

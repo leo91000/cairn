@@ -617,6 +617,35 @@ fn result(
         .map(|(end, start)| end.saturating_sub(start).max(0));
     out.error = error.map(|s| s.chars().take(2000).collect());
     let reply = text(&run, "summary").trim();
+    // A finished turn can leave a question open. Keep its evidence even
+    // while the pending question determines the available actions.
+    let failed = out.error.is_some();
+    let finished = if status == "succeeded" && !running && !failed {
+        let report_state = if reply.is_empty() {
+            "missing"
+        } else if let Some(report) = parse_report(reply, &record.input.tests) {
+            out.tests = report.tests.into_iter().map(|test| test.status).collect();
+            out.files = report.files;
+            out.added = Some(report.added);
+            out.removed = Some(report.removed);
+            out.changed_tests = Some(report.changed_tests);
+            out.report = Some(report.summary);
+            "complete"
+        } else {
+            out.report = Some(super::truncated(reply));
+            "invalid"
+        };
+        if run["outcome"]["status"] == "blocked" {
+            out.error = run["outcome"]["reason"]
+                .as_str()
+                .map(|reason| reason.chars().take(2000).collect());
+            "blocked"
+        } else {
+            report_state
+        }
+    } else {
+        "stopped"
+    };
     let state = match status.as_str() {
         _ if stopped && !running && (questions > 0 || pending) => "stopped",
         "cancelled" if !running => "stopped",
@@ -624,33 +653,9 @@ fn result(
         "running" | "waiting" if running => status.as_str(),
         _ if running => "queued",
         "failed" | "interrupted" => "failed",
-        _ if out.error.is_some() => "failed",
+        _ if failed => "failed",
         _ if chat.paused && pending => "paused",
-        "succeeded" => {
-            let report_state = if reply.is_empty() {
-                "missing"
-            } else if let Some(report) = parse_report(reply, &record.input.tests) {
-                out.tests = report.tests.into_iter().map(|test| test.status).collect();
-                out.files = report.files;
-                out.added = Some(report.added);
-                out.removed = Some(report.removed);
-                out.changed_tests = Some(report.changed_tests);
-                out.report = Some(report.summary);
-                "complete"
-            } else {
-                out.report = Some(super::truncated(reply));
-                "invalid"
-            };
-            if run["outcome"]["status"] == "blocked" {
-                out.error = run["outcome"]["reason"]
-                    .as_str()
-                    .map(|reason| reason.chars().take(2000).collect());
-                "blocked"
-            } else {
-                report_state
-            }
-        }
-        _ => "stopped",
+        _ => finished,
     };
     out.state = state.into();
     out.can_retry = !parent.paused

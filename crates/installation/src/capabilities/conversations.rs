@@ -96,7 +96,7 @@ fn normalize<T: serde::de::DeserializeOwned + serde::Serialize>(input: Value) ->
 }
 
 impl ChatOperation {
-    fn needs_run_scope(&self) -> bool {
+    fn mutates_comparison(&self) -> bool {
         matches!(
             self.id,
             ChatOperationId::StartModelComparison | ChatOperationId::UpdateModelComparison
@@ -105,8 +105,8 @@ impl ChatOperation {
 
     pub(crate) fn mcp_descriptor(&self) -> Value {
         let mut operation = self.descriptor();
-        if self.needs_run_scope() {
-            operation["_meta"]["securitySchemes"][0]["scopes"] = json!(["manage", "run"]);
+        if self.mutates_comparison() {
+            operation["_meta"]["securitySchemes"][0]["scopes"] = json!(["manage", "run", "read"]);
         }
         if self.id == ChatOperationId::SendChatMessage {
             // The generated HTTP contract retains its queue default.
@@ -144,8 +144,9 @@ impl ChatOperation {
             && !matches!(context, ResumeContext::Human(_));
         let reader = super::personal::listing_reader(&context);
         context.require_scope(self.scope)?;
-        if self.needs_run_scope() {
+        if self.mutates_comparison() {
             context.require_scope("run")?;
+            context.require_scope("read")?;
         }
         // Git preparation can outlive the public request. Carry its grant
         // through capture, publication, and later controls over either child.
@@ -164,8 +165,10 @@ impl ChatOperation {
                 })?;
                 let mut proof =
                     super::plugin_packages::Authority::public_scoped(Some(digest), self.scope);
-                if self.needs_run_scope() {
-                    proof = proof.also_require_public_scope("run");
+                if self.mutates_comparison() {
+                    proof = proof
+                        .also_require_public_scope("run")
+                        .also_require_public_scope("read");
                 }
                 Some(crate::authorization::Authorization::live(s, proof))
             }
