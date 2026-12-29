@@ -262,13 +262,13 @@ it.each(['saved', 'rejected', 'signed-out'])('transfers this installation’s dr
   sessionStorage.setItem(`${newDraft}:plan`, 'true')
   sessionStorage.setItem(otherInstallation, 'Unrelated installation draft')
   sessionStorage.setItem(`${otherInstallation}:plan`, 'false')
-  sessionStorage.setItem(draftKey, 'Existing scoped text')
+  sessionStorage.setItem(draftKey, 'Existing scoped text ghp_0123456789abcdefghij')
   sessionStorage.setItem(`${draftKey}:plan`, 'false')
   sessionStorage.setItem(draftKey.replace('cairn-chat-draft:', 'cairn-chat-draft-meta:'), '250')
   if (outcome === 'signed-out')
     localStorage.setItem('cairn-draft-generation:account-id', '123')
 
-  const pending = transfer.transferInstallationDrafts('installation-id', new URL(child).hostname.split('.')[0]!, 'account-id')
+  const pending = transfer.transferInstallationDrafts('installation-id', new URL(child).hostname.split('.')[0]!, 'account-id', { conversationText: outcome === 'signed-out' ? undefined : 'Palette ghp_0123456789abcdefghij' })
   if (outcome === 'signed-out') {
     await expect(pending).resolves.toBeUndefined()
     expect(begin).not.toHaveBeenCalled()
@@ -285,8 +285,9 @@ it.each(['saved', 'rejected', 'signed-out'])('transfers this installation’s dr
   deliver({ kind: 'cairn-drafts-ready' })
   const [message, target] = frame.contentWindow.postMessage.mock.calls[0]!
   expect(target).toBe(child)
+  expect(message.conversationText).toBe('Palette ⟦hidden⟧')
   expect(message.drafts).toEqual({
-    [draftKey]: 'Existing scoped text',
+    [draftKey]: 'Existing scoped text ⟦hidden⟧',
     [`${draftKey}:plan`]: 'false',
     [newDraft]: 'New-chat text',
     [`${newDraft}:plan`]: 'true',

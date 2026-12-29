@@ -1,11 +1,16 @@
 package build.cairn.app.ui
 
+import android.app.Application
+import android.content.ClipData
+import android.content.ClipboardManager
 import androidx.compose.foundation.layout.Column
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
+import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextLayoutResult
+import androidx.test.core.app.ApplicationProvider
 import build.cairn.app.data.*
 import kotlinx.serialization.json.*
 import org.junit.*
@@ -19,6 +24,31 @@ internal fun SemanticsNodeInteraction.ruleLayout(): AnnotatedString {
 
 abstract class RulesEditorCases {
     @get:Rule val compose = createComposeRule()
+
+    @Test
+    fun mainAgentPromptRedactsClipboardBeforeSavingRestoringOrOpeningAConversation() {
+        var asked: String? = null
+        val restoration = StateRestorationTester(compose)
+        restoration.setContent {
+            CairnTheme { RuleAskField("Décrire la règle") { asked = it } }
+        }
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val field = compose.onNodeWithTag("rule-ask")
+        field.performClick()
+        compose.runOnIdle {
+            app.getSystemService(ClipboardManager::class.java)
+                .setPrimaryClip(
+                    ClipData.newPlainText("fixture", "before ghp_0123456789abcdefghij after")
+                )
+        }
+        field.performSemanticsAction(SemanticsActions.PasteText)
+        val expected = "before [secret retiré] after"
+        field.assertTextContains(expected)
+        restoration.emulateSavedInstanceStateRestore()
+        compose.onNodeWithTag("rule-ask").assertTextContains(expected)
+        compose.onNodeWithContentDescription("Confier à l’agent principal").performClick()
+        compose.runOnIdle { assertEquals(expected, asked) }
+    }
 
     @Test
     fun savedSourceKeepsCommentsWhitespaceAndUnicode() {

@@ -13,6 +13,7 @@ import {
   scheduledWakeup,
   shownWaitNotice,
 } from '../src/chat-delivery'
+import { secretDraft } from '../src/secret-draft'
 import { chat as chatFixture } from './chat-fixture'
 
 function message(id: string, overrides: Partial<ChatMessage> = {}): ChatMessage {
@@ -278,6 +279,29 @@ describe('returned messages', () => {
     expect(restoredComposer(returned, 'plan\n\nfollow-up').text).toBe('plan\n\nfollow-up')
     // Only whole blocks count: a short message inside another word still comes back.
     expect(restoredComposer([message('ok', { text: 'ok' })], 'Tokens look wrong').text).toBe('ok\n\nTokens look wrong')
+  })
+
+  it('redacts individual returned messages once and keeps prior draft reviews independent', () => {
+    const privacy = secretDraft(() => {})
+    const partial = '-----BEGIN PRIVATE KEY-----'
+    const example = 'ghp_0123456789abcdefghij'
+    const items = [message('first', { text: partial }), message('second', { text: example })]
+    privacy.draft.value = `draft ${example}`
+    const restore = (messages: ChatMessage[]) => {
+      privacy.draft.value = restoredComposer(messages, privacy.draft.value, undefined, privacy.returnedText).text
+    }
+
+    restore(items)
+    const saved = privacy.draft.value
+    expect(saved).toMatch(/^⟦hidden \d+⟧\n\n⟦hidden \d+⟧\n\ndraft ⟦hidden 1⟧$/)
+    expect(privacy.detections.value).toHaveLength(3)
+    privacy.restore(saved)
+    restore(items)
+    expect(privacy.draft.value).toBe(saved)
+    expect(privacy.detections.value).toHaveLength(0)
+    restore([message('third', { text: example })])
+    expect(privacy.reviewItems.value).toHaveLength(4)
+    expect(privacy.detections.value).toHaveLength(1)
   })
 
   it('restores a reused upload only once when both messages return together', () => {

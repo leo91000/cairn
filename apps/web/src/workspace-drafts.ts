@@ -1,3 +1,5 @@
+import { redactSecrets } from './sensitive-text'
+
 interface WorkspaceDraft {
   text: string | null
   plan: string | null
@@ -181,7 +183,8 @@ function readSessionDraft(key: string): WorkspaceDraft {
         }
     const inherited = parseInheritedWorkingDrafts(parsed.inherited)
     const rev = validDraftRev(parsed.rev) ? parsed.rev : undefined
-    const text = sessionStorage.getItem(key)
+    const rawText = sessionStorage.getItem(key)
+    const text = rawText && redactSecrets(rawText)
     const plan = sessionStorage.getItem(`${key}:plan`)
     if (text !== null && plan === null)
       return { text: null, plan: null }
@@ -490,7 +493,11 @@ function readBatch(key: string): DraftBatch | undefined {
     if (typeof batch?.expiresAt === 'number' && Array.isArray(batch.entries)) {
       return {
         expiresAt: batch.expiresAt,
-        entries: batch.entries,
+        entries: batch.entries.map((entry: [string, WorkspaceDraft]) => {
+          if (Array.isArray(entry) && typeof entry[1]?.text === 'string')
+            entry[1].text = redactSecrets(entry[1].text)
+          return entry
+        }),
         inherited: parseInheritedWorkingDrafts(batch.inherited),
       }
     }
@@ -1061,6 +1068,8 @@ function storeDraft(
   { previousKey, allowEmptyBackup = false }: { previousKey?: string, allowEmptyBackup?: boolean } = {},
 ) {
   const current = working && workspaceDraftStorageScope(working.scope) === workspaceDraftStorageScope(scope) ? working : undefined
+  if (draft.text)
+    draft = { ...draft, text: redactSecrets(draft.text) }
   const previousEntry = entries.get(key)
   const previousKeyEntry = previousKey ? entries.get(previousKey) : undefined
   const inherited = mergeInheritedWorkingDrafts(

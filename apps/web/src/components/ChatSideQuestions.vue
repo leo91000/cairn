@@ -16,6 +16,7 @@ import { askChatSideQuestion } from '../../../../packages/contracts/generated/as
 import { cancelChatSideQuestion } from '../../../../packages/contracts/generated/cancelChatSideQuestion'
 import { analytics } from '../analytics'
 import { api } from '../api'
+import { guardChatInput } from '../guard-chat-input'
 import {
   ArrowUpRight,
   ChevronLeft,
@@ -511,6 +512,8 @@ defineExpose({
             :aria-label="quote ? 'Your question about this passage' : itemId ? 'Your question about this reply' : 'Your question'"
             :placeholder="itemId ? 'What would you like to clarify?' : 'Ask a side question…'"
             :autofocus="asking"
+            @paste.capture="guardChatInput"
+            @input.capture="guardChatInput"
             @keydown.enter="key"
           />
           <button

@@ -55,8 +55,18 @@ abstract class QueueStripCases {
             ),
         )
 
-    @Test
-    fun queuedMessagesStayReadableAndOfferEveryActionFromTheSheet() {
+    @Test fun queuedMessagesStayReadableAndOfferEveryActionFromTheSheet() = queueJourney(false)
+
+    @Test fun steeringAQueuedFalsePositiveRequiresFreshConsentEvenAfterCancel() = queueJourney(true)
+
+    private fun queueJourney(review: Boolean) {
+        val synthetic = "ghp_0123456789abcdefghij"
+        val queued =
+            if (review)
+                messages.mapIndexed { index, message ->
+                    if (index == 0) message.copy(text = synthetic) else message
+                }
+            else messages
         MockWebServer().use { server ->
             val calls = CopyOnWriteArrayList<Triple<String, String, String>>()
             val chat =
@@ -70,7 +80,7 @@ abstract class QueueStripCases {
                             chatId = "6cc6efab-10af-54c7-a91b-dcff664166a1",
                             status = "running",
                         ),
-                    messages = messages,
+                    messages = queued,
                     updatedAt = System.currentTimeMillis(),
                 )
             // A neighbour enables the conversation pager, whose swipe must not steal the queue's.
@@ -160,7 +170,7 @@ abstract class QueueStripCases {
                                 else ->
                                     if (path.contains("/messages/")) {
                                         if (request.method == "DELETE") """{"deleted":true}"""
-                                        else wireJson.encodeToString(messages.first())
+                                        else wireJson.encodeToString(queued.first())
                                     } else if (path.endsWith("/pause"))
                                         wireJson.encodeToString(chat)
                                     else if (path.endsWith("/models"))
@@ -219,6 +229,27 @@ abstract class QueueStripCases {
                     .isNotEmpty()
             }
             compose.onNodeWithText("Envoyé quand l’agent aura fini · 3").assertIsDisplayed()
+            if (review) {
+                settle()
+                compose.onNodeWithText("Maintenant").performClick()
+                compose.onNodeWithText("Transmettre en clair").assertIsDisplayed()
+                compose
+                    .onNode(hasText(synthetic, substring = true) and hasAnyAncestor(isDialog()))
+                    .assertDoesNotExist()
+                compose.onNodeWithText("Annuler").performClick()
+                compose.runOnIdle { assertTrue(calls.none { it.first == "PUT" }) }
+                compose.onNodeWithText(synthetic).performClick()
+                compose.onNodeWithText("Envoyer maintenant").performClick()
+                compose.onNodeWithText("Transmettre en clair").performClick()
+                compose.waitUntil(15000) { calls.any { it.first == "PUT" } }
+                val request = calls.single { it.first == "PUT" }
+                val sent = wireJson.parseToJsonElement(request.third).jsonObject
+                assertEquals(JsonPrimitive("steer"), sent["mode"])
+                assertEquals(JsonPrimitive(synthetic), sent["text"])
+                assertEquals(JsonPrimitive(true), sent["allowSensitiveText"])
+                settle()
+                return
+            }
             compose.onNodeWithText(long).assertIsDisplayed()
             compose.onNodeWithText("+ 2 autres messages").assertIsDisplayed()
             compose.onNodeWithText("Et relance la CI une fois que c’est fait.").assertDoesNotExist()
@@ -248,6 +279,7 @@ abstract class QueueStripCases {
             val steer =
                 wireJson.parseToJsonElement(calls.first { it.first == "PUT" }.third).jsonObject
             assertEquals("steer", steer.getValue("mode").jsonPrimitive.content)
+            assertFalse("allowSensitiveText" in steer)
             assertEquals(long, steer.getValue("text").jsonPrimitive.content)
             settle()
 
