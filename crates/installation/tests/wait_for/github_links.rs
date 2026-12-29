@@ -1887,6 +1887,25 @@ async fn detaching_a_child_drops_only_requester_dependent_subscribers() {
         )
         .await
         .unwrap();
+    // A profile grant alone deliberately leaves the run supplier unset.
+    let agent_id = text(&requester, "id");
+    let path = format!("/api/agents/{agent_id}/plugin-grants");
+    let current = common::owner_api_route(&f.s, "GET", &path, json!({}))
+        .await
+        .unwrap();
+    common::owner_api_route(
+        &f.s,
+        "PUT",
+        &path,
+        json!({
+            "agentId": agent_id,
+            "revision": current["revision"],
+            "grants": current["grants"],
+            "runCredentialInstances": [f.instance],
+        }),
+    )
+    .await
+    .unwrap();
     common::relay_fixture::allow_member(&f.s, "member", text(&requester, "id")).await;
     let parent =
         f.s.chat_create(json!({"agentId":requester["id"]}))
