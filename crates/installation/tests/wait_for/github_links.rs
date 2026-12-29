@@ -1971,3 +1971,42 @@ async fn a_hidden_issue_read_fences_a_visible_alias_first_response() {
     let refreshed = list(&f.s, "alice", &query).await;
     assert_eq!(refreshed["links"][0]["status"], "closed");
 }
+
+#[tokio::test]
+async fn changed_protection_retracts_an_empty_required_set_before_group_dispatch() {
+    let f = Fixture::new().await;
+    let task = f.target().await;
+    let mut node = pr_checks::follow_pr();
+    f.github.state(&json!({"pr":node}));
+    let group = f
+        .group(
+            "all",
+            vec![
+                json!({"type":"github_pr_checks","projectId":f.project,"prNumber":7,"headSha":SHA}),
+                json!({"type":"task_finished","chatId":task["chatId"]}),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        group["wakeup"]["members"][0]["observation"]["pluginResult"]["conclusion"],
+        "no_required_checks"
+    );
+    f.finish().await;
+
+    node["baseRef"] = pr_checks::pr(&[], &["new-required"])["baseRef"].clone();
+    f.github.state(&json!({"pr":node}));
+    change(&f, "alice", item(&f, "refresh")).await;
+    poll_once(&f.s).await.unwrap();
+    let links = list(&f.s, "alice", &format!("chatId={}", f.chat)).await;
+    assert_eq!(links["links"][0]["checks"], "pending");
+    assert_eq!(links["links"][0]["headSha"], SHA);
+
+    f.set_status(&task, "succeeded").await;
+    wait_for::tick_groups(&f.s, &HashSet::new()).await.unwrap();
+    let ready = f.s.chat_detail(&f.chat).await.unwrap();
+    let members = &ready["wakeup"]["observation"]["members"];
+    assert_eq!(members[0]["result"]["state"], "unavailable", "{members}");
+    assert!(members[0]["result"]["pluginResult"].is_null());
+    assert!(members[1]["result"].is_object());
+}

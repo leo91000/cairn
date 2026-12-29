@@ -1678,10 +1678,15 @@ fn reconcile_refresh(
                             .any(|value| value.as_str() == Some(blocker.as_str()))
                     })
                 });
+            // The required set can change without a push. Both the check
+            // observer and a full snapshot can report an empty set.
+            let outdated_checks = ["success", "no_required_checks"].iter().any(|value| {
+                contradicted("checks", value, snapshot.checks.as_deref())
+                    || contradicted("conclusion", value, snapshot.checks.as_deref())
+            });
             let invalidated = new_blocker
+                || outdated_checks
                 || contradicted("review", "approved", snapshot.review.as_deref())
-                || contradicted("checks", "success", snapshot.checks.as_deref())
-                || contradicted("conclusion", "success", snapshot.checks.as_deref())
                 || (checks_only(member) && snapshot.status != "open")
                 || contradicted("mergeable", "mergeable", snapshot.mergeable.as_deref())
                 || contradicted("status", "open", Some(&snapshot.status));
