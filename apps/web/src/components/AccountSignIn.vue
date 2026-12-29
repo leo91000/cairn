@@ -58,7 +58,12 @@ const profiles = computed(() => {
   const words = search.value.trim().toLowerCase().split(/\s+/)
   return keyProviders.value.filter(item => words.every(word => [item.id, item.name].some(value => value.toLowerCase().includes(word))))
 })
-const profile = computed(() => profiles.value.find(item => item.id === modelProvider.value))
+
+function qualificationOnly(item: ApiKeyProvider) {
+  return item.id.startsWith('qualification-only-')
+}
+
+const profile = computed(() => profiles.value.find(item => item.id === modelProvider.value && !qualificationOnly(item)))
 watch(search, () => {
   if (acp.value && !props.account && !profile.value)
     modelProvider.value = ''
@@ -462,9 +467,12 @@ async function close() {
                   name="acp-profile"
                   class="mt-0.5 size-4 w-4!"
                   :value="item.id"
-                  :disabled="busy || !!account"
+                  :disabled="busy || !!account || qualificationOnly(item)"
                 >
-                <span class="wrap-anywhere">{{ item.name }}</span>
+                <span class="wrap-anywhere">
+                  <strong v-if="qualificationOnly(item)" class="block text-muted">Unavailable for connection</strong>
+                  {{ item.name }}
+                </span>
               </label>
             </div>
           </fieldset>
