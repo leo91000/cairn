@@ -302,3 +302,37 @@ async fn a_page_offset_cannot_skip_matches_in_a_rewritten_document() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn plan_hits_and_direct_lookup_preserve_anonymous_plans_and_sqlite_identity() {
+    fixture(|db| {
+        for (id, label) in [
+            (Some(json!(null)), "first"),
+            (Some(json!(null)), "second"),
+            (None, "missing"),
+            (Some(json!(1)), "superseded"),
+            (Some(json!("1")), "text"),
+            (Some(json!(1.0)), "numeric"),
+        ] {
+            let mut payload = json!({
+                "item": { "type": "proposed_plan", "text": format!("Plan {label}") }
+            });
+            if let Some(id) = id {
+                payload["item"]["id"] = id;
+            }
+            db.event(ID, &EventKind::ItemCompleted, "", Some(&payload))?;
+        }
+
+        let mut request = input("Plan");
+        request.source = Some(SearchSource::Plan);
+        let hits = search(db, request.clone(), None)?.hits;
+        let labels = hits.iter().map(|hit| hit.after.trim()).collect::<Vec<_>>();
+        assert_eq!(labels, ["numeric", "text", "missing", "second", "first"]);
+        for hit in hits {
+            request.open = Some(hit.anchor.clone());
+            assert_eq!(search(db, request.clone(), None)?.hits, [hit]);
+        }
+        Ok(())
+    })
+    .await;
+}

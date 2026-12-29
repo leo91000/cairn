@@ -2,7 +2,12 @@
 //! Reuse timeline hydration for messages so later edits replace streamed drafts.
 //! Proposal events have no timeline card. Their partial index holds IDs only.
 use super::{Chat, text::readable};
-use crate::{error::Result, store::Db, timeline};
+use crate::{
+    chats::{ItemId, item_id},
+    error::Result,
+    store::Db,
+    timeline,
+};
 use cairn_contracts::{SearchAnchor, SearchSource, TimelineContent};
 use rusqlite::{OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
@@ -88,7 +93,7 @@ fn message(db: &Db<'_>, chat: &str, id: &str) -> Result<Option<Document>> {
 /// reader does. Reading identities alone avoids hydrating superseded bodies.
 fn current_plans(db: &Db<'_>, chat: &str) -> Result<HashSet<i64>> {
     let mut statement = db.0.prepare_cached(
-        "SELECT id, json_quote(json_extract(payload,'$.item.id')),
+        "SELECT id, json_extract(payload,'$.item.id'),
             COALESCE(CAST(json_extract(payload,'$.item.request_id') AS TEXT),''),
             (SELECT max(id) FROM events
              WHERE chat_id=p.chat_id AND id<p.id
@@ -103,12 +108,16 @@ fn current_plans(db: &Db<'_>, chat: &str) -> Result<HashSet<i64>> {
     )?;
     let mut rows = statement.query([chat])?;
     let mut requests = HashMap::new();
-    let mut in_turn: HashMap<String, (i64, String)> = HashMap::new();
+    let mut in_turn: HashMap<ItemId, (i64, String)> = HashMap::new();
     let mut turn = None;
     let mut visible = HashSet::new();
     while let Some(row) = rows.next()? {
         let id: i64 = row.get(0)?;
-        let item: String = row.get(1)?;
+        let Some(item) = item_id(row.get_ref(1)?) else {
+            // An anonymous proposal cannot supersede another one.
+            visible.insert(id);
+            continue;
+        };
         let mut request: String = row.get(2)?;
         let boundary: Option<i64> = row.get(3)?;
         if boundary != turn {

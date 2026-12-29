@@ -1857,11 +1857,10 @@ async fn groups_and_search_obey_account_scope_across_all_three_transports() {
     let chat = app.finished_chat().await;
     let chat_id = text(&chat, "id");
     let path = format!("/api/chats/{chat_id}");
-    let title = json!({ "title": "Launch rehearsal" });
-    assert_eq!(
-        app.request(&app.owner, "PUT", &path, title).await.0,
-        StatusCode::OK
-    );
+    let detail = app.get(&app.owner, &path).await;
+    let title = json!({ "title": "Launch rehearsal", "revision": detail["revision"] });
+    let (status, renamed) = app.request(&app.owner, "PUT", &path, title).await;
+    assert_eq!(status, StatusCode::OK, "{renamed}");
 
     let groups = "/api/chats/organize";
     let search = "/api/chats/search";

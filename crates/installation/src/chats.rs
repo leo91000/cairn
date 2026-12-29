@@ -33,7 +33,7 @@ use crate::{
     store::Db,
     validation::text,
 };
-pub(crate) use handoff::{handoff_context, manual_invocation, manual_mentions};
+pub(crate) use handoff::{ItemId, handoff_context, item_id, manual_invocation, manual_mentions};
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
