@@ -148,6 +148,7 @@ async function decide(item: SecretRequest, action: 'approve' | 'deny' | 'revoke'
         <p class="text-xs wrap-anywhere">
           {{ agent }} · <bdi>{{ item.origin }}</bdi> · {{ new Date(item.expiresAt).toLocaleTimeString() }}
         </p>
+        <code dir="ltr" class="block text-xs wrap-anywhere">{{ item.selector }}</code>
       </div>
       <template v-if="item.status === 'pending'">
         <UiButton size="small" :disabled="busy" @click="decide(item, 'deny')">

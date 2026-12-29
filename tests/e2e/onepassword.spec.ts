@@ -178,6 +178,13 @@ test('private browser fills require a checked reference, consent and one matchin
     selector: '#password',
     expiresAt: Date.now() + 600000,
   }
+  const other = {
+    ...request,
+    requestId: '00000000-0000-4000-8000-000000000046',
+    selector: '#username',
+    status: 'approved',
+  }
+  const requests = [other, request]
   const accountId = '00000000-0000-4000-8000-000000000043'
   const reference = 'op://demo/site/password'
   const profile = {
@@ -200,10 +207,11 @@ test('private browser fills require a checked reference, consent and one matchin
     const body = route.request().postDataJSON()
     if (body.action !== 'list') {
       decisions.push(body)
-      request.status = body.action === 'approve' ? 'approved' : 'revoked'
+      const target = requests.find(item => item.requestId === body.requestId)!
+      target.status = body.action === 'approve' ? 'approved' : 'revoked'
     }
 
-    return route.fulfill({ json: { agentId: MAIN_AGENT_ID, requests: [request] } })
+    return route.fulfill({ json: { agentId: MAIN_AGENT_ID, requests } })
   })
   await page.route('**/secret-references', (route) => {
     const body = route.request().postDataJSON()
@@ -260,7 +268,12 @@ test('private browser fills require a checked reference, consent and one matchin
   validated = false
   browsing = false
   await page.goto(workspacePath(`/chats/${chat.id}`))
-  await page.getByRole('button', { name: 'Review fill' }).click()
+  const cards = page.getByRole('region', { name: 'Private requests' })
+  const password = cards.getByRole('article').filter({ hasText: request.selector })
+  const username = cards.getByRole('article').filter({ hasText: other.selector })
+  await expect(password).toContainText(request.origin)
+  await expect(username).toContainText(request.origin)
+  await password.getByRole('button', { name: 'Review fill' }).click()
   const consent = page.getByRole('dialog', { name: 'Private 1Password request' })
   await expect(consent).toContainText(request.origin)
   await expect(consent).toContainText(request.selector)
@@ -284,8 +297,11 @@ test('private browser fills require a checked reference, consent and one matchin
   expect(decisions).toEqual([])
   await consent.screenshot({ path: testInfo.outputPath('private-fill.png') })
   await approve.click()
-  await page.getByRole('button', { name: 'Revoke fill' }).click()
-  await expect(page.getByRole('region', { name: 'Private requests' })).toHaveCount(0)
+  await expect(cards.getByRole('button', { name: 'Revoke fill' })).toHaveCount(2)
+  await password.getByRole('button', { name: 'Revoke fill' }).click()
+  await expect(password).toHaveCount(0)
+  await username.getByRole('button', { name: 'Revoke fill' }).click()
+  await expect(cards).toHaveCount(0)
   expect(decisions).toEqual([
     {
       chatId: chat.id,
@@ -296,6 +312,7 @@ test('private browser fills require a checked reference, consent and one matchin
       verification,
     },
     { chatId: chat.id, action: 'revoke', requestId: request.requestId },
+    { chatId: chat.id, action: 'revoke', requestId: other.requestId },
   ])
   expect(workspace.service.store.chatMessages(chat.id)).toHaveLength(0)
 })
