@@ -1544,6 +1544,114 @@ async fn captured_review(s: &Service, chat: &str) -> String {
 }
 
 #[tokio::test]
+async fn review_of_a_completed_native_chat_survives_node_disable_but_send_requires_admission() {
+    use cairn_installation::config::id;
+
+    let root = TempDir::new().unwrap();
+    let (s, client) = main_client(&root).await;
+    let mut node = s
+        .store
+        .put_node_fixture(json!({
+            "id": id(),
+            "runtimeId": "development",
+            "capabilities": { "backend": "native" },
+            "nativeEnabled": true,
+            "nativeAccounts": [],
+        }))
+        .await
+        .unwrap();
+    let agent = s
+        .agent_fixture(
+            json!({
+                "name": "Native reviewer",
+                "access": { "backend": "native", "nodes": [node["id"]] },
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let chat = id();
+    common::add_run(
+        &s.store,
+        &json!({
+            "chatId": chat,
+            "nodeId": node["id"],
+            "status": "succeeded",
+            "createdAt": 0,
+            "snapshot": { "agent": agent },
+        }),
+    )
+    .await;
+    let revision = captured_review(&s, &chat).await;
+    node["nativeEnabled"] = false.into();
+    s.store.put_node_fixture(node).await.unwrap();
+
+    let app = common::relay_fixture::router(s.clone()).await.unwrap();
+    let owner = common::RelayContext::new(&common::relay_fixture::context(&s).await);
+    let path = format!("/api/chats/{chat}/review");
+    let request = |action: &str| json!({ "chatId": chat, "action": action, "revision": revision });
+    let member = common::relay_fixture::member_context(&s, "ungranted-reader").await;
+    let member = common::RelayContext::new(&member);
+    let (status, denied) = account_http(&app, &member, "POST", &path, request("open")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+
+    for action in ["list", "open", "file", "guide"] {
+        let mut args = request(action);
+        if action == "file" {
+            args["path"] = "main.rs".into();
+        }
+        let (status, response) = account_http(&app, &owner, "POST", &path, args.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{action}: {response}");
+        for internal in [false, true] {
+            let read = client.caller(internal, &["read"]);
+            let rpc = read("read_chat_review", args.clone()).await;
+            assert_eq!(result(&rpc), &response, "{action}");
+        }
+    }
+
+    let comment = id();
+    let mut mark = request("mark");
+    mark["path"] = "main.rs".into();
+    mark["read"] = true.into();
+    let draft = json!({
+        "chatId": chat,
+        "action": "draft",
+        "revision": revision,
+        "id": comment,
+        "path": "main.rs",
+        "line": 1,
+        "side": "new",
+        "comment": "Handle startup errors",
+    });
+    for args in [mark, draft] {
+        let (status, response) = account_http(&app, &owner, "POST", &path, args.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        let rpc = public_call(&s, &["manage"], "update_chat_review", args).await;
+        assert_eq!(result(&rpc), &response);
+    }
+    let opened = public_call(&s, &["read"], "read_chat_review", request("open")).await;
+    assert_eq!(result(&opened)["files"][0]["read"], true);
+    assert_eq!(result(&opened)["drafts"][0]["id"], comment);
+
+    let mut send = request("send");
+    send["version"] = result(&opened)["version"].clone();
+    let (status, denied) = account_http(&app, &owner, "POST", &path, send.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+    let denied = public_call(&s, &["run"], "send_chat_review", send).await;
+    assert_eq!(denied["result"]["isError"], true, "{denied}");
+    let retained = public_call(&s, &["read"], "read_chat_review", request("open")).await;
+    assert_eq!(result(&retained), result(&opened));
+
+    let mut remove = request("remove");
+    remove["id"] = comment.into();
+    let (status, removed) = account_http(&app, &owner, "POST", &path, remove.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{removed}");
+    assert_eq!(removed["drafts"], json!([]));
+    let rpc = public_call(&s, &["manage"], "update_chat_review", remove).await;
+    assert_eq!(result(&rpc), &removed);
+}
+
+#[tokio::test]
 async fn review_tools_share_patches_but_only_the_reader_can_submit_their_batch_once() {
     let root = TempDir::new().unwrap();
     let (s, client, target) = main_client_with_target(&root).await;
