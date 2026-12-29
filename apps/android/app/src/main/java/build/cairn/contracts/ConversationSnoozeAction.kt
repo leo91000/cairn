@@ -28,4 +28,18 @@ sealed interface ConversationSnoozeAction {
     class B() : ConversationSnoozeAction {
         init {}
     }
+
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @Serializable
+    @SerialName("wait")
+    data class C(
+        val finishedAt: Long,
+        val trigger: SnoozeTrigger,
+        val until: Long,
+    ) : ConversationSnoozeAction {
+        init {
+            require(finishedAt in 1L..9007199254740991L)
+            require(until in 1L..9007199254740991L)
+        }
+    }
 }
