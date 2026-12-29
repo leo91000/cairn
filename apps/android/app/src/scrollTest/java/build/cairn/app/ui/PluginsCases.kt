@@ -1463,19 +1463,34 @@ abstract class PluginsCases {
                 }
             server.start()
             show(server) { vm, state -> PluginScreen(vm, state, "onepassword") {} }
+            // The account panel and access summary load independently above the program card.
+            // Let both settle before scrolling so the first tap stays on the button.
+            val check = hasText("Vérifier op") and isEnabled()
             compose.waitUntil(30000) {
-                compose.onAllNodesWithText("Vérifier op").fetchSemanticsNodes().isNotEmpty()
+                compose.onAllNodesWithText("Show vaults").fetchSemanticsNodes().isNotEmpty() &&
+                    compose
+                        .onAllNodesWithText("Agents autorisés : Cairn")
+                        .fetchSemanticsNodes()
+                        .isNotEmpty() &&
+                    compose.onAllNodes(check).fetchSemanticsNodes().isNotEmpty()
             }
-            compose.onNodeWithText("Vérifier op").performScrollTo().performClick()
+            compose.onNode(check).performScrollTo().assertIsDisplayed().performClick()
+
+            val install = hasText("Installer op 2.41.0") and isEnabled()
             compose.waitUntil(30000) {
-                compose.onAllNodesWithText("Installer op 2.41.0").fetchSemanticsNodes().isNotEmpty()
+                compose.onAllNodes(install).fetchSemanticsNodes().isNotEmpty()
             }
-            compose.onNodeWithText("Installer op 2.41.0").performScrollTo().performClick()
+            compose.onNode(install).performScrollTo().assertIsDisplayed().performClick()
+
+            val restore = hasText("Restaurer op 2.39.0") and isEnabled()
             compose.waitUntil(30000) {
-                compose.onAllNodesWithText("op · Version 2.41.0").fetchSemanticsNodes().isNotEmpty()
+                compose
+                    .onAllNodesWithText("op · Version 2.41.0")
+                    .fetchSemanticsNodes()
+                    .isNotEmpty() && compose.onAllNodes(restore).fetchSemanticsNodes().isNotEmpty()
             }
             capture("plugin-program-installed")
-            compose.onNodeWithText("Restaurer op 2.39.0").performScrollTo().performClick()
+            compose.onNode(restore).performScrollTo().assertIsDisplayed().performClick()
             compose.waitUntil(30000) {
                 compose.onAllNodesWithText("op · Version 2.39.0").fetchSemanticsNodes().isNotEmpty()
             }
