@@ -21,6 +21,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio_util::sync::CancellationToken;
+use unicode_normalization::UnicodeNormalization;
 
 #[derive(Default)]
 pub(crate) struct Clips(Mutex<BTreeMap<String, (Instant, CancellationToken)>>);
@@ -195,7 +196,12 @@ fn vocabulary(entries: BTreeMap<String, String>) -> Result<BTreeMap<String, Stri
     let invalid = || Error::bad("Use up to 64 distinct aliases of 1–80 characters each.");
     let mut normalized = BTreeMap::new();
     for (alias, term) in entries {
-        let key = alias.trim().to_lowercase().replace('’', "'");
+        let key = alias
+            .trim()
+            .nfc()
+            .collect::<String>()
+            .to_lowercase()
+            .replace('’', "'");
         let value = term.trim();
         if key.is_empty()
             || value.is_empty()
@@ -213,6 +219,7 @@ fn vocabulary(entries: BTreeMap<String, String>) -> Result<BTreeMap<String, Stri
 fn suggest(original: &str, terms: &BTreeMap<String, String>) -> Result<String> {
     // Try all whole aliases beginning at this boundary. A longer partial
     // word must not hide a shorter complete alias (e.g. "a b" in "a bc").
+    let original = original.nfc().collect::<String>();
     let word = |c: char| c.is_alphanumeric() || c == '_' || ('\u{300}'..='\u{36f}').contains(&c);
     let longest = terms
         .keys()
@@ -363,6 +370,20 @@ mod tests {
             assert!(transcript(invalid).is_err());
         }
         assert_eq!(transcript(" Échec.\n".as_bytes()).unwrap(), "Échec.");
+    }
+
+    #[test]
+    fn vocabulary_matches_canonically_equivalent_french_without_altering_raw_text() {
+        let terms = vocabulary(BTreeMap::from([("a cé pé".into(), "ACP".into())])).unwrap();
+        let original = "a ce\u{301} pe\u{301}";
+        assert_eq!(suggest(original, &terms).unwrap(), "ACP");
+        assert!(
+            vocabulary(BTreeMap::from([
+                ("a cé pé".into(), "ACP".into()),
+                (original.into(), "other".into()),
+            ]))
+            .is_err()
+        );
     }
 
     #[test]

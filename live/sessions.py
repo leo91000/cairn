@@ -200,6 +200,12 @@ class Session:
         except TimeoutError as error:
             raise web.HTTPGatewayTimeout() from error
         finally:
+            # The worker may still execute a command after our caller leaves.
+            # Retire the session before releasing the lock. The sweeper will
+            # close its socket, and no new viewer can take control in between.
+            if not ack.done() or ack.cancelled():
+                self.expiry = 0
+                self.revoke()
             self.pending_input = None
 
     async def agent_frame(self, event=None, annotation=None):

@@ -1,3 +1,8 @@
+// The recipient sees all images in attachment order, including reused ones.
+export function imageOrdinal(attachments: { id: string, kind: string }[], id: string) {
+  return attachments.filter(item => item.kind === 'image').findIndex(item => item.id === id) + 1
+}
+
 export interface Region {
   x: number
   y: number

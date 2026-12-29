@@ -2,11 +2,13 @@
 import type { ChatAttachment } from '../../../../packages/contracts/chats'
 import { computed, onMounted, ref } from 'vue'
 import { analytics } from '../analytics'
+import { imageOrdinal } from '../visual-context'
 import Modal from './Modal.vue'
 import UiButton from './UiButton.vue'
 
 const props = defineProps<{
   images: ChatAttachment[]
+  attachments: ChatAttachment[]
   previews: Record<string, string>
   append: (comment: string) => string | undefined
 }>()
@@ -25,10 +27,13 @@ function size(event: Event, id: string) {
   dimensions.value[id] = `${image.naturalWidth} × ${image.naturalHeight}`
 }
 
+function ordinal(id: string) {
+  return imageOrdinal(props.attachments, id)
+}
+
 function add() {
   const labels = chosen.value.map((id, index) => {
-    const position = props.images.findIndex(image => image.id === id)
-    return `${index ? 'After' : 'Before'} (image ${position + 1}) — ${comments.value[index].trim()}`
+    return `${index ? 'After' : 'Before'} (image ${ordinal(id)}) — ${comments.value[index].trim()}`
   })
   error.value = props.append(labels.join('\n')) ?? ''
   if (!error.value)
@@ -57,8 +62,8 @@ onMounted(() => analytics.track('visual_comparison_opened'))
           <label class="grid min-w-0 gap-1">
             {{ label }}
             <select v-model="chosen[index]" class="w-full rounded-lg border border-line p-2" @change="comments[index] = ''">
-              <option v-for="(image, position) in images" :key="image.id" :value="image.id">
-                {{ position + 1 }} · {{ image.name }}
+              <option v-for="image in images" :key="image.id" :value="image.id">
+                {{ ordinal(image.id) }} · {{ image.name }}
               </option>
             </select>
           </label>

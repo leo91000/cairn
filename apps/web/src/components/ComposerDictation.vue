@@ -25,6 +25,7 @@ interface Destination { id: string, name: string }
 
 interface Session {
   key: string
+  projectKey: string
   chatId?: string
   draft: string
   at: number
@@ -111,6 +112,12 @@ watch(current, (session, previous) => {
   if (session && props.disabled)
     discard(session)
 })
+// A project selection can change without loading a different draft. Never
+// reuse the previous project's vocabulary or pending review in that case.
+watch([current, () => props.projectKey], ([session, projectKey]) => {
+  if (session && session.projectKey !== projectKey)
+    discard(session)
+})
 watch(() => props.covered, (covered) => {
   if (covered)
     pause(current.value)
@@ -157,7 +164,7 @@ onBeforeUnmount(() => {
 })
 
 function open(at: number) {
-  if (props.disabled || props.covered)
+  if (!props.target || props.disabled || props.covered)
     return
   if (current.value) {
     current.value.modal = true
@@ -172,6 +179,7 @@ function open(at: number) {
 
   const session = shallowReactive<Session>({
     key: props.target,
+    projectKey: props.projectKey,
     chatId: props.chatId,
     draft: props.draft,
     at,

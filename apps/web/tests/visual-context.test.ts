@@ -1,6 +1,7 @@
 import { expect, it, vi } from 'vitest'
 import {
   dragArea,
+  imageOrdinal,
   paint,
   pixels,
   pointInImage,
@@ -83,4 +84,15 @@ it('crops and redacts every fractional edge in natural image coordinates', () =>
   expect(ctx.translate).toHaveBeenCalledWith(-50, -20)
   expect(ctx.fillRect).toHaveBeenCalledWith(60, 40, 101, 41)
   expect(ctx.fillStyle).toBe('#000')
+})
+
+it('numbers compared images after reused images and skips non-image attachments', () => {
+  const attachments = [
+    { id: 'reused', kind: 'image' },
+    { id: 'note', kind: 'file' },
+    { id: 'before', kind: 'image' },
+    { id: 'after', kind: 'image' },
+  ]
+  expect(imageOrdinal(attachments, 'before')).toEqual(2)
+  expect(imageOrdinal(attachments, 'after')).toEqual(3)
 })

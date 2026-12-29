@@ -210,6 +210,31 @@ class Live(unittest.IsolatedAsyncioTestCase):
             )
         await self.call("stop")
 
+    async def test_cancelled_worker_input_cannot_outlive_a_control_handoff(self):
+        for kind in ("android", "nodeBrowser"):
+            worker = await self.start(kind)
+            self.session.frame = b"ready"
+            command = asyncio.create_task(self.session.agent_frame({"action": "key", "key": "Enter"}))
+            await worker.receive_json(timeout=4)
+            human = asyncio.create_task(self.session.take("human"))
+            command.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await command
+            with self.assertRaises(web.HTTPConflict):
+                await human
+            self.assertFalse(self.session.active())
+
+    async def test_worker_timeout_retires_session_before_takeover(self):
+        worker = await self.start("nodeBrowser")
+        self.session.frame = b"ready"
+        self.session.supports_elements = True
+        command = asyncio.create_task(self.session.agent_frame({"action": "viewport", "size": "tablet"}))
+        await worker.receive_json(timeout=4)
+        with self.assertRaises(web.HTTPGatewayTimeout):
+            await command
+        with self.assertRaises(web.HTTPConflict):
+            await self.session.take("human")
+
     async def test_emulator_controls_send_explicit_values(self):
         worker, viewer = await self.emulator_viewer()
 

@@ -11,7 +11,7 @@ import {
   test,
   useRelayForHttpMocks,
 } from './fixtures'
-import { filList, showWholeFil } from './navigation'
+import { chooseTarget, filList, showWholeFil } from './navigation'
 
 test('unconfirmed deliveries preserve an image-only resend and leave the draft alone', async ({ page, workspace }) => {
   const chat = await workspace.api('/api/chats', 'POST', {})
@@ -451,6 +451,51 @@ test('French local dictation follows edits and returns only to the original draf
   expect(requests).not.toContain('transcribe')
 })
 
+test('the plain draft stays distinct from a link to the same project during dictation', async ({ page, workspace }) => {
+  const project = await workspace.service.project({ name: 'Speech project', path: workspace.projectPath })
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await mockSpeech(page)
+  await signIn(page, `/chats?project=${project.id}`)
+  await page.getByRole('navigation', { name: 'Workspace navigation' }).getByRole('link', { name: 'New conversation', exact: true }).click()
+  await expect(page).toHaveURL(/\/chats$/)
+  const message = page.getByRole('textbox', { name: 'Message', exact: true })
+  await message.fill('Test ici.')
+  await chooseTarget(page, 'Project', 'Speech project')
+  const dialog = await openDictation(page)
+  await dialog.getByRole('button', { name: 'Dictate on this device' }).click()
+  await expect(page.getByRole('button', { name: 'Stop dictation' })).toBeVisible()
+  await page.goBack()
+  await expect(message).toHaveValue('')
+  await expect(page.locator('html')).toHaveAttribute('data-mic-closed', 'true')
+  await page.evaluate(() => window.dispatchEvent(new Event('deliver-transcript')))
+  await expect(page.getByText('Review French dictation', { exact: true })).toBeHidden()
+  await page.goForward()
+  await expect(message).toHaveValue('Test ici.')
+  await page.getByRole('button', { name: 'Review', exact: true }).click()
+  await expect(dialog.getByLabel('Reviewed transcript')).toHaveValue('carne et a c p')
+})
+
+test('opening a new conversation preserves an existing conversation’s dictation caret', async ({ page, workspace }) => {
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await mockSpeech(page)
+  await signIn(page, `/chats/${chat.slug}`)
+  const message = page.getByRole('textbox', { name: 'Message', exact: true })
+  await message.fill('Test ici.')
+  await message.evaluate((element: HTMLTextAreaElement) => element.setSelectionRange(4, 4))
+  const dialog = await openDictation(page)
+  await dialog.getByRole('button', { name: 'Dictate on this device' }).click()
+  await expect(page.getByRole('button', { name: 'Stop dictation' })).toBeVisible()
+  await page.getByRole('navigation', { name: 'Workspace navigation' }).getByRole('link', { name: 'New conversation', exact: true }).click()
+  await expect(page.locator('html')).toHaveAttribute('data-mic-closed', 'true')
+  await page.evaluate(() => window.dispatchEvent(new Event('deliver-transcript')))
+  await page.goBack()
+  await page.getByRole('button', { name: 'Review', exact: true }).click()
+  await dialog.getByLabel('Reviewed transcript').fill('Cairn')
+  await dialog.getByRole('button', { name: 'Insert into draft' }).click()
+  await expect(message).toHaveValue('Test Cairn ici.')
+})
+
 test('a fresh conversation retires the previous unsent dictation at the same address', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 })
   await mockSpeech(page)
@@ -479,6 +524,26 @@ test('the mobile questionnaire stops the microphone and leaves its answer blank'
   await page.evaluate(() => window.dispatchEvent(new Event('deliver-transcript')))
   await expect(page.getByRole('button', { name: 'Send answer', exact: true })).toBeDisabled()
   await page.getByRole('button', { name: 'No longer needed', exact: true }).click()
+  await page.getByRole('button', { name: 'Review', exact: true }).click()
+  await expect(dialog.getByLabel('Reviewed transcript')).toHaveValue('carne et a c p')
+})
+
+test('a pending review protects even an empty draft from a queued edit', async ({ page, workspace }) => {
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  await workspace.api(`/api/chats/${chat.id}/pause`, 'POST', { paused: true })
+  await mockSpeech(page)
+  await signIn(page, `/chats/${chat.id}`)
+  const message = page.getByRole('textbox', { name: 'Message', exact: true })
+  await message.fill('Queued')
+  await page.getByRole('button', { name: 'Queue', exact: true }).click()
+  await expect(message).toHaveValue('')
+  const dialog = await openDictation(page)
+  await dialog.getByRole('button', { name: 'Dictate on this device' }).click()
+  await page.getByRole('button', { name: 'Stop dictation' }).click()
+  await page.evaluate(() => window.dispatchEvent(new Event('deliver-transcript')))
+  await page.getByRole('button', { name: /^Queued message options/ }).first().click()
+  await page.getByRole('dialog', { name: 'Queued message' }).getByRole('button', { name: 'Edit', exact: true }).click()
+  await expect(message).toHaveValue('')
   await page.getByRole('button', { name: 'Review', exact: true }).click()
   await expect(dialog.getByLabel('Reviewed transcript')).toHaveValue('carne et a c p')
 })
