@@ -332,6 +332,11 @@ fn main() {
         ChatGoal,
         ChatFollowup,
         UpdateChatFollowupInput,
+        GithubProject,
+        GithubLink,
+        GithubLinks,
+        ListGithubLinksInput,
+        UpdateGithubLinksInput,
         UpdateChatGoalInput,
         ChatRequester,
         ConversationRequester,
@@ -393,6 +398,8 @@ fn main() {
         POST "/chats/{chatId}/pause" => setChatPaused(SetChatPausedInput) -> Chat;
         POST "/chats/{chatId}/stop" => stopChat(ChatInput) -> Chat;
         POST "/chats/{chatId}/compact" => compactChat(ChatInput) -> Chat;
+        GET "/github-links" => listGithubLinks(ListGithubLinksInput) -> GithubLinks, {"optionalQuery": ["chatId", "repository", "number", "alertsOnly"], "query": ["chatId", "repository", "number", "alertsOnly"]};
+        POST "/chats/{chatId}/github-links" => updateGithubLinks(UpdateGithubLinksInput) -> GithubLinks;
         POST "/chats/{chatId}/followups" => updateChatFollowup(UpdateChatFollowupInput) -> ChatFollowup;
         POST "/chats/{chatId}/goal" => updateChatGoal(UpdateChatGoalInput) -> Chat;
         POST "/chats/{chatId}/resume" => resumeChat(ResumeChatInput) -> ConversationExecution;

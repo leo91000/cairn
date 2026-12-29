@@ -5413,6 +5413,131 @@
       "additionalProperties": false,
       "type": "object"
     },
+    "GithubLink": {
+      "properties": {
+        "alerts": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "blocking": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "chatId": {
+          "type": "string"
+        },
+        "checks": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "events": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "headSha": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "pattern": "^(pull|issue)$",
+          "type": "string"
+        },
+        "mergeable": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "number": {
+          "format": "int32",
+          "type": "integer"
+        },
+        "observedAt": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "projectId": {
+          "type": "string"
+        },
+        "repository": {
+          "type": "string"
+        },
+        "review": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "type": "string"
+        },
+        "unavailable": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "chatId",
+        "projectId",
+        "repository",
+        "number",
+        "kind",
+        "status",
+        "blocking",
+        "events",
+        "alerts",
+        "unavailable"
+      ],
+      "type": "object"
+    },
+    "GithubLinks": {
+      "properties": {
+        "links": {
+          "items": {
+            "$ref": "#/definitions/GithubLink"
+          },
+          "type": "array"
+        },
+        "projects": {
+          "items": {
+            "$ref": "#/definitions/GithubProject"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "links",
+        "projects"
+      ],
+      "type": "object"
+    },
+    "GithubProject": {
+      "properties": {
+        "projectId": {
+          "type": "string"
+        },
+        "repository": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "projectId",
+        "repository"
+      ],
+      "type": "object"
+    },
     "HistoryPage": {
       "properties": {
         "entries": {
@@ -6048,6 +6173,38 @@
         "chats",
         "hasMore"
       ],
+      "type": "object"
+    },
+    "ListGithubLinksInput": {
+      "additionalProperties": false,
+      "properties": {
+        "alertsOnly": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "chatId": {
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "number": {
+          "format": "int32",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "repository": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
       "type": "object"
     },
     "ListHookRuleRunsInput": {
@@ -12110,6 +12267,60 @@
       ],
       "type": "object"
     },
+    "UpdateGithubLinksInput": {
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "pattern": "^(link|unlink|refresh|remind|ack|wait)$",
+          "type": "string"
+        },
+        "chatId": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "events": {
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "headSha": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "pattern": "^(pull|issue)$",
+          "type": "string"
+        },
+        "number": {
+          "format": "int32",
+          "type": "integer"
+        },
+        "projectId": {
+          "type": "string"
+        },
+        "timeoutSeconds": {
+          "format": "int32",
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "chatId",
+        "action",
+        "projectId",
+        "kind",
+        "number"
+      ],
+      "type": "object"
+    },
     "UpdateMcpInput": {
       "additionalProperties": false,
       "properties": {
@@ -13038,6 +13249,9 @@
     "GetPlacementInput": "deserialize",
     "GetStaleDiskCleanupInput": "deserialize",
     "GetTaskStorageLimitsInput": "deserialize",
+    "GithubLink": "deserialize",
+    "GithubLinks": "deserialize",
+    "GithubProject": "deserialize",
     "HistoryPage": "deserialize",
     "HookRule": "serialize",
     "HookRuleCatalog": "serialize",
@@ -13071,6 +13285,7 @@
     "ListChatSideQuestionsOutput": "deserialize",
     "ListChatsInput": "deserialize",
     "ListChatsOutput": "deserialize",
+    "ListGithubLinksInput": "deserialize",
     "ListHookRuleRunsInput": "deserialize",
     "ListHookRuleRunsOutput": "serialize",
     "ListHookRuleTemplatesInput": "deserialize",
@@ -13251,6 +13466,7 @@
     "TurnTiming": "serialize",
     "UpdateChatFollowupInput": "deserialize",
     "UpdateChatGoalInput": "deserialize",
+    "UpdateGithubLinksInput": "deserialize",
     "UpdateMcpInput": "deserialize",
     "UpdateNodeInput": "deserialize",
     "UpdateNodeStorageInput": "deserialize",
