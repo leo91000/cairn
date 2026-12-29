@@ -63,6 +63,20 @@ class VoiceComposerTest {
     }
 
     @Test
+    fun queuedMessageEditsHaveNoDictationAndInvalidateAnOpenMenu() {
+        val composer = ComposerState(ChatDraft())
+        var openings = 0
+        val before = checkNotNull(composer.dictationAction { openings++ })
+        composer.editing = "queued"
+        assertNull(composer.dictationAction { openings++ })
+        before()
+        assertEquals(0, openings)
+        composer.editing = null
+        checkNotNull(composer.dictationAction { openings++ }).invoke()
+        assertEquals(1, openings)
+    }
+
+    @Test
     fun completedSkillRemainsASeparateWord() {
         for (text in listOf("Use \$fo here", "Use \$for here", "Use \$fmt here")) {
             val composer = ComposerState(ChatDraft(text = text))

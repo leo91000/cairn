@@ -3,6 +3,7 @@ package build.cairn.app.ui
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
+import androidx.compose.ui.unit.IntSize
 import androidx.test.core.app.ApplicationProvider
 import build.cairn.app.data.*
 import java.io.ByteArrayOutputStream
@@ -18,6 +19,19 @@ import org.robolectric.annotation.GraphicsMode
 @Config(sdk = [36])
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class VisualDraftTest {
+    @Test
+    fun croppedPreviewsFitBothAxesAtNormalAndMaximumZoom() {
+        fun frame(width: Int, height: Int) =
+            VisualFrame(Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888))
+        val strip = frame(1, 1024)
+        assertEquals(IntSize(1, 360), strip.previewExtent(296, 360, 1f))
+        assertEquals(IntSize(1, 1440), strip.previewExtent(296, 360, 4f))
+        val wide = frame(1024, 1)
+        assertEquals(IntSize(296, 1), wide.previewExtent(296, 360, 1f))
+        assertEquals(IntSize(1184, 1), wide.previewExtent(296, 360, 4f))
+        assertEquals(IntSize(720, 1440), frame(512, 1024).previewExtent(296, 360, 4f))
+    }
+
     @Test
     fun redactionIsOpaqueAfterCropAndTheOriginalIsNotRetained() {
         val image = Bitmap.createBitmap(128, 64, Bitmap.Config.ARGB_8888)

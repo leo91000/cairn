@@ -20,6 +20,10 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
+/** A menu or permission dialog can outlive a transition into editing a queued message. */
+internal fun ComposerState.dictationAction(open: () -> Unit): (() -> Unit)? =
+    if (editing != null) null else ({ if (editing == null) open() })
+
 /** The private answer field can appear while this composer stays mounted. */
 @Composable
 internal fun StopVoiceWhenCovered(voice: VoiceDraft, questions: List<String>, covered: Boolean) {
@@ -117,6 +121,7 @@ internal fun VoiceComposer(
     }
 
     fun begin(node: DictationNode?) {
+        if (composer.editing != null) return
         if (!context.hasMicrophoneAccess()) {
             permission.launch(Manifest.permission.RECORD_AUDIO)
             return

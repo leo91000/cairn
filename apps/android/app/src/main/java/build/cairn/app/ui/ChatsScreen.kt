@@ -2456,6 +2456,7 @@ internal fun ChatPage(
                                 if (
                                     readOnly ||
                                         noAgent ||
+                                        composer.editing != null ||
                                         (voice != null &&
                                             (voice.editing != composer.editing ||
                                                 ((chat != null || id == null) &&
@@ -2715,10 +2716,11 @@ internal fun ChatPage(
                                         if (attaching)
                                             AttachSheet(
                                                 remaining = 8 - composer.attachments.size,
-                                                dictate = {
-                                                    beginWriting()
-                                                    dictating = true
-                                                },
+                                                dictate =
+                                                    composer.dictationAction {
+                                                        beginWriting()
+                                                        dictating = true
+                                                    },
                                                 annotate = visualPicker,
                                                 attach = { uris, staged ->
                                                     composer.attach(vm, uris, staged = staged)

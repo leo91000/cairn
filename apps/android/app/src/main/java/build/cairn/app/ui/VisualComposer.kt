@@ -24,9 +24,11 @@ import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -34,6 +36,7 @@ import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.*
 import java.io.ByteArrayOutputStream
 import java.io.File
+import kotlin.math.roundToInt
 import kotlinx.coroutines.*
 
 internal fun decodeFrame(
@@ -204,7 +207,7 @@ internal fun VisualComposer(
     if (frame == null) {
         if (before != null)
             Row(verticalAlignment = Alignment.CenterVertically) {
-                FramePreview(before, Modifier.width(64.dp).heightIn(max = 72.dp))
+                StaticPreview(before, Modifier.width(64.dp).heightIn(max = 72.dp))
                 TextButton({ vm.visualDraft = draft.reopen() }, Modifier.weight(1f)) {
                     Text("Capture épinglée · ouvrir ou comparer avec une autre image via + ou Live")
                 }
@@ -294,7 +297,7 @@ internal fun VisualComposer(
                     if (before != null) {
                         Text("Vérifiez aussi le thème et la révision des captures.")
                         Text("Avant · ${before.dimensions}")
-                        FramePreview(before, Modifier.fillMaxWidth())
+                        StaticPreview(before, Modifier.fillMaxWidth())
                         if (before.comment.isNotBlank()) Text(before.comment)
                         if (
                             before.dimensions != frame.dimensions || before.framing != frame.framing
@@ -418,10 +421,13 @@ private fun FrameEditor(
             Text("Défaire")
         }
     }
-    BoxWithConstraints(Modifier.fillMaxWidth().heightIn(max = 360.dp)) {
-        val width = maxWidth * zoom
+    BoxWithConstraints(
+        Modifier.fillMaxWidth().heightIn(max = 360.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        val extent = frame.previewExtent(constraints.maxWidth, constraints.maxHeight, zoom)
         val gestures =
-            Modifier.pointerInput(tool, frame.source, width) {
+            Modifier.pointerInput(tool, frame.source, extent) {
                 when (tool) {
                     VisualTool.Pan -> Unit
                     VisualTool.Element ->
@@ -472,7 +478,7 @@ private fun FrameEditor(
         ) {
             FramePreview(
                 frame,
-                Modifier.width(width).then(gestures).testTag("visual-canvas"),
+                previewSize(extent).then(gestures).testTag("visual-canvas"),
                 pending,
             )
         }
@@ -485,10 +491,39 @@ private fun FrameEditor(
     )
 }
 
+/**
+ * Fit both axes before the scroll containers lose their bounds. Even a one-pixel crop must remain
+ * measurable and use the exact same canvas extent for paint and touch.
+ */
+internal fun VisualFrame.previewExtent(viewWidth: Int, viewHeight: Int, zoom: Float): IntSize {
+    val fit = minOf(viewWidth.toFloat() / width, viewHeight.toFloat() / height)
+    val scale = minOf(fit * zoom, 8191f / maxOf(width, height))
+    return IntSize(
+        (width * scale).roundToInt().coerceAtLeast(1),
+        (height * scale).roundToInt().coerceAtLeast(1),
+    )
+}
+
+@Composable
+private fun previewSize(extent: IntSize) =
+    with(LocalDensity.current) {
+        Modifier.size(extent.width.toDp(), extent.height.toDp())
+    }
+
+@Composable
+private fun StaticPreview(frame: VisualFrame, modifier: Modifier) {
+    BoxWithConstraints(modifier.heightIn(max = 360.dp), contentAlignment = Alignment.Center) {
+        FramePreview(
+            frame,
+            previewSize(frame.previewExtent(constraints.maxWidth, constraints.maxHeight, 1f)),
+        )
+    }
+}
+
 @Composable
 private fun FramePreview(frame: VisualFrame, modifier: Modifier, pending: VisualMark? = null) {
     Canvas(
-        modifier.aspectRatio(frame.width.toFloat() / frame.height).semantics {
+        modifier.semantics {
             contentDescription = "Capture annotée"
         }
     ) {
