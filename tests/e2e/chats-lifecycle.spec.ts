@@ -4,6 +4,7 @@ import type { UpdateGithubLinksInput } from '../../packages/contracts/generated/
 import { randomUUID } from 'node:crypto'
 import { renderedBorderContrast, renderedTextContrast } from '../fixtures/text-contrast'
 import { fillBrowserStorage, fillSessionStorage } from './account-draft-journey'
+import { enableChatPlan } from './chat-plan-setup'
 import { sendMessageAndWaitForSuccess } from './chat-turn-setup'
 import {
   closeChatDetails,
@@ -2196,6 +2197,8 @@ test('a scheduled message starts a turn after its deadline despite intervening c
 })
 
 isolatedWorkspaceTest('a successful Plan turn allows GitHub reminders but keeps agent waits unavailable', async ({ page, workspace }) => {
+  isolatedWorkspaceTest.setTimeout(60000)
+  await enableChatPlan(workspace.api)
   const chat = await workspace.api('/api/chats', 'POST', {})
   const id = randomUUID()
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id, text: 'Plan the next release', plan: true })
