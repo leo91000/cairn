@@ -2290,3 +2290,124 @@ async fn replacing_the_origin_during_initial_follow_prevents_subsequent_reads() 
     assert_eq!(f.calls().len(), initial_calls);
     assert!(f.s.chat_detail(&f.chat).await.unwrap()["wakeup"].is_null());
 }
+
+#[tokio::test]
+async fn queued_issue_read_cannot_overwrite_a_reopening_seen_by_a_shared_refresh() {
+    let f = Fixture::new().await;
+    let mut issue = pr_checks::follow_issue();
+    issue["state"] = "CLOSED".into();
+    f.github.state(&json!({"issue": issue}));
+    let mut input = json!({"type":"github_follow","projectId":f.project,"kind":"issue","number":7});
+    let snapshot = f.schedule(input.clone()).await;
+    input["baseline"] = snapshot["observation"]["pluginResult"]["baseline"].clone();
+    input["events"] = json!(["closed"]);
+
+    let mut group = Vec::new();
+    for run in 1..=4 {
+        let mut response = workflow_response("in_progress", None);
+        response["id"] = run.into();
+        f.github
+            .respond(&format!("repos/fixture/repo/actions/runs/{run}"), &response);
+        let mut check = f.github_condition();
+        check["runId"] = run.into();
+        group.push(check);
+    }
+    group.push(input);
+    assert_eq!(f.group("all", group).await.unwrap()["deferred"], true);
+    f.finish().await;
+    let mut chat = f.s.conversation_boundary(&f.chat).await.unwrap();
+    for index in 0..5 {
+        chat["wakeup"]["members"][index]["nextCheckAt"] = json!(index);
+    }
+    f.s.store.save_conversation_boundary(chat).await.unwrap();
+
+    // All four poll slots are occupied after capturing the issue cursor.
+    issue["state"] = "OPEN".into();
+    f.github
+        .state(&json!({"issue": issue, "holdWorkflows": true}));
+    let before = f.calls().len();
+    let service = f.s.clone();
+    let pending = tokio::spawn(async move { conditions::poll_once(&service).await });
+    common::eventually(
+        Duration::from_secs(15),
+        Duration::from_millis(10),
+        || async { (f.calls().len() == before + 4).then_some(()) },
+    )
+    .await;
+    let mut refresh = item(&f, "refresh");
+    refresh["kind"] = "issue".into();
+    change(&f, "alice", refresh).await;
+    poll_once(&f.s).await.unwrap();
+    issue["state"] = "CLOSED".into();
+    f.github.state(&json!({"issue": issue}));
+    f.release_github_probe();
+    pending.await.unwrap().unwrap();
+
+    // The queued request had a stale baseline, so the member stays due.
+    conditions::poll_once(&f.s).await.unwrap();
+    let chat = f.s.chat_detail(&f.chat).await.unwrap();
+    let result = &chat["wakeup"]["members"][4]["observation"];
+    assert_eq!(
+        result["pluginResult"]["triggered"],
+        json!(["closed"]),
+        "{result}"
+    );
+}
+
+#[tokio::test]
+async fn bot_history_rotation_is_silent_and_a_new_same_second_comment_is_delivered() {
+    let f = Fixture::new().await;
+    let mut issue = pr_checks::follow_issue();
+    let bots = (0..100)
+        .map(|id| {
+            json!({
+                "id": format!("bot-{id}"),
+                "createdAt": "2026-03-01T11:00:00Z",
+                "author": {"__typename":"Bot"},
+            })
+        })
+        .collect::<Vec<_>>();
+    issue["comments"]["nodes"] = json!(bots);
+    f.github.state(&json!({"issue": issue}));
+    let mut input = json!({"type":"github_follow","projectId":f.project,"kind":"issue","number":7});
+    let snapshot = f.schedule(input.clone()).await;
+    input["baseline"] = snapshot["observation"]["pluginResult"]["baseline"].clone();
+    input["events"] = json!(["comments"]);
+    let mut reminder = item(&f, "remind");
+    reminder["kind"] = "issue".into();
+    reminder["events"] = json!(["comments"]);
+    change(&f, "alice", reminder).await;
+    assert_eq!(f.schedule(input).await["deferred"], true);
+    f.finish().await;
+
+    issue["comments"]["nodes"][0] = json!({
+        "id": "rotated", "createdAt": "2026-03-01T10:00:00Z", "author": {"__typename":"User"},
+    });
+    let mut refresh = item(&f, "refresh");
+    refresh["kind"] = "issue".into();
+    f.github.state(&json!({"issue": issue}));
+    change(&f, "alice", refresh.clone()).await;
+    poll_once(&f.s).await.unwrap();
+    conditions::poll_once(&f.s).await.unwrap();
+    assert!(f.s.chat_detail(&f.chat).await.unwrap()["wakeup"]["observation"].is_null());
+    assert_eq!(
+        list(&f.s, "alice", "alertsOnly=true").await["links"],
+        json!([])
+    );
+
+    issue["comments"]["nodes"][99] = json!({
+        "id": "new", "createdAt": "2026-03-01T11:00:00Z", "author": {"__typename":"User"},
+    });
+    f.github.state(&json!({"issue": issue}));
+    change(&f, "alice", refresh).await;
+    poll_once(&f.s).await.unwrap();
+    let chat = f.s.chat_detail(&f.chat).await.unwrap();
+    assert_eq!(
+        chat["wakeup"]["observation"]["pluginResult"]["triggered"],
+        json!(["comments"])
+    );
+    assert_eq!(
+        list(&f.s, "alice", "alertsOnly=true").await["links"][0]["alerts"],
+        json!(["comments"])
+    );
+}

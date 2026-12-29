@@ -180,7 +180,10 @@ async fn answer(root: &Path, calls: &Mutex<Vec<Value>>, request: Request<Body>) 
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
-    while state["waitForRelease"] == true && !root.join("github-release").exists() {
+    while (state["waitForRelease"] == true
+        || (state["holdWorkflows"] == true && path.contains("/actions/runs/")))
+        && !root.join("github-release").exists()
+    {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     if let Some(delay) = state["delay"].as_u64().filter(|delay| *delay > 0) {

@@ -461,11 +461,12 @@ fn reminder_changed(previous: &Value, current: &Value, item: &GithubLink, event:
             ["comments", "reviewComments"].iter().any(|field| {
                 let before = &previous[*field];
                 let after = &current[*field];
-                text(after, "at") > text(before, "at")
-                    || (after["at"] == before["at"]
-                        && after["ids"].as_array().into_iter().flatten().any(|id| {
-                            !before["ids"].as_array().is_some_and(|ids| ids.contains(id))
-                        }))
+                // A bot-only window can advance time without a human post.
+                after["ids"].as_array().into_iter().flatten().any(|id| {
+                    text(after, "at") > text(before, "at")
+                        || (after["at"] == before["at"]
+                            && !before["ids"].as_array().is_some_and(|ids| ids.contains(id)))
+                })
             })
         }
         _ if !open => false,

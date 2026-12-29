@@ -69,9 +69,16 @@ local function comments(connection: any, previous: any): (any, boolean)
         end
     end
     local added = false
-    for _, comment in nodes(connection) do
+    local window = nodes(connection)
+    local latest = ""
+    local hasHuman = false
+    for _, comment in window do
+        local time = comment.createdAt or comment.submittedAt
+        if type(time) == "string" and time > latest then
+            latest = time
+        end
         if comment.author and comment.author.__typename == "User" then
-            local time = comment.createdAt or comment.submittedAt
+            hasHuman = true
             if type(time) ~= "string" or type(comment.id) ~= "string" then
                 invalid()
             end
@@ -86,6 +93,13 @@ local function comments(connection: any, previous: any): (any, boolean)
                 table.insert(ids, comment.id)
             end
         end
+    end
+    -- A full page of automated activity can hide older human posts. Keep
+    -- its watermark without treating it as human activity. A human post
+    -- sharing the last bot's timestamp still has a distinct ID.
+    if #window == 100 and not hasHuman and latest > at then
+        at = latest
+        ids = {}
     end
     return { at = at, ids = cairn.array(ids) }, added
 end

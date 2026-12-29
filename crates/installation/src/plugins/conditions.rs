@@ -920,7 +920,9 @@ pub async fn poll_once(s: &Service) -> Result<()> {
                 receipt_guards.push(s.worker.lock_job_receipts(run).await.0);
             }
             s.store
-                .transaction(move |db| record_authorized(db, group, observed, &observer))
+                .transaction(move |db| {
+                    record_authorized(db, group, observed, &observer, &condition)
+                })
                 .await
         })
         .buffer_unordered(4)
@@ -987,12 +989,27 @@ fn record_authorized(
     group: Vec<Watch>,
     observed: Result<(Observed, crate::capabilities::plugin_packages::Authority)>,
     observer: &str,
+    captured: &WaitCondition,
 ) -> Result<()> {
+    // A group can queue behind other probes. A shared refresh may advance
+    // just one owner's private cursor before this request even starts.
+    let mut current = Vec::with_capacity(group.len());
+    for (owner, run, slot) in group {
+        let Some(wakeup) = owner.wakeup.as_ref() else {
+            continue;
+        };
+        let Some(condition) = condition_of(wakeup, slot) else {
+            continue;
+        };
+        if &crate::chats::github::effective_condition(db, &wakeup.id, condition)? == captured {
+            current.push((owner, run, slot));
+        }
+    }
     let observed = observed.and_then(|(observed, publication)| {
         publication.authorize(db)?;
         Ok(observed)
     });
-    record(db, group, &observed, observer)
+    record(db, current, &observed, observer)
 }
 
 fn record(
@@ -1349,6 +1366,14 @@ mod tests {
                     crate::waits::access(db, &run, &condition).is_ok(),
                     "the other instance still grants the condition"
                 );
+                let captured = owner
+                    .wakeup
+                    .as_ref()
+                    .unwrap()
+                    .condition
+                    .as_ref()
+                    .unwrap()
+                    .clone();
                 record_authorized(
                     db,
                     vec![(owner.into(), run.into(), None)],
@@ -1364,6 +1389,7 @@ mod tests {
                         publication,
                     )),
                     "chat",
+                    &captured,
                 )?;
                 assert_eq!(
                     db.conversation_boundary("chat")?.unwrap()["wakeup"]["observation"]["state"],
