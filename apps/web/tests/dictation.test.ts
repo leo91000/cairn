@@ -16,6 +16,13 @@ import { insertSkill, mentionAt } from '../src/skill-mentions'
 
 afterEach(() => vi.unstubAllGlobals())
 
+it('refuses recognized secrets anywhere in a vocabulary entry', () => {
+  const token = 'sk-proj-0123456789abcdefghij'
+  for (const entry of [`test=${token}`, `${token}=test`, 'password=synthetic-fixture']) {
+    expect(() => correctFrench('', entry)).toThrow('Remove possible secrets')
+  }
+})
+
 it('corrects names and French apostrophes in one literal pass, without changing unrelated words', () => {
   const vocabulary = 'a c p=ACP\ncarne=Cairn\nCairn=Cairn CLI\nl\'appli=l’application\nC++=C++20'
   expect(correctFrench('L\'appli n\'a pas démarré. L’APPLI, A C P, CARNE, carnet, C++.', vocabulary))

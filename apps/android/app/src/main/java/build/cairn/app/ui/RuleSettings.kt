@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -177,7 +178,17 @@ private fun readJson(text: String): JsonObject? = runCatching {
 /** Words for the main agent, which writes rules: they open a conversation, ready to be sent. */
 @Composable
 internal fun RuleAskField(label: String, ask: (String) -> Unit) {
-    var words by rememberSaveable { mutableStateOf("") }
+    var words by
+        rememberSaveable(
+            stateSaver =
+                Saver<String, String>(
+                    save = { protectedComment(it) },
+                    restore = { protectedComment(it) },
+                )
+        ) {
+            mutableStateOf("")
+        }
+    val (input, change) = protectedEditor(words) { words = it }
     fun submit() {
         val text = words.trim()
         if (text.isEmpty()) return
@@ -186,8 +197,8 @@ internal fun RuleAskField(label: String, ask: (String) -> Unit) {
         ask(text)
     }
     OutlinedTextField(
-        words,
-        { words = it },
+        input,
+        change,
         Modifier.fillMaxWidth().testTag("rule-ask"),
         label = { Text(label) },
         shape = RoundedCornerShape(24.dp),

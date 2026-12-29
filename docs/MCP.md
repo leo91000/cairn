@@ -304,7 +304,7 @@ freely composed ordinary messages.
 | Scope | Conversation operations |
 | --- | --- |
 | `read` | `list_chats`, `get_chat`, `read_chat_history`, `read_chat_timeline`, `read_chat_content`, `list_chat_questions`, `list_chat_side_questions`, `list_chat_artifacts`, `read_chat_artifact`, `list_chat_attachments`, `read_chat_attachment` |
-| `manage` | `create_chat`, `fork_chat`, `rename_chat`, `delete_chat`, `upload_chat_attachment`, `dictate_chat`, `set_chat_artifact_visibility`, `delete_chat_artifacts` |
+| `manage` | `manage_secret_requests`, `create_chat`, `fork_chat`, `rename_chat`, `delete_chat`, `upload_chat_attachment`, `dictate_chat`, `set_chat_artifact_visibility`, `delete_chat_artifacts` |
 | `run` | `update_chat_followup`, `send_chat_message`, `edit_chat_message`, `delete_chat_message`, `resolve_chat_delivery`, `set_chat_paused`, `stop_chat`, `resume_chat`, `resume_chat_wait`, `compact_chat`, `update_chat_goal`, `answer_chat_question`, `cancel_chat_question`, `ask_chat_side_question`, `cancel_chat_side_question` |
 
 `list_chats` lists active conversations, with agent/project filters. Lists and
@@ -417,6 +417,16 @@ replaces it again.
 `send_chat_message` with `goal: true` makes the text the conversation's goal; summaries
 report it as `goal`. `update_chat_goal` pauses, resumes or clears it. See
 [conversation goals](GOALS.md).
+Both management interfaces require `manage` for `manage_secret_requests`
+(`chatId`, action `list`, `withdraw` or `revoke`, plus `requestId` for changes)
+and [`manage_secret_references`](ONEPASSWORD.md#reusable-references). They
+return states or reference metadata. Approval and denial belong to the owner
+in the apps. Neither an ordinary answer nor a management action grants use.
+A workspace with browser access can request a private field through
+[`secret_request`](ONEPASSWORD.md#private-browser-fills). Message submissions
+and edits reject likely credentials with `sensitive_text` and a category and
+position. Remove the detected content before retrying.
+
 `list_chat_questions` exposes fields and status; `answer_chat_question` accepts
 an idempotent UUID in `answer.id` and one answer per field in `answer.answers`.
 Each field answer is `{ "selected": ["option-id"], "comment": "Optional precision" }`;
@@ -803,7 +813,9 @@ person's consent for this audio and node, call with `action: "transcribe"`,
 `chatId`, a fresh UUID `requestId`, the chosen `nodeId`, `consent: true`, and
 `audio` containing base64 little-endian signed 16-bit mono PCM sampled at
 16 kHz (30 seconds maximum, subject to client limits). Optional `vocabulary`
-maps up to 64 literal aliases to replacements. The response includes original
+maps up to 64 literal aliases to replacements. The installation checks aliases,
+replacements and assignments for recognized secrets before decoding the clip.
+The response includes original
 `text` and, with vocabulary, a separate `suggestion`. Review edits before using
 normal messaging tools. For cancellation use `{chatId, action: "cancel", requestId}`
 with the same authority. Reuse of that request ID is refused for a minute.

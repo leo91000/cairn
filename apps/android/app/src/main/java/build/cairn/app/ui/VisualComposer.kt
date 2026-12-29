@@ -32,6 +32,7 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.SecureFlagPolicy
 import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.*
 import java.io.ByteArrayOutputStream
@@ -292,10 +293,10 @@ internal fun VisualComposer(
                         )
                     }
                 if (note.isNotBlank())
-                    composer.field.edit {
-                        if (length != 0) append("\n")
-                        append(note)
-                    }
+                    composer.insertReviewedText(
+                        composer.text.length,
+                        if (composer.text.isEmpty()) note else "\n$note",
+                    )
                 vm.visualDraft = null
             } catch (e: CancellationException) {
                 throw e
@@ -312,7 +313,11 @@ internal fun VisualComposer(
         onDismissRequest = {
             if (!busy) vm.visualDraft = draft.copy(current = null).takeIf { before != null }
         },
-        properties = DialogProperties(usePlatformDefaultWidth = false),
+        properties =
+            DialogProperties(
+                usePlatformDefaultWidth = false,
+                securePolicy = SecureFlagPolicy.SecureOn,
+            ),
     ) {
         Surface(modifier = Modifier.fillMaxSize()) {
             Column(Modifier.safeDrawingPadding().imePadding().padding(12.dp)) {
@@ -513,9 +518,13 @@ private fun FrameEditor(
             )
         }
     }
+    val (comment, editComment) =
+        protectedEditor(frame.comment) {
+            if (it.length <= 2000) change(frame.copy(comment = it))
+        }
     OutlinedTextField(
-        frame.comment,
-        { if (it.length <= 2000) change(frame.copy(comment = it)) },
+        comment,
+        editComment,
         label = { Text("Commentaire pour le brouillon") },
         modifier = Modifier.fillMaxWidth().testTag("visual-comment"),
     )

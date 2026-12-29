@@ -2,6 +2,10 @@
 import type { MessageMode } from './MessageMode'
 
 export interface EditChatMessage {
+/**
+ * One reviewed false positive in the apps. Unavailable through management tools.
+ */
+  allowSensitiveText?: boolean
   text: string
   attachmentIds: Array<string>
   mode: MessageMode
@@ -13,4 +17,5 @@ export interface EditChatMessage {
    */
   plan?: boolean
   speed?: string
+
 }

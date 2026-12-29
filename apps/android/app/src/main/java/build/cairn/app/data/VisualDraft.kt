@@ -141,7 +141,7 @@ internal data class VisualDraft(
             .zip(staged)
             .mapNotNull { (frame, file) ->
                 val label = "${checkNotNull(file.visualRole).caption} (${file.attachment.name})"
-                val comment = frame.comment.trim()
+                val comment = protectedComment(frame.comment.trim())
                 when {
                     comment.isNotEmpty() -> "$label · $comment"
                     staged.size == 2 -> label

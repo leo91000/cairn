@@ -13,6 +13,13 @@ stay with its draft. Vocabulary is local to the account, installation and
 project. Android seals it with a device key. The lexicon is optional, with
 up to 64 distinct literal aliases. Queued message edits do not offer dictation.
 
+Detected credentials cannot be saved as vocabulary, whether in an alias, its
+replacement or the complete entry. Android removes likely secrets from the
+transcript, corrected text and visual comments before displaying or retaining
+them. The composer checks these insertions again in context and revokes any
+prior approval to include a masked passage. A restored draft keeps the
+markers but cannot recover their values or reuse an earlier approval.
+
 Both clients can mark a region, pick a historical element when Live provides
 its bounds, mask pixels, crop, zoom, undo and add a comment. A browser Live
 session can be resized explicitly for phone, tablet or desktop capture.
@@ -32,6 +39,30 @@ request so rotating during creation or upload keeps the same retry identity.
 
 VoiceComposerTest and VisualDraftTest use synthetic input. ImagePasteCases
 exercises the native UI on both Robolectric and Android instrumentation.
+
+## Private browser requests and draft protection (2026-12-29)
+
+Both clients replace likely credentials with numbered markers before storing a
+conversation draft. They scan both the pasted text and the result of the edit,
+so a neighboring word cannot hide a token boundary. Detection is heuristic.
+The composer can also mask an
+unrecognized paste manually. Android offers **Paste and hide text** under **+**,
+uses a Compose input transformation before undo or restoration can see the value,
+and protects the review dialog against screenshots. Removed or forgotten values
+cannot be recovered from another page. Messages retain markers by default. A
+confirmed false positive is sent in clear text once and becomes part of history.
+An edit, failed attempt or request to steer a queued message requires fresh
+confirmation. Scheduling is unavailable while a passage is selected for clear
+text delivery.
+
+Only an owner can decide a private 1Password request. Both clients show the site,
+target field and expiry outside the transcript, and support refusal or revocation.
+Android uses a secure dialog and excludes these requests from notification replies.
+The agent’s **Secrets & plugins** section manages reusable references within
+existing grants. Both clients can browse fields or enter a reference directly,
+verify it, inspect dependent approvals by conversation and request, duplicate
+a profile without its field and remove a reference.
+No vault value appears in the selector or in saved Android state.
 
 ## Bot feedback (2026-12-27)
 

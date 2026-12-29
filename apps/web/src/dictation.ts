@@ -1,3 +1,4 @@
+import { redactSecrets } from './sensitive-text'
 import { mentionAt } from './skill-mentions'
 
 /** A right-biased insertion point. Never replace text typed while listening. */
@@ -43,6 +44,8 @@ export function correctFrench(original: string, vocabulary: string) {
     if (!line.trim())
       continue
     const [alias, term, ...extra] = line.split('=').map(part => part.trim())
+    if ([line, alias, term].some(value => value && redactSecrets(value) !== value))
+      throw new Error('Remove possible secrets before saving the vocabulary.')
     const key = folded(alias)
     if (!key || !term || extra.length || entries.has(key) || key.length > 80 || term.length > 80 || entries.size >= 64)
       throw new Error('Use up to 64 distinct alias=term lines with 1–80 characters on each side.')

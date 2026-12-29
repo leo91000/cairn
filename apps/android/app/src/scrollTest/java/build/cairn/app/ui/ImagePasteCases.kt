@@ -9,6 +9,7 @@ import android.graphics.Color
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.SemanticsActions
@@ -30,6 +31,141 @@ import org.junit.Assert.*
 
 abstract class ImagePasteCases {
     @get:Rule val compose = createAndroidComposeRule<ComponentActivity>()
+
+    @Test
+    fun pastingAnAssignmentBeforeAnEarlierTokenKeepsTwoIndependentMarkers() {
+        val composer = ComposerState(ChatDraft(text = "left next"))
+        compose.setContent {
+            CairnTheme {
+                BasicTextField(state = composer.field, inputTransformation = composer.review)
+            }
+        }
+        val field = compose.onNode(hasSetTextAction())
+        field.performClick()
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val first = "ghp_0123456789abcdefghij"
+        for (value in listOf(first, "API_KEY=synthetic-fixture")) {
+            compose.runOnIdle {
+                composer.field.edit { selection = androidx.compose.ui.text.TextRange(4) }
+                app.getSystemService(ClipboardManager::class.java)
+                    .setPrimaryClip(ClipData.newPlainText("fixture", value))
+            }
+            field.performSemanticsAction(SemanticsActions.PasteText)
+        }
+        field.assertTextContains("left⟦masqué 2⟧⟦masqué 1⟧ next")
+        compose.runOnIdle {
+            composer.review.include("⟦masqué 1⟧", composer.text)
+            assertEquals(
+                "left⟦masqué 2⟧$first next",
+                composer.review.forDelivery(composer.text, composer.text),
+            )
+        }
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun consecutivePastesStayBeforeTheSuffixEvenWhenTheFirstConsumesAClosingQuote() {
+        var draft by mutableStateOf("password=\"\" then follow-up")
+        compose.setContent {
+            CairnTheme { ProtectedField("Message", draft, { draft = it }) }
+        }
+        val field = compose.onNode(hasSetTextAction())
+        field.performClick()
+        field.performTextInputSelection(androidx.compose.ui.text.TextRange("password=\"".length))
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        for (value in listOf("ghp_0123456789abcdefghij", "sk-0123456789abcdefghij")) {
+            compose.runOnIdle {
+                app.getSystemService(ClipboardManager::class.java)
+                    .setPrimaryClip(ClipData.newPlainText("fixture", value))
+            }
+            field.performSemanticsAction(SemanticsActions.PasteText)
+        }
+        compose.runOnIdle {
+            assertEquals("[secret retiré][secret retiré] then follow-up", draft)
+        }
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun secondaryPasteUsesTheSelectionEvenWhenANeighborRepeatsTheFirstLetter() {
+        var draft by mutableStateOf("lefts")
+        compose.setContent {
+            CairnTheme { ProtectedField("Message", draft, { draft = it }) }
+        }
+        val field = compose.onNode(hasSetTextAction())
+        field.performClick()
+        field.performTextInputSelection(androidx.compose.ui.text.TextRange(4))
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        compose.runOnIdle {
+            app.getSystemService(ClipboardManager::class.java)
+                .setPrimaryClip(ClipData.newPlainText("fixture", "sk-0123456789abcdefghij"))
+        }
+        field.performSemanticsAction(SemanticsActions.PasteText)
+        compose.runOnIdle { assertEquals("left[secret retiré]s", draft) }
+    }
+
+    @Test
+    fun pastingTokensBetweenWordsMasksOnlyTheClipboardMatches() {
+        val composer = ComposerState(ChatDraft(text = "leftright"))
+        compose.setContent {
+            CairnTheme {
+                BasicTextField(state = composer.field, inputTransformation = composer.review)
+            }
+        }
+        val field = compose.onNode(hasSetTextAction())
+        field.performClick()
+        compose.runOnIdle {
+            composer.field.edit { selection = androidx.compose.ui.text.TextRange(4) }
+        }
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val one = "sk-0123456789abcdefghij"
+        val two = "sk-proj-0123456789abcdefghij"
+        compose.runOnIdle {
+            app.getSystemService(ClipboardManager::class.java)
+                .setPrimaryClip(ClipData.newPlainText("fixture", "$one Task-abcdefghijklmnop $two"))
+        }
+        field.performSemanticsAction(SemanticsActions.PasteText)
+        field.assertTextContains("left⟦masqué 1⟧ Task-abcdefghijklmnop ⟦masqué 2⟧right")
+        compose.runOnIdle {
+            assertFalse(composer.draft(null).text.contains(one))
+            assertFalse(composer.draft(null).text.contains(two))
+        }
+    }
+
+    @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+    @Test
+    fun editorUndoAndRedoNeverRestoreAPrivateValueOrItsApproval() {
+        val composer = ComposerState(ChatDraft())
+        compose.setContent {
+            CairnTheme {
+                Column {
+                    BasicTextField(state = composer.field, inputTransformation = composer.review)
+                    SensitiveDraftReview(composer, enabled = true)
+                }
+            }
+        }
+        val value = "ghp_0123456789abcdefghij"
+        compose.onNode(hasSetTextAction()).performTextInput(value)
+        val marker = compose.runOnIdle {
+            hiddenMarker.matchEntire(composer.text)!!.value.also {
+                composer.review.include(it, composer.text)
+            }
+        }
+        compose.runOnIdle {
+            assertTrue(composer.field.undoState.canUndo)
+            composer.field.undoState.undo()
+        }
+        compose.runOnIdle {
+            assertEquals("", composer.text)
+            assertTrue(composer.field.undoState.canRedo)
+            composer.field.undoState.redo()
+        }
+        compose.runOnIdle {
+            assertEquals(marker, composer.text)
+            assertFalse(composer.review.included(marker, composer.text))
+            assertEquals(marker, composer.review.forDelivery(composer.text, composer.text))
+        }
+    }
 
     @Test fun pastedImageJoinsTheAttachmentsAndIsSentWithTheMessage() = conversation(false)
 
@@ -57,10 +193,19 @@ abstract class ImagePasteCases {
         }
     }
 
+    @Test
+    fun consecutiveSensitivePastesAreReviewedBeforeSending() = conversation(false, sensitive = true)
+
+    @Test
+    fun restoringEarlierTextDoesNotRestorePlaintextConsent() =
+        conversation(false, sensitive = true, undo = true)
+
     private fun conversation(
         unconfirmed: Boolean,
         visual: Boolean = false,
         delayed: Boolean = false,
+        sensitive: Boolean = false,
+        undo: Boolean = false,
     ) {
         MockWebServer().use { server ->
             val app = ApplicationProvider.getApplicationContext<Application>()
@@ -208,7 +353,22 @@ abstract class ImagePasteCases {
                 source.eraseColor(Color.BLUE)
                 compose.onNodeWithContentDescription("Joindre").performClick()
                 compose.onNodeWithText("Dicter en français").performClick()
-                compose.onNodeWithTag("voice-lexicon").assertExists()
+                compose.waitUntil(15000) {
+                    compose
+                        .onAllNodes(hasTestTag("voice-lexicon") and isEnabled())
+                        .fetchSemanticsNodes()
+                        .isNotEmpty()
+                }
+                val vocabulary = compose.onNodeWithTag("voice-lexicon")
+                vocabulary.performScrollTo().performTextInput("kerne=ghp_0123456789abcdefghij")
+                compose.onNodeWithText("Secret possible.", substring = true).assertExists()
+                assertEquals(
+                    "",
+                    vocabulary
+                        .fetchSemanticsNode()
+                        .config[androidx.compose.ui.semantics.SemanticsProperties.EditableText]
+                        .text,
+                )
                 compose.onNodeWithText("Fermer").performClick()
                 compose.runOnIdle {
                     vm.visualDraft =
@@ -247,7 +407,10 @@ abstract class ImagePasteCases {
                 compose
                     .onNodeWithTag("visual-comment")
                     .performScrollTo()
-                    .performTextInput("Zone cachée")
+                    .performTextInput("Zone cachée ghp_0123456789abcdefghij")
+                compose.runOnIdle {
+                    assertEquals("Zone cachée [secret retiré]", vm.visualDraft?.current?.comment)
+                }
                 assertTrue(uploads.isEmpty())
                 compose.onNodeWithTag("visual-attach").performClick()
                 compose.waitUntil(15000) {
@@ -265,14 +428,68 @@ abstract class ImagePasteCases {
                 val name = uploads.single().first
                 assertTrue(name.matches(Regex("capture-[a-f0-9]{12}[.]png")))
                 assertEquals(
-                    "Capture ($name) · Zone cachée",
+                    "Capture ($name) · Zone cachée [secret retiré]",
                     sent.single()["text"]?.jsonPrimitive?.content,
                 )
+                assertFalse("allowSensitiveText" in sent.single())
                 val png = copies.single()
                 val flattened = BitmapFactory.decodeByteArray(png, 0, png.size)
                 assertEquals(Color.BLUE, source.getPixel(100, 60))
                 assertEquals(Color.BLACK, flattened.getPixel(100, 60))
                 assertEquals(Color.BLUE, flattened.getPixel(10, 10))
+                return
+            }
+            if (sensitive) {
+                val field = compose.onNode(hasSetTextAction())
+                val first = "ghp_0123456789abcdefghij"
+                val second = "Bearer SyntheticFixture000"
+                fun paste(text: String) {
+                    compose.runOnIdle {
+                        app.getSystemService(ClipboardManager::class.java)
+                            .setPrimaryClip(ClipData.newPlainText("fixture", text))
+                    }
+                    field.performSemanticsAction(SemanticsActions.PasteText)
+                }
+                field.performClick()
+                paste("before $first\n$second")
+                paste(" after $first")
+                field.assertTextContains("before ⟦masqué 1⟧\n⟦masqué 2⟧ after ⟦masqué 3⟧")
+                compose.runOnIdle {
+                    val draft = vm.chatDrafts.getValue(chat.id)
+                    assertFalse(draft.toString().contains(first))
+                    assertFalse(draft.toString().contains(second))
+                }
+                compose.onNodeWithTag("conversation-send").assertIsEnabled()
+                val schedule = compose.onNodeWithContentDescription("Programmer un message")
+                schedule.assertExists()
+                compose.onNodeWithTag("secret-review").performClick()
+                compose.onAllNodesWithText("Retirer")[0].performScrollTo().performClick()
+                compose.onAllNodesWithText("Retirer")[1].performScrollTo().performClick()
+                compose
+                    .onNodeWithText("Ce n’est pas un secret · Inclure")
+                    .performScrollTo()
+                    .performClick()
+                compose.onNodeWithText("Fermer").performClick()
+                schedule.assertDoesNotExist()
+                if (undo) {
+                    val reviewed = "before \n⟦masqué 2⟧ after "
+                    field.performTextReplacement(reviewed + "⟦masqué 2⟧")
+                    field.performTextReplacement(reviewed)
+                    schedule.assertExists()
+                    compose.onNodeWithTag("conversation-send").assertIsEnabled().performClick()
+                    compose.waitUntil(15000) { sent.isNotEmpty() }
+                    assertEquals(reviewed.trim(), sent.single()["text"]?.jsonPrimitive?.content)
+                    assertFalse("allowSensitiveText" in sent.single())
+                    return
+                }
+                compose.onNodeWithTag("conversation-send").assertIsEnabled().performClick()
+                compose.onNodeWithText("Envoyer en clair").performClick()
+                compose.waitUntil(15000) { sent.isNotEmpty() }
+                assertEquals(
+                    "before \n$second after",
+                    sent.single()["text"]?.jsonPrimitive?.content,
+                )
+                assertEquals(JsonPrimitive(true), sent.single()["allowSensitiveText"])
                 return
             }
             if (unconfirmed) {

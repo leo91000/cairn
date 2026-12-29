@@ -18,6 +18,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import build.cairn.app.data.CairnViewModel
 import build.cairn.app.data.isAuthorizationLink
 import build.cairn.app.data.notificationTarget
+import build.cairn.app.data.safeDraftText
 import build.cairn.app.diagnostics.FrameMonitor
 import build.cairn.app.system.SharedContent
 import build.cairn.app.system.sharedContent
@@ -103,7 +104,7 @@ class MainActivity : ComponentActivity() {
             outState.putString(PENDING_TARGET_ACCOUNT, targetAccount)
         }
         shared?.let {
-            outState.putString(PENDING_TEXT, it.text)
+            outState.putString(PENDING_TEXT, safeDraftText(it.text))
             outState.putParcelableArrayList(PENDING_FILES, ArrayList(it.files))
             outState.putString(PENDING_TYPE, it.mediaType)
         }
@@ -120,7 +121,7 @@ class MainActivity : ComponentActivity() {
         val text = saved.getString(PENDING_TEXT) ?: return
         val files =
             BundleCompat.getParcelableArrayList(saved, PENDING_FILES, Uri::class.java).orEmpty()
-        shared = SharedContent(text, files, saved.getString(PENDING_TYPE))
+        shared = SharedContent(safeDraftText(text), files, saved.getString(PENDING_TYPE))
     }
 
     private fun forgetShare() {
@@ -149,7 +150,10 @@ class MainActivity : ComponentActivity() {
 
         val link = intent.getStringExtra(Intent.EXTRA_TEXT).orEmpty()
         if (intent.action == Intent.ACTION_SEND && isAuthorizationLink(link)) sharedUrl = link
-        else sharedContent(intent, packageName)?.let { shared = it }
+        else
+            sharedContent(intent, packageName)?.let {
+                shared = it.copy(text = safeDraftText(it.text))
+            }
     }
 }
 

@@ -182,21 +182,26 @@ internal fun QuestionDialog(
                                             Text("Effacer les choix")
                                         }
                                 }
-                                if (field.secret)
+                                val change: (String) -> Unit = {
+                                    answers = answers + (field.id to it.take(10000))
+                                }
+                                val answer = answers[field.id].orEmpty()
+                                if (field.secret) {
+                                    val (input, edit) = protectedEditor(answer, change)
                                     OutlinedTextField(
-                                        answers[field.id].orEmpty(),
-                                        { answers = answers + (field.id to it.take(10000)) },
+                                        input,
+                                        edit,
                                         Modifier.fillMaxWidth(),
                                         label = { Text("Réponse privée") },
                                         visualTransformation = PasswordVisualTransformation(),
                                         keyboardOptions = InputKeyboards.Password,
                                     )
-                                else
-                                    Field(
+                                } else
+                                    ProtectedField(
                                         if (field.options.isEmpty()) "Réponse"
                                         else "Commentaire ou réponse libre",
-                                        answers[field.id].orEmpty(),
-                                        { answers = answers + (field.id to it.take(10000)) },
+                                        answer,
+                                        change,
                                         2,
                                     )
                             }

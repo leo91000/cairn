@@ -102,11 +102,15 @@ internal class ProjectLexicon(private val context: Context, scope: String, proje
 
     suspend fun read() =
         withContext(Dispatchers.IO) {
-            context.dataStore.data.first()[key]?.let { cipher.openText(it, key.name) }.orEmpty()
+            val stored =
+                context.dataStore.data.first()[key]?.let { cipher.openText(it, key.name) }.orEmpty()
+            require(validLexicon(stored))
+            stored
         }
 
     suspend fun save(lexicon: String) =
         withContext(Dispatchers.IO) {
+            require(validLexicon(lexicon))
             context.dataStore.edit {
                 if (lexicon.isBlank()) it.remove(key)
                 else it[key] = cipher.sealText(lexicon, key.name)
@@ -117,7 +121,15 @@ internal class ProjectLexicon(private val context: Context, scope: String, proje
 private fun String.alias() =
     Normalizer.normalize(this, Normalizer.Form.NFC).replace('’', '\'').lowercase(Locale.FRANCE)
 
+internal fun sensitiveLexicon(lexicon: String): Boolean =
+    sensitiveText.containsMatchIn(lexicon) ||
+        lexicon.lineSequence().any { line ->
+            sensitiveText.containsMatchIn(line.substringBefore('=').trim().alias()) ||
+                sensitiveText.containsMatchIn(line.substringAfter('=', "").trim())
+        }
+
 private fun aliases(lexicon: String): Map<String, String>? {
+    if (sensitiveLexicon(lexicon)) return null
     val result = linkedMapOf<String, String>()
     for (line in lexicon.lineSequence()) {
         if (line.isBlank()) continue
@@ -193,7 +205,21 @@ internal class VoiceDraft(
 ) {
     var phase by mutableStateOf(VoicePhase.Listening)
     var original by mutableStateOf("")
+        private set
+
     var reviewed by mutableStateOf("")
+
+    fun receive(text: String, lexicon: String) {
+        original = protectedComment(text)
+        reapply(lexicon)
+        phase = VoicePhase.Review
+    }
+
+    fun reapply(lexicon: String) {
+        val correction = protectedComment(correctFrench(original, lexicon))
+        reviewed = correction.takeIf { it.length <= 50000 } ?: original
+    }
+
     var failure by mutableStateOf("")
     var job: Job? = null
     val approved = CompletableDeferred<Unit>()
@@ -290,10 +316,7 @@ internal class Dictations(
                         }
                     }
                 check(allowed() && !result.isNullOrBlank() && result.length <= 50000)
-                draft.original = result
-                draft.reviewed =
-                    correctFrench(result, lexicon).takeIf { it.length <= 50000 } ?: result
-                draft.phase = VoicePhase.Review
+                draft.receive(result, lexicon)
                 Analytics.track("dictation_completed", source)
             } catch (e: CancellationException) {
                 throw e

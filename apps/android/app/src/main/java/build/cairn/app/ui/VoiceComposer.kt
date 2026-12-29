@@ -13,8 +13,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.SecureFlagPolicy
 import build.cairn.app.data.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
@@ -164,6 +165,7 @@ internal fun VoiceComposer(
     }
 
     AlertDialog(
+        properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
         onDismissRequest = { show(false) },
         title = { Text("Dictée en français") },
         text = {
@@ -194,9 +196,13 @@ internal fun VoiceComposer(
                     VoicePhase.Review -> {
                         Text("Original", style = MaterialTheme.typography.labelLarge)
                         Text(voice.original)
+                        val (reviewed, edit) =
+                            protectedEditor(voice.reviewed) {
+                                if (it.length <= 50000) voice.reviewed = it
+                            }
                         OutlinedTextField(
-                            voice.reviewed,
-                            { if (it.length <= 50000) voice.reviewed = it },
+                            reviewed,
+                            edit,
                             label = { Text("Texte à insérer") },
                             modifier = Modifier.testTag("voice-review"),
                         )
@@ -204,7 +210,7 @@ internal fun VoiceComposer(
                             Text("Rétablir l’original")
                         }
                         TextButton(
-                            { voice.reviewed = correctFrench(voice.original, vocabulary) },
+                            { voice.reapply(vocabulary) },
                             enabled = loaded && valid,
                         ) {
                             Text("Réappliquer le lexique à l’original")
@@ -272,9 +278,21 @@ internal fun VoiceComposer(
                 }
                 if (voice == null || voice.phase == VoicePhase.Review) {
                     HorizontalDivider()
+                    val (terms, editTerms) =
+                        protectedEditor(vocabulary) {
+                            if (it.length <= 10400) {
+                                if ("[secret retiré]" in it || sensitiveLexicon(it))
+                                    notice =
+                                        "Secret possible. Ce texte ne peut pas être ajouté au lexique."
+                                else {
+                                    vocabulary = it
+                                    notice = ""
+                                }
+                            }
+                        }
                     OutlinedTextField(
-                        vocabulary,
-                        { if (it.length <= 10400) vocabulary = it },
+                        terms,
+                        editTerms,
                         enabled = loaded,
                         label = {
                             Text(
@@ -296,6 +314,7 @@ internal fun VoiceComposer(
                             .distinct()
                             .filter {
                                 it.length in 1..80 &&
+                                    !sensitiveText.containsMatchIn(it) &&
                                     !it.contains('=') &&
                                     !it.contains('\n') &&
                                     !it.contains('\r')
@@ -390,8 +409,5 @@ internal fun ComposerState.insertTranscript(voice: VoiceDraft) {
     val position = speechPosition(voice)
     val inserted = speechText(voice, position)
     if (text.length + inserted.length > 50000) return
-    field.edit {
-        replace(position, position, inserted)
-        selection = TextRange(position + inserted.length)
-    }
+    insertReviewedText(position, inserted)
 }

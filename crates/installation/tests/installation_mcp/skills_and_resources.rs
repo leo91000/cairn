@@ -2335,7 +2335,15 @@ async fn dictation_requires_a_destination_and_separate_consent_across_transports
         "requestId": cairn_installation::config::id(),
         "vocabulary": { "a c p": "ACP", "kerne": "Cairn" }
     });
-    for invalid in [json!({"nodeId": id}), json!({"consent": true})] {
+    for invalid in [
+        json!({ "nodeId": id }),
+        json!({ "consent": true }),
+        json!({
+            "nodeId": id,
+            "consent": true,
+            "vocabulary": { "password": "synthetic-fixture" }
+        }),
+    ] {
         let mut bad = input.clone();
         bad.as_object_mut()
             .unwrap()

@@ -208,8 +208,13 @@ fn vocabulary(entries: BTreeMap<String, String>) -> Result<BTreeMap<String, Stri
             || key.chars().count() > 80
             || value.chars().count() > 80
             || normalized.len() == 64
-            || normalized.insert(key, value.to_owned()).is_some()
         {
+            return Err(invalid());
+        }
+        crate::chats::sensitive_text::check(alias.trim())?;
+        crate::chats::sensitive_text::check(value)?;
+        crate::chats::sensitive_text::check(&format!("{}={value}", alias.trim()))?;
+        if normalized.insert(key, value.to_owned()).is_some() {
             return Err(invalid());
         }
     }
@@ -370,6 +375,18 @@ mod tests {
             assert!(transcript(invalid).is_err());
         }
         assert_eq!(transcript(" Échec.\n".as_bytes()).unwrap(), "Échec.");
+    }
+
+    #[test]
+    fn vocabulary_checks_aliases_replacements_and_assignments() {
+        let token = "sk-proj-0123456789abcdefghij";
+        for (alias, term) in [
+            ("project", token),
+            (token, "project"),
+            ("password", "synthetic-fixture"),
+        ] {
+            assert!(vocabulary(BTreeMap::from([(alias.into(), term.into())])).is_err());
+        }
     }
 
     #[test]

@@ -7,6 +7,7 @@ import {
   Monitor,
   Paperclip,
   Plus,
+  Shield,
 } from '../icons'
 import Icon from './Icon.vue'
 import MenuButton from './MenuButton.vue'
@@ -15,10 +16,16 @@ defineProps<{
   disabled?: boolean
   live?: boolean
   dictation?: boolean
+  hiding?: boolean
   full?: boolean
   triggerClass?: ClassValue
 }>()
-const emit = defineEmits<{ files: [files: File[]], dictate: [], live: [] }>()
+const emit = defineEmits<{
+  files: [files: File[]]
+  dictate: []
+  live: []
+  hidePaste: []
+}>()
 const pickers = [
   {
     name: 'Photos',
@@ -68,9 +75,9 @@ function picked(event: Event) {
   >
   <MenuButton
     label="Add images or files"
-    title="Dictate or attach up to 8 files, 10 MB each"
+    title="Dictate, hide the next paste or attach up to 8 files, 10 MB each"
     menu-label="Attach"
-    :disabled="disabled || (full && !dictation)"
+    :disabled="disabled"
     :trigger-class="triggerClass"
     placement="above"
     align="start"
@@ -112,6 +119,15 @@ function picked(event: Event) {
         @click="select(() => emit('dictate'))"
       >
         <Icon :name="Mic" :size="16" />French dictation
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        tabindex="-1"
+        class="menu-item"
+        @click="select(() => emit('hidePaste'))"
+      >
+        <Icon :name="Shield" :size="16" />{{ hiding ? 'Cancel hidden paste' : 'Hide next paste' }}
       </button>
     </template>
   </MenuButton>

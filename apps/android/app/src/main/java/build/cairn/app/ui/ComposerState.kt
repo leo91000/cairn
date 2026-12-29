@@ -32,6 +32,8 @@ import build.cairn.contracts.sendChatMessage
 import build.cairn.contracts.setChatPaused
 import java.io.File
 import java.io.IOException
+import java.security.MessageDigest
+import java.util.Base64
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.encodeToJsonElement
@@ -79,13 +81,35 @@ private constructor(
     constructor(
         draft: ChatDraft,
         outgoing: ChatMessage? = null,
-    ) : this(draft, TextFieldState(draft.text, TextRange(draft.text.length)), outgoing)
+    ) : this(draft, TextFieldState(safeDraftText(draft.text)), outgoing)
 
+    val review = SensitiveDraft()
     val text by derivedStateOf { field.text.toString() }
+    private val draftText by derivedStateOf { safeDraftText(text) }
+    val ready by derivedStateOf { review.ready(text) }
+
+    /**
+     * Programmatic edits bypass BasicTextField's input transformation. Apply it in the same edit so
+     * neither the original fragment nor a contextual match enters undo history.
+     */
+    fun insertReviewedText(position: Int, value: String) {
+        field.edit {
+            replace(position, position, value)
+            selection = TextRange(position + value.length)
+            with(review) { transformInput() }
+        }
+    }
 
     /** Where a new conversation starts. */
     var agent by mutableStateOf(draft.target?.agent.orEmpty())
-    var project by mutableStateOf(draft.target?.project.orEmpty())
+    private var projectId by mutableStateOf(draft.target?.project.orEmpty())
+    var project: String
+        get() = projectId
+        set(value) {
+            if (value != projectId) review.clear()
+            projectId = value
+        }
+
     var agentProposed by mutableStateOf(draft.agentProposed)
 
     /** The conversation created for a first message that has yet to reach it. */
@@ -178,6 +202,7 @@ private constructor(
         // Its agent may have been edited or deleted since the choice.
         val previous = catalog.ifEmpty { providerOf(agent) }
         val kept = codingAgent.isNotEmpty() || previous == providerOf(next)
+        if (agent != next) review.clear()
         agent = next
         if (kept) return
         model = ""
@@ -200,12 +225,12 @@ private constructor(
 
     /** The coding agent a message leaves with, while its files are still on their way. */
     private var sendingProvider = ""
-    private var submissionKey by mutableStateOf(draft.submissionKey)
+    private var submissionKey by mutableStateOf(safeDraftText(draft.submissionKey))
     private var submissionProvider by mutableStateOf(draft.submissionProvider)
     private var submissionModel by mutableStateOf(draft.submissionModel)
 
     /** [submissionKey] once the conversation has left its model for the fallback. */
-    private var submissionMovedKey by mutableStateOf(draft.submissionMovedKey)
+    private var submissionMovedKey by mutableStateOf(safeDraftText(draft.submissionMovedKey))
 
     /** The message shown before the conversation confirms it. */
     var outgoing by mutableStateOf(outgoing)
@@ -219,7 +244,7 @@ private constructor(
     /** The draft to keep; [page] names the page of a new conversation, null for an existing one. */
     fun draft(page: String?): ChatDraft =
         ChatDraft(
-            text = text,
+            text = draftText,
             model = model,
             reasoning = reasoning,
             attachments = attachments,
@@ -273,6 +298,8 @@ private constructor(
         if (submissionId != receipt.id) return
         val remaining = receipt.remaining(draft(null))
         if (remaining.text.isEmpty()) field.clearText()
+        review.revoke()
+        review.reconcile(remaining.text)
         attachments = remaining.attachments
         rejected = remaining.rejected
         editing = remaining.editing
@@ -330,6 +357,7 @@ private constructor(
         rejected = emptyList()
         uploadErrors.clear()
         field.clearText()
+        review.clear()
         editing = null
         forgetSubmission()
     }
@@ -346,7 +374,8 @@ private constructor(
     /** [agentProvider] is null until the agent is read: the server then keeps picking its own. */
     fun edit(message: ChatMessage, agentProvider: String?) {
         editing = message.id
-        field.setTextAndPlaceCursorAtEnd(message.text)
+        review.clear()
+        field.setTextAndPlaceCursorAtEnd(review.captureQueued(message.text))
         provider = message.provider.ifBlank { agentProvider.orEmpty() }
         forgetCatalog()
         model = message.model
@@ -359,6 +388,7 @@ private constructor(
     /** The message being edited came back undelivered: the edit becomes an ordinary draft. */
     fun keepReturnedEdit(message: ChatMessage, goal: ChatGoal?) {
         editing = null
+        review.revoke()
         val setGoal = commandText(message.text, goal) != message.text.trim()
         if (setGoal && goalCommand(text) == null)
             field.setTextAndPlaceCursorAtEnd("/goal ${text.trim()}")
@@ -372,7 +402,9 @@ private constructor(
         // The message comes back as written: its plan request and agent choices included.
         // A draft already written keeps its own agent choices; a plan request stays one.
         val empty = text.isBlank() && attachments.isEmpty()
-        val restored = restoredComposer(returned, text, goal)
+        review.revoke()
+        val restored = restoredComposer(returned, text, goal, review)
+        review.reconcile(restored.text)
         field.setTextAndPlaceCursorAtEnd(restored.text)
         val kept = attachments.mapTo(mutableSetOf()) { it.attachment.id }
         attachments =
@@ -428,6 +460,12 @@ private constructor(
         // attachment PUT is still waiting for its reply. Draft keys survive both operations.
         if (context.chatId == null) resumeCreation(vm.chatDrafts[context.draftKey])
         resumeUploads(vm.chatDrafts[context.draftKey])
+        val draftText = text
+        val body =
+            if (planApproval != null) "Implémente le plan que tu as proposé."
+            else objective ?: draftText.trim()
+        val delivery = review.forDelivery(draftText, body)
+        val reviewed = delivery != body
         sendingProvider = context.provider
         val direct =
             editing == null &&
@@ -436,9 +474,8 @@ private constructor(
         // Keep inheritance live; only explicit choices override the next turn.
         val chosen =
             EditChatMessage(
-                text =
-                    if (planApproval != null) "Implémente le plan que tu as proposé."
-                    else objective ?: text.trim(),
+                text = delivery,
+                allowSensitiveText = true.takeIf { reviewed },
                 mode = mode,
                 provider = context.provider,
                 model = model,
@@ -454,7 +491,16 @@ private constructor(
             // The same first draft may move to another agent after access to the first
             // was revoked. Its previous message ID belongs to that agent's conversation.
             val destination = context.chatId ?: "${context.draftKey}/$agent"
-            return "$destination/${editing.orEmpty()}/$asked/$planApproval/${objective != null}"
+            // A retry can recognize a reviewed message without persisting the original.
+            val fingerprint =
+                if (reviewed)
+                    Base64.getEncoder()
+                        .encodeToString(
+                            MessageDigest.getInstance("SHA-256")
+                                .digest(asked.toString().toByteArray())
+                        )
+                else asked.toString()
+            return "$destination/${editing.orEmpty()}/$fingerprint/$planApproval/${objective != null}"
         }
         val key = keyOf(chosen)
         // Another coding agent makes another message. A first try left it to the server when the
@@ -500,7 +546,7 @@ private constructor(
                 ChatMessage(
                     id = messageId,
                     chatId = chatId,
-                    text = content.text,
+                    text = body,
                     model = content.model,
                     reasoning = content.reasoning,
                     mode = mode,
@@ -522,6 +568,7 @@ private constructor(
                             ChatMessageInput(
                                 id = messageId,
                                 text = content.text,
+                                allowSensitiveText = content.allowSensitiveText,
                                 mode = content.mode,
                                 provider = content.provider,
                                 model = content.model,
@@ -713,14 +760,21 @@ private constructor(
             listSaver(
                 save = {
                     listOf(
-                        with(TextFieldState.Saver) { save(it.field) },
+                        // Never serialize the editor undo stack.
+                        with(TextFieldState.Saver) {
+                            save(TextFieldState(it.draftText, it.field.selection))
+                        },
                         wireJson.encodeToString(it.draft(page = "").copy(text = "")),
                     )
                 },
                 restore = {
                     ComposerState(
                         wireJson.decodeFromString<ChatDraft>(it[1] as String),
-                        checkNotNull(TextFieldState.Saver.restore(checkNotNull(it[0]))),
+                        // Older versions could serialize plain text and undo history.
+                        checkNotNull(TextFieldState.Saver.restore(checkNotNull(it[0]))).let { saved
+                            ->
+                            TextFieldState(safeDraftText(saved.text.toString()), saved.selection)
+                        },
                         outgoing,
                     )
                 },

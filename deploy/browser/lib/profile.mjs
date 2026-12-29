@@ -471,3 +471,26 @@ export async function releaseProfileLease({
 }
 
 export { removeDirectory as wipeProfileDirectory } from './files.mjs'
+
+// Only the private channel receives this response. Never propagate provider
+// messages, response bodies or transport errors to the tool.
+export async function readApprovedSecret({
+  leaseId,
+  requestId,
+  pageOrigin,
+  selector,
+  origin = resolveChannelOrigin(),
+  token = resolveChannelToken(),
+  fetchImpl = globalThis.fetch,
+}) {
+  const payload = await channelRequest({
+    body: { action: 'fill', leaseId, target: { requestId, origin: pageOrigin, selector } },
+    origin,
+    token,
+    fetchImpl,
+  }).catch(() => null)
+  if (payload?.output !== 'secret' || typeof payload.value !== 'string' || payload.value.length < 3)
+    throw new Error('Private fill unavailable. Check the request status and destination. Never ask for the value in chat.')
+
+  return payload.value
+}
