@@ -17,6 +17,9 @@ import org.junit.Assert.*
 internal fun ComposeContentTestRule.connectAcp() {
     val sent = CopyOnWriteArrayList<JsonObject>()
     val vibe = "Mistral Vibe 1.0 · Apache-2.0 · Python"
+    val sameBinary = "Local · Team 1 · SHA-256 ${"a".repeat(64)}"
+    val first = "$sameBinary · manifest local-aaa"
+    val second = "$sameBinary · manifest local-bbb"
     MockWebServer().use { server ->
         server.dispatcher =
             object : Dispatcher() {
@@ -26,12 +29,18 @@ internal fun ComposeContentTestRule.connectAcp() {
                             "GET /api/installations" -> beaconInstallationsFixture()
                             "GET /api/account/session" -> beaconAccountFixture("fixture")
                             "GET /api/installations/fixture/api/accounts/providers/acp" ->
-                                """{"kind":"available","providers":[{"id":"gemini-v1","name":"Gemini CLI 1.0"},{"id":"vibe-v1","name":"$vibe"},{"id":"qualification-only-kiro","name":"Kiro"}]}"""
+                                """{"kind":"available","providers":[
+                                    {"id":"gemini-v1","name":"Gemini CLI 1.0"},
+                                    {"id":"vibe-v1","name":"$vibe"},
+                                    {"id":"qualification-only-kiro","name":"Kiro"},
+                                    {"id":"local-aaa","name":"$first"},
+                                    {"id":"local-bbb","name":"$second"}
+                                ]}"""
                             "POST /api/installations/fixture/api/accounts" -> {
                                 assertEquals("fixture", request.getHeader("X-CSRF-Token"))
                                 sent +=
                                     wireJson.parseToJsonElement(request.body.readUtf8()).jsonObject
-                                """{"kind":"connected","account":{"id":"fixture","provider":"acp","name":"Studio","modelProvider":"vibe-v1","state":"ready"}}"""
+                                """{"kind":"connected","account":{"id":"fixture","provider":"acp","name":"Studio","modelProvider":"local-bbb","state":"ready"}}"""
                             }
                             "GET /api/installations/fixture/api/overview" -> "{}"
                             else -> emptyCollectionBody(request.requestUrl?.encodedPath)
@@ -82,7 +91,11 @@ internal fun ComposeContentTestRule.connectAcp() {
             onNodeWithText("Gemini CLI 1.0").performScrollTo().performClick()
             submit.assertIsNotEnabled()
             assertTrue(sent.isEmpty())
-            onNodeWithText(vibe).performScrollTo().performClick()
+            onNodeWithText(first).assertExists()
+            onNodeWithText(second).assertExists()
+            onNodeWithTag("acp-search").performScrollTo().performTextInput("Team local-bbb")
+            onNodeWithText(first).assertDoesNotExist()
+            onNodeWithText(second).performScrollTo().performClick()
             key.performScrollTo().performTextInput("synthetic-second-key")
             submit.performScrollTo().performClick()
             waitUntil(15000) {
@@ -91,7 +104,7 @@ internal fun ComposeContentTestRule.connectAcp() {
             assertTrue(closed)
             val input = sent.single()
             assertEquals("acp", input["provider"]?.jsonPrimitive?.content)
-            assertEquals("vibe-v1", input["modelProvider"]?.jsonPrimitive?.content)
+            assertEquals("local-bbb", input["modelProvider"]?.jsonPrimitive?.content)
             assertEquals("Studio", input["name"]?.jsonPrimitive?.content)
             assertEquals("synthetic-second-key", input["apiKey"]?.jsonPrimitive?.content)
         }
