@@ -35,6 +35,22 @@ CAIRN_WHISPER_CLI=/opt/whisper/bin/whisper-cli
 CAIRN_WHISPER_MODEL=/opt/whisper/models/ggml-base.bin
 ```
 
+For supervised Linux nodes, use a systemd drop-in for `cairn-native-node.service`
+(native) or `cairn-node.service` (Firecracker). Set both variables with
+`Environment=` under `[Service]`, reload systemd and restart the service after
+draining work. Use a supervisor version that includes dictation support. Updating
+only the daemon binary does not replace an older host script.
+
+- The native supervisor forwards the settings only to the daemon.
+- The Firecracker supervisor bind-mounts only the two files, read-only, into
+  the daemon container. Use a statically linked Linux CLI or one compatible
+  with that image. Avoid commas, quotes and line breaks in host paths. Restart
+  after replacing either file to refresh the mounts. The guest needs no model.
+- In an installation running under Compose, add read-only file mounts to
+  `services.manager.volumes` and set both variables to their container paths in
+  `services.manager.environment`. Recreate the manager. Keep these out of the
+  runner, guest and conversation configuration.
+
 Use absolute paths under operator control, outside conversation workspaces.
 Both files and their parent directories must be protected from workload writes.
 The CLI and shared libraries must work with an empty environment. Restart the

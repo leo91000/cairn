@@ -55,6 +55,24 @@ TOOLS = ('codex', 'claude', 'opencode', 'node', 'gh', 'codex-code-mode-host', 'a
 
 
 class NativeHostTests(unittest.TestCase):
+    def test_only_the_daemon_receives_the_operator_decoder_paths(self):
+        decoder = {'CAIRN_WHISPER_CLI': '/opt/whisper/bin/whisper-cli',
+                   'CAIRN_WHISPER_MODEL': '/opt/whisper/models/base.bin'}
+        with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ, decoder, clear=True):
+            directory = Path(temporary)
+            (directory / 'release.json').write_text(json.dumps(release()))
+            os.environ['CAIRN_WHISPER_OTHER'] = 'unrelated'
+            base = host.environment(directory)
+            self.assertTrue(decoder.keys().isdisjoint(base))
+            with patch.object(host.subprocess, 'Popen') as launch:
+                host.start_node(directory)
+                self.assertEqual(launch.call_args.args[0][1], 'node-daemon')
+                self.assertEqual(launch.call_args.kwargs['env'], {**base, **decoder})
+                for name in decoder:
+                    del os.environ[name]
+                host.start_node(directory)
+                self.assertEqual(launch.call_args.kwargs['env'], base)
+
     def test_entrypoint_exposes_only_allowlisted_prerequisite_diagnostics(self):
         source = Path(SPEC.origin).read_text()
         entrypoint = ast.parse(source).body[-1]
