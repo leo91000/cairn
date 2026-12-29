@@ -754,11 +754,6 @@ test('comparison replaces both imported JPEGs atomically and sends only fresh PN
     mimeType: 'image/jpeg',
     buffer,
   })))
-  await page.getByRole('button', { name: 'Compare images' }).click()
-  const modal = page.getByRole('dialog', { name: 'Compare draft images' })
-  await modal.getByLabel('Before comment').fill('Current')
-  await modal.getByLabel('After comment').fill('Target')
-
   // Fail the second export once. No part of the first should reach the draft.
   await page.evaluate(() => {
     const original = HTMLCanvasElement.prototype.toBlob
@@ -773,8 +768,10 @@ test('comparison replaces both imported JPEGs atomically and sends only fresh PN
       }
     }
   })
+  await page.getByRole('button', { name: 'Compare images' }).click()
+  const modal = page.getByRole('dialog', { name: 'Compare draft images' })
   const add = modal.getByRole('button', { name: 'Add comparison to draft' })
-  await add.click()
+  await expect(add).toBeDisabled()
   await expect(modal.getByRole('alert')).toContainText('Could not prepare')
   await modal.getByRole('button', { name: 'Close dialog' }).click()
   const message = page.getByRole('textbox', { name: 'Message', exact: true })
@@ -798,6 +795,46 @@ test('comparison replaces both imported JPEGs atomically and sends only fresh PN
     expect(bytes.subarray(1, 4).toString()).toBe('PNG')
     expect(bytes.includes(metadata)).toBe(false)
   }
+})
+
+test('comparison shows the exact still PNG sent for an animated import', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  await workspace.api(`/api/chats/${chat.id}/pause`, 'POST', { paused: true })
+  await signIn(page, `/chats/${chat.id}`)
+  // Remember which file each preview uses without making blob: network requests.
+  const files = await page.evaluateHandle(() => {
+    const blobs = new Map<string, Blob>()
+    const create = URL.createObjectURL
+    URL.createObjectURL = (file) => {
+      const url = create(file)
+      if (file instanceof Blob)
+        blobs.set(url, file)
+      return url
+    }
+
+    return blobs
+  })
+  const still = Buffer.from(await syntheticImage(page, 'image/png'), 'base64')
+  await page.getByLabel('Attach files', { exact: true }).setInputFiles([
+    { name: 'animated.gif', mimeType: 'image/gif', buffer: readFileSync('tests/fixtures/artifacts/animated.gif') },
+    { name: 'still.png', mimeType: 'image/png', buffer: still },
+  ])
+  await page.getByRole('button', { name: 'Compare images' }).click()
+  const modal = page.getByRole('dialog', { name: 'Compare draft images' })
+  await modal.getByLabel('Before comment').fill('Compare this frame')
+  const preview = await modal.getByRole('img', { name: 'Before' }).evaluate(async (img, blobs) => {
+    const file = blobs.get((img as HTMLImageElement).src)!
+    return { type: file.type, bytes: [...new Uint8Array(await file.arrayBuffer())] }
+  }, files)
+  expect(preview.type).toBe('image/png')
+  await modal.getByRole('button', { name: 'Add comparison to draft' }).click()
+  const uploaded = page.waitForRequest(request => new URL(request.url()).searchParams.get('name') === 'comparison-1.png')
+  await page.getByRole('button', { name: 'Queue', exact: true }).click()
+  await expect.poll(() => workspace.service.store.chatMessages(chat.id)).toHaveLength(1)
+  const response = await page.request.get(`${(await uploaded).url().split('?')[0]}/stream`)
+  expect(response.ok()).toBe(true)
+  expect(await response.body()).toEqual(Buffer.from(preview.bytes))
 })
 
 test('a failed queue resume never offers the accepted image for a second send', async ({ page, workspace }) => {

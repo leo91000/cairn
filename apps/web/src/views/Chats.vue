@@ -1136,10 +1136,10 @@ function commitImages(images: ImageExport[], comment: string) {
   draft.value = next
 }
 
-async function attachComparison(chosen: { id: string, comment: string }[], signal: AbortSignal) {
+async function prepareComparison(chosen: string[], signal: AbortSignal) {
   const names = reservedImageNames()
   const images: ImageExport[] = []
-  for (const { id } of chosen) {
+  for (const id of chosen) {
     const file = imageSource(id)
     if (!file || signal.aborted || !comparing.value || !canEditImage.value)
       return 'Draft unavailable.'
@@ -1164,7 +1164,13 @@ async function attachComparison(chosen: { id: string, comment: string }[], signa
 
   if (signal.aborted || !comparing.value)
     return 'Comparison closed.'
-  const labels = chosen.map(({ comment }, index) =>
+  return images
+}
+
+function attachComparison(images: ImageExport[], comments: string[]) {
+  if (!comparing.value)
+    return 'Comparison closed.'
+  const labels = comments.map((comment, index) =>
     `${index ? 'After' : 'Before'} (${images[index].file.name}) — ${comment}`)
   return commitImages(images, labels.join('\n'))
 }
@@ -2503,7 +2509,7 @@ function key(event: KeyboardEvent) {
     v-if="comparing && editableImages.length >= 2"
     :images="editableImages"
     :attachments="attachments"
-    :previews="previews"
+    :prepare="prepareComparison"
     :attach="attachComparison"
     @close="comparing = false"
   />
