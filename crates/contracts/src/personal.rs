@@ -51,7 +51,7 @@ pub struct MarkReadOutput {
 }
 
 /// How an account snoozes a conversation until a later time, or brings it back early.
-/// A snooze lasts until its deadline or until the conversation has later activity.
+/// Before the deadline, timed snoozes end on later activity and conditional ones on their trigger.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(
     tag = "kind",

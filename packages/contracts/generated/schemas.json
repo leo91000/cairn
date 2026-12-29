@@ -3840,7 +3840,7 @@
       "type": "object"
     },
     "ConversationSnoozeAction": {
-      "description": "How an account snoozes a conversation until a later time, or brings it back early.\nA snooze lasts until its deadline or until the conversation has later activity.",
+      "description": "How an account snoozes a conversation until a later time, or brings it back early.\nBefore the deadline, timed snoozes end on later activity and conditional ones on their trigger.",
       "oneOf": [
         {
           "additionalProperties": false,

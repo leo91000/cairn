@@ -3,7 +3,7 @@ import type { SnoozeTrigger } from './SnoozeTrigger'
 
 /**
  * How an account snoozes a conversation until a later time, or brings it back early.
- * A snooze lasts until its deadline or until the conversation has later activity.
+ * Before the deadline, timed snoozes end on later activity and conditional ones on their trigger.
  */
 export type ConversationSnoozeAction = {
   kind: 'snooze'
