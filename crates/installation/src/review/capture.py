@@ -420,56 +420,121 @@ def history():
             yield sha.decode(), subject
 
 
-def import_tip(base, head):
-    for sha, action in history():
+def import_parents(base, head):
+    # Return the topic tip immediately before the import, the incoming tip,
+    # and the result commit (None while a merge is still in progress).
+    pending = resolve("MERGE_HEAD")
+    if pending:
+        return head, pending, None
+    if base == head:
+        return None
+
+    log = iter(history())
+    rebased = head
+    for sha, action in log:
         if sha == base:
             break
+        if action.startswith(b"rebase (finish):"):
+            rebased = sha
         if action.startswith(b"rebase (start):"):
-            return sha
+            previous = next(log, None)
+            if (not previous or merge_base(rebased, sha) != sha
+                    or merge_base(head, rebased) != rebased):
+                raise Unavailable
+            return previous[0], sha, rebased
         if action.startswith((b"pull ", b"merge ")) and action.endswith(b": Fast-forward"):
-            return sha
+            previous = next(log, None)
+            if not previous or merge_base(head, sha) != sha:
+                raise Unavailable
+            return previous[0], sha, sha
 
     # A first-parent walk can prove a single merge was made over this branch.
     # Multiple merges, rewrites and missing parents require a visible warning.
-    merges = []
+    merge = None
     for line in git("rev-list", "--parents", "--first-parent", "-n", "128", head, "--").splitlines():
         commit, *parents = line.decode().split()
         if commit == base:
-            if len(merges) > 1:
+            return merge
+        if len(parents) > 1:
+            if merge or len(parents) != 2:
                 raise Unavailable
-            return merges[0] if merges else None
-        merges.extend(parents[1:])
+            merge = parents[0], parents[1], commit
     raise Unavailable
 
 
-def exclude_imports(view, initial, committed, start, conflicts, warnings):
-    if view["head"] == start["head"]:
-        return
+def clean_merge(topic, common, incoming, actual, contents):
+    # Reproduce only straightforward textual merges. No checkout attributes,
+    # merge drivers or object writes. A conflict exits nonzero, even when a
+    # human later resolved it by choosing exactly the incoming file.
+    blobs = (topic, common, incoming, actual)
+    if not all(blobs) or len({blob[0] for blob in blobs}) != 1:
+        return False
+    with contextlib.ExitStack() as stack:
+        inputs = []
+        for blob in blobs[:3]:
+            data = blob_bytes(blob, contents)
+            if b"\0" in data:
+                return False
+            fd = os.memfd_create("review")
+            stack.callback(os.close, fd)
+            if os.write(fd, data) != len(data):
+                raise Unavailable
+            inputs.append(fd)
+        merged = git("merge-file", "--stdout", "--quiet",
+                     *(f"/dev/fd/{fd}" for fd in inputs),
+                     cwd="/", descriptors=tuple(inputs), limit=MAX_BLOB)
+    return merged == blob_bytes(actual, contents)
+
+
+def exclude_imports(view, initial, final, start, conflicts, warnings, contents, deadline):
     try:
-        tip = import_tip(start["head"], view["head"])
-        if not tip:
+        operation = import_parents(start["head"], view["head"])
+        if not operation:
             return
-        if merge_base(view["head"], tip) != tip:
+        topic_head, tip, integrated = operation
+        if merge_base(start["head"], topic_head) != start["head"]:
             raise Unavailable
-        common = tree(merge_base(start["head"], tip), warnings)
+        common = tree(merge_base(topic_head, tip), warnings)
         incoming = tree(tip, warnings)
+        topic = tree(topic_head, warnings)
+        merged = tree(integrated, warnings) if integrated else final
     except Unavailable:
         view["warnings"].append("History changed or is incomplete. Some changes may be imports.")
         return
 
     mixed = False
     excluded = False
-    for path in common.keys() | incoming.keys():
-        if common.get(path) == incoming.get(path):
+    for path in sorted(common.keys() | incoming.keys()):
+        ancestor, theirs = common.get(path), incoming.get(path)
+        if ancestor == theirs:
             continue
-        if (path in start["dirty"] or path in conflicts or initial.get(path) != common.get(path)
-                or committed.get(path) != incoming.get(path)):
+        before, ours, actual = initial.get(path), topic.get(path), merged.get(path)
+        if path in start["dirty"] or path in conflicts or before not in (ancestor, ours):
             mixed = True
             continue
-        # The imported object is identical in HEAD. Compare any subsequent
-        # uncommitted edits against it, not against the pre-import object.
-        if path in incoming:
-            initial[path] = incoming[path]
+
+        if ours != ancestor:
+            try:
+                if time.monotonic() >= deadline or not clean_merge(
+                        ours, ancestor, theirs, actual, contents):
+                    mixed = True
+                    continue
+            except (OSError, Unavailable):
+                mixed = True
+                continue
+            if before == ancestor and actual == theirs:
+                # The same change appeared on both sides during the turn.
+                mixed = True
+                continue
+        elif actual != theirs:
+            mixed = True
+            continue
+
+        # Preserve topic edits made during the turn. Pre-existing topic edits
+        # are already in the clean merge result, as are all incoming lines.
+        baseline = actual if before == ours else theirs
+        if baseline:
+            initial[path] = baseline
         else:
             initial.pop(path, None)
         excluded = True
@@ -546,8 +611,9 @@ def after(root, key, digest, consume, branch, deadline):
             view["warnings"].append("Some paths could not be read at turn start.")
         if start["conflicts"]:
             view["warnings"].append("The turn began with unresolved conflicts.")
-        exclude_imports(view, initial, committed, start, conflicts, omissions)
-        render(view, initial, final, start["contents"] | current["contents"], 550 * 1024,
+        contents = start["contents"] | current["contents"]
+        exclude_imports(view, initial, final, start, conflicts, omissions, contents, deadline)
+        render(view, initial, final, contents, 550 * 1024,
                deadline, skipped | set(start["skipped"]), conflicts)
     except (OSError, Unavailable):
         view["warnings"].append("Turn baseline missing or unverifiable. No turn comparison is available.")

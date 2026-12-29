@@ -176,6 +176,92 @@ class Capture(unittest.TestCase):
         self.assertEqual("incoming", merged["files"][1]["lines"][0]["text"])
         self.assertIn("Mixed", str(merged["warnings"]))
 
+    def test_unfinished_merge_and_resolution_accepting_incoming_content(self):
+        self.write("a.txt", "incoming\n")
+        self.write("upstream.txt", "unrelated upstream work\n")
+        self.commit("Upstream")
+        self.git("checkout", "-b", "topic", self.root)
+        self.before()
+        self.write("a.txt", "topic work during this turn\n")
+        self.commit("Topic")
+        self.git("merge", "main", status=1)
+        unresolved = self.after("progress")
+        self.assertEqual(["a.txt"], [f["path"] for f in unresolved["files"]])
+        self.assertEqual("conflict", unresolved["files"][0]["kind"])
+
+        self.git("checkout", "--theirs", "a.txt")
+        self.git("add", "a.txt")
+        pending = self.after("progress")
+        self.commit("Resolve by accepting the incoming change")
+        for view in (pending, self.after()):
+            self.assertEqual(["a.txt"], [f["path"] for f in view["files"]])
+            self.assertIn("Mixed", str(view["warnings"]))
+            self.assertEqual({"newLine": 1, "text": "incoming"}, view["files"][0]["lines"][-1])
+
+    def test_clean_merge_does_not_attribute_independent_upstream_lines(self):
+        self.write("a.txt", "upstream\nb\nc\n")
+        self.commit("Upstream")
+        self.git("checkout", "-b", "topic", self.root)
+        self.write("a.txt", "a\nb\ntopic\n")
+        self.commit("Existing topic edit")
+        self.before()
+        self.git("merge", "--no-commit", "main")
+        self.assertEqual([], self.after("progress")["files"])
+        self.commit("Clean merge")
+        self.assertEqual([], self.after("progress")["files"])
+        self.write("a.txt", "upstream\nb\nupdated topic\n")
+        view = self.after()
+        self.assertEqual(1, len(view["files"]))
+        self.assertEqual((1, 1), (view["files"][0]["added"], view["files"][0]["removed"]))
+        self.assertEqual({"oldLine": 1, "newLine": 1, "text": "upstream"},
+                         view["files"][0]["lines"][0])
+
+    def test_clean_rebase_excludes_import_beside_new_topic_edit(self):
+        self.write("a.txt", "upstream\nb\nc\n")
+        self.commit("Upstream")
+        self.git("checkout", "-b", "topic", self.root)
+        self.before()
+        self.write("a.txt", "a\nb\ntopic\n")
+        self.commit("New topic edit")
+        self.git("rebase", "main")
+        view = self.after()
+        self.assertEqual(1, len(view["files"]))
+        self.assertEqual((1, 1), (view["files"][0]["added"], view["files"][0]["removed"]))
+        self.assertEqual({"newLine": 3, "text": "topic"}, view["files"][0]["lines"][-1])
+
+    def test_rebase_resolution_accepting_incoming_content_is_retained(self):
+        self.write("a.txt", "incoming\n")
+        self.write("upstream.txt", "unrelated upstream work\n")
+        self.commit("Upstream")
+        self.git("checkout", "-b", "topic", self.root)
+        self.before()
+        self.write("a.txt", "topic work during this turn\n")
+        self.commit("Topic")
+        self.git("rebase", "main", status=1)
+        self.git("checkout", "--ours", "a.txt")
+        self.git("add", "a.txt")
+        self.git("rebase", "--continue")
+        view = self.after()
+        self.assertEqual(["a.txt"], [f["path"] for f in view["files"]])
+        self.assertIn("Mixed", str(view["warnings"]))
+        self.assertEqual({"newLine": 1, "text": "incoming"}, view["files"][0]["lines"][-1])
+
+    def test_no_repository_or_missing_baseline_never_invents_turn_changes(self):
+        self.digest = ""
+        self.write("a.txt", "work\n")
+        missing = self.after()
+        self.assertIsNone(missing["base"])
+        self.assertTrue(missing["warnings"])
+        self.assertEqual([], missing["files"])
+        self.assertEqual(1, len(self.comparison(missing, "local")["files"]))
+        self.repo = self.repo.parent / "empty"
+        self.repo.mkdir()
+        unavailable = self.after()
+        self.assertIsNone(unavailable["base"])
+        self.assertIsNone(unavailable["head"])
+        self.assertTrue(unavailable["warnings"])
+        self.assertEqual([], unavailable["files"])
+
     def test_shallow_missing_parent_and_no_remote(self):
         self.write("a.txt", "second\n")
         self.commit("Second")
