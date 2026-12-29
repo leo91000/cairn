@@ -57,6 +57,7 @@ async fn add_project(f: &Fixture, origin: &'static str) -> String {
             project.origin = origin.into();
             project.settings.name = "Another".into();
             project.settings.path.push_str("-other");
+            std::fs::create_dir(&project.settings.path).unwrap();
             db.save_project(&project, None)?;
             let mut available = db.run(&chat)?.unwrap()["snapshot"]["availableProjects"].clone();
             let mut entry = available[0].clone();
@@ -1271,6 +1272,104 @@ async fn check_and_follow_members_cannot_mix_heads_for_one_pr_across_project_ali
 }
 
 #[tokio::test]
+async fn two_check_members_cannot_watch_one_pr_through_project_aliases() {
+    let f = Fixture::new().await;
+    let alias = add_project(&f, "git@github.com:fixture/repo.git").await;
+    let first = json!({"type":"github_pr_checks","projectId":f.project,"prNumber":7,"headSha":SHA});
+    let second =
+        json!({"type":"github_pr_checks","projectId":alias,"prNumber":7,"headSha":"2".repeat(40)});
+    let count = f.calls().len();
+    assert_eq!(f.group("all", vec![first, second]).await.unwrap_err(), 400);
+    assert_eq!(f.calls().len(), count);
+}
+
+#[tokio::test]
+async fn a_checks_result_invalidates_a_stale_link_until_an_authorized_refresh() {
+    let f = Fixture::new().await;
+    let mut node = pr_checks::follow_pr();
+    let mut check = pr_checks::check("CI", "COMPLETED", Some("SUCCESS"), true);
+    check["id"] = "run-1".into();
+    node["commits"] = pr_checks::pr(&[check.clone()], &["CI"])["commits"].clone();
+    f.github.state(&json!({"pr":node}));
+    let checks =
+        json!({"type":"github_pr_checks","projectId":f.project,"prNumber":7,"headSha":SHA});
+    f.schedule(checks.clone()).await;
+    poll_once(&f.s).await.unwrap();
+    let query = format!("chatId={}", f.chat);
+    assert_eq!(
+        list(&f.s, "alice", &query).await["links"][0]["checks"],
+        "success"
+    );
+    check["conclusion"] = "FAILURE".into();
+    node["commits"] = pr_checks::pr(&[check], &["CI"])["commits"].clone();
+    f.github.state(&json!({"pr":node}));
+    f.schedule(checks).await;
+    let stale = list(&f.s, "alice", &query).await;
+    assert_eq!(stale["links"][0]["unavailable"], true);
+    assert!(stale["links"][0]["checks"].is_null());
+    poll_once(&f.s).await.unwrap();
+    assert_eq!(
+        list(&f.s, "alice", &query).await["links"][0]["checks"],
+        "failure"
+    );
+}
+
+#[tokio::test]
+async fn a_shared_read_captures_closure_before_reopening_and_the_wait_deadline() {
+    let f = Fixture::new().await;
+    let mut issue = pr_checks::follow_issue();
+    f.github.state(&json!({"issue":issue}));
+    let mut input = json!({"type":"github_follow","projectId":f.project,"kind":"issue","number":7});
+    let snapshot = f.schedule(input.clone()).await;
+    input["baseline"] = snapshot["observation"]["pluginResult"]["baseline"].clone();
+    input["events"] = json!(["closed"]);
+    assert_eq!(f.schedule(input).await["deferred"], true);
+    f.finish().await;
+    let mut refresh = item(&f, "refresh");
+    refresh["kind"] = "issue".into();
+    for state in ["CLOSED", "OPEN"] {
+        issue["state"] = state.into();
+        f.github.state(&json!({"issue":issue}));
+        change(&f, "alice", refresh.clone()).await;
+        poll_once(&f.s).await.unwrap();
+    }
+    f.due().await;
+    conditions::poll_once(&f.s).await.unwrap();
+    assert!(f.tick().await["wakeup"].is_null());
+    let result = f.resumed_observation().await;
+    assert!(
+        result.contains("closed") && !result.contains("timed_out"),
+        "{result}"
+    );
+}
+
+#[tokio::test]
+async fn shared_reads_deliver_a_transient_check_failure_once_with_its_details() {
+    let f = Fixture::new().await;
+    f.finish().await;
+    conflict(&f).await;
+    let mut request = wait(&f).await;
+    request["events"] = json!(["failures"]);
+    change(&f, "alice", request).await;
+    for conclusion in ["FAILURE", "SUCCESS"] {
+        let mut node = pr_checks::follow_pr();
+        let mut check = pr_checks::check("CI", "COMPLETED", Some(conclusion), true);
+        check["id"] = "run-1".into();
+        node["commits"] = pr_checks::pr(&[check], &["CI"])["commits"].clone();
+        f.github.state(&json!({"pr":node}));
+        change(&f, "alice", item(&f, "refresh")).await;
+        poll_once(&f.s).await.unwrap();
+    }
+    conditions::poll_once(&f.s).await.unwrap();
+    let ready = f.s.chat_detail(&f.chat).await.unwrap();
+    let result = &ready["wakeup"]["observation"]["pluginResult"];
+    assert_eq!(result["triggered"], json!(["failures"]));
+    assert_eq!(result["checkDetails"].as_array().unwrap().len(), 1);
+    assert!(f.tick().await["wakeup"].is_null());
+    assert!(f.resumed_observation().await.contains("failures"));
+}
+
+#[tokio::test]
 async fn an_older_alias_response_cannot_supersede_a_newer_wait() {
     let f = Fixture::new().await;
     let alias = add_project(&f, "git@github.com:fixture/repo.git").await;
@@ -1350,5 +1449,111 @@ async fn an_inferred_link_withdraws_stale_check_success_without_borrowing_a_gran
         assert!(observation["pluginResult"].is_null());
         f.tick().await;
         assert!(!f.resumed_observation().await.contains("success"));
+    }
+}
+
+#[tokio::test]
+async fn revoked_link_wait_keeps_the_cached_baseline_out_of_live_and_historical_conditions() {
+    use cairn_contracts::EventKind;
+
+    let f = Fixture::new().await;
+    f.finish().await;
+    conflict(&f).await;
+    change(&f, "alice", wait(&f).await).await;
+    conditions::poll_once(&f.s).await.unwrap();
+    let ready = f.event_payload(EventKind::ChatWaitReady).await;
+    assert_eq!(
+        ready["pluginResult"]["baseline"]["mergeable"],
+        "conflicting"
+    );
+
+    f.disable_github().await;
+    let active = f.s.chat_detail(&f.chat).await.unwrap()["wakeup"].clone();
+    let registered = f.event_payload(EventKind::ChatWait).await;
+    let digest = &active["condition"]["input"]["baseline"];
+    assert_eq!(digest.as_str().unwrap().len(), 64);
+    assert_eq!(registered["condition"]["input"]["baseline"], *digest);
+    assert_eq!(active["observation"]["state"], "unavailable");
+    assert!(!active.to_string().contains("conflicting"));
+    assert!(!registered.to_string().contains("conflicting"));
+    let ready = f.event_payload(EventKind::ChatWaitReady).await;
+    assert_eq!(ready["state"], "unavailable");
+    assert!(!ready.to_string().contains("conflicting"));
+}
+
+#[tokio::test]
+async fn group_members_use_private_baselines_inside_and_beyond_the_initial_batch() {
+    use cairn_contracts::EventKind;
+
+    for workflows in [1usize, 4] {
+        let f = Fixture::new().await;
+        let mut issue = pr_checks::follow_issue();
+        issue["comments"]["nodes"] = json!([{
+            "id": "new-comment",
+            "createdAt": "2026-03-01T10:00:00Z",
+            "author": { "__typename": "User" },
+        }]);
+        f.github.state(&json!({ "issue": issue }));
+
+        let mut members = Vec::new();
+        for run in 1..=workflows {
+            let mut response = workflow_response("completed", Some("success"));
+            response["id"] = run.into();
+            f.github
+                .respond(&format!("repos/fixture/repo/actions/runs/{run}"), &response);
+            let mut workflow = f.github_condition();
+            workflow["runId"] = run.into();
+            members.push(workflow);
+        }
+        members.push(json!({
+            "type": "github_follow",
+            "projectId": f.project,
+            "kind": "issue",
+            "number": 7,
+            "events": ["comments"],
+            "baseline": {
+                "comments": { "at": "2026-03-01T10:00:00Z", "ids": ["private-comment"] },
+            },
+        }));
+
+        let result = f.group("all", members.clone()).await.unwrap();
+        let deferred = workflows == 4;
+        assert_eq!(result["deferred"], deferred);
+        if deferred {
+            assert_eq!(f.group("all", members).await.unwrap(), result);
+            assert_eq!(f.calls().len(), 4);
+            f.finish().await;
+            conditions::poll_once(&f.s).await.unwrap();
+            let ready = f.s.chat_detail(&f.chat).await.unwrap();
+            let wakeup = &ready["wakeup"];
+            let condition = &wakeup["condition"]["conditions"][workflows];
+            assert!(condition["input"]["baseline"].is_string());
+            assert_eq!(
+                wakeup["observation"]["members"][workflows]["condition"],
+                *condition
+            );
+            f.tick().await;
+        }
+        let ready = f.event_payload(EventKind::ChatWaitReady).await;
+        let member = &ready["members"][workflows];
+        assert_eq!(
+            member["result"]["pluginResult"]["triggered"],
+            json!(["comments"])
+        );
+        assert!(member["condition"]["input"]["baseline"].is_string());
+
+        f.disable_github().await;
+        let revoked = f.event_payload(EventKind::ChatWaitReady).await;
+        assert_eq!(
+            revoked["members"][workflows]["result"]["state"],
+            "unavailable"
+        );
+        assert!(!revoked.to_string().contains("private-comment"));
+        if deferred {
+            for event in [EventKind::ChatWait, EventKind::ChatWakeup] {
+                let historical = f.event_payload(event).await;
+                assert!(!historical.to_string().contains("private-comment"));
+            }
+        }
     }
 }

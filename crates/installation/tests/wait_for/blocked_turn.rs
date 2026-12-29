@@ -128,7 +128,7 @@ impl Fixture {
         (target, wait)
     }
 
-    async fn disable_github(&self) {
+    pub(super) async fn disable_github(&self) {
         connections::set_enabled(
             &self.s,
             "github",
@@ -229,7 +229,7 @@ impl Fixture {
             .unwrap();
     }
 
-    async fn event_payload(&self, kind: EventKind) -> Value {
+    pub(super) async fn event_payload(&self, kind: EventKind) -> Value {
         let run = self.run.clone();
         self.s
             .store

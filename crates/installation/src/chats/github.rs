@@ -538,8 +538,14 @@ fn schedule(
         request["headSha"] = sha.clone().into();
     }
     let time = now();
+    let wakeup_id = format!("{WAKE}{}", id());
+    let deadline = time + seconds * 1000;
+    let mut condition = waits::condition_from_wire(&request)?;
+    for (key, baseline) in take_cursors(&wakeup_id, &mut condition)? {
+        db.set(&key, &baseline, Some(deadline))?;
+    }
     let wakeup = ChatWakeup {
-        id: format!("{WAKE}{}", id()),
+        id: wakeup_id,
         message_id: waits::execution_id(run).as_str().map(str::to_owned),
         reason: format!(
             "Check GitHub {} #{} for {}. Reconcile remote effects and verify the exact head before acting.",
@@ -549,8 +555,8 @@ fn schedule(
         ),
         seconds,
         created_at: time,
-        wake_at: time + seconds * 1000,
-        condition: Some(waits::condition_from_wire(&request)?),
+        wake_at: deadline,
+        condition: Some(condition),
         time_condition: None,
         members: None,
         progress: WaitMemberProgress {
@@ -599,24 +605,21 @@ fn matches_item(request: &Value, item: &GithubLink) -> bool {
 /// could settle different event selections against contradictory PR heads.
 pub(crate) fn distinct_targets(db: &Db<'_>, run: &Value, group: &[WaitCondition]) -> Result<()> {
     let mut targets = BTreeSet::new();
-    for member in group.iter().filter(|member| followed(member)) {
+    for member in group
+        .iter()
+        .filter(|member| followed(member) || checks_only(member))
+    {
         let request = waits::condition_wire(member);
         let name = repository(db, run, &request)?.to_ascii_lowercase();
-        if !targets.insert((name, request["number"].as_i64())) {
+        let number = if checks_only(member) {
+            &request["prNumber"]
+        } else {
+            &request["number"]
+        };
+        if !targets.insert((name, number.as_i64())) {
             return Err(Error::bad(
-                "Use one github_follow condition per repository and number. Combine selected events in its events array.",
+                "Use one condition per GitHub repository and number. Combine selected events in github_follow.",
             ));
-        }
-    }
-    if !targets.is_empty() {
-        for member in group.iter().filter(|member| checks_only(member)) {
-            let request = waits::condition_wire(member);
-            let name = repository(db, run, &request)?.to_ascii_lowercase();
-            if targets.contains(&(name, request["prNumber"].as_i64())) {
-                return Err(Error::bad(
-                    "Select check events in github_follow instead of observing the same PR twice.",
-                ));
-            }
         }
     }
     Ok(())
@@ -625,6 +628,32 @@ pub(crate) fn distinct_targets(db: &Db<'_>, run: &Value, group: &[WaitCondition]
 fn cursor_key(wakeup: &str, condition: &WaitCondition) -> Result<String> {
     let digest = crate::auth::hex_digest(&serde_json::to_string(condition)?);
     Ok(format!("github-cursor:{wakeup}:{digest}"))
+}
+
+/// Wait conditions are copied into public history and group results. Keep only
+/// a stable digest there, and key each private cursor by that public condition.
+pub(crate) fn take_cursors(
+    wakeup: &str,
+    condition: &mut WaitCondition,
+) -> Result<Vec<(String, Value)>> {
+    let members = match condition {
+        WaitCondition::Group { conditions, .. } => conditions.as_mut_slice(),
+        single => std::slice::from_mut(single),
+    };
+    let mut cursors = Vec::new();
+    for member in members {
+        if followed(member)
+            && let WaitCondition::Plugin { input, .. } = member
+            && let Some(baseline) = input.0.get_mut("baseline")
+            && baseline.is_object()
+        {
+            baseline.sort_all_objects();
+            let digest = crate::auth::hex_digest(&baseline.to_string());
+            let cursor = std::mem::replace(baseline, digest.into());
+            cursors.push((cursor_key(wakeup, member)?, cursor));
+        }
+    }
+    Ok(cursors)
 }
 
 /// Keep the public request stable for idempotent registration and source
@@ -636,10 +665,13 @@ pub(crate) fn effective_condition(
 ) -> Result<WaitCondition> {
     let mut effective = condition.clone();
     if followed(condition)
-        && let Some(cursor) = db.kv(&cursor_key(wakeup, condition)?)?
         && let WaitCondition::Plugin { input, .. } = &mut effective
     {
-        input.0.insert("baseline".into(), cursor);
+        if let Some(cursor) = db.kv(&cursor_key(wakeup, condition)?)? {
+            input.0.insert("baseline".into(), cursor);
+        } else if input.0.get("baseline").is_some_and(Value::is_string) {
+            input.0.remove("baseline");
+        }
     }
     Ok(effective)
 }
@@ -666,6 +698,46 @@ pub(crate) fn newer_read(
     }))
 }
 
+/// A checks-only grant cannot certify the full item. An observation can
+/// withdraw stale evidence, then a separately authorized read rebuilds it.
+fn reconcile_checks(
+    db: &Db<'_>,
+    run: &Value,
+    condition: &WaitCondition,
+    observed: Option<&conditions::Observed>,
+) -> Result<()> {
+    let request = waits::condition_wire(condition);
+    let Ok(repo) = repository(db, run, &request) else {
+        return Ok(());
+    };
+    let prefix = format!("{LINKS}{}:", text(run, "chatId"));
+    for (key, mut link) in db.keys_as::<Link>(&prefix)? {
+        if !matches_item(&request, &link.item)
+            || !repo.eq_ignore_ascii_case(&link.item.repository)
+            || link.authorize(db, run).is_err()
+        {
+            continue;
+        }
+        let terminal = observed.and_then(|o| o.result.as_ref());
+        let unchanged = observed.is_some()
+            && link.item.status == "open"
+            && link.item.head_sha.as_deref() == request["headSha"].as_str()
+            && match terminal {
+                Some(result) => {
+                    result["state"] == "completed"
+                        && result["conclusion"].as_str() == link.item.checks.as_deref()
+                }
+                None => link.item.checks.as_deref() == Some("pending"),
+            };
+        if !unchanged {
+            link.item.unavailable = true;
+            link.pending.insert(String::new());
+            link.save(db, &key, Some(now()))?;
+        }
+    }
+    Ok(())
+}
+
 /// Update the linked summary even if only an agent is watching. An agent's
 /// selection must never advance a person's cursor or consume their alerts.
 pub(crate) fn observe_wait(
@@ -676,6 +748,9 @@ pub(crate) fn observe_wait(
     condition: &WaitCondition,
     observed: Option<&conditions::Observed>,
 ) -> Result<()> {
+    if checks_only(condition) {
+        return reconcile_checks(db, run, condition, observed);
+    }
     if !followed(condition) {
         return Ok(());
     }
@@ -1187,19 +1262,85 @@ pub(crate) fn revise_frozen(wakeup: &ChatWakeup, frozen: &mut cairn_contracts::W
     }
 }
 
+/// Consume a shared observation against the mission's own cursor. A selected
+/// transition might already be over by the time the next agent poll runs.
+fn shared_result(
+    db: &Db<'_>,
+    link: &mut Link,
+    wakeup: &str,
+    deadline: i64,
+    member: &WaitCondition,
+    snapshot: &Value,
+) -> Result<Option<Value>> {
+    let request = waits::condition_wire(&effective_condition(db, wakeup, member)?);
+    let Some(events) = request["events"].as_array() else {
+        return Ok(None);
+    };
+    let previous = &request["baseline"];
+    // An unchecked group member must still pass the plugin's input checks.
+    if !previous.is_object()
+        || (events.iter().any(|e| e == "comments")
+            && (!previous["comments"].is_object()
+                || (link.item.kind == "pull" && !previous["reviewComments"].is_object())))
+    {
+        return Ok(None);
+    }
+    let mut baseline = link.baseline.clone();
+    let mut activated = Vec::new();
+    let mut triggered = Vec::new();
+    let initial = initial_events(&link.item);
+    for event in events.iter().filter_map(Value::as_str) {
+        let starting = !previous["watching"]
+            .as_array()
+            .is_some_and(|list| list.iter().any(|e| e == event))
+            || (event == "failures" && previous["startFailures"] == true)
+            || (event == "approval_required" && previous["startApproval"] == true);
+        if (starting && initial.contains(&event))
+            || reminder_changed(previous, &baseline, &link.item, event)
+        {
+            triggered.push(event);
+        }
+        if !starting || !unconfirmed(&link.item, event) {
+            activated.push(event);
+        }
+    }
+    baseline["watching"] = json!(activated);
+    let terminal = link.item.kind == "pull" && link.item.status != "open";
+    if triggered.is_empty() && !terminal {
+        db.set(&cursor_key(wakeup, member)?, &baseline, Some(deadline))?;
+        return Ok(None);
+    }
+    if link.wakeup.as_deref() == Some(wakeup) {
+        for event in &triggered {
+            let ids = blocker_ids(&baseline, event);
+            if !ids.is_empty() {
+                link.reported.insert((*event).to_owned(), ids);
+            }
+        }
+    }
+    let mut result = snapshot.clone();
+    result["state"] = if terminal { "closed" } else { "completed" }.into();
+    result["triggered"] = json!(triggered);
+    result["baseline"] = baseline;
+    // The snapshot's display describes changes from the link cursor.
+    result.as_object_mut().unwrap().remove("display");
+    Ok(Some(result))
+}
+
 /// A separate read may confirm a push while an older poll is in flight,
 /// or while its completed result is waiting for execution capacity. Persist
 /// supersession in the same transaction so neither can launch on old data.
-fn supersede_on_refresh(
+fn reconcile_refresh(
     db: &Db<'_>,
     run: &Value,
-    link: &Link,
-    current: Option<&Snapshot>,
-    source: &ObservationSource,
+    link: &mut Link,
+    current: Option<&Value>,
+    started_at: i64,
 ) -> Result<()> {
-    let Some(head) = current.map_or(link.item.head_sha.as_ref(), |v| v.head_sha.as_ref()) else {
+    let Some(source) = link.source.clone() else {
         return Ok(());
     };
+    let head = link.item.head_sha.clone().unwrap_or_default();
     // The run can have advanced while this HTTP request was in flight.
     let Some(latest) = db.run(text(run, "chatId"))? else {
         return Ok(());
@@ -1209,6 +1350,7 @@ fn supersede_on_refresh(
         return Ok(());
     }
     let mut owner = waits::Owner::for_run(db, run)?;
+    let active = owner.resumable(run);
     let staged = owner.wakeup.is_none();
     if staged {
         if !cairn_contracts::RunStatus::of(run).is_some_and(cairn_contracts::RunStatus::is_active) {
@@ -1235,7 +1377,6 @@ fn supersede_on_refresh(
         }
         let request = waits::condition_wire(member);
         if !matches_item(&request, &link.item)
-            || link.item.kind != "pull"
             || !repository(db, run, &request)
                 .is_ok_and(|repo| repo.eq_ignore_ascii_case(&link.item.repository))
         {
@@ -1263,14 +1404,19 @@ fn supersede_on_refresh(
             .and_then(|o| o.plugin_result.as_ref())
             .and_then(|result| result.0.get("headSha"))
             .and_then(Value::as_str);
-        let Some(expected) = request["headSha"].as_str().or(recorded_head) else {
-            continue;
-        };
+        let expected = request["headSha"]
+            .as_str()
+            .or(recorded_head)
+            .unwrap_or_default();
+        let same_head = expected.eq_ignore_ascii_case(&head);
+        let pending = slot.observation.is_none();
         if slot
             .observation
             .as_ref()
             .is_some_and(|o| matches!(o.state.as_str(), "superseded" | "timed_out"))
-            || (slot.observation.is_none() && now() >= wakeup.wake_at)
+            || (pending && (now() >= wakeup.wake_at || staged || started_at < wakeup.created_at))
+            || (link.item.kind == "issue" && !pending)
+            || (link.item.kind == "pull" && expected.is_empty())
         {
             continue;
         }
@@ -1281,12 +1427,26 @@ fn supersede_on_refresh(
             "repository": link.item.repository,
             "kind": "pull",
             "number": link.item.number,
-            "status": current.map_or("unknown", |v| v.status.as_str()),
+            "status": current.map_or("unknown", |_| link.item.status.as_str()),
             "headSha": expected,
             "currentHeadSha": head,
             "triggered": [],
         });
-        if current.is_none() {
+        if let Some(snapshot) = current
+            && pending
+            && same_head
+            && followed(member)
+        {
+            if !active {
+                continue;
+            }
+            let Some(observation) =
+                shared_result(db, link, &wakeup.id, wakeup.wake_at, member, snapshot)?
+            else {
+                continue;
+            };
+            result = observation;
+        } else if current.is_none() {
             if !slot
                 .observation
                 .as_ref()
@@ -1297,9 +1457,8 @@ fn supersede_on_refresh(
             result["state"] = "unavailable".into();
             result["message"] = "GitHub could no longer confirm this observation. Verify the current state before acting.".into();
             result.as_object_mut().unwrap().remove("currentHeadSha");
-        } else if let Some(snapshot) = current
-            && expected.eq_ignore_ascii_case(head)
-        {
+        } else if same_head {
+            let snapshot = &link.item;
             let Some(prior) = slot
                 .observation
                 .as_ref()
@@ -1424,25 +1583,22 @@ async fn refresh(s: &Service, probe: Probe, request: Value, run: Value) -> Resul
                 authority.authorize(db).ok()?;
                 let source = observation.source?;
                 source.authorize(db, &run, &request).ok()?;
-                let snapshot: Snapshot = serde_json::from_value(observation.result?).ok()?;
+                let raw = observation.result?;
+                let snapshot: Snapshot = serde_json::from_value(raw.clone()).ok()?;
                 (snapshot
                     .repository
                     .eq_ignore_ascii_case(&link.item.repository)
                     && snapshot.kind == link.item.kind
                     && snapshot.number == link.item.number
                     && snapshot.baseline.is_object())
-                .then_some((snapshot, source))
+                .then_some((snapshot, source, raw))
             });
-            if let Some((snapshot, source)) = observed {
-                supersede_on_refresh(db, &run, &link, Some(&snapshot), &source)?;
+            if let Some((snapshot, source, raw)) = observed {
                 link.pending.clear();
                 publish(&mut link, snapshot, source);
+                reconcile_refresh(db, &run, &mut link, Some(&raw), started_at)?;
             } else {
-                if let Some(source) = &link.source
-                    && link.authorize(db, &run).is_ok()
-                {
-                    supersede_on_refresh(db, &run, &link, None, source)?;
-                }
+                reconcile_refresh(db, &run, &mut link, None, started_at)?;
                 link.item.unavailable = true;
             }
             let watching = link.reminders.values().any(|r| !r.events.is_empty());

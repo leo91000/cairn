@@ -203,7 +203,16 @@ into the condition and add the selected `events` for the next call. Within
 a group, combine events for the same repository and number in one
 `github_follow` condition so a single read determines the current head. Use
 its check events when following that PR. A second `github_pr_checks` member
-for the same target would mix observations and is rejected.
+for the same target would mix observations and is rejected, including when
+both members are checks and the projects are aliases of the same repository.
+
+A registered condition shows a digest of its initial baseline. Cairn keeps
+the full cursor privately until the deadline. Use the result of a fresh
+snapshot to start another watch. A shared refresh can settle a pending
+mission when it confirms a selected transition before the deadline. The
+agent still needs the original grants and the normal admission checks.
+A checks-only observation can withdraw a stale link summary and request a
+separate refresh under the follow grant.
 
 The integration makes read-only GitHub requests. It never posts a comment,
 opens a PR or merges. After any uncertain external write, reconcile against

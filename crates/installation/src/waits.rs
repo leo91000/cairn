@@ -762,9 +762,27 @@ fn persisted_native_result(
 }
 
 pub async fn schedule(s: &Service, bearer: &str, raw: &Value) -> Result<Value> {
-    let request = input(s, bearer, raw).await?;
+    let mut request = input(s, bearer, raw).await?;
     let live_run = crate::project_workspaces::authorize(s, bearer).await?;
     crate::worker::jobs::refresh(s, &live_run).await?;
+
+    // The initial observer needs the original input. Use the same public
+    // condition for retries, source hashes and every persisted copy.
+    let members = request.condition.as_ref().map(sources).unwrap_or_default();
+    let checks = members
+        .into_iter()
+        .enumerate()
+        .filter(|(_, c)| matches!(c, WaitCondition::Plugin { .. }))
+        .take(INITIAL_PLUGIN_CHECKS)
+        .map(|(index, condition)| (index, condition.clone()))
+        .collect::<Vec<_>>();
+
+    let wakeup_id = id();
+    let cursors = match &mut request.condition {
+        Some(condition) => crate::chats::github::take_cursors(&wakeup_id, condition)?,
+        None => Vec::new(),
+    };
+
     let token = bearer.to_owned();
     let prepared = request.clone();
     let (run, existing, revision) = s
@@ -811,13 +829,6 @@ pub async fn schedule(s: &Service, bearer: &str, raw: &Value) -> Result<Value> {
         }
     }
 
-    let checks = members
-        .into_iter()
-        .enumerate()
-        .filter(|(_, c)| matches!(c, WaitCondition::Plugin { .. }))
-        .take(INITIAL_PLUGIN_CHECKS)
-        .map(|(index, condition)| (index, condition.clone()))
-        .collect::<Vec<_>>();
     let checks = stream::iter(checks)
         .map(|(index, condition)| {
             let run = &run;
@@ -866,7 +877,13 @@ pub async fn schedule(s: &Service, bearer: &str, raw: &Value) -> Result<Value> {
             Some(TimeCondition::Delay { seconds }) => created + seconds * 1000,
             None => created + request.seconds.unwrap() * 1000,
         };
-        let wakeup_id = id();
+
+        // Seed even members beyond the initial batch. A waiting observation
+        // below may immediately replace its seed with a newer cursor.
+        for (key, baseline) in cursors {
+            db.set(&key, &baseline, Some(deadline))?;
+        }
+
         let mut results = Vec::new();
         let mut slots = Vec::new();
         let condition_sources = request.condition.as_ref().map(sources).unwrap_or_default();
