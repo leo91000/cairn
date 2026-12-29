@@ -66,7 +66,9 @@ test('opening a docked question stops the microphone and keeps review in the mai
     await page.setViewportSize({ width: 1440, height: 1000 })
     await mockSpeech(page)
     await signIn(page, `/chats/${chat.id}`)
-    await expect(page.locator('.activity-message').filter({ hasText: reply })).toBeVisible()
+    // The remote turn may still be starting. Wait for its actual reply within
+    // the journey budget before measuring the microphone and the two drafts.
+    await page.locator('.activity-message').filter({ hasText: reply }).waitFor({ state: 'visible' })
     const dialog = await openDictation(page)
     await dialog.getByRole('button', { name: 'Dictate on this device' }).click()
     await expect(page.getByRole('button', { name: 'Stop dictation' })).toBeVisible()
