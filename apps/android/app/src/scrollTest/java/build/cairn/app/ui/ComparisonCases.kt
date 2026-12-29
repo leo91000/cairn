@@ -92,7 +92,8 @@ abstract class ComparisonCases {
     fun lostLaunchResponseReusesThePinnedRequestAndChoiceOpensTheWorkingCopy() {
         val agent =
             mainAgentFixture("Agent").let {
-                it.copy(model = "alpha", access = it.access.copy(delegation = true))
+                // The disconnected alias uses provider defaults, without a catalog effort.
+                it.copy(model = "alpha", reasoning = "", access = it.access.copy(delegation = true))
             }
         val project =
             Project(
