@@ -466,6 +466,7 @@ async function runInstallationSubdomainJourney(
       paletteRequests = []
       await page.goto(`${origin}/installations/${installation.slug}/settings/account`)
       await expect(page.getByRole('button', { name: 'Back to installation', exact: true })).toBeEnabled()
+      await expectAccountShortcutsReady(page)
       await page.keyboard.press('Control+k')
       const palette = page.getByRole('dialog', { name: 'Search and commands', exact: true })
       await palette.getByRole('combobox', { name: 'Search', exact: true }).fill(`"${phrase}"`)
