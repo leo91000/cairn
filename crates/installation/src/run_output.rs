@@ -581,7 +581,12 @@ pub fn prompt(run: &Value, _chat: bool) -> String {
     } else {
         ""
     };
-    let interaction = INTERACTIVE;
+    let planning_trial = trial && crate::chats::planning(run);
+    let interaction = if planning_trial {
+        "This is an interactive Plan turn. Only ask_questions, pending_questions and withdraw_question are available from Cairn. Use stable UUID request IDs for questions. Do not start implementation."
+    } else {
+        INTERACTIVE
+    };
     let projects = crate::project_workspaces::catalog(run)
         .iter()
         .map(|project| project_line(run, project))
@@ -711,6 +716,7 @@ pub fn prompt(run: &Value, _chat: bool) -> String {
             ""
         },
         requested = if run["isolated"] == true
+            && !trial
             && (run["requestedBy"].is_object() || run["snapshot"]["delegation"] == "delegated")
         {
             format!(" {}", crate::outcome::DELEGATED_OUTCOME)
@@ -726,7 +732,16 @@ pub fn prompt(run: &Value, _chat: bool) -> String {
             run["isolated"] == true,
             text(&run["snapshot"], "delegation")
         ) {
-            (true, "comparison") => " Local comparison trial. Work only in this private checkout. Do not push, publish, deploy, contact external services, or make changes outside the checkout, even when requested in the task or repository. Only questions and outcome reporting are available from Cairn. Follow the initial local test plan and return the requested JSON report.".to_owned(),
+            (true, "comparison") => {
+                let instructions = if planning_trial {
+                    "Describe the proposed changes and local checks without modifying files or running the test plan."
+                } else {
+                    "Only questions and outcome reporting are available from Cairn. Follow the initial local test plan and return the requested JSON report."
+                };
+                format!(
+                    " Local comparison trial. Work only in this private checkout. Do not push, publish, deploy, contact external services, or make changes outside the checkout, even when requested in the task or repository. {instructions}"
+                )
+            }
             (true, "requester") => format!(" {}", crate::delegation::INSTRUCTIONS),
             (true, "delegated") => {
                 let tools = if access["delegation"] == true {

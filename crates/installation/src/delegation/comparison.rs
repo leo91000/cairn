@@ -778,6 +778,12 @@ async fn start(
             "Provide a task, one to eight local test commands and one or two execution slots.",
         ));
     }
+    // A comparison copies the draft into two conversations. Like other
+    // secondary inputs, it never accepts a clear-text review override.
+    crate::chats::sensitive_text::check(&input.task)?;
+    for test in &input.tests {
+        crate::chats::sensitive_text::check(test)?;
+    }
     prompt(&input)?;
     let lock = s.projects.lock(request_key(&input)).await;
     let _guard = lock.lock_owned().await;

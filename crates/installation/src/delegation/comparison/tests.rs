@@ -116,6 +116,26 @@ async fn finish(s: &Service, chat: &str, status: RunStatus, reply: &str) {
 }
 
 #[tokio::test]
+async fn comparison_rejects_sensitive_tasks_and_checks_before_creating_conversations() {
+    let f = Fixture::new("local").await;
+    let input = request(&f).await;
+    let mut task = input.clone();
+    task["task"] = "Fix MY_SECRET=synthetic-password".into();
+    let mut tests = input.clone();
+    tests["tests"] = json!(["true", "MY_SECRET=synthetic-password cargo test"]);
+    for args in [task, tests] {
+        let error = call(&f.s, "start_model_comparison", args)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code.as_deref(), Some("sensitive_text"));
+        assert!(!error.message.contains("synthetic"));
+    }
+    assert!(f.s.chat_list().await.unwrap().is_empty());
+    call(&f.s, "start_model_comparison", input).await.unwrap();
+    assert_eq!(f.s.chat_list().await.unwrap().len(), 3);
+}
+
+#[tokio::test]
 async fn one_receipt_two_tasks_one_slot_and_no_parent_turn() {
     let f = Fixture::new("local").await;
     let args = request(&f).await;

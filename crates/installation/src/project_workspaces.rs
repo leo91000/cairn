@@ -492,14 +492,16 @@ pub async fn rpc(s: &Service, bearer: &str, method: &str, params: &Value) -> Res
     // Conditions of granted plugins; listing without a live run offers Cairn's own.
     let (conditions, planning, live, followups, browser) = match authorize(s, bearer).await {
         Ok(run) if run["snapshot"]["delegation"] == "comparison" => {
-            return Ok(json!({
-                "tools": [
-                    crate::chats::questions::ask_tool(),
-                    crate::chats::questions::list_tool(),
-                    crate::chats::questions::cancel_tool(),
-                    crate::outcome::tool(),
-                ],
-            }));
+            let mut tools = vec![
+                crate::chats::questions::ask_tool(),
+                crate::chats::questions::list_tool(),
+                crate::chats::questions::cancel_tool(),
+                crate::outcome::tool(),
+            ];
+            if crate::chats::planning(&run) {
+                tools.retain(|tool| PLAN_TOOLS.contains(&text(tool, "name")));
+            }
+            return Ok(json!({ "tools": tools }));
         }
         Ok(run) => {
             let agent_id = text(&run["snapshot"]["agent"], "id");

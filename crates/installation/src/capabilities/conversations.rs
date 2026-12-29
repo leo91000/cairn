@@ -416,19 +416,19 @@ impl ChatOperation {
                 crate::installation_mcp::management_authorization(s, bearer.as_deref()).await
             }
         };
+        // Keep the command future out of the nested HTTP and MCP dispatch
+        // frames. The comparison path also carries live scope checks.
+        let command = Box::pin(crate::mcp_server::chat_tools::invoke(
+            s,
+            self.id,
+            args,
+            management,
+            reader,
+            member_account,
+            delivery,
+        ));
         let mut result = crate::native::policy::DELEGATION
-            .scope(origin, async {
-                crate::mcp_server::chat_tools::invoke(
-                    s,
-                    self.id,
-                    args,
-                    management,
-                    reader,
-                    member_account,
-                    delivery,
-                )
-                .await
-            })
+            .scope(origin, command)
             .await?;
         if mcp_send {
             result["steeringFallback"] =
