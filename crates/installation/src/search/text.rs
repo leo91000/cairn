@@ -1,6 +1,7 @@
 //! Produce the exact text the historical reader highlights. No client needs
 //! to translate UTF-8 byte offsets to a DOM range or a UTF-16 span.
 use crate::error::{Error, Result};
+use html5gum::{DefaultEmitter, Token, Tokenizer};
 use pulldown_cmark::{Event, Options, Parser, TagEnd};
 use regex::{Regex, RegexBuilder};
 use std::ops::Range;
@@ -58,16 +59,54 @@ impl Query {
     }
 }
 
+/// Extract text only. Never return markup, link destinations, attributes or
+/// executable elements. Tokenizing the whole fragment keeps multiline HTML
+/// and inline start/end tags together across Markdown events.
+fn html_text(fragment: &str) -> String {
+    let mut emitter = DefaultEmitter::<()>::default();
+    emitter.naively_switch_states(true);
+    let mut output = String::new();
+    let mut hidden = None;
+
+    for token in Tokenizer::new_with_emitter(fragment, emitter).flatten() {
+        match token {
+            Token::EndTag(tag) if hidden.as_ref() == Some(&tag.name) => hidden = None,
+            _ if hidden.is_some() => {}
+            Token::String(text) => output.push_str(&String::from_utf8_lossy(&text)),
+            Token::StartTag(tag) => match tag.name.as_slice() {
+                b"script" | b"style" | b"template" | b"title" | b"iframe" | b"noscript" => {
+                    hidden = Some(tag.name);
+                }
+                b"br" | b"hr" | b"p" | b"div" | b"li" | b"tr" => output.push('\n'),
+                _ => {}
+            },
+            Token::EndTag(tag) => match tag.name.as_slice() {
+                b"td" | b"th" => output.push(' '),
+                b"p" | b"div" | b"li" | b"tr" | b"pre" | b"section" | b"blockquote" | b"h1"
+                | b"h2" | b"h3" | b"h4" | b"h5" | b"h6" => output.push('\n'),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    output
+}
+
 /// Preserve line boundaries for reading, folding whitespace so a phrase
 /// can span emphasis, line breaks, table cells and indented code.
 pub(super) fn readable(source: &str, markdown: bool) -> String {
     let mut rendered = String::new();
     if markdown {
+        let may_have_html = source.contains('<');
         for event in Parser::new_ext(
             source,
             Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH,
         ) {
             match event {
+                Event::Text(text) | Event::Code(text) if may_have_html => {
+                    // Inline code and escaped Markdown stay literal when tokenizing HTML.
+                    rendered.push_str(&text.replace('&', "&amp;").replace('<', "&lt;"));
+                }
                 Event::Text(text) | Event::Code(text) => rendered.push_str(&text),
                 Event::HardBreak
                 | Event::SoftBreak
@@ -81,18 +120,12 @@ pub(super) fn readable(source: &str, markdown: bool) -> String {
                     | TagEnd::TableRow,
                 ) => rendered.push('\n'),
                 Event::End(TagEnd::TableCell) => rendered.push(' '),
-                Event::InlineHtml(tag) | Event::Html(tag)
-                    if tag
-                        .trim()
-                        .trim_end_matches('>')
-                        .trim_end_matches('/')
-                        .trim_end()
-                        .eq_ignore_ascii_case("<br") =>
-                {
-                    rendered.push('\n');
-                }
+                Event::InlineHtml(tag) | Event::Html(tag) => rendered.push_str(&tag),
                 _ => {}
             }
+        }
+        if may_have_html {
+            rendered = html_text(&rendered);
         }
     }
 
@@ -162,6 +195,24 @@ mod tests {
         assert_eq!(Query::parse("été").unwrap().matches(&doc).count(), 1);
         assert!(Query::parse(" \"\" ").is_err());
         assert!(Query::parse(&"😀".repeat(201)).is_err());
+    }
+
+    #[test]
+    fn html_blocks_keep_visible_words_and_literal_code_only() {
+        let doc = readable(
+            r#"<p title="secret">migration <b>completed</b> &amp; checked</p>
+<!--secret-->
+<script>secret()</script>
+<style>.secret {}</style>
+<div>second line</div>
+
+`<i>example</i>` and <span data-id="secret">more</span>"#,
+            true,
+        );
+        assert_eq!(
+            doc,
+            "migration completed & checked\nsecond line\n<i>example</i> and more"
+        );
     }
 
     #[test]
