@@ -16,6 +16,38 @@ import org.junit.Test
 
 class AgentEditingTest {
     @Test
+    fun acpTargetsRequireMachineAccessAndLinuxX64Vm() {
+        val vm = gpu.copy(capabilities = gpu.capabilities.copy(os = LINUX, arch = "x86_64"))
+        val other = mac.copy(capabilities = vm.capabilities)
+        val native = desk.copy(capabilities = vm.capabilities.copy(backend = NATIVE_BACKEND))
+        val choices = listOf(vm, other, native)
+        val account = newAgent().copy(provider = ACP)
+        assertTrue(account.acpTargets(choices).isEmpty())
+        val allowed = account.copy(access = account.access.copy(nodes = listOf(vm.id, native.id)))
+        assertEquals(listOf(vm), allowed.acpTargets(choices))
+        assertTrue(allowed.acpTargets(listOf(gpu)).isEmpty())
+    }
+
+    @Test
+    fun acpNeedsAnExplicitInstanceAndIsolatedYoloAccessWithoutFallback() {
+        val draft = newAgent().copy(name = "Studio", provider = ACP)
+        assertEquals(
+            setOf(AgentSection.Engine, AgentSection.Nodes),
+            agentErrors(AgentDraft(draft)).keys,
+        )
+        val chosen =
+            draft.copy(model = "work/fast", access = draft.access.copy(backend = VM_BACKEND))
+        assertTrue(agentErrors(AgentDraft(chosen)).isEmpty())
+        val restricted = chosen.copy(access = chosen.access.copy(sandbox = "read-only"))
+        assertEquals(setOf(AgentSection.Sandbox), agentErrors(AgentDraft(restricted)).keys)
+        for ((provider, backup) in listOf(ACP to "codex", "codex" to ACP)) {
+            val invalid =
+                chosen.copy(provider = provider, fallback = AgentFallback(provider = backup))
+            assertEquals(setOf(AgentSection.Engine), agentErrors(AgentDraft(invalid)).keys)
+        }
+    }
+
+    @Test
     fun installationRevocationWinsOverConcurrentAdministrationInEitherDirection() {
         val base = agent.copy(access = agent.access.copy(installation = true))
         val granted = base.copy(access = base.access.copy(agentAdministration = true))

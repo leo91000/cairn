@@ -1,5 +1,21 @@
 # Android 0.6.0 / web parity
 
+## ACP instances (2026-12-29)
+
+Connections on both platforms searches the installation's approved ACP profiles.
+The owner names an instance, reviews its distribution and compatibility, then
+prepares it with a dedicated API key. Replacing a key preserves the profile.
+Android uses a scrollable sheet with radio buttons. A change of profile clears
+the key. The search stays local to the loaded list.
+
+Both editors require an explicit instance and model, Firecracker on Linux
+x86-64 and YOLO access. They show matching machines within the agent’s grants.
+Each conversation can select another model within that instance. Messages sent
+during a reply wait in the queue. Neither app offers engine switching, steering,
+Plan, side questions, compaction, native settings or fallback for ACP.
+Existing connection, agent and conversation analytics use the provider code
+`acp` and omit profile names, models, instance IDs and credentials.
+
 ## Bot feedback (2026-12-27)
 
 Web and Android render the Discord feedback switch from the same package.
