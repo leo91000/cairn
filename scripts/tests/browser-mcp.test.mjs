@@ -274,8 +274,11 @@ class FakePage extends EventEmitter {
         return {
           async elementHandle() {
             return {
-              evaluate: async () => true,
-              fill: this.fill,
+              evaluate: async (_, target) => {
+                if (typeof target.value === 'string')
+                  await this.fill(target.value)
+                return true
+              },
               dispose: async () => {},
             }
           },

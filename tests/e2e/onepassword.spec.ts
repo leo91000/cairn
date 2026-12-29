@@ -324,7 +324,7 @@ test('private browser fills require a checked reference, consent and one matchin
 
 // Exercise the browser bridge against real DOM nodes, with no persistent profile,
 // service account or outbound navigation.
-for (const scenario of ['success', 'duplicate', 'duplicate during read', 'replacement', 'shadow relocation', 'navigation', 'read-only input']) {
+for (const scenario of ['success', 'duplicate', 'duplicate during read', 'replacement', 'shadow relocation', 'navigation', 'read-only input', 'repurposed input', 'disabled at start']) {
   browserTest(`private fill checks the original input in the browser: ${scenario}`, async ({ page }) => {
     const moduleUrl = new URL('../../deploy/browser/lib/session.mjs', import.meta.url)
     const { BrowserSession } = await import(moduleUrl.href)
@@ -339,6 +339,11 @@ for (const scenario of ['success', 'duplicate', 'duplicate during read', 'replac
       body: scenario === 'duplicate' ? input + input : input,
     }))
     await page.goto(`${origin}/login`)
+    if (scenario === 'disabled at start')
+      await page.locator(selector).evaluate(el => el.setAttribute('disabled', ''))
+    await page.locator(selector).evaluate((el) => {
+      el.addEventListener('input', () => el.setAttribute('data-input', 'received'))
+    })
     const session = new BrowserSession({
       syncEnabled: false,
       readApproved: async (target: unknown) => {
@@ -357,6 +362,16 @@ for (const scenario of ['success', 'duplicate', 'duplicate during read', 'replac
 
         if (scenario === 'duplicate during read')
           await page.locator(selector).evaluate(el => el.after(el.cloneNode(true)))
+        if (scenario === 'repurposed input') {
+          await page.locator(selector).evaluate((el) => {
+            el.setAttribute('disabled', '')
+            setTimeout(() => {
+              el.id = 'unrelated'
+              el.removeAttribute('disabled')
+            }, 200)
+          })
+        }
+
         if (scenario === 'read-only input')
           await page.locator(selector).evaluate(el => el.setAttribute('readonly', ''))
         return synthetic
@@ -370,6 +385,7 @@ for (const scenario of ['success', 'duplicate', 'duplicate during read', 'replac
       expect(result).toEqual({ ok: true, filledFromSecret: true })
       const field = page.locator(selector)
       await expect(field).toHaveAttribute('data-cairn-secret', '1')
+      await expect(field).toHaveAttribute('data-input', 'received')
       expect(await field.evaluate((el: HTMLInputElement, text: string) => el.value === text, synthetic)).toBe(true)
       expect(JSON.stringify(await session.snapshot()).includes(synthetic)).toBe(false)
     }
@@ -378,10 +394,12 @@ for (const scenario of ['success', 'duplicate', 'duplicate during read', 'replac
       expect(typeof error).toBe('string')
       expect(error.includes(synthetic)).toBe(false)
       expect(error).toMatch(/unique|target changed|Private fill failed/)
+      if (scenario === 'repurposed input')
+        await expect(page.locator('#unrelated')).toBeEnabled()
       expect(await page.locator('input').evaluateAll((fields: HTMLInputElement[]) => fields.every(field => field.value === ''))).toBe(true)
     }
 
-    expect(reads).toEqual(scenario === 'duplicate'
+    expect(reads).toEqual(scenario === 'duplicate' || scenario === 'disabled at start'
       ? []
       : [{
           requestId,

@@ -2142,27 +2142,47 @@ export class BrowserSession {
 
     const field = await locator.elementHandle({ timeout: guard.timeoutMs })
     const destination = { pageOrigin: url.origin, selector }
-    const matches = async () => await this.isGuardedDocumentCurrent(guard)
+    // A framework may reuse a disabled input for another field when it becomes
+    // editable. Check and write synchronously in one browser task. A separate
+    // actionability wait could outlive both the selector and the document check.
+    const apply = async value => await this.isGuardedDocumentCurrent(guard)
       && await field.evaluate((el, target) => {
         const candidates = document.querySelectorAll(target.selector)
-        return location.origin === target.pageOrigin && el instanceof HTMLInputElement
-          && el.isConnected && candidates.length === 1 && candidates[0] === el
-      }, destination)
+        if (location.origin !== target.pageOrigin || !(el instanceof HTMLInputElement)
+          || !el.isConnected || candidates.length !== 1 || candidates[0] !== el
+          || el.readOnly || el.matches(':disabled') || el.closest('[inert], [aria-disabled="true"]')
+          || !['password', 'text', 'email', 'tel', 'search', 'url', 'number'].includes(el.type)
+          || !el.getClientRects().length || getComputedStyle(el).visibility !== 'visible') {
+          return false
+        }
+
+        if (typeof target.value === 'string') {
+          // Use the native setter so controlled inputs see the subsequent input event.
+          const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set
+          setter.call(el, target.value)
+          el.setAttribute('data-cairn-secret', '1')
+          if (el.value !== target.value) {
+            setter.call(el, '')
+            return false
+          }
+
+          el.dispatchEvent(new Event('input', { bubbles: true, composed: true }))
+          el.dispatchEvent(new Event('change', { bubbles: true }))
+        }
+
+        return true
+      }, { ...destination, value }).catch(() => false)
     try {
-      if (!await matches())
-        throw new Error('Choose a unique, top-level input on the approved site.')
+      if (!await apply())
+        throw new Error('Choose a unique, editable top-level input on the approved site.')
 
       const text = await this.readApproved({ leaseId: this.leaseId, requestId, ...destination })
       this.redactor.remember(text)
       await this.checkAuthority()
-      if (!await matches())
-        throw new Error('The private fill target changed. Nothing was typed.')
+      if (!await apply(text))
+        throw new Error('The private fill target changed or is unavailable. Check request status before retrying.')
 
       this.dirty = true
-      await field.evaluate(el => el.setAttribute('data-cairn-secret', '1'))
-      await field.fill(text, { timeout: guard.timeoutMs }).catch(() => {
-        throw new Error('Private fill failed. Check request status before retrying.')
-      })
       return { ok: true, filledFromSecret: true }
     }
     finally {
