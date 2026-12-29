@@ -705,6 +705,7 @@ async fn verify_managed_acp(stop: bool) {
                 "name": "ACP fixture",
                 "provider": "acp",
                 "model": model,
+                "reasoning": "",
                 "access": {"sandbox": "yolo", "backend": "firecracker", "installation": false},
             }),
             None,
