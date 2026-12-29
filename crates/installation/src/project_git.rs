@@ -347,6 +347,42 @@ where
         &authorize,
     )
     .await?;
+    // A project may open after the turn begins. A local clone packs its
+    // other branches without reflogs, so preserve the initial tips before
+    // the private checkout can receive any pushes. Never record URLs or
+    // branch names. Missing evidence leaves the review explicitly uncertain.
+    if let Ok(tips) = git_authorized(
+        config,
+        &[],
+        &[
+            "-C",
+            target,
+            "for-each-ref",
+            "--count=1024",
+            "--format=%(objectname)",
+            "refs/remotes/origin",
+        ],
+        &authorize,
+    )
+    .await
+        && !tips.is_empty()
+    {
+        let _ = git_authorized(
+            config,
+            &[],
+            &[
+                "-C",
+                target,
+                "config",
+                "--local",
+                "cairn.reviewInitialTips",
+                &tips,
+            ],
+            &authorize,
+        )
+        .await;
+    }
+
     if let Some(origin) = origin {
         if git_authorized(
             config,
@@ -589,6 +625,71 @@ mod tests {
             .unwrap()
             .replace("'\"'\"'", "'");
         assert!(!Path::new(&file).parent().unwrap().exists());
+    }
+
+    #[tokio::test]
+    async fn local_clone_records_initial_branch_tips_only_in_private_checkout() {
+        let root = tempfile::tempdir().unwrap();
+        let config = config(root.path());
+        let target = root.path().join("client");
+        let source = root.path().join("source");
+        let repo = path(&source).unwrap();
+        git(&config, &[], &["init", "-b", "main", repo])
+            .await
+            .unwrap();
+        for args in [
+            vec!["config", "user.name", "Reviewer"],
+            vec!["config", "user.email", "review@example.test"],
+            vec!["commit", "--allow-empty", "-m", "Original"],
+            vec!["branch", "release"],
+            vec!["commit", "--allow-empty", "-m", "Main"],
+        ] {
+            let mut command = vec!["-C", repo];
+            command.extend(args);
+            git(&config, &[], &command).await.unwrap();
+        }
+        let release = git(&config, &[], &["-C", repo, "rev-parse", "release"])
+            .await
+            .unwrap();
+        let project = serde_json::json!({
+            "sourceMode": "local",
+            "baseBranch": "main",
+        });
+        clone(&source, &target, &project, &config, &[])
+            .await
+            .unwrap();
+
+        let tips = git(
+            &config,
+            &[],
+            &[
+                "-C",
+                path(&target).unwrap(),
+                "config",
+                "--local",
+                "--get",
+                "cairn.reviewInitialTips",
+            ],
+        )
+        .await
+        .unwrap();
+        assert!(tips.lines().any(|tip| tip == release));
+        assert!(
+            git(
+                &config,
+                &[],
+                &[
+                    "-C",
+                    repo,
+                    "config",
+                    "--local",
+                    "--get",
+                    "cairn.reviewInitialTips"
+                ]
+            )
+            .await
+            .is_err()
+        );
     }
 
     #[tokio::test]

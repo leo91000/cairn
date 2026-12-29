@@ -361,6 +361,9 @@ class Capture(unittest.TestCase):
     def open_local_checkout(self, branch):
         self.git("clone", "--local", "--no-hardlinks", "--no-checkout", ".", "../client")
         self.repo = self.repo.parent / "client"
+        tips = self.git("for-each-ref", "--count=1024", "--format=%(objectname)",
+                        "refs/remotes/origin")
+        self.git("config", "--local", "cairn.reviewInitialTips", tips)
         self.git("checkout", "--force", branch)
         self.git("config", "user.name", "Reviewer")
         self.git("config", "user.email", "review@example.test")
@@ -385,6 +388,26 @@ class Capture(unittest.TestCase):
 
     def test_opened_older_topic_rebase_excludes_cloned_main(self):
         self.check_opened_import("rebase")
+
+    def check_opened_secondary_import(self, *operation):
+        self.git("checkout", "-b", "release")
+        self.write("upstream.txt", "already on release\n")
+        self.commit("Existing release commit")
+        self.git("checkout", "main")
+        self.open_local_checkout("main")
+        self.write("local.txt", "local work\n")
+        self.commit("Local work")
+        self.git(*operation, "origin/release")
+        for digest in ("opened", "opened:" + self.root):
+            view = json.loads(self.capture("after", digest, "main"))
+            self.assertEqual(["local.txt"], [f["path"] for f in view["files"]])
+            self.assertIn("imports excluded", str(view["warnings"]))
+
+    def test_opened_merge_excludes_cloned_secondary_branch(self):
+        self.check_opened_secondary_import("merge", "--no-edit")
+
+    def test_opened_rebase_excludes_cloned_secondary_branch(self):
+        self.check_opened_secondary_import("rebase")
 
     def test_local_open_uses_configured_checkout_after_no_checkout_clone(self):
         self.git("checkout", "-b", "release")

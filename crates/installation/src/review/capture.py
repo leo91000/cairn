@@ -713,8 +713,15 @@ def turn_commits(start, log):
     # A project opened during the turn has no before snapshot. Its initial
     # clone still proves the source HEAD existed before the configured branch
     # was checked out, even when those two commits differ.
+    initial = set()
     if previous is None and log[-1][1].startswith(b"clone: "):
         known.add(log[-1][0])
+        # Other local-clone branches have no clone reflog. Use only the
+        # bounded IDs saved before handing the checkout to the agent.
+        with contextlib.suppress(Unavailable):
+            tips = git("config", "--local", "--no-includes", "--get",
+                       "cairn.reviewInitialTips").decode("ascii", "replace").splitlines()
+            initial.update(tip for tip in tips[:1024] if OID.fullmatch(tip))
     events = log[:boundary] + list(history("--all", 512))
     local = {sha for sha, action in events
              if action.startswith((b"commit:", b"commit (", b"cherry-pick:", b"revert:"))
@@ -723,7 +730,7 @@ def turn_commits(start, log):
     # tips explicitly recorded by clone, fetch or pull.
     fetched = {sha for sha, action in history("--remotes", 512)
                if re.match(rb"^(?:clone|fetch|pull)(?: |:)", action)}
-    return local - known, known | fetched
+    return local - known, known | fetched | initial
 
 
 def incoming_prefix(topic, tip, local, verified):
