@@ -27,6 +27,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.currentStateAsState
 import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.*
+import build.cairn.contracts.TimelineContent
 import java.time.Instant
 import java.util.UUID
 import kotlinx.coroutines.delay
@@ -36,10 +37,24 @@ import kotlinx.coroutines.launch
 internal fun CodeReviewScreen(
     api: CairnApi,
     chat: Chat,
+    timeline: List<TimelineCard>,
     report: (Throwable) -> Unit,
     close: () -> Unit,
 ) {
     key(api, chat.id) {
+        // Delivered prompts leave the queue and remain in the loaded conversation timeline.
+        val prompts =
+            remember(chat.id, chat.messages, timeline) {
+                buildMap {
+                    chat.messages.forEach { if (it.text.isNotBlank()) put(it.id, it.text) }
+                    for (entry in timeline) {
+                        if (entry.chatId != chat.id) continue
+                        val message = entry.content as? TimelineContent.A ?: continue
+                        val id = message.messageId ?: continue
+                        if (message.text.isNotBlank()) put(id, message.text)
+                    }
+                }
+            }
         val scope = rememberCoroutineScope()
         val state = remember { CodeReviewState(api, chat.id, scope, report) }
         LaunchedEffect(Unit) { Analytics.reviewOpened() }
@@ -87,7 +102,7 @@ internal fun CodeReviewScreen(
                     if (state.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
                     else HorizontalDivider()
                     state.error?.let { ReviewWarning(it) }
-                    if (detail == null) ReviewRevisions(state, chat)
+                    if (detail == null) ReviewRevisions(state, prompts)
                     else
                         key(detail.revision.revision) {
                             val file = detail.files.firstOrNull { it.path == state.path }
@@ -104,7 +119,13 @@ internal fun CodeReviewScreen(
                                 when {
                                     state.notes -> ReviewNotes(state, detail)
                                     file != null -> ReviewDiff(state, file, detail)
-                                    else -> ReviewFiles(state, detail, position)
+                                    else ->
+                                        ReviewFiles(
+                                            state,
+                                            detail,
+                                            position,
+                                            prompts[detail.revision.turnId],
+                                        )
                                 }
                             }
                             HorizontalDivider()
@@ -163,8 +184,7 @@ private fun ReviewRevision.description(): String {
 }
 
 @Composable
-private fun ReviewRevisions(state: CodeReviewState, chat: Chat) {
-    val prompts = remember(chat.messages) { chat.messages.associate { it.id to it.text } }
+private fun ReviewRevisions(state: CodeReviewState, prompts: Map<String, String>) {
     val projects = remember(state.revisions) { state.revisions.distinctBy { it.projectId } }
     var selected by remember { mutableStateOf<String?>(null) }
     val projectId = selected?.takeIf { id -> projects.any { it.projectId == id } }
@@ -216,7 +236,12 @@ private fun ReviewRevisions(state: CodeReviewState, chat: Chat) {
 }
 
 @Composable
-private fun ReviewFiles(state: CodeReviewState, detail: ReviewDetail, position: LazyListState) {
+private fun ReviewFiles(
+    state: CodeReviewState,
+    detail: ReviewDetail,
+    position: LazyListState,
+    prompt: String?,
+) {
     val filter = state.filter
     val collapsed = state.collapsed
     val groups =
@@ -237,6 +262,7 @@ private fun ReviewFiles(state: CodeReviewState, detail: ReviewDetail, position: 
                 Modifier.padding(top = 12.dp),
                 style = MaterialTheme.typography.titleMedium,
             )
+            prompt?.let { Text(it, maxLines = 2, overflow = TextOverflow.Ellipsis) }
             Text(revision.description(), style = MaterialTheme.typography.bodySmall)
             if (revision.head != null || revision.base != null) {
                 Text(

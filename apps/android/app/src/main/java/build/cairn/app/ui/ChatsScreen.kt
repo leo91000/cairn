@@ -2863,7 +2863,7 @@ internal fun ChatPage(
                     }
             }
             if (reviewing && chat != null && !readOnly && chat.lifecycle == "active") {
-                CodeReviewScreen(vm.api, chat, vm::report) { reviewing = false }
+                CodeReviewScreen(vm.api, chat, live.entries, vm::report) { reviewing = false }
             }
             if (side.open && chat != null)
                 SideQuestionScreen(

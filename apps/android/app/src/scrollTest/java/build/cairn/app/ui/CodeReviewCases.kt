@@ -4,6 +4,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import build.cairn.app.data.*
+import build.cairn.contracts.TimelineContent
 import java.util.concurrent.TimeUnit
 import kotlinx.serialization.json.*
 import okhttp3.mockwebserver.MockResponse
@@ -51,11 +52,19 @@ abstract class CodeReviewCases {
         )
     }
 
-    private fun MockWebServer.mount(refresh: State<String> = mutableStateOf("initial")) {
+    private fun MockWebServer.mount(
+        refresh: State<String> = mutableStateOf("initial"),
+        timeline: List<TimelineCard> = emptyList(),
+    ) {
         val api = CairnApi(url("/"), NoOpSessionVault(), installationId = "fixture")
         compose.setContent {
             CairnTheme {
-                CodeReviewScreen(api, Chat(id = "chat", revision = refresh.value), { throw it }) {}
+                CodeReviewScreen(
+                    api,
+                    Chat(id = "chat", revision = refresh.value),
+                    timeline,
+                    { throw it },
+                ) {}
             }
         }
         click("Atlas · Tour")
@@ -275,6 +284,41 @@ abstract class CodeReviewCases {
             await("Révision antérieure. Revenez à la liste pour ouvrir la dernière version.")
             compose.onNodeWithText("Guide A").assertDoesNotExist()
             assertEquals(5, server.requestCount)
+        }
+    }
+
+    @Test
+    fun labelsDeliveredTurnFromLoadedUserCardInThisConversationOnly() {
+        MockWebServer().use { server ->
+            val prompt =
+                TimelineContent.A(
+                    attachments = emptyList(),
+                    messageId = revision.turnId,
+                    sentAt = 1,
+                    text = "Refactor the invoice",
+                )
+            val entry =
+                TimelineCard(
+                    attempt = 0,
+                    chatId = "chat",
+                    content = prompt,
+                    createdAt = 1,
+                    id = "u",
+                    position = 1,
+                    revision = 1,
+                    source = 1,
+                    turn = 1,
+                    updatedAt = 1,
+                )
+            val foreign =
+                entry.copy(chatId = "other", content = prompt.copy(text = "Unrelated request"))
+            server.reply(ReviewList(listOf(revision)))
+            server.reply(detail)
+            server.mount(timeline = listOf(entry, foreign))
+            await(prompt.text)
+            compose.onNodeWithContentDescription("Retour").performClick()
+            await(prompt.text)
+            compose.onNodeWithText("Unrelated request").assertDoesNotExist()
         }
     }
 }
