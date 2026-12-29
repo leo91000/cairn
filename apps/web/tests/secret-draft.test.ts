@@ -138,3 +138,15 @@ it('checks surrounding assignments after the clipboard without expanding previou
   expect(privacy.insert('API_KEY=', 'synthetic-only-value', '')).toBe(true)
   expect(privacy.draft.value).toBe('⟦hidden 5⟧')
 })
+
+it.each([false, true])('keeps an unquoted assignment around a marker intact, manual hiding = %s', (manual) => {
+  const privacy = secretDraft(vi.fn())
+  privacy.hideNext.value = manual
+  const value = manual ? 'unrecognized example' : token
+  expect(privacy.insert('password=demo-', value, ' then')).toBe(true)
+  expect(privacy.draft.value).toBe('⟦hidden 2⟧ then')
+  expect(privacy.detections.value).toHaveLength(1)
+  privacy.detections.value[0]!.include = true
+  expect(privacy.prepare(privacy.draft.value, () => true)?.text).toBe(`password=demo-${value} then`)
+  expect(privacy.prepare(privacy.draft.value, () => true)?.text).toBe('⟦hidden 2⟧ then')
+})

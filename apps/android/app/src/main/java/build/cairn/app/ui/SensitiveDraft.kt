@@ -38,6 +38,7 @@ internal class SensitiveDraft : InputTransformation {
         return marker
     }
 
+    @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
     override fun TextFieldBuffer.transformInput() {
         val candidate = asCharSequence().toString()
         if (candidate == originalText.toString()) return
@@ -53,16 +54,23 @@ internal class SensitiveDraft : InputTransformation {
         fresh: Set<String> = emptySet(),
     ): Set<String> {
         val candidate = asCharSequence().toString()
-        val markers = hiddenMarker.findAll(candidate).map { it.value }.toSet()
+        val markers = hiddenMarker.findAll(candidate).toList()
+        val reserved = markers.map { it.value }.toSet()
+        var markerIndex = 0
         val detections = fragments.flatMap { range ->
             sensitiveText.findAll(candidate.substring(range.min, range.max)).map {
-                // Expand only this edit's detections. Earlier markers stay redacted.
+                val start = range.min + it.range.first
+                var end = range.min + it.range.last + 1
+                // An unquoted assignment can end at the space inside a marker.
+                // Keep every intersected marker whole, including earlier redactions.
+                while (markerIndex < markers.size && markers[markerIndex].range.first < end) {
+                    end = maxOf(end, markers[markerIndex++].range.last + 1)
+                }
                 val original =
-                    hiddenMarker.replace(it.value) { marker ->
+                    hiddenMarker.replace(candidate.substring(start, end)) { marker ->
                         if (marker.value in fresh) values.getValue(marker.value) else marker.value
                     }
-                (range.min + it.range.first until range.min + it.range.last + 1) to
-                    capture(original, markers)
+                (start until end) to capture(original, reserved)
             }
         }
         detections.asReversed().forEach { (range, marker) ->

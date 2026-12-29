@@ -15,6 +15,27 @@ import org.robolectric.annotation.Config
 @Config(sdk = [36])
 class SensitiveDraftTest {
     @Test
+    fun unquotedAssignmentsNeverSplitMarkersFromAutomaticOrManualPaste() {
+        val token = "ghp_0123456789abcdefghij"
+        for (manual in listOf(false, true)) {
+            val prefix = "password=demo-"
+            val composer = ComposerState(ChatDraft(text = prefix))
+            if (manual) composer.review.hide(composer.field, token)
+            else
+                composer.field.edit {
+                    replace(length, length, token)
+                    with(composer.review) { transformInput() }
+                }
+            val marker = hiddenMarker.matchEntire(composer.text)!!.value
+            composer.review.include(marker, composer.text)
+            assertEquals(
+                prefix + token,
+                composer.review.forDelivery(composer.text, composer.text),
+            )
+        }
+    }
+
+    @Test
     fun matchPasteAndContextSeparatelyWithoutAbsorbingAdjacentWords() {
         val token = "sk-proj-0123456789abcdefghij"
         assertEquals("left[secret retiré]right", protectedComment("left${token}right", "leftright"))
@@ -106,7 +127,8 @@ class SensitiveDraftTest {
 
     @Test
     fun sharedFormatsAndImportSanitization() {
-        val fixtures = File(System.getProperty("cairn.sensitiveTextCorpus")).readText()
+        val corpus = checkNotNull(System.getProperty("cairn.sensitiveTextCorpus"))
+        val fixtures = File(corpus).readText()
         for (row in wireJson.parseToJsonElement(fixtures).jsonArray) {
             val text = row.jsonObject.getValue("text").jsonPrimitive.content
             val matches =

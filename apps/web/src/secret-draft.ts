@@ -1,12 +1,10 @@
 import { computed, ref } from 'vue'
-import { redactSecrets } from './sensitive-text'
+import { hiddenMarkers as markers, redactSecrets } from './sensitive-text'
 
 interface Detection {
   marker: string
   include: boolean
 }
-
-const markers = /⟦hidden \d+⟧/g
 
 // The draft, including the version used to acknowledge a sent revision, contains
 // only markers. The originals belong to this editor and never enter Vue state.
