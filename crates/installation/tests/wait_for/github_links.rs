@@ -2010,3 +2010,96 @@ async fn changed_protection_retracts_an_empty_required_set_before_group_dispatch
     assert!(members[0]["result"]["pluginResult"].is_null());
     assert!(members[1]["result"].is_object());
 }
+
+#[tokio::test]
+async fn supersession_fences_initial_group_reads_even_without_a_visible_link() {
+    for hidden in [false, true] {
+        let f = Fixture::new().await;
+        let mut node = pr_checks::follow_pr();
+        f.github.state(&json!({"pr":node}));
+        let read = json!({"type":"github_follow","kind":"pull","number":7,"projectId":f.project});
+        let initial = f.schedule(read.clone()).await;
+        if hidden {
+            change(&f, "alice", item(&f, "unlink")).await;
+        }
+
+        let started = f.root.path().join("workflow-started");
+        let released = f.root.path().join("workflow-released");
+        let before = f.calls().len();
+        let path = "repos/fixture/repo/actions/runs/42";
+        f.github
+            .respond(path, &workflow_response("completed", Some("success")));
+        f.github.state(&json!({
+            "pr":node,
+            "gate":{"started":started,"released":released,"path":path},
+        }));
+        let service = f.s.clone();
+        let token = f.token.clone();
+        let group = json!({
+            "conditions":[read,f.github_condition()],
+            "mode":"all",
+            "timeoutSeconds":420,
+            "reason":"Read the current PR and workflow",
+        });
+        let pending =
+            tokio::spawn(async move { wait_for::schedule(&service, &token, &group).await });
+        common::eventually(
+            Duration::from_secs(10),
+            Duration::from_millis(10),
+            || async {
+                let read_pr = f
+                    .calls()
+                    .iter()
+                    .skip(before)
+                    .any(|call| text(&call["body"], "query").contains("CairnFollowPull"));
+                (started.exists() && read_pr).then_some(())
+            },
+        )
+        .await;
+
+        node["headRefOid"] = "2".repeat(40).into();
+        node["commits"]["nodes"][0]["commit"]["oid"] = "2".repeat(40).into();
+        f.github.state(&json!({"pr":node}));
+        let mut watch = read.clone();
+        watch["headSha"] = SHA.into();
+        watch["events"] = json!(["merged"]);
+        watch["baseline"] = initial["observation"]["pluginResult"]["baseline"].clone();
+        let newer = f.schedule(watch).await;
+        std::fs::write(&released, b"").unwrap();
+        assert_eq!(newer["observation"]["state"], "superseded");
+        assert_eq!(pending.await.unwrap().unwrap_err().status, 409);
+        let links = list(&f.s, "alice", &format!("chatId={}", f.chat)).await;
+        if hidden {
+            assert_eq!(links["links"], json!([]));
+        } else {
+            assert_eq!(links["links"][0]["unavailable"], true);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_second_blocker_keeps_confirmed_failure_details_on_the_same_head() {
+    let f = Fixture::new().await;
+    f.finish().await;
+    conflict(&f).await;
+    let mut request = wait(&f).await;
+    request["events"] = json!(["failures"]);
+    change(&f, "alice", request).await;
+
+    let mut node = pr_checks::follow_pr();
+    let mut check = pr_checks::check("CI", "COMPLETED", Some("FAILURE"), true);
+    check["id"] = "run-1".into();
+    node["commits"] = pr_checks::pr(&[check], &["CI"])["commits"].clone();
+    f.github.state(&json!({"pr":node}));
+    conditions::poll_once(&f.s).await.unwrap();
+    node["mergeStateStatus"] = "BEHIND".into();
+    f.github.state(&json!({"pr":node}));
+    change(&f, "alice", item(&f, "refresh")).await;
+    poll_once(&f.s).await.unwrap();
+    let ready = f.s.chat_detail(&f.chat).await.unwrap();
+    let result = &ready["wakeup"]["observation"]["pluginResult"];
+    assert_eq!(result["previouslyTriggered"], json!(["failures"]));
+    assert_eq!(result["checkDetails"][0]["name"], "CI");
+    assert_eq!(result["checksTruncated"], false);
+    assert_eq!(result["checks"], "failure");
+}

@@ -39,10 +39,6 @@ struct Link {
     grant: String,
     reminders: BTreeMap<String, Reminder>,
     revision: String,
-    // Related reads can invalidate older probes, but never certify this
-    // project's own summary or advance its public observation time.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    related_read_at: Option<i64>,
     next: Option<i64>,
     wakeup: Option<String>,
     waiting_member: Option<String>,
@@ -262,7 +258,6 @@ fn create(
         grant: conditions::github_grant(db, run)?,
         reminders: BTreeMap::new(),
         revision: id(),
-        related_read_at: None,
         next: None,
         wakeup: None,
         waiting_member: None,
@@ -311,6 +306,9 @@ pub(crate) fn infer(db: &Db<'_>, run: &Value, member: &WaitCondition) -> Result<
 pub(crate) fn clear(db: &Db<'_>, chat: &str) -> Result<()> {
     db.delete(&binding_key(chat))?;
     db.delete(&staged_key(chat))?;
+    for (key, _) in db.keys(&format!("github-read:{chat}:"))? {
+        db.delete(&key)?;
+    }
     for (key, link) in db.keys_as::<Link>(&format!("{LINKS}{chat}:"))? {
         link.unschedule(db, &key)?;
         db.delete(&key)?;
@@ -745,6 +743,26 @@ pub(crate) fn effective_condition(
     Ok(effective)
 }
 
+// A registration can wait for a slow sibling after its GitHub request
+// finishes. Fence stale results independently of visible links, including
+// suppressed inference and pushes which return no publishable snapshot.
+fn read_key(run: &Value, repo: &str, request: &Value) -> String {
+    let chat = text(run, "chatId");
+    let repo = repo.to_ascii_lowercase();
+    let number = if request["type"] == "github_pr_checks" {
+        &request["prNumber"]
+    } else {
+        &request["number"]
+    };
+    format!("github-read:{chat}:{repo}:{number}")
+}
+
+fn record_read(db: &Db<'_>, run: &Value, repo: &str, request: &Value) -> Result<()> {
+    let at = now();
+    // Initial plugin reads and publication complete well within a day.
+    db.set_as(&read_key(run, repo, request), &at, Some(at + 86_400_000))
+}
+
 pub(crate) fn newer_read(
     db: &Db<'_>,
     run: &Value,
@@ -758,17 +776,9 @@ pub(crate) fn newer_read(
     let Ok(repo) = repository(db, run, &request) else {
         return Ok(false);
     };
-    let prefix = format!("{LINKS}{}:", text(run, "chatId"));
-    Ok(db.keys_as::<Link>(&prefix)?.into_iter().any(|(_, link)| {
-        matches_item(&request, &link.item)
-            && link.item.repository.eq_ignore_ascii_case(&repo)
-            && link
-                .item
-                .observed_at
-                .max(link.related_read_at)
-                .is_some_and(|at| at > started_at)
-            && link.authorize(db, run).is_ok()
-    }))
+    Ok(db
+        .kv_as::<i64>(&read_key(run, &repo, &request))?
+        .is_some_and(|at| at > started_at))
 }
 
 /// A checks-only grant cannot certify the full item. An observation can
@@ -783,6 +793,9 @@ fn reconcile_checks(
     let Ok(repo) = repository(db, run, &request) else {
         return Ok(());
     };
+    if observed.is_some() {
+        record_read(db, run, &repo, &request)?;
+    }
     let prefix = format!("{LINKS}{}:", text(run, "chatId"));
     for (key, mut link) in db.keys_as::<Link>(&prefix)? {
         if !matches_item(&request, &link.item)
@@ -802,7 +815,6 @@ fn reconcile_checks(
                 }
                 None => link.item.checks.as_deref() == Some("pending"),
             };
-        link.related_read_at = Some(now());
         link.item.unavailable |= !unchanged;
         if !unchanged && request["projectId"] == link.item.project_id {
             link.pending.insert(String::new());
@@ -826,6 +838,10 @@ fn refresh_aliases(
     let Ok(repo) = repository(db, run, request) else {
         return Ok(());
     };
+    if current.is_some_and(|item| !item.repository.eq_ignore_ascii_case(&repo)) {
+        return Ok(());
+    }
+    record_read(db, run, &repo, request)?;
     let prefix = format!("{LINKS}{}:", text(run, "chatId"));
     for (key, mut other) in db.keys_as::<Link>(&prefix)? {
         let previous = &other.item;
@@ -842,9 +858,6 @@ fn refresh_aliases(
                 .as_ref()
                 .is_none_or(|old| !head.eq_ignore_ascii_case(old))
         } else if let Some(item) = current {
-            if !item.repository.eq_ignore_ascii_case(&repo) {
-                continue;
-            }
             previous.head_sha != item.head_sha
                 || previous.status != item.status
                 || previous.checks != item.checks
@@ -857,7 +870,6 @@ fn refresh_aliases(
         // Fence in-flight reads even when the visible summary agrees or
         // does not exist yet. A hidden origin stores no timestamp of its own.
         // Preserve the alias's original schedule and requesters.
-        other.related_read_at = Some(now());
         other.item.unavailable |= contradicted;
         other.save(db, &key, other.next)?;
     }
@@ -1705,6 +1717,15 @@ fn reconcile_refresh(
             result["checks"] = json!(snapshot.checks);
             result["mergeable"] = json!(snapshot.mergeable);
             result["blocking"] = json!(snapshot.blocking);
+            // Keep the latest named outcomes when another blocker appears
+            // before dispatch. Never carry forward stale details.
+            if let Some(current) = current {
+                for field in ["checkDetails", "checksTruncated"] {
+                    if let Some(value) = current.get(field) {
+                        result[field] = value.clone();
+                    }
+                }
+            }
         }
         let observation = if checks_only(member) {
             // A follow grant cannot publish plugin data as a pr_checks
