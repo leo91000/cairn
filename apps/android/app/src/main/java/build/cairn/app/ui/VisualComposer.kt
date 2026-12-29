@@ -132,11 +132,7 @@ internal fun DraftImageAction(
 ) {
     val images =
         composer.attachments.filter {
-            it.localPath != null &&
-                it.attachment.kind == "image" &&
-                it.attachment.chatId.isEmpty() &&
-                it.attachment.id !in composer.uploadErrors &&
-                it !in vm.visualDraft?.originals.orEmpty()
+            it.editableImage && it !in vm.visualDraft?.originals.orEmpty()
         }
     if (images.isEmpty() || composer.submissionId.isNotBlank()) return
     var choose by remember { mutableStateOf(false) }
@@ -227,7 +223,9 @@ internal fun VisualComposer(
             val initial = composer.attachments
             try {
                 require(
-                    initial.containsAll(originals) && originals.distinct().size == originals.size
+                    originals.all { it.editableImage } &&
+                        initial.containsAll(originals) &&
+                        originals.distinct().size == originals.size
                 )
                 val staged = vm.files.stageVisuals(initial - originals.toSet(), draft.frames)
                 val note = draft.caption()

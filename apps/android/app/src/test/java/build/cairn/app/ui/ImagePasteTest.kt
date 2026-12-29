@@ -16,6 +16,12 @@ import org.robolectric.annotation.GraphicsMode
 class ImagePasteTest : ImagePasteCases() {
     @get:Rule internal val fileProvider = FileProviderRule()
 
+    // Robolectric #8460 loops on dialog text fields above 320 dp. Device uses native width.
+    @Test
+    @Config(qualifiers = "w320dp-h915dp-mdpi")
+    override fun reviewedVisualsSendFlattenedPixelsOnly() =
+        super.reviewedVisualsSendFlattenedPixelsOnly()
+
     @Before
     fun setup() {
         initializeSynchronousWorkManager(ApplicationProvider.getApplicationContext<Application>())

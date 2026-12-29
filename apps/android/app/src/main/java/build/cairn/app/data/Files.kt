@@ -12,7 +12,19 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 
 @Serializable
-data class DraftAttachment(val attachment: ChatAttachment, val localPath: String? = null)
+data class DraftAttachment(
+    val attachment: ChatAttachment,
+    val localPath: String? = null,
+    /** A lost upload response does not prove that these pixels stayed on this device. */
+    val uploadAttempted: Boolean = false,
+) {
+    val editableImage: Boolean
+        get() =
+            localPath != null &&
+                attachment.kind == "image" &&
+                attachment.chatId.isEmpty() &&
+                !uploadAttempted
+}
 
 const val MAX_ATTACHMENT_BYTES = 10L * 1024 * 1024
 const val MAX_MESSAGE_ATTACHMENT_BYTES = 40L * 1024 * 1024

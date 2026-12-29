@@ -33,7 +33,7 @@ abstract class ImagePasteCases {
 
     @Test fun resendingAnUnconfirmedImageKeepsTheDraft() = conversation(true)
 
-    @Test fun reviewedVisualsSendFlattenedPixelsOnly() = conversation(false, visual = true)
+    @Test open fun reviewedVisualsSendFlattenedPixelsOnly() = conversation(false, visual = true)
 
     @Test
     fun aPrivateQuestionStopsTheMicrophoneAndLeavesReviewInTheComposer() {
@@ -195,7 +195,7 @@ abstract class ImagePasteCases {
                 source.eraseColor(Color.BLUE)
                 compose.onNodeWithContentDescription("Joindre").performClick()
                 compose.onNodeWithText("Dicter en français").performClick()
-                compose.onNodeWithTag("voice-lexicon").performScrollTo().assertExists()
+                compose.onNodeWithTag("voice-lexicon").assertExists()
                 compose.onNodeWithText("Fermer").performClick()
                 compose.runOnIdle {
                     vm.openCapture(chat.id, vm.draftScope, null, VisualFrame(source))

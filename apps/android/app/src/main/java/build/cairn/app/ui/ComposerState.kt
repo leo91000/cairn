@@ -377,6 +377,21 @@ private constructor(
         require(!plan || context.planAvailable) {
             "Le mode Plan nécessite Codex, Claude Code ou Antigravity. Désactivez Plan pour une demande ordinaire."
         }
+        // The first network suspension (including chat creation) can outlive this page.
+        // Freeze all images in the submission before a rotation can snapshot the draft.
+        val submittedImages =
+            attachments.filter { it.editableImage }.map { it.attachment.id }.toSet()
+        if (submittedImages.isNotEmpty()) {
+            fun lock(items: List<DraftAttachment>) = items.map {
+                if (it.attachment.id in submittedImages) it.copy(uploadAttempted = true) else it
+            }
+
+            attachments = lock(attachments)
+            vm.draftProgress(context.draftKey, context.open()) {
+                it.copy(attachments = lock(it.attachments))
+            }
+        }
+
         sendingProvider = context.provider
         val direct =
             editing == null &&

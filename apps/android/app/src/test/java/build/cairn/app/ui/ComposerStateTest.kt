@@ -528,6 +528,51 @@ class ComposerStateTest {
     }
 
     @Test
+    fun `an unacknowledged original stays ineligible for masking after rotation and reopening`() {
+        val image =
+            staged("image")
+                .copy(attachment = file("image").copy(kind = "image", mediaType = "image/png"))
+        val composer = composer(files = listOf(image))
+        assertTrue(image.editableImage)
+        answer = { method, _ -> if (method == "PUT") refusal(500) else null }
+        composer.sendAndWait(context(null))
+
+        assertEquals(1, calls.count { it.first == "PUT" })
+        assertTrue(composer.submissionId.isEmpty())
+        val saver = ComposerState.saver(null)
+        val saved = with(saver) { SaverScope { true }.save(composer) }
+        val rotated = checkNotNull(saver.restore(checkNotNull(saved)))
+        val reopened = ComposerState(vm.chatDrafts.getValue(KEY))
+        for (page in listOf(rotated, reopened)) {
+            assertTrue(page.uploadErrors.isEmpty())
+            val kept = page.attachments.single()
+            assertEquals(image.attachment.id, kept.attachment.id)
+            assertTrue(kept.uploadAttempted)
+            assertFalse(kept.editableImage)
+        }
+        answer = { _, _ -> null }
+        rotated.sendAndWait(context(null))
+        assertEquals(
+            listOf("image", "image"),
+            calls.filter { it.first == "PUT" }.map { it.second.substringAfterLast('/') },
+        )
+        assertEquals(1, sentIds().size)
+    }
+
+    @Test
+    fun `a first message handoff retires voice review and pinned captures`() {
+        val voice = VoiceDraft("", null, null, "draft", 5)
+        vm.dictations.start(KEY, voice, "", { false }) { _, _ -> error("No audio") }
+        val bitmap =
+            android.graphics.Bitmap.createBitmap(2, 2, android.graphics.Bitmap.Config.ARGB_8888)
+        vm.visualDraft = VisualDraft(KEY, null, pinned = VisualFrame(bitmap))
+        vm.chatDrafts[KEY] = ChatDraft(text = "draft")
+        vm.draftSent(KEY, "draft", open = true)
+        assertNull(vm.dictations[KEY])
+        assertNull(vm.visualDraft)
+    }
+
+    @Test
     fun `a file that fails to upload says so and stops the message`() {
         val composer = composer(files = listOf(staged("one"), staged("two")))
         answer = { method, path ->

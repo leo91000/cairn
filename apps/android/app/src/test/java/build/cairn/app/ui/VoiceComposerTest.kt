@@ -62,6 +62,37 @@ class VoiceComposerTest {
     }
 
     @Test
+    fun completedSkillRemainsASeparateWord() {
+        val composer = ComposerState(ChatDraft(text = "Use \$fo here"))
+        val voice = VoiceDraft("project", null, null, composer.text, 7)
+        composer.field.edit { replace(7, 7, "rmat") }
+        voice.reviewed = "Cairn"
+        composer.insertTranscript(voice)
+        assertEquals("Use \$format Cairn here", composer.text)
+    }
+
+    @Test
+    fun cancellationBeforeConsentNeverTransmitsAudio() = runTest {
+        shadowOf(app).grantPermissions(Manifest.permission.RECORD_AUDIO)
+        val pcm = byteArrayOf(1, 2, 3, 4)
+        val dictations = Dictations(app, this, record = { _, _ -> pcm })
+        val voice = VoiceDraft("", null, DictationNode("id", "Choisi"), "", 0)
+        var requests = 0
+        dictations.start("a", voice, "", { true }) { _, _ ->
+            requests++
+            "late"
+        }
+        runCurrent()
+        assertEquals(VoicePhase.AwaitingConsent, voice.phase)
+        dictations.cancel("a")
+        voice.approved.complete(Unit)
+        advanceUntilIdle()
+        assertEquals(0, requests)
+        assertNull(dictations["a"])
+        assertArrayEquals(ByteArray(4), pcm)
+    }
+
+    @Test
     fun requestUsesOnlyTheChosenNodeAndRevocationCancelsAnInFlightResult() = runTest {
         shadowOf(app).grantPermissions(Manifest.permission.RECORD_AUDIO)
         val node = DictationNode("node", "Choisi")
