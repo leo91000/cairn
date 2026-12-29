@@ -36,8 +36,14 @@ test('selects installations, remembers the last one and honours deep workspace U
     logger: false,
   })
   const mail = createServer(async (request, response) => {
-    if (new URL(request.url!, 'http://localhost').pathname === '/test-callback') {
+    const { pathname } = new URL(request.url!, 'http://localhost')
+    if (request.method === 'GET' && pathname === '/test-callback') {
       response.writeHead(200, { 'content-type': 'text/html' }).end('<!doctype html><title>MCP client</title><p>Authorization received</p>')
+      return
+    }
+
+    if (request.method !== 'POST' || pathname !== '/emails') {
+      response.writeHead(404).end()
       return
     }
 
@@ -379,6 +385,11 @@ test('selects installations, remembers the last one and honours deep workspace U
     await page.getByRole('button', { name: 'Allow access', exact: true }).click()
     await expect(page).toHaveURL(/test-callback\?state=browser-state&code=/)
     expect(new URL(page.url()).origin).toBe(new URL(callbackUrl).origin)
+
+    // Some browsers automatically request a favicon after the OAuth redirect.
+    const favicon = await page.request.get(new URL('/favicon.ico', callbackUrl).href)
+    expect(favicon.status()).toBe(404)
+
     const authorizationCode = new URL(page.url()).searchParams.get('code')!
     const exchange = await page.request.post(`${url}/oauth/token`, {
       form: {
