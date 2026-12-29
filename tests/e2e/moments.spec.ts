@@ -398,7 +398,7 @@ test.describe('Model comparison', () => {
               changedTests: true,
               added: 15,
               removed: 1,
-              files: ['src/search.ts', 'tests/search {2}results.ts'],
+              files: ['src/search.ts', 'tests/search  results.ts'],
               observedProvider: 'claude',
               observedModel: 'standard',
               tests: ['passed', 'failed'],
