@@ -2188,6 +2188,42 @@ async fn live_sessions_require_the_owner_or_management_authority_on_both_tools()
         }
     }
 
+    let mark = json!({
+        "action": "frame",
+        "chatId": chat,
+        "id": "b".repeat(32),
+        "event": {
+            "reference": "historical",
+            "marks": [
+                { "action": "redact", "x": 0.1, "y": 0.2, "width": 0.5, "height": 0.4 }
+            ]
+        }
+    });
+    let public = public_call(&s, &["manage"], name, mark.clone()).await;
+    let internal = client.call(name, mark.clone()).await;
+    for response in [public, internal] {
+        assert_eq!(result(&response), &json!({ "jpeg": "flattened", "annotated": true }));
+    }
+
+    for mut command in [
+        mark,
+        json!({ "action": "frame", "chatId": chat }),
+        json!({
+            "action": "input",
+            "chatId": chat,
+            "event": { "action": "viewport", "size": "phone" }
+        }),
+    ] {
+        command["id"] = json!("c".repeat(32));
+        let http = common::send(&app, request(&owner, &command)).await;
+        assert_eq!(http.status(), StatusCode::CONFLICT);
+        let public = public_call(&s, &["manage"], name, command.clone()).await;
+        let internal = client.call(name, command).await;
+        for response in [public, internal] {
+            assert_eq!(response["result"]["isError"], true);
+        }
+    }
+
     let interactive = json!({
         "action": "open",
         "chatId": chat,
@@ -2206,4 +2242,144 @@ async fn live_sessions_require_the_owner_or_management_authority_on_both_tools()
     mismatch["chatId"] = json!(uuid::Uuid::new_v4());
     let refused = common::send(&app, request(&owner, &mismatch)).await;
     assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn dictation_requires_a_destination_and_separate_consent_across_transports() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    let main = enabled_main(&s).await;
+    let (run, client) = active_run(&s, &main).await;
+    let chat = text(&run, "chatId");
+    let id = cairn_installation::config::id();
+    let mut node = s
+        .store
+        .put_node_fixture(json!({
+            "id": id, "name": "French", "lastSeen": cairn_installation::config::now(),
+            "accepting": true,
+        }))
+        .await
+        .unwrap();
+    let name = "dictate_chat";
+    let status = json!({ "chatId": chat, "action": "status" });
+    let app = common::relay_fixture::router(s.clone()).await.unwrap();
+    let owner = common::RelayContext::new(&common::relay_fixture::context(&s).await);
+    let member = common::RelayContext::new(
+        &common::relay_fixture::member_context(&s, "dictation-member").await,
+    );
+    let request = |caller: &common::RelayContext, body: &Value| {
+        caller
+            .authorize(common::request(
+                "POST",
+                &format!("/api/chats/{chat}/dictation"),
+            ))
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    let denied = common::send(&app, request(&member, &status)).await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    let read = public_call(&s, &["read"], name, status.clone()).await;
+    assert_eq!(read["result"]["isError"], true);
+
+    let mut input = json!({
+        "chatId": chat, "action": "transcribe", "audio": "AQI=",
+        "requestId": cairn_installation::config::id(),
+        "vocabulary": { "a c p": "ACP", "kerne": "Cairn" }
+    });
+    for invalid in [json!({"nodeId": id}), json!({"consent": true})] {
+        let mut bad = input.clone();
+        bad.as_object_mut()
+            .unwrap()
+            .extend(invalid.as_object().unwrap().clone());
+        let reply = common::send(&app, request(&owner, &bad)).await;
+        assert_eq!(reply.status(), StatusCode::BAD_REQUEST);
+        let public = public_call(&s, &["manage"], name, bad.clone()).await;
+        assert_eq!(public["result"]["isError"], true);
+        assert_eq!(client.call(name, bad).await["result"]["isError"], true);
+    }
+    input["nodeId"] = json!(id);
+    input["consent"] = json!(true);
+
+    let probe = || async {
+        let command = s.node_transport.poll(&id).await.unwrap();
+        assert_eq!(command["method"], "GET");
+        assert_eq!(command["path"], "/dictation");
+        assert_eq!(command["body"], "");
+        s.node_transport
+            .reply(
+                &id,
+                json!({
+                    "id": command["id"], "status": 204, "done": true
+                }),
+            )
+            .await
+            .unwrap();
+    };
+    let (reply, ()) = tokio::join!(common::send(&app, request(&owner, &status)), probe());
+    assert_eq!(reply.status(), StatusCode::OK);
+    let destinations = common::read_json(reply).await;
+    assert!(
+        destinations["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["id"] == id)
+    );
+
+    let decode = || async {
+        probe().await;
+        let command = s.node_transport.poll(&id).await.unwrap();
+        assert_eq!(command["method"], "POST");
+        assert_eq!(command["path"], "/dictation");
+        assert_eq!(command["body"], "AQI=");
+        command["id"].clone()
+    };
+    let answer = |call: Value| {
+        json!({
+            "id": call, "status": 200, "done": true, "data": STANDARD.encode("a c p et Kerne")
+        })
+    };
+    let recognize = || async {
+        let call = decode().await;
+        s.node_transport.reply(&id, answer(call)).await.unwrap();
+    };
+    let expected = json!({ "text": "a c p et Kerne", "suggestion": "ACP et Cairn" });
+    let (http, ()) = tokio::join!(common::send(&app, request(&owner, &input)), recognize());
+    assert_eq!(common::read_json(http).await, expected);
+    let (public, ()) = tokio::join!(
+        public_call(&s, &["manage"], name, input.clone()),
+        recognize()
+    );
+    assert_eq!(result(&public), &expected);
+    input["requestId"] = json!(cairn_installation::config::id());
+    let (internal, ()) = tokio::join!(client.call(name, input.clone()), recognize());
+    assert_eq!(result(&internal), &expected);
+
+    input["requestId"] = json!(cairn_installation::config::id());
+    let cancel = json!({
+        "action": "cancel", "chatId": chat, "requestId": input["requestId"]
+    });
+    let discard = async {
+        let call = decode().await;
+        let reply = common::send(&app, request(&owner, &cancel)).await;
+        assert_eq!(common::read_json(reply).await["cancelled"], true);
+        call
+    };
+    let (refused, call) = tokio::join!(common::send(&app, request(&owner, &input)), discard);
+    assert_eq!(refused.status(), StatusCode::CONFLICT);
+    assert!(s.node_transport.reply(&id, answer(call)).await.is_err());
+
+    input["requestId"] = json!(cairn_installation::config::id());
+    // Revoke the chosen destination while the decoder is still running.
+    let revoke = async {
+        let call = decode().await;
+        node["revoked"] = json!(true);
+        s.store.save_node_boundary(node).await.unwrap();
+        call
+    };
+    let (refused, call) = tokio::join!(client.call(name, input), revoke);
+    assert_eq!(refused["result"]["isError"], true);
+    assert!(s.node_transport.reply(&id, answer(call)).await.is_err());
 }

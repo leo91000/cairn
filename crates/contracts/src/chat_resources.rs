@@ -156,7 +156,7 @@ pub struct ManageLiveSessionInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(pattern("^[a-f0-9]{32}$"))]
     pub id: Option<String>,
-    /// For frame, omit for a fresh image or supply {reference,marks} to flatten 1–32 marks on a historical image. Marks have action box or redact and x,y,width,height as fractions of the original image. Browser input supports viewport (size phone, tablet or desktop).
+    /// For frame, omit for a fresh image or supply {reference,marks} to flatten 1–32 marks on a historical image. Marks have action box, redact or crop and x,y,width,height as fractions of the original image. Browser input supports viewport (size phone, tablet or desktop).
     /// Set action to tap (x,y), swipe (x,y,endX,endY), key (key) or text (text). Browsers support navigate (url). Android also supports dark (enabled), rotate (rotation 0–3), resolution (size 720x1280, 1080x1920 or reset) and location (lat,lon).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event: Option<Map<String, Value>>,
@@ -174,6 +174,7 @@ pub struct ManageLiveSessionOutput {
 pub enum DictationAction {
     Status,
     Transcribe,
+    Cancel,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]
@@ -181,6 +182,9 @@ pub enum DictationAction {
 pub struct DictationInput {
     pub chat_id: ConversationId,
     pub action: DictationAction,
+    /// Fresh UUID for transcribe. Repeat it with cancel to stop this clip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<uuid::Uuid>,
     /// Required for transcribe. Select an id returned by status.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_id: Option<NodeId>,
@@ -204,6 +208,8 @@ pub struct DictationNode {
 
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct DictationOutput {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cancelled: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nodes: Option<Vec<DictationNode>>,
     #[serde(skip_serializing_if = "Option::is_none")]

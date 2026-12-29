@@ -15,7 +15,40 @@ use cairn_contracts::{DictationAction, DictationInput, DictationNode};
 use futures_util::{StreamExt, stream};
 use recognizer::Engine;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::BTreeMap,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+use tokio_util::sync::CancellationToken;
+
+#[derive(Default)]
+pub(crate) struct Clips(Mutex<BTreeMap<String, (Instant, CancellationToken)>>);
+
+impl Clips {
+    // Cancel can overtake a larger upload through the relay. Keep a short
+    // tombstone, bound to this installation, caller, conversation and clip.
+    fn admit(&self, key: String, cancel: bool) -> Result<CancellationToken> {
+        let mut clips = self.0.lock().unwrap();
+        clips.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(60));
+        if let Some((_, token)) = clips.get(&key) {
+            if cancel {
+                token.cancel();
+                return Ok(token.clone());
+            }
+            return Err(Error::conflict("Choose a fresh dictation request ID."));
+        }
+        if clips.len() >= 1024 {
+            return Err(Error::conflict("Too many dictation requests."));
+        }
+        let token = CancellationToken::new();
+        if cancel {
+            token.cancel();
+        }
+        clips.insert(key, (Instant::now(), token.clone()));
+        Ok(token)
+    }
+}
 
 pub(crate) const MAX_BODY: usize = 1_330_000;
 pub(crate) const PATH: &str = "/dictation";
@@ -212,14 +245,40 @@ fn suggest(original: &str, terms: &BTreeMap<String, String>) -> Result<String> {
 }
 
 pub(crate) async fn manage(s: &Service, context: ResumeContext, body: Value) -> Result<Value> {
+    let actor = match &context {
+        ResumeContext::Human(account) => format!("user:{account}"),
+        ResumeContext::Public(_, credential) => {
+            format!("public:{}", credential.as_deref().unwrap_or_default())
+        }
+        ResumeContext::Installation(bearer) => format!("run:{}", crate::auth::digest(bearer)),
+    };
     let auth = Authority::new(s, context, "manage", false).await?;
     let input: DictationInput = serde_json::from_value(body)
         .map_err(|_| Error::bad("Invalid French dictation request."))?;
     let chat = input.chat_id.to_string();
 
+    let request = || {
+        input
+            .request_id
+            .map(|id| format!("{actor}:{chat}:{id}"))
+            .ok_or_else(|| Error::bad("Supply a dictation request UUID."))
+    };
+
     match input.action {
+        DictationAction::Cancel => {
+            if input.audio.is_some()
+                || input.consent
+                || input.node_id.is_some()
+                || !input.vocabulary.is_empty()
+            {
+                return Err(Error::bad("Cancel accepts only chat and request IDs."));
+            }
+            s.dictations.admit(request()?, true)?;
+            Ok(json!({ "cancelled": true }))
+        }
         DictationAction::Status => {
             if input.audio.is_some()
+                || input.request_id.is_some()
                 || input.consent
                 || input.node_id.is_some()
                 || !input.vocabulary.is_empty()
@@ -257,17 +316,71 @@ pub(crate) async fn manage(s: &Service, context: ResumeContext, body: Value) -> 
             validate_pcm(&pcm)?;
 
             let id = node.to_string();
-            let text = tokio::time::timeout(
-                Duration::from_secs(25),
-                transcribe(s, &auth, &chat, &id, pcm),
-            )
-            .await
-            .map_err(|_| unavailable())??;
+            let token = s.dictations.admit(request()?, false)?;
+            let text = tokio::select! {
+                biased;
+                () = token.cancelled() => return Err(Error::conflict("Dictation cancelled.")),
+                () = tokio::time::sleep(Duration::from_secs(25)) => return Err(unavailable()),
+                result = transcribe(s, &auth, &chat, &id, pcm) => result?,
+            };
             let mut response = json!({ "text": text });
             if !terms.is_empty() {
                 response["suggestion"] = suggest(&text, &terms)?.into();
             }
             Ok(response)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancellation_covers_in_flight_and_reordered_calls() {
+        let clips = Clips::default();
+        let running = clips.admit("first".into(), false).unwrap();
+        clips.admit("second".into(), true).unwrap();
+        assert!(!running.is_cancelled());
+        assert!(clips.admit("second".into(), false).is_err());
+        clips.admit("first".into(), true).unwrap();
+        assert!(running.is_cancelled());
+        assert!(clips.admit("first".into(), false).is_err());
+    }
+
+    #[test]
+    fn bounds_mono_samples_and_rejects_empty_results() {
+        for invalid in [&[][..], &[1], &[0, 0], &vec![1; MAX_PCM + 2]] {
+            assert!(validate_pcm(invalid).is_err());
+        }
+        validate_pcm(&vec![1; MAX_PCM]).unwrap();
+        for invalid in [&b" "[..], &[0], &[255], &vec![65; MAX_TEXT + 1]] {
+            assert!(transcript(invalid).is_err());
+        }
+        assert_eq!(transcript(" Échec.\n".as_bytes()).unwrap(), "Échec.");
+    }
+
+    #[test]
+    fn corrections_are_literal_reversible_and_non_recursive() {
+        let terms = vocabulary(BTreeMap::from([
+            ("a c p".to_owned(), "ACP".to_owned()),
+            ("l'air".to_owned(), "l’aire".to_owned()),
+            ("kerne".to_owned(), "Cairn".to_owned()),
+            ("cairn".to_owned(), "Tumulus".to_owned()),
+            ("a.c".to_owned(), "$1".to_owned()),
+        ]))
+        .unwrap();
+        let original = "L’air de Kerne, A C P. kernel abc a.c";
+        assert_eq!(
+            suggest(original, &terms).unwrap(),
+            "l’aire de Cairn, ACP. kernel abc $1"
+        );
+        assert!(
+            vocabulary(BTreeMap::from([
+                ("C".into(), "c".into()),
+                ("c".into(), "C".into()),
+            ]))
+            .is_err()
+        );
     }
 }

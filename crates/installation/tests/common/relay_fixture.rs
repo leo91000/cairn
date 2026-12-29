@@ -219,6 +219,13 @@ async fn fixture_live(
             }
             json!({ "url": format!("https://{}.live.example/_live/enter#fixture", "b".repeat(32)) })
         }
+        "input" | "frame" if body["id"] == "c".repeat(32) => {
+            return Ok(StatusCode::CONFLICT.into_response());
+        }
+        "frame" if body["id"] == "b".repeat(32) && body["event"]["reference"] == "historical" => {
+            assert_eq!(body["event"]["marks"][0]["action"], "redact");
+            json!({ "jpeg": "flattened", "annotated": true })
+        }
         "input"
             if body["id"] == "b".repeat(32)
                 && body["event"] == json!({ "action": "key", "key": "Home" }) =>

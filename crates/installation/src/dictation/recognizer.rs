@@ -90,6 +90,43 @@ fn header(size: u32) -> Vec<u8> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_cli_receives_a_wav_on_stdin_and_only_the_transcript_is_returned() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("decoder");
+        let model = dir.path().join("multilingual.bin");
+        std::fs::write(
+            &program,
+            r#"#!/bin/sh
+set -eu
+[ "$*" = "-l fr -t 4 -ng -np -nt -otxt -of - -f - -m $0.model" ]
+[ -z "${HOME:-}" ]
+[ "$(head -c 4)" = RIFF ]
+[ "$(wc -c)" -eq 32040 ]
+echo 'private diagnostics' >&2
+echo ' Bonjour !'
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let engine = Engine {
+            program: program.clone(),
+            model,
+        };
+        assert!(engine.recognize(&[1, 2]).await.is_err());
+        let engine = Engine {
+            program,
+            model: dir.path().join("decoder.model"),
+        };
+        assert_eq!(
+            engine.recognize(&vec![1; 32_000]).await.unwrap(),
+            "Bonjour !"
+        );
+    }
+
     #[test]
     fn wav_has_one_pcm_channel_and_an_exact_sample_count() {
         let bytes = header(32_000);
