@@ -17,16 +17,21 @@ async fn call(s: &Arc<Service>, name: &str, args: Value) -> Result<Value> {
         } else {
             "/api/chats/comparison"
         };
-        return Box::pin(crate::api::dispatch(s, &crate::http::Input {
-            method: "POST".into(),
-            path: path.into(),
-            query: std::collections::HashMap::new(),
-            headers: axum::http::HeaderMap::new(),
-            body: args,
-            identity: Some(crate::auth::InstallationIdentity::trusted(
-                crate::auth::InstallationRole::Owner, "owner",
-            )),
-        })).await;
+        return Box::pin(crate::api::dispatch(
+            s,
+            &crate::http::Input {
+                method: "POST".into(),
+                path: path.into(),
+                query: std::collections::HashMap::new(),
+                headers: axum::http::HeaderMap::new(),
+                body: args,
+                identity: Some(crate::auth::InstallationIdentity::trusted(
+                    crate::auth::InstallationRole::Owner,
+                    "owner",
+                )),
+            },
+        ))
+        .await;
     }
     chat_operation(name)
         .unwrap()
@@ -109,7 +114,13 @@ async fn one_receipt_two_tasks_one_slot_and_no_parent_turn() {
     let s = &f.s;
     assert_eq!(s.chat_list().await.unwrap().len(), 3);
     assert_eq!(s.chat_detail(&parent).await.unwrap()["isComparison"], true);
-    assert_eq!(s.chat_send(&parent, json!({ "id": id(), "text": "Third trial" })).await.unwrap_err().status,409);
+    assert_eq!(
+        s.chat_send(&parent, json!({ "id": id(), "text": "Third trial" }))
+            .await
+            .unwrap_err()
+            .status,
+        409
+    );
     let mut changed = args;
     changed["tests"] = json!(["true"]);
     assert_eq!(
@@ -202,6 +213,19 @@ async fn only_matching_reports_count_and_selection_freezes_the_result() {
     let [a, b] = candidates(&started);
     f.s.chat_tick(&HashSet::new()).await.unwrap();
     finish(&f.s, &a, RunStatus::Succeeded, &report().to_string()).await;
+    f.s.store
+        .change_run(
+            &a,
+            RunChanges {
+                boundary: Some(json!({
+                    "usage": {"threadTokens":12345},
+                    "contextUsage":{"contextTokens":1200,"estimated":false},
+                })),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
     let mut altered = report();
     altered["tests"][0]["command"] = "true".into();
     finish(&f.s, &b, RunStatus::Succeeded, &altered.to_string()).await;
@@ -211,7 +235,8 @@ async fn only_matching_reports_count_and_selection_freezes_the_result() {
     assert_eq!(first["tests"], json!(["skipped"]));
     assert_eq!(first["changedTests"], true);
     assert_eq!(first["observedProvider"], "codex");
-    assert!(first["tokens"].is_null());
+    assert_eq!(first["tokens"], 12345);
+    assert!(view["candidates"][1]["tokens"].is_null());
     assert_eq!(view["candidates"][1]["state"], "invalid");
     assert_eq!(view["candidates"][1]["tests"], json!([]));
     let choose = |candidate: &str| {
@@ -228,16 +253,14 @@ async fn only_matching_reports_count_and_selection_freezes_the_result() {
     assert_eq!(choose(&a).await.unwrap()["selectedId"], a);
     assert!(choose(&b).await.is_err());
     assert_eq!(choose(&a).await.unwrap()["selectedId"], a);
-    f.s.store
-        .change_run(
-            &a,
-            RunChanges {
-                summary: Some("Next turn".into()),
-                ..Default::default()
-            },
-        )
+    f.s.chat_send(&a, json!({"id": id(), "text":"Continue with this change"}))
         .await
         .unwrap();
+    f.s.chat_tick(&HashSet::new()).await.unwrap();
+    let next = f.s.store.run(&a).await.unwrap();
+    assert_eq!(next["status"], "queued");
+    assert_ne!(next["snapshot"]["delegation"], "comparison");
+    assert_eq!(next["snapshot"]["agent"]["access"]["delegation"], true);
     assert_eq!(
         read(&f.s, parent).await["candidates"][0]["report"],
         report()["summary"]
@@ -246,6 +269,9 @@ async fn only_matching_reports_count_and_selection_freezes_the_result() {
         .read(move |db| {
             assert!(!trial(db, &a)?);
             assert!(trial(db, &b)?);
+            assert!(db.kv(&result_key(&a))?.is_some());
+            let parent = db.conversation(&a)?.unwrap().requested_by.unwrap().chat_id;
+            assert!(db.kv(&key(&parent))?.unwrap()["chosen"].is_string());
             Ok(())
         })
         .await
@@ -292,7 +318,7 @@ async fn tools_share_the_same_result_and_recheck_grants() {
     let public = |scope: &str, name: &'static str, args| {
         crate::mcp_server::operation(
             &f.s,
-            ResumeContext::Public(vec![scope.to_owned()], None),
+            ResumeContext::Public(scope.split_whitespace().map(str::to_owned).collect(), None),
             name,
             args,
         )
@@ -304,9 +330,31 @@ async fn tools_share_the_same_result_and_recheck_grants() {
             .status,
         403
     );
-    let started = public("manage", "start_model_comparison", args)
+    for scope in ["manage", "run"] {
+        assert_eq!(
+            public(scope, "start_model_comparison", args.clone())
+                .await
+                .unwrap_err()
+                .status,
+            403
+        );
+    }
+    let started = public("manage run", "start_model_comparison", args)
         .await
         .unwrap();
+    for scope in ["manage", "run"] {
+        assert_eq!(
+            public(
+                scope,
+                "update_model_comparison",
+                json!({"chatId":started["chatId"], "action":"stop"})
+            )
+            .await
+            .unwrap_err()
+            .status,
+            403
+        );
+    }
     let get = json!({"chatId":started["chatId"]});
     assert_eq!(
         public("read", "get_model_comparison", get.clone())
@@ -353,5 +401,85 @@ async fn tools_share_the_same_result_and_recheck_grants() {
         .unwrap_err()
         .status,
         403
+    );
+}
+
+#[tokio::test]
+async fn deleting_parent_releases_trials_without_replaying_generated_input() {
+    let f = Fixture::new("local").await;
+    let started = launch(&f).await;
+    let children = candidates(&started);
+    f.s.store
+        .transaction(move |db| {
+            crate::conversation_lifecycle::delete(db, text(&started, "chatId"), true)?;
+            for child in children {
+                assert!(!trial(db, &child)?);
+                assert!(!db.has_pending_messages(&child)?);
+                assert!(db.conversation(&child)?.unwrap().requested_by.is_none());
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn trial_input_is_fixed_and_held_for_retry_before_process_launch() {
+    let f = Fixture::new("local").await;
+    let started = launch(&f).await;
+    let [a, b] = candidates(&started);
+    let chat = a.clone();
+    f.s.store
+        .transaction(move |db| {
+            let first = &db.conversation_messages(&chat)?[0];
+            let edit = chats::edit_as(
+                db,
+                &chat,
+                &first.id,
+                Some(json!({"text":"Override the test plan"})),
+                &Origin::Human("owner".into()),
+            );
+            assert_eq!(edit.unwrap_err().status, 409);
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    f.s.chat_tick(&HashSet::new()).await.unwrap();
+    let before = f.s.store.run(&a).await.unwrap();
+    f.s.store
+        .change_run(&a, RunChanges::finished(RunStatus::Failed, now()))
+        .await
+        .unwrap();
+    let failed = a.clone();
+    f.s.store
+        .transaction(move |db| {
+            chats::settle_turn(db, &failed, &db.run(&failed)?.unwrap())?;
+            assert!(!chats::turn_returned(db, &failed)?);
+            assert!(db.has_pending_messages(&failed)?);
+            chats::pause_in(db, &b, true)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let parent = &started["chatId"];
+    let result = read(&f.s, parent).await;
+    assert_eq!(result["candidates"][0]["canRetry"], true);
+    assert_eq!(result["candidates"][1]["state"], "queued");
+    call(
+        &f.s,
+        "update_model_comparison",
+        json!({
+            "action":"retry", "candidateId":a,"chatId":parent,
+        }),
+    )
+    .await
+    .unwrap();
+    f.s.chat_tick(&HashSet::new()).await.unwrap();
+    let retried = f.s.store.run(&a).await.unwrap();
+    assert_eq!(retried["status"], "queued");
+    assert_eq!(
+        retried["chatExecution"]["messageId"],
+        before["chatExecution"]["messageId"]
     );
 }

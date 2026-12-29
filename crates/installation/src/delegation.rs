@@ -281,6 +281,46 @@ fn select_engine(db: &Db<'_>, agent: &Value, message: &Value) -> Result<Value> {
     Ok(snapshot["snapshot"]["agent"].clone())
 }
 
+async fn check_connected_model(s: &Service, engine: &Value) -> Result<()> {
+    if Provider::of_agent(engine)? == Provider::Opencode {
+        let catalog = s.opencode.models(s).await?;
+        let model = text(engine, "model");
+        let offered = catalog["models"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|entry| {
+                entry["model"] == model && entry["hidden"] != true
+                    || entry["routes"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|route| route["model"] == model)
+            });
+        if !offered {
+            return Err(Error::bad(format!(
+                "No connected OpenCode account offers model {model}. Call task_models with provider opencode and choose a model entry's auto/… id, or connect the requested model provider."
+            )));
+        }
+    }
+    if Provider::of_agent(engine)? == Provider::Antigravity {
+        let model = text(engine, "model");
+        // An agent without a model runs its leased account kind's default: nothing to check.
+        let offered = model.is_empty()
+            || s.antigravity.models(s).await?["models"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|entry| entry["model"] == model);
+        if !offered {
+            return Err(Error::bad(format!(
+                "No connected Antigravity account offers model {model}. Call task_models with provider antigravity and choose one of its models, or connect an account that offers it."
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn task_message(run: &Value, agent: &Value, input: &DelegateTaskInput) -> Result<Value> {
     let caller = &run["snapshot"]["agent"];
     let same_agent = text(agent, "id") == text(caller, "id");
@@ -520,42 +560,7 @@ pub async fn delegate(s: &Service, bearer: &str, input: &Value) -> Result<Value>
     if let Some(existing) = existing {
         return Ok(serde_json::to_value(existing)?);
     }
-    if Provider::of_agent(&engine)? == Provider::Opencode {
-        let catalog = s.opencode.models(s).await?;
-        let model = text(&engine, "model");
-        let offered = catalog["models"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|entry| {
-                entry["model"] == model && entry["hidden"] != true
-                    || entry["routes"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .any(|route| route["model"] == model)
-            });
-        if !offered {
-            return Err(Error::bad(format!(
-                "No connected OpenCode account offers model {model}. Call task_models with provider opencode and choose a model entry's auto/… id, or connect the requested model provider."
-            )));
-        }
-    }
-    if Provider::of_agent(&engine)? == Provider::Antigravity {
-        let model = text(&engine, "model");
-        // An agent without a model runs its leased account kind's default: nothing to check.
-        let offered = model.is_empty()
-            || s.antigravity.models(s).await?["models"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|entry| entry["model"] == model);
-        if !offered {
-            return Err(Error::bad(format!(
-                "No connected Antigravity account offers model {model}. Call task_models with provider antigravity and choose one of its models, or connect an account that offers it."
-            )));
-        }
-    }
+    check_connected_model(s, &engine).await?;
     let requester_id = text(&caller["snapshot"]["agent"], "id").to_owned();
     let target_id = text(&engine, "id").to_owned();
     let (capture, _capture_guard, authority) = if let Some(source) = source {

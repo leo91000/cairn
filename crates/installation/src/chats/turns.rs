@@ -409,6 +409,9 @@ pub(super) fn unsent(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<Unsent> 
     let turn = execution["messageId"].as_str();
     let ended_at = turn_end(db, run)?;
     let mut unsent = Unsent::default();
+    // Generated trial prompts stay with their delegated checkout on admission
+    // failure. Returning one as a draft would make retry lose the common plan.
+    let trial_message = db.kv(&crate::delegation::comparison::trial_key(chat_id))?;
     let checkpoint = RunCheckpoint::load_in(db, text(run, "chatId"))?;
     let replay_refused = checkpoint
         .as_ref()
@@ -459,7 +462,10 @@ pub(super) fn unsent(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<Unsent> 
             unsent.cancelled.push(message);
             continue;
         }
-        let author = if message.question_id.is_some() || (uncertain && !replay_refused) {
+        let author = if message.question_id.is_some()
+            || (uncertain && !replay_refused)
+            || trial_message.as_ref().and_then(Value::as_str) == Some(message.id.as_str())
+        {
             None
         } else {
             crate::conversation_writers::person(db, chat_id, &message.id)?

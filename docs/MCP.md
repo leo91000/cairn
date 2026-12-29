@@ -256,7 +256,8 @@ to run sequentially, or two to allow overlap. Each trial consumes its own
 provider quota and uses the agent's usual run limits.
 
 Both public MCP and `cairn_installation` expose the same operations. The
-public grant needs `manage` for preview, launch and updates, and `read` for
+public grant needs `manage` for preview, both `manage` and `run` for launch
+and updates, and `read` for
 results. Discover connected models with `list_models` first. Availability
 and quota can change after the preview.
 
@@ -275,7 +276,9 @@ and quota can change after the preview.
    are distinct from execution failures. A deleted child no longer exposes
    its report. The execution snapshot identifies the engine and model used
    by Cairn, which can differ from the request after a switch. It cannot
-   attest to internal routing at a provider.
+   attest to internal routing at a provider. The optional token count is the
+   latest cumulative Codex thread total. It excludes other sessions and
+   providers. Missing counts and monetary cost are unknown.
 4. Call `update_model_comparison` with the parent `chatId`, an `action`
    and the child's chat ID as `candidateId`. Use `retry` on a failed
    candidate to resume its own queue or turn. Use `stop` to stop one

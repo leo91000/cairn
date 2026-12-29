@@ -26,12 +26,16 @@ struct Record {
     input: StartModelComparisonInput,
     branch: String,
     children: [String; 2],
-    // Freeze the chosen result before later conversation turns overwrite its summary.
-    chosen: Option<ComparisonResult>,
+    chosen: Option<String>,
 }
 
 pub(crate) fn key(id: &str) -> String {
     format!("model-comparison:{id}")
+}
+
+// Keep the report with the child so deleting it also purges its results.
+pub(crate) fn result_key(id: &str) -> String {
+    format!("comparison-result:{id}")
 }
 
 pub(crate) fn trial_key(id: &str) -> String {
@@ -95,7 +99,7 @@ fn message(candidate: &ComparisonCandidate, task: &str) -> Result<Value> {
     }))
 }
 
-fn validate(db: &Db<'_>, agent: &Value, candidates: &[ComparisonCandidate]) -> Result<()> {
+fn validate(db: &Db<'_>, agent: &Value, candidates: &[ComparisonCandidate]) -> Result<[Value; 2]> {
     let [a, b] = candidates else {
         return Err(Error::bad("Choose two candidates."));
     };
@@ -107,7 +111,7 @@ fn validate(db: &Db<'_>, agent: &Value, candidates: &[ComparisonCandidate]) -> R
     {
         return Err(Error::bad("Choose two different configurations."));
     }
-    Ok(())
+    Ok([first, second])
 }
 
 fn prompt(input: &StartModelComparisonInput) -> Result<String> {
@@ -320,24 +324,28 @@ fn result(
     }) else {
         return Ok(out);
     };
-    if let Some(chosen) = &record.chosen
-        && chosen.chat_id == *id
-    {
-        return Ok(chosen.clone());
+    if record.chosen.as_ref() == Some(id) {
+        return Ok(serde_json::from_value(required(
+            db.kv(&result_key(id))?,
+            "Comparison result not found",
+        )?)?);
     }
     let run = db.run(id)?;
     let status = chats::conversation_status(db, &chat, run.as_ref())?;
     let error = super::task_error(db, &chat, run.as_ref())?;
-    let running = working(db, &chat)?;
+    // A paused follow-up queue does not interrupt an executing turn.
+    let running = run
+        .as_ref()
+        .and_then(cairn_contracts::RunStatus::of)
+        .is_some_and(cairn_contracts::RunStatus::is_active)
+        || working(db, &chat)?;
     let questions = db.pending_question_summary(id)?.0;
     let messages = db.conversation_messages(id)?;
-    let original = prompt(&record.input)?;
+    let initial = db.kv(&trial_key(id))?;
     out.intervened = messages.len() != 1
-        || messages.first().is_none_or(|m| {
-            m.text != original
-                || m.provider != out.requested.provider
-                || m.model != out.requested.model
-        });
+        || messages
+            .first()
+            .is_none_or(|m| initial.as_ref().and_then(Value::as_str) != Some(m.id.as_str()));
     let run = run.unwrap_or(Value::Null);
     let agent = &run["snapshot"]["agent"];
     out.observed_provider = agent["provider"].as_str().map(str::to_owned);
@@ -345,10 +353,9 @@ fn result(
         .as_str()
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    out.tokens = run["usage"]["input_tokens"]
+    out.tokens = run["usage"]["threadTokens"]
         .as_i64()
-        .zip(run["usage"]["output_tokens"].as_i64())
-        .and_then(|(a, b)| a.checked_add(b));
+        .filter(|tokens| *tokens > 0 && out.observed_provider.as_deref() == Some("codex"));
     out.duration_ms = run["finishedAt"]
         .as_i64()
         .zip(
@@ -365,7 +372,6 @@ fn result(
         _ if running => "queued",
         "failed" | "interrupted" => "failed",
         _ if out.error.is_some() => "failed",
-        _ if chat.paused => "stopped",
         "succeeded" if run["outcome"]["status"] == "blocked" => "blocked",
         "succeeded" if reply.is_empty() => "missing",
         "succeeded" => {
@@ -392,8 +398,10 @@ fn result(
         && state == "failed"
         && !chat.environment_expired
         && (db.has_pending_messages(id)?
-            || crate::run_status::RunStatus::of(&run)
-                .is_some_and(crate::run_status::RunStatus::is_resumable));
+            || match db.run_state(id)? {
+                Some(state) => crate::worker::control::has_saved_work_resume(db, &run, &state)?,
+                None => false,
+            });
     out.can_choose = record.chosen.is_none()
         && !chat.environment_expired
         && matches!(state, "complete" | "invalid" | "missing" | "blocked");
@@ -412,7 +420,7 @@ fn view(db: &Db<'_>, id: &str) -> Result<ModelComparison> {
         branch: record.branch,
         revision: record.input.revision,
         max_concurrent_tasks: record.input.max_concurrent_tasks,
-        selected_id: record.chosen.map(|c| c.chat_id),
+        selected_id: record.chosen,
         stopped: parent.paused,
         candidates,
     })
@@ -457,18 +465,21 @@ async fn start(
                 &request.project_id.to_string(),
             )?;
             native::authorize_origin(db, &agent, &caller)?;
-            validate(db, &agent, &request.candidates)?;
+            let engines = validate(db, &agent, &request.candidates)?;
             let project = required(
                 db.project(&request.project_id.to_string())?,
                 "Project not found",
             )?;
-            Ok(Ok((agent, project)))
+            Ok(Ok((agent, project, engines)))
         })
         .await?;
-    let (agent, project) = match prepared {
+    let (agent, project, engines) = match prepared {
         Ok(pair) => pair,
         Err(parent) => return Ok(parent),
     };
+    for engine in &engines {
+        super::check_connected_model(s, engine).await?;
+    }
     let authority = guard_source(authority, &agent, &project, &origin);
     let base =
         comparison_base::prepare(s, &agent, &project, authority.clone(), &input.revision).await?;
@@ -516,7 +527,7 @@ async fn preview(
 ) -> Result<Value> {
     let check = authority.clone();
     let caller = origin.clone();
-    let (agent, project) = s
+    let (agent, project, engines) = s
         .store
         .read(move |db| {
             check.check_local(db)?;
@@ -526,14 +537,17 @@ async fn preview(
                 &input.project_id.to_string(),
             )?;
             native::authorize_origin(db, &agent, &caller)?;
-            validate(db, &agent, &input.candidates)?;
+            let engines = validate(db, &agent, &input.candidates)?;
             let project = required(
                 db.project(&input.project_id.to_string())?,
                 "Project not found",
             )?;
-            Ok((agent, project))
+            Ok((agent, project, engines))
         })
         .await?;
+    for engine in &engines {
+        super::check_connected_model(s, engine).await?;
+    }
     let authority = guard_source(authority, &agent, &project, &origin);
     let revision = comparison_base::resolve(s, &agent, &project, authority.clone()).await?;
     authority.recheck().await?;
@@ -569,6 +583,10 @@ async fn update(
     origin: Origin,
 ) -> Result<String> {
     let parent = input.chat_id.to_string();
+    // Serialize comparison controls so stop cannot land between replay admission
+    // and the queue update performed by set_paused.
+    let lock = s.projects.lock(key(&parent)).await;
+    let _guard = lock.lock_owned().await;
     let selected = input.candidate_id.map(|c| c.to_string());
     let root = parent.clone();
     if input.action == "stop" {
@@ -576,7 +594,7 @@ async fn update(
         let authority = authority.with_guard(move |db| {
             if let Some(id) = &selected {
                 let (_, record, _) = candidate(db, &root, id)?;
-                if record.chosen.is_some_and(|chosen| chosen.chat_id == *id) {
+                if record.chosen.as_ref() == Some(id) {
                     return Err(Error::conflict("Stop the selected conversation directly."));
                 }
             } else if load(db, &root)?.1.chosen.is_some() {
@@ -611,7 +629,7 @@ async fn update(
                 .transaction(move |db| {
                     authority.authorize(db)?;
                     let (parent, mut record, index) = candidate(db, &root, &id)?;
-                    if record.chosen.as_ref().is_some_and(|c| c.chat_id == id) {
+                    if record.chosen.as_ref() == Some(&id) {
                         return Ok(());
                     }
                     let mut selected = result(db, &parent, &record, index)?;
@@ -622,7 +640,8 @@ async fn update(
                     }
                     native::authorize_chat_in(db, &id, &origin)?;
                     selected.can_choose = false;
-                    record.chosen = Some(selected);
+                    db.set(&result_key(&id), &serde_json::to_value(selected)?, None)?;
+                    record.chosen = Some(id.clone());
                     db.set(&key(&root), &serde_json::to_value(record)?, None)?;
                     db.delete(&trial_key(&id))?;
                     db.audit(

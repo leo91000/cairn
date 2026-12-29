@@ -285,6 +285,8 @@ struct Chat<'a> {
     collaboration_boundaries: HashSet<(String, bool)>,
     /// The latest context usage shown, so unchanged reports are not repeated.
     context: Option<ContextUsage>,
+    /// Cumulative usage of this thread, independent of context occupancy.
+    thread_tokens: Option<i64>,
     /// Whether Codex reported a completed compaction during this execution.
     compacted: bool,
     /// A Cairn plan turn: only its plans are proposals nothing has acted on.
@@ -416,6 +418,9 @@ impl Chat<'_> {
 
     /// `thread/tokenUsage/updated`, also replayed when a saved thread is resumed.
     async fn token_usage(&mut self, params: &Value) -> Result<()> {
+        self.thread_tokens = params["tokenUsage"]["total"]["totalTokens"]
+            .as_i64()
+            .filter(|tokens| *tokens > 0);
         let Some(usage) = ContextUsage::codex(&params["tokenUsage"]) else {
             return Ok(());
         };
@@ -1811,7 +1816,13 @@ impl Chat<'_> {
             self.last_message.as_bytes(),
         )
         .await?;
-        self.emit(json!({ "type": "turn.completed" })).await
+        let mut completed = json!({ "type": "turn.completed" });
+        if plan["comparison"] == true
+            && let Some(tokens) = self.thread_tokens
+        {
+            completed["usage"] = json!({ "threadTokens": tokens });
+        }
+        self.emit(completed).await
     }
 }
 
@@ -2030,6 +2041,7 @@ async fn run_session(
         child_activity_boundaries: HashSet::new(),
         collaboration_boundaries: HashSet::new(),
         context: None,
+        thread_tokens: None,
         compacted: false,
         planning: false,
         proposal_request: None,

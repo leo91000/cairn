@@ -831,6 +831,9 @@ pub fn chat_plan(
     crate::store::merge(&mut plan, &provider.adapter().chat_mcp(mcp));
     crate::coding_agent_configuration::apply(&mut plan, &run["snapshot"]["nativeConfiguration"])?;
     if provider == crate::provider::Provider::Codex {
+        if run["snapshot"]["delegation"] == "comparison" {
+            plan["comparison"] = true.into();
+        }
         disable_manual_codex_skills(&mut plan, &run["snapshot"]["skills"], &prepared["skills"])?;
     }
     // The engine sandbox of a plan turn is read-only whatever the agent's access.

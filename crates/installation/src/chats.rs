@@ -1404,6 +1404,16 @@ pub(crate) fn edit_as(
 ) -> Result<Value> {
     let mut chat = conversation(db, chat_id)?;
     if values.is_some() {
+        if db
+            .kv(&crate::delegation::comparison::trial_key(chat_id))?
+            .as_ref()
+            .and_then(Value::as_str)
+            == Some(message_id)
+        {
+            return Err(Error::conflict(
+                "A comparison trial's initial task and settings are fixed.",
+            ));
+        }
         authorize_conversation(db, &mut chat, origin)?;
         db.save_conversation(&chat)?;
     }

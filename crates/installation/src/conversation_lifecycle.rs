@@ -164,6 +164,17 @@ pub(crate) fn delete(db: &Db<'_>, id: &str, confirmed: bool) -> Result<(Value, V
             .as_ref()
             .is_some_and(|parent| parent.chat_id == id);
         if direct {
+            // An orphaned trial can start a fresh turn with its own grants. Never
+            // let pending comparison input run with those wider permissions.
+            if crate::delegation::comparison::trial(db, &child.id)? {
+                cancel_pending_input(
+                    db,
+                    db.conversation_messages(&child.id)?,
+                    db.questions(&child.id)?,
+                )?;
+                db.delete(&crate::delegation::comparison::trial_key(&child.id))?;
+            }
+            db.delete(&crate::delegation::comparison::result_key(&child.id))?;
             child.requested_by = None;
             db.set(
                 &crate::delegation::tree::key(&child.id),

@@ -96,7 +96,9 @@ pub(crate) fn update(
     let mut chat = conversation(db, &chat_id)?;
     require_live(&chat)?;
     if crate::delegation::comparison::is_parent(db, &chat_id)? {
-        return Err(Error::conflict("Schedule follow-ups in a comparison candidate."));
+        return Err(Error::conflict(
+            "Schedule follow-ups in a comparison candidate.",
+        ));
     }
 
     let key = format!("{}{}", prefix(&chat_id), input.id);

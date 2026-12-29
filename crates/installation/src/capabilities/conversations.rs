@@ -96,8 +96,18 @@ fn normalize<T: serde::de::DeserializeOwned + serde::Serialize>(input: Value) ->
 }
 
 impl ChatOperation {
+    fn needs_run_scope(&self) -> bool {
+        matches!(
+            self.id,
+            ChatOperationId::StartModelComparison | ChatOperationId::UpdateModelComparison
+        )
+    }
+
     pub(crate) fn mcp_descriptor(&self) -> Value {
         let mut operation = self.descriptor();
+        if self.needs_run_scope() {
+            operation["_meta"]["securitySchemes"][0]["scopes"] = json!(["manage", "run"]);
+        }
         if self.id == ChatOperationId::SendChatMessage {
             // The generated HTTP contract retains its queue default.
             let mode = &mut operation["inputSchema"]["definitions"]["ChatMessageInput"]["properties"]
@@ -134,6 +144,9 @@ impl ChatOperation {
             && !matches!(context, ResumeContext::Human(_));
         let reader = super::personal::listing_reader(&context);
         context.require_scope(self.scope)?;
+        if self.needs_run_scope() {
+            context.require_scope("run")?;
+        }
         let (bearer, origin) = match context {
             ResumeContext::Human(account) => (None, crate::native::policy::Origin::Human(account)),
             ResumeContext::Public(..) => (None, crate::native::policy::public_origin()),
