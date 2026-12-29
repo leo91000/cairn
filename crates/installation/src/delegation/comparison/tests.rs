@@ -1468,3 +1468,51 @@ async fn held_input_cannot_retry_a_launched_trial_without_a_saved_session() {
     .unwrap_err();
     assert_eq!(error.status, 409);
 }
+
+#[tokio::test]
+async fn a_blocker_preserves_partial_evidence_and_never_invents_results() {
+    let f = Fixture::new("local").await;
+    let started = launch(&f).await;
+    let [a, _] = candidates(&started);
+    f.s.chat_tick(&HashSet::new()).await.unwrap();
+    let run = f.s.store.run(&a).await.unwrap();
+    finish(&f.s, &a, RunStatus::Succeeded, "").await;
+    for reply in ["", "invalid report", &report().to_string()] {
+        f.s.store
+            .change_run(
+                &a,
+                RunChanges {
+                    summary: Some(reply.to_owned()),
+                    boundary: Some(json!({
+                        "outcome": {
+                            "messageId": run["chatExecution"]["messageId"],
+                            "status": "blocked",
+                            "reason": "Missing dependency",
+                            "evidence": [],
+                        },
+                    })),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let view = read(&f.s, &started["chatId"]).await;
+        let result = &view["candidates"][0];
+        assert_eq!(result["state"], "blocked");
+        assert_eq!(result["error"], "Missing dependency");
+        if reply.starts_with('{') {
+            assert_eq!(result["report"], report()["summary"]);
+            assert_eq!(result["tests"], json!(["skipped"]));
+            assert_eq!(result["files"], report()["files"]);
+            assert_eq!(result["changedTests"], true);
+            assert_eq!(result["added"], 1);
+        } else {
+            assert_eq!(
+                result["report"].as_str(),
+                (!reply.is_empty()).then_some(reply)
+            );
+            assert_eq!(result["tests"], json!([]));
+            assert!(result["changedTests"].is_null());
+        }
+    }
+}

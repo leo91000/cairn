@@ -615,10 +615,10 @@ fn result(
         "failed" | "interrupted" => "failed",
         _ if out.error.is_some() => "failed",
         _ if chat.paused && pending => "paused",
-        "succeeded" if run["outcome"]["status"] == "blocked" => "blocked",
-        "succeeded" if reply.is_empty() => "missing",
         "succeeded" => {
-            if let Some(report) = parse_report(reply, &record.input.tests) {
+            let report_state = if reply.is_empty() {
+                "missing"
+            } else if let Some(report) = parse_report(reply, &record.input.tests) {
                 out.tests = report.tests.into_iter().map(|test| test.status).collect();
                 out.files = report.files;
                 out.added = Some(report.added);
@@ -627,14 +627,20 @@ fn result(
                 out.report = Some(report.summary);
                 "complete"
             } else {
+                out.report = Some(super::truncated(reply));
                 "invalid"
+            };
+            if run["outcome"]["status"] == "blocked" {
+                out.error = run["outcome"]["reason"]
+                    .as_str()
+                    .map(|reason| reason.chars().take(2000).collect());
+                "blocked"
+            } else {
+                report_state
             }
         }
         _ => "stopped",
     };
-    if matches!(state, "invalid" | "blocked") && !reply.is_empty() {
-        out.report = Some(super::truncated(reply));
-    }
     out.state = state.into();
     out.can_retry = !parent.paused
         && record.chosen.is_none()
