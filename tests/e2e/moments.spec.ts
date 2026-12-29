@@ -393,6 +393,7 @@ test.describe('Model comparison', () => {
               results.candidates[1].error = 'Retry failed again'
               return route.abort()
             }
+
             if (input.requestId === retries[0])
               return route.fulfill({ json: results })
 

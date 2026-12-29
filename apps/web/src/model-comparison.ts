@@ -114,6 +114,7 @@ function comparisonReceipt(key: string) {
         memoryReceipts.delete(memoryReceipts.keys().next().value!)
       memoryReceipts.set(key, requestId)
     }
+
     return requestId
   }
 
