@@ -1415,3 +1415,56 @@ async fn authenticated_http_routes_resume_slow_preparations_and_reopen_the_pair(
     assert_eq!(stopped["stopped"], true);
     assert_eq!(f.s.chat_list().await.unwrap().len(), 3);
 }
+
+#[tokio::test]
+async fn held_input_cannot_retry_a_launched_trial_without_a_saved_session() {
+    let f = Fixture::new("local").await;
+    let started = launch(&f).await;
+    let [a, _] = candidates(&started);
+    f.s.chat_tick(&HashSet::new()).await.unwrap();
+    let chat = a.clone();
+    f.s.store
+        .transaction(move |db| {
+            let run = db.run(&chat)?.unwrap();
+            db.save_checkpoint_boundary(
+                &chat,
+                &json!({
+                    "launched": true,
+                    "launchedTurn": run["chatExecution"]["messageId"],
+                    "prepared": { "cwd": "/saved" },
+                }),
+            )?;
+            db.change_run(
+                &chat,
+                RunChanges {
+                    resume_available: Some(false),
+                    session_id: Some(None),
+                    ..RunChanges::finished(RunStatus::Failed, now())
+                },
+            )?;
+            let failed = db.run(&chat)?.unwrap();
+            chats::settle_turn(db, &chat, &failed)?;
+            assert!(db.has_pending_messages(&chat)?);
+            assert!(!chats::skips_replay(db, &chat, &failed)?);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let parent = &started["chatId"];
+    let result = read(&f.s, parent).await;
+    assert_eq!(result["candidates"][0]["state"], "failed");
+    assert_eq!(result["candidates"][0]["canRetry"], false);
+    let error = call(
+        &f.s,
+        "update_model_comparison",
+        json!({
+            "action": "retry",
+            "candidateId": a,
+            "chatId": parent,
+            "requestId": id(),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.status, 409);
+}

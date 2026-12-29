@@ -641,11 +641,18 @@ fn result(
         && state == "failed"
         && !chat.environment_expired
         && !stopped
-        && (pending
-            || match db.run_state(id)? {
-                Some(state) => crate::worker::control::has_saved_work_resume(db, &run, &state)?,
-                None => false,
-            });
+        // As in set_paused, a held original input can require a saved
+        // session even though it still appears in the queue.
+        && match db.run_state(id)? {
+            Some(state)
+                if state.status.is_resumable()
+                    && !chat.cancelled_by_deletion
+                    && !chats::skips_replay(db, id, &run)? =>
+            {
+                crate::worker::control::has_saved_work_resume(db, &run, &state)?
+            }
+            _ => pending,
+        };
     out.can_choose = record.chosen.is_none()
         && !pending
         && !chat.environment_expired
