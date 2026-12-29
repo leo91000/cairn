@@ -1,0 +1,484 @@
+<script setup lang="ts">
+import type { Capture } from '../dictation'
+import {
+  computed,
+  onBeforeUnmount,
+  shallowReactive,
+  watch,
+} from 'vue'
+import { analytics } from '../analytics'
+import { apiOnce, state } from '../api'
+import {
+  correctFrench,
+  encodeAudio,
+  insertSpeech,
+  listenLocally,
+  localFrench,
+  moveInsertion,
+} from '../dictation'
+import { recordForNode } from '../record-dictation'
+import { onDraftCleanup } from '../workspace-drafts'
+import Modal from './Modal.vue'
+import UiButton from './UiButton.vue'
+
+interface Destination { id: string, name: string }
+
+interface Session {
+  key: string
+  chatId?: string
+  draft: string
+  at: number
+  vocabulary: string
+  phase: 'choose' | 'starting' | 'listening' | 'processing' | 'confirm' | 'review' | 'failed'
+  modal: boolean
+  error: string
+  local?: boolean
+  nodes?: Destination[]
+  node?: Destination
+  original: string
+  text: string
+  controller: AbortController
+  permission?: PermissionStatus
+  timer?: number
+  stop?: () => void
+  audio?: Float32Array
+}
+
+const props = defineProps<{
+  target: string
+  projectKey: string
+  projectName?: string
+  chatId?: string
+  draft: string
+  disabled: boolean
+  covered: boolean
+  suggestions: string[]
+}>()
+const emit = defineEmits<{ insert: [draft: string, caret: number] }>()
+
+// Only the originating draft can show or insert its result. Switching conversations
+// stops the microphone; the review stays here until explicitly inserted or discarded.
+const sessions = shallowReactive(new Map<string, Session>())
+const current = computed(() => sessions.get(props.target))
+const remote = computed(() => !!props.chatId && state.installationRole === 'owner')
+const active = computed(() => !!current.value)
+const labels = {
+  choose: 'French dictation',
+  starting: 'Waiting for microphone…',
+  listening: 'Listening in French…',
+  processing: 'Transcribing…',
+  confirm: 'Recording ready',
+  review: 'Review French dictation',
+  failed: 'Dictation failed',
+}
+
+function clear(session: Session) {
+  window.clearTimeout(session.timer)
+  session.audio?.fill(0)
+  session.audio = undefined
+  session.controller.abort()
+  session.stop = undefined
+  session.permission = undefined
+}
+
+function discard(session: Session) {
+  clear(session)
+  if (sessions.get(session.key) === session)
+    sessions.delete(session.key)
+}
+
+function fail(session: Session, error: string) {
+  if (session.controller.signal.aborted)
+    return
+  clear(session)
+  session.error = error
+  session.phase = 'failed'
+  analytics.track('dictation_failed', { destination: session.node ? 'node' : 'local' })
+}
+
+function pause(session?: Session) {
+  if (!session)
+    return
+  session.modal = false
+  if (session.phase === 'choose' || session.phase === 'starting')
+    discard(session)
+  else if (session.phase === 'listening')
+    session.stop?.()
+}
+
+watch(current, (session, previous) => {
+  pause(previous)
+  if (session && props.disabled)
+    discard(session)
+})
+watch(() => props.covered, (covered) => {
+  if (covered)
+    pause(current.value)
+})
+watch(() => props.disabled, (disabled) => {
+  if (disabled && current.value)
+    discard(current.value)
+})
+watch(() => state.installationRole, (role) => {
+  for (const session of sessions.values()) {
+    if (session.node && role !== 'owner')
+      discard(session)
+  }
+})
+watch([current, () => props.draft], ([session, draft]) => {
+  if (session) {
+    session.at = moveInsertion(session.draft, draft, session.at)
+    session.draft = draft
+  }
+})
+
+function visibilityChanged() {
+  if (document.hidden)
+    pause(current.value)
+}
+
+document.addEventListener('visibilitychange', visibilityChanged)
+const unsubscribe = onDraftCleanup((matches) => {
+  for (const session of sessions.values()) {
+    if (matches(session.key))
+      discard(session)
+  }
+})
+onBeforeUnmount(() => {
+  document.removeEventListener('visibilitychange', visibilityChanged)
+  unsubscribe()
+  for (const session of sessions.values())
+    discard(session)
+})
+
+function open(at: number) {
+  if (props.disabled || props.covered)
+    return
+  if (current.value) {
+    current.value.modal = true
+    return
+  }
+
+  let vocabulary = ''
+  try {
+    vocabulary = localStorage.getItem(props.projectKey) ?? ''
+  }
+  catch {}
+
+  const session = shallowReactive<Session>({
+    key: props.target,
+    chatId: props.chatId,
+    draft: props.draft,
+    at,
+    vocabulary,
+    phase: 'choose',
+    modal: true,
+    error: '',
+    original: '',
+    text: '',
+    controller: new AbortController(),
+  })
+  sessions.set(session.key, session)
+  void localFrench().then(engine => session.local = !!engine).catch(() => session.local = false)
+  if (remote.value) {
+    void apiOnce<{ nodes: Destination[] }>(`/chats/${session.chatId}/dictation`, {
+      method: 'POST',
+      signal: session.controller.signal,
+      body: JSON.stringify({ chatId: session.chatId, action: 'status' }),
+    }).then(result => session.nodes = result.nodes).catch(() => session.nodes = [])
+  }
+}
+
+function saveVocabulary(session: Session) {
+  try {
+    correctFrench('', session.vocabulary)
+  }
+  catch (error) {
+    session.error = (error as Error).message
+    return false
+  }
+
+  try {
+    if (session.vocabulary.trim())
+      localStorage.setItem(props.projectKey, session.vocabulary)
+    else
+      localStorage.removeItem(props.projectKey)
+    session.error = ''
+  }
+  catch {
+    session.error = 'Browser storage unavailable. Changes apply to this recording only.'
+  }
+
+  return true
+}
+
+function review(session: Session, text: string) {
+  if (session.controller.signal.aborted)
+    return
+  if (session.permission?.state !== 'granted')
+    return fail(session, 'Microphone access was revoked. Dictation cancelled.')
+  if (!text.trim())
+    return fail(session, 'No speech detected. Try again.')
+  clear(session)
+  session.original = text.trim()
+  session.text = correctFrench(session.original, session.vocabulary)
+  session.phase = 'review'
+  analytics.track('dictation_completed', { destination: session.node ? 'node' : 'local' })
+}
+
+async function start(session: Session, node?: Destination) {
+  if (current.value !== session || session.phase !== 'choose' || props.disabled || props.covered || (node && !remote.value) || !saveVocabulary(session))
+    return
+  const { signal } = session.controller
+  session.node = node
+  session.phase = 'starting'
+  session.modal = false
+  session.timer = window.setTimeout(fail, 30000, session, 'Microphone timed out.')
+  analytics.track('dictation_started', { destination: node ? 'node' : 'local' })
+
+  try {
+    const permission = await navigator.permissions.query({ name: 'microphone' as PermissionName })
+    signal.throwIfAborted()
+    session.permission = permission
+    const revoked = () => {
+      if (permission.state !== 'granted')
+        fail(session, 'Microphone access was revoked. Dictation cancelled.')
+    }
+
+    permission.addEventListener('change', revoked, { signal })
+    if (permission.state === 'denied')
+      return revoked()
+    const capture: Capture = {
+      signal,
+      listening(stop) {
+        if (signal.aborted)
+          return
+        window.clearTimeout(session.timer)
+        session.phase = 'listening'
+        session.stop = () => {
+          if (session.phase !== 'listening')
+            return
+          session.phase = 'processing'
+          window.clearTimeout(session.timer)
+          session.timer = window.setTimeout(fail, 15000, session, 'Recording timed out.')
+          stop()
+        }
+
+        session.timer = window.setTimeout(session.stop, 30000)
+      },
+    }
+
+    if (!node)
+      return review(session, await listenLocally(capture))
+
+    const audio = await recordForNode(capture)
+    signal.throwIfAborted()
+    if (permission.state !== 'granted')
+      return revoked()
+    if (!audio.length)
+      return fail(session, 'Recording empty. Try again.')
+    window.clearTimeout(session.timer)
+    session.stop = undefined
+    session.audio = audio
+    session.phase = 'confirm'
+    session.timer = window.setTimeout(fail, 120000, session, 'Recording expired.')
+  }
+  catch {
+    fail(session, node ? 'Recording failed. Check microphone access and audio support.' : 'Local recognition failed. Check microphone access and the installed French language pack.')
+  }
+}
+
+async function transcribe(session: Session) {
+  if (current.value !== session || !remote.value || props.disabled || props.covered || !session.audio || !session.node || session.phase !== 'confirm')
+    return
+  if (session.permission?.state !== 'granted')
+    return fail(session, 'Microphone access was revoked. Dictation cancelled.')
+
+  window.clearTimeout(session.timer)
+  session.phase = 'processing'
+  session.modal = false
+  session.timer = window.setTimeout(fail, 120000, session, 'Node timed out.')
+  const audio = encodeAudio(session.audio)
+  session.audio.fill(0)
+  session.audio = undefined
+  try {
+    const result = await apiOnce<{ text: string }>(`/chats/${session.chatId}/dictation`, {
+      method: 'POST',
+      signal: session.controller.signal,
+      body: JSON.stringify({
+        chatId: session.chatId,
+        action: 'transcribe',
+        nodeId: session.node.id,
+        audio,
+        consent: true,
+      }),
+    })
+    review(session, result.text)
+  }
+  catch {
+    fail(session, 'Node transcription failed. Check node availability or choose another destination.')
+  }
+}
+
+function retry(session: Session) {
+  discard(session)
+  open(session.at)
+}
+
+function insert(session: Session) {
+  if (current.value !== session || props.disabled || props.covered || session.phase !== 'review' || !session.text.trim())
+    return
+  const next = insertSpeech(props.draft, session.at, session.text.trim())
+  if (next.draft.length > 50000) {
+    session.error = 'Shorten the transcript to keep this message under 50,000 characters.'
+    return
+  }
+
+  emit('insert', next.draft, next.caret)
+  discard(session)
+}
+
+defineExpose({ open, active })
+</script>
+
+<template>
+  <div v-if="current && !disabled && !covered" class="mb-2 flex flex-wrap items-center gap-2 rounded-xl bg-soft px-3 py-2 text-sm">
+    <span role="status" class="mr-auto">{{ labels[current.phase] }}</span>
+    <UiButton
+      v-if="current.phase === 'listening'"
+      size="small"
+      variant="primary"
+      @click="current.stop?.()"
+    >
+      Stop dictation
+    </UiButton>
+    <UiButton
+      v-else-if="!['starting', 'processing'].includes(current.phase)"
+      size="small"
+      variant="primary"
+      @click="current.modal = true"
+    >
+      {{ current.phase === 'confirm' ? 'Confirm destination' : 'Review' }}
+    </UiButton>
+    <UiButton size="small" @click="discard(current)">
+      Discard
+    </UiButton>
+    <Modal
+      v-if="current.modal"
+      title="French dictation"
+      sheet
+      @close="pause(current)"
+    >
+      <div class="grid gap-4 px-6 py-5 text-sm phone:px-4">
+        <p v-if="current.error" role="alert" class="text-danger">
+          {{ current.error }}
+        </p>
+        <template v-if="current.phase === 'choose'">
+          <p>Speak for up to 30 seconds. Review and edit the transcript before adding it to this draft.</p>
+          <div class="grid gap-2">
+            <UiButton variant="primary" :disabled="!current.local" @click="start(current)">
+              Dictate on this device
+            </UiButton>
+            <p class="text-xs text-muted">
+              {{ current.local === undefined ? 'Checking French language support…' : current.local ? 'Audio stays on this device.' : 'Local dictation requires a compatible browser and an installed fr-FR speech pack.' }}
+            </p>
+          </div>
+          <div v-if="remote" class="grid gap-2">
+            <p v-if="!current.nodes?.length" class="text-muted">
+              {{ current.nodes ? 'No transcription node available. Check the node and its French model.' : 'Checking transcription nodes…' }}
+            </p>
+            <p v-else>
+              Choose a node. You’ll confirm before audio leaves this device.
+            </p>
+            <UiButton v-for="node in current.nodes" :key="node.id" @click="start(current, node)">
+              Record for {{ node.name }}
+            </UiButton>
+          </div>
+          <p v-else-if="!chatId && state.installationRole === 'owner'" class="text-xs text-muted">
+            Open an existing conversation to choose a transcription node.
+          </p>
+        </template>
+        <div v-else-if="current.phase === 'confirm'" class="grid gap-3">
+          <p>Send this recording to {{ current.node?.name }} through your installation for French transcription? It expires on this device after two minutes.</p>
+          <UiButton variant="primary" @click="transcribe(current)">
+            Send audio to {{ current.node?.name }}
+          </UiButton>
+        </div>
+        <template v-else-if="current.phase === 'review'">
+          <details class="break-words">
+            <summary class="cursor-pointer">
+              Original transcript
+            </summary>
+            <p class="whitespace-pre-wrap">
+              {{ current.original }}
+            </p>
+          </details>
+          <label class="grid gap-2">
+            Reviewed transcript
+            <textarea
+              v-model="current.text"
+              lang="fr"
+              spellcheck="false"
+              rows="4"
+              class="w-full rounded-xl border border-line p-3"
+            />
+          </label>
+          <UiButton @click="current.text = current.original">
+            Restore original
+          </UiButton>
+        </template>
+        <details v-if="current.phase === 'choose' || current.phase === 'review'">
+          <summary class="cursor-pointer">
+            Vocabulary · {{ projectName || 'All projects' }}
+          </summary>
+          <label class="mt-3 grid gap-2 text-xs text-muted">
+            One alias=term per line, stored in this browser for this project. The first matching alias wins.
+            <textarea
+              v-model="current.vocabulary"
+              rows="4"
+              spellcheck="false"
+              placeholder="carne=Cairn&#10;a c p=ACP"
+              maxlength="10500"
+              aria-label="Project vocabulary"
+              class="w-full rounded-xl border border-line p-3 text-ink"
+            />
+          </label>
+          <details v-if="suggestions.length" class="my-2">
+            <summary class="cursor-pointer">
+              Suggest project terms
+            </summary>
+            <div class="flex flex-wrap gap-2 pt-2">
+              <UiButton
+                v-for="term in suggestions"
+                :key="term"
+                size="small"
+                @click="current.vocabulary += `${(current.vocabulary ? '\n' : '') + term.toLocaleLowerCase('fr')}=${term}`"
+              >
+                {{ term }}
+              </UiButton>
+            </div>
+          </details>
+          <UiButton v-if="current.phase === 'review'" size="small" @click="saveVocabulary(current) && (current.text = correctFrench(current.original, current.vocabulary))">
+            Reapply to original
+          </UiButton>
+        </details>
+        <div v-if="current.phase !== 'choose'" class="flex flex-wrap justify-end gap-2">
+          <UiButton @click="discard(current)">
+            Discard
+          </UiButton>
+          <UiButton v-if="current.phase === 'failed'" @click="retry(current)">
+            Choose destination
+          </UiButton>
+          <UiButton
+            v-if="current.phase === 'review'"
+            variant="primary"
+            :disabled="!current.text.trim()"
+            @click="insert(current)"
+          >
+            Insert into draft
+          </UiButton>
+        </div>
+      </div>
+    </Modal>
+  </div>
+</template>

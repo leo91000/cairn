@@ -21,6 +21,7 @@ import {
   migrateWorkspaceDraft,
   onDraftCleanup,
   prepareWorkspaceDraftSend,
+  projectVocabularyKey,
   readDraftTarget,
   readWorkspaceDraft,
   reconcileConversationDraft,
@@ -1427,4 +1428,18 @@ it('moves where a draft was going only with the draft itself', () => {
   migrateWorkspaceDraft(provisional, authorized, scope)
   expect(readWorkspaceDraft(authorized).text).toBe('A later message')
   expect(readDraftTarget(authorized)).toEqual({ agentId: 'main', projectId: '' })
+})
+
+it('isolates project vocabulary and forgets it on sign-out, independently of conversation deletion', () => {
+  const local = projectVocabularyKey(scope, 'one')
+  const other = projectVocabularyKey({ ...scope, accountId: 'owner' }, 'one')
+  expect(local).not.toBe(projectVocabularyKey(scope, 'two'))
+  expect(local).not.toBe(projectVocabularyKey({ ...scope, installationId: 'other' }, 'one'))
+  localStorage.setItem(local, 'carne=Cairn')
+  localStorage.setItem(other, 'a c p=ACP')
+  forgetConversationDrafts(scope.installationId, 'chat-id')
+  expect(localStorage.getItem(local)).toBe('carne=Cairn')
+  forgetAccountDrafts(scope.accountId)
+  expect(localStorage.getItem(local)).toBeNull()
+  expect(localStorage.getItem(other)).toBe('a c p=ACP')
 })

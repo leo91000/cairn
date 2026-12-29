@@ -99,6 +99,7 @@ import ChatQuestions from '../components/ChatQuestions.vue'
 import ChatSideQuestions from '../components/ChatSideQuestions.vue'
 import ChatSwitcher from '../components/ChatSwitcher.vue'
 import ComposerAttachments from '../components/ComposerAttachments.vue'
+import ComposerDictation from '../components/ComposerDictation.vue'
 import ComposerTarget from '../components/ComposerTarget.vue'
 import ConnectionSheet from '../components/ConnectionSheet.vue'
 import ConversationDeletion from '../components/ConversationDeletion.vue'
@@ -215,6 +216,7 @@ import {
   migrateWorkspaceDraft,
   onDraftCleanup,
   prepareWorkspaceDraftSend,
+  projectVocabularyKey,
   readWorkspaceDraft,
   reconcileConversationDraft,
   saveDraftTarget,
@@ -920,7 +922,8 @@ const targetReady = computed(() => {
     return !!agentId.value
   return draftAccess.value !== null && canUseAgent(draftAccess.value, agentId.value)
 })
-const canSend = computed(() => targetReady.value && !readOnly.value && !noAgent.value && !planBlocked.value
+const dictation = ref<InstanceType<typeof ComposerDictation>>()
+const canSend = computed(() => !dictation.value?.active && targetReady.value && !readOnly.value && !noAgent.value && !planBlocked.value
   && !inactive.value && !live.error.value && (!!draft.value.trim() || attachments.value.length > 0) && !attachmentsBlocked.value)
 // A plan request cannot join a turn that can already change files.
 const steerBlocked = computed(() => planning.value && !detail.value?.execution?.chatExecution?.plan)
@@ -949,7 +952,7 @@ const writing = ref(false)
 // A question open in the composer's place hides it, with its draft untouched.
 const questionPlaced = ref(false)
 let readingRevision = 0
-const canFoldComposer = computed(() => !!detail.value && timeline.value.length > 0
+const canFoldComposer = computed(() => !dictation.value?.active && !!detail.value && timeline.value.length > 0
   && !readOnly.value && !noAgent.value && !editing.value && !held.value && !pending.value.length
   && !responding.value && !quota.value && !detail.value.wakeup && !canStopRun(detail.value.execution) && !planning.value
   && !attachments.value.length && !dragging.value && !submitting.value && !detail.value.codingAgentSwitch)
@@ -1037,6 +1040,27 @@ const projects = computed(() => [{
   label: 'All authorized projects',
 }, ...state.projects.filter(project => selectedAgent.value?.access.projects === null || selectedAgent.value?.access.projects.includes(project.id)).map(project => ({ value: project.id, label: project.name }))])
 const draftScope = captureWorkspaceDraftScope(state.accountId, state.installationId, state.installationSlug)
+const dictationTarget = computed(() => targetReady.value ? workspaceDraftKey(draftScope, detail.value?.id, agentId.value, projectId.value) : '')
+const vocabularyKey = computed(() => projectVocabularyKey(draftScope, (detail.value ? detail.value.projectId : projectId.value) ?? ''))
+const suggestedTerms = computed(() => [...new Set([headerProject.value, ...skillNames.value])]
+  .filter((term): term is string => !!term && term.length <= 80 && !/[=\r\n]/.test(term))
+  .slice(0, 12))
+
+function dictate() {
+  const field = composerForm.value?.querySelector('textarea')
+  dictation.value?.open(field?.selectionEnd ?? draft.value.length)
+}
+
+function insertTranscript(text: string, caret: number) {
+  draft.value = text
+  beginWriting()
+  void nextTick(() => {
+    const field = composerForm.value?.querySelector('textarea')
+    field?.focus()
+    field?.setSelectionRange(caret, caret)
+  })
+}
+
 const createdChat = shallowRef<Chat>()
 let draftKey = ''
 let restoringDraft = false
@@ -2912,6 +2936,18 @@ function key(event: KeyboardEvent) {
               @update="updateGoal"
             />
             <PlanBar v-if="currentPlan" :key="streamPath" :plan="currentPlan" />
+            <ComposerDictation
+              ref="dictation"
+              :target="dictationTarget"
+              :chat-id="detail?.id"
+              :project-key="vocabularyKey"
+              :project-name="headerProject || undefined"
+              :suggestions="suggestedTerms"
+              :draft="draft"
+              :disabled="readOnly || noAgent || !!editing || state.signingOut"
+              :covered="questionPlaced || !targetReady || (home && phone)"
+              @insert="insertTranscript"
+            />
             <form
               v-show="!questionPlaced"
               ref="composerForm"
@@ -2998,7 +3034,12 @@ function key(event: KeyboardEvent) {
                   <div class="flex min-w-0 flex-1 items-center gap-1" :class="{ 'flex-wrap gap-y-2': centred }">
                     <AttachMenu
                       :trigger-class="iconButton"
-                      :disabled="busy || readOnly || noAgent || attachments.length >= MAX_ATTACHMENTS"
+                      :disabled="busy || readOnly || noAgent"
+                      :full="attachments.length >= MAX_ATTACHMENTS"
+                      :dictation="targetReady && !editing && !dictation?.active"
+                      :live="!!detail && state.installationRole === 'owner'"
+                      @dictate="dictate"
+                      @live="showLive = true"
                       @files="addFiles"
                     />
                     <ComposerTarget

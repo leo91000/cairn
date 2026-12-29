@@ -64,6 +64,7 @@ const cleanupListeners = new Set<(matches: (key: string) => boolean) => void>()
 const pendingDrafts = new Map<string, WorkspaceDraft>()
 const recoveryBackups = new Map<string, Map<string, RecoveryBackup>>()
 const draftPrefix = 'cairn-chat-draft:'
+const vocabularyPrefix = 'cairn-project-vocabulary:'
 const metaPrefix = 'cairn-chat-draft-meta:'
 const targetPrefix = 'cairn-chat-draft-target:'
 const snapshotPrefix = 'cairn-account-drafts:'
@@ -154,6 +155,10 @@ export function rememberDraftAccount(accountId: string) {
 
 export function workspaceDraftPrefix(scope: DraftScope) {
   return draftPrefix + workspaceDraftStorageScope(scope)
+}
+
+export function projectVocabularyKey(scope: DraftScope, projectId: string) {
+  return vocabularyPrefix + workspaceDraftStorageScope(scope) + encodeURIComponent(projectId)
 }
 
 export function workspaceDraftKey(scope: DraftScope, chatId: string | undefined, agentId: string, projectId: string) {
@@ -1471,6 +1476,8 @@ function clearDrafts(matches: (key: string) => boolean, matchesScope?: (scope: s
 
   try {
     for (const key of storageKeys(localStorage)) {
+      if (key.startsWith(vocabularyPrefix) && matchesScope?.(key.slice(vocabularyPrefix.length)))
+        localStorage.removeItem(key)
       if (!isDraftBatchKey(key) && !key.startsWith(transferPrefix))
         continue
       if (matchesScope) {

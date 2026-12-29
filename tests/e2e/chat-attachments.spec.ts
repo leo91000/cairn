@@ -168,7 +168,7 @@ test('uploads images and files, previews them and preserves attachments while ed
   // The ＋ button offers photos, the camera and any file.
   await page.getByRole('button', { name: 'Add images or files', exact: true }).click()
   const attachMenu = page.getByRole('menu', { name: 'Attach' })
-  await expect(attachMenu.getByRole('menuitem')).toHaveText(['Photos', 'Camera', 'Files'])
+  await expect(attachMenu.getByRole('menuitem')).toHaveText(['Photos', 'Camera', 'Files', 'French dictation'])
   await page.keyboard.press('Escape')
   await expect(attachMenu).toBeHidden()
   await expect(page.getByRole('button', { name: 'Add images or files', exact: true })).toBeFocused()
