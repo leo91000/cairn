@@ -71,13 +71,19 @@ internal fun sensitiveRanges(
 /** Importing, saving and forwarding drafts never transfers the transient review values. */
 internal fun safeDraftText(text: String): String = sensitiveText.replace(text, "⟦masqué 0⟧")
 
-/** These fields have no false positive override. */
-internal fun protectedComment(value: String, insertion: IntRange? = null): String {
+/** These fields have no false positive override. Report edits in order from right to left. */
+internal fun protectedComment(
+    value: String,
+    insertion: IntRange? = null,
+    replaced: (IntRange, Int) -> Unit = { _, _ -> },
+): String {
     val replacement = "[secret retiré]"
-    if (insertion == null) return sensitiveText.replace(value, replacement)
-    val ranges = sensitiveRanges(value, listOf(insertion))
+    val ranges = sensitiveRanges(value, listOfNotNull(insertion))
     if (ranges.isEmpty()) return value
     val sanitized = StringBuilder(value)
-    ranges.asReversed().forEach { sanitized.replace(it.first, it.last + 1, replacement) }
+    ranges.asReversed().forEach {
+        sanitized.replace(it.first, it.last + 1, replacement)
+        replaced(it, replacement.length)
+    }
     return sanitized.toString()
 }

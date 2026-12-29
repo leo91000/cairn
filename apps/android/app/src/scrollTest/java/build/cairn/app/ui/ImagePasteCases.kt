@@ -59,6 +59,29 @@ abstract class ImagePasteCases {
 
     @OptIn(ExperimentalTestApi::class)
     @Test
+    fun consecutivePastesStayBeforeTheSuffixEvenWhenTheFirstConsumesAClosingQuote() {
+        var draft by mutableStateOf("password=\"\" then follow-up")
+        compose.setContent {
+            CairnTheme { ProtectedField("Message", draft, { draft = it }) }
+        }
+        val field = compose.onNode(hasSetTextAction())
+        field.performClick()
+        field.performTextInputSelection(androidx.compose.ui.text.TextRange("password=\"".length))
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        for (value in listOf("ghp_0123456789abcdefghij", "sk-0123456789abcdefghij")) {
+            compose.runOnIdle {
+                app.getSystemService(ClipboardManager::class.java)
+                    .setPrimaryClip(ClipData.newPlainText("fixture", value))
+            }
+            field.performSemanticsAction(SemanticsActions.PasteText)
+        }
+        compose.runOnIdle {
+            assertEquals("[secret retiré][secret retiré] then follow-up", draft)
+        }
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
     fun secondaryPasteUsesTheSelectionEvenWhenANeighborRepeatsTheFirstLetter() {
         var draft by mutableStateOf("lefts")
         compose.setContent {

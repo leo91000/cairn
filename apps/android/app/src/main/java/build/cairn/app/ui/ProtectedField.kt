@@ -34,8 +34,18 @@ internal fun protectedEditor(
                     )
                         start until end
                     else null
-                val safe = protectedComment(value, inserted)
-                current = if (safe == value) next else TextFieldValue(safe, TextRange(safe.length))
+                var selection = next.selection
+                val safe =
+                    protectedComment(value, inserted) { range, length ->
+                        fun adjust(offset: Int) =
+                            when {
+                                offset <= range.first -> offset
+                                offset <= range.last + 1 -> range.first + length
+                                else -> offset - (range.last + 1 - range.first) + length
+                            }
+                        selection = TextRange(adjust(selection.start), adjust(selection.end))
+                    }
+                current = if (safe == value) next else TextFieldValue(safe, selection)
                 update(safe)
             }
         }
