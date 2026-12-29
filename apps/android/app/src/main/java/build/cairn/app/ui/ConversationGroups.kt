@@ -1,12 +1,15 @@
 package build.cairn.app.ui
 
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
@@ -104,12 +107,31 @@ internal fun GroupManager(
     var deleting by remember { mutableStateOf(false) }
     var name by remember { mutableStateOf("") }
     var query by remember { mutableStateOf("") }
-    AlertDialog(
+    Dialog(
         onDismissRequest = close,
-        title = { Text("Mes groupes") },
-        text = {
-            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
-                Text("Regroupez vos conversations par objectif, même si leurs projets diffèrent.")
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(Modifier.fillMaxSize()) {
+            Column(
+                Modifier.fillMaxSize()
+                    .safeDrawingPadding()
+                    .imePadding()
+                    .padding(horizontal = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    TextButton(onClick = close) { Text("Fermer") }
+                    TextButton(
+                        onClick = {
+                            selected = null
+                            name = ""
+                            editing = true
+                        }
+                    ) {
+                        Text("Créer un groupe")
+                    }
+                }
+                Text("Mes groupes", style = MaterialTheme.typography.titleLarge)
                 if (groups.error)
                     TextButton(onClick = { groups.submit() }) {
                         Text("Groupes indisponibles · Réessayer")
@@ -118,50 +140,44 @@ internal fun GroupManager(
                     SearchField("Filtrer mes groupes", query, Modifier.testTag("group-filter")) {
                         query = it
                     }
-                groups.list
-                    .filter { it.name.contains(query, ignoreCase = true) }
-                    .forEach { group ->
-                        key(group.id) {
-                            TextButton(onClick = { choose(group.id) }) {
-                                Text("${group.name} (${group.chatIds.count { it in members }})")
-                            }
-                            Row {
-                                TextButton(
-                                    onClick = {
-                                        selected = group
-                                        name = group.name
-                                        editing = true
-                                    }
-                                ) {
-                                    Text("Renommer")
-                                }
-                                TextButton(
-                                    onClick = {
-                                        selected = group
-                                        deleting = true
-                                    }
-                                ) {
-                                    Text("Supprimer")
-                                }
-                            }
-                            HorizontalDivider()
-                        }
+                LazyColumn(Modifier.fillMaxWidth().weight(1f)) {
+                    item {
+                        Text(
+                            "Regroupez vos conversations par objectif, même si leurs projets diffèrent."
+                        )
                     }
-            }
-        },
-        confirmButton = {
-            TextButton(
-                onClick = {
-                    selected = null
-                    name = ""
-                    editing = true
+                    items(
+                        groups.list.filter { it.name.contains(query, ignoreCase = true) },
+                        key = { it.id },
+                    ) { group ->
+                        TextButton(onClick = { choose(group.id) }) {
+                            Text("${group.name} (${group.chatIds.count { it in members }})")
+                        }
+                        Row {
+                            TextButton(
+                                onClick = {
+                                    selected = group
+                                    name = group.name
+                                    editing = true
+                                }
+                            ) {
+                                Text("Renommer")
+                            }
+                            TextButton(
+                                onClick = {
+                                    selected = group
+                                    deleting = true
+                                }
+                            ) {
+                                Text("Supprimer")
+                            }
+                        }
+                        HorizontalDivider()
+                    }
                 }
-            ) {
-                Text("Créer un groupe")
             }
-        },
-        dismissButton = { TextButton(onClick = close) { Text("Fermer") } },
-    )
+        }
+    }
     if (editing || deleting) {
         fun cancel() {
             editing = false

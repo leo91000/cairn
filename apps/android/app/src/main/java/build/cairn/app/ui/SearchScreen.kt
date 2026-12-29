@@ -25,6 +25,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -222,6 +223,11 @@ private fun SearchContent(
         remember(chats, filters, groups.list) { filters.conversations(chats, groups.list) }
     val byId = remember(filtered) { filtered.associateBy { it.id } }
     var manage by remember { mutableStateOf(false) }
+    val focusManager = LocalFocusManager.current
+    fun manageGroups() {
+        focusManager.clearFocus()
+        manage = true
+    }
     if (manage)
         GroupManager(groups, chats.map { it.id }.toSet(), close = { manage = false }) {
             filters = filters.copy(group = it)
@@ -340,7 +346,7 @@ private fun SearchContent(
             }
         }
         if (query.isBlank()) {
-            ConversationControls(chats, filters, groups.list, false, { manage = true }) {
+            ConversationControls(chats, filters, groups.list, false, ::manageGroups) {
                 filters = it
             }
             ConversationQueue(
@@ -384,7 +390,7 @@ private fun SearchContent(
         ) {
             if (showConversations)
                 item {
-                    ConversationControls(chats, filters, groups.list, true, { manage = true }) {
+                    ConversationControls(chats, filters, groups.list, true, ::manageGroups) {
                         filters = it
                     }
                 }
