@@ -28,6 +28,10 @@ struct Reminder {
     member: bool,
     events: Vec<String>,
     alerts: Vec<String>,
+    // If an agent read ahead of the reminder poll, a new subscription
+    // starts from the event state displayed to this reader.
+    starting: BTreeMap<String, String>,
+    unconfirmed: BTreeSet<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -304,6 +308,7 @@ pub(crate) fn infer(db: &Db<'_>, run: &Value, member: &WaitCondition) -> Result<
 
 pub(crate) fn clear(db: &Db<'_>, chat: &str) -> Result<()> {
     db.delete(&binding_key(chat))?;
+    db.delete(&staged_key(chat))?;
     for (key, link) in db.keys_as::<Link>(&format!("{LINKS}{chat}:"))? {
         link.unschedule(db, &key)?;
         db.delete(&key)?;
@@ -395,6 +400,35 @@ fn initial_events(item: &GithubLink) -> Vec<&'static str> {
         }
     }
     current
+}
+
+fn event_marker(baseline: &Value, event: &str) -> String {
+    let fields: &[&str] = match event {
+        "comments" => &["comments", "reviewComments"],
+        "reviews" => &["headSha", "review", "opinions"],
+        "failures" => &["headSha", "failures"],
+        "success" => &["headSha", "checks"],
+        "approval_required" => &["headSha", "review", "failures"],
+        "conflicts" => &["headSha", "mergeable"],
+        "queue" => &["queued", "exit"],
+        _ => &["status", "reopened"],
+    };
+    let values = fields
+        .iter()
+        .map(|field| &baseline[*field])
+        .collect::<Vec<_>>();
+    crate::auth::hex_digest(&json!(values).to_string())
+}
+
+fn unconfirmed(item: &GithubLink, event: &str) -> bool {
+    match event {
+        "failures" | "approval_required" => item.checks.as_deref() == Some("unknown"),
+        "conflicts" => {
+            item.mergeable.as_deref() == Some("unknown")
+                && !item.blocking.iter().any(|b| b == "behind")
+        }
+        _ => false,
+    }
 }
 
 fn schedule(
@@ -643,6 +677,12 @@ pub(crate) fn observe_wait(
     link.save(db, &key, next)
 }
 
+/// One replacement per conversation, valid only for the matching wait id.
+/// Never rewrite history or emit a second continuation event.
+pub(super) fn staged_key(chat: &str) -> String {
+    format!("github-staged:{chat}")
+}
+
 fn binding_key(chat: &str) -> String {
     format!("github-wait-source:{chat}")
 }
@@ -815,12 +855,23 @@ pub(crate) fn update(
                         let person = link.reminders.entry(account()?.to_owned()).or_default();
                         let initial = initial_events(&link.item);
                         person.alerts.retain(|name| events.contains(name));
+                        person.starting.retain(|name, _| events.contains(name));
+                        person.unconfirmed.retain(|name| events.contains(name));
                         for name in &events {
-                            if !person.events.contains(name)
-                                && initial.contains(&name.as_str())
-                                && !person.alerts.contains(name)
-                            {
-                                person.alerts.push(name.clone());
+                            if person.events.contains(name) {
+                                continue;
+                            }
+                            if link.personal_baseline.is_some() {
+                                person
+                                    .starting
+                                    .insert(name.clone(), event_marker(&link.baseline, name));
+                            }
+                            if initial.contains(&name.as_str()) {
+                                if !person.alerts.contains(name) {
+                                    person.alerts.push(name.clone());
+                                }
+                            } else if unconfirmed(&link.item, name) {
+                                person.unconfirmed.insert(name.clone());
                             }
                         }
                         person.member = member.is_some();
@@ -940,14 +991,26 @@ fn publish(link: &mut Link, snapshot: Snapshot, source: ObservationSource) {
     link.source = Some(source);
     prune_alerts(link, new_head);
     let item = &link.item;
+    let initial = initial_events(item);
     for person in link.reminders.values_mut() {
-        for event in &snapshot.triggered {
-            if person.events.contains(event) && !person.alerts.contains(event) {
+        for event in &person.events {
+            let activate = person.unconfirmed.contains(event) && initial.contains(&event.as_str());
+            if activate || !unconfirmed(item, event) {
+                person.unconfirmed.remove(event);
+            }
+            let changed = snapshot.triggered.contains(event)
+                && person
+                    .starting
+                    .get(event)
+                    .is_none_or(|start| *start != event_marker(&link.baseline, event));
+            if (activate || changed) && !person.alerts.contains(event) {
                 person.alerts.push(event.clone());
             }
         }
+        person.starting.clear();
         if item.kind == "pull" && item.status != "open" {
             person.events.clear();
+            person.unconfirmed.clear();
         }
     }
 }
@@ -978,13 +1041,31 @@ fn supersede_on_refresh(
     let Some(head) = current.map_or(link.item.head_sha.as_ref(), |v| v.head_sha.as_ref()) else {
         return Ok(());
     };
-    let mut owner = waits::Owner::for_run(db, run)?;
-    if !owner.github_authorized(db, run)? {
+    // The run can have advanced while this HTTP request was in flight.
+    let Some(latest) = db.run(text(run, "chatId"))? else {
         return Ok(());
+    };
+    let run = &latest;
+    if link.authorize(db, run).is_err() {
+        return Ok(());
+    }
+    let mut owner = waits::Owner::for_run(db, run)?;
+    let staged = owner.wakeup.is_none();
+    if staged {
+        if !cairn_contracts::RunStatus::of(run).is_some_and(cairn_contracts::RunStatus::is_active) {
+            return Ok(());
+        }
+        let Some(input) = super::continuation::wait_input(db, run)? else {
+            return Ok(());
+        };
+        owner.wakeup = Some(serde_json::from_value(input)?);
     }
     let Some(wakeup) = &mut owner.wakeup else {
         return Ok(());
     };
+    if !authorized_input(db, run, wakeup)? {
+        return Ok(());
+    }
     let Some(condition) = &wakeup.condition else {
         return Ok(());
     };
@@ -1090,7 +1171,7 @@ fn supersede_on_refresh(
             observation: Some(observation.clone()),
             ..Default::default()
         };
-        if wakeup.members.is_none() {
+        if wakeup.members.is_none() && !staged {
             waits::record_ready_event(
                 db,
                 &link.item.chat_id,
@@ -1108,6 +1189,10 @@ fn supersede_on_refresh(
             results[index].result = Some(Box::new(observation));
         }
         changed = true;
+    }
+    if changed && staged {
+        // Both prompt construction and admission compare this revised input.
+        return db.set_as(&staged_key(&link.item.chat_id), wakeup, None);
     }
     if changed {
         waits::record_members(db, &mut owner, run)?;
@@ -1290,6 +1375,45 @@ pub(crate) async fn maintain(s: Arc<Service>) {
 mod tests {
     use super::*;
     use crate::run_fixture::DbRunFixture;
+
+    #[tokio::test]
+    async fn a_revised_staged_input_invalidates_the_prepared_plan_at_admission() {
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(root.path()).unwrap();
+        store
+            .transaction(|db| {
+                let wake = "github-follow:waiting";
+                let run = db.add_run_fixture(&json!({
+                    "id": "run",
+                    "status": "queued",
+                    "snapshot": { "agent": { "id": "agent" } },
+                    "chatExecution": { "messageId": wake, "text": "Resume the wait" },
+                    "waitInputId": wake,
+                }))?;
+                let mut input = json!({
+                    "id": wake, "messageId": "previous", "reason": "Wait", "seconds": 1,
+                    "createdAt": 1, "wakeAt": 1001, "observation":{"state":"completed"},
+                });
+                db.event(
+                    "run",
+                    &cairn_contracts::EventKind::ChatWakeup,
+                    "",
+                    Some(&input),
+                )?;
+                let prepared =
+                    crate::chats::continuation::append_wait_input(db, &mut run.clone())?.unwrap();
+                prepared.authorize(db, &run)?;
+                input["observation"]["state"] = "superseded".into();
+                db.set(&staged_key("run"), &input, None)?;
+                assert_eq!(prepared.authorize(db, &run).unwrap_err().status, 409);
+                let mut latest = run.clone();
+                crate::chats::continuation::append_wait_input(db, &mut latest)?;
+                assert!(text(&latest["chatExecution"], "text").contains("superseded"));
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
 
     #[tokio::test]
     async fn revoked_link_cannot_dispatch_from_an_already_journaled_wakeup() {

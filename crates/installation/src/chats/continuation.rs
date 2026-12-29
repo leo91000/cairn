@@ -788,12 +788,18 @@ fn resume_prompt(reason: &str) -> String {
     )
 }
 
-fn wait_input(db: &Db<'_>, run: &Value) -> Result<Option<Value>> {
+pub(super) fn wait_input(db: &Db<'_>, run: &Value) -> Result<Option<Value>> {
     let Some(wakeup_id) = run["waitInputId"].as_str() else {
         return Ok(None);
     };
     if run["chatExecution"]["messageId"] != wakeup_id {
         return Ok(None);
+    }
+    if let Some(revised) = db.kv(&super::github::staged_key(crate::validation::text(
+        run, "chatId",
+    )))? && revised["id"] == wakeup_id
+    {
+        return Ok(Some(revised));
     }
     let payload: String =
         db.0.prepare_cached(

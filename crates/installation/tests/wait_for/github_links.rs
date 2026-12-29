@@ -868,3 +868,141 @@ async fn deferred_member_reads_and_deadlines_reconcile_even_without_a_revocation
         assert_eq!(f.calls().len(), count);
     }
 }
+
+#[tokio::test]
+async fn queued_prompts_use_the_new_head_without_emitting_a_second_wakeup() {
+    let f = Fixture::new().await;
+    f.finish().await;
+    conflict(&f).await;
+    change(&f, "alice", wait(&f).await).await;
+    conditions::poll_once(&f.s).await.unwrap();
+    let queued = f.tick().await;
+    assert!(queued["wakeup"].is_null());
+    let other = "2".repeat(40);
+    let mut node = pr_checks::follow_pr();
+    node["headRefOid"] = other.clone().into();
+    f.github.state(&json!({"pr":node}));
+    change(&f, "alice", item(&f, "refresh")).await;
+    poll_once(&f.s).await.unwrap();
+    let input =
+        f.s.store
+            .kv(&format!("github-staged:{}", f.chat))
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(
+        input["id"],
+        f.s.store.run(&f.chat).await.unwrap()["waitInputId"]
+    );
+    assert_eq!(input["observation"]["state"], "superseded");
+    assert_eq!(
+        input["observation"]["pluginResult"]["currentHeadSha"],
+        other
+    );
+    assert!(!f.resumed_observation().await.contains("superseded"));
+}
+
+#[tokio::test]
+async fn an_initial_workspace_read_cannot_overwrite_a_newer_refresh() {
+    let f = Fixture::new().await;
+    conflict(&f).await;
+    let started = f.root.path().join("initial-started");
+    let released = f.root.path().join("initial-released");
+    f.github.state(&json!({
+        "pr":pr_checks::follow_pr(),
+        "gate":{"started":started,"released":released,"path":"graphql"},
+    }));
+    let service = f.s.clone();
+    let token = f.token.clone();
+    let input = json!({
+        "conditions":[{"type":"github_follow","projectId":f.project,"kind":"pull","number":7}],
+        "timeoutSeconds":420,
+        "reason":"Read the current PR",
+    });
+    let observer = tokio::spawn(async move { wait_for::schedule(&service, &token, &input).await });
+    common::eventually(
+        Duration::from_secs(10),
+        Duration::from_millis(10),
+        || async { started.exists().then_some(()) },
+    )
+    .await;
+    let other = "2".repeat(40);
+    let mut node = pr_checks::follow_pr();
+    node["headRefOid"] = other.clone().into();
+    node["commits"]["nodes"][0]["commit"]["oid"] = other.clone().into();
+    f.github.state(&json!({"pr":node}));
+    change(&f, "alice", item(&f, "refresh")).await;
+    poll_once(&f.s).await.unwrap();
+    std::fs::write(&released, b"").unwrap();
+    assert_eq!(observer.await.unwrap().unwrap_err().status, 409);
+    let view = list(&f.s, "alice", &format!("chatId={}", f.chat)).await;
+    assert_eq!(view["links"][0]["headSha"], other);
+}
+
+#[tokio::test]
+async fn subscriptions_begin_at_each_persons_last_observed_event() {
+    let f = Fixture::new().await;
+    conflict(&f).await;
+    let mut remind = item(&f, "remind");
+    remind["events"] = json!(["comments"]);
+    change(&f, "alice", remind.clone()).await;
+    let mut node = pr_checks::follow_pr();
+    node["comments"]["nodes"] = json!([{
+        "id":"a","createdAt":"2026-03-01T00:00:00Z","author":{"__typename":"User"},
+    }]);
+    f.github.state(&json!({"pr":node}));
+    f.schedule(json!({
+        "type":"github_follow","projectId":f.project,"kind":"pull","number":7
+    }))
+    .await;
+    change(&f, "bob", remind).await;
+    poll_once(&f.s).await.unwrap();
+    assert_eq!(
+        list(&f.s, "alice", "alertsOnly=true").await["links"][0]["alerts"],
+        json!(["comments"])
+    );
+    assert_eq!(
+        list(&f.s, "bob", "alertsOnly=true").await["links"],
+        json!([])
+    );
+    node["comments"]["nodes"][0]["id"] = "b".into();
+    f.github.state(&json!({"pr":node}));
+    change(&f, "bob", item(&f, "refresh")).await;
+    poll_once(&f.s).await.unwrap();
+    assert_eq!(
+        list(&f.s, "bob", "alertsOnly=true").await["links"][0]["alerts"],
+        json!(["comments"])
+    );
+}
+
+#[tokio::test]
+async fn each_person_waits_for_confirmed_blockers_when_enabling_reminders() {
+    let f = Fixture::new().await;
+    conflict(&f).await;
+    let mut remind = item(&f, "remind");
+    remind["events"] = json!(["conflicts"]);
+    change(&f, "alice", remind.clone()).await;
+    change(&f, "alice", item(&f, "ack")).await;
+    let mut node = pr_checks::follow_pr();
+    node["mergeable"] = "UNKNOWN".into();
+    f.github.state(&json!({"pr":node}));
+    poll_once(&f.s).await.unwrap();
+    change(&f, "bob", remind).await;
+    poll_once(&f.s).await.unwrap();
+    assert_eq!(
+        list(&f.s, "bob", "alertsOnly=true").await["links"],
+        json!([])
+    );
+    node["mergeable"] = "CONFLICTING".into();
+    f.github.state(&json!({"pr":node}));
+    change(&f, "alice", item(&f, "refresh")).await;
+    poll_once(&f.s).await.unwrap();
+    assert_eq!(
+        list(&f.s, "bob", "alertsOnly=true").await["links"][0]["alerts"],
+        json!(["conflicts"])
+    );
+    assert_eq!(
+        list(&f.s, "alice", "alertsOnly=true").await["links"],
+        json!([])
+    );
+}

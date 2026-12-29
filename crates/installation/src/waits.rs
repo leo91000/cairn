@@ -867,6 +867,14 @@ pub async fn schedule(s: &Service, bearer: &str, raw: &Value) -> Result<Value> {
         let mut results = Vec::new();
         let mut slots = Vec::new();
         let condition_sources = request.condition.as_ref().map(sources).unwrap_or_default();
+        // Check the whole batch before any member can advance a shared link.
+        for (member, checked) in condition_sources.iter().zip(&checked) {
+            if let Some(checked) = checked
+                && crate::chats::github::newer_read(db, &run, member, checked.started_at)?
+            {
+                return Err(Error::conflict("A newer GitHub read was published. Check the current head and register again."));
+            }
+        }
         for (member, checked) in condition_sources.into_iter().zip(&checked) {
             crate::chats::github::infer(db, &run, member)?;
             if let Some(checked) = checked.as_ref() {
