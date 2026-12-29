@@ -973,7 +973,7 @@ def integration_conflicts(common, topic, full, merged, contents, deadline):
             continue
         if ours != ancestor and theirs != ancestor and actual != theirs:
             try:
-                check_text_merge(ours, ancestor, theirs, actual, contents, deadline)
+                check_merge(ours, ancestor, theirs, actual, contents, deadline)
                 continue
             except (OSError, Unavailable):
                 pass
@@ -1020,16 +1020,27 @@ def import_steps(topic_head, tip, integrated, prefix, nested, conflicts, final, 
                tree(ours, warnings), tree(result, warnings), blocked)
 
 
-def merge_text(topic, common, incoming, contents):
+def merged_mode(topic, common, incoming):
+    # Git tracks a single executable bit on regular files. It merges
+    # independently of the blob, including when both sides set it alike.
+    if not all(entry and entry[0] in ("100644", "100755") for entry in (topic, common, incoming)):
+        raise Unavailable
+    return incoming[0] if topic[0] == common[0] else topic[0]
+
+
+def merge_entry(topic, common, incoming, contents):
+    mode = merged_mode(topic, common, incoming)
+    if topic[1] == common[1]:
+        return [mode, incoming[1]], None
+    if incoming[1] in (common[1], topic[1]):
+        return [mode, topic[1]], None
+
     # Reproduce only straightforward textual merges. No checkout attributes,
     # merge drivers or object writes. A conflict exits nonzero, even when a
     # human later resolved it by choosing exactly the incoming file.
-    blobs = (topic, common, incoming)
-    if not all(blobs) or len({blob[0] for blob in blobs}) != 1:
-        raise Unavailable
     with contextlib.ExitStack() as stack:
         inputs = []
-        for blob in blobs:
+        for blob in (topic, common, incoming):
             data = blob_bytes(blob, contents)
             if b"\0" in data:
                 raise Unavailable
@@ -1041,14 +1052,14 @@ def merge_text(topic, common, incoming, contents):
         merged = git("merge-file", "--stdout", "--quiet",
                      *(f"/dev/fd/{fd}" for fd in inputs),
                      cwd="/", descriptors=tuple(inputs), limit=MAX_BLOB)
-    return merged
+    return [mode, blob_id(topic[1], merged)], merged
 
 
-def check_text_merge(ours, ancestor, theirs, actual, contents, deadline):
-    if time.monotonic() >= deadline or not actual or not ours or actual[0] != ours[0]:
+def check_merge(ours, ancestor, theirs, actual, contents, deadline):
+    if time.monotonic() >= deadline or not actual:
         raise Unavailable
-    expected = merge_text(ours, ancestor, theirs, contents)
-    if expected != blob_bytes(actual, contents):
+    expected, _ = merge_entry(ours, ancestor, theirs, contents)
+    if expected != actual:
         raise Unavailable
 
 
@@ -1099,13 +1110,12 @@ def replay_conflicts(topic, target, warnings, deadline):
                 current = new
                 continue
             try:
-                merged = merge_text(current, old, new, transient)
+                current, merged = merge_entry(current, old, new, transient)
             except (OSError, Unavailable):
                 blocked.add(path)
                 break
-            oid = blob_id(topic, merged)
-            current = [current[0], oid]
-            transient = {oid: base64.b64encode(merged).decode()}
+            if merged is not None:
+                transient = {current[1]: base64.b64encode(merged).decode()}
     return blocked
 
 
@@ -1168,6 +1178,16 @@ def exclude_imports(view, initial, final, start, conflicts, warnings, contents, 
         view["warnings"].append("Mixed edits and conflict resolutions may include upstream lines.")
 
 
+def renamed_entry(renamed, ancestor, edited):
+    # Exact renames retain the object ID but can change the executable bit.
+    # Other file types must still match exactly on the renamed side.
+    if renamed == ancestor:
+        return edited
+    if renamed[1] != ancestor[1]:
+        raise Unavailable
+    return [merged_mode(renamed, ancestor, edited), edited[1]]
+
+
 def align_renames(initial, common, incoming, topic, merged, conflicts):
     upstream, uncertain = renames(common, incoming)
     local, ambiguous = renames(common, topic)
@@ -1180,11 +1200,17 @@ def align_renames(initial, common, incoming, topic, merged, conflicts):
     for target, source in upstream.items():
         if (source in conflicts or target in conflicts or source in uncertain or target in uncertain
                 or source not in initial or source not in topic or target in topic or target in initial
-                or source in merged or merged.get(target) != topic[source]
-                or incoming[target] != common[source]):
+                or source in merged):
             uncertain.update((source, target))
             continue
-        initial[target] = initial.pop(source)
+        try:
+            if merged.get(target) != renamed_entry(incoming[target], common[source], topic[source]):
+                raise Unavailable
+            initial[target] = renamed_entry(incoming[target], common[source], initial[source])
+        except Unavailable:
+            uncertain.update((source, target))
+            continue
+        del initial[source]
         handled.update((source, target))
         excluded = True
 
@@ -1196,11 +1222,16 @@ def align_renames(initial, common, incoming, topic, merged, conflicts):
         original = target if target in initial else source
         if (source in conflicts or target in conflicts or source in uncertain or target in uncertain
                 or source not in incoming or target in incoming or source in merged
-                or merged.get(target) != incoming[source] or topic[target] != common[source]
-                or (source in initial and target in initial) or initial.get(original) != common[source]):
+                or (source in initial and target in initial) or original not in initial):
             uncertain.update((source, target))
             continue
-        initial[original] = incoming[source]
+        try:
+            if merged.get(target) != renamed_entry(topic[target], common[source], incoming[source]):
+                raise Unavailable
+            initial[original] = renamed_entry(initial[original], common[source], incoming[source])
+        except Unavailable:
+            uncertain.update((source, target))
+            continue
         handled.update((source, target))
         excluded = True
     return handled, uncertain, excluded
@@ -1222,7 +1253,7 @@ def apply_import(initial, common, incoming, topic, merged, conflicts, contents, 
             if ours != ancestor:
                 if before != ours and actual == theirs:
                     raise Unavailable
-                check_text_merge(ours, ancestor, theirs, actual, contents, deadline)
+                check_merge(ours, ancestor, theirs, actual, contents, deadline)
             elif actual != theirs:
                 raise Unavailable
 
@@ -1236,14 +1267,13 @@ def apply_import(initial, common, incoming, topic, merged, conflicts, contents, 
                 # This transient comparison blob never enters Git's object store.
                 if time.monotonic() >= deadline:
                     raise Unavailable
-                adjusted = merge_text(before, ancestor, theirs, contents)
-                oid = blob_id(before[1], adjusted)
-                if oid not in contents:
+                baseline, adjusted = merge_entry(before, ancestor, theirs, contents)
+                oid = baseline[1]
+                if adjusted is not None and oid not in contents:
                     remaining -= len(adjusted)
                     if remaining < 0:
                         raise Unavailable
                     contents[oid] = base64.b64encode(adjusted).decode()
-                baseline = [before[0], oid]
         except (OSError, Unavailable):
             mixed = True
             continue

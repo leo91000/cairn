@@ -740,8 +740,118 @@ class Capture(unittest.TestCase):
         self.assertEqual(["b.txt"], [f["path"] for f in view["files"]])
         self.assertIn("imports excluded", str(view["warnings"]))
 
-    def test_upstream_rename_of_topic_edit_is_not_local(self):
+    def check_mode_and_text_import(self, operation, topic_mode):
+        if topic_mode:
+            self.write("a.txt", "incoming\nb\nc\n")
+        else:
+            (self.repo / "a.txt").chmod(0o755)
+        self.commit("Upstream")
+        self.git("checkout", "-b", "topic", self.root)
+        if topic_mode:
+            (self.repo / "a.txt").chmod(0o755)
+        else:
+            self.write("a.txt", "topic\nb\nc\n")
+        self.commit("Earlier topic change")
+        self.before()
+        self.git(*operation, "main")
+        self.assertEqual("", self.git("status", "--porcelain"))
+        clean = self.after("progress")
+        self.assertEqual([], clean["files"])
+        self.assertEqual(["Unchanged upstream imports excluded."], clean["warnings"])
+
+        self.write("a.txt", "local\nb\nc\n")
+        edit = self.after("progress")["files"]
+        self.assertEqual(["a.txt"], [f["path"] for f in edit])
+        self.assertEqual(("100755", "100755"), (edit[0]["oldMode"], edit[0]["newMode"]))
+        self.assertEqual(["incoming" if topic_mode else "topic", "local"],
+                         [line["text"] for line in edit[0]["lines"][:2]])
+        (self.repo / "a.txt").chmod(0o644)
+        self.commit("Also remove the executable bit")
+        final = self.after()["files"]
+        self.assertEqual(("100755", "100644"), (final[0]["oldMode"], final[0]["newMode"]))
+        self.assertEqual(edit[0]["lines"], final[0]["lines"])
+
+    def test_merge_text_change_into_executable_topic(self):
+        self.check_mode_and_text_import(["merge", "--no-edit"], topic_mode=True)
+
+    def test_rebase_executable_topic_onto_text_change(self):
+        self.check_mode_and_text_import(["rebase"], topic_mode=True)
+
+    def test_merge_executable_bit_into_edited_topic(self):
+        self.check_mode_and_text_import(["merge", "--no-edit"], topic_mode=False)
+
+    def test_rebase_edited_topic_onto_executable_bit(self):
+        self.check_mode_and_text_import(["rebase"], topic_mode=False)
+
+    def test_fast_forward_rename_and_mode_change_preserves_followup(self):
+        self.prepare_pull()
+        self.git("-C", "../repo", "mv", "a.txt", "renamed.txt")
+        (self.repo.parent / "repo" / "renamed.txt").chmod(0o755)
+        self.git("-C", "../repo", "commit", "-am", "Rename and make executable")
+        self.before()
+        self.git("pull", "--ff-only")
+        self.assertEqual("", self.git("status", "--porcelain"))
+        clean = self.after("progress")
+        self.assertEqual([], clean["files"])
+        self.assertEqual(["Unchanged upstream imports excluded."], clean["warnings"])
+
+        self.write("renamed.txt", "new work\nb\nc\n")
+        files = self.after()["files"]
+        self.assertEqual(["renamed.txt"], [f["path"] for f in files])
+        self.assertEqual("modified", files[0]["kind"])
+        self.assertEqual(("100755", "100755"), (files[0]["oldMode"], files[0]["newMode"]))
+        self.assertEqual(["a", "new work"], [line["text"] for line in files[0]["lines"][:2]])
+
+    def test_mode_change_during_turn_survives_upstream_text_import(self):
+        self.write("a.txt", "incoming\nb\nc\n")
+        self.commit("Upstream")
+        self.git("checkout", "-b", "topic", self.root)
+        self.before()
+        (self.repo / "a.txt").chmod(0o755)
+        self.commit("Make executable")
+        self.git("merge", "--no-edit", "main")
+        files = self.after()["files"]
+        self.assertEqual(["a.txt"], [f["path"] for f in files])
+        self.assertEqual(("100644", "100755"), (files[0]["oldMode"], files[0]["newMode"]))
+        self.assertEqual([], files[0]["lines"])
+
+    def test_rebase_replays_repeated_edits_against_incoming_mode_and_text(self):
+        self.write("a.txt", "incoming\nb\nc\n")
+        (self.repo / "a.txt").chmod(0o755)
+        self.commit("Upstream")
+        self.git("checkout", "-b", "topic", self.root)
+        self.write("a.txt", "a\nb\nfirst\n")
+        self.commit("Earlier work")
+        self.before()
+        self.write("a.txt", "a\nb\nsecond\n")
+        self.commit("New work")
+        self.git("rebase", "main")
+        view = self.after()
+        self.assertEqual(["Unchanged upstream imports excluded."], view["warnings"])
+        edit = view["files"][0]
+        self.assertEqual(("100755", "100755"), (edit["oldMode"], edit["newMode"]))
+        self.assertEqual((1, 1), (edit["added"], edit["removed"]))
+        self.assertEqual(["first", "second"], [line["text"] for line in edit["lines"][-2:]])
+
+    def test_mode_change_does_not_hide_resolution_of_text_conflict(self):
+        self.write("a.txt", "incoming\n")
+        (self.repo / "a.txt").chmod(0o755)
+        self.commit("Upstream")
+        self.git("checkout", "-b", "topic", self.root)
+        self.write("a.txt", "topic\n")
+        self.commit("Earlier work")
+        self.before()
+        self.git("merge", "--no-edit", "main", status=1)
+        self.git("checkout", "--theirs", "a.txt")
+        self.commit("Accept incoming resolution")
+        view = self.after()
+        self.assertIn("Mixed", str(view["warnings"]))
+        self.assertEqual(["topic", "incoming"], [line["text"] for line in view["files"][0]["lines"]])
+
+    def check_upstream_rename_of_topic_edit(self, executable):
         self.git("mv", "a.txt", "renamed.txt")
+        if executable:
+            (self.repo / "renamed.txt").chmod(0o755)
         self.commit("Upstream rename")
         self.git("checkout", "-b", "topic", self.root)
         self.write("a.txt", "previous work\n")
@@ -754,12 +864,21 @@ class Capture(unittest.TestCase):
         self.assertEqual(["renamed.txt"], [f["path"] for f in files])
         self.assertEqual("modified", files[0]["kind"])
         self.assertEqual("previous work", files[0]["lines"][0]["text"])
+        self.assertEqual("100755" if executable else "100644", files[0]["oldMode"])
 
-    def test_upstream_edit_of_topic_rename_is_not_local(self):
+    def test_upstream_rename_of_topic_edit_is_not_local(self):
+        self.check_upstream_rename_of_topic_edit(executable=False)
+
+    def test_upstream_rename_and_mode_change_of_topic_edit_is_not_local(self):
+        self.check_upstream_rename_of_topic_edit(executable=True)
+
+    def check_upstream_edit_of_topic_rename(self, executable):
         self.write("a.txt", "upstream edit\n")
         self.commit("Upstream")
         self.git("checkout", "-b", "topic", self.root)
         self.git("mv", "a.txt", "renamed.txt")
+        if executable:
+            (self.repo / "renamed.txt").chmod(0o755)
         self.commit("Topic rename")
         self.before()
         self.git("merge", "--no-edit", "main")
@@ -768,6 +887,13 @@ class Capture(unittest.TestCase):
         files = self.after()["files"]
         self.assertEqual(["renamed.txt"], [f["path"] for f in files])
         self.assertEqual("upstream edit", files[0]["lines"][0]["text"])
+        self.assertEqual("100755" if executable else "100644", files[0]["oldMode"])
+
+    def test_upstream_edit_of_topic_rename_is_not_local(self):
+        self.check_upstream_edit_of_topic_rename(executable=False)
+
+    def test_upstream_edit_of_topic_rename_and_mode_change_is_not_local(self):
+        self.check_upstream_edit_of_topic_rename(executable=True)
 
     def test_ambiguous_upstream_rename_is_retained_and_flagged(self):
         self.git("mv", "a.txt", "copy1.txt")
