@@ -36,6 +36,7 @@ import build.cairn.contracts.searchChats
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 
+@kotlinx.serialization.Serializable
 internal data class ConversationFilters(
     val project: String? = null,
     val agent: String? = null,

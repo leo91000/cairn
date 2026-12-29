@@ -31,6 +31,9 @@ internal class ConversationGroups(private val api: CairnApi, private val scope: 
     var pending by mutableStateOf(false)
         private set
 
+    var loaded by mutableStateOf(false)
+        private set
+
     private var listError by mutableStateOf(false)
     var editError by mutableStateOf(false)
         private set
@@ -49,6 +52,7 @@ internal class ConversationGroups(private val api: CairnApi, private val scope: 
         scope.launch {
             try {
                 list = api.organizeChats(OrganizeChatsInput(operation)).groups
+                loaded = true
                 listError = false
                 val action =
                     when (operation) {
@@ -110,8 +114,10 @@ internal fun GroupManager(
                     TextButton(onClick = { groups.submit() }) {
                         Text("Groupes indisponibles · Réessayer")
                     }
-                if (groups.list.size > 6)
-                    SearchField("Filtrer mes groupes", query, Modifier) { query = it }
+                if (groups.list.size > 6 || query.isNotEmpty())
+                    SearchField("Filtrer mes groupes", query, Modifier.testTag("group-filter")) {
+                        query = it
+                    }
                 LazyColumn(Modifier.weight(1f, fill = false)) {
                     items(
                         groups.list.filter { it.name.contains(query, ignoreCase = true) },

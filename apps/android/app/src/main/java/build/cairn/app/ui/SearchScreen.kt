@@ -16,6 +16,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -160,6 +161,42 @@ fun SearchScreen(
     }
 }
 
+/** Save the query and its restrictions together, never the results or any snippets. */
+private class SearchDraft(
+    query: String = "",
+    scope: String? = null,
+    filters: ConversationFilters = ConversationFilters(),
+) {
+    val query = mutableStateOf(query)
+    val scope = mutableStateOf(scope)
+    val filters = mutableStateOf(filters)
+}
+
+private fun searchDraftSaver(account: String?, installation: String) =
+    listSaver<SearchDraft, String?>(
+        save = {
+            listOf(
+                account,
+                installation,
+                it.query.value,
+                it.scope.value,
+                wireJson.encodeToString(it.filters.value),
+            )
+        },
+        restore = { saved ->
+            if (saved[0] != account || saved[1] != installation) null
+            else
+                runCatching {
+                    SearchDraft(
+                        checkNotNull(saved[2]),
+                        saved[3],
+                        wireJson.decodeFromString<ConversationFilters>(checkNotNull(saved[4])),
+                    )
+                }
+                    .getOrNull()
+        },
+    )
+
 @Composable
 private fun SearchContent(
     vm: CairnViewModel,
@@ -174,7 +211,13 @@ private fun SearchContent(
     val live = rememberFilConversations(vm, state)
     val chats = live.state?.chats.orEmpty().filter { it.lifecycle == "active" }
     val groups = rememberGroups(vm.api)
-    var filters by remember { mutableStateOf(ConversationFilters()) }
+    val draft =
+        rememberSaveable(saver = searchDraftSaver(state.session.account?.id, vm.api.cacheScope)) {
+            SearchDraft()
+        }
+    var query by draft.query
+    var scope by draft.scope
+    var filters by draft.filters
     val filtered =
         remember(chats, filters, groups.list) { filters.conversations(chats, groups.list) }
     val byId = remember(filtered) { filtered.associateBy { it.id } }
@@ -184,8 +227,6 @@ private fun SearchContent(
             filters = filters.copy(group = it)
             manage = false
         }
-    var query by rememberSaveable { mutableStateOf("") }
-    var scope by rememberSaveable { mutableStateOf<String?>(null) }
     var rules by remember(vm.api.cacheScope) { mutableStateOf<List<JsonObject>?>(null) }
     var rulesUnavailable by remember(vm.api.cacheScope) { mutableStateOf(false) }
     LaunchedEffect(vm.api.cacheScope) {
@@ -290,7 +331,9 @@ private fun SearchContent(
             }
             TextButton(onClick = back) { Text("Annuler") }
         }
-        if (missingGroup) {
+        if (missingGroup && !groups.loaded && !groups.error) {
+            Text("Chargement des groupes…", Modifier.padding(12.dp))
+        } else if (missingGroup) {
             // A remote deletion must never broaden a scoped search without an explicit action.
             TextButton(onClick = { filters = filters.copy(group = null) }) {
                 Text("Groupe indisponible · Retirer le filtre")

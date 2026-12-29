@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.*
+import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.test.core.app.ApplicationProvider
 import build.cairn.app.data.*
@@ -45,6 +46,9 @@ abstract class ConversationSearchCases {
     @Volatile private var groupIds = listOf(first.id)
     @Volatile private var replyChanged = false
     @Volatile private var groupDeleted = false
+    @Volatile private var groupCount = 1
+    @Volatile private var installation = "fixture"
+    private lateinit var restoration: StateRestorationTester
     private val failNextListing = AtomicBoolean(false)
     private val calls = CopyOnWriteArrayList<Pair<String, String>>()
     private val opened = mutableListOf<String>()
@@ -66,7 +70,16 @@ abstract class ConversationSearchCases {
         return """{"hits":[${hits.joinToString(",")}],"nextCursor":null,"latestRevision":"$revision","stale":false}"""
     }
 
-    private fun journey(check: () -> Unit) {
+    private fun groups(): String {
+        if (groupDeleted) return """{"groups":[]}"""
+        val main =
+            """{"id":"launch","name":"Launch","chatIds":${wireJson.encodeToString(groupIds)}}"""
+        val others = (2..groupCount).map { """{"id":"g$it","name":"Group $it","chatIds":[]}""" }
+        return """{"groups":[${(listOf(main) + others).joinToString(",")}]}"""
+    }
+
+    private fun journey(restore: Boolean = false, initialGroups: Int = 1, check: () -> Unit) {
+        groupCount = initialGroups
         MockWebServer().use { server ->
             server.dispatcher =
                 object : Dispatcher() {
@@ -79,13 +92,10 @@ abstract class ConversationSearchCases {
                         val body =
                             when {
                                 path.endsWith("/account/session") ->
-                                    """{"authenticated":true,"csrf":"fixture","account":{"id":"owner","email":"owner@example.test"},"installations":[{"id":"fixture","name":"Fixture","role":"owner","online":true}]}"""
+                                    """{"authenticated":true,"csrf":"fixture","account":{"id":"owner","email":"owner@example.test"},"installations":[{"id":"$installation","name":"Fixture","role":"owner","online":true}]}"""
                                 path.endsWith("/hook-rules") -> """{"rules":[]}"""
                                 path.endsWith("/chats/search") -> results(payload)
-                                path.endsWith("/chats/organize") && groupDeleted ->
-                                    """{"groups":[]}"""
-                                path.endsWith("/chats/organize") ->
-                                    """{"groups":[{"id":"launch","name":"Launch","chatIds":${wireJson.encodeToString(groupIds)}}]}"""
+                                path.endsWith("/chats/organize") -> groups()
                                 path.endsWith("/reads") -> """{"read":1,"readAt":121}"""
                                 path.endsWith("/snoozes") ->
                                     """{"chatId":"${first.id}","snoozedUntil":1800000000000}"""
@@ -110,7 +120,9 @@ abstract class ConversationSearchCases {
                 )
             val origin = server.url("/").toString()
             FixtureUi(compose).use { fixture ->
-                fixture.setContent(vm) {
+                val tester =
+                    if (restore) StateRestorationTester(compose).also { restoration = it } else null
+                fixture.setContent(vm, tester) {
                     var connected by remember { mutableStateOf(false) }
                     LaunchedEffect(Unit) {
                         vm.state.first { it.ready }
@@ -188,6 +200,51 @@ abstract class ConversationSearchCases {
         replyChanged = changeBeforeOpen
         compose.onNodeWithTag("passage-0").performScrollTo().performClick()
     }
+
+    @Test
+    fun restorationKeepsTheFilterAndNeverSearchesAnotherInstallationOrAccount() =
+        journey(restore = true) {
+            openFirstGroupMatch()
+            waitFor(hasTestTag("passage-reader"))
+            compose.onNodeWithText("Retour aux résultats").performClick()
+            calls.clear()
+            restoration.emulateSavedInstanceStateRestore()
+            waitFor(hasTestTag("passage-0"))
+            val searches = calls.filter { it.first.endsWith("/chats/search") }
+            assertTrue(searches.isNotEmpty())
+            assertTrue(searches.all { it.second.contains("\"groupId\":\"launch\"") })
+            compose.onNodeWithTag("search-field").assertTextContains("migration", substring = true)
+
+            calls.clear()
+            installation = "another"
+            restoration.emulateSavedInstanceStateRestore()
+            waitFor(hasTestTag("search-field"))
+            compose.mainClock.advanceTimeBy(600)
+            compose.onNodeWithTag("search-field").assert(!hasText("migration", substring = true))
+            assertFalse(calls.any { it.first.endsWith("/chats/search") })
+
+            compose.onNodeWithTag("search-field").performTextInput("migration")
+            waitFor(hasTestTag("passage-0"))
+            compose.runOnIdle { account = "other" }
+            compose.onNodeWithTag("search-field").assert(!hasText("migration", substring = true))
+            compose.onNodeWithTag("passage-0").assertDoesNotExist()
+        }
+
+    @Test
+    fun groupFilterCanStillBeClearedWhenTheListShrinks() =
+        journey(initialGroups = 7) {
+            compose.onNodeWithText("Mes groupes").performScrollTo().performClick()
+            waitFor(hasTestTag("group-filter"))
+            compose.onNodeWithTag("group-filter").performTextInput("Group 7")
+            waitFor(hasText("Group 7 (0)"))
+            groupCount = 6
+            compose.mainClock.advanceTimeBy(30_100)
+            compose.waitUntil(30_000) {
+                compose.onAllNodesWithText("Group 7 (0)").fetchSemanticsNodes().isEmpty()
+            }
+            compose.onNodeWithTag("group-filter").performTextClearance()
+            waitFor(hasText("Launch (1)"))
+        }
 
     @Test
     fun joiningLatestUsesTheDedicatedCallbackInsteadOfResumingPausedHistory() = journey {
