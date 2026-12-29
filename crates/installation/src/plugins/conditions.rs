@@ -299,6 +299,7 @@ fn result_display(raw: &Value) -> Option<Value> {
 /// otherwise. Errors are transient; a package reports a permanent failure as
 /// `{ state = "unavailable", message }`.
 pub struct Observed {
+    pub(crate) started_at: i64,
     pub(crate) github_snapshot: Option<Value>,
     pub result: Option<Value>,
     pub display: Option<Value>,
@@ -414,6 +415,7 @@ pub(crate) async fn observe_with(
     owner: Option<Arc<crate::waits::Owner>>,
     link: Option<crate::chats::github::Probe>,
 ) -> Result<(Observed, crate::capabilities::plugin_packages::Authority)> {
+    let started_at = now();
     let caller = run.clone();
     let source = crate::waits::condition_wire(condition);
     let project = s
@@ -544,6 +546,7 @@ pub(crate) async fn observe_with(
     let Some(state) = state.filter(|state| !state.is_empty()) else {
         return Ok((
             Observed {
+                started_at,
                 github_snapshot: (plugin == "github" && kind == "github_follow")
                     .then(|| value.get("snapshot").cloned())
                     .flatten(),
@@ -570,6 +573,7 @@ pub(crate) async fn observe_with(
     }
     Ok((
         Observed {
+            started_at,
             github_snapshot: None,
             result: Some(Value::Object(result)),
             display: None,
@@ -982,6 +986,13 @@ fn record(
         let condition = condition_of(owner.wakeup.as_ref().unwrap(), slot)
             .unwrap()
             .clone();
+        if let Ok(value) = observed
+            && crate::chats::github::newer_read(db, &run, &condition, value.started_at)?
+        {
+            // Another request published while this one was in flight. Leave
+            // the member due so that the next read reconciles both results.
+            continue;
+        }
         let authorized = crate::waits::access(db, &run, &crate::waits::condition_wire(&condition));
         let wakeup_id = owner.wakeup.as_ref().unwrap().id.clone();
         let authorized = authorized.and_then(|()| {
@@ -1200,6 +1211,7 @@ mod tests {
                 assert!(db.events_fixture("chat", 0, 10)?.is_empty());
 
                 let fresh = Ok(Observed {
+                    started_at: now(),
                     github_snapshot: None,
                     result: Some(json!({ "state": "completed" })),
                     display: None,
@@ -1303,6 +1315,7 @@ mod tests {
                     vec![(owner.into(), run.into(), None)],
                     Ok((
                         Observed {
+                            started_at: now(),
                             github_snapshot: None,
                             result: Some(json!({ "state": "completed" })),
                             display: None,
@@ -1366,6 +1379,7 @@ mod tests {
                 source.authorize(db, &run, &condition)?;
                 let source_condition = crate::waits::condition_from_wire(&condition)?;
                 let observed = Observed {
+                    started_at: now(),
                     github_snapshot: None,
                     result: Some(json!({
                         "type": "fixture_ready", "pluginId": "fixture", "state": "completed",

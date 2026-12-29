@@ -239,7 +239,12 @@ impl Snapshot {
         }
         if let Some((run_id, execution)) = &self.run_id {
             let run = required(db.run(run_id)?, "Run not found")?;
-            if crate::waits::execution_id(&run) != execution || !run["cancelRequestedAt"].is_null()
+            // Stop fences the agent. Once cancellation is terminal, an
+            // independently authorized shared read can still serve people.
+            let stopped_link = self.github_link.is_some()
+                && run["status"] == cairn_contracts::RunStatus::Cancelled;
+            if crate::waits::execution_id(&run) != execution
+                || (!run["cancelRequestedAt"].is_null() && !stopped_link)
             {
                 return Err(denied());
             }

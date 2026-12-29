@@ -284,7 +284,7 @@ async fn both_mcp_tools_share_links_and_only_a_delegating_person_can_set_alerts(
 
 #[tokio::test]
 async fn revoking_a_member_drops_their_subscription_before_the_next_read() {
-    for action in ["link", "refresh", "remind"] {
+    for action in ["link", "refresh", "remind", "wait"] {
         let f = Fixture::new().await;
         common::relay_fixture::claimed(&f.s).await.unwrap();
         common::relay_fixture::allow_member(&f.s, "member", MAIN_AGENT_ID).await;
@@ -295,6 +295,9 @@ async fn revoking_a_member_drops_their_subscription_before_the_next_read() {
         }
         if action == "remind" {
             remind["events"] = json!(["conflicts"]);
+        } else if action == "wait" {
+            f.finish().await;
+            remind = wait(&f).await;
         }
         let request = common::request("POST", &format!("/api/chats/{}/github-links", f.chat))
             .extension(InstallationIdentity::trusted(
@@ -306,6 +309,14 @@ async fn revoking_a_member_drops_their_subscription_before_the_next_read() {
             .unwrap();
         let response = common::send(&app, request).await;
         assert_eq!(response.status(), StatusCode::OK);
+        if action == "wait" {
+            let mut node = pr_checks::follow_pr();
+            node["headRefOid"] = "2".repeat(40).into();
+            f.github.state(&json!({"pr":node}));
+            conditions::poll_once(&f.s).await.unwrap();
+            let ready = f.s.chat_detail(&f.chat).await.unwrap();
+            assert_eq!(ready["wakeup"]["observation"]["state"], "superseded");
+        }
         let request = common::request(
             "DELETE",
             &format!("/api/agents/{MAIN_AGENT_ID}/accounts/member"),
@@ -657,4 +668,112 @@ async fn a_refresh_that_confirms_a_new_head_supersedes_even_an_in_flight_or_read
         f.tick().await;
         assert!(f.resumed_observation().await.contains("superseded"));
     }
+}
+
+#[tokio::test]
+async fn stopping_the_agent_keeps_independent_personal_reads_available() {
+    use cairn_installation::runs::RunChanges;
+    let f = Fixture::new().await;
+    f.s.store
+        .change_run(&f.run, RunChanges::cancel_requested_at(Some(now())))
+        .await
+        .unwrap();
+    f.s.store
+        .change_run(
+            &f.run,
+            RunChanges::status(cairn_contracts::RunStatus::Cancelled),
+        )
+        .await
+        .unwrap();
+    conflict(&f).await;
+    let mut remind = item(&f, "remind");
+    remind["events"] = json!(["conflicts"]);
+    change(&f, "alice", remind).await;
+    poll_once(&f.s).await.unwrap();
+    let inbox = list(&f.s, "alice", "alertsOnly=true").await;
+    assert_eq!(inbox["links"][0]["alerts"], json!(["conflicts"]));
+    assert_eq!(f.tick().await["execution"]["status"], "cancelled");
+}
+
+#[tokio::test]
+async fn a_refresh_with_partial_recovery_does_not_repeat_the_other_failures() {
+    let f = Fixture::new().await;
+    f.finish().await;
+    let mut node = pr_checks::follow_pr();
+    for first in [true, false] {
+        let mut a = pr_checks::check(
+            "A",
+            "COMPLETED",
+            Some(if first { "FAILURE" } else { "SUCCESS" }),
+            true,
+        );
+        let mut b = pr_checks::check("B", "COMPLETED", Some("FAILURE"), true);
+        a["id"] = "run-a".into();
+        b["id"] = "run-b".into();
+        node["commits"] = pr_checks::pr(&[a, b], &["A", "B"])["commits"].clone();
+        f.github.state(&json!({"pr":node}));
+        change(
+            &f,
+            "alice",
+            item(&f, if first { "link" } else { "refresh" }),
+        )
+        .await;
+        poll_once(&f.s).await.unwrap();
+        let mut request = wait(&f).await;
+        request["events"] = json!(["failures"]);
+        change(&f, "alice", request).await;
+        conditions::poll_once(&f.s).await.unwrap();
+        let chat = f.s.chat_detail(&f.chat).await.unwrap();
+        let wake = &chat["wakeup"];
+        if first {
+            assert_eq!(
+                wake["observation"]["pluginResult"]["baseline"]["failures"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                2
+            );
+            assert!(f.tick().await["wakeup"].is_null());
+            f.finish().await;
+        } else {
+            assert!(wake["observation"].is_null(), "{wake}");
+            assert!(wake["display"].is_object());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_refresh_withdraws_approval_while_a_ready_wait_is_held() {
+    let f = Fixture::new().await;
+    f.finish().await;
+    conflict(&f).await;
+    let mut request = wait(&f).await;
+    request["events"] = json!(["reviews"]);
+    change(&f, "alice", request).await;
+    let mut pr = pr_checks::follow_pr();
+    pr["reviewDecision"] = "APPROVED".into();
+    pr["latestOpinionatedReviews"]["nodes"] = json!([{
+        "id":"approval",
+        "state":"APPROVED",
+        "commit":{"oid":SHA},
+    }]);
+    f.github.state(&json!({"pr":pr}));
+    conditions::poll_once(&f.s).await.unwrap();
+    let ready = f.s.chat_detail(&f.chat).await.unwrap();
+    assert_eq!(
+        ready["wakeup"]["observation"]["pluginResult"]["review"],
+        "approved"
+    );
+    pr["latestOpinionatedReviews"]["nodes"][0]["state"] = "DISMISSED".into();
+    f.github.state(&json!({"pr":pr}));
+    change(&f, "alice", item(&f, "refresh")).await;
+    poll_once(&f.s).await.unwrap();
+    let current = f.s.chat_detail(&f.chat).await.unwrap();
+    let result = &current["wakeup"]["observation"]["pluginResult"];
+    assert_eq!(result["review"], "unknown");
+    assert_eq!(result["previouslyTriggered"], json!(["reviews"]));
+    assert!(f.tick().await["wakeup"].is_null());
+    let resume = f.resumed_observation().await;
+    assert!(!resume.contains("approved"), "{resume}");
+    assert!(resume.contains("invalidated"));
 }

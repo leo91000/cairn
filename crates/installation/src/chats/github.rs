@@ -45,7 +45,7 @@ struct Link {
     // represents an owner or the installation, never a member account.
     pending: BTreeSet<String>,
     // Independent of the latest summary and any person's reminder cursor.
-    reported: BTreeMap<String, Value>,
+    reported: BTreeMap<String, BTreeSet<String>>,
     personal_baseline: Option<Value>,
 }
 
@@ -438,7 +438,15 @@ fn schedule(
     }
     let mut request = link.request();
     // Suppress only the blockers already delivered for this exact state.
-    request["baseline"]["watching"] = json!(link.reported.keys().collect::<Vec<_>>());
+    let delivered = link
+        .reported
+        .iter()
+        .filter_map(|(event, reported)| {
+            let current = blocker_ids(&link.baseline, event);
+            current.is_subset(reported).then_some(event)
+        })
+        .collect::<Vec<_>>();
+    request["baseline"]["watching"] = json!(delivered);
     request["events"] = json!(events);
     if let Some(sha) = &item.head_sha {
         request["headSha"] = sha.clone().into();
@@ -508,6 +516,28 @@ pub(crate) fn effective_condition(
         input.0.insert("baseline".into(), cursor);
     }
     Ok(effective)
+}
+
+pub(crate) fn newer_read(
+    db: &Db<'_>,
+    run: &Value,
+    condition: &WaitCondition,
+    started_at: i64,
+) -> Result<bool> {
+    if !followed(condition) {
+        return Ok(false);
+    }
+    let request = waits::condition_wire(condition);
+    let key = key(
+        text(run, "chatId"),
+        text(&request, "projectId"),
+        text(&request, "kind"),
+        request["number"].as_i64().unwrap_or_default() as i32,
+    );
+    Ok(db
+        .kv_as::<Link>(&key)?
+        .and_then(|l| l.item.observed_at)
+        .is_some_and(|at| at > started_at))
 }
 
 /// Update the linked summary even if only an agent is watching. An agent's
@@ -591,8 +621,9 @@ pub(crate) fn observe_wait(
             && let Some(triggered) = result["triggered"].as_array()
         {
             for event in triggered.iter().filter_map(Value::as_str) {
-                if let Some(marker) = blocker_marker(&link.baseline, event) {
-                    link.reported.insert(event.to_owned(), marker);
+                let ids = blocker_ids(&link.baseline, event);
+                if !ids.is_empty() {
+                    link.reported.insert(event.to_owned(), ids);
                 }
             }
         }
@@ -601,7 +632,12 @@ pub(crate) fn observe_wait(
         link.item.unavailable = true;
     }
     if caller_cursor || link.item.unavailable {
-        link.pending.insert(String::new());
+        let requester = if link.wakeup.as_deref() == Some(wakeup) {
+            link.waiting_member.clone().unwrap_or_default()
+        } else {
+            String::new()
+        };
+        link.pending.insert(requester);
     }
     let next = (watching || !link.pending.is_empty()).then(now);
     link.save(db, &key, next)
@@ -823,24 +859,32 @@ struct Snapshot {
     triggered: Vec<String>,
 }
 
-fn blocker_marker(baseline: &Value, event: &str) -> Option<Value> {
-    let value = match event {
-        "conflicts" => &baseline["mergeable"],
-        "reviews" => &baseline["opinions"],
-        "failures" => &baseline["failures"],
-        "approval_required" => {
-            let actions: Vec<_> = baseline["failures"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .filter(|id| id.ends_with(":ACTION_REQUIRED"))
-                .collect();
-            return Some(json!([baseline["review"] == "review_required", actions]));
-        }
-        _ => return None,
+fn blocker_ids(baseline: &Value, event: &str) -> BTreeSet<String> {
+    let ids = |field: &str| {
+        baseline[field]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
     };
-    Some(value.clone())
+    match event {
+        "conflicts" => baseline["mergeable"]
+            .as_str()
+            .filter(|v| matches!(*v, "conflicting" | "behind"))
+            .map(str::to_owned)
+            .into_iter()
+            .collect(),
+        "reviews" => ids("opinions")
+            .filter(|id| id.ends_with(":CHANGES_REQUESTED"))
+            .collect(),
+        "failures" => ids("failures").collect(),
+        "approval_required" => ids("failures")
+            .filter(|id| id.ends_with(":ACTION_REQUIRED"))
+            .chain((baseline["review"] == "review_required").then(|| "review_required".to_owned()))
+            .collect(),
+        _ => BTreeSet::new(),
+    }
 }
 
 fn publish(link: &mut Link, snapshot: Snapshot, source: ObservationSource) {
@@ -855,8 +899,12 @@ fn publish(link: &mut Link, snapshot: Snapshot, source: ObservationSource) {
     item.observed_at = Some(now());
     item.unavailable = false;
     link.baseline = snapshot.baseline;
-    link.reported.retain(|event, marker| {
-        !new_head && blocker_marker(&link.baseline, event).as_ref() == Some(marker)
+    link.reported.retain(|event, delivered| {
+        // Partial recovery removes resolved identities, not the remaining
+        // failures. A later recurrence can be delivered again.
+        let current = blocker_ids(&link.baseline, event);
+        delivered.retain(|id| current.contains(id));
+        !new_head && !delivered.is_empty()
     });
     link.source = Some(source);
     prune_alerts(link, new_head);
@@ -921,7 +969,6 @@ fn supersede_on_refresh(
         if request["projectId"] != link.item.project_id
             || request["number"] != link.item.number
             || request["kind"] != "pull"
-            || expected.eq_ignore_ascii_case(head)
         {
             continue;
         }
@@ -937,7 +984,7 @@ fn supersede_on_refresh(
         {
             continue;
         }
-        let result = json!({
+        let mut result = json!({
             "pluginId": "github",
             "type": "github_follow",
             "state": "superseded",
@@ -949,8 +996,35 @@ fn supersede_on_refresh(
             "currentHeadSha": head,
             "triggered": [],
         });
+        if expected.eq_ignore_ascii_case(head) {
+            let Some(prior) = slot
+                .observation
+                .as_ref()
+                .and_then(|o| o.plugin_result.as_ref())
+            else {
+                continue;
+            };
+            let contradicted = |field: &str, value: &str, latest: Option<&str>| {
+                prior.0.get(field).and_then(Value::as_str) == Some(value) && latest != Some(value)
+            };
+            if !contradicted("review", "approved", snapshot.review.as_deref())
+                && !contradicted("checks", "success", snapshot.checks.as_deref())
+                && !contradicted("mergeable", "mergeable", snapshot.mergeable.as_deref())
+                && !contradicted("status", "open", Some(&snapshot.status))
+            {
+                continue;
+            }
+            result["state"] = "completed".into();
+            result["message"] = "A later GitHub read invalidated the earlier result. Verify the current state before acting.".into();
+            result["previouslyTriggered"] = prior.0.get("triggered").cloned().unwrap_or_default();
+            result["review"] = json!(snapshot.review);
+            result["checks"] = json!(snapshot.checks);
+            result["mergeable"] = json!(snapshot.mergeable);
+            result["blocking"] = json!(snapshot.blocking);
+        }
         let observation = waits::observed_from_wire(&result)?;
         let observed = conditions::Observed {
+            started_at: now(),
             result: Some(result),
             display: None,
             source: Some(source.clone()),
@@ -967,7 +1041,7 @@ fn supersede_on_refresh(
                 db,
                 &link.item.chat_id,
                 &wakeup.id,
-                "GitHub head changed",
+                "GitHub result changed",
                 serde_json::to_value(observation)?,
                 Some(member),
             )?;
