@@ -24,6 +24,19 @@ import kotlinx.coroutines.launch
 internal fun ComposerState.dictationAction(open: () -> Unit): (() -> Unit)? =
     if (editing != null) null else ({ if (editing == null) open() })
 
+/** An unresolved conversation is distinct from a conversation outside any project. */
+internal fun dictationProject(
+    chatId: String?,
+    chat: Chat?,
+    selected: String,
+    retained: VoiceDraft?,
+): String? =
+    when {
+        chatId == null -> selected
+        chat != null -> chat.projectId.orEmpty()
+        else -> retained?.project
+    }
+
 /** The private answer field can appear while this composer stays mounted. */
 @Composable
 internal fun StopVoiceWhenCovered(voice: VoiceDraft, questions: List<String>, covered: Boolean) {
@@ -190,7 +203,10 @@ internal fun VoiceComposer(
                         TextButton({ voice.reviewed = voice.original }) {
                             Text("Rétablir l’original")
                         }
-                        TextButton({ voice.reviewed = correctFrench(voice.original, vocabulary) }) {
+                        TextButton(
+                            { voice.reviewed = correctFrench(voice.original, vocabulary) },
+                            enabled = loaded && valid,
+                        ) {
                             Text("Réappliquer le lexique à l’original")
                         }
                         if (composer.text.length + composer.speechText(voice).length > 50000)

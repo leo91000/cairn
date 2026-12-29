@@ -63,6 +63,23 @@ class VoiceComposerTest {
     }
 
     @Test
+    fun aReopenedReviewUsesItsOwnLexiconBeforeConversationDetailsArrive() {
+        val vocabularies = mapOf("" to "kerne=Outside", "project" to "kerne=Cairn")
+        val voice = VoiceDraft("project", null, null, "", 0)
+        voice.phase = VoicePhase.Review
+        voice.original = "kerne"
+        // A fresh chooser must wait. A retained review already knows its destination.
+        assertNull(dictationProject("a", null, "", null))
+        val pending = checkNotNull(dictationProject("a", null, "", voice))
+        voice.reviewed = correctFrench(voice.original, vocabularies.getValue(pending))
+        val loaded = Chat(id = "a", projectId = "project")
+        assertEquals(pending, dictationProject("a", loaded, "", voice))
+        assertEquals("Cairn", voice.reviewed)
+        assertEquals("", dictationProject("a", loaded.copy(projectId = null), "", voice))
+        assertEquals("project", dictationProject(null, null, "project", null))
+    }
+
+    @Test
     fun queuedMessageEditsHaveNoDictationAndInvalidateAnOpenMenu() {
         val composer = ComposerState(ChatDraft())
         var openings = 0

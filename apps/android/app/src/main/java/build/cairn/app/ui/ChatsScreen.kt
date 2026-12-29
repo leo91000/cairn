@@ -2453,22 +2453,31 @@ internal fun ChatPage(
                                     ) {
                                         choosingTarget = it.takeIf { choosingTarget != it }
                                     }
-                                val voiceProject =
-                                    if (id == null) composer.project else chat?.projectId.orEmpty()
                                 val voice = vm.dictations[draftKey]
+                                val voiceProject =
+                                    dictationProject(id, chat, composer.project, voice)
                                 if (
                                     readOnly ||
                                         noAgent ||
                                         composer.editing != null ||
                                         (voice != null &&
                                             (voice.editing != composer.editing ||
-                                                ((chat != null || id == null) &&
-                                                    voice.project != voiceProject)))
+                                                voice.project != voiceProject))
                                 ) {
                                     LaunchedEffect(draftKey) {
                                         vm.dictations.cancel(draftKey)
                                         dictating = false
                                     }
+                                } else if (voiceProject == null) {
+                                    if (dictating)
+                                        AlertDialog(
+                                            onDismissRequest = { dictating = false },
+                                            title = { Text("Dictée en français") },
+                                            text = { Text("Chargement de la conversation…") },
+                                            confirmButton = {
+                                                TextButton({ dictating = false }) { Text("Fermer") }
+                                            },
+                                        )
                                 } else if (dictating || voice != null) {
                                     key(draftKey) {
                                         VoiceComposer(
