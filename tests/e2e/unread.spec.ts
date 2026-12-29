@@ -739,3 +739,52 @@ isolatedWorkspaceTest('personal groups filter the queue and bulk actions respect
   await expect(dialog.getByRole('checkbox')).toHaveCount(1)
   await expect.poll(() => unreadOf(workspace, failedChat.id)).toBe(true)
 })
+
+isolatedWorkspaceTest('a withdrawn group stops pending reminders and releases the queue', async ({ page, workspace }) => {
+  const { notes, failedChat } = await seed(workspace)
+  const path = '/api/chats/organize'
+  const { groups: [group] } = await workspace.api(path, 'POST', { action: { kind: 'create', name: 'Release' } })
+  await workspace.api(path, 'POST', { action: { kind: 'add', groupId: group.id, chatIds: [notes.id, failedChat.id] } })
+  await useRelayForHttpMocks(page)
+  await authenticateWorkspace(page, '/')
+  await page.getByRole('button', { name: 'Search and organize conversations', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: 'Search and organize', exact: true })
+  const filter = dialog.getByLabel('Filter by group', { exact: true })
+  await filter.selectOption({ label: 'Release' })
+  await expect(dialog.getByRole('checkbox')).toHaveCount(2)
+  await dialog.getByRole('button', { name: 'Select shown' }).click()
+  await dialog.getByLabel('Selected action', { exact: true }).selectOption('attention')
+
+  const refresh = Promise.withResolvers<void>()
+  const resume = Promise.withResolvers<void>()
+  await page.route('**/api/chats/organize', async (route) => {
+    await refresh.promise
+    await route.continue()
+  }, { times: 1 })
+  await page.route('**/api/snoozes', async (route) => {
+    await resume.promise
+    await route.continue()
+  }, { times: 1 })
+  try {
+    const listing = page.waitForRequest('**/api/chats/organize')
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+    await listing
+    const started = page.waitForRequest('**/api/snoozes')
+    await dialog.getByRole('button', { name: 'Apply to 2' }).click()
+    await started
+    await workspace.api(path, 'POST', { action: { kind: 'delete', groupId: group.id } })
+    refresh.resolve()
+    await expect(dialog.getByText(/This group no longer exists/)).toBeVisible()
+    await expect(filter).toBeDisabled()
+  }
+  finally {
+    refresh.resolve()
+    resume.resolve()
+  }
+
+  await expect(dialog.getByText(/Updated 1 of 2/)).toBeVisible()
+  await expect(filter).toBeEnabled()
+  await expect(dialog.getByRole('checkbox')).toHaveCount(0)
+  await page.keyboard.press('Escape')
+  await expect(dialog).toBeHidden()
+})

@@ -102,6 +102,9 @@ async function changeGroup(action: OrganizationAction) {
 }
 
 function save() {
+  if (busy.value)
+    return
+
   if (editing.value === 'create')
     void changeGroup({ kind: 'create', name: name.value.trim() })
   else if (editing.value === 'rename' && group.value)
@@ -261,8 +264,9 @@ onBeforeUnmount(() => {
         @join="emit('join', $event)"
       />
       <ConversationQueue
-        v-else-if="!groupId || group"
+        v-else
         :key="filters"
+        :inert="saving"
         :items="items"
         :groups="groups"
         :group-id="groupId"
