@@ -182,8 +182,9 @@ class ComposerStateTest {
         assertTrue(composer.incompatibleAcpChoice("codex", "fast"))
         assertTrue(composer.incompatibleAcpChoice(ACP, "personal/fast"))
         assertFalse(composer.incompatibleAcpChoice(ACP, "work/fast"))
-        val primary = newAgent().copy(id = "a", provider = ACP, model = "work/fast")
-        val secondary = primary.copy(id = "b", model = "personal/fast")
+        val primary = newAgent().copy(provider = ACP, model = "work/fast")
+        val secondary =
+            primary.copy(id = java.util.UUID.randomUUID().toString(), model = "personal/fast")
         composer.agent = primary.id
         composer.changeAgent(secondary.id, listOf(primary, secondary))
         assertEquals("", composer.model)

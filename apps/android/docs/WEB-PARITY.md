@@ -2,7 +2,7 @@
 
 ## ACP instances (2026-12-29)
 
-Connections on both platforms searches the installation's approved ACP profiles.
+On both platforms, owners can search Connections for the installation's approved ACP profiles.
 The owner names an instance, reviews its distribution and compatibility, then
 prepares it with a dedicated API key. Replacing a key preserves the profile.
 Android uses a scrollable sheet with radio buttons. A change of profile clears

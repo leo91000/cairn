@@ -83,7 +83,10 @@ internal fun ComposeContentTestRule.connectAcp() {
             onNodeWithText(vibe).performScrollTo().performClick()
             key.performScrollTo().performTextInput("synthetic-second-key")
             submit.performScrollTo().performClick()
-            waitUntil(15000) { closed }
+            waitUntil(15000) {
+                onAllNodesWithText("Préparer et connecter").fetchSemanticsNodes().isEmpty()
+            }
+            assertTrue(closed)
             val input = sent.single()
             assertEquals("acp", input["provider"]?.jsonPrimitive?.content)
             assertEquals("vibe-v1", input["modelProvider"]?.jsonPrimitive?.content)
