@@ -790,6 +790,31 @@ async fn preview_requires_distinct_efforts_or_speeds_and_rejects_speed_on_other_
 }
 
 #[tokio::test]
+async fn comparison_rejects_unavailable_effort_and_speed_before_publication() {
+    let f = Fixture::new("local").await;
+    let mut args = request(&f).await;
+    args["candidates"][0]["reasoning"] = "high".into();
+    for field in ["reasoning", "speed"] {
+        args["candidates"][1] = json!({"provider":"codex","model":"gpt-5.4"});
+        args["candidates"][1][field] = "invented".into();
+        let preview = json!({
+            "agentId": args["agentId"],
+            "projectId": args["projectId"],
+            "candidates": args["candidates"],
+        });
+        for (operation, input) in [
+            ("preview_model_comparison", preview),
+            ("start_model_comparison", args.clone()),
+        ] {
+            let error = call(&f.s, operation, input).await.unwrap_err();
+            assert_eq!(error.status, 400);
+            assert!(error.message.contains("offered for this model"));
+            assert!(f.s.chat_list().await.unwrap().is_empty());
+        }
+    }
+}
+
+#[tokio::test]
 async fn trial_controls_do_not_survive_selection_as_automatic_input() {
     let f = Fixture::new("local").await;
     let started = launch(&f).await;

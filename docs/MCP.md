@@ -264,7 +264,10 @@ and quota can change after the preview.
 1. Call `preview_model_comparison` with `agentId`, `projectId` and two
    `candidates`. Each needs `provider` and an explicit `model`. Supply
    `reasoning` and `speed` when applicable. To compare reasoning on the
-   same model and speed, select two distinct explicit levels. Review the
+   same model and speed, select two distinct explicit levels. Explicit
+   efforts and nonstandard speeds require a matching catalog entry.
+   Codex and Claude aliases with default settings can still be tried
+   when no catalog is available. Review the
    returned `branch` and `revision` before launching.
 2. Call `start_model_comparison` with those same arguments, `revision`,
    a fresh UUID `requestId`, `task` (up to 40,000 characters), `tests` (one

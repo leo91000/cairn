@@ -198,6 +198,21 @@ fn model_row<'a>(
     Some((direct_alias.unwrap_or(claude_default), None))
 }
 
+/// A new comparison can never rely on the saved-alias exception for a resume.
+pub(crate) fn validate_comparison_settings(
+    provider: Provider,
+    engine: &Value,
+    catalog: &Value,
+) -> Result<()> {
+    let mut selection = ResumeExecutionSelection {
+        model: text(engine, "model").into(),
+        reasoning: text(engine, "reasoning").into(),
+        speed: text(engine, "speed").into(),
+        preserve_model: false,
+    };
+    validate_catalog(provider, &Value::Null, &mut selection, catalog)
+}
+
 fn validate_catalog(
     provider: Provider,
     saved_agent: &Value,

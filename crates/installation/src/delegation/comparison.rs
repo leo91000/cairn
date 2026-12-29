@@ -8,6 +8,7 @@ use crate::{
     config::id,
     error::{Error, Result, required},
     native::policy::{self as native, Origin},
+    provider::Provider,
     service::{Service, policy},
     store::Db,
     validation::text,
@@ -307,15 +308,29 @@ fn pin_catalog_effort(engine: &mut Value, catalog: &Value) -> Result<()> {
 }
 
 async fn check_connected_pair(s: &Service, engines: &mut [Value; 2]) -> Result<()> {
-    for provider in ["antigravity", "opencode"] {
-        if engines.iter().any(|e| e["provider"] == provider) {
-            let catalog = if provider == "antigravity" {
-                s.antigravity.models(s).await?
-            } else {
-                s.opencode.models(s).await?
+    for provider in Provider::ALL {
+        let mut catalog = None;
+        for engine in engines
+            .iter_mut()
+            .filter(|e| e["provider"] == provider.as_str())
+        {
+            let needs_route = matches!(provider, Provider::Antigravity | Provider::Opencode);
+            // Custom aliases can run with provider defaults. An explicit
+            // capability must be offered by that model in the catalog.
+            if !needs_route
+                && text(engine, "reasoning").is_empty()
+                && matches!(text(engine, "speed"), "" | crate::models::STANDARD_SPEED)
+            {
+                continue;
+            }
+            let catalog = match &catalog {
+                Some(loaded) => loaded,
+                None => catalog.insert(provider.adapter().model_catalog(s).await?),
             };
-            for engine in engines.iter_mut().filter(|e| e["provider"] == provider) {
-                pin_catalog_effort(engine, &catalog)?;
+            if needs_route {
+                pin_catalog_effort(engine, catalog)?;
+            } else {
+                crate::resume_selection::validate_comparison_settings(provider, engine, catalog)?;
             }
         }
     }

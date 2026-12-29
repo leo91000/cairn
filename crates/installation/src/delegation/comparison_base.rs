@@ -286,6 +286,24 @@ pub(super) mod tests {
             fs::write(source.join("file"), "private edit").unwrap();
 
             let s = Service::new(config).await.unwrap();
+            s.store
+                .set(
+                    "codex-models:",
+                    json!({
+                        "checkedAt": crate::config::now(),
+                        "models": [{
+                            "model": "gpt-5.4",
+                            "supportedReasoningEfforts": [
+                                {"reasoningEffort": "medium"},
+                                {"reasoningEffort": "high"},
+                            ],
+                            "serviceTiers": [{"id": "priority"}],
+                        }],
+                    }),
+                    None,
+                )
+                .await
+                .unwrap();
             let input = serde_json::from_value(json!({
                 "settings": { "name": "Git comparison", "path": source, "sourceMode": mode },
             }))
