@@ -154,6 +154,9 @@ function open(at: number, destination: DraftTarget) {
 }
 
 function saveVocabulary(session: Session) {
+  if (current.value !== session || session.projectKey !== props.projectKey || props.disabled)
+    return false
+  session.savedVocabulary = undefined
   try {
     correctFrench('', session.vocabulary)
   }
@@ -164,9 +167,10 @@ function saveVocabulary(session: Session) {
 
   try {
     if (session.vocabulary.trim())
-      localStorage.setItem(props.projectKey, session.vocabulary)
+      localStorage.setItem(session.projectKey, session.vocabulary)
     else
-      localStorage.removeItem(props.projectKey)
+      localStorage.removeItem(session.projectKey)
+    session.savedVocabulary = session.vocabulary
     session.error = ''
   }
   catch {
@@ -454,9 +458,17 @@ defineExpose({
               </UiButton>
             </div>
           </details>
-          <UiButton v-if="current.phase === 'review'" size="small" @click="saveVocabulary(current) && (current.text = correctFrench(current.original, current.vocabulary))">
-            Reapply to original
-          </UiButton>
+          <div class="mt-2 flex flex-wrap items-center gap-2">
+            <UiButton size="small" @click="saveVocabulary(current)">
+              Save vocabulary
+            </UiButton>
+            <UiButton v-if="current.phase === 'review'" size="small" @click="saveVocabulary(current) && (current.text = correctFrench(current.original, current.vocabulary))">
+              Reapply to original
+            </UiButton>
+            <span v-if="current.savedVocabulary === current.vocabulary" role="status" class="text-xs text-muted">
+              {{ current.vocabulary.trim() ? 'Vocabulary saved.' : 'Vocabulary cleared.' }}
+            </span>
+          </div>
         </details>
         <div v-if="current.phase !== 'choose'" class="flex flex-wrap justify-end gap-2">
           <UiButton @click="discard(current)">

@@ -20,6 +20,7 @@ export interface Session {
   draft: string
   at: number
   vocabulary: string
+  savedVocabulary?: string
   phase: 'choose' | 'starting' | 'listening' | 'processing' | 'confirm' | 'review' | 'failed'
   modal: boolean
   error: string

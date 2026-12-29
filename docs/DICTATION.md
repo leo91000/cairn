@@ -72,7 +72,9 @@ kern=Cairn
 l'appli=l’application
 ```
 
-The vocabulary belongs to the project on this device. Use only public terms,
+The vocabulary belongs to the project on this device. Choose **Save vocabulary**
+to update it without starting the microphone or replacing manual transcript
+edits. To remove the vocabulary, clear the field and save. Use only public terms,
 never credentials. It is not a recognition prompt. The apps suggest whole-word
 corrections after recognition and preserve the original. The node receives no
 vocabulary. Changes to a draft use normal message editing and sending safeguards.

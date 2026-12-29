@@ -331,6 +331,49 @@ test('uploads images and files, previews them and preserves attachments while ed
   await expect(page.getByRole('button', { name: 'Send', exact: true })).toBeEnabled()
 })
 
+test('project vocabulary can be saved and cleared without any recognizer or microphone', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  const actions: string[] = []
+  await page.route('**/dictation', (route) => {
+    actions.push(route.request().postDataJSON().action)
+    return route.fulfill({ json: { nodes: [] } })
+  })
+  await page.addInitScript(() => {
+    Object.defineProperty(window, 'SpeechRecognition', { value: undefined })
+    Object.defineProperty(window, 'webkitSpeechRecognition', { value: undefined })
+    Object.defineProperty(navigator, 'mediaDevices', {
+      value: {
+        getUserMedia() {
+          document.documentElement.dataset.micRequested = 'true'
+          throw new Error('No microphone')
+        },
+      },
+    })
+  })
+
+  await signIn(page, `/chats/${chat.slug}`)
+  for (const [before, after] of [['', 'carne=Cairn'], ['carne=Cairn', ''], ['', '']]) {
+    const dialog = await openDictation(page)
+    await expect(dialog.getByText(/Local dictation requires/)).toBeVisible()
+    await expect(dialog.getByText(/No transcription node available/)).toBeVisible()
+    await dialog.getByText(/Vocabulary ·/).click()
+    const field = dialog.getByLabel('Project vocabulary')
+    await expect(field).toHaveValue(before)
+    if (before !== after) {
+      await field.fill(after)
+      await dialog.getByRole('button', { name: 'Save vocabulary' }).click()
+      await expect(dialog.getByText(after ? 'Vocabulary saved.' : 'Vocabulary cleared.')).toBeVisible()
+    }
+
+    await dialog.getByRole('button', { name: 'Close dialog' }).click()
+    await expect(dialog).toBeHidden()
+  }
+
+  await expect(page.locator('html')).not.toHaveAttribute('data-mic-requested', 'true')
+  expect(actions).toEqual(['status', 'status', 'status'])
+})
+
 test('French local dictation follows edits and returns only to the original draft', async ({ page, workspace }) => {
   await page.setViewportSize({ width: 1440, height: 900 })
   await useRelayForHttpMocks(page)
@@ -376,6 +419,12 @@ test('French local dictation follows edits and returns only to the original draf
   await dialog.getByRole('button', { name: 'Restore original' }).click()
   await expect(transcript).toHaveValue('carne et a c p')
   await transcript.fill('Cairn et ACP')
+  await dialog.getByText(/Vocabulary ·/).click()
+  await dialog.getByLabel('Project vocabulary').fill('carne=Cairn')
+  await dialog.getByRole('button', { name: 'Save vocabulary' }).click()
+  await expect(dialog.getByText('Vocabulary saved.')).toBeVisible()
+  await expect(transcript).toHaveValue('Cairn et ACP')
+  await dialog.getByText(/Vocabulary ·/).click()
   await test.info().attach('dictation-review', { body: await dialog.screenshot({ animations: 'disabled' }), contentType: 'image/png' })
   await dialog.getByRole('button', { name: 'Insert into draft' }).click()
   await expect(message).toHaveValue('Autre test Cairn et ACP ici.')
