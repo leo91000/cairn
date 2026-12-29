@@ -102,7 +102,13 @@ class Capture(unittest.TestCase):
         self.assertFalse(self.comparison(view, "local")["files"])
         self.assertEqual(3, len(self.comparison(view, "branch")["files"]))
         self.assertEqual(self.git("rev-parse", "HEAD^"), self.comparison(view, "commit")["base"])
-        self.assertIsNone(self.after()["base"])
+        # A retry of the same turn must reuse its original authenticated baseline.
+        self.assertEqual(view, self.after())
+        self.write("a.txt", "a\nretry edit\nc\n")
+        retried = self.after()
+        self.assertEqual(self.root, retried["base"])
+        self.assertEqual("dirty before", retried["files"][0]["lines"][1]["text"])
+        self.assertEqual("retry edit", retried["files"][0]["lines"][2]["text"])
 
     def test_rename_delete_binary_untracked_fingerprint_and_limits(self):
         self.before()
@@ -141,6 +147,65 @@ class Capture(unittest.TestCase):
         self.assertNotIn("unsupported name", str(view))
         self.assertEqual("deleted", view["files"][1]["kind"])
 
+    def prepare_pull(self):
+        self.git("clone", "--local", ".", "../client")
+        self.write("upstream.txt", "incoming\n")
+        self.commit("Upstream")
+        self.repo = self.repo.parent / "client"
+        self.git("config", "user.name", "Reviewer")
+        self.git("config", "user.email", "review@example.test")
+
+    def test_plain_pull_fast_forward_excludes_untouched_upstream_file(self):
+        self.prepare_pull()
+        self.before()
+        self.git("pull")
+        self.write("b.txt", "local work\n")
+        self.commit("Local work")
+        view = self.after()
+        self.assertEqual(["b.txt"], [f["path"] for f in view["files"]])
+        self.assertIn("imports excluded", str(view["warnings"]))
+
+    def test_pull_rebase_excludes_untouched_upstream_file(self):
+        self.prepare_pull()
+        self.before()
+        self.write("b.txt", "local work\n")
+        self.commit("Local work")
+        self.git("pull", "--rebase")
+        view = self.after()
+        self.assertEqual(["b.txt"], [f["path"] for f in view["files"]])
+        self.assertIn("imports excluded", str(view["warnings"]))
+
+    def check_same_file_import(self, operation, dirty=False):
+        self.write("a.txt", "upstream\na\nb\nc\n")
+        self.commit("Upstream insert")
+        self.git("checkout", "-b", "topic", self.root)
+        self.write("a.txt", "a\nb\nprevious topic\n")
+        if not dirty:
+            self.commit("Existing topic edit")
+        self.before()
+        self.write("a.txt", "a\nb\nnew topic\n")
+        self.commit("New topic edit")
+        self.git(*operation, "main")
+        view = self.after()
+        self.assertEqual(["a.txt"], [f["path"] for f in view["files"]])
+        self.assertEqual((1, 1), (view["files"][0]["added"], view["files"][0]["removed"]))
+        self.assertEqual([
+            {"oldLine": 1, "newLine": 1, "text": "upstream"},
+            {"oldLine": 2, "newLine": 2, "text": "a"},
+            {"oldLine": 3, "newLine": 3, "text": "b"},
+            {"oldLine": 4, "text": "previous topic"},
+            {"newLine": 4, "text": "new topic"},
+        ], view["files"][0]["lines"])
+
+    def test_merge_preserves_only_new_topic_edit_alongside_upstream_insert(self):
+        self.check_same_file_import(["merge", "--no-edit"])
+
+    def test_rebase_preserves_only_new_topic_edit_alongside_upstream_insert(self):
+        self.check_same_file_import(["rebase"])
+
+    def test_merge_preserves_dirty_baseline_alongside_upstream_insert(self):
+        self.check_same_file_import(["merge", "--no-edit"], dirty=True)
+
     def test_merge_and_rebase_exclude_imports_but_keep_mixed_resolutions(self):
         self.git("checkout", "-b", "topic")
         self.write("a.txt", "topic\n")
@@ -166,6 +231,7 @@ class Capture(unittest.TestCase):
         self.assertIn("resolution", str(rebased["files"]))
 
         self.git("checkout", "-b", "merge-topic", base)
+        self.key = uuid.uuid4().hex
         self.before()
         self.git("merge", "main", status=1)
         self.write("a.txt", "another resolution\n")
@@ -325,6 +391,30 @@ class Capture(unittest.TestCase):
         self.before()
         self.write("a.txt", "another change\n")
         self.assertEqual("a.txt", self.after()["files"][0]["path"])
+
+    def test_only_retire_previous_snapshot_for_a_new_turn(self):
+        root = self.repo.parent / ".cairn-review"
+        self.before()
+        self.after()
+        first = self.key
+        snapshot = root / (first + ".snapshot")
+        self.assertTrue(snapshot.exists())
+        self.capture("before", first, status=1)
+        self.assertTrue(snapshot.exists())
+
+        self.key = str(uuid.uuid4())
+        current = root / (self.key + ".snapshot")
+        self.digest = self.capture("before", first)
+        self.assertFalse(snapshot.exists())
+        self.assertTrue(current.exists())
+        self.assertEqual(self.root, self.after()["base"])
+
+        outside = root.parent / (first + ".snapshot")
+        outside.write_text("unrelated")
+        self.key = uuid.uuid4().hex
+        self.capture("before", "../" + first)
+        self.assertTrue(current.exists())
+        self.assertTrue(outside.exists())
 
     def test_file_list_cap_and_stale_state_cleanup(self):
         self.before()

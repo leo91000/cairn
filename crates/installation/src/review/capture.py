@@ -22,6 +22,7 @@ MAX_PATHS = 25000
 DIR = os.O_DIRECTORY | os.O_NOFOLLOW
 READ = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 OID = re.compile(r"(?:[a-f0-9]{40}|[a-f0-9]{64})")
+KEY = re.compile(r"(?:[a-f0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})")
 GIT_ENV = {
     "PATH": "/usr/bin:/bin",
     "LC_ALL": "C",
@@ -159,6 +160,13 @@ def read_file(path, remaining):
         return ("100755" if info.st_mode & stat.S_IXUSR else "100644"), data
 
 
+def blob_id(head, data):
+    digest = hashlib.sha1() if len(head) == 40 else hashlib.sha256()
+    digest.update(f"blob {len(data)}\0".encode())
+    digest.update(data)
+    return digest.hexdigest()
+
+
 def worktree(head, committed, warnings):
     # Avoid git status and git add. Either can run arbitrary clean filters.
     listing = ["ls-files", "-t", "-z", "--cached", "--others", "--exclude-standard"]
@@ -199,10 +207,7 @@ def worktree(head, committed, warnings):
         blob = None
         if data is not None:
             remaining -= len(data)
-            digest = hashlib.sha1() if len(head) == 40 else hashlib.sha256()
-            digest.update(f"blob {len(data)}\0".encode())
-            digest.update(data)
-            oid = digest.hexdigest()
+            oid = blob_id(head, data)
             blob = [mode, oid]
             if committed.get(path) != blob and mode != "120000" and oid not in contents:
                 if b"\0" in data:
@@ -233,7 +238,7 @@ def overlay(committed, snapshot):
     return result
 
 
-def before(root, key):
+def before(root, key, previous):
     head = resolve("HEAD")
     warnings = set()
     data = encode(worktree(head, tree(head, warnings), warnings))
@@ -242,10 +247,16 @@ def before(root, key):
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
     with os.fdopen(os.open(key, flags, 0o600, dir_fd=root), "wb") as target:
         target.write(data)
+    if KEY.fullmatch(previous) and previous + ".snapshot" != key:
+        obsolete = previous + ".snapshot"
+        with contextlib.suppress(OSError):
+            info = os.stat(obsolete, dir_fd=root, follow_symlinks=False)
+            if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                os.unlink(obsolete, dir_fd=root)
     print(hashlib.sha256(data).hexdigest())
 
 
-def load(root, key, digest, consume):
+def load(root, key, digest):
     with os.fdopen(os.open(key, READ, dir_fd=root), "rb") as source:
         info = os.fstat(source.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > MAX_STATE:
@@ -253,8 +264,8 @@ def load(root, key, digest, consume):
         data = source.read(MAX_STATE + 1)
         if hashlib.sha256(data).hexdigest() != digest:
             raise Unavailable
-    if consume:
-        os.unlink(key, dir_fd=root)
+    # Retries can arrive after a terminal capture. Reuse this authenticated
+    # state until orphan cleanup instead of silently shifting the turn base.
     return json.loads(data)
 
 
@@ -434,15 +445,17 @@ def import_parents(base, head):
     for sha, action in log:
         if sha == base:
             break
-        if action.startswith(b"rebase (finish):"):
+        # Pull inherits its own reflog action even when it invokes rebase.
+        step = re.match(rb"^(?:rebase|pull(?: .+?)?) \(([a-z]+)\):", action)
+        if step and step[1] == b"finish":
             rebased = sha
-        if action.startswith(b"rebase (start):"):
+        if step and step[1] == b"start":
             previous = next(log, None)
             if (not previous or merge_base(rebased, sha) != sha
                     or merge_base(head, rebased) != rebased):
                 raise Unavailable
             return previous[0], sha, rebased
-        if action.startswith((b"pull ", b"merge ")) and action.endswith(b": Fast-forward"):
+        if re.fullmatch(rb"(?:pull|merge)(?: .*)?: Fast-forward", action):
             previous = next(log, None)
             if not previous or merge_base(head, sha) != sha:
                 raise Unavailable
@@ -462,19 +475,19 @@ def import_parents(base, head):
     raise Unavailable
 
 
-def clean_merge(topic, common, incoming, actual, contents):
+def merge_text(topic, common, incoming, contents):
     # Reproduce only straightforward textual merges. No checkout attributes,
     # merge drivers or object writes. A conflict exits nonzero, even when a
     # human later resolved it by choosing exactly the incoming file.
-    blobs = (topic, common, incoming, actual)
+    blobs = (topic, common, incoming)
     if not all(blobs) or len({blob[0] for blob in blobs}) != 1:
-        return False
+        raise Unavailable
     with contextlib.ExitStack() as stack:
         inputs = []
-        for blob in blobs[:3]:
+        for blob in blobs:
             data = blob_bytes(blob, contents)
             if b"\0" in data:
-                return False
+                raise Unavailable
             fd = os.memfd_create("review")
             stack.callback(os.close, fd)
             if os.write(fd, data) != len(data):
@@ -483,7 +496,7 @@ def clean_merge(topic, common, incoming, actual, contents):
         merged = git("merge-file", "--stdout", "--quiet",
                      *(f"/dev/fd/{fd}" for fd in inputs),
                      cwd="/", descriptors=tuple(inputs), limit=MAX_BLOB)
-    return merged == blob_bytes(actual, contents)
+    return merged
 
 
 def exclude_imports(view, initial, final, start, conflicts, warnings, contents, deadline):
@@ -504,35 +517,49 @@ def exclude_imports(view, initial, final, start, conflicts, warnings, contents, 
 
     mixed = False
     excluded = False
+    remaining = 8 * MIB
     for path in sorted(common.keys() | incoming.keys()):
         ancestor, theirs = common.get(path), incoming.get(path)
         if ancestor == theirs:
             continue
         before, ours, actual = initial.get(path), topic.get(path), merged.get(path)
-        if path in start["dirty"] or path in conflicts or before not in (ancestor, ours):
+        if path in conflicts or path in start["conflicts"]:
             mixed = True
             continue
 
-        if ours != ancestor:
-            try:
-                if time.monotonic() >= deadline or not clean_merge(
-                        ours, ancestor, theirs, actual, contents):
-                    mixed = True
-                    continue
-            except (OSError, Unavailable):
-                mixed = True
-                continue
-            if before == ancestor and actual == theirs:
-                # The same change appeared on both sides during the turn.
-                mixed = True
-                continue
-        elif actual != theirs:
+        try:
+            if ours != ancestor:
+                if (time.monotonic() >= deadline or not actual or not ours
+                        or actual[0] != ours[0] or (before != ours and actual == theirs)):
+                    raise Unavailable
+                expected = merge_text(ours, ancestor, theirs, contents)
+                if expected != blob_bytes(actual, contents):
+                    raise Unavailable
+            elif actual != theirs:
+                raise Unavailable
+
+            if before == ours:
+                baseline = actual
+            elif before == ancestor:
+                baseline = theirs
+            else:
+                # The topic had edits both before and during the turn. Replay
+                # only the verified upstream changes onto the starting bytes.
+                # This transient comparison blob never enters Git's object store.
+                if time.monotonic() >= deadline:
+                    raise Unavailable
+                adjusted = merge_text(before, ancestor, theirs, contents)
+                oid = blob_id(start["head"], adjusted)
+                if oid not in contents:
+                    remaining -= len(adjusted)
+                    if remaining < 0:
+                        raise Unavailable
+                    contents[oid] = base64.b64encode(adjusted).decode()
+                baseline = [before[0], oid]
+        except (OSError, Unavailable):
             mixed = True
             continue
 
-        # Preserve topic edits made during the turn. Pre-existing topic edits
-        # are already in the clean merge result, as are all incoming lines.
-        baseline = actual if before == ours else theirs
         if baseline:
             initial[path] = baseline
         else:
@@ -577,7 +604,7 @@ def revision(head, committed, branch, deadline, kind, warnings):
     return view
 
 
-def after(root, key, digest, consume, branch, deadline):
+def after(root, key, digest, branch, deadline):
     head = resolve("HEAD")
     warnings = set()
     committed = tree(head, warnings)
@@ -603,7 +630,7 @@ def after(root, key, digest, consume, branch, deadline):
             start = dict(head=base, dirty={}, contents={}, skipped=[], conflicts=[])
             view["warnings"].append("Opened during this turn. Compared against the initial checkout commit.")
         else:
-            start = load(root, key, digest, consume)
+            start = load(root, key, digest)
         omissions.update(start.get("warnings", []))
         initial = overlay(tree(start["head"], omissions), start)
         view["base"] = start["head"]
@@ -633,7 +660,8 @@ def expire(root, current):
         for index, entry in enumerate(entries):
             if index >= 1024:
                 break
-            if entry.name != current and re.fullmatch(r"[a-f0-9-]{32,36}\.snapshot", entry.name):
+            if (entry.name != current and entry.name.endswith(".snapshot")
+                    and KEY.fullmatch(entry.name.removesuffix(".snapshot"))):
                 with contextlib.suppress(OSError):
                     info = entry.stat(follow_symlinks=False)
                     if stat.S_ISREG(info.st_mode) and info.st_mtime < cutoff:
@@ -642,7 +670,7 @@ def expire(root, current):
 
 def main():
     phase, key, *options = sys.argv[1:]
-    if phase not in ("before", "after", "progress") or not re.fullmatch(r"[a-f0-9-]{32,36}", key):
+    if phase not in ("before", "after", "progress") or not KEY.fullmatch(key):
         raise Unavailable
     deadline = time.monotonic() + 8
     key += ".snapshot"
@@ -662,11 +690,11 @@ def main():
             raise Unavailable
         if phase == "before":
             expire(root, key)
-            before(root, key)
+            before(root, key, options[0] if options else "")
             return
         digest = options[0] if options else ""
         branch = options[1] if len(options) > 1 else ""
-        data = encode(after(root, key, digest, phase == "after", branch, deadline))
+        data = encode(after(root, key, digest, branch, deadline))
         if len(data) >= MIB:
             raise Unavailable
         sys.stdout.buffer.write(data + b"\n")
