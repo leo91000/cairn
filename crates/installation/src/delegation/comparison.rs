@@ -500,7 +500,7 @@ fn parse_report(raw: &str, plan: &[String]) -> Option<Report> {
         .strip_prefix("```json")
         .and_then(|body| body.strip_suffix("```"))
         .unwrap_or(raw);
-    let report: Report = serde_json::from_str(raw).ok()?;
+    let mut report: Report = serde_json::from_str(raw).ok()?;
     if report.summary.trim().is_empty()
         || report.tests.len() != plan.len()
         || report.tests.iter().zip(plan).any(|(test, command)| {
@@ -516,6 +516,8 @@ fn parse_report(raw: &str, plan: &[String]) -> Option<Report> {
     {
         return None;
     }
+    let mut seen = std::collections::HashSet::new();
+    report.files.retain(|file| seen.insert(file.clone()));
     Some(report)
 }
 

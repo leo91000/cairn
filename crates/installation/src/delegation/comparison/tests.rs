@@ -263,7 +263,9 @@ async fn only_matching_reports_count_and_selection_freezes_the_result() {
     let parent = &started["chatId"];
     let [a, b] = candidates(&started);
     f.s.chat_tick(&HashSet::new()).await.unwrap();
-    finish(&f.s, &a, RunStatus::Succeeded, &report().to_string()).await;
+    let mut duplicate = report();
+    duplicate["files"] = json!(["shared", "left", "shared", "left"]);
+    finish(&f.s, &a, RunStatus::Succeeded, &duplicate.to_string()).await;
     f.s.store
         .change_run(
             &a,
@@ -283,6 +285,7 @@ async fn only_matching_reports_count_and_selection_freezes_the_result() {
     let view = read(&f.s, parent).await;
     let first = &view["candidates"][0];
     assert_eq!(first["state"], "complete");
+    assert_eq!(first["files"], json!(["shared", "left"]));
     assert_eq!(first["tests"], json!(["skipped"]));
     assert_eq!(first["changedTests"], true);
     assert_eq!(first["observedProvider"], "codex");
