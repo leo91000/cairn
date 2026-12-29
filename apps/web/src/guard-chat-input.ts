@@ -1,5 +1,5 @@
 import { notify } from './api'
-import { redactSecrets } from './sensitive-text'
+import { redactPaste, redactSecrets } from './sensitive-text'
 
 // Secondary chat inputs do not support sending false positives. Capture before
 // v-model so even the in-memory questionnaire draft only sees the redaction.
@@ -12,14 +12,15 @@ export function guardChatInput(event: Event) {
     const text = (event as ClipboardEvent).clipboardData?.getData('text/plain')
     if (!text || field.disabled || field.readOnly)
       return
-    const insertion = redactSecrets(text)
     const before = field.value.slice(0, field.selectionStart!)
     const after = field.value.slice(field.selectionEnd!)
-    const next = before + insertion + after
-    if (insertion === text && redactSecrets(next) === next)
+    const next = redactPaste(before, text, after)
+    if (next === before + text + after)
       return
     event.preventDefault()
-    field.setRangeText(insertion, field.selectionStart!, field.selectionEnd!, 'end')
+    field.value = next
+    const caret = next.endsWith(after) ? next.length - after.length : next.length
+    field.setSelectionRange(caret, caret)
   }
 
   const safe = redactSecrets(field.value)

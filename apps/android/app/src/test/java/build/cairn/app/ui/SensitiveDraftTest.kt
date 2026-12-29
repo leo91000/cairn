@@ -15,6 +15,32 @@ import org.robolectric.annotation.Config
 @Config(sdk = [36])
 class SensitiveDraftTest {
     @Test
+    fun overlappingTokensAndSurroundingCredentialsAreMaskedTogether() {
+        val token = "ghp_0123456789abcdefghij"
+        for ((prefix, paste) in
+            listOf(
+                "password=" to "$token/SYNTHETIC_TAIL",
+                "Bearer " to "prefix$token/ENDING+PLACEHOLDER",
+            )) {
+            val text = prefix + paste
+            assertEquals("[secret retiré]", protectedComment(text, prefix.length until text.length))
+            for (manual in listOf(false, true)) {
+                val composer = ComposerState(ChatDraft(text = prefix))
+                if (manual) composer.review.hide(composer.field, paste)
+                else
+                    composer.field.edit {
+                        replace(length, length, paste)
+                        with(composer.review) { transformInput() }
+                    }
+                val marker = hiddenMarker.matchEntire(composer.text)!!.value
+                assertEquals(marker, composer.draft(null).text)
+                composer.review.include(marker, composer.text)
+                assertEquals(text, composer.review.forDelivery(composer.text, composer.text))
+            }
+        }
+    }
+
+    @Test
     fun unquotedAssignmentsNeverSplitMarkersFromAutomaticOrManualPaste() {
         val token = "ghp_0123456789abcdefghij"
         for (manual in listOf(false, true)) {
@@ -38,7 +64,10 @@ class SensitiveDraftTest {
     @Test
     fun matchPasteAndContextSeparatelyWithoutAbsorbingAdjacentWords() {
         val token = "sk-proj-0123456789abcdefghij"
-        assertEquals("left[secret retiré]right", protectedComment("left${token}right", "leftright"))
+        assertEquals(
+            "left[secret retiré]right",
+            protectedComment("left${token}right", 4 until 4 + token.length),
+        )
         val task = "Task-abcdefghijklmnop"
         val composer = ComposerState(ChatDraft(text = "leftright"))
         composer.field.edit {

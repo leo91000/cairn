@@ -1,28 +1,83 @@
 import patterns from '../../../packages/contracts/generated/sensitive-patterns.json'
 
 const detector = new RegExp(Object.values(patterns).join('|'), 'gi')
+const token = new RegExp(`^(?:${patterns.token})$`, 'i')
 export const hiddenMarkers = /⟦hidden \d+⟧/g
 
-export function redactSecrets(text: string, replace: (value: string) => string = () => '⟦hidden⟧') {
-  if (!text.includes('⟦hidden '))
-    return text.replace(detector, replace)
+interface Range {
+  start: number
+  end: number
+}
 
+function ranges(text: string, offset = 0): Range[] {
   // An unquoted assignment can end at the space inside a numbered marker.
   // Include the complete marker so an outer detection can own the fresh paste.
   const markers = text.matchAll(hiddenMarkers)
   let marker = markers.next().value
-  let result = ''
-  let end = 0
+  const result: Range[] = []
   for (const match of text.matchAll(detector)) {
-    result += text.slice(end, match.index)
-    end = match.index + match[0].length
+    let end = match.index + match[0].length
     while (marker && marker.index < end) {
       end = Math.max(end, marker.index + marker[0].length)
       marker = markers.next().value
     }
 
-    result += replace(text.slice(match.index, end))
+    result.push({ start: offset + match.index, end: offset + end })
   }
 
-  return result + text.slice(end)
+  return result
+}
+
+function redactRanges(text: string, matches: Range[], replace: (value: string) => string) {
+  let result = ''
+  let cursor = 0
+  for (const { start, end } of matches) {
+    result += text.slice(cursor, start) + replace(text.slice(start, end))
+    cursor = end
+  }
+
+  return result + text.slice(cursor)
+}
+
+export function redactSecrets(text: string, replace: (value: string) => string = () => '⟦hidden⟧') {
+  if (!text.includes('⟦hidden '))
+    return text.replace(detector, replace)
+
+  return redactRanges(text, ranges(text), replace)
+}
+
+export function redactPaste(
+  before: string,
+  insertion: string,
+  after: string,
+  replace: (value: string) => string = () => '⟦hidden⟧',
+  manual = false,
+) {
+  const text = before + insertion + after
+  const end = before.length + insertion.length
+  const raw = manual ? [{ start: before.length, end }] : ranges(insertion, before.length)
+  const last = raw.at(-1)
+  const context = ranges(text)
+
+  // A standalone token pasted against another word must not swallow that word.
+  // Keep the full contextual span for enclosing assignments and bearer values.
+  if (last?.end === end && after) {
+    for (const range of context) {
+      if (range.start === last.start && range.end > end && token.test(text.slice(range.start, range.end)))
+        range.end = end
+    }
+  }
+
+  // Inspect both original strings before replacing either. Masking a token
+  // first can split a larger credential and leave its prefix or suffix behind.
+  const merged: Range[] = []
+  for (const range of [...raw, ...context].sort((a, b) => a.start - b.start)) {
+    const previous = merged.at(-1)
+    if (previous && range.start < previous.end)
+      previous.end = Math.max(previous.end, range.end)
+    else
+      merged.push(range)
+  }
+
+  return redactRanges(text, merged, replace)
 }

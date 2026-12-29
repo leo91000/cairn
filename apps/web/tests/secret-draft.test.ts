@@ -2,7 +2,7 @@ import { expect, it, vi } from 'vitest'
 import { watch } from 'vue'
 import examples from '../../../tests/fixtures/sensitive-text.json'
 import { secretDraft } from '../src/secret-draft'
-import { redactSecrets } from '../src/sensitive-text'
+import { redactPaste, redactSecrets } from '../src/sensitive-text'
 
 it.each(examples)('recognizes the shared sensitive text corpus, case %#', ({ text, matches }) => {
   const values: string[] = []
@@ -131,12 +131,12 @@ it('checks surrounding assignments after the clipboard without expanding previou
   const privacy = secretDraft(vi.fn())
   privacy.draft.value = token
   expect(privacy.insert('password="⟦hidden 1⟧ ', `${key} and ${token}`, '" done')).toBe(true)
-  expect(privacy.draft.value).toBe('⟦hidden 4⟧ done')
+  expect(privacy.draft.value).toBe('⟦hidden 2⟧ done')
   expect(privacy.detections.value).toHaveLength(1)
   privacy.detections.value[0]!.include = true
   expect(privacy.prepare(privacy.draft.value, () => true)?.text).toBe(`password="⟦hidden 1⟧ ${key} and ${token}" done`)
   expect(privacy.insert('API_KEY=', 'synthetic-only-value', '')).toBe(true)
-  expect(privacy.draft.value).toBe('⟦hidden 5⟧')
+  expect(privacy.draft.value).toBe('⟦hidden 3⟧')
 })
 
 it.each([false, true])('keeps an unquoted assignment around a marker intact, manual hiding = %s', (manual) => {
@@ -144,9 +144,33 @@ it.each([false, true])('keeps an unquoted assignment around a marker intact, man
   privacy.hideNext.value = manual
   const value = manual ? 'unrecognized example' : token
   expect(privacy.insert('password=demo-', value, ' then')).toBe(true)
-  expect(privacy.draft.value).toBe('⟦hidden 2⟧ then')
+  expect(privacy.draft.value).toBe('⟦hidden 1⟧ then')
   expect(privacy.detections.value).toHaveLength(1)
   privacy.detections.value[0]!.include = true
   expect(privacy.prepare(privacy.draft.value, () => true)?.text).toBe(`password=demo-${value} then`)
-  expect(privacy.prepare(privacy.draft.value, () => true)?.text).toBe('⟦hidden 2⟧ then')
+  expect(privacy.prepare(privacy.draft.value, () => true)?.text).toBe('⟦hidden 1⟧ then')
+})
+
+it.each([
+  ['password=', `${token}/SYNTHETIC_TAIL`],
+  ['Bearer ', `prefix${token}/ENDING+PLACEHOLDER`],
+  ['password=demo-', token],
+])('masks the complete contextual value before storage, case %#', (prefix, value) => {
+  const privacy = secretDraft(vi.fn())
+  const written: string[] = []
+  watch(privacy.draft, text => written.push(text), { flush: 'sync' })
+  expect(privacy.insert(prefix, value, ' kept')).toBe(true)
+  expect(written).toEqual(['⟦hidden 1⟧ kept'])
+  expect(redactPaste(prefix, value, ' kept')).toBe('⟦hidden⟧ kept')
+  privacy.detections.value[0]!.include = true
+  expect(privacy.prepare(privacy.draft.value, () => true)?.text).toBe(`${prefix}${value} kept`)
+})
+
+it('keeps restored markers intact inside new matches without exposing any previous original', () => {
+  const privacy = secretDraft(vi.fn())
+  privacy.draft.value = token
+  privacy.draft.value = `password=demo-${privacy.draft.value} kept`
+  expect(privacy.draft.value).toBe('⟦hidden 2⟧ kept')
+  privacy.detections.value[0]!.include = true
+  expect(privacy.prepare(privacy.draft.value, () => true)?.text).toBe('password=demo-⟦hidden 1⟧ kept')
 })

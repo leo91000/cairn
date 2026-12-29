@@ -27,6 +27,25 @@ import org.junit.Assert.*
 abstract class ImagePasteCases {
     @get:Rule val compose = createAndroidComposeRule<ComponentActivity>()
 
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun secondaryPasteUsesTheSelectionEvenWhenANeighborRepeatsTheFirstLetter() {
+        var draft by mutableStateOf("lefts")
+        compose.setContent {
+            CairnTheme { ProtectedField("Message", draft, { draft = it }) }
+        }
+        val field = compose.onNode(hasSetTextAction())
+        field.performClick()
+        field.performTextInputSelection(androidx.compose.ui.text.TextRange(4))
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        compose.runOnIdle {
+            app.getSystemService(ClipboardManager::class.java)
+                .setPrimaryClip(ClipData.newPlainText("fixture", "sk-0123456789abcdefghij"))
+        }
+        field.performSemanticsAction(SemanticsActions.PasteText)
+        compose.runOnIdle { assertEquals("left[secret retiré]s", draft) }
+    }
+
     @Test
     fun pastingTokensBetweenWordsMasksOnlyTheClipboardMatches() {
         val composer = ComposerState(ChatDraft(text = "leftright"))

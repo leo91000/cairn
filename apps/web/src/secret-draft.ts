@@ -1,5 +1,5 @@
 import { computed, ref } from 'vue'
-import { hiddenMarkers as markers, redactSecrets } from './sensitive-text'
+import { hiddenMarkers as markers, redactPaste, redactSecrets } from './sensitive-text'
 
 interface Detection {
   marker: string
@@ -79,8 +79,6 @@ export function secretDraft(detected: (count: number) => void) {
   }
 
   function insert(before: string, text: string, after: string) {
-    // A neighbouring word can hide a token boundary or look like part of
-    // the token. Match clipboard text first, then check contextual assignments.
     const reserved = new Set((before + text + after).match(markers))
     const inserted = new Map<string, string>()
 
@@ -90,8 +88,8 @@ export function secretDraft(detected: (count: number) => void) {
       return marker
     }
 
-    const next = before + (hideNext.value ? replace(text) : redactSecrets(text, replace)) + after
-    if (!inserted.size && redactSecrets(next) === next)
+    const next = redactPaste(before, text, after, replace, hideNext.value)
+    if (!inserted.size)
       return false
     hideNext.value = false
     edit(next, inserted)

@@ -528,12 +528,17 @@ test('recognized secrets stay out of ordinary answer drafts and submissions', as
   const answer = card.getByLabel('Your answer', { exact: true })
   await answer.fill('before ghp_0123456789abcdefghij after')
   await expect(answer).toHaveValue('before ⟦hidden⟧ after')
-  await answer.evaluate((field) => {
+  const paste = (text: string) => answer.evaluate((field, text) => {
     const clipboardData = new DataTransfer()
-    clipboardData.setData('text/plain', 'sk-proj-0123456789abcdefghij')
+    clipboardData.setData('text/plain', text)
     field.dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true }))
-  })
-  const safe = 'before ⟦hidden⟧ after⟦hidden⟧'
+  }, text)
+  await paste('sk-proj-0123456789abcdefghij')
+  await expect(answer).toHaveValue('before ⟦hidden⟧ after⟦hidden⟧')
+  await answer.press('End')
+  await page.keyboard.insertText(' Bearer ')
+  await paste('prefixghp_0123456789abcdefghij/ENDING+PLACEHOLDER')
+  const safe = 'before ⟦hidden⟧ after⟦hidden⟧ ⟦hidden⟧'
   await expect(answer).toHaveValue(safe)
   await page.evaluate(() => window.questionnaireLeave())
   await expect(card).toHaveCount(0)

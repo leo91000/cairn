@@ -211,9 +211,10 @@ internal fun ChatFollowups(
                 ActionIcon("Fermer", CairnIcons.Close, enabled = !busy) { edit(null) }
             }
             Spacer(Modifier.height(12.dp))
+            val (input, change) = protectedEditor(body) { body = it }
             OutlinedTextField(
-                value = body,
-                onValueChange = { body = protectedComment(it, body) },
+                value = input,
+                onValueChange = change,
                 modifier = Modifier.fillMaxWidth(),
                 enabled = !busy,
                 label = { Text("Message") },

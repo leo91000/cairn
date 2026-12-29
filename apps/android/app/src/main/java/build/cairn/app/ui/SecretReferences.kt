@@ -164,10 +164,10 @@ internal fun ReferencePicker(
                     browsing = false
                 }
         }
-        Field(
+        ProtectedField(
             "Référence op://",
             value.reference,
-            { choose(ReferenceSelection(value.accountId, protectedComment(it, value.reference))) },
+            { choose(ReferenceSelection(value.accountId, it)) },
             enabled = enabled,
             keyboardOptions = InputKeyboards.Password,
         )
@@ -365,7 +365,7 @@ private fun ProfileEditor(
         Button(onClick = { editing = true }) { Text("Ajouter une référence") }
         return
     }
-    Field("Nom", name, { name = protectedComment(it, name) }, enabled = !busy)
+    ProtectedField("Nom", name, { name = it }, enabled = !busy)
     ReferencePicker(api, agentId, catalog, initial, !busy, false) { checked = it }
     if (current != null) {
         Text(

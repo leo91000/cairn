@@ -16,6 +16,7 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
 import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.hiddenMarker
+import build.cairn.app.data.sensitiveRanges
 import build.cairn.app.data.sensitiveText
 
 /**
@@ -42,36 +43,35 @@ internal class SensitiveDraft : InputTransformation {
     override fun TextFieldBuffer.transformInput() {
         val candidate = asCharSequence().toString()
         if (candidate == originalText.toString()) return
-        // A word before a pasted sk- token can hide its boundary. Scan each inserted
-        // fragment first, before considering assignments completed by the edit.
-        val fragments = List(changes.changeCount) { changes.getRange(it) }
-        val fresh = replaceDetections(fragments)
+        val insertions =
+            List(changes.changeCount) {
+                val range = changes.getRange(it)
+                range.min until range.max
+            }
+        val fresh = replaceDetections(sensitiveRanges(candidate, insertions))
         mask(fresh)
     }
 
     private fun TextFieldBuffer.replaceDetections(
-        fragments: List<TextRange>,
+        ranges: List<IntRange>,
         fresh: Set<String> = emptySet(),
     ): Set<String> {
         val candidate = asCharSequence().toString()
         val markers = hiddenMarker.findAll(candidate).toList()
         val reserved = markers.map { it.value }.toSet()
         var markerIndex = 0
-        val detections = fragments.flatMap { range ->
-            sensitiveText.findAll(candidate.substring(range.min, range.max)).map {
-                val start = range.min + it.range.first
-                var end = range.min + it.range.last + 1
-                // An unquoted assignment can end at the space inside a marker.
-                // Keep every intersected marker whole, including earlier redactions.
-                while (markerIndex < markers.size && markers[markerIndex].range.first < end) {
-                    end = maxOf(end, markers[markerIndex++].range.last + 1)
-                }
-                val original =
-                    hiddenMarker.replace(candidate.substring(start, end)) { marker ->
-                        if (marker.value in fresh) values.getValue(marker.value) else marker.value
-                    }
-                (start until end) to capture(original, reserved)
+        val detections = ranges.map { range ->
+            var end = range.last + 1
+            // An unquoted assignment can end at the space inside a marker.
+            // Keep every intersected marker whole, including earlier redactions.
+            while (markerIndex < markers.size && markers[markerIndex].range.first < end) {
+                end = maxOf(end, markers[markerIndex++].range.last + 1)
             }
+            val original =
+                hiddenMarker.replace(candidate.substring(range.first, end)) { marker ->
+                    if (marker.value in fresh) values.getValue(marker.value) else marker.value
+                }
+            (range.first until end) to capture(original, reserved)
         }
         detections.asReversed().forEach { (range, marker) ->
             replace(range.first, range.last + 1, marker)
@@ -81,7 +81,8 @@ internal class SensitiveDraft : InputTransformation {
 
     private fun TextFieldBuffer.mask(fresh: Set<String> = emptySet()) {
         revoke()
-        val context = replaceDetections(listOf(TextRange(0, length)), fresh)
+        val matches = sensitiveText.findAll(asCharSequence()).map { it.range }.toList()
+        val context = replaceDetections(matches, fresh)
         reconcile(asCharSequence().toString())
         val count = (context + fresh).count { it in values }
         if (count > 0) Analytics.secretDetected(count)
@@ -100,12 +101,13 @@ internal class SensitiveDraft : InputTransformation {
 
     fun hide(field: TextFieldState, value: String) {
         field.edit {
-            val marker =
-                capture(value, hiddenMarker.findAll(asCharSequence()).map { it.value }.toSet())
             val start = selection.min
-            replace(start, selection.max, marker)
-            selection = TextRange(start + marker.length)
-            mask(setOf(marker))
+            replace(start, selection.max, value)
+            val end = start + value.length
+            selection = TextRange(end)
+            val ranges =
+                sensitiveRanges(asCharSequence().toString(), listOf(start until end), manual = true)
+            mask(replaceDetections(ranges))
         }
         Analytics.secretReviewed("hide")
     }

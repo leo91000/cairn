@@ -34,7 +34,6 @@ import build.cairn.app.data.ChatSideQuestion
 import build.cairn.app.data.TimelineCard
 import build.cairn.app.data.Workspace
 import build.cairn.app.data.codingAgents
-import build.cairn.app.data.protectedComment
 import build.cairn.contracts.AskChatSideQuestionInput
 import build.cairn.contracts.ChatSideQuestionInput
 import build.cairn.contracts.SideQuestionInput
@@ -503,9 +502,10 @@ private fun ColumnScope.SideQuestionContent(
     }
     if (chat.canAskSideQuestion) {
         if (!compact) SideQuestionContext(side)
+        val (input, change) = protectedEditor(side.text) { side.editText(it.takeCodePoints(4000)) }
         OutlinedTextField(
-            value = side.text,
-            onValueChange = { side.editText(protectedComment(it, side.text).takeCodePoints(4000)) },
+            value = input,
+            onValueChange = change,
             enabled = !state.busy,
             maxLines = if (compact) 1 else 4,
             shape = RoundedCornerShape(20.dp),
