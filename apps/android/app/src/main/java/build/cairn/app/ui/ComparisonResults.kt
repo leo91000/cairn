@@ -21,7 +21,6 @@ import build.cairn.contracts.ModelComparison
 import build.cairn.contracts.UpdateModelComparisonInput
 import build.cairn.contracts.getModelComparison
 import build.cairn.contracts.updateModelComparison
-import java.util.UUID
 import kotlinx.coroutines.CancellationException
 
 internal fun comparisonState(state: String) =
@@ -63,6 +62,7 @@ internal fun ComparisonResults(
 ) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     var comparison by remember(chatId) { mutableStateOf<ModelComparison?>(null) }
+    var pendingRetries by remember(chatId) { mutableStateOf(emptySet<String>()) }
     var failure by remember(chatId) { mutableStateOf<String?>(null) }
     var revision by remember(chatId) { mutableIntStateOf(0) }
     Poll(
@@ -72,7 +72,9 @@ internal fun ComparisonResults(
         val expected = revision
         try {
             val current = vm.api.getModelComparison(ChatInput(chatId = chatId))
+            val pending = vm.comparisonReceipts.pendingRetries(state, current)
             if (expected == revision) {
+                pendingRetries = pending
                 comparison = current
                 failure = null
             }
@@ -90,30 +92,31 @@ internal fun ComparisonResults(
 
     fun act(action: String, candidate: String?) {
         vm.perform {
+            val target = api
+            val workspace = vm.state.value
             val requestId =
-                if (action == "retry" && candidate != null)
-                    pendingComparisonRetries.getOrPut(candidate) { UUID.randomUUID().toString() }
-                else null
+                if (action == "retry" && candidate != null) {
+                    val id = comparisonReceipts.retry(workspace, candidate)
+                    pendingRetries += candidate
+                    id
+                } else null
+            val request =
+                UpdateModelComparisonInput(
+                    chatId = chatId,
+                    action = action,
+                    candidateId = candidate,
+                    requestId = requestId,
+                )
             val updated =
                 try {
-                    api.updateModelComparison(
-                        UpdateModelComparisonInput(
-                            chatId = chatId,
-                            action = action,
-                            candidateId = candidate,
-                            requestId = requestId,
-                        )
-                    )
+                    target.updateModelComparison(request)
                 } catch (e: Exception) {
                     if (e is CancellationException) throw e
                     if (e is ApiException && e.status in listOf(401, 403, 404)) comparison = null
                     revision++
                     throw e
                 }
-            // A poll alone cannot confirm a retry. The trial may already have failed again.
-            if (candidate != null) pendingComparisonRetries.remove(candidate)
-            if (updated.stopped)
-                updated.candidates.forEach { pendingComparisonRetries.remove(it.chatId) }
+            pendingRetries = comparisonReceipts.pendingRetries(workspace, updated, request)
             // Supersede any read still in flight before rendering the new state.
             revision++
             comparison = updated
@@ -152,7 +155,7 @@ internal fun ComparisonResults(
             readOnly,
             openChat,
             ::act,
-            vm.pendingComparisonRetries.keys,
+            pendingRetries,
         )
     }
 }

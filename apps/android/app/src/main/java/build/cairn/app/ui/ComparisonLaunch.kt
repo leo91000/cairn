@@ -222,9 +222,15 @@ internal fun CompareModels(
                     onClick = {
                         vm.perform {
                             sendingDraft(draftKey) {
-                                composer.comparison = launch
-                                draftProgress(draftKey, open()) { it.copy(comparison = launch) }
-                                val parent = api.startModelComparison(launch)
+                                val target = api
+                                val parent =
+                                    comparisonReceipts.launch(vm.state.value, launch) { request ->
+                                        composer.comparison = request
+                                        draftProgress(draftKey, open()) {
+                                            it.copy(comparison = request)
+                                        }
+                                        target.startModelComparison(request)
+                                    }
                                 Analytics.comparisonStarted(
                                     launch.maxConcurrentTasks,
                                     launch.tests.size,

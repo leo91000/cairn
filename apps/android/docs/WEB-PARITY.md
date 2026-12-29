@@ -14,6 +14,11 @@ reported by the candidates. Readers can inspect either conversation, and
 authorized users can stop one or both tasks, retry an eligible candidate or
 choose a solution and continue in that conversation.
 
+Android keeps unconfirmed request IDs across process restarts until confirmation
+or local logout. Re-entering the same task and settings at the same revision
+reuses the launch ID. Reopening the comparison restores pending retry IDs.
+Only a digest of the launch input is saved alongside the scoped ID.
+
 ## Bot feedback (2026-12-27)
 
 Web and Android render the Discord feedback switch from the same package.

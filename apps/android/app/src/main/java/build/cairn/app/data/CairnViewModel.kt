@@ -285,9 +285,7 @@ internal constructor(
     /** Conversations whose first message left after another page of the same draft took over. */
     val sentDrafts = androidx.compose.runtime.mutableStateMapOf<String, String>()
 
-    /** A lost retry response can leave the same candidate eligible for another attempt. */
-    internal val pendingComparisonRetries =
-        androidx.compose.runtime.mutableStateMapOf<String, String>()
+    internal val comparisonReceipts = ComparisonReceipts(application)
 
     fun showDraft(key: String) {
         shownDrafts[key] = (shownDrafts[key] ?: 0) + 1
@@ -313,7 +311,6 @@ internal constructor(
         chatDrafts.clear()
         deletedChatDrafts.clear()
         sentDrafts.clear()
-        pendingComparisonRetries.clear()
     }
 
     val notifications = NotificationPreferences(application)
@@ -1272,6 +1269,7 @@ internal constructor(
                 Analytics.reset()
                 connection = null
                 mutable.update { Workspace(ready = true, origin = it.origin, busy = it.busy) }
+                comparisonReceipts.clear()
             }
         }
     }

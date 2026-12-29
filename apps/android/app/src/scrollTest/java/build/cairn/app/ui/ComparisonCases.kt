@@ -145,7 +145,7 @@ abstract class ComparisonCases {
                                         wireJson.decodeFromString<StartModelComparisonInput>(
                                             request.body.readUtf8()
                                         )
-                                    if (launches.size == 1)
+                                    if (launches.size <= 2)
                                         return MockResponse()
                                             .setResponseCode(503)
                                             .setBody("""{"error":"Réponse interrompue"}""")
@@ -199,16 +199,16 @@ abstract class ComparisonCases {
                     }
                 }
             server.start()
-            val vm = noOpVaultViewModel()
+            var vm = noOpVaultViewModel()
             val store = ViewModelStore().apply { put("comparison", vm) }
             var policy by mutableStateOf(agent.access)
             var timeout by mutableIntStateOf(15)
+            var chatId by mutableStateOf<String?>(null)
             var mounted by mutableStateOf(true)
             var connected by mutableStateOf(false)
             compose.setContent {
                 if (mounted) {
                     val state by vm.state.collectAsStateWithLifecycle()
-                    var chatId by remember { mutableStateOf<String?>(null) }
                     LaunchedEffect(Unit) {
                         vm.state.first { it.ready && !it.busy }
                         vm.connect(server.url("/").toString())
@@ -241,29 +241,51 @@ abstract class ComparisonCases {
                         compose.onAllNodes(matcher).fetchSemanticsNodes().isNotEmpty()
                     }
                 }
-                await(hasSetTextAction() and isEnabled())
-                compose.onNode(hasSetTextAction()).performTextInput(comparison.task)
-                await(hasTestTag("compare-models"))
-                compose.onNodeWithTag("compare-models").performClick()
-                await(hasTestTag("comparison-tests"))
-                compose.onNodeWithText("Candidat A · compte déconnecté").assertExists()
-                compose
-                    .onNodeWithTag("comparison-tests")
-                    .performScrollTo()
-                    .performTextInput("test-a\ntest-b")
-                await(hasTestTag("comparison-preview") and isEnabled())
-                compose.onNodeWithTag("comparison-preview").performScrollTo().performClick()
-                await(hasTestTag("comparison-start") and isEnabled())
-                compose.onNodeWithText("main · $base").assertExists()
+                // Reopen the current destination with neither the old composition nor its drafts.
+                fun recreate() {
+                    compose.runOnIdle { mounted = false }
+                    compose.waitForIdle()
+                    compose.runOnIdle {
+                        store.clear()
+                        vm = noOpVaultViewModel()
+                        store.put("comparison", vm)
+                        connected = false
+                        mounted = true
+                    }
+                }
+
+                fun prepareLaunch() {
+                    await(hasSetTextAction() and isEnabled())
+                    compose.onNode(hasSetTextAction()).performTextInput(comparison.task)
+                    await(hasTestTag("compare-models"))
+                    compose.onNodeWithTag("compare-models").performClick()
+                    await(hasTestTag("comparison-tests"))
+                    compose.onNodeWithText("Candidat A · compte déconnecté").assertExists()
+                    compose
+                        .onNodeWithTag("comparison-tests")
+                        .performScrollTo()
+                        .performTextInput("test-a\ntest-b")
+                    await(hasTestTag("comparison-preview") and isEnabled())
+                    compose.onNodeWithTag("comparison-preview").performScrollTo().performClick()
+                    await(hasTestTag("comparison-start") and isEnabled())
+                    compose.onNodeWithText("main · $base").assertExists()
+                }
+
+                prepareLaunch()
                 compose.onNodeWithText("Une tâche à la fois · 15 min par tâche").assertExists()
                 compose.runOnIdle { timeout = 0 }
                 compose.onNodeWithText("Une tâche à la fois · Sans limite de temps").assertExists()
                 compose.onNodeWithTag("comparison-start").performScrollTo().performClick()
                 await(hasText("Réessayer la même demande") and isEnabled())
                 compose.onNodeWithTag("comparison-start").performScrollTo().performClick()
+                await(hasText("Réessayer la même demande") and isEnabled())
+                recreate()
+                prepareLaunch()
+                compose.onNodeWithTag("comparison-start").performScrollTo().performClick()
                 await(hasTestTag("comparison-choose-A") and isEnabled())
-                assertEquals(2, launches.size)
+                assertEquals(3, launches.size)
                 assertEquals(launches[0], launches[1])
+                assertEquals(launches[0], launches[2])
                 assertEquals(base, launches.first().revision)
                 assertEquals(listOf("alpha", "beta"), launches.first().candidates.map { it.model })
                 assertEquals(comparison.tests, launches.first().tests)
@@ -301,6 +323,8 @@ abstract class ComparisonCases {
                     .assertIsEnabled()
                     .performScrollTo()
                     .performClick()
+                await(hasText("Réessayer la relance de B") and isEnabled())
+                recreate()
                 await(hasText("Réessayer la relance de B") and isEnabled())
                 compose.onNodeWithText("Réessayer la relance de B").performScrollTo().performClick()
                 await(hasText("Relancer B") and isEnabled())
