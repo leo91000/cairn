@@ -15,6 +15,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
 import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.CairnViewModel
 import build.cairn.app.data.Chat
@@ -359,6 +360,8 @@ internal fun ConversationQueue(
         if (busy)
             AlertDialog(
                 onDismissRequest = {},
+                properties =
+                    DialogProperties(dismissOnBackPress = false, dismissOnClickOutside = false),
                 title = { Text("Mise à jour de la sélection…") },
                 text = { LinearProgressIndicator(Modifier.fillMaxWidth()) },
                 confirmButton = {},

@@ -44,9 +44,11 @@ abstract class ConversationSearchCases {
     @Volatile private var revision = "1"
     @Volatile private var groupIds = listOf(first.id)
     @Volatile private var replyChanged = false
+    @Volatile private var groupDeleted = false
     private val failNextListing = AtomicBoolean(false)
     private val calls = CopyOnWriteArrayList<Pair<String, String>>()
     private val opened = mutableListOf<String>()
+    private val joined = mutableListOf<String>()
 
     private fun results(body: String): String {
         if (replyChanged)
@@ -80,6 +82,8 @@ abstract class ConversationSearchCases {
                                     """{"authenticated":true,"csrf":"fixture","account":{"id":"owner","email":"owner@example.test"},"installations":[{"id":"fixture","name":"Fixture","role":"owner","online":true}]}"""
                                 path.endsWith("/hook-rules") -> """{"rules":[]}"""
                                 path.endsWith("/chats/search") -> results(payload)
+                                path.endsWith("/chats/organize") && groupDeleted ->
+                                    """{"groups":[]}"""
                                 path.endsWith("/chats/organize") ->
                                     """{"groups":[{"id":"launch","name":"Launch","chatIds":${wireJson.encodeToString(groupIds)}}]}"""
                                 path.endsWith("/reads") -> """{"read":1,"readAt":121}"""
@@ -132,6 +136,7 @@ abstract class ConversationSearchCases {
                                         {},
                                         {},
                                         {},
+                                        joinLatest = { joined += it },
                                     )
                                 }
                             }
@@ -168,6 +173,7 @@ abstract class ConversationSearchCases {
         compose.onNodeWithText("Retour aux résultats").performClick()
         compose.onNodeWithTag("passage-0").assertDoesNotExist()
         assertTrue(opened.isEmpty())
+        assertTrue(joined.isEmpty())
         assertFalse(calls.any { it.first.endsWith("/reads") || it.first.endsWith("/stream") })
         compose.runOnIdle { account = "other" }
         compose.onNodeWithTag("search-field").assert(!hasText("migration", substring = true))
@@ -181,6 +187,36 @@ abstract class ConversationSearchCases {
         waitFor(hasTestTag("passage-0"))
         replyChanged = changeBeforeOpen
         compose.onNodeWithTag("passage-0").performScrollTo().performClick()
+    }
+
+    @Test
+    fun joiningLatestUsesTheDedicatedCallbackInsteadOfResumingPausedHistory() = journey {
+        openFirstGroupMatch()
+        waitFor(hasTestTag("passage-reader"))
+        compose.onNodeWithText("Rejoindre la fin").performClick()
+        compose.runOnIdle {
+            assertEquals(listOf(first.id), joined)
+            assertTrue(opened.isEmpty())
+        }
+    }
+
+    @Test
+    fun aDeletedGroupKeepsTheSearchScopedUntilItsFilterIsExplicitlyCleared() = journey {
+        openFirstGroupMatch()
+        waitFor(hasTestTag("passage-reader"))
+        compose.onNodeWithText("Retour aux résultats").performClick()
+        val searches = calls.count { it.first.endsWith("/chats/search") }
+        groupDeleted = true
+        compose.mainClock.advanceTimeBy(30_100)
+        val clear = "Groupe indisponible · Retirer le filtre"
+        waitFor(hasText(clear))
+        compose.mainClock.advanceTimeBy(600)
+        compose.onNodeWithText("Tous les groupes").assertDoesNotExist()
+        compose.onNodeWithTag("passage-0").assertDoesNotExist()
+        assertEquals(searches, calls.count { it.first.endsWith("/chats/search") })
+        compose.onNodeWithText(clear).performClick()
+        waitFor(hasTestTag("passage-0"))
+        assertFalse(calls.last { it.first.endsWith("/chats/search") }.second.contains("groupId"))
     }
 
     @Test

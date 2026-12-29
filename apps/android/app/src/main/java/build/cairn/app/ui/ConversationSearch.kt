@@ -144,8 +144,10 @@ internal fun ConversationControls(
         ) {
             change(filters.copy(agent = it))
         }
-        SearchChoices("Tous les groupes", filters.group, groups.map { it.id to it.name }) {
-            change(filters.copy(group = it))
+        if (filters.group == null || groups.any { it.id == filters.group }) {
+            SearchChoices("Tous les groupes", filters.group, groups.map { it.id to it.name }) {
+                change(filters.copy(group = it))
+            }
         }
         if (searching)
             SearchChoices(

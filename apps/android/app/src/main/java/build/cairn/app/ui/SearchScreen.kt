@@ -211,9 +211,11 @@ private fun SearchContent(
             (it.kind != SearchKind.CHAT || filters.source == null) &&
             (it.kind == SearchKind.CHAT || filters == ConversationFilters())
     }
-    val request =
-        if (showConversations && query.isNotBlank()) filters.request(query.trim()) else null
     val members = groups.list.find { it.id == filters.group }?.chatIds
+    val missingGroup = filters.group != null && members == null
+    val request =
+        if (showConversations && !missingGroup && query.isNotBlank()) filters.request(query.trim())
+        else null
     val results = rememberResults(vm.api, request, byId, members, joinLatest, vm)
     val topAgent = hits.firstOrNull { it.kind == SearchKind.AGENT }
     Column(Modifier.fillMaxSize()) {
@@ -287,6 +289,12 @@ private fun SearchContent(
                     }
             }
             TextButton(onClick = back) { Text("Annuler") }
+        }
+        if (missingGroup) {
+            // A remote deletion must never broaden a scoped search without an explicit action.
+            TextButton(onClick = { filters = filters.copy(group = null) }) {
+                Text("Groupe indisponible · Retirer le filtre")
+            }
         }
         if (query.isBlank()) {
             ConversationControls(chats, filters, groups.list, false, { manage = true }) {
@@ -391,7 +399,7 @@ private fun SearchContent(
                         }
                     }
                 }
-                if (kind == SearchKind.CHAT && showConversations) passageResults(results, byId)
+                if (kind == SearchKind.CHAT && request != null) passageResults(results, byId)
             }
         }
     }
