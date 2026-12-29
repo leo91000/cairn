@@ -24,18 +24,21 @@ export function filteredConversations(items: FilItem[], projectId: string, agent
     && (!members || members.has(item.chatId)))
 }
 
-function fold(text: string) {
-  return text.toLowerCase().trim().replace(/\s+/gu, ' ')
+function foldWhitespace(text: string) {
+  return text.trim().replace(/\s+/gu, ' ')
 }
 
 /** Keep title matches available while the server searches older messages. */
 export function matchingTitles(items: FilItem[], query: string) {
-  const terms = fold(query).split('"').flatMap((part, index) => index % 2 ? part.trim() : part.split(' ')).filter(Boolean)
+  const terms = foldWhitespace(query).split('"').flatMap((part, index) => index % 2 ? part.trim() : part.split(' ')).filter(Boolean)
   if (!terms.length)
     return []
+
+  // Match Unicode case variants independently of word position, as on the server.
+  const patterns = terms.map(term => new RegExp(term.replace(/[.*+?^$(){}|[\]\\]/gu, '\\$&'), 'iu'))
   return items.filter((item) => {
-    const title = fold(item.title)
-    return terms.every(term => title.includes(term))
+    const title = foldWhitespace(item.title)
+    return patterns.every(pattern => pattern.test(title))
   })
 }
 

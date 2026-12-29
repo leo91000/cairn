@@ -47,6 +47,13 @@ it('matches quoted phrases, folds whitespace and preserves accents in local titl
   expect(matchingTitles([title, other], 'Café migration')).toEqual([title, other])
 })
 
+it('matches a prefix ending with Greek sigma and treats regex metacharacters literally', () => {
+  const title = item('one', { title: 'ΣΥΣΤΗΜΑ [v1.0] C++' })
+  expect(matchingTitles([title], 'ΣΥΣ')).toEqual([title])
+  expect(matchingTitles([title], 'συς "[v1.0]" c++')).toEqual([title])
+  expect(matchingTitles([title], 'v1.*')).toEqual([])
+})
+
 it('intersects group membership with project, agent and the visible list', () => {
   const a = item('a', { projectId: 'team' })
   const b = item('b', { projectId: 'team', agentKey: 'custom' })
