@@ -177,8 +177,9 @@ async fn reminders_never_touch_the_chat_or_another_account_and_do_not_repeat() {
     assert_eq!(f.s.chat_detail(&f.chat).await.unwrap(), before);
 }
 
-fn wait(f: &Fixture) -> Value {
+async fn wait(f: &Fixture) -> Value {
     let mut input = item(f, "wait");
+    input["expectedRevision"] = f.s.chat_detail(&f.chat).await.unwrap()["revision"].clone();
     input["headSha"] = SHA.into();
     input["timeoutSeconds"] = 600.into();
     input["events"] = json!(["conflicts"]);
@@ -190,14 +191,15 @@ async fn pinned_wait_survives_restart_rejects_stale_heads_and_resumes_once() {
     let f = Fixture::new().await;
     f.finish().await;
     conflict(&f).await;
-    let mut stale = wait(&f);
+    let mut stale = wait(&f).await;
     stale["headSha"] = "2".repeat(40).into();
     let path = format!("/api/chats/{}/github-links", f.chat);
     assert_eq!(
         http(&f.s, "alice", &path, Some(stale)).await.0,
         StatusCode::CONFLICT
     );
-    change(&f, "alice", wait(&f)).await;
+    let request = wait(&f).await;
+    change(&f, "alice", request.clone()).await;
     let restarted = f.restart().await;
     conditions::poll_once(&restarted).await.unwrap();
     conditions::poll_once(&restarted).await.unwrap();
@@ -212,6 +214,12 @@ async fn pinned_wait_survives_restart_rejects_stale_heads_and_resumes_once() {
     assert!(resumed["wakeup"].is_null());
     assert_eq!(resumed["messages"].as_array().unwrap().len(), 1);
     assert_eq!(resumed["execution"]["sessionId"], "saved-session");
+    let (status, error) = http(&restarted, "alice", &path, Some(request)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(
+        error.to_string().contains("Conversation changed"),
+        "{error}"
+    );
 }
 
 #[tokio::test]
@@ -219,9 +227,11 @@ async fn revoked_source_prevents_reads_and_continuation_even_after_a_confirmed_r
     let f = Fixture::new().await;
     f.finish().await;
     conflict(&f).await;
-    change(&f, "alice", wait(&f)).await;
+    change(&f, "alice", wait(&f).await).await;
     conditions::poll_once(&f.s).await.unwrap();
-    common::enable_plugin(&f.s, "github", &f.instance, &json!({"enabled":false})).await;
+    common::enable_plugin(&f.s, "github", &f.instance, &json!({"enabled":false}))
+        .await
+        .unwrap();
     let before = f.calls().len();
     conditions::poll_once(&f.s).await.unwrap();
     let current = f.tick().await;
@@ -268,6 +278,185 @@ async fn both_mcp_tools_share_links_and_only_a_delegating_person_can_set_alerts(
             } else {
                 json!([])
             }
+        );
+    }
+}
+
+#[tokio::test]
+async fn revoking_a_member_drops_their_subscription_before_the_next_read() {
+    let f = Fixture::new().await;
+    common::relay_fixture::claimed(&f.s).await.unwrap();
+    common::relay_fixture::allow_member(&f.s, "member", MAIN_AGENT_ID).await;
+    conflict(&f).await;
+    let app = cairn_installation::http::router(f.s.clone()).await.unwrap();
+    let mut remind = item(&f, "remind");
+    remind["events"] = json!(["conflicts"]);
+    let request = common::request("POST", &format!("/api/chats/{}/github-links", f.chat))
+        .extension(InstallationIdentity::trusted(
+            InstallationRole::Member,
+            "member",
+        ))
+        .header("content-type", "application/json")
+        .body(Body::from(remind.to_string()))
+        .unwrap();
+    let response = common::send(&app, request).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let request = common::request(
+        "DELETE",
+        &format!("/api/agents/{MAIN_AGENT_ID}/accounts/member"),
+    )
+    .extension(InstallationIdentity::trusted(
+        InstallationRole::Owner,
+        "fixture-owner",
+    ))
+    .header("content-type", "application/json")
+    .body(Body::from("null"))
+    .unwrap();
+    let response = common::send(&app, request).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let count = f.calls().len();
+    poll_once(&f.s).await.unwrap();
+    assert_eq!(f.calls().len(), count);
+    assert_eq!(
+        list(&f.s, "member", "alertsOnly=true").await["links"],
+        json!([])
+    );
+}
+
+#[tokio::test]
+async fn direct_workspace_wait_cannot_resume_after_source_revocation() {
+    for completed in [false, true] {
+        let f = Fixture::new().await;
+        let mut pr = pr_checks::follow_pr();
+        f.github.state(&json!({"pr":pr}));
+        let mut input = json!({
+            "projectId": f.project,
+            "type": "github_follow",
+            "kind": "pull",
+            "number": 7,
+        });
+        let result = f.schedule(input.clone()).await;
+        input["baseline"] = result["observation"]["pluginResult"]["baseline"].clone();
+        input["events"] = json!(["merged"]);
+        input["headSha"] = SHA.into();
+        assert_eq!(f.schedule(input).await["deferred"], true);
+        f.finish().await;
+        if completed {
+            pr["state"] = "MERGED".into();
+            f.github.state(&json!({"pr":pr}));
+            conditions::poll_once(&f.s).await.unwrap();
+            assert_eq!(
+                f.s.chat_detail(&f.chat).await.unwrap()["wakeup"]["observation"]["state"],
+                "closed"
+            );
+        }
+        common::enable_plugin(&f.s, "github", &f.instance, &json!({"enabled":false}))
+            .await
+            .unwrap();
+        let count = f.calls().len();
+        conditions::poll_once(&f.s).await.unwrap();
+        assert_eq!(f.tick().await["execution"]["status"], "succeeded");
+        assert_eq!(f.calls().len(), count);
+    }
+}
+
+#[tokio::test]
+async fn intermediate_reopening_survives_restart_and_a_second_closure_updates_the_link() {
+    let f = Fixture::new().await;
+    let mut issue = pr_checks::follow_issue();
+    issue["state"] = "CLOSED".into();
+    f.github.state(&json!({"issue":issue}));
+    let mut input = json!({
+        "projectId": f.project,
+        "type": "github_follow",
+        "kind": "issue",
+        "number": 7,
+    });
+    let result = f.schedule(input.clone()).await;
+    input["baseline"] = result["observation"]["pluginResult"]["baseline"].clone();
+    input["events"] = json!(["closed"]);
+    assert_eq!(f.schedule(input).await["deferred"], true);
+    f.finish().await;
+    issue["state"] = "OPEN".into();
+    f.github.state(&json!({"issue":issue}));
+    conditions::poll_once(&f.s).await.unwrap();
+    let query = format!("chatId={}", f.chat);
+    assert_eq!(
+        list(&f.s, "owner", &query).await["links"][0]["status"],
+        "open"
+    );
+    let s = f.restart().await;
+    let chat = f.chat.clone();
+    s.store
+        .transaction(move |db| {
+            let mut wakeup = db.wakeup(&chat)?.unwrap();
+            wakeup.progress.next_check_at = Some(0);
+            db.save_wakeup(&chat, Some(&wakeup))
+        })
+        .await
+        .unwrap();
+    issue["state"] = "CLOSED".into();
+    f.github.state(&json!({"issue":issue}));
+    conditions::poll_once(&s).await.unwrap();
+    let ready = s.chat_detail(&f.chat).await.unwrap();
+    assert_eq!(
+        ready["wakeup"]["observation"]["pluginResult"]["triggered"],
+        json!(["closed"])
+    );
+    assert_eq!(
+        list(&s, "owner", &query).await["links"][0]["status"],
+        "closed"
+    );
+}
+
+#[tokio::test]
+async fn an_existing_conflict_triggers_at_activation_but_not_when_rearmed() {
+    let f = Fixture::new().await;
+    let mut pr = pr_checks::follow_pr();
+    pr["mergeable"] = "CONFLICTING".into();
+    f.github.state(&json!({"pr":pr}));
+    let mut input = json!({
+        "projectId": f.project,
+        "type": "github_follow",
+        "kind": "pull",
+        "number": 7,
+    });
+    let snapshot = f.schedule(input.clone()).await;
+    input["headSha"] = SHA.into();
+    input["baseline"] = snapshot["observation"]["pluginResult"]["baseline"].clone();
+    input["events"] = json!(["conflicts"]);
+    let result = f.schedule(input.clone()).await;
+    assert_eq!(
+        result["observation"]["pluginResult"]["triggered"],
+        json!(["conflicts"])
+    );
+    input["baseline"] = result["observation"]["pluginResult"]["baseline"].clone();
+    assert_eq!(f.schedule(input).await["deferred"], true);
+}
+
+#[tokio::test]
+async fn a_failed_rerun_withdraws_an_unread_success() {
+    let f = Fixture::new().await;
+    conflict(&f).await;
+    let mut remind = item(&f, "remind");
+    remind["events"] = json!(["success"]);
+    change(&f, "alice", remind).await;
+    for (outcome, count) in [("SUCCESS", 1), ("FAILURE", 0)] {
+        let mut node = pr_checks::follow_pr();
+        node["commits"] = pr_checks::pr(
+            &[pr_checks::check("CI", "COMPLETED", Some(outcome), true)],
+            &["CI"],
+        )["commits"]
+            .clone();
+        f.github.state(&json!({"pr":node}));
+        change(&f, "alice", item(&f, "refresh")).await;
+        poll_once(&f.s).await.unwrap();
+        assert_eq!(
+            list(&f.s, "alice", "alertsOnly=true").await["links"]
+                .as_array()
+                .unwrap()
+                .len(),
+            count
         );
     }
 }

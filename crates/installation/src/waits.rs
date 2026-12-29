@@ -372,7 +372,7 @@ pub(crate) fn condition_wire(condition: &WaitCondition) -> Value {
     }
 }
 
-fn sources(condition: &WaitCondition) -> Vec<&WaitCondition> {
+pub(crate) fn sources(condition: &WaitCondition) -> Vec<&WaitCondition> {
     match condition {
         WaitCondition::Group { conditions, .. } => conditions.iter().collect(),
         _ => vec![condition],
@@ -871,6 +871,7 @@ pub async fn schedule(s: &Service, bearer: &str, raw: &Value) -> Result<Value> {
             crate::chats::github::infer(db, &run, member)?;
             if let Some(checked) = checked.as_ref() {
                 record_observation_source(db, &run, &wakeup_id, member, checked)?;
+                crate::chats::github::observe_wait(db, &run, &wakeup_id, deadline, member, Some(checked))?;
             }
             let result = if is_native(member) {
                 native_result(db, &run, member, now())?
@@ -936,6 +937,7 @@ pub async fn schedule(s: &Service, bearer: &str, raw: &Value) -> Result<Value> {
             members,
             progress,
         };
+        crate::chats::github::bind_wait(db, &run, &wakeup)?;
         owner.wakeup = Some(wakeup.clone());
         crate::nodes::exclusive::release_before_wait(db, text(&run, "chatId"))?;
         owner.touch(created);

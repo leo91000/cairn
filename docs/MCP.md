@@ -358,7 +358,7 @@ Both management interfaces accept `update_github_links`. Supply `chatId`,
 | `unlink` | Remove this shared link, its reminders and any continuation scheduled through it. Keep it hidden from automatic linking. |
 | `remind` | Choose personal `events` or supply an empty array to disable. |
 | `ack` | Clear this account's pending alerts on the link. |
-| `wait` | Schedule one continuation on an idle successful conversation. Pass `events`, `timeoutSeconds` (1–86400) and, for a pull request, the full `headSha` from the last read. |
+| `wait` | Schedule one continuation on an idle successful conversation. Pass `expectedRevision` from the reviewed `get_chat` response, `events`, `timeoutSeconds` (1–86400) and, for a pull request, the full `headSha` from the last read. |
 
 Personal actions require an account. Public MCP uses the authorizing account.
 Installation executions see no private alerts or subscriptions and cannot

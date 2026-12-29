@@ -2301,6 +2301,7 @@ isolatedWorkspaceTest('GitHub links distinguish repositories and separate person
     action: 'wait',
     chatId: chat.id,
     timeoutSeconds: 900,
+    expectedRevision: expect.any(String),
     headSha: sha,
     projectId: projects[0].projectId,
     number: 42,

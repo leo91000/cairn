@@ -657,11 +657,20 @@ pub(crate) async fn invoke(
                 .await
         }
         ChatOperationId::UpdateGithubLinks => {
-            let input = serde_json::from_value(args)?;
+            let input: cairn_contracts::UpdateGithubLinksInput = serde_json::from_value(args)?;
             commit_authority.recheck().await?;
             let links = s
                 .store
                 .transaction(move |db| {
+                    if input.action == "wait" {
+                        // Recording provenance may itself advance the conversation.
+                        // Compare the revision the caller saw before publication.
+                        commit_authority.check_local(db)?;
+                        let chat = chats::conversation(db, &input.chat_id.to_string())?;
+                        if input.expected_revision.as_deref() != Some(chat.revision.as_str()) {
+                            return Err(Error::conflict("Conversation changed. Review the current turn before scheduling a wait."));
+                        }
+                    }
                     commit_authority.authorize(db)?;
                     chats::github::update(db, &input, reader.as_deref(), member.as_deref(), &origin)
                 })

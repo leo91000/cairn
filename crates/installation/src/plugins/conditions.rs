@@ -299,6 +299,7 @@ fn result_display(raw: &Value) -> Option<Value> {
 /// otherwise. Errors are transient; a package reports a permanent failure as
 /// `{ state = "unavailable", message }`.
 pub struct Observed {
+    pub(crate) github_snapshot: Option<Value>,
     pub result: Option<Value>,
     pub display: Option<Value>,
     pub check_after: Option<i64>,
@@ -307,7 +308,7 @@ pub struct Observed {
 
 /// All instances that the handler could read, with the exact grants and project
 /// origin used for the observation. This is Cairn-owned, installation-private data.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ObservationSource {
     agent: String,
     project_origin: Option<String>,
@@ -315,14 +316,14 @@ pub(crate) struct ObservationSource {
     package: Option<ObservedPackage>,
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct InstanceSource {
     id: String,
     revision: String,
     grant: String,
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct ObservedPackage {
     version: String,
     digest: String,
@@ -337,6 +338,25 @@ fn condition_grant(db: &Db<'_>, agent: &str, instance: &str, name: &str) -> Resu
         .plugin_contribution(agent, instance, Kind::Condition, name)?
         .ok_or_else(source_changed)?;
     Ok(crate::auth::hex_digest(&serde_json::to_string(&grant)?))
+}
+
+/// Fingerprint all eligible accounts before scheduling the first request.
+/// The selected account must not silently change between registration and use.
+pub(crate) fn github_grant(db: &Db<'_>, run: &Value) -> Result<String> {
+    let agent = text(&run["snapshot"]["agent"], "id");
+    let mut grants = BTreeMap::new();
+    for instance in db.plugin_instances()? {
+        if instance.enabled
+            && instance.plugin_id == "github"
+            && let Some(grant) =
+                db.plugin_contribution(agent, &instance.id, Kind::Condition, "follow")?
+        {
+            grants.insert(instance.id, (instance.revision, grant));
+        }
+    }
+    Ok(crate::auth::hex_digest(&serde_json::to_string(&(
+        agent, grants,
+    ))?))
 }
 
 impl ObservationSource {
@@ -524,6 +544,9 @@ pub(crate) async fn observe_with(
     let Some(state) = state.filter(|state| !state.is_empty()) else {
         return Ok((
             Observed {
+                github_snapshot: (plugin == "github" && kind == "github_follow")
+                    .then(|| value.get("snapshot").cloned())
+                    .flatten(),
                 result: None,
                 display: waiting_display(&value["display"], plugin),
                 check_after,
@@ -547,6 +570,7 @@ pub(crate) async fn observe_with(
     }
     Ok((
         Observed {
+            github_snapshot: None,
             result: Some(Value::Object(result)),
             display: None,
             check_after,
@@ -775,7 +799,7 @@ pub async fn poll_once(s: &Service) -> Result<()> {
     let groups = s
         .store
         .read(|db| {
-            let mut groups = BTreeMap::<String, Vec<Watch>>::new();
+            let mut groups = BTreeMap::<String, (WaitCondition, Vec<Watch>)>::new();
             for owner in db.plugin_wait_owners(None, now())? {
                 let Some(run) = db.run(owner.run_id())? else {
                     continue;
@@ -796,22 +820,28 @@ pub async fn poll_once(s: &Service) -> Result<()> {
                     let requester = db
                         .conversation(text(&run, "chatId"))?
                         .and_then(|chat| chat.requested_by);
+                    let effective = crate::chats::github::effective_condition(
+                        db,
+                        &owner.wakeup.as_ref().unwrap().id,
+                        condition,
+                    )?;
                     let key = json!({
                         "agentId": run["snapshot"]["agent"]["id"],
                         "access": policy(&run["snapshot"]["agent"]),
-                        "condition": condition,
+                        "condition": effective,
                         "projectOrigin": granted_origin,
                         "requester": requester,
                     })
                     .to_string();
                     groups
                         .entry(key)
-                        .or_default()
+                        .or_insert_with(|| (effective, Vec::new()))
+                        .1
                         .push((owner.clone(), run.clone(), slot));
                 }
             }
             let mut groups = groups.into_values().collect::<Vec<_>>();
-            groups.sort_by_key(|group| {
+            groups.sort_by_key(|(_, group)| {
                 group
                     .iter()
                     .filter_map(|(owner, _, slot)| {
@@ -825,11 +855,10 @@ pub async fn poll_once(s: &Service) -> Result<()> {
         })
         .await?;
     let results = stream::iter(groups)
-        .map(|group| async move {
-            let (first, run, slot) = &group[0];
-            let condition = condition_of(first.wakeup.as_ref().unwrap(), *slot).unwrap();
+        .map(|(condition, group)| async move {
+            let (first, run, _) = &group[0];
             let observer = text(run, "chatId").to_owned();
-            let observed = observe_with(s, run, condition, Some(first.clone()), None).await;
+            let observed = observe_with(s, run, &condition, Some(first.clone()), None).await;
             // A grouped plugin result and its winning snapshot are one write.
             // Coalesced observations may cover multiple runs, so acquire their
             // receipt locks in the same order across concurrent observers.
@@ -937,7 +966,8 @@ fn record(
         let Some(run) = db.run(owner.run_id())? else {
             continue;
         };
-        if run["chatId"] != observed_run["chatId"]
+        if !owner.github_authorized(db, &run)?
+            || run["chatId"] != observed_run["chatId"]
             || run["snapshot"]["agent"] != observed_run["snapshot"]["agent"]
             || !unchanged(
                 owner.wakeup.as_ref(),
@@ -962,6 +992,16 @@ fn record(
             }
             Ok(())
         });
+        if authorized.is_ok() {
+            crate::chats::github::observe_wait(
+                db,
+                &run,
+                &wakeup_id,
+                owner.wakeup.as_ref().unwrap().wake_at,
+                &condition,
+                observed.as_ref().ok(),
+            )?;
+        }
         let result = match (&authorized, observed) {
             (Err(error), _) => Some(json!({"state":"unavailable","message":error.message})),
             (Ok(()), Ok(value)) => value.result.clone(),
@@ -1160,6 +1200,7 @@ mod tests {
                 assert!(db.events_fixture("chat", 0, 10)?.is_empty());
 
                 let fresh = Ok(Observed {
+                    github_snapshot: None,
                     result: Some(json!({ "state": "completed" })),
                     display: None,
                     check_after: None,
@@ -1262,6 +1303,7 @@ mod tests {
                     vec![(owner.into(), run.into(), None)],
                     Ok((
                         Observed {
+                            github_snapshot: None,
                             result: Some(json!({ "state": "completed" })),
                             display: None,
                             check_after: None,
@@ -1324,6 +1366,7 @@ mod tests {
                 source.authorize(db, &run, &condition)?;
                 let source_condition = crate::waits::condition_from_wire(&condition)?;
                 let observed = Observed {
+                    github_snapshot: None,
                     result: Some(json!({
                         "type": "fixture_ready", "pluginId": "fixture", "state": "completed",
                         "data": "private fixture result",

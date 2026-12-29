@@ -2,6 +2,7 @@
 import type { ConversationId } from './ConversationId'
 
 export interface UpdateGithubLinksInput {
+  expectedRevision?: string
   chatId: ConversationId
   action: string
   projectId: string

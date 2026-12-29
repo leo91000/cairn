@@ -12287,6 +12287,12 @@
             "null"
           ]
         },
+        "expectedRevision": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "headSha": {
           "type": [
             "string",

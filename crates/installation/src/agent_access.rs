@@ -399,6 +399,7 @@ pub(crate) fn reconcile(db: &Db<'_>, policy: Option<&TaskAuthorPolicy>) -> Resul
                 "DELETE FROM agent_account_access WHERE agent_id=?1 AND account_id=?2",
                 params![agent, account],
             )?;
+            crate::chats::github::revoke_member(db, &account)?;
             db.audit(
                 "agent.account_access_ended",
                 &json!({ "agentId": agent, "accountId": account }),
@@ -523,6 +524,7 @@ impl Service {
                     params![id, account],
                 )?;
                 if removed > 0 {
+                    crate::chats::github::revoke_member(db, &account)?;
                     db.audit(
                         "agent.account_access_revoked",
                         &json!({ "agentId": id, "accountId": account }),

@@ -30,7 +30,7 @@ const {
 const projectId = ref(props.chat.projectId ?? '')
 const kind = ref('pull')
 const number = ref<number>()
-const editor = ref<{ key: string, action: 'remind' | 'wait' | 'unlink', headSha?: string }>()
+const editor = ref<{ key: string, revision: string, action: 'remind' | 'wait' | 'unlink', headSha?: string }>()
 const events = ref<string[]>([])
 const timeoutSeconds = ref(3600)
 
@@ -70,7 +70,7 @@ function target(item: GithubLink) {
 }
 
 function edit(item: GithubLink, action: 'remind' | 'wait' | 'unlink') {
-  editor.value = { key: githubKey(item), action, headSha: item.headSha }
+  editor.value = { key: githubKey(item), revision: props.chat.revision, action, headSha: item.headSha }
   events.value = [...item.events]
   error.value = ''
 }
@@ -89,7 +89,7 @@ function canSave(item: GithubLink) {
   if (busy.value || !draft || draft.key !== githubKey(item))
     return false
   if (draft.action === 'wait')
-    return waitAllowed(item) && draft.headSha === item.headSha && events.value.length > 0
+    return waitAllowed(item) && draft.revision === props.chat.revision && draft.headSha === item.headSha && events.value.length > 0
   if (draft.action === 'remind')
     return events.value.length > 0 ? available(item) : item.events.length > 0
   return true
@@ -105,7 +105,7 @@ async function save(item: GithubLink) {
     ...target(item),
     action,
     ...(action === 'unlink' ? {} : { events: events.value }),
-    ...(action === 'wait' ? { headSha, timeoutSeconds: timeoutSeconds.value } : {}),
+    ...(action === 'wait' ? { headSha, expectedRevision: draft.revision, timeoutSeconds: timeoutSeconds.value } : {}),
   })
   if (saved) {
     editor.value = undefined
@@ -205,7 +205,10 @@ async function save(item: GithubLink) {
                   :disabled="busy"
                 >
               </label>
-              <p v-if="editor.headSha !== item.headSha" role="alert" class="text-danger">
+              <p v-if="editor.revision !== chat.revision" role="alert" class="text-danger">
+                The conversation changed. Cancel and review the current turn before scheduling.
+              </p>
+              <p v-else-if="editor.headSha !== item.headSha" role="alert" class="text-danger">
                 The PR changed. Cancel and review the new commit first.
               </p>
               <p v-else-if="!waitAllowed(item)" class="text-muted">

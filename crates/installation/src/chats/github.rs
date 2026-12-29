@@ -21,6 +21,7 @@ const WAKE: &str = "github-follow:";
 
 #[derive(Default, Deserialize, Serialize)]
 struct Reminder {
+    member: bool,
     events: Vec<String>,
     alerts: Vec<String>,
 }
@@ -30,6 +31,7 @@ struct Link {
     item: GithubLink,
     baseline: Value,
     source: Option<ObservationSource>,
+    grant: String,
     reminders: BTreeMap<String, Reminder>,
     revision: String,
     next: Option<i64>,
@@ -79,7 +81,8 @@ impl Link {
 
     fn authorize(&self, db: &Db<'_>, run: &Value) -> Result<()> {
         let request = self.request();
-        if run["chatId"] != self.item.chat_id
+        if self.grant != conditions::github_grant(db, run)?
+            || run["chatId"] != self.item.chat_id
             || repository(db, run, &request)? != self.item.repository
         {
             return Err(Error::forbidden("The GitHub project changed."));
@@ -117,6 +120,7 @@ impl Link {
         }
         item.unavailable |= !available;
         if item.unavailable {
+            item.alerts.retain(|name| name != "success");
             item.status = "unknown".into();
             item.head_sha = None;
             item.review = None;
@@ -170,9 +174,9 @@ pub(crate) fn list(
             .is_some_and(|name| !name.eq_ignore_ascii_case(&item.repository))
             || input.number.is_some_and(|n| n != item.number)
             || (alerts
-                && !reader
+                && reader
                     .and_then(|a| link.reminders.get(a))
-                    .is_some_and(|r| !r.alerts.is_empty()))
+                    .is_none_or(|r| r.alerts.is_empty()))
         {
             continue;
         }
@@ -238,6 +242,7 @@ fn create(
         item,
         baseline: Value::Null,
         source: None,
+        grant: conditions::github_grant(db, run)?,
         reminders: BTreeMap::new(),
         revision: id(),
         next: None,
@@ -284,12 +289,55 @@ pub(crate) fn infer(db: &Db<'_>, run: &Value, member: &WaitCondition) -> Result<
 }
 
 pub(crate) fn clear(db: &Db<'_>, chat: &str) -> Result<()> {
+    db.delete(&binding_key(chat))?;
     for (key, link) in db.keys_as::<Link>(&format!("{LINKS}{chat}:"))? {
         link.unschedule(db, &key)?;
         db.delete(&key)?;
     }
     for (key, _) in db.keys(&format!("{HIDDEN}{LINKS}{chat}:"))? {
         db.delete(&key)?;
+    }
+    Ok(())
+}
+
+/// Agent and membership revocation invalidate in-flight probes in the same
+/// transaction. A later re-grant must not resurrect a previous subscription.
+pub(crate) fn revoke_member(db: &Db<'_>, account: &str) -> Result<()> {
+    for (key, mut link) in db.keys_as::<Link>(LINKS)? {
+        let reminder = link.reminders.get(account).is_some_and(|r| r.member);
+        let waiting = link.waiting_member.as_deref() == Some(account);
+        if (!reminder && !waiting)
+            || crate::agent_access::authorize_member_chat_in(db, account, &link.item.chat_id)
+                .is_ok()
+        {
+            continue;
+        }
+        if reminder {
+            link.reminders.remove(account);
+        }
+        if waiting {
+            if let Some(mut chat) = db.conversation(&link.item.chat_id)?
+                && chat
+                    .wakeup
+                    .as_ref()
+                    .is_some_and(|w| Some(&w.id) == link.wakeup.as_ref())
+            {
+                chat.wakeup = None;
+                db.save_conversation(&chat)?;
+            }
+            link.wakeup = None;
+            link.waiting_member = None;
+        }
+        let next = if link
+            .reminders
+            .values()
+            .any(|person| !person.events.is_empty())
+        {
+            link.next
+        } else {
+            None
+        };
+        link.save(db, &key, next)?;
     }
     Ok(())
 }
@@ -371,15 +419,6 @@ fn schedule(
     if let Some(sha) = &item.head_sha {
         request["headSha"] = sha.clone().into();
     }
-    if let Some(baseline) = request["baseline"].as_object_mut() {
-        baseline.remove("mergeable");
-        baseline.remove("failures");
-        if item.review.as_deref() == Some("changes_requested")
-            || item.review.as_deref() == Some("review_required")
-        {
-            baseline.remove("review");
-        }
-    }
     let time = now();
     let wakeup = ChatWakeup {
         id: format!("{WAKE}{}", id()),
@@ -420,13 +459,147 @@ fn schedule(
     Ok(())
 }
 
+fn followed(condition: &WaitCondition) -> bool {
+    matches!(condition, WaitCondition::Plugin { plugin_id, condition_type, .. }
+        if plugin_id == "github" && condition_type == "github_follow")
+}
+
+fn cursor_key(wakeup: &str, condition: &WaitCondition) -> Result<String> {
+    let digest = crate::auth::hex_digest(&serde_json::to_string(condition)?);
+    Ok(format!("github-cursor:{wakeup}:{digest}"))
+}
+
+/// Keep the public request stable for idempotent registration and source
+/// checks. Only the next poll sees the last confirmed intermediate state.
+pub(crate) fn effective_condition(
+    db: &Db<'_>,
+    wakeup: &str,
+    condition: &WaitCondition,
+) -> Result<WaitCondition> {
+    let mut effective = condition.clone();
+    if followed(condition)
+        && let Some(cursor) = db.kv(&cursor_key(wakeup, condition)?)?
+        && let WaitCondition::Plugin { input, .. } = &mut effective
+    {
+        input.0.insert("baseline".into(), cursor);
+    }
+    Ok(effective)
+}
+
+/// Update the linked summary even if only an agent is watching. An agent's
+/// selection must never advance a person's cursor or consume their alerts.
+pub(crate) fn observe_wait(
+    db: &Db<'_>,
+    run: &Value,
+    wakeup: &str,
+    deadline: i64,
+    condition: &WaitCondition,
+    observed: Option<&conditions::Observed>,
+) -> Result<()> {
+    if !followed(condition) {
+        return Ok(());
+    }
+    let request = waits::condition_wire(condition);
+    let key = key(
+        text(run, "chatId"),
+        text(&request, "projectId"),
+        text(&request, "kind"),
+        request["number"].as_i64().unwrap_or_default() as i32,
+    );
+    let snapshot = observed.and_then(|observation| {
+        let value = observation
+            .github_snapshot
+            .as_ref()
+            .or(observation.result.as_ref())?;
+        if value["state"] != "completed" && value["state"] != "closed" {
+            return None;
+        }
+        let source = observation.source.as_ref()?;
+        source.authorize(db, run, &request).ok()?;
+        let snapshot: Snapshot = serde_json::from_value(value.clone()).ok()?;
+        (snapshot.kind == request["kind"]
+            && snapshot.number == request["number"]
+            && snapshot.baseline.is_object())
+        .then_some((snapshot, source))
+    });
+    if let Some((snapshot, _)) = &snapshot
+        && observed.is_some_and(|o| o.result.is_none())
+    {
+        db.set(
+            &cursor_key(wakeup, condition)?,
+            &snapshot.baseline,
+            Some(deadline),
+        )?;
+    }
+    let Some(mut link) = db.kv_as::<Link>(&key)? else {
+        return Ok(());
+    };
+    if link.authorize(db, run).is_err() {
+        return Ok(());
+    }
+    let watching = link.reminders.values().any(|r| !r.events.is_empty());
+    if let Some((mut snapshot, source)) = snapshot
+        && snapshot
+            .repository
+            .eq_ignore_ascii_case(&link.item.repository)
+    {
+        // Never feed an agent-provided baseline or its diffs to another reader.
+        snapshot.triggered.clear();
+        snapshot.baseline["watching"] = false.into();
+        let personal = watching.then(|| link.baseline.clone());
+        let new_head = link.item.head_sha != snapshot.head_sha;
+        let subscribed = std::mem::take(&mut link.reminders);
+        publish(&mut link, snapshot, source.clone());
+        link.reminders = subscribed;
+        if let Some(baseline) = personal {
+            link.baseline = baseline;
+        }
+        prune_alerts(&mut link, new_head);
+    } else {
+        link.item.unavailable = true;
+    }
+    let next = (watching || link.item.unavailable).then(now);
+    link.save(db, &key, next)
+}
+
+fn binding_key(chat: &str) -> String {
+    format!("github-wait-source:{chat}")
+}
+
+/// A direct workspace wait can outlive its inferred link, or be registered
+/// with inference suppressed. Bind its original authority independently.
+pub(crate) fn bind_wait(db: &Db<'_>, run: &Value, wakeup: &ChatWakeup) -> Result<()> {
+    if let Some(condition) = &wakeup.condition
+        && waits::sources(condition).into_iter().any(followed)
+    {
+        let binding = (&wakeup.id, conditions::github_grant(db, run)?);
+        db.set_as(&binding_key(text(run, "chatId")), &binding, None)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn authorized_wait(db: &Db<'_>, chat: &Conversation, run: &Value) -> Result<bool> {
-    let Some(wakeup) = chat.wakeup.as_ref().filter(|w| w.id.starts_with(WAKE)) else {
+    let Some(wakeup) = &chat.wakeup else {
         return Ok(true);
     };
     let Some(condition) = &wakeup.condition else {
-        return Ok(false);
+        return Ok(true);
     };
+    if !wakeup.id.starts_with(WAKE) {
+        let sources = waits::sources(condition);
+        if !sources.iter().any(|member| followed(member)) {
+            return Ok(true);
+        }
+        let Some((id, grant)) = db.kv_as::<(String, String)>(&binding_key(&chat.id))? else {
+            return Ok(false);
+        };
+        return Ok(id == wakeup.id
+            && grant == conditions::github_grant(db, run)?
+            && sources
+                .into_iter()
+                .filter(|member| followed(member))
+                .all(|member| waits::access(db, run, &waits::condition_wire(member)).is_ok()));
+    }
     let request = waits::condition_wire(condition);
     let key = key(
         &chat.id,
@@ -529,6 +702,7 @@ pub(crate) fn update(
                                 person.alerts.push(name.clone());
                             }
                         }
+                        person.member = member.is_some();
                         person.events = events;
                         next = Some(now());
                     }
@@ -541,7 +715,7 @@ pub(crate) fn update(
     list(
         db,
         &ListGithubLinksInput {
-            chat_id: Some(input.chat_id),
+            chat_id: Some(input.chat_id.clone()),
             repository: None,
             number: None,
             alerts_only: None,
@@ -588,6 +762,7 @@ struct Snapshot {
 
 fn publish(link: &mut Link, snapshot: Snapshot, source: ObservationSource) {
     let item = &mut link.item;
+    let new_head = item.head_sha != snapshot.head_sha;
     item.status = snapshot.status;
     item.head_sha = snapshot.head_sha;
     item.mergeable = snapshot.mergeable;
@@ -598,6 +773,8 @@ fn publish(link: &mut Link, snapshot: Snapshot, source: ObservationSource) {
     item.unavailable = false;
     link.baseline = snapshot.baseline;
     link.source = Some(source);
+    prune_alerts(link, new_head);
+    let item = &link.item;
     for person in link.reminders.values_mut() {
         for event in &snapshot.triggered {
             if person.events.contains(event) && !person.alerts.contains(event) {
@@ -607,6 +784,19 @@ fn publish(link: &mut Link, snapshot: Snapshot, source: ObservationSource) {
         if item.kind == "pull" && item.status != "open" {
             person.events.clear();
         }
+    }
+}
+
+fn prune_alerts(link: &mut Link, new_head: bool) {
+    let item = &link.item;
+    for person in link.reminders.values_mut() {
+        // The inbox presents alerts alongside the current head. Never attach a
+        // favorable result to another commit or retain it after a failed rerun.
+        person.alerts.retain(|name| match name.as_str() {
+            "comments" | "closed" | "reopened" | "merged" => true,
+            "success" => !new_head && item.checks.as_deref() == Some("success"),
+            _ => !new_head,
+        });
     }
 }
 
@@ -703,7 +893,9 @@ async fn cancel_revoked(s: &Service) -> Result<()> {
         .store
         .read(|db| {
             let mut stmt = db.0.prepare_cached(
-                "SELECT chat_id FROM durable_wakeups WHERE id GLOB 'github-follow:*'",
+                "SELECT DISTINCT w.chat_id FROM durable_wakeups w
+                 JOIN wait_conditions c ON c.wakeup_key=w.key
+                 WHERE c.plugin_id='github' AND c.condition_type='github_follow'",
             )?;
             Ok(stmt
                 .query_map([], |row| row.get::<_, String>(0))?

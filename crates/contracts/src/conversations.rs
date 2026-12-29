@@ -1464,6 +1464,9 @@ pub struct ListGithubLinksInput {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UpdateGithubLinksInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub expected_revision: Option<String>,
     pub chat_id: ConversationId,
     #[schemars(pattern("^(link|unlink|refresh|remind|ack|wait)$"))]
     pub action: String,

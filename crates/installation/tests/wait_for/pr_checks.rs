@@ -63,7 +63,7 @@ async fn failures_bound_check_details_and_missing_names_with_full_counts() {
     assert_eq!(observed["pluginResult"]["checks"][0]["name"], "CI");
 }
 
-fn check(name: &str, status: &str, conclusion: Option<&str>, required: bool) -> Value {
+pub(super) fn check(name: &str, status: &str, conclusion: Option<&str>, required: bool) -> Value {
     json!({
         "__typename": "CheckRun", "name": name, "status": status,
         "conclusion": conclusion, "isRequired": required,
@@ -71,7 +71,7 @@ fn check(name: &str, status: &str, conclusion: Option<&str>, required: bool) -> 
     })
 }
 
-fn pr(nodes: &[Value], required: &[&str]) -> Value {
+pub(super) fn pr(nodes: &[Value], required: &[&str]) -> Value {
     json!({
         "number": 7, "headRefOid": SHA, "state": "OPEN", "baseRefName": "main",
         "baseRef": { "branchProtectionRule": {

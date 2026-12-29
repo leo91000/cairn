@@ -298,6 +298,17 @@ local function observe(input: any, name: string, instance: string?, readChecks: 
             result.display = { tone = "warning", title = label .. " has a new head", detail = github.shortSha(result.currentHeadSha) }
             return result
         end
+        -- A snapshot seeds future comments. Surface existing blockers once
+        -- when activating a watch, then accept the returned baseline on rearm.
+        if watch and not previous.watching then
+            previous = table.clone(previous)
+            previous.mergeable = nil
+            previous.failures = nil
+            if previous.review == "changes_requested" or previous.review == "review_required" then
+                previous.review = nil
+            end
+        end
+        result.baseline.watching = watch
         pullState(result, item, checks, previous, changes)
         if watch and status ~= "open" then
             result.state = "closed"
@@ -324,8 +335,10 @@ local function observe(input: any, name: string, instance: string?, readChecks: 
                 table.insert(details, "Checks unavailable")
             end
         end
+        result.checkDetails = nil
         return {
             state = "waiting",
+            snapshot = result,
             display = { title = "Following " .. label, short = label, details = cairn.array(details) },
         }
     end
