@@ -19,13 +19,24 @@ pub(crate) fn projects(run: &Value, prepared: &Value) -> Vec<Value> {
         .filter_map(|project| {
             let project_id = text(&project, "id");
             crate::validation::uuid(project_id).ok()?;
+            // Isolated plans also include projects that may open later.
+            // Only a known plain directory can be excluded up front.
+            if [run, prepared].iter().any(|source| {
+                source["workspaces"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|entry| entry["projectId"] == project_id && entry["kind"] == "copy")
+            }) {
+                return None;
+            }
             let path = if let Some(root) = prepared["projectRoot"].as_str() {
                 Path::new(root).join(project_id)
             } else {
                 let workspace = prepared["workspaces"]
                     .as_array()?
                     .iter()
-                    .find(|entry| entry["projectId"] == project_id && entry["kind"] != "copy")?;
+                    .find(|entry| entry["projectId"] == project_id)?;
                 Path::new(workspace["path"].as_str()?).to_owned()
             };
             Some(json!({
@@ -227,6 +238,29 @@ mod tests {
         assert!(projects(&run, &prepared).is_empty());
         run["chatExecution"] = json!({"messageId": id()});
         assert_eq!(projects(&run, &prepared).len(), 1);
+    }
+
+    #[test]
+    fn known_directory_copies_are_excluded_from_isolated_and_direct_plans() {
+        let copy = id();
+        let git = id();
+        let mut run = json!({
+            "chatExecution": {"messageId": id()},
+            "snapshot": {"availableProjects": [{"id": copy}, {"id": git}]},
+        });
+        let mut prepared = json!({
+            "workspaces": [
+                {"projectId": copy, "kind": "copy", "path": "/plain"},
+                {"projectId": git, "kind": "clone", "path": "/git"}
+            ],
+        });
+        assert_eq!(projects(&run, &prepared).len(), 1);
+        prepared["projectRoot"] = "/checkout".into();
+        assert_eq!(projects(&run, &prepared).len(), 1);
+        run["workspaces"] = prepared["workspaces"].take();
+        let selected = projects(&run, &prepared);
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0]["projectId"], git);
     }
 
     #[test]

@@ -44,7 +44,9 @@ cannot prove who wrote a line. Exact unique renames are detected by content.
 Submodule updates show the superproject's recorded commit pointers.
 Changes inside nested checkouts are outside the comparison.
 Recognizable unchanged imports are excluded after a merge or rebase. Mixed
-edits and incomplete history carry warnings. Missing parents and remote refs
+edits and incomplete history carry warnings. A squash merge can leave only
+staged changes with no verifiable parent. These appear as working edits.
+Missing parents and remote refs
 leave their comparisons unavailable. Deepen the private clone in a subsequent
 turn when authorized.
 

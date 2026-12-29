@@ -200,7 +200,7 @@ pub(crate) async fn record(
                 .as_array()
                 .into_iter()
                 .flatten()
-                .find(|entry| entry["projectId"] == project)
+                .find(|entry| entry["projectId"] == project && entry["kind"] != "copy")
                 .ok_or_else(invalid)?;
             let current = db.project(&project)?.ok_or_else(invalid)?;
             if !project_workspaces::unchanged(&current, &granted) {
@@ -314,8 +314,31 @@ fn save(
         } else {
             let mut digest = Sha256::new();
             digest.update(file.as_bytes());
+            // Preserve hunk boundaries and sides, but ignore line offsets.
+            // Rebasing onto an upstream insertion can shift every hunk.
+            let mut next_old = None;
+            let mut next_new = None;
             for line in &change.lines {
-                digest.update(serde_json::to_vec(&line.line)?);
+                let boundary = line
+                    .old_line
+                    .zip(next_old)
+                    .is_some_and(|(n, next)| n != next)
+                    || line
+                        .new_line
+                        .zip(next_new)
+                        .is_some_and(|(n, next)| n != next);
+                digest.update(serde_json::to_vec(&(
+                    boundary,
+                    line.old_line.is_some(),
+                    line.new_line.is_some(),
+                    &line.text,
+                ))?);
+                if let Some(n) = line.old_line {
+                    next_old = n.checked_add(1);
+                }
+                if let Some(n) = line.new_line {
+                    next_new = n.checked_add(1);
+                }
             }
             format!("{:x}", digest.finalize())
         };

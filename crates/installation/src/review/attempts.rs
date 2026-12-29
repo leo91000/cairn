@@ -64,7 +64,8 @@ fn reserve(
 
 pub(crate) fn opened(db: &Db<'_>, run: &Value, entry: &Value) -> Result<()> {
     let turn = text(&run["chatExecution"], "messageId");
-    if !turn.is_empty()
+    if entry["kind"] != "copy"
+        && !turn.is_empty()
         && !crate::chats::planning(run)
         && !crate::chats::is_compaction(run)
         && let Some(project) = db.project(text(entry, "projectId"))?
@@ -104,7 +105,7 @@ pub(crate) async fn prepare(s: &Service, chat: &str, plan: &mut Value) -> Result
                     .as_array()
                     .into_iter()
                     .flatten()
-                    .any(|w| w["projectId"] == project_id)
+                    .any(|w| w["projectId"] == project_id && w["kind"] != "copy")
                     && let Some(project) = db.project(project_id)?
                     && catalog.iter().any(|p| {
                         p["id"] == project_id && project_workspaces::unchanged(&project, p)
@@ -160,6 +161,26 @@ pub(super) fn remember(db: &Db<'_>, chat: &str, frame: &Value) -> Result<()> {
 mod tests {
     use super::*;
     use crate::store::Store;
+
+    #[tokio::test]
+    async fn opening_a_copy_does_not_consume_review_history() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path()).unwrap();
+        store
+            .transaction(|db| {
+                let project = super::super::tests::fixture(db)?;
+                let run = json!({"chatId": "chat", "chatExecution": {"messageId": "turn"}});
+                let mut entry = json!({"projectId": project.id, "kind": "copy"});
+                opened(db, &run, &entry)?;
+                assert!(revisions(db, "chat")?.is_empty());
+                entry["kind"] = "clone".into();
+                opened(db, &run, &entry)?;
+                assert_eq!(revisions(db, "chat")?.len(), 4);
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
 
     #[tokio::test]
     async fn starting_an_attempt_retires_old_guides_and_retries_reuse_the_first_digest() {

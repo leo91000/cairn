@@ -159,26 +159,35 @@ async fn read_marks_follow_complete_patches_but_drafts_verify_whole_files() {
             let project = fixture(db)?;
             // An upstream edit outside the hunk changes both blob IDs and
             // introduces a second occurrence of the line under review.
-            let files = |identity: &str, unique: bool| {
-                let lines = json!([{"newLine": 20, "text": "line", "newUnique": unique}]);
+            let files = |identity: &str, unique: bool, offset: u32| {
+                let lines = json!([
+                    {"oldLine": 19 + offset, "newLine": 19 + offset, "text": "context"},
+                    {"newLine": 20 + offset, "text": "line", "newUnique": unique}
+                ]);
                 let mut binary = change("b", identity, json!([]));
                 binary.file.binary = true;
                 let mut truncated = change("c", identity, lines.clone());
                 truncated.file.truncated = true;
                 vec![change("a", identity, lines), binary, truncated]
             };
-            let first = snapshot(db, &project, files("1", true))?;
+            let first = snapshot(db, &project, files("1", true, 0))?;
             for path in ["a", "b", "c"] {
                 write(db, "mark", &first, json!({"path": path, "read": true}))?;
             }
             write(db, "draft", &first, draft("a", "new", 20))?;
-            let next = snapshot(db, &project, files("2", false))?;
+            let next = snapshot(db, &project, files("2", false, 1))?;
             prune(db, "chat")?;
             let current = read(db, &request("open", &next, json!({})), Some("a"))?;
             assert_eq!(current["files"][0]["read"], true);
             assert_eq!(current["files"][1]["read"], false);
             assert_eq!(current["files"][2]["read"], false);
             assert_eq!(current["drafts"][0]["stale"], true);
+
+            let mut split = files("3", false, 1);
+            split[0].lines[1].line.new_line = Some(41);
+            let changed = snapshot(db, &project, split)?;
+            let current = read(db, &request("open", &changed, json!({})), Some("a"))?;
+            assert_eq!(current["files"][0]["read"], false);
             Ok(())
         })
         .await
