@@ -131,9 +131,18 @@ function annotate(side: Annotation['side'], row: ReviewLine) {
 
 // Only a change of content should assign a new id. The same saved input
 // can be retried if the first response was lost on a connection change.
-function updateCommentId() {
-  if (annotation.value)
-    annotation.value.id = crypto.randomUUID()
+function updateComment(event: Event) {
+  if (!annotation.value || !(event.target instanceof HTMLTextAreaElement))
+    return
+
+  // Store the sanitized value in the same listener. A notification from
+  // the input guard can cause Vue to render before a second listener runs.
+  guardChatInput(event)
+  if (annotation.value.comment === event.target.value)
+    return
+
+  annotation.value.comment = event.target.value
+  annotation.value.id = crypto.randomUUID()
 }
 
 async function save() {
@@ -458,13 +467,12 @@ watch([
       <label>Comment
         <textarea
           ref="field"
-          v-model="annotation.comment"
+          :value="annotation.comment"
           :disabled="writing"
           rows="4"
           required
           @paste.capture="guardChatInput"
-          @input.capture="guardChatInput"
-          @input="updateCommentId"
+          @input="updateComment"
         />
       </label>
       <p v-if="error" role="alert" class="text-sm text-danger">
