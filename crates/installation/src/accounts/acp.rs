@@ -86,6 +86,7 @@ impl Driver for Acp {
             Provider::Acp,
             secret_id,
             credential,
+            profile.models,
             "This key already has an instance of this ACP profile.",
         )
         .await

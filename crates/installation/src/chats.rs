@@ -820,6 +820,12 @@ fn validate_steer(db: &Db<'_>, chat: &Conversation, message: &Message) -> Result
     };
     if agent["provider"] == "acp" || message.provider == "acp" {
         crate::coding_agent::catalog::validate_change(&agent, &message.provider, &message.model)?;
+        let model = if message.model.is_empty() {
+            text(&agent, "model")
+        } else {
+            &message.model
+        };
+        crate::coding_agent::catalog::validate_model(db, model)?;
         if !message.reasoning.is_empty()
             || !message.speed.is_empty()
             || steering_requested(db, message)?
@@ -833,7 +839,7 @@ fn validate_steer(db: &Db<'_>, chat: &Conversation, message: &Message) -> Result
     if !steering_requested(db, message)? {
         return Ok(());
     }
-    let Some(run) = db.run(&chat.id)? else {
+    let Some(run) = run else {
         return Ok(());
     };
     if !can_join_current_turn(db, &run)? {

@@ -1953,3 +1953,78 @@ async fn claude_aliases_use_the_new_models_efforts_across_all_transports() {
         assert_eq!(result(&response), &http);
     }
 }
+
+#[tokio::test]
+async fn acp_owner_approval_and_instance_selection_across_transports() {
+    use sha2::{Digest, Sha256};
+
+    let root = TempDir::new().unwrap();
+    let (s, client) = main_client(&root).await;
+    let public = common::relay_fixture::grant(&s, &["read", "manage"]).await;
+    let app = common::relay_fixture::router(s.clone()).await.unwrap();
+    let owner = common::RelayContext::new(&common::relay_fixture::context(&s).await);
+    let member =
+        common::RelayContext::new(&common::relay_fixture::member_context(&s, "member").await);
+    let program = root.path().join("owner-program");
+    let bytes = b"#!/bin/false\n";
+    std::fs::write(&program, bytes).unwrap();
+    let policy = json!({
+        "allow": [],
+        "local": [{
+            "name": "internal",
+            "version": "1",
+            "license": "MIT",
+            "program": program,
+            "sha256": format!("{:x}", Sha256::digest(bytes)),
+            "args": ["--literal"],
+            "env": {},
+            "keyEnv": "ACP_KEY",
+            "models": ["approved"],
+        }],
+    });
+    std::fs::write(
+        s.config.data_dir.join("acp-policy.json"),
+        policy.to_string(),
+    )
+    .unwrap();
+    let (_, profiles) = account_http(
+        &app,
+        &owner,
+        "GET",
+        "/api/accounts/providers/acp",
+        Value::Null,
+    )
+    .await;
+    assert!(!profiles.to_string().contains("--literal"));
+    let connection = json!({
+        "provider": "acp",
+        "name": "Internal",
+        "modelProvider": profiles["providers"][0]["id"],
+        "apiKey": "synthetic-approval-key",
+    });
+    let (status, _) =
+        account_http(&app, &member, "POST", "/api/accounts", connection.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, saved) = account_http(&app, &owner, "POST", "/api/accounts", connection).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let instance = saved["account"]["id"].as_str().unwrap();
+    let (_, models) = account_http(&app, &owner, "GET", "/api/acp/models", Value::Null).await;
+    assert_eq!(models["models"][0]["model"], format!("{instance}/approved"));
+    for rpc in McpEndpoint::both(&app, &public, client.token()) {
+        let (_, catalog) = rpc.call("list_models", json!({"provider":"acp"})).await;
+        assert_eq!(result(&catalog), &models);
+        assert!(!catalog.to_string().contains("synthetic-approval-key"));
+        let mut agent = json!({
+            "name": "ACP reviewer",
+            "provider": "acp",
+            "model": format!("{instance}/unknown"),
+            "reasoning": "",
+            "access": { "backend": "firecracker", "sandbox": "yolo" },
+        });
+        let (_, refused) = rpc.call("save_agent", agent.clone()).await;
+        assert_eq!(refused["result"]["isError"], true, "{refused}");
+        agent["model"] = models["models"][0]["model"].clone();
+        let (_, response) = rpc.call("save_agent", agent.clone()).await;
+        assert_eq!(result(&response)["model"], agent["model"]);
+    }
+}

@@ -73,6 +73,7 @@ async fn older_copies_gain_the_missing_tables_and_keep_their_data() {
         let db = Connection::open(&file).unwrap();
         let fresh = schema(&db);
         db.execute_batch(missing).unwrap();
+        db.execute_batch("DROP TABLE acp_models;").unwrap();
         // Recreate the previous release's exact provider checks on this disposable copy.
         db.execute_batch("PRAGMA writable_schema=ON;").unwrap();
         db.execute(

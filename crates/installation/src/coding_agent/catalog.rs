@@ -138,6 +138,12 @@ impl Local {
                 .chain(&self.args)
                 .any(|s| s.contains('\0'))
             || self.models.is_empty()
+            || self
+                .models
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                != self.models.len()
             || self.models.iter().any(|m| !valid_name(m))
             || serde_json::to_vec(self)?.len() > 8192
         {
@@ -334,6 +340,18 @@ pub(crate) fn selection(model: &str) -> Result<(&str, &str)> {
         return Err(invalid_selection());
     }
     Ok((id, native))
+}
+
+pub(crate) fn validate_model(db: &crate::store::Db<'_>, model: &str) -> Result<()> {
+    let (instance, native) = selection(model)?;
+    if !db
+        .0
+        .prepare_cached("SELECT 1 FROM acp_models WHERE account_id=? AND model=?")?
+        .exists([instance, native])?
+    {
+        return Err(invalid_selection());
+    }
+    Ok(())
 }
 
 pub(crate) fn invalid_selection() -> Error {

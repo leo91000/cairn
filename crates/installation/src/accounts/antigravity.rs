@@ -701,6 +701,7 @@ impl Driver for Antigravity {
             Provider::Antigravity,
             secret_id,
             credential,
+            vec![],
             "These credentials are already connected. Edit the existing account instead.",
         )
         .await

@@ -76,7 +76,7 @@ session loading and cancellation, and accept a key from the named variable.
     "program": "/etc/cairn/agents/internal",
     "sha256": "<64 lowercase hexadecimal digits>",
     "args": ["--stdio"],
-    "env": {"ACP_REGION": "eu"},
+    "env": { "ACP_REGION": "eu" },
     "keyEnv": "ACP_API_KEY",
     "models": ["default"]
   }]
