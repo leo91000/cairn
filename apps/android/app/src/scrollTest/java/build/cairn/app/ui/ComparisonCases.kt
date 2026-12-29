@@ -15,6 +15,7 @@ import build.cairn.contracts.ListAgentsOutput
 import build.cairn.contracts.ListProjectsOutput
 import build.cairn.contracts.ModelComparison
 import build.cairn.contracts.StartModelComparisonInput
+import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.flow.first
@@ -273,6 +274,8 @@ abstract class ComparisonCases {
                 compose.onNodeWithText("A · Réussi     B · Non exécuté").assertExists()
                 assertEquals("retry", actions.first().getValue("action").jsonPrimitive.content)
                 assertEquals(RIGHT, actions.first().getValue("candidateId").jsonPrimitive.content)
+                val requestId = actions.first().getValue("requestId").jsonPrimitive.content
+                assertEquals(4, UUID.fromString(requestId).version())
                 await(hasTestTag("comparison-choose-A") and isEnabled())
                 compose.onNodeWithTag("comparison-choose-A").performScrollTo().performClick()
                 await(hasText("A · Terminé · Solution retenue"))

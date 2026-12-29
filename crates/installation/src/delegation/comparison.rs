@@ -10,7 +10,7 @@ use crate::{
     native::policy::{self as native, Origin},
     service::{Service, policy},
     store::Db,
-    validation::{text, uuid},
+    validation::text,
 };
 use cairn_contracts::{
     ComparisonBase, ComparisonCandidate, ComparisonResult, ConversationLifecycle,
@@ -557,13 +557,19 @@ fn view(db: &Db<'_>, id: &str) -> Result<ModelComparison> {
     })
 }
 
+fn request_id(raw: &str) -> Result<String> {
+    uuid::Uuid::parse_str(raw)
+        .map(|uuid| uuid.to_string())
+        .map_err(|_| Error::bad("Provide a UUID requestId."))
+}
+
 async fn start(
     s: &Service,
-    input: StartModelComparisonInput,
+    mut input: StartModelComparisonInput,
     authority: Authorization,
     origin: Origin,
 ) -> Result<String> {
-    uuid(&input.request_id)?;
+    input.request_id = request_id(&input.request_id)?;
     if !(1..=2).contains(&input.max_concurrent_tasks)
         || input.task.trim().is_empty()
         || input.task.chars().count() > 40000
@@ -808,21 +814,40 @@ async fn update(
         "retry" => {
             let child = id.clone();
             let check = authority.clone();
-            s.store
+            let request = request_id(input.request_id.as_deref().unwrap_or_default())?;
+            let lookup = request.clone();
+            let replayed = s
+                .store
                 .read(move |db| {
                     check.check_local(db)?;
                     let (parent, record, index) = candidate(db, &root, &child)?;
+                    if db
+                        .kv(&trial_key(&child))?
+                        .is_some_and(|trial| trial["retries"][&lookup] == true)
+                    {
+                        return Ok(true);
+                    }
                     if !result(db, &parent, &record, index)?.can_retry {
                         return Err(Error::conflict("Only a failed trial can be retried."));
                     }
-                    Ok(())
+                    Ok(false)
                 })
                 .await?;
+            if replayed {
+                return Ok(parent);
+            }
+
             let child = id.clone();
             let root = parent.clone();
             let commit = authority.clone().with_publication(move |db| {
                 authorize_retry(db, &root, &child)?;
-                native::authorize_chat_in(db, &child, &origin)
+                native::authorize_chat_in(db, &child, &origin)?;
+                // Admission and unpausing can be separate transactions. Bind
+                // the receipt to the first effect, even on disconnection.
+                let key = trial_key(&child);
+                let mut trial = required(db.kv(&key)?, "Trial not found")?;
+                trial["retries"][&request] = true.into();
+                db.set(&key, &trial, None)
             });
             crate::mcp_server::chat_tools::set_paused(s, id, false, authority, commit).await?;
         }

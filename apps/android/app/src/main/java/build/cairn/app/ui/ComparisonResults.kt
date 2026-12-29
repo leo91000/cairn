@@ -21,6 +21,7 @@ import build.cairn.contracts.ModelComparison
 import build.cairn.contracts.UpdateModelComparisonInput
 import build.cairn.contracts.getModelComparison
 import build.cairn.contracts.updateModelComparison
+import java.util.UUID
 import kotlinx.coroutines.CancellationException
 
 internal fun comparisonState(state: String) =
@@ -96,6 +97,8 @@ internal fun ComparisonResults(
                             chatId = chatId,
                             action = action,
                             candidateId = candidate,
+                            requestId =
+                                if (action == "retry") UUID.randomUUID().toString() else null,
                         )
                     )
                 } catch (e: ApiException) {

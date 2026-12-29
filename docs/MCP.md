@@ -282,7 +282,9 @@ and quota can change after the preview.
    providers. Missing counts and monetary cost are unknown.
 4. Call `update_model_comparison` with the parent `chatId`, an `action`
    and the child's chat ID as `candidateId`. Use `retry` on a failed
-   candidate to resume its own queue or turn. Use `stop` to stop one
+   candidate to resume its own queue or turn. Supply a new UUID `requestId`
+   per intentional retry on that candidate. Reuse it if the response is lost,
+   even if the trial has already failed again. Use `stop` to stop one
    candidate, or omit `candidateId` to stop both before selection.
 5. On explicit instruction, use `choose` once. The result is retained in
    the parent. Send subsequent messages to the chosen child to continue

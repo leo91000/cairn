@@ -59,6 +59,10 @@ pub struct UpdateModelComparisonInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub candidate_id: Option<ConversationId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "uuid::Uuid")]
+    #[ts(optional)]
+    pub request_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]

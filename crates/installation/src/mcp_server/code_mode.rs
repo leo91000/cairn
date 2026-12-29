@@ -249,19 +249,22 @@ impl CodeMode {
                                 if let Authorization::Public(granted, _) = auth
                                     && matches!(error.status, 401 | 403)
                                 {
-                                    let required = operations()
+                                    let missing = operations()
                                         .iter()
                                         .find(|op| op["name"] == name)
                                         .and_then(|op| {
-                                            op["_meta"]["securitySchemes"][0]["scopes"][0]
-                                                .as_str()
-                                                .map(str::to_owned)
-                                        });
-                                    if required
-                                        .as_ref()
-                                        .is_some_and(|scope| !granted.contains(scope))
-                                    {
-                                        *denied_scope = required;
+                                            op["_meta"]["securitySchemes"][0]["scopes"].as_array()
+                                        })
+                                        .and_then(|scopes| {
+                                            scopes.iter().filter_map(Value::as_str).find(|scope| {
+                                                !granted
+                                                    .iter()
+                                                    .any(|grant| grant.as_str() == *scope)
+                                            })
+                                        })
+                                        .map(str::to_owned);
+                                    if missing.is_some() {
+                                        *denied_scope = missing;
                                     }
                                 }
                                 Frame::Denied {

@@ -377,6 +377,7 @@ test.describe('Model comparison', () => {
             }
           }
           else if (input.action === 'retry') {
+            expect(input.requestId).toMatch(/^[a-f0-9-]{36}$/)
             expect(input.candidateId).toBe('deep')
             Object.assign(results.candidates[1], {
               state: 'complete',

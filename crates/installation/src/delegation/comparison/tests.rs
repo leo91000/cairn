@@ -117,6 +117,14 @@ async fn one_receipt_two_tasks_one_slot_and_no_parent_turn() {
     );
     let started = a.unwrap();
     assert_eq!(started, b.unwrap());
+    let mut equivalent = args.clone();
+    equivalent["requestId"] = text(&args, "requestId").to_ascii_uppercase().into();
+    assert_eq!(
+        started,
+        call(&f.s, "start_model_comparison", equivalent)
+            .await
+            .unwrap()
+    );
     let parent = text(&started, "chatId").to_owned();
     let [a, b] = candidates(&started);
     let s = &f.s;
@@ -201,6 +209,7 @@ async fn partial_preparation_failure_retries_one_child_stop_fences_the_tree() {
             json!({
                 "chatId": parent,
                 "action": action,
+                "requestId": (action == "retry").then(crate::config::id),
                 "candidateId": id,
             }),
         )
@@ -606,7 +615,7 @@ async fn trial_input_is_fixed_and_held_for_retry_before_process_launch() {
         &f.s,
         "update_model_comparison",
         json!({
-            "action":"retry", "candidateId":a,"chatId":parent,
+            "action":"retry", "candidateId":a,"chatId":parent, "requestId":id(),
         }),
     )
     .await
@@ -995,5 +1004,42 @@ async fn the_next_turn_restores_the_selected_edit_in_the_same_private_checkout()
     assert_eq!(
         fs::read_to_string(restored.join("file")).unwrap(),
         "candidate edit"
+    );
+}
+
+#[tokio::test]
+async fn retry_replay_cannot_restart_a_candidate_that_immediately_failed_again() {
+    let f = Fixture::new("local").await;
+    let started = launch(&f).await;
+    let [a, _] = candidates(&started);
+    let mut retry = json!({
+        "action": "retry",
+        "chatId": started["chatId"],
+        "candidateId": a,
+        "requestId": id(),
+    });
+    let update = |args| call(&f.s, "update_model_comparison", args);
+    for failure in ["First failure", "Second failure"] {
+        let child = a.clone();
+        f.s.store
+            .transaction(move |db| {
+                chats::pause_in(db, &child, true)?;
+                db.set(&format!("chat-error:{child}"), &json!(failure), None)
+            })
+            .await
+            .unwrap();
+        let response = update(retry.clone()).await.unwrap();
+        if failure == "First failure" {
+            assert_eq!(response["candidates"][0]["state"], "queued");
+            retry["requestId"] = text(&retry, "requestId").to_ascii_uppercase().into();
+        } else {
+            assert_eq!(response["candidates"][0]["state"], "failed");
+            assert_eq!(response["candidates"][0]["canRetry"], true);
+        }
+    }
+    retry["requestId"] = id().into();
+    assert_eq!(
+        update(retry).await.unwrap()["candidates"][0]["state"],
+        "queued"
     );
 }

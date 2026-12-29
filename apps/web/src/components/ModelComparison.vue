@@ -94,7 +94,12 @@ async function update(action: 'choose' | 'retry' | 'stop', candidateId?: string)
   updating.value = true
   updateError.value = ''
   try {
-    const result = await updateModelComparison(api, { chatId: props.chatId, action, candidateId })
+    const result = await updateModelComparison(api, {
+      chatId: props.chatId,
+      action,
+      candidateId,
+      requestId: action === 'retry' ? crypto.randomUUID() : undefined,
+    })
     if (current !== generation)
       return
     comparison.value = result

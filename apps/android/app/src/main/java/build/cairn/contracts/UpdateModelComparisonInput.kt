@@ -10,10 +10,13 @@ data class UpdateModelComparisonInput(
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val candidateId: String? = null,
     val chatId: String,
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val requestId: String? = null,
 ) {
     init {
         require(Regex("^(stop|retry|choose)\$").containsMatchIn(action))
         candidateId?.let { java.util.UUID.fromString(it) }
         java.util.UUID.fromString(chatId)
+        requestId?.let { java.util.UUID.fromString(it) }
     }
 }
