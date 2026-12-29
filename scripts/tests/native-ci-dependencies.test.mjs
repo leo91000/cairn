@@ -67,6 +67,7 @@ async function executeSetup(fault = '', {
   aptEntryDelayMs = 0,
   faultStartupDelayMs = 0,
   admissionDelayMs = 0,
+  delayControllerRetirement = false,
   recordOwnerLimits = false,
   workSeconds: faultWorkSeconds,
   interruptSignal,
@@ -85,9 +86,23 @@ async function executeSetup(fault = '', {
   const closedControl = fault === 'closed-control' ? createServer(socket => socket.end()) : undefined
   if (closedControl)
     await new Promise(resolve => closedControl.listen(closedControlPath, resolve))
+
+  // Pause after group closure until the fallback has taken down the sudo
+  // fixture. Give the launcher a chance to observe the receipt before the
+  // guard checks the cancellation marker, within the 400 ms closure budget.
+  const guardDelay = String.raw`
+printf() {
+  builtin printf "$@" || return 1
+  if [ "$1" = 'CLOSED\n' ]; then
+    while kill -0 "$entry_pid" 2>/dev/null; do sleep 0.01; done
+    builtin printf '{"phase":"guard-delay","pid":%s}\n' "$$" >> "$fixture_history"
+    sleep 0.1
+  fi
+}
+`
   const recordSpawn = `
 import childProcess from 'node:child_process'
-import { appendFileSync } from 'node:fs'
+import { appendFileSync, readFileSync } from 'node:fs'
 import { syncBuiltinESMExports } from 'node:module'
 
 const fault = ${JSON.stringify(fault)}
@@ -99,6 +114,14 @@ const spawn = childProcess.spawn
 childProcess.spawn = function (command, args, ...options) {
   const startsOwner = command === 'timeout' && args.includes('cairn-native-apt-owner')
   if (startsOwner) {
+    if (${delayControllerRetirement}) {
+      const history = ${JSON.stringify(history)}
+      const entry = JSON.parse(readFileSync(history, 'utf8').split('\\n')[0])
+      const script = args.indexOf('cairn-native-apt-owner') - 1
+      options[0].env = { ...process.env, entry_pid: String(entry.pid), fixture_history: history }
+      args[script] = ${JSON.stringify(guardDelay)} + args[script]
+    }
+
     // Redirect the production mirror path regardless of the runner settings
     // under test. Even a regressed runner gate must never edit the host file.
     const index = args.indexOf('/etc/apt/apt-mirrors.txt')
@@ -586,6 +609,23 @@ describe('native CI dependency setup', () => {
     expect(result.signalSent).toBe(true)
     expect(result.harnessKilled).toBe(false)
     expect(result.calls.filter(call => call.phase === 'descendant')).toHaveLength(1)
+    expect(result.liveAtPublicExit).toEqual([])
+    expect(result.survivingFixturePids).toEqual([])
+    expect(result.calls.filter(call => call.phase === 'install')).toHaveLength(0)
+  })
+
+  it('retains cancellation after the sudo fallback until the stalled controller retires', async () => {
+    const result = await executeSetup('stalled-supervision', {
+      interruptSignal: 'SIGTERM',
+      interruptPhase: 'update',
+      delayControllerRetirement: true,
+    })
+    expect(result.status).toBe(143)
+    expect(result.signalSent).toBe(true)
+    expect(result.harnessKilled).toBe(false)
+    expect(result.calls.filter(call => call.phase === 'descendant')).toHaveLength(1)
+    expect(result.calls.filter(call => call.phase === 'guard-delay')).toHaveLength(1)
+    expect(result.output).not.toContain('event=cleanup-unknown')
     expect(result.liveAtPublicExit).toEqual([])
     expect(result.survivingFixturePids).toEqual([])
     expect(result.calls.filter(call => call.phase === 'install')).toHaveLength(0)
