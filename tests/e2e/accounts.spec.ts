@@ -180,6 +180,14 @@ isolatedWorkspaceTest('ACP connects a local profile and pins the chosen instance
     provider: 'acp',
     model: `${other.id}/beta`,
   })).rejects.toThrow(/Start another conversation to change an ACP instance/)
+
+  await writeFile(path.join(dataDir, 'acp-policy.json'), JSON.stringify({ allow: [] }))
+  await expect(workspace.api(`/api/chats/${chat.id}/messages`, 'POST', {
+    id: randomUUID(),
+    text: 'Attempt to use a revoked profile',
+    provider: 'acp',
+    model: `${review.id}/beta`,
+  })).rejects.toThrow(/ACP policy/)
   expect((await workspace.api(`/api/chats/${chat.id}`)).execution).toBeNull()
 })
 

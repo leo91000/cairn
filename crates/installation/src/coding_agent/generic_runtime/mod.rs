@@ -1,7 +1,10 @@
 //! ACP v1 sessions for catalog instances. The manager selects an immutable
 //! profile and its account. The guest verifies it before starting a process.
 //! No process, permission or credential is shared with another execution.
-use super::{acp::Client, antigravity_runtime, catalog};
+use super::{
+    acp::{Client, Message},
+    antigravity_runtime, catalog,
+};
 use crate::{
     accounts::broker,
     config::Config,
@@ -385,7 +388,9 @@ async fn configure<W: AsyncWrite + Unpin>(
             _ => error,
         })?;
     let id = session_id(text(&session, "sessionId"))?;
-    if model != "default" {
+    // Only a single-model profile can defer to an opaque engine default.
+    // In a list, "default" is a selectable native ID just like any other.
+    if model != "default" || models.len() != 1 {
         select_model(client, &session, id, model, models).await?;
     }
     Ok(id.into())
@@ -468,13 +473,43 @@ async fn select_model<W: AsyncWrite + Unpin>(
         if !offered {
             return Err(refused());
         }
-        client
-            .call(
+        // Legacy set_model normally replies with an empty result. Honor any
+        // effective model explicitly reported for this session during the call.
+        let mut reported = None;
+        let reply = client
+            .call_observing(
                 "session/set_model",
                 json!({ "sessionId": id, "modelId": model }),
+                |event| {
+                    if let Message::Update {
+                        session_id, update, ..
+                    } = event
+                        && session_id == id
+                    {
+                        if update["sessionUpdate"] == "current_model_update" {
+                            reported = Some(json!({
+                                "models": { "currentModelId": update["currentModelId"] }
+                            }));
+                        } else if model_option(&update).is_some() {
+                            reported = Some(update);
+                        }
+                    }
+                },
             )
-            .await
-            .map_err(|_| refused())?;
+            .await;
+        let response = reply.as_ref().ok().filter(|value| {
+            value["models"]["currentModelId"].is_string() || model_option(value).is_some()
+        });
+        if let Some(effective) = response.or(reported.as_ref()) {
+            let selected = model_option(effective).map_or_else(
+                || text(&effective["models"], "currentModelId"),
+                |opt| text(opt, "currentValue"),
+            );
+            if selected != model || reply.is_err() {
+                return Err(model_refusal(effective, models));
+            }
+        }
+        reply.map_err(|_| refused())?;
     }
     Ok(())
 }

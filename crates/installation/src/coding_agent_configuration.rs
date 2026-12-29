@@ -312,13 +312,6 @@ pub(crate) fn validate_profile(db: &Db<'_>, agent: &Agent) -> Result<()> {
     let provider = Provider::from(agent.settings.provider);
     if provider == Provider::Acp {
         crate::coding_agent::catalog::validate_model(db, &agent.settings.model)?;
-        let (instance, _) = crate::coding_agent::catalog::selection(&agent.settings.model)?;
-        if !db
-            .coding_account(instance)?
-            .is_some_and(|a| a.provider == provider && a.is_active())
-        {
-            return Err(crate::coding_agent::catalog::invalid_selection());
-        }
     }
     let mut value = record(db, provider, None)?.value;
     let mut own = record(db, provider, Some(agent.id))?;

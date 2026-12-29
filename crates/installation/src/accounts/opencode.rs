@@ -261,7 +261,6 @@ impl Driver for Opencode {
             Provider::Opencode,
             secret_id,
             credential,
-            vec![],
             "This API key is already connected. Edit the existing account instead.",
         )
         .await

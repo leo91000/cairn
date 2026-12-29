@@ -183,9 +183,36 @@ fn denied() -> Error {
 }
 
 pub(crate) async fn profiles(s: &Service) -> Result<Vec<Profile>> {
-    let path = s.config.data_dir.join("acp-policy.json");
-    let policy = match tokio::fs::read(path).await {
-        Ok(bytes) if bytes.len() <= 128_000 => {
+    let dir = s.config.data_dir.clone();
+    tokio::task::spawn_blocking(move || profiles_at(&dir))
+        .await
+        .map_err(|_| denied())?
+}
+
+// The policy lives beside manager.db. Read one bounded local file on the
+// database actor for transactional admission, without downloading a release
+// or opening the program. Async callers move this work off the executor.
+fn profiles_at(directory: &Path) -> Result<Vec<Profile>> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use crate::platform::libc;
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    let policy = match options.open(directory.join("acp-policy.json")) {
+        Ok(file) => {
+            if !file.metadata().map_err(|_| denied())?.is_file() {
+                return Err(denied());
+            }
+            let mut bytes = Vec::new();
+            file.take(128_001)
+                .read_to_end(&mut bytes)
+                .map_err(|_| denied())?;
+            if bytes.len() > 128_000 {
+                return Err(denied());
+            }
             serde_json::from_slice::<Policy>(&bytes).map_err(|_| denied())?
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Policy {
@@ -359,11 +386,19 @@ pub(crate) fn selection(model: &str) -> Result<(&str, &str)> {
 
 pub(crate) fn validate_model(db: &crate::store::Db<'_>, model: &str) -> Result<()> {
     let (instance, native) = selection(model)?;
-    if !db
-        .0
-        .prepare_cached("SELECT 1 FROM acp_models WHERE account_id=? AND model=?")?
-        .exists([instance, native])?
-    {
+    let account = db
+        .coding_account(instance)?
+        .filter(|a| a.provider == crate::provider::Provider::Acp && a.is_active())
+        .ok_or_else(invalid_selection)?;
+    let dir =
+        db.0.path()
+            .and_then(|path| Path::new(path).parent())
+            .ok_or_else(denied)?;
+    let profile = profiles_at(dir)?
+        .into_iter()
+        .find(|p| Some(&p.id) == account.model_provider.as_ref() && !p.models.is_empty())
+        .ok_or_else(denied)?;
+    if !profile.models.iter().any(|m| m == native) {
         return Err(invalid_selection());
     }
     Ok(())

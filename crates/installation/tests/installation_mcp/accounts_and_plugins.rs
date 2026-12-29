@@ -2026,5 +2026,12 @@ async fn acp_owner_approval_and_instance_selection_across_transports() {
         agent["model"] = models["models"][0]["model"].clone();
         let (_, response) = rpc.call("save_agent", agent.clone()).await;
         assert_eq!(result(&response)["model"], agent["model"]);
+
+        let path = s.config.data_dir.join("acp-policy.json");
+        std::fs::write(&path, br#"{"allow":[]}"#).unwrap();
+        let (_, blocked) = rpc.call("save_agent", agent).await;
+        assert_eq!(blocked["result"]["isError"], true, "{blocked}");
+        assert!(blocked.to_string().contains("ACP policy"), "{blocked}");
+        std::fs::write(path, policy.to_string()).unwrap();
     }
 }

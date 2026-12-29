@@ -115,7 +115,7 @@ The transport reuses the turn receipts and stop protocol in
 [ADR 0090](adr/0090-antigravity-coding-agent.md). An ACP provider never falls back to
 Antigravity's legacy transport. Agent settings, grants and conversation
 snapshots continue to use [the adapter boundary](adr/0037-coding-agent-execution-adapters.md).
-Database schema 53 extends provider constraints and stores each instance's
-approved models for transactional admission. Back up
+Database schema 53 extends provider constraints. The manager rechecks the
+current policy during agent and message admission. Back up
 the installation before upgrading. An older manager requires the pre-upgrade
 backup.

@@ -204,7 +204,6 @@ impl Store {
                     tx.execute_batch(crate::plugins::samples::SCHEMA)?;
                 }
                 add_acp_provider(&tx)?;
-                tx.execute_batch(crate::accounts::sql::ACP_MODELS)?;
                 tx.pragma_update(None, "user_version", DATABASE_VERSION)?;
             } else if version != DATABASE_VERSION {
                 let empty = version == 0
@@ -222,7 +221,6 @@ CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY,data TEXT NOT NULL,expires IN
 CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY AUTOINCREMENT,created_at INTEGER NOT NULL,action TEXT NOT NULL,detail TEXT NOT NULL);",
             )?;
                 tx.execute_batch(crate::accounts::sql::SCHEMA)?;
-                tx.execute_batch(crate::accounts::sql::ACP_MODELS)?;
                 tx.execute_batch(crate::projects::SCHEMA)?;
                 tx.execute_batch(crate::nodes::inventory::SCHEMA)?;
                 tx.execute_batch(crate::agents::SCHEMA)?;

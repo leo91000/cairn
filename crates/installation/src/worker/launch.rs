@@ -1158,7 +1158,17 @@ impl Execution<'_> {
             {
                 // Without a manager-confirmed session, a workload's receipt
                 // cannot determine whether the previous turn performed work.
-                let message = "The Antigravity session could not be verified. Send a new message to continue.";
+                let (code, message) = if self.provider == Provider::Acp {
+                    (
+                        "acp_session_unconfirmed",
+                        "The ACP session could not be verified. Send a new message to continue.",
+                    )
+                } else {
+                    (
+                        "antigravity_session_unconfirmed",
+                        "The Antigravity session could not be verified. Send a new message to continue.",
+                    )
+                };
                 let id = self.id.clone();
                 self.checkpoint
                     .update_and_publish(
@@ -1175,7 +1185,7 @@ impl Execution<'_> {
                                 Some(&json!({
                                     "type": "turn.failed",
                                     "error": {
-                                        "code": "antigravity_session_unconfirmed",
+                                        "code": code,
                                         "message": message,
                                         "requiresFreshInput": true,
                                     },
@@ -1184,11 +1194,7 @@ impl Execution<'_> {
                         },
                     )
                     .await?;
-                return Err(Error::coded(
-                    409,
-                    "antigravity_session_unconfirmed",
-                    message,
-                ));
+                return Err(Error::coded(409, code, message));
             }
             Err(error) => {
                 // Local session discovery happens before any new turn is submitted.

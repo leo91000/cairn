@@ -168,6 +168,19 @@ async fn negotiate(
                 }
                 _ => panic!("unexpected ACP request"),
             }
+            let mut result = result;
+            if let Some(update) = result.get_mut("fixtureUpdate") {
+                let event = json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": { "sessionId": saved, "update": update.take() },
+                });
+                responses
+                    .write_all(format!("{event}\n").as_bytes())
+                    .await
+                    .unwrap();
+                result = json!({});
+            }
             let response = json!({ "jsonrpc": "2.0", "id": frame["id"], "result": result });
             responses
                 .write_all(format!("{response}\n").as_bytes())
@@ -179,7 +192,11 @@ async fn negotiate(
         assert!(lines.next_line().await.unwrap().is_none());
     };
     let negotiation = async {
-        let models = ["large".to_owned(), "small".to_owned()];
+        let models = if profile == "kiro" {
+            vec!["default".to_owned()]
+        } else {
+            vec!["large".to_owned(), "small".to_owned(), "default".to_owned()]
+        };
         let result = configure(&mut client, &plan, profile, model, &models, saved).await;
         drop(client);
         result
@@ -530,5 +547,42 @@ for line in sys.stdin:
         assert_eq!(disposition["type"], "antigravity.stop_disposition");
         assert_eq!(disposition["requiresFreshInput"], false);
         assert_eq!(disposition["inputNeverStarted"], false);
+    }
+}
+
+#[tokio::test]
+async fn explicit_default_on_reopen_cannot_silently_keep_the_previous_model() {
+    for effective in ["large", "default"] {
+        let selection = negotiate(
+            "local",
+            "default",
+            "saved",
+            vec![
+                ("initialize", capabilities()),
+                (
+                    "session/load",
+                    json!({
+                        "models": {
+                            "currentModelId": "large",
+                            "availableModels": [{ "modelId": "default" }],
+                        },
+                    }),
+                ),
+                (
+                    "session/set_model",
+                    json!({
+                        "fixtureUpdate": {
+                            "sessionUpdate": "current_model_update",
+                            "currentModelId": effective,
+                        },
+                    }),
+                ),
+            ],
+        )
+        .await;
+        assert_eq!(selection.is_ok(), effective == "default");
+        if let Err(error) = selection {
+            assert!(error.message.contains("large"));
+        }
     }
 }

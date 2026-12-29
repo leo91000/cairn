@@ -11,16 +11,6 @@ use crate::{
 };
 use rusqlite::{OptionalExtension, params};
 
-/// Copy the immutable model list during owner approval. Transactional agent and
-/// message validation must not read the filesystem or trust a client catalog.
-pub(crate) const ACP_MODELS: &str = "
-CREATE TABLE IF NOT EXISTS acp_models(
- account_id TEXT NOT NULL REFERENCES coding_agent_accounts(id) ON DELETE CASCADE,
- model TEXT NOT NULL,
- PRIMARY KEY(account_id,model)
-) WITHOUT ROWID;
-";
-
 pub(crate) const SCHEMA: &str = "
 CREATE TABLE coding_agent_accounts(
  id TEXT PRIMARY KEY NOT NULL,

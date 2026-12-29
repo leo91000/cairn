@@ -254,7 +254,6 @@ async fn save_api_key(
     provider: Provider,
     secret_id: fn(&str) -> String,
     credential: Value,
-    acp_models: Vec<String>,
     duplicate_message: &'static str,
 ) -> Result<()> {
     account.usage = None;
@@ -272,16 +271,6 @@ async fn save_api_key(
 
             vault.set_in(db, &secret_id(&account.id), &credential)?;
             db.save_coding_account(&account)?;
-            if provider == Provider::Acp {
-                db.0.execute("DELETE FROM acp_models WHERE account_id=?", [&account.id])?;
-                for model in acp_models {
-                    db.0.execute(
-                        "INSERT INTO acp_models(account_id,model) VALUES(?,?)",
-                        [&account.id, &model],
-                    )?;
-                }
-            }
-
             db.audit(
                 "account.api-key-saved",
                 &json!({
