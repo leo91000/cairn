@@ -11,6 +11,7 @@ import {
 } from 'vue'
 import { previewModelComparison } from '../../../../packages/contracts/generated/previewModelComparison'
 import { api, ApiError } from '../api'
+import { guardChatInput } from '../guard-chat-input'
 import {
   choiceLabel,
   comparisonAttempt,
@@ -19,6 +20,7 @@ import {
   testPlan,
 } from '../model-comparison'
 import { modelCatalogs } from '../models'
+import { hiddenMarkers } from '../sensitive-text'
 import AssistantPicker from './AssistantPicker.vue'
 import Modal from './Modal.vue'
 import UiAlert from './UiAlert.vue'
@@ -81,6 +83,12 @@ watch(settings, () => {
   error.value = ''
   attempt = undefined
 }, { flush: 'sync' })
+
+function readCommands(event: Event) {
+  guardChatInput(event)
+  if (event.target instanceof HTMLTextAreaElement)
+    commands.value = event.target.value
+}
 
 async function submit() {
   if (busy.value || problem.value || !plan.value.tests.length)
@@ -146,6 +154,9 @@ async function submit() {
         <p class="line-clamp-3 text-sm text-muted">
           {{ task }}
         </p>
+        <p v-if="task.match(hiddenMarkers)" role="status" class="text-sm text-muted">
+          Both models receive markers in place of hidden values, even when “include on send” is checked.
+        </p>
       </div>
       <div class="grid grid-cols-2 gap-3 phone:grid-cols-1">
         <fieldset v-for="(choice, index) in choices" :key="index" class="grid min-w-0 gap-1.5">
@@ -172,12 +183,16 @@ async function submit() {
       <label>
         Common tests
         <textarea
-          v-model="commands"
+          :value="commands"
           required
           rows="3"
+          autocomplete="off"
+          :spellcheck="false"
           class="w-full font-mono text-sm"
           :disabled="busy"
           placeholder="One local command per line, up to 8"
+          @paste.capture="guardChatInput"
+          @input="readCommands"
         />
       </label>
       <label>

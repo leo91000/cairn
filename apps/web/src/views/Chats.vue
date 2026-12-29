@@ -1487,6 +1487,10 @@ async function compare(input: StartModelComparisonInput) {
     throw new Error('Review your draft before comparing models.')
   }
 
+  // Only ordinary sends can restore reviewed values. Comparisons always use the marked draft.
+  if (redactSecrets(input.task) !== input.task || input.tests.some(test => redactSecrets(test) !== test))
+    throw new Error('Remove possible secrets from the task and common tests before comparing models.')
+
   const generation = compositionGeneration
   const accept = prepareWorkspaceDraftSend(draftScope, draftKey, { text: draft.value, plan: false })
   busy.value = true
@@ -1497,6 +1501,8 @@ async function compare(input: StartModelComparisonInput) {
     rememberWorkingDraft(activeWorkingDraftId(), workspaceDraftStorageScope(draftScope))
 
     if (generation === compositionGeneration) {
+      if (draft.value.trim() === input.task)
+        privacy.forget()
       comparing.value = false
       await router.push(chatPath({ id: result.chatId }))
     }

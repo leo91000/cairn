@@ -456,6 +456,57 @@ test.describe('Model comparison', () => {
     }
   }
 
+  test('comparisons keep reviewed task values hidden and redact common tests on input and paste', async ({ page }) => {
+    const { task, results } = await simulate(page)
+    const fixture = 'sk-proj-0123456789abcdefghij'
+    const marked = `${task} ⟦hidden 1⟧`
+    const tests = ['pnpm test # ⟦hidden⟧', 'pnpm check # ⟦hidden⟧']
+    Object.assign(results, { task: marked, tests })
+    await page.route('**/api/chats/comparison', (route) => {
+      const input = route.request().postDataJSON()
+      expect(input).toMatchObject({ task: marked, tests })
+      expect(input).not.toHaveProperty('allowSensitiveText')
+      expect(JSON.stringify(input)).not.toContain(fixture)
+      return route.fulfill({ json: results })
+    })
+
+    await page.goto(`${comparisonUrl()}#/chats?project=project`)
+    const composer = page.getByRole('textbox', { name: 'Message', exact: true })
+    await composer.fill(`${task} ${fixture}`)
+    await expect(composer).toHaveValue(marked)
+    const include = page.getByRole('checkbox', { name: /include on send/ })
+    await include.check()
+    const compare = page.getByRole('button', { name: 'Compare models' })
+    await compare.click()
+    const dialog = page.getByRole('dialog', { name: 'Compare models' })
+    await expect(dialog).toContainText(marked)
+    await expect(dialog).toContainText('Both models receive markers')
+    await dialog.getByRole('button', { name: 'Cancel' }).click()
+    await expect(include).toBeChecked()
+    await compare.click()
+    await dialog.getByRole('group', { name: 'Candidate B' }).getByRole('button').click()
+    const picker = page.getByRole('dialog', { name: 'Agent & model' })
+    await picker.getByText('Deep thinker', { exact: true }).click()
+    await picker.getByRole('button', { name: 'Close', exact: true }).click()
+    const commands = dialog.getByLabel('Common tests')
+    await commands.fill(`pnpm test # ${fixture}`)
+    await expect(commands).toHaveValue(tests[0])
+    const intercepted = await commands.evaluate((field: HTMLTextAreaElement, text) => {
+      field.setSelectionRange(field.value.length, field.value.length)
+      const clipboardData = new DataTransfer()
+      clipboardData.setData('text/plain', text)
+      const event = new Event('paste', { bubbles: true, cancelable: true })
+      Object.defineProperty(event, 'clipboardData', { value: clipboardData })
+      return !field.dispatchEvent(event)
+    }, `\npnpm check # ${fixture}`)
+    expect(intercepted).toBe(true)
+    await expect(commands).toHaveValue(tests.join('\n'))
+    await dialog.getByRole('button', { name: 'Check revision' }).click()
+    await dialog.getByRole('button', { name: 'Start comparison' }).click()
+    await expect(page.getByRole('region', { name: 'Model comparison' })).toContainText(marked)
+    await expect(include).toHaveCount(0)
+  })
+
   test('one draft previews a pinned model comparison, retries the same launch and continues a candidate', async ({ page }) => {
     const {
       task,
