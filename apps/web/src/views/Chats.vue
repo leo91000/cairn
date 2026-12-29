@@ -214,7 +214,7 @@ import {
 import { iconButton } from '../ui'
 import { useChatAttachments } from '../use-chat-attachments'
 import { useLiveRun } from '../use-live-run'
-import { flatten, imageOrdinal } from '../visual-context'
+import { flatten } from '../visual-context'
 import { workspaceActionsKey, workspaceFilKey } from '../workspace-actions'
 import {
   activeWorkingDraftId,
@@ -1076,6 +1076,19 @@ const canCapture = computed(() => canEditImage.value && state.installationRole =
 // private information and must not survive the first flattened export.
 const flattened = new WeakSet<File>()
 
+// A removed image can still be cited in the draft. Reserve its name even
+// after navigation has recreated the composer with just the draft text.
+const issuedImageNames = new Set<string>()
+
+function reservedImageNames() {
+  const names = new Set(issuedImageNames)
+  for (const item of attachments.value)
+    names.add(item.name.toLowerCase())
+  for (const match of draft.value.matchAll(/(?:annotated|comparison|live)-\d+\.png/gi))
+    names.add(match[0].toLowerCase())
+  return names
+}
+
 function nextImageName(prefix: string, names: Set<string>) {
   let number = 1
   while (names.has(`${prefix}-${number}.png`))
@@ -1088,7 +1101,7 @@ function nextImageName(prefix: string, names: Set<string>) {
 const visualName = computed(() => {
   if (visual.value && flattened.has(visual.value.file))
     return visual.value.file.name
-  return nextImageName(visual.value?.id ? 'annotated' : 'live', new Set(attachments.value.map(item => item.name)))
+  return nextImageName(visual.value?.id ? 'annotated' : 'live', reservedImageNames())
 })
 
 watch([dictationTarget, vocabularyKey, editing, canEditImage], () => {
@@ -1115,13 +1128,16 @@ function commitImages(images: ImageExport[], comment: string) {
   const problem = saveImages(images)
   if (problem)
     return problem
-  for (const { file } of images)
+  for (const { file } of images) {
     flattened.add(file)
+    issuedImageNames.add(file.name)
+  }
+
   draft.value = next
 }
 
 async function attachComparison(chosen: { id: string, comment: string }[], signal: AbortSignal) {
-  const names = new Set(attachments.value.map(item => item.name))
+  const names = reservedImageNames()
   const images: ImageExport[] = []
   for (const { id } of chosen) {
     const file = imageSource(id)
@@ -1148,10 +1164,8 @@ async function attachComparison(chosen: { id: string, comment: string }[], signa
 
   if (signal.aborted || !comparing.value)
     return 'Comparison closed.'
-  const labels = chosen.map(({ id, comment }, index) => {
-    const ordinal = imageOrdinal(attachments.value, id)
-    return `${index ? 'After' : 'Before'} (image ${ordinal}, ${images[index].file.name}) — ${comment}`
-  })
+  const labels = chosen.map(({ comment }, index) =>
+    `${index ? 'After' : 'Before'} (${images[index].file.name}) — ${comment}`)
   return commitImages(images, labels.join('\n'))
 }
 
@@ -2078,7 +2092,7 @@ function action(name: 'pause' | 'stop' | 'compact', body?: { paused?: boolean })
 const followups = ref<InstanceType<typeof ChatFollowups>>()
 
 function scheduledDraft(chat: string, original: string) {
-  if (detail.value?.id === chat && draft.value === original && !editing.value)
+  if (detail.value?.id === chat && draft.value === original && !editing.value && !dictation.value?.active)
     draft.value = ''
 }
 
@@ -3244,7 +3258,7 @@ function key(event: KeyboardEvent) {
                       class="round-action text-muted hover:bg-hover"
                       aria-label="Schedule message"
                       title="Schedule message"
-                      :disabled="busy"
+                      :disabled="busy || !!dictation?.active"
                       @click="followups?.open(draft)"
                     >
                       <Icon :name="CalendarClock" :size="18" />
