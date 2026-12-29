@@ -1205,3 +1205,61 @@ async fn takeover_does_not_restore_old_approval_when_a_paused_group_resumes() {
     assert!(!resumed.contains("approved"));
     assert!(resumed.contains(text(&first, "chatId")));
 }
+
+#[tokio::test]
+async fn check_and_follow_members_cannot_mix_heads_for_one_pr_across_project_aliases() {
+    let f = Fixture::new().await;
+    let alias = add_project(&f, "git@github.com:fixture/repo.git").await;
+    let follow = json!({"type":"github_follow","kind":"pull","projectId":f.project,"number":7});
+    let checks = json!({"type":"github_pr_checks","projectId":alias,"prNumber":7,"headSha":SHA});
+    let count = f.calls().len();
+    assert_eq!(f.group("all", vec![checks, follow]).await.unwrap_err(), 400);
+    assert_eq!(f.calls().len(), count);
+}
+
+#[tokio::test]
+async fn an_older_alias_response_cannot_supersede_a_newer_wait() {
+    let f = Fixture::new().await;
+    let alias = add_project(&f, "git@github.com:fixture/repo.git").await;
+    let started = f.root.path().join("alias-started");
+    let released = f.root.path().join("alias-released");
+    f.github.state(&json!({
+        "pr":pr_checks::follow_pr(),
+        "gate":{"started":started,"released":released,"path":"graphql"},
+    }));
+    let mut link = item(&f, "link");
+    link["projectId"] = alias.into();
+    change(&f, "alice", link).await;
+    let service = f.s.clone();
+    let pending = tokio::spawn(async move { poll_once(&service).await });
+    common::eventually(
+        Duration::from_secs(10),
+        Duration::from_millis(10),
+        || async { started.exists().then_some(()) },
+    )
+    .await;
+    let other = "2".repeat(40);
+    let mut node = pr_checks::follow_pr();
+    node["headRefOid"] = other.clone().into();
+    node["commits"]["nodes"][0]["commit"]["oid"] = other.clone().into();
+    f.github.state(&json!({"pr":node}));
+    let mut input = json!({"type":"github_follow","projectId":f.project,"number":7,"kind":"pull"});
+    let observed = f.schedule(input.clone()).await;
+    input["baseline"] = observed["observation"]["pluginResult"]["baseline"].clone();
+    input["events"] = json!(["conflicts"]);
+    input["headSha"] = other.into();
+    let registered = f.schedule(input).await;
+    assert_eq!(registered["deferred"], true);
+    std::fs::write(&released, b"").unwrap();
+    pending.await.unwrap().unwrap();
+    let ready = f.s.chat_detail(&f.chat).await.unwrap();
+    assert!(ready["wakeup"]["observation"].is_null());
+    let links = list(&f.s, "alice", &format!("chatId={}", f.chat)).await;
+    assert!(
+        links["links"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["unavailable"] == true)
+    );
+}

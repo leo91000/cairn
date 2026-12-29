@@ -201,7 +201,9 @@ the observation windows and checks. To use `wait_for` directly, first send
 as the condition. Copy the returned `pluginResult.baseline` and `headSha`
 into the condition and add the selected `events` for the next call. Within
 a group, combine events for the same repository and number in one
-`github_follow` condition so a single read determines the current head.
+`github_follow` condition so a single read determines the current head. Use
+its check events when following that PR. A second `github_pr_checks` member
+for the same target would mix observations and is rejected.
 
 The integration makes read-only GitHub requests. It never posts a comment,
 opens a PR or merges. After any uncertain external write, reconcile against

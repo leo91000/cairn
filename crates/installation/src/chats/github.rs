@@ -543,6 +543,26 @@ pub(crate) fn distinct_targets(db: &Db<'_>, run: &Value, group: &[WaitCondition]
             ));
         }
     }
+    if !targets.is_empty() {
+        for member in group {
+            if let WaitCondition::Plugin {
+                plugin_id,
+                condition_type,
+                ..
+            } = member
+                && plugin_id == "github"
+                && condition_type == "github_pr_checks"
+            {
+                let request = waits::condition_wire(member);
+                let name = repository(db, run, &request)?.to_ascii_lowercase();
+                if targets.contains(&(name, request["prNumber"].as_i64())) {
+                    return Err(Error::bad(
+                        "Select check events in github_follow instead of observing the same PR twice.",
+                    ));
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1323,6 +1343,7 @@ fn supersede_on_refresh(
 }
 
 async fn refresh(s: &Service, probe: Probe, request: Value, run: Value) -> Result<()> {
+    let started_at = now();
     let condition = waits::condition_from_wire(&request)?;
     // A membership outage behaves like any other failed read. Reschedule
     // without holding the first queue page or contacting GitHub.
@@ -1346,6 +1367,12 @@ async fn refresh(s: &Service, probe: Probe, request: Value, run: Value) -> Resul
             else {
                 return Ok(());
             };
+            // The revision fences this project. A different authorized
+            // project may have advanced the same item during the read.
+            if newer_read(db, &run, &condition, started_at)? {
+                link.item.unavailable = true;
+                return link.save(db, &probe.key, Some(now() + 10_000));
+            }
             let observed = result.ok().and_then(|(observation, authority)| {
                 authority.authorize(db).ok()?;
                 let source = observation.source?;
