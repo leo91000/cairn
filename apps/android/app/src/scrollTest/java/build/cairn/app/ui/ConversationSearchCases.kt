@@ -114,7 +114,7 @@ abstract class ConversationSearchCases {
                         connected = true
                     }
                     if (connected) {
-                        val state = vm.state.value
+                        val state by vm.state.collectAsState()
                         val snapshot = LiveSnapshot(state = LiveState(chats = chats))
                         CompositionLocalProvider(LocalFilSnapshot provides snapshot) {
                             CairnTheme {
