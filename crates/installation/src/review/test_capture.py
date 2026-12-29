@@ -370,6 +370,48 @@ class Capture(unittest.TestCase):
     def test_pull_on_main_then_merge_into_topic(self):
         self.check_pull_on_other_branch("merge", "--no-edit")
 
+    def check_repositioned_import(self, reposition, integration):
+        self.prepare_pull()
+        self.git("switch", "-c", "topic")
+        self.write("a.txt", "existing topic change\n")
+        self.commit("Topic")
+        self.before()
+        self.git("switch", "main")
+        self.git("fetch", "origin")
+        self.git(*reposition, "origin/main")
+        self.git("switch", "topic")
+        self.git(*integration, "main")
+        self.assertEqual([], self.after("progress")["files"])
+        self.write("b.txt", "local work\n")
+        self.commit("Local work")
+        view = self.after()
+        self.assertEqual(["b.txt"], [f["path"] for f in view["files"]])
+        self.assertIn("imports excluded", str(view["warnings"]))
+
+    def test_merge_after_switch_repositions_main(self):
+        self.check_repositioned_import(("switch", "-C", "main"), ("merge", "--no-edit"))
+
+    def test_rebase_after_switch_repositions_main(self):
+        self.check_repositioned_import(("switch", "-C", "main"), ("rebase",))
+
+    def test_merge_after_reset_repositions_main(self):
+        self.check_repositioned_import(("reset", "--keep"), ("merge", "--no-edit"))
+
+    def test_rebase_after_reset_repositions_main(self):
+        self.check_repositioned_import(("reset", "--keep"), ("rebase",))
+
+    def test_same_branch_reset_keeps_local_suffix(self):
+        self.prepare_pull()
+        self.before()
+        self.git("fetch", "origin")
+        self.git("reset", "--keep", "origin/main")
+        self.assertEqual([], self.after("progress")["files"])
+        self.write("local.txt", "local work\n")
+        self.commit("Local work")
+        view = self.after()
+        self.assertEqual(["local.txt"], [f["path"] for f in view["files"]])
+        self.assertIn("imports excluded", str(view["warnings"]))
+
     def prepare_divergent_topic(self):
         self.write("a.txt", "upstream\na\nb\nc\n")
         self.write("only-main.txt", "main\n")

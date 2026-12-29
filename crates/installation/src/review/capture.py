@@ -873,6 +873,11 @@ def linked_history(histories, sha, action):
     return None
 
 
+# Moving a branch ref is a checkout transition even when the new tip
+# happens to be a direct child of the previous commit.
+REPOSITION = (b"checkout: ", b"rebase: checkout ", b"branch: Reset to ", b"reset: moving to ")
+
+
 def import_parents(start, head, log, pending, events, deadline):
     # Walk forward, retaining the imports that led to each visited tip.
     # A checkout can leave a branch and later return to it via either a
@@ -886,7 +891,7 @@ def import_parents(start, head, log, pending, events, deadline):
     for record in records.decode().splitlines():
         sha, *sources = record.split()
         parents[sha] = sources
-    tips = {sha for sha, action in log[:-1] if action.startswith((b"checkout: ", b"rebase: checkout "))
+    tips = {sha for sha, action in log[:-1] if action.startswith(REPOSITION)
             or action.endswith(b": Fast-forward") or b" (start): checkout " in action}
     tips.update(sources[1] for sources in parents.values() if len(sources) == 2)
     if pending:
@@ -925,7 +930,7 @@ def import_parents(start, head, log, pending, events, deadline):
         if step and step[1] in (b"abort", b"finish"):
             raise Unavailable
 
-        if action.startswith((b"checkout: ", b"rebase: checkout ")):
+        if action.startswith(REPOSITION):
             # A checkout selects a different starting tree. Its origin
             # still needs verification before it can replace the baseline.
             paths.setdefault(sha, linked_history(linked, sha, action) or BranchHistory(sha, {}))
