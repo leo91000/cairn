@@ -91,10 +91,10 @@ function hit(occurrence: number): SearchHit {
 
 const page = (hits: SearchHit[], nextCursor: string | null = null) => ({ hits, nextCursor, stale: false })
 
-function start(running = false) {
+function start(running = false, initial = [item('chat')]) {
   const scope = effectScope()
   const input = shallowRef<SearchChatsInput>({ query: 'Sensitive phrase', projectId: 'project' })
-  const items = shallowRef([item('chat')])
+  const items = shallowRef(initial)
   const search = scope.run(() => useConversationSearch(input, items, shallowRef(running)))!
   return {
     scope,
@@ -201,5 +201,44 @@ it('checks visible live passages without shifting text, acknowledging work or tr
   search.back()
   await vi.advanceTimersByTimeAsync(6000)
   expect(mocks.apiOnce).toHaveBeenCalledTimes(1)
+  scope.stop()
+})
+
+it('reveals early results in server order as the Fil catches up, purging any subsequent removals', async () => {
+  const other = hit(0)
+  other.anchor.chatId = 'other'
+  mocks.api.mockResolvedValueOnce(page([hit(0), other, hit(1)]))
+  const { search, scope, items } = start(false, [])
+  await vi.advanceTimersByTimeAsync(300)
+  expect(search.hits.value).toEqual([])
+
+  items.value = [item('other')]
+  await nextTick()
+  expect(search.hits.value).toEqual([other])
+  items.value = [item('other'), item('chat')]
+  await nextTick()
+  expect(search.hits.value).toEqual([hit(0), other, hit(1)])
+
+  items.value = [item('chat')]
+  await nextTick()
+  items.value = [item('other'), item('chat')]
+  await nextTick()
+  expect(search.hits.value).toEqual([hit(0), hit(1)])
+  expect(mocks.api).toHaveBeenCalledTimes(1)
+  scope.stop()
+})
+
+it('rejects a response arriving after a previously visible conversation disappeared', async () => {
+  const late = Promise.withResolvers<unknown>()
+  mocks.api.mockReturnValueOnce(late.promise)
+  const { search, scope, items } = start()
+  await vi.advanceTimersByTimeAsync(300)
+  items.value = []
+  await nextTick()
+  late.resolve(page([hit(0)]))
+  await nextTick()
+  items.value = [item('chat')]
+  await nextTick()
+  expect(search.hits.value).toEqual([])
   scope.stop()
 })

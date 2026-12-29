@@ -23,7 +23,11 @@ const changed = 'This passage changed or is no longer available. Return to the r
  */
 export function useConversationSearch(input: Ref<SearchChatsInput>, items: Ref<FilItem[]>, running?: Ref<boolean>) {
   const byId = computed(() => new Map(items.value.map(item => [item.chatId, item])))
-  const hits = shallowRef<SearchHit[]>([])
+  // The response can outrun the Fil stream, especially with a saved list at startup.
+  // Keep the search order, rendering a passage only once its conversation is visible.
+  const matches = shallowRef<SearchHit[]>([])
+  const hits = computed(() => matches.value.filter(hit => byId.value.has(hit.anchor.chatId)))
+  const withdrawn = new Set<string>()
   const nextCursor = ref<string | null>(null)
   const busy = ref(false)
   const error = ref('')
@@ -85,12 +89,21 @@ export function useConversationSearch(input: Ref<SearchChatsInput>, items: Ref<F
 
   function reset() {
     back()
-    hits.value = []
+    matches.value = []
+    withdrawn.clear()
     nextCursor.value = null
   }
 
-  watch(byId, (visible) => {
-    hits.value = hits.value.filter(hit => visible.has(hit.anchor.chatId))
+  watch(byId, (visible, previous) => {
+    // Drop removed conversations, including any late response still in flight.
+    for (const id of previous.keys()) {
+      if (!visible.has(id))
+        withdrawn.add(id)
+    }
+
+    if (withdrawn.size)
+      matches.value = matches.value.filter(hit => !withdrawn.has(hit.anchor.chatId))
+
     if (selected.value && !current.value) {
       cancel()
       passage.value = undefined
@@ -113,7 +126,7 @@ export function useConversationSearch(input: Ref<SearchChatsInput>, items: Ref<F
     try {
       const criteria = input.value
       const first = !nextCursor.value
-      const start = hits.value.length
+      const start = matches.value.length
       // Sparse searches may need multiple bounded reads. Leave longer scans under user control.
       for (let page = 0; page < 5; page++) {
         const response = await searchChats((path, options) => api(path, { ...options, signal }), {
@@ -126,7 +139,7 @@ export function useConversationSearch(input: Ref<SearchChatsInput>, items: Ref<F
         if (response.stale) {
           error.value = open ? changed : 'These results changed. Search again to see the latest matches.'
           if (open)
-            hits.value = hits.value.filter(hit => anchorKey(hit.anchor) !== anchorKey(open))
+            matches.value = matches.value.filter(hit => anchorKey(hit.anchor) !== anchorKey(open))
           else
             nextCursor.value = null
           return
@@ -144,13 +157,13 @@ export function useConversationSearch(input: Ref<SearchChatsInput>, items: Ref<F
           return
         }
 
-        const known = new Set(hits.value.map(hit => anchorKey(hit.anchor)))
+        const known = new Set(matches.value.map(hit => anchorKey(hit.anchor)))
         // The default view already has an immediate section for matching titles.
         const added = response.hits.filter(({ anchor }) => (criteria.source === 'title' || anchor.source !== 'title')
-          && byId.value.has(anchor.chatId) && !known.has(anchorKey(anchor)))
-        hits.value = [...hits.value, ...added]
+          && !withdrawn.has(anchor.chatId) && !known.has(anchorKey(anchor)))
+        matches.value = [...matches.value, ...added]
         nextCursor.value = response.nextCursor
-        if (!nextCursor.value || hits.value.length - start >= 20)
+        if (!nextCursor.value || matches.value.length - start >= 20)
           break
       }
 

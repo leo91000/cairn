@@ -5,6 +5,7 @@ import { renderedOutlineContrast } from '../fixtures/text-contrast'
 import {
   signIn as authenticateWorkspace,
   expect,
+  expectFollowing,
   expectSingleScroll,
   isolatedWorkspaceTest,
   test,
@@ -663,6 +664,20 @@ isolatedWorkspaceTest('search opens an exact old passage without paging or marki
   await reader.getByRole('button', { name: 'Join latest' }).click()
   await expect(page.locator('.activity-message').filter({ hasText: 'Later item 419' })).toBeVisible()
   await expect.poll(() => unreadOf(workspace, chat.id)).toBe(false)
+
+  // Join again with this conversation already open and paused in the middle.
+  // No route change will remount the activity feed in this case.
+  const scroller = page.getByRole('region', { name: 'Activity output' })
+  await scroller.evaluate(el => el.scrollTop = Math.round(el.scrollHeight / 2))
+  const latest = page.getByRole('button', { name: 'Latest messages', exact: true })
+  await expect(latest).toBeVisible()
+  await page.getByRole('button', { name: 'Search and organize conversations', exact: true }).click()
+  await organizer.getByRole('searchbox').fill('"migration sans interruption"')
+  await hits.first().click()
+  await reader.getByRole('button', { name: 'Join latest' }).click()
+  await expect(organizer).toHaveCount(0)
+  await expect(latest).toHaveCount(0)
+  await expectFollowing(page)
 })
 
 isolatedWorkspaceTest('personal groups filter the queue and bulk actions respect the selected conversations', async ({ page, workspace }, testInfo) => {

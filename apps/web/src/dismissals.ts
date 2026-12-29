@@ -23,7 +23,7 @@ async function send(chatId: string, action: ConversationSnoozeAction) {
       analytics.track('conversation_unsnoozed')
       notify('Back in For you')
     }
-    else if (snoozedUntil) {
+    else if (snoozedUntil === action.until) {
       analytics.track('conversation_snoozed', { trigger: action.kind === 'wait' ? action.trigger : 'activity' })
       const date = new Date(snoozedUntil).toLocaleString([], { weekday: 'short', hour: '2-digit', minute: '2-digit' })
       notify(`Snoozed until ${date}`)
