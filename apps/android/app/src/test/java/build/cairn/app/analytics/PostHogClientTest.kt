@@ -278,6 +278,8 @@ class PostHogClientTest {
                 PostHogOptions(apiKey = "phc_reopt", host = "/api/account/analytics/posthog"),
                 http,
             )
+            client.comparisonStarted(maxConcurrentTasks = 1, testCount = 2)
+            client.comparisonChosen()
             client.flushNow()
             assertEquals(0, server.requestCount)
 
