@@ -698,7 +698,7 @@ async fn chat(config: &Config, mut plan: Value, stop: CancellationToken) -> Resu
         }
         .instrument(span.clone()),
     );
-    let mut review = cairn_installation::review::Capture::begin(&mut plan).await;
+    let mut review = cairn_installation::review::Capture::begin(&mut plan, &tx).await;
     let progress = async {
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(30)).await;

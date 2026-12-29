@@ -11,6 +11,8 @@ branch since its merge base with the configured origin branch, or the last
 commit against its first parent. All four are snapshots from the selected turn.
 Pushing the same commit does not change file fingerprints.
 
+![File navigation and the selected patch](screenshots/code-review/code-review-desktop.png)
+
 Choose a path to load its patch in pages. Mark files read independently on
 each Cairn account. A changed patch opens unread. Select either line number
 to save a private comment. The drafts for a repository and comparison follow
@@ -20,6 +22,8 @@ and replace or remove them before sending. **Send review** queues the batch
 as one ordinary message with quoted excerpts and exact coordinates. Like any
 message it can appear on a shared conversation link. The review and unsent
 drafts are never included on the link.
+
+[See three annotations ready to send on mobile](screenshots/code-review/code-review-mobile.png).
 
 **Generate review guide** builds a local checklist for the latest verified
 revision, prioritizing unread files, conflict resolution, removals, migrations
@@ -51,7 +55,10 @@ be used to read its earlier comparisons.
 
 Each checkout is bounded to 25,000 paths, 256 MiB of working file reads,
 16 MiB per working file and 8 MiB of saved dirty text. The turn baseline is
-private to the workload home and checked by digest. Each report fits in
+private to the workload home and checked by digest. Retries reuse it until a
+new turn replaces it. Cleanup also removes abandoned samples older than a day
+on subsequent starts. A lost baseline makes the comparison unavailable.
+Each report fits in
 1 MiB. A view lists up to 400 files. A file patch is limited to 128 KiB and
 text blobs to 512 KiB. Truncation, unavailable objects and binary files are
 identified. A draft batch accepts up to 32 annotations and 32 KiB of stored

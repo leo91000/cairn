@@ -63,7 +63,9 @@ impl Checkout {
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(true);
-        if phase != "before" {
+        if phase == "before" {
+            command.arg(text(&self.project["baseline"], "previous"));
+        } else {
             command.args([&self.digest, text(&self.project, "baseBranch")]);
         }
         let output = tokio::time::timeout(Duration::from_secs(14), command.output())
@@ -104,7 +106,8 @@ pub struct Capture {
 }
 
 impl Capture {
-    pub async fn begin(plan: &mut Value) -> Self {
+    pub async fn begin(plan: &mut Value, tx: &mpsc::Sender<Value>) -> Self {
+        let turn = text(&plan["execution"], "messageId").to_owned();
         let mut checkouts = Vec::new();
         for project in plan["reviewProjects"]
             .take()
@@ -114,22 +117,39 @@ impl Capture {
         {
             let mut checkout = Checkout {
                 project: project.clone(),
-                key: id(),
+                key: project["baseline"]["key"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(id),
                 digest: "opened".into(),
             };
-            if checkout.present().await {
+            if let Some(digest) = project["baseline"]["digest"].as_str() {
+                checkout.digest = digest.to_owned();
+            } else if checkout.present().await {
                 checkout.digest = checkout
                     .run("before")
                     .await
                     .and_then(|bytes| String::from_utf8(bytes).ok())
                     .map(|s| s.trim().to_owned())
                     .unwrap_or_default();
+                if !checkout.digest.is_empty() {
+                    let _ = tx
+                        .send(json!({
+                            "@review": true,
+                            "status": "baseline",
+                            "projectId": project["projectId"],
+                            "turnId": turn,
+                            "key": checkout.key,
+                            "digest": checkout.digest,
+                        }))
+                        .await;
+                }
             }
             checkouts.push(checkout);
         }
         Self {
             samples: Samples::default(),
-            turn: text(&plan["execution"], "messageId").to_owned(),
+            turn,
             checkouts,
         }
     }

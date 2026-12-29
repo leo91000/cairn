@@ -37,3 +37,14 @@ CREATE TABLE review_batches (
     drafts TEXT NOT NULL CHECK(json_valid(drafts)),
     PRIMARY KEY (chat, project, project_revision, kind, account)
 ) WITHOUT ROWID;
+
+-- One pointer per checkout. Baseline contents never enter manager storage.
+CREATE TABLE review_baselines (
+    chat TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    project TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    project_revision TEXT NOT NULL,
+    turn TEXT NOT NULL,
+    snapshot TEXT NOT NULL,
+    digest TEXT,
+    PRIMARY KEY (chat, project)
+) WITHOUT ROWID;

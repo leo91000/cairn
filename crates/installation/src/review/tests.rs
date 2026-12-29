@@ -1,7 +1,7 @@
 use super::*;
 use crate::{native::policy::Origin, store::Store};
 
-fn fixture(db: &Db<'_>) -> Result<cairn_contracts::Project> {
+pub(super) fn fixture(db: &Db<'_>) -> Result<cairn_contracts::Project> {
     let agent = id();
     db.save_agent(&crate::agent_fixture::profile(json!({
         "id": agent,
@@ -39,7 +39,11 @@ fn change(path: &str, identity: &str, lines: Value) -> Change {
     .unwrap()
 }
 
-fn snapshot(db: &Db<'_>, project: &cairn_contracts::Project, files: Vec<Change>) -> Result<String> {
+pub(super) fn snapshot(
+    db: &Db<'_>,
+    project: &cairn_contracts::Project,
+    files: Vec<Change>,
+) -> Result<String> {
     let view = Comparison {
         kind: "turn".into(),
         base: Some("a".repeat(40)),
@@ -130,6 +134,11 @@ async fn batches_are_personal_atomic_and_idempotent() {
             assert_eq!(body["annotations"][0]["excerpt"], "old $deploy `value`");
             assert_eq!(body["annotations"][1]["line"], 10);
             assert_eq!(body["annotations"][2]["path"], "b");
+            let mut cancelled = messages.into_iter().next().unwrap();
+            cancelled.status = cairn_contracts::MessageStatus::Cancelled;
+            db.save_message(&cancelled)?;
+            assert!(write(db, "send", &revision, json!({"version": all["version"]})).is_err());
+            assert_eq!(db.conversation_messages("chat")?.len(), 1);
             Ok(())
         })
         .await
@@ -256,7 +265,7 @@ fn upgrade_from_schema_52_preserves_conversations() {
     fixture(&Db(&connection)).unwrap();
     connection
         .execute_batch(
-            "DROP TABLE review_files; DROP TABLE review_batches; DROP TABLE review_marks;
+            "DROP TABLE review_baselines; DROP TABLE review_files; DROP TABLE review_batches; DROP TABLE review_marks;
          DROP TABLE review_revisions; PRAGMA user_version=52;",
         )
         .unwrap();
@@ -327,6 +336,38 @@ async fn missed_and_failed_final_captures_preserve_evidence_without_authorizing_
                 assert!(!item.revision.warnings.is_empty());
                 assert_eq!(item.lines(db, "src/lib.rs")?[0].text, "kept");
             }
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn late_worker_failure_supersedes_only_the_current_turn() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(root.path()).unwrap();
+    store
+        .transaction(|db| {
+            let project = fixture(db)?;
+            snapshot(db, &project, vec![])?;
+            snapshot(db, &project, vec![])?;
+            let current = revisions(db, "chat")?.remove(0);
+            let boundary = json!({"chatExecution": {"messageId": current.revision.turn_id}});
+            db.0.execute(
+                "INSERT INTO conversation_executions(chat_id,status,created_at,recovery_pending,
+             resume_available,resume_count,boundary) VALUES('chat','succeeded',1,0,1,0,?)",
+                [boundary.to_string()],
+            )?;
+            db.change_run(
+                "chat",
+                crate::runs::RunChanges {
+                    status: Some(cairn_contracts::RunStatus::Failed),
+                    ..Default::default()
+                },
+            )?;
+            let entries = revisions(db, "chat")?;
+            assert_eq!(entries[0].revision.status, "failed");
+            assert_eq!(entries[1].revision.status, "completed");
             Ok(())
         })
         .await

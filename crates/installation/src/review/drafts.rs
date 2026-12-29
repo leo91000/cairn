@@ -203,6 +203,14 @@ impl Selection {
                 let version = text(args, "version");
                 crate::validation::uuid(version)?;
                 if batch.sent.as_deref() == Some(version) {
+                    let still_accepted = db
+                        .conversation_message(chat, version)?
+                        .is_some_and(|message| message.status != chats::MessageStatus::Cancelled);
+                    if !still_accepted {
+                        return Err(Error::conflict(
+                            "This review message was cancelled or removed. Check the conversation before sending again.",
+                        ));
+                    }
                     return Ok(());
                 }
                 if batch.version != version || batch.drafts.is_empty() {

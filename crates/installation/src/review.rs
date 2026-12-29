@@ -1,5 +1,6 @@
 //! Private, bounded Git comparisons. Workload output supplies the patch only.
 //! The manager resolves the account, turn, project and delivery authority itself.
+mod attempts;
 mod capture;
 mod drafts;
 mod guide;
@@ -12,6 +13,7 @@ use crate::{
     store::Db,
     validation::text,
 };
+pub(crate) use attempts::{opened, prepare};
 use cairn_contracts::{ConversationLifecycle, ReviewFile, ReviewLine, ReviewRevision};
 pub use capture::Capture;
 pub(crate) use capture::projects;
@@ -144,6 +146,13 @@ pub(crate) async fn record(
     secrets: &[String],
 ) -> Result<()> {
     let chat = chat.to_owned();
+    if frame["status"] == "baseline" {
+        let frame = frame.clone();
+        return s
+            .store
+            .transaction(move |db| attempts::remember(db, &chat, &frame))
+            .await;
+    }
     let turn = text(frame, "turnId").to_owned();
     let project = text(frame, "projectId").to_owned();
     let opened = frame["opened"] == true;
@@ -283,9 +292,22 @@ pub(crate) fn settle(db: &Db<'_>, chat: &str, status: cairn_contracts::RunStatus
     } else {
         status.as_str()
     };
+    // Finalization and output failures can supersede an adapter's success.
+    if status != cairn_contracts::RunStatus::Succeeded {
+        db.0.execute(
+            "UPDATE review_revisions SET metadata=json_set(metadata,'$.status',?2)
+             WHERE rowid IN (SELECT MAX(rowid) FROM review_revisions
+                WHERE chat=?1 AND json_extract(metadata,'$.turnId')=(
+                    SELECT json_extract(boundary,'$.chatExecution.messageId')
+                    FROM conversation_executions WHERE chat_id=?1
+                ) GROUP BY project,kind)
+             AND json_extract(metadata,'$.status')='completed'",
+            params![chat, outcome],
+        )?;
+    }
     db.0.execute(
         "UPDATE review_revisions SET metadata=json_set(metadata,
-             '$.status',?2,'$.warnings[#]','Final comparison unavailable. Showing an earlier sample.')
+             '$.status',?2,'$.warnings[#]','Final comparison unavailable. Any displayed patch is an earlier sample.')
          WHERE chat=?1 AND json_extract(metadata,'$.status')='partial'",
         params![chat, outcome],
     )?;

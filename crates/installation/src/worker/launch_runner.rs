@@ -892,6 +892,7 @@ impl Execution<'_> {
             &workspace.mcp,
             resume,
         )?;
+        crate::review::prepare(s, &self.id, &mut chat).await?;
         chat["runId"] = self.id.clone().into();
         chat["attemptId"] = self.attempt_id.clone().into();
         if let Some(history) = self
