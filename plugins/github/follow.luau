@@ -61,7 +61,13 @@ end
 local function comments(connection: any, previous: any): (any, boolean)
     local since = if type(previous) == "table" then previous.at else nil
     local at = since or ""
-    local ids = if since then table.clone(previous.ids) else {}
+    -- Arrays decoded by the Cairn runtime have a protected metatable.
+    local ids = {}
+    if since then
+        for _, id in previous.ids do
+            table.insert(ids, id)
+        end
+    end
     local added = false
     for _, comment in nodes(connection) do
         if comment.author and comment.author.__typename == "User" then
@@ -180,7 +186,8 @@ local function pullState(result: any, pr: any, checks: any, previous: any, chang
         result.checks = checks.conclusion
         baseline.checks = checks.conclusion
         baseline.failures = checks.failures
-        changes.failures = newIds(checks.failures, previous.failures)
+        changes.failures = (previous.startFailures and #checks.failures > 0)
+            or newIds(checks.failures, previous.failures)
         changes.success = result.checks == "success" and previous.checks ~= "success"
         if #checks.failures > 0 or result.checks == "pending" then
             table.insert(blockers, result.checks)
@@ -188,7 +195,8 @@ local function pullState(result: any, pr: any, checks: any, previous: any, chang
         if checks.needsAction then
             table.insert(blockers, "approval_required")
             for _, failure in checks.failures do
-                if string.match(failure, ":ACTION_REQUIRED$") and not table.find(previous.failures or {}, failure) then
+                if string.match(failure, ":ACTION_REQUIRED$")
+                    and (previous.startApproval or not table.find(previous.failures or {}, failure)) then
                     changes.approval_required = true
                 end
             end
@@ -309,9 +317,10 @@ local function observe(input: any, name: string, instance: string?, readChecks: 
             if starting("conflicts") then
                 previous.mergeable = nil
             end
-            if starting("failures") or starting("approval_required") then
-                previous.failures = nil
-            end
+            -- The same check can require action as well as fail. Each option
+            -- has a separate activation edge even when selected together.
+            previous.startFailures = starting("failures")
+            previous.startApproval = starting("approval_required")
             if (previous.review == "changes_requested" and starting("reviews"))
                 or (previous.review == "review_required" and starting("approval_required")) then
                 previous.review = nil

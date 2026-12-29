@@ -49,6 +49,13 @@ watch(result, (next) => {
     editor.value = undefined
 })
 
+function projectSuffix(project: { repository: string, projectId: string }) {
+  const others = [...(result.value?.projects ?? []), ...(result.value?.links ?? [])]
+  return others.some(other => other.repository === project.repository && other.projectId !== project.projectId)
+    ? ` · ${project.projectId.slice(0, 8)}`
+    : ''
+}
+
 const duplicate = computed(() => result.value?.links.some(item => item.number === number.value && item.projectId === projectId.value))
 
 async function add() {
@@ -141,7 +148,7 @@ async function save(item: GithubLink) {
         <label>Repository
           <select v-model="projectId" required :disabled="busy">
             <option v-for="project in result.projects" :key="project.projectId" :value="project.projectId">
-              {{ project.repository }}
+              {{ project.repository }}{{ projectSuffix(project) }}
             </option>
           </select>
         </label>
@@ -180,6 +187,9 @@ async function save(item: GithubLink) {
         :aria-label="`${item.repository} #${item.number}`"
       >
         <GithubItem :item="item" :refreshing="refreshing.has(githubKey(item))" />
+        <p v-if="projectSuffix(item)" class="text-xs text-muted">
+          Project{{ projectSuffix(item) }}
+        </p>
         <p v-if="item.events.length" class="text-xs text-muted">
           Your reminders · {{ githubEventNames(item.events) }}
         </p>

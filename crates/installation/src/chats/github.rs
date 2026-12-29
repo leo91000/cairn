@@ -12,7 +12,11 @@ use cairn_contracts::{
     UpdateGithubLinksInput, WaitCondition, WaitMemberProgress,
 };
 use futures_util::{StreamExt, stream};
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::Duration,
+};
 
 const LINKS: &str = "github-link:";
 const HIDDEN: &str = "github-hidden:";
@@ -37,7 +41,9 @@ struct Link {
     next: Option<i64>,
     wakeup: Option<String>,
     waiting_member: Option<String>,
-    pending_member: Option<String>,
+    // A one-shot shared read has its own requesters. An empty string
+    // represents an owner or the installation, never a member account.
+    pending: BTreeSet<String>,
     // Independent of the latest summary and any person's reminder cursor.
     reported: BTreeMap<String, Value>,
     personal_baseline: Option<Value>,
@@ -253,7 +259,7 @@ fn create(
         next: None,
         wakeup: None,
         waiting_member: None,
-        pending_member: member.map(str::to_owned),
+        pending: BTreeSet::from([member.unwrap_or_default().to_owned()]),
         reported: BTreeMap::new(),
         personal_baseline: None,
     }
@@ -314,7 +320,7 @@ pub(crate) fn revoke_member(db: &Db<'_>, account: &str) -> Result<()> {
     for (key, mut link) in db.keys_as::<Link>(LINKS)? {
         let reminder = link.reminders.get(account).is_some_and(|r| r.member);
         let waiting = link.waiting_member.as_deref() == Some(account);
-        let pending = link.pending_member.as_deref() == Some(account);
+        let pending = link.pending.contains(account);
         if (!reminder && !waiting && !pending)
             || crate::agent_access::authorize_member_chat_in(db, account, &link.item.chat_id)
                 .is_ok()
@@ -325,8 +331,10 @@ pub(crate) fn revoke_member(db: &Db<'_>, account: &str) -> Result<()> {
             link.reminders.remove(account);
         }
         if pending {
-            link.pending_member = None;
-            link.item.unavailable = true;
+            link.pending.remove(account);
+            if link.pending.is_empty() && link.item.observed_at.is_none() {
+                link.item.unavailable = true;
+            }
         }
         if waiting {
             if let Some(mut chat) = db.conversation(&link.item.chat_id)?
@@ -341,10 +349,11 @@ pub(crate) fn revoke_member(db: &Db<'_>, account: &str) -> Result<()> {
             link.wakeup = None;
             link.waiting_member = None;
         }
-        let next = if link
-            .reminders
-            .values()
-            .any(|person| !person.events.is_empty())
+        let next = if !link.pending.is_empty()
+            || link
+                .reminders
+                .values()
+                .any(|person| !person.events.is_empty())
         {
             link.next
         } else {
@@ -562,6 +571,9 @@ pub(crate) fn observe_wait(
         // Never feed an agent-provided baseline or its diffs to another reader.
         snapshot.triggered.clear();
         snapshot.baseline["watching"] = false.into();
+        if !caller_cursor {
+            link.pending.remove("");
+        }
         if caller_cursor {
             // The plugin can preserve caller-supplied values across unknown
             // readings. Update the display, then refresh with our own cursor.
@@ -588,7 +600,10 @@ pub(crate) fn observe_wait(
     } else {
         link.item.unavailable = true;
     }
-    let next = (watching || link.item.unavailable || caller_cursor).then(now);
+    if caller_cursor || link.item.unavailable {
+        link.pending.insert(String::new());
+    }
+    let next = (watching || !link.pending.is_empty()).then(now);
     link.save(db, &key, next)
 }
 
@@ -709,8 +724,9 @@ pub(crate) fn update(
             } else if action == "remind" && input.events.as_ref().is_some_and(Vec::is_empty) {
                 link.reminders.remove(account()?);
                 if !link.reminders.values().any(|r| !r.events.is_empty()) {
-                    next = None;
-                    link.pending_member = None;
+                    if link.pending.is_empty() {
+                        next = None;
+                    }
                     link.personal_baseline = None;
                 }
             } else {
@@ -718,7 +734,7 @@ pub(crate) fn update(
                 link.authorize(db, &run)?;
                 match action {
                     "refresh" => {
-                        link.pending_member = member.map(str::to_owned);
+                        link.pending.insert(member.unwrap_or_default().to_owned());
                         next = Some(now());
                     }
                     "wait" => {
@@ -779,7 +795,7 @@ impl Probe {
             return Err(Error::conflict("GitHub link changed."));
         }
         require_live(&conversation(db, &link.item.chat_id)?)?;
-        if let Some(account) = &link.pending_member {
+        for account in link.pending.iter().filter(|a| !a.is_empty()) {
             crate::agent_access::authorize_member_chat_in(db, account, &link.item.chat_id)?;
         }
         for (account, person) in &link.reminders {
@@ -812,7 +828,16 @@ fn blocker_marker(baseline: &Value, event: &str) -> Option<Value> {
         "conflicts" => &baseline["mergeable"],
         "reviews" => &baseline["opinions"],
         "failures" => &baseline["failures"],
-        "approval_required" => return Some(json!([baseline["review"], baseline["failures"]])),
+        "approval_required" => {
+            let actions: Vec<_> = baseline["failures"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter(|id| id.ends_with(":ACTION_REQUIRED"))
+                .collect();
+            return Some(json!([baseline["review"] == "review_required", actions]));
+        }
         _ => return None,
     };
     Some(value.clone())
@@ -861,6 +886,109 @@ fn prune_alerts(link: &mut Link, new_head: bool) {
     }
 }
 
+/// A separate read may confirm a push while an older poll is in flight,
+/// or while its completed result is waiting for execution capacity. Persist
+/// supersession in the same transaction so neither can launch on old data.
+fn supersede_on_refresh(
+    db: &Db<'_>,
+    run: &Value,
+    link: &Link,
+    snapshot: &Snapshot,
+    source: &ObservationSource,
+) -> Result<()> {
+    let Some(head) = &snapshot.head_sha else {
+        return Ok(());
+    };
+    let mut owner = waits::Owner::for_run(db, run)?;
+    if !owner.github_authorized(db, run)? {
+        return Ok(());
+    }
+    let Some(wakeup) = &mut owner.wakeup else {
+        return Ok(());
+    };
+    let Some(condition) = &wakeup.condition else {
+        return Ok(());
+    };
+    let mut changed = false;
+    for (index, member) in waits::sources(condition).into_iter().enumerate() {
+        if !followed(member) {
+            continue;
+        }
+        let request = waits::condition_wire(member);
+        let Some(expected) = request["headSha"].as_str() else {
+            continue;
+        };
+        if request["projectId"] != link.item.project_id
+            || request["number"] != link.item.number
+            || request["kind"] != "pull"
+            || expected.eq_ignore_ascii_case(head)
+        {
+            continue;
+        }
+        let slot = match &mut wakeup.members {
+            Some(members) => &mut members[index],
+            None => &mut wakeup.progress,
+        };
+        if slot
+            .observation
+            .as_ref()
+            .is_some_and(|o| o.state == "superseded")
+            || (slot.observation.is_none() && now() >= wakeup.wake_at)
+        {
+            continue;
+        }
+        let result = json!({
+            "pluginId": "github",
+            "type": "github_follow",
+            "state": "superseded",
+            "repository": snapshot.repository,
+            "kind": "pull",
+            "number": snapshot.number,
+            "status": snapshot.status,
+            "headSha": expected,
+            "currentHeadSha": head,
+            "triggered": [],
+        });
+        let observation = waits::observed_from_wire(&result)?;
+        let observed = conditions::Observed {
+            result: Some(result),
+            display: None,
+            source: Some(source.clone()),
+            check_after: None,
+            github_snapshot: None,
+        };
+        waits::record_observation_source(db, run, &wakeup.id, member, &observed)?;
+        *slot = WaitMemberProgress {
+            observation: Some(observation.clone()),
+            ..Default::default()
+        };
+        if wakeup.members.is_none() {
+            waits::record_ready_event(
+                db,
+                &link.item.chat_id,
+                &wakeup.id,
+                "GitHub head changed",
+                serde_json::to_value(observation)?,
+                Some(member),
+            )?;
+        } else if let Some(results) = wakeup
+            .progress
+            .observation
+            .as_mut()
+            .and_then(|observation| observation.members.as_mut())
+        {
+            results[index].result = Some(Box::new(observation));
+        }
+        changed = true;
+    }
+    if changed {
+        waits::record_members(db, &mut owner, run)?;
+        owner.touch(now());
+        owner.save(db)?;
+    }
+    Ok(())
+}
+
 async fn refresh(s: &Service, probe: Probe, request: Value, run: Value) -> Result<()> {
     let condition = waits::condition_from_wire(&request)?;
     let result = conditions::observe_with(s, &run, &condition, None, Some(probe.clone())).await;
@@ -886,7 +1014,8 @@ async fn refresh(s: &Service, probe: Probe, request: Value, run: Value) -> Resul
                 .then_some((snapshot, source))
             });
             if let Some((snapshot, source)) = observed {
-                link.pending_member = None;
+                supersede_on_refresh(db, &run, &link, &snapshot, &source)?;
+                link.pending.clear();
                 link.personal_baseline = None;
                 publish(&mut link, snapshot, source);
             } else {

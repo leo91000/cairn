@@ -2180,7 +2180,7 @@ isolatedWorkspaceTest('GitHub links distinguish repositories and separate person
   await modal.getByRole('button', { name: 'Close dialog' }).click()
 
   // Exercise remote observations through the generated HTTP clients without an external account.
-  const projects = ['team/web', 'team/mobile'].map(repository => ({ projectId: randomUUID(), repository }))
+  const projects = ['team/web', 'team/mobile', 'team/web'].map(repository => ({ projectId: randomUUID(), repository }))
   let sha = 'a'.repeat(40)
   const links: GithubLink[] = []
   const actions: UpdateGithubLinksInput[] = []
@@ -2266,6 +2266,14 @@ isolatedWorkspaceTest('GitHub links distinguish repositories and separate person
   const issue = modal.getByRole('article', { name: 'team/mobile #42' })
   await expect(pull.getByRole('link')).toHaveAttribute('href', 'https://github.com/team/web/pull/42')
   await expect(issue.getByRole('link')).toHaveAttribute('href', 'https://github.com/team/mobile/issues/42')
+  await expect(pull).toContainText(projects[0].projectId.slice(0, 8))
+  const repository = modal.getByRole('combobox', { name: 'Repository' })
+  await repository.selectOption(projects[2].projectId)
+  await expect(repository.locator('option:checked')).toContainText(projects[2].projectId.slice(0, 8))
+  await modal.getByRole('spinbutton', { name: 'Number' }).fill('42')
+  await expect(modal.getByRole('button', { name: 'Link', exact: true })).toBeEnabled()
+  await repository.selectOption(projects[0].projectId)
+  await expect(modal.getByRole('button', { name: 'Link', exact: true })).toBeDisabled()
   await expect(pull).toContainText('Review · unknown')
   await pull.getByRole('button', { name: 'Remind me' }).click()
   await expect(pull.getByRole('button', { name: 'Save reminders' })).toBeDisabled()

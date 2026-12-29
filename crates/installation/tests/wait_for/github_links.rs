@@ -556,3 +556,105 @@ async fn a_new_selection_detects_a_conflict_after_a_comments_only_watch() {
         json!(["conflicts"])
     );
 }
+
+#[tokio::test]
+async fn opting_out_does_not_cancel_another_accounts_initial_read_or_refresh() {
+    let f = Fixture::new().await;
+    let mut disable = item(&f, "remind");
+    disable["events"] = json!([]);
+    for (action, state) in [("link", "OPEN"), ("refresh", "MERGED")] {
+        let mut node = pr_checks::follow_pr();
+        node["state"] = state.into();
+        f.github.state(&json!({"pr":node}));
+        change(&f, "alice", item(&f, action)).await;
+        change(&f, "bob", disable.clone()).await;
+        poll_once(&f.s).await.unwrap();
+        let view = list(&f.s, "alice", &format!("chatId={}", f.chat)).await;
+        assert_eq!(view["links"][0]["status"], state.to_ascii_lowercase());
+    }
+}
+
+#[tokio::test]
+async fn selecting_approval_does_not_replay_an_ordinary_failure() {
+    let f = Fixture::new().await;
+    f.finish().await;
+    let mut node = pr_checks::follow_pr();
+    let mut check = pr_checks::check("CI", "COMPLETED", Some("FAILURE"), true);
+    check["id"] = "run-1".into();
+    node["commits"] = pr_checks::pr(&[check], &["CI"])["commits"].clone();
+    f.github.state(&json!({"pr":node}));
+    change(&f, "alice", item(&f, "link")).await;
+    poll_once(&f.s).await.unwrap();
+    for first in [true, false] {
+        let mut request = wait(&f).await;
+        request["events"] = json!(["failures", "approval_required"]);
+        change(&f, "alice", request).await;
+        conditions::poll_once(&f.s).await.unwrap();
+        let chat = f.s.chat_detail(&f.chat).await.unwrap();
+        let wake = &chat["wakeup"];
+        if first {
+            assert_eq!(
+                wake["observation"]["pluginResult"]["triggered"],
+                json!(["failures"])
+            );
+            assert!(f.tick().await["wakeup"].is_null());
+            f.finish().await;
+        } else {
+            assert!(wake["observation"].is_null(), "{wake}");
+            assert!(wake["display"].is_object());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_refresh_that_confirms_a_new_head_supersedes_even_an_in_flight_or_ready_result() {
+    for completed in [false, true] {
+        let f = Fixture::new().await;
+        f.finish().await;
+        conflict(&f).await;
+        change(&f, "alice", wait(&f).await).await;
+        let started = f.root.path().join("probe-started");
+        let released = f.root.path().join("probe-released");
+        let observer = if completed {
+            conditions::poll_once(&f.s).await.unwrap();
+            let ready = f.s.chat_detail(&f.chat).await.unwrap();
+            assert_eq!(ready["wakeup"]["observation"]["state"], "completed");
+            None
+        } else {
+            let mut original = pr_checks::follow_pr();
+            original["mergeable"] = "CONFLICTING".into();
+            f.github.state(&json!({
+                "pr":original,
+                "gate":{"started":started,"released":released,"path":"graphql"},
+            }));
+            let service = f.s.clone();
+            let task = tokio::spawn(async move { conditions::poll_once(&service).await });
+            common::eventually(
+                Duration::from_secs(10),
+                Duration::from_millis(10),
+                || async { started.exists().then_some(()) },
+            )
+            .await;
+            Some(task)
+        };
+        let other = "2".repeat(40);
+        let mut current = pr_checks::follow_pr();
+        current["headRefOid"] = other.clone().into();
+        current["commits"]["nodes"][0]["commit"]["oid"] = other.clone().into();
+        f.github.state(&json!({"pr":current}));
+        change(&f, "alice", item(&f, "refresh")).await;
+        poll_once(&f.s).await.unwrap();
+        if let Some(task) = observer {
+            std::fs::write(&released, b"").unwrap();
+            task.await.unwrap().unwrap();
+        }
+        let ready = f.s.chat_detail(&f.chat).await.unwrap();
+        let observed = &ready["wakeup"]["observation"];
+        assert_eq!(observed["state"], "superseded", "{observed}");
+        assert_eq!(observed["pluginResult"]["currentHeadSha"], other);
+        let view = list(&f.s, "alice", &format!("chatId={}", f.chat)).await;
+        assert_eq!(view["links"][0]["headSha"], other);
+        f.tick().await;
+        assert!(f.resumed_observation().await.contains("superseded"));
+    }
+}
