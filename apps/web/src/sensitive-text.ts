@@ -56,16 +56,15 @@ export function redactPaste(
   const text = before + insertion + after
   const end = before.length + insertion.length
   const raw = manual ? [{ start: before.length, end }] : ranges(insertion, before.length)
-  const last = raw.at(-1)
+  const boundaries = new Map(raw.map(range => [range.start, range.end]))
   const context = ranges(text)
 
   // A standalone token pasted against another word must not swallow that word.
   // Keep the full contextual span for enclosing assignments and bearer values.
-  if (last?.end === end && after) {
-    for (const range of context) {
-      if (range.start === last.start && range.end > end && token.test(text.slice(range.start, range.end)))
-        range.end = end
-    }
+  for (const range of context) {
+    const boundary = boundaries.get(range.start)
+    if (boundary !== undefined && range.end > boundary && token.test(text.slice(range.start, range.end)))
+      range.end = boundary
   }
 
   // Inspect both original strings before replacing either. Masking a token

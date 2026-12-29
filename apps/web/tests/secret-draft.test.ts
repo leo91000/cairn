@@ -127,6 +127,16 @@ it('matches clipboard tokens independently of neighboring words before persisten
   expect(privacy.insert('', 'Task-abcdefghijklmnop', '')).toBe(false)
 })
 
+it.each(['', 'first line\nnext '])('preserves pasted punctuation and an adjacent word, case %#', (prefix) => {
+  const privacy = secretDraft(vi.fn())
+  const text = `${prefix}${token}.`
+  expect(redactPaste('left', text, 'right')).toBe(`left${prefix}⟦hidden⟧.right`)
+  expect(privacy.insert('left', text, 'right')).toBe(true)
+  expect(privacy.draft.value).toBe(`left${prefix}⟦hidden 1⟧.right`)
+  privacy.detections.value[0]!.include = true
+  expect(privacy.prepare(privacy.draft.value, () => true)?.text).toBe(`left${text}right`)
+})
+
 it('checks surrounding assignments after the clipboard without expanding previous markers', () => {
   const privacy = secretDraft(vi.fn())
   privacy.draft.value = token
