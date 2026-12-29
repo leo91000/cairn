@@ -431,48 +431,98 @@ def history():
             yield sha.decode(), subject
 
 
+def opened_seed(digest, branch):
+    if digest.startswith("opened:"):
+        # A retry can use the manager's original seed even after reflog expiry.
+        seed = digest.removeprefix("opened:")
+        if OID.fullmatch(seed) and resolve(seed) == seed:
+            return seed
+        raise Unavailable
+
+    log = list(history())
+    log.reverse()
+    if not log or len(log) >= 128:
+        raise Unavailable
+    seed, first = log[0]
+
+    # A local project is cloned with --no-checkout before Cairn checks out
+    # the configured branch. The clone event alone names the source's HEAD.
+    # A shallow remote clone already selects its branch. Incremental seeds
+    # begin directly with a checkout, detached seeds with an update-ref.
+    if first.startswith(b"clone: "):
+        if len(log) > 1:
+            selected, action = log[1]
+            if (action.startswith(b"checkout: moving from ")
+                    and action.endswith(b" to " + branch.encode())):
+                return selected
+        return seed
+    if not first or first.startswith((b"checkout: ", b"commit (initial): ")):
+        return seed
+    raise Unavailable
+
+
+def graph_merges(base, head):
+    # Return two-parent merges in reverse order between reflog transitions.
+    # A gap may contain ordinary commits but must reach its exact starting tip.
+    if base == head:
+        return
+    for line in git("rev-list", "--parents", "--first-parent", "-n", "128", head, "--").splitlines():
+        commit, *parents = line.decode().split()
+        if commit == base:
+            return
+        if len(parents) > 1:
+            if len(parents) != 2:
+                raise Unavailable
+            yield parents[0], parents[1], commit
+    raise Unavailable
+
+
 def import_parents(base, head):
-    # Return the topic tip immediately before the import, the incoming tip,
-    # and the result commit (None while a merge is still in progress).
+    # Every transition carries the pre-import topic, incoming tip, and result.
+    # Walk back to the turn boundary, then apply the imports oldest first.
+    operations = []
     pending = resolve("MERGE_HEAD")
     if pending:
-        return head, pending, None
+        operations.append((head, pending, None))
     if base == head:
-        return None
+        return operations
 
-    log = iter(history())
-    rebased = head
-    for sha, action in log:
+    log = list(history())
+    cursor = head
+    rebased = None
+    for index, (sha, action) in enumerate(log):
         if sha == base:
             break
         # Pull inherits its own reflog action even when it invokes rebase.
         step = re.match(rb"^(?:rebase|pull(?: .+?)?) \(([a-z]+)\):", action)
         if step and step[1] == b"finish":
+            if rebased:
+                raise Unavailable
             rebased = sha
+            continue
         if step and step[1] == b"start":
-            previous = next(log, None)
-            if (not previous or merge_base(rebased, sha) != sha
-                    or merge_base(head, rebased) != rebased):
+            integrated = rebased or cursor
+            rebased = None
+            if merge_base(integrated, sha) != sha:
                 raise Unavailable
-            return previous[0], sha, rebased
-        if re.fullmatch(rb"(?:pull|merge)(?: .*)?: Fast-forward", action):
-            previous = next(log, None)
-            if not previous or merge_base(head, sha) != sha:
-                raise Unavailable
-            return previous[0], sha, sha
-
-    # A first-parent walk can prove a single merge was made over this branch.
-    # Multiple merges, rewrites and missing parents require a visible warning.
-    merge = None
-    for line in git("rev-list", "--parents", "--first-parent", "-n", "128", head, "--").splitlines():
-        commit, *parents = line.decode().split()
-        if commit == base:
-            return merge
-        if len(parents) > 1:
-            if merge or len(parents) != 2:
-                raise Unavailable
-            merge = parents[0], parents[1], commit
-    raise Unavailable
+        elif re.fullmatch(rb"(?:pull|merge)(?: .*)?: Fast-forward", action):
+            integrated = sha
+        else:
+            continue
+        if index + 1 == len(log):
+            raise Unavailable
+        topic = log[index + 1][0]
+        if not step and merge_base(topic, sha) != topic:
+            raise Unavailable
+        operations.extend(graph_merges(integrated, cursor))
+        operations.append((topic, sha, integrated))
+        cursor = topic
+    else:
+        raise Unavailable
+    if rebased:
+        raise Unavailable
+    operations.extend(graph_merges(base, cursor))
+    return reversed(operations)
 
 
 def merge_text(topic, common, incoming, contents):
@@ -500,30 +550,38 @@ def merge_text(topic, common, incoming, contents):
 
 
 def exclude_imports(view, initial, final, start, conflicts, warnings, contents, deadline):
-    try:
-        operation = import_parents(start["head"], view["head"])
-        if not operation:
-            return
-        topic_head, tip, integrated = operation
-        if merge_base(start["head"], topic_head) != start["head"]:
-            raise Unavailable
-        common = tree(merge_base(topic_head, tip), warnings)
-        incoming = tree(tip, warnings)
-        topic = tree(topic_head, warnings)
-        merged = tree(integrated, warnings) if integrated else final
-    except Unavailable:
-        view["warnings"].append("History changed or is incomplete. Some changes may be imports.")
-        return
-
-    mixed = False
-    excluded = False
+    mixed = excluded = False
     remaining = 8 * MIB
+    conflicts = conflicts | set(start["conflicts"])
+    try:
+        for topic_head, tip, integrated in import_parents(start["head"], view["head"]):
+            if time.monotonic() >= deadline:
+                raise Unavailable
+            common = tree(merge_base(topic_head, tip), warnings)
+            incoming = tree(tip, warnings)
+            topic = tree(topic_head, warnings)
+            merged = tree(integrated, warnings) if integrated else final
+            uncertain, removed, remaining = apply_import(
+                initial, common, incoming, topic, merged, conflicts, contents, deadline, remaining,
+            )
+            mixed |= uncertain
+            excluded |= removed
+    except Unavailable:
+        view["warnings"].append("Import history is incomplete. Some changes may be imports.")
+    if excluded:
+        view["warnings"].append("Unchanged upstream imports excluded.")
+    if mixed:
+        view["warnings"].append("Mixed edits and conflict resolutions may include upstream lines.")
+
+
+def apply_import(initial, common, incoming, topic, merged, conflicts, contents, deadline, remaining):
+    mixed = excluded = False
     for path in sorted(common.keys() | incoming.keys()):
         ancestor, theirs = common.get(path), incoming.get(path)
         if ancestor == theirs:
             continue
         before, ours, actual = initial.get(path), topic.get(path), merged.get(path)
-        if path in conflicts or path in start["conflicts"]:
+        if path in conflicts:
             mixed = True
             continue
 
@@ -549,7 +607,7 @@ def exclude_imports(view, initial, final, start, conflicts, warnings, contents, 
                 if time.monotonic() >= deadline:
                     raise Unavailable
                 adjusted = merge_text(before, ancestor, theirs, contents)
-                oid = blob_id(start["head"], adjusted)
+                oid = blob_id(before[1], adjusted)
                 if oid not in contents:
                     remaining -= len(adjusted)
                     if remaining < 0:
@@ -565,10 +623,7 @@ def exclude_imports(view, initial, final, start, conflicts, warnings, contents, 
         else:
             initial.pop(path, None)
         excluded = True
-    if excluded:
-        view["warnings"].append("Unchanged upstream imports excluded.")
-    if mixed:
-        view["warnings"].append("Mixed edits and conflict resolutions may include upstream lines.")
+    return mixed, excluded, remaining
 
 
 def result(head, base=None):
@@ -624,9 +679,8 @@ def after(root, key, digest, branch, deadline):
     local["warnings"].extend(current["warnings"])
     omissions = set(current["warnings"])
     try:
-        if digest == "opened":
-            log = list(history())
-            base = log[-1][0] if log else head
+        if digest == "opened" or digest.startswith("opened:"):
+            base = opened_seed(digest, branch)
             start = dict(head=base, dirty={}, contents={}, skipped=[], conflicts=[])
             view["warnings"].append("Opened during this turn. Compared against the initial checkout commit.")
         else:

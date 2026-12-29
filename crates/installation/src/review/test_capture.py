@@ -206,6 +206,87 @@ class Capture(unittest.TestCase):
     def test_merge_preserves_dirty_baseline_alongside_upstream_insert(self):
         self.check_same_file_import(["merge", "--no-edit"], dirty=True)
 
+    def prepare_two_imports(self, topic=False):
+        self.write("upstream1.txt", "incoming one\n")
+        first = self.commit("First upstream change")
+        self.write("upstream2.txt", "incoming two\n")
+        self.commit("Second upstream change")
+        self.git("checkout", "-b", "topic", self.root)
+        self.before()
+        if topic:
+            self.write("local.txt", "local work\n")
+            self.commit("Local work")
+        return first
+
+    def test_consecutive_non_fast_forward_merges(self):
+        first = self.prepare_two_imports(topic=True)
+        self.git("merge", "--no-edit", first)
+        self.git("merge", "--no-edit", "main")
+        view = self.after()
+        self.assertEqual(["local.txt"], [f["path"] for f in view["files"]])
+        self.assertIn("imports excluded", str(view["warnings"]))
+
+    def test_consecutive_rebases(self):
+        first = self.prepare_two_imports(topic=True)
+        self.git("rebase", first)
+        self.git("rebase", "main")
+        view = self.after()
+        self.assertEqual(["local.txt"], [f["path"] for f in view["files"]])
+        self.assertIn("imports excluded", str(view["warnings"]))
+
+    def test_two_fast_forwards_exclude_both_imports(self):
+        first = self.prepare_two_imports()
+        self.git("merge", "--ff-only", first)
+        self.git("merge", "--ff-only", "main")
+        self.write("local.txt", "local work\n")
+        view = self.after()
+        self.assertEqual(["local.txt"], [f["path"] for f in view["files"]])
+        self.assertIn("imports excluded", str(view["warnings"]))
+
+    def test_fast_forward_then_rebase_excludes_both_imports(self):
+        first = self.prepare_two_imports()
+        self.git("merge", "--ff-only", first)
+        self.write("local.txt", "local work\n")
+        self.commit("Topic work")
+        self.git("rebase", "main")
+        view = self.after()
+        self.assertEqual(["local.txt"], [f["path"] for f in view["files"]])
+        self.assertIn("imports excluded", str(view["warnings"]))
+
+    def test_missing_import_reflog_has_explicit_warning(self):
+        first = self.prepare_two_imports()
+        self.git("merge", "--ff-only", first)
+        self.git("reflog", "expire", "--expire=now", "--all")
+        self.git("merge", "--ff-only", "main")
+        view = self.after()
+        self.assertIn("incomplete", str(view["warnings"]))
+
+    def test_local_open_uses_configured_checkout_after_no_checkout_clone(self):
+        self.git("checkout", "-b", "release")
+        self.write("release.txt", "released\n")
+        release = self.commit("Release")
+        self.git("checkout", "main")
+        self.git("clone", "--local", "--no-hardlinks", "--no-checkout", ".", "../client")
+        self.repo = self.repo.parent / "client"
+        self.git("checkout", "--force", "release")
+        self.git("config", "user.name", "Reviewer")
+        self.git("config", "user.email", "review@example.test")
+        self.write("local.txt", "local work\n")
+        self.commit("Topic work")
+        view = json.loads(self.capture("after", "opened", "release"))
+        self.assertEqual(release, view["base"])
+        self.assertEqual(["local.txt"], [f["path"] for f in view["files"]])
+        self.assertNotIn(str(self.repo.parent), str(view))
+
+        self.git("reflog", "expire", "--expire=now", "--all")
+        retry = json.loads(self.capture("after", "opened:" + release, "release"))
+        self.assertEqual(release, retry["base"])
+        self.assertEqual(["local.txt"], [f["path"] for f in retry["files"]])
+        missing = json.loads(self.capture("after", "opened", "release"))
+        self.assertIsNone(missing["base"])
+        self.assertTrue(missing["warnings"])
+        self.assertFalse(missing["files"])
+
     def test_merge_and_rebase_exclude_imports_but_keep_mixed_resolutions(self):
         self.git("checkout", "-b", "topic")
         self.write("a.txt", "topic\n")
