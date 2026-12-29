@@ -360,10 +360,22 @@ private fun PassageDialog(
         }
     }
 
+    val updated =
+        newActivity ||
+            observed != null &&
+                chat != null &&
+                (chat.revision != observed.revision ||
+                    chat.updatedAt != observed.updatedAt ||
+                    chat.lastActivityAt != observed.lastActivityAt ||
+                    chat.status != observed.status ||
+                    chat.finishedAt != observed.finishedAt)
+    // An invalidated excerpt stays invalid when the reader moves to another match.
+    var refreshOnReturn by remember(api, request) { mutableStateOf(false) }
+    if (stale || chat == null || updated) SideEffect { refreshOnReturn = true }
+
     fun close() {
         select(null)
-        // Discard the obsolete excerpt and cursor, keeping the query and its filters.
-        if (stale || chat == null || newActivity) refresh()
+        if (refreshOnReturn) refresh()
     }
 
     Dialog(
@@ -437,12 +449,6 @@ private fun PassageDialog(
                                     }
                                 }
                             }
-                            val updated =
-                                newActivity ||
-                                    observed != null &&
-                                        (chat.revision != observed.revision ||
-                                            chat.updatedAt != observed.updatedAt ||
-                                            chat.lastActivityAt != observed.lastActivityAt)
                             Button(
                                 onClick = { openChat(chat.id) },
                                 modifier = Modifier.fillMaxWidth(),

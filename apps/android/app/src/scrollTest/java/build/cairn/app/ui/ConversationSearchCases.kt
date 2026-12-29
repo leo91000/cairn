@@ -173,14 +173,19 @@ abstract class ConversationSearchCases {
         compose.onNodeWithTag("search-field").assert(!hasText("migration", substring = true))
     }
 
-    @Test
-    fun changingGroupMembershipKeepsAnUnrelatedPassageOpenAndRecoversAfterAnError() = journey {
+    private fun openFirstGroupMatch(changeBeforeOpen: Boolean = false) {
         compose.onNodeWithText("Tous les groupes").performScrollTo().performClick()
         waitFor(hasText("Launch"))
         compose.onNodeWithText("Launch").performClick()
         compose.onNodeWithTag("search-field").performTextInput("migration")
         waitFor(hasTestTag("passage-0"))
+        replyChanged = changeBeforeOpen
         compose.onNodeWithTag("passage-0").performScrollTo().performClick()
+    }
+
+    @Test
+    fun changingGroupMembershipKeepsAnUnrelatedPassageOpenAndRecoversAfterAnError() = journey {
+        openFirstGroupMatch()
         waitFor(hasTestTag("passage-reader"))
         val count = calls.count { it.first.endsWith("/chats/search") }
         groupIds = listOf(first.id, second.id)
@@ -200,16 +205,7 @@ abstract class ConversationSearchCases {
         waitFor(hasText("Ce passage a changé ou n’est plus disponible."))
     }
 
-    @Test
-    fun returningFromAStaleHitRestartsTheScopedSearchWithoutItsCursor() = journey {
-        compose.onNodeWithText("Tous les groupes").performScrollTo().performClick()
-        waitFor(hasText("Launch"))
-        compose.onNodeWithText("Launch").performClick()
-        compose.onNodeWithTag("search-field").performTextInput("migration")
-        waitFor(hasTestTag("passage-0"))
-        replyChanged = true
-        compose.onNodeWithTag("passage-0").performScrollTo().performClick()
-        waitFor(hasText("Ce passage a changé ou n’est plus disponible."))
+    private fun returnToFreshGroupResults() {
         compose.onNodeWithText("Retour aux résultats").performClick()
         waitFor(hasText("Aucun passage correspondant."))
         compose.onNodeWithTag("passage-0").assertDoesNotExist()
@@ -217,6 +213,43 @@ abstract class ConversationSearchCases {
         assertTrue(payload.contains("\"groupId\":\"launch\""))
         assertTrue(payload.contains("\"query\":\"migration\""))
         assertFalse(payload.contains("open") || payload.contains("cursor"))
+    }
+
+    @Test
+    fun returningFromAStaleHitRestartsTheScopedSearchWithoutItsCursor() = journey {
+        openFirstGroupMatch(changeBeforeOpen = true)
+        waitFor(hasText("Ce passage a changé ou n’est plus disponible."))
+        returnToFreshGroupResults()
+    }
+
+    @Test
+    fun nextMatchKeepsThePreviousMatchInvalidationUntilReturningToResults() = journey {
+        compose.runOnIdle { chats = listOf(first.copy(status = "running"), second) }
+        openFirstGroupMatch()
+        waitFor(hasTestTag("passage-reader"))
+        revision = "2"
+        compose.mainClock.advanceTimeBy(6100)
+        waitFor(hasText("Nouvelle activité", substring = true))
+        compose.onNodeWithText("Suivant").performClick()
+        waitFor(hasTestTag("passage-reader") and hasText("Étape 1", substring = true))
+        compose.onNodeWithText("Rejoindre la fin").assertExists()
+        replyChanged = true
+        returnToFreshGroupResults()
+    }
+
+    @Test
+    fun completionBeforeTheNextPollAlsoRefreshesResults() = journey {
+        compose.runOnIdle { chats = listOf(first.copy(status = "running"), second) }
+        openFirstGroupMatch()
+        waitFor(hasTestTag("passage-reader"))
+        replyChanged = true
+        compose.runOnIdle { chats = listOf(first, second) }
+        waitFor(hasText("Nouvelle activité", substring = true))
+        returnToFreshGroupResults()
+        assertEquals(
+            1,
+            calls.count { it.first.endsWith("/chats/search") && it.second.contains("open") },
+        )
     }
 
     @Test
