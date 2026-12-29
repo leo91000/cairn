@@ -11,13 +11,19 @@ export function moveInsertion(before: string, after: string, at: number) {
   let suffix = 0
   while (suffix < before.length - prefix && suffix < after.length - prefix && before[before.length - 1 - suffix] === after[after.length - 1 - suffix])
     suffix++
-  return Math.max(after.length - suffix, at + after.length - before.length)
+  return characterBoundary(after, Math.max(after.length - suffix, at + after.length - before.length))
+}
+
+// Textarea offsets are UTF-16. Two different emoji can share the last code
+// unit, but the transcript must never split the new surrogate pair.
+function characterBoundary(text: string, at: number) {
+  return at > 0 && (text.codePointAt(at - 1) ?? 0) > 0xFFFF ? at + 1 : at
 }
 
 export function insertSpeech(draft: string, at: number, speech: string) {
   // A completion can share both a prefix and a suffix with the old query.
   // The rebased caret then falls inside the completed skill token.
-  const insertion = mentionAt(draft, at)?.end ?? at
+  const insertion = mentionAt(draft, at)?.end ?? characterBoundary(draft, at)
   const left = draft.slice(0, insertion)
   const right = draft.slice(insertion)
   const start = left && !/[\s'’([{]$/u.test(left) && !/^[.,…)]/u.test(speech) ? ' ' : ''

@@ -37,6 +37,14 @@ it('preserves all draft edits around a moving insertion point, including mention
   expect(moveInsertion('before or after', 'before after', 9)).toBe(7)
 })
 
+it('keeps the transcript outside a surrogate pair shared by two emoji', () => {
+  const draft = '🤥 suite'
+  const at = moveInsertion('🔥 suite', draft, 0)
+  expect(at).toBe(2)
+  expect(insertSpeech(draft, at, 'Cairn').draft).toBe('🤥 Cairn suite')
+  expect(insertSpeech(draft, 1, 'Cairn').draft).toBe('🤥 Cairn suite')
+})
+
 it.each(['Use $for here', 'Use $fmt here'])('keeps the whole skill when completing %s around the dictation caret', (draft) => {
   const caret = 7
   const { text } = insertSkill(draft, mentionAt(draft, caret)!, 'format')

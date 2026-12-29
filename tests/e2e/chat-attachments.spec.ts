@@ -13,6 +13,7 @@ import {
   useRelayForHttpMocks,
 } from './fixtures'
 import { chooseTarget, filList, showWholeFil } from './navigation'
+import { mockSpeech, openDictation } from './voice-fixtures'
 
 test('unconfirmed deliveries preserve an image-only resend and leave the draft alone', async ({ page, workspace }) => {
   const chat = await workspace.api('/api/chats', 'POST', {})
@@ -326,84 +327,6 @@ test('uploads images and files, previews them and preserves attachments while ed
   await expect(page.getByRole('button', { name: 'Send', exact: true })).toBeEnabled()
 })
 
-async function openDictation(page: Page) {
-  await page.getByRole('button', { name: 'Add images or files', exact: true }).click()
-  await page.getByRole('menuitem', { name: 'French dictation' }).click()
-  return page.getByRole('dialog', { name: 'French dictation' })
-}
-
-// Synthetic API boundaries only. No test opens a real microphone.
-async function mockSpeech(page: Page) {
-  await page.addInitScript(() => {
-    const permission = Object.assign(new EventTarget(), { state: 'granted' })
-    Object.defineProperty(navigator, 'permissions', { configurable: true, value: { query: async () => permission } })
-    window.addEventListener('revoke-microphone', () => {
-      permission.state = 'denied'
-      permission.dispatchEvent(new Event('change'))
-    })
-
-    class Engine {
-      static available = async ({ langs, processLocally }: { langs: string[], processLocally: boolean }) => langs[0] === 'fr-FR' && processLocally ? 'available' : 'unavailable'
-      local = false
-      lang = ''
-      get processLocally() { return this.local }
-      set processLocally(local: boolean) { this.local = local }
-      onstart = () => {}
-      onend = () => {}
-      onresult = (_: unknown) => {}
-      abort() {}
-      start() {
-        if (!this.processLocally || this.lang !== 'fr-FR')
-          throw new Error('French local recognition required')
-        this.onstart()
-      }
-
-      stop() {
-        document.documentElement.dataset.micClosed = 'true'
-        window.addEventListener('deliver-transcript', () => {
-          this.onresult({ results: [{ isFinal: true, 0: { transcript: 'carne et a c p' } }] })
-          this.onend()
-        }, { once: true })
-      }
-    }
-
-    Object.defineProperty(window, 'SpeechRecognition', { configurable: true, value: Engine })
-    Object.defineProperty(navigator, 'mediaDevices', {
-      configurable: true,
-      value: {
-        getUserMedia: async () => {
-          const track = {
-            stop() {
-              document.documentElement.dataset.micClosed = 'true'
-            },
-          }
-          return { getAudioTracks: () => [track], getTracks: () => [track] }
-        },
-      },
-    })
-
-    class Context {
-      sampleRate = 16000
-      audioWorklet = { addModule: async () => {} }
-      async resume() {}
-      async close() {}
-      createMediaStreamSource() {
-        return { connect: () => ({ connect() {} }) }
-      }
-    }
-
-    class Worklet {
-      port = {
-        onmessage: (_: unknown) => {},
-        postMessage: () => this.port.onmessage({ data: new Float32Array([0, 0.5, 0, -0.5]) }),
-      }
-    }
-
-    Object.defineProperty(window, 'AudioContext', { configurable: true, value: Context })
-    Object.defineProperty(window, 'AudioWorkletNode', { configurable: true, value: Worklet })
-  })
-}
-
 test('French local dictation follows edits and returns only to the original draft', async ({ page, workspace }) => {
   await page.setViewportSize({ width: 1440, height: 900 })
   await useRelayForHttpMocks(page)
@@ -499,7 +422,8 @@ test('the phone Fil keeps hidden reviews with their original conversation', asyn
 
 for (const initial of ['Test ici.', '']) {
   test(`the ${initial ? 'written' : 'voice-only'} plain draft stays distinct from a link to the same project during dictation`, async ({ page, workspace }) => {
-    const project = await workspace.service.project({ name: 'Speech project', path: workspace.projectPath })
+    const name = initial ? 'Written draft project' : 'Voice-only project'
+    const project = await workspace.service.project({ name, path: workspace.projectPath })
     await page.setViewportSize({ width: 1440, height: 900 })
     await mockSpeech(page)
     await signIn(page, `/chats?project=${project.id}`)
@@ -508,7 +432,7 @@ for (const initial of ['Test ici.', '']) {
     const message = page.getByRole('textbox', { name: 'Message', exact: true })
     if (initial)
       await message.fill(initial)
-    await chooseTarget(page, 'Project', 'Speech project')
+    await chooseTarget(page, 'Project', name)
     const dialog = await openDictation(page)
     await dialog.getByRole('button', { name: 'Dictate on this device' }).click()
     await expect(page.getByRole('button', { name: 'Stop dictation' })).toBeVisible()

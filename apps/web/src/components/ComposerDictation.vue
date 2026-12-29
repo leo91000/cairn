@@ -326,6 +326,7 @@ function reset() {
 defineExpose({
   open,
   active,
+  pause: () => pause(current.value),
   reset,
 })
 </script>

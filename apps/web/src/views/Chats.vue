@@ -1054,6 +1054,14 @@ const draftScope = captureWorkspaceDraftScope(state.accountId, state.installatio
 const sessions = useDictations()
 const draftKey = ref('')
 const hasComposition = computed(() => hasDraft.value || sessions.has(draftKey.value))
+// A docked question leaves the main draft usable. Stop listening at the
+// handoff, but leave the review and discard actions beside that draft.
+watch(() => sideQuestions.value?.open, (open) => {
+  if (open)
+    dictation.value?.pause()
+})
+const dictationCovered = computed(() => !!questionCard.value?.open || (!!sideQuestions.value?.open && !docked.value)
+  || !targetReady.value || (home.value && phone.value))
 const dictationTarget = computed(() => targetReady.value ? draftKey.value : '')
 const vocabularyKey = computed(() => projectVocabularyKey(draftScope, (detail.value ? detail.value.projectId : projectId.value) ?? ''))
 const suggestedTerms = computed(() => [...new Set([headerProject.value, ...skillNames.value])]
@@ -3078,7 +3086,7 @@ function key(event: KeyboardEvent) {
               :suggestions="suggestedTerms"
               :draft="draft"
               :disabled="readOnly || noAgent || !!editing || state.signingOut"
-              :covered="!!questionCard?.open || !!sideQuestions?.open || !targetReady || (home && phone)"
+              :covered="dictationCovered"
               @insert="insertTranscript"
             />
             <form
@@ -3179,7 +3187,7 @@ function key(event: KeyboardEvent) {
                       :trigger-class="iconButton"
                       :disabled="busy || readOnly || noAgent"
                       :full="attachments.length >= MAX_ATTACHMENTS"
-                      :dictation="targetReady && !editing && !dictation?.active"
+                      :dictation="!dictationCovered && !editing && !dictation?.active"
                       :live="!!detail && state.installationRole === 'owner'"
                       @dictate="dictate"
                       @live="showLive = true"
