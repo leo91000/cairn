@@ -16,6 +16,16 @@ import org.junit.Test
 
 class AgentEditingTest {
     @Test
+    fun acpRefreshCannotOfferAnInstanceFromAStaleInventory() {
+        val catalog =
+            ModelCatalog(connected = true, models = listOf(CodingAgentModel(model = "work/fast")))
+        val workspace = Workspace(modelCatalogs = mapOf(ACP to catalog, "opencode" to catalog))
+        assertTrue(workspace.cachedModelCatalog(ACP).models.isEmpty())
+        assertEquals(catalog, workspace.modelCatalog(ACP))
+        assertEquals(catalog, workspace.cachedModelCatalog("opencode"))
+    }
+
+    @Test
     fun acpTargetsRequireMachineAccessAndLinuxX64Vm() {
         val vm = gpu.copy(capabilities = gpu.capabilities.copy(os = LINUX, arch = "x86_64"))
         val other = mac.copy(capabilities = vm.capabilities)
