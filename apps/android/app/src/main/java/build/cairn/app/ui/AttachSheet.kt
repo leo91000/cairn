@@ -133,6 +133,7 @@ internal suspend fun photoThumbnail(context: Context, uri: Uri): Bitmap? =
 internal fun AttachSheet(
     remaining: Int,
     attach: (uris: List<Uri>, staged: () -> Unit) -> Unit,
+    hidePaste: ((String) -> Unit)? = null,
     close: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -230,6 +231,20 @@ internal fun AttachSheet(
                 )
             }
             AttachmentAction(CairnIcons.Folder, "Fichiers") { documents.launch(arrayOf("*/*")) }
+            if (hidePaste != null) {
+                AttachmentAction(CairnIcons.Key, "Coller en masquant le texte") {
+                    val clipboard =
+                        context.getSystemService(android.content.ClipboardManager::class.java)
+                    val value = clipboard.primaryClip?.getItemAt(0)?.text?.toString().orEmpty()
+                    close()
+                    hidePaste(value)
+                }
+                Text(
+                    "Certains secrets échappent à la détection automatique.",
+                    Modifier.padding(horizontal = 20.dp),
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
         }
     }
 }

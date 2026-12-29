@@ -517,3 +517,22 @@ test('sending from the keyboard keeps the focus on a refusal and returns it to t
   await expect(card).toHaveCount(0)
   await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toBeFocused()
 })
+
+test('recognized secrets stay out of ordinary answer drafts and submissions', async ({ page }) => {
+  await page.route('**/api/chats/chat/questions/question/answer', route => route.fulfill({ json: { status: 'answering' } }))
+  await page.evaluate(() => {
+    window.questionnaireInline()
+    window.questionnaire([{ id: 'notes', title: 'What next?' }])
+  })
+  const card = page.getByRole('form', { name: 'Designer asks' })
+  const answer = card.getByLabel('Your answer', { exact: true })
+  await answer.fill('before ghp_0123456789abcdefghij after')
+  await expect(answer).toHaveValue('before ⟦hidden⟧ after')
+  await page.evaluate(() => window.questionnaireLeave())
+  await expect(card).toHaveCount(0)
+  await page.evaluate(() => window.questionnaireLeave(false))
+  await expect(answer).toHaveValue('before ⟦hidden⟧ after')
+  const submission = page.waitForRequest('**/api/chats/chat/questions/question/answer')
+  await card.getByRole('button', { name: 'Send answer', exact: true }).click()
+  expect((await submission).postDataJSON().answers.notes.comment).toBe('before ⟦hidden⟧ after')
+})

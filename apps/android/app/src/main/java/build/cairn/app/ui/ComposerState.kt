@@ -12,7 +12,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.text.TextRange
 import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.*
 import build.cairn.contracts.ChatFallback
@@ -32,6 +31,8 @@ import build.cairn.contracts.sendChatMessage
 import build.cairn.contracts.setChatPaused
 import java.io.File
 import java.io.IOException
+import java.security.MessageDigest
+import java.util.Base64
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.encodeToJsonElement
@@ -79,9 +80,12 @@ private constructor(
     constructor(
         draft: ChatDraft,
         outgoing: ChatMessage? = null,
-    ) : this(draft, TextFieldState(draft.text, TextRange(draft.text.length)), outgoing)
+    ) : this(draft, TextFieldState(safeDraftText(draft.text)), outgoing)
 
+    val review = SensitiveDraft()
     val text by derivedStateOf { field.text.toString() }
+    private val draftText by derivedStateOf { safeDraftText(text) }
+    val ready by derivedStateOf { review.ready(text) }
 
     /** Where a new conversation starts. */
     var agent by mutableStateOf(draft.target?.agent.orEmpty())
@@ -178,6 +182,7 @@ private constructor(
         // Its agent may have been edited or deleted since the choice.
         val previous = catalog.ifEmpty { providerOf(agent) }
         val kept = codingAgent.isNotEmpty() || previous == providerOf(next)
+        if (agent != next) review.revoke()
         agent = next
         if (kept) return
         model = ""
@@ -219,7 +224,7 @@ private constructor(
     /** The draft to keep; [page] names the page of a new conversation, null for an existing one. */
     fun draft(page: String?): ChatDraft =
         ChatDraft(
-            text = text,
+            text = draftText,
             model = model,
             reasoning = reasoning,
             attachments = attachments,
@@ -287,6 +292,7 @@ private constructor(
         rejected = emptyList()
         uploadErrors.clear()
         field.clearText()
+        review.clear()
         editing = null
         forgetSubmission()
     }
@@ -303,7 +309,8 @@ private constructor(
     /** [agentProvider] is null until the agent is read: the server then keeps picking its own. */
     fun edit(message: ChatMessage, agentProvider: String?) {
         editing = message.id
-        field.setTextAndPlaceCursorAtEnd(message.text)
+        review.clear()
+        field.setTextAndPlaceCursorAtEnd(safeDraftText(message.text))
         provider = message.provider.ifBlank { agentProvider.orEmpty() }
         forgetCatalog()
         model = message.model
@@ -330,7 +337,7 @@ private constructor(
         // A draft already written keeps its own agent choices; a plan request stays one.
         val empty = text.isBlank() && attachments.isEmpty()
         val restored = restoredComposer(returned, text, goal)
-        field.setTextAndPlaceCursorAtEnd(restored.text)
+        field.setTextAndPlaceCursorAtEnd(safeDraftText(restored.text))
         val kept = attachments.mapTo(mutableSetOf()) { it.attachment.id }
         attachments =
             attachments +
@@ -377,6 +384,12 @@ private constructor(
         require(!plan || context.planAvailable) {
             "Le mode Plan nécessite Codex, Claude Code ou Antigravity. Désactivez Plan pour une demande ordinaire."
         }
+        val draftText = text
+        val body =
+            if (planApproval != null) "Implémente le plan que tu as proposé."
+            else objective ?: draftText.trim()
+        val delivery = review.forDelivery(draftText, body)
+        val reviewed = delivery != body
         sendingProvider = context.provider
         val direct =
             editing == null &&
@@ -388,9 +401,8 @@ private constructor(
         // Keep inheritance live; only explicit choices override the next turn.
         val chosen =
             EditChatMessage(
-                text =
-                    if (planApproval != null) "Implémente le plan que tu as proposé."
-                    else objective ?: text.trim(),
+                text = delivery,
+                allowSensitiveText = true.takeIf { reviewed },
                 mode = mode,
                 provider = provider,
                 model = model,
@@ -403,7 +415,16 @@ private constructor(
         // one joins.
         fun keyOf(message: EditChatMessage): String {
             val asked = wireJson.encodeToJsonElement(message.copy(mode = "queue", provider = ""))
-            return "$chatId/${editing.orEmpty()}/$asked/$planApproval/${objective != null}"
+            // A retry can recognize a reviewed message without persisting the original.
+            val fingerprint =
+                if (reviewed)
+                    Base64.getEncoder()
+                        .encodeToString(
+                            MessageDigest.getInstance("SHA-256")
+                                .digest(asked.toString().toByteArray())
+                        )
+                else asked.toString()
+            return "$chatId/${editing.orEmpty()}/$fingerprint/$planApproval/${objective != null}"
         }
         val key = keyOf(chosen)
         // Another coding agent makes another message. A first try left it to the server when the
@@ -435,7 +456,7 @@ private constructor(
                 ChatMessage(
                     id = submissionId,
                     chatId = chatId,
-                    text = content.text,
+                    text = body,
                     model = content.model,
                     reasoning = content.reasoning,
                     mode = mode,
@@ -457,6 +478,7 @@ private constructor(
                             ChatMessageInput(
                                 id = messageId,
                                 text = content.text,
+                                allowSensitiveText = content.allowSensitiveText,
                                 mode = content.mode,
                                 provider = content.provider,
                                 model = content.model,
@@ -619,7 +641,10 @@ private constructor(
             listSaver(
                 save = {
                     listOf(
-                        with(TextFieldState.Saver) { save(it.field) },
+                        // Never serialize the editor undo stack.
+                        with(TextFieldState.Saver) {
+                            save(TextFieldState(it.draftText, it.field.selection))
+                        },
                         wireJson.encodeToString(it.draft(page = "").copy(text = "")),
                     )
                 },

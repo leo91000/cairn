@@ -30,7 +30,10 @@ abstract class ImagePasteCases {
 
     @Test fun resendingAnUnconfirmedImageKeepsTheDraft() = conversation(true)
 
-    private fun conversation(unconfirmed: Boolean) {
+    @Test
+    fun consecutiveSensitivePastesAreReviewedBeforeSending() = conversation(false, sensitive = true)
+
+    private fun conversation(unconfirmed: Boolean, sensitive: Boolean = false) {
         MockWebServer().use { server ->
             val app = ApplicationProvider.getApplicationContext<Application>()
             val uploads = CopyOnWriteArrayList<Pair<String, Long>>()
@@ -164,6 +167,44 @@ abstract class ImagePasteCases {
             compose.waitUntil(20000) {
                 compose.onAllNodesWithText("Votre message…").fetchSemanticsNodes().isNotEmpty() &&
                     !vm.state.value.busy
+            }
+            if (sensitive) {
+                val field = compose.onNode(hasSetTextAction())
+                val first = "ghp_0123456789abcdefghij"
+                val second = "Bearer SyntheticFixture000"
+                fun paste(text: String) {
+                    compose.runOnIdle {
+                        app.getSystemService(ClipboardManager::class.java)
+                            .setPrimaryClip(ClipData.newPlainText("fixture", text))
+                    }
+                    field.performSemanticsAction(SemanticsActions.PasteText)
+                }
+                field.performClick()
+                paste("before $first\n$second")
+                paste(" after $first")
+                field.assertTextContains("before ⟦masqué 1⟧\n⟦masqué 2⟧ after ⟦masqué 3⟧")
+                compose.runOnIdle {
+                    val draft = vm.chatDrafts.getValue(chat.id)
+                    assertFalse(draft.toString().contains(first))
+                    assertFalse(draft.toString().contains(second))
+                }
+                compose.onNodeWithTag("conversation-send").assertIsNotEnabled()
+                compose.onNodeWithTag("secret-review").performClick()
+                compose.onAllNodesWithText("Retirer")[0].performScrollTo().performClick()
+                compose.onAllNodesWithText("Retirer")[1].performScrollTo().performClick()
+                compose
+                    .onNodeWithText("Ce n’est pas un secret · Inclure")
+                    .performScrollTo()
+                    .performClick()
+                compose.onNodeWithText("Fermer").performClick()
+                compose.onNodeWithTag("conversation-send").assertIsEnabled().performClick()
+                compose.waitUntil(15000) { sent.isNotEmpty() }
+                assertEquals(
+                    "before \n$second after",
+                    sent.single()["text"]?.jsonPrimitive?.content,
+                )
+                assertEquals(JsonPrimitive(true), sent.single()["allowSensitiveText"])
+                return
             }
             if (unconfirmed) {
                 val field = compose.onNode(hasSetTextAction())

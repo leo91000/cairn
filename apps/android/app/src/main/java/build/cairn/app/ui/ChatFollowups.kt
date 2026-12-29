@@ -16,6 +16,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import build.cairn.app.data.protectedComment
 import build.cairn.contracts.Chat
 import build.cairn.contracts.ChatFollowup
 import build.cairn.contracts.UpdateChatFollowupInput
@@ -162,7 +163,8 @@ internal fun ChatFollowups(
     val context = LocalContext.current
     val item = editor.item
     val requestId = rememberSaveable(item?.id) { item?.id ?: UUID.randomUUID().toString() }
-    var body by rememberSaveable(requestId) { mutableStateOf(item?.text ?: editor.draft) }
+    var body by
+        rememberSaveable(requestId) { mutableStateOf(protectedComment(item?.text ?: editor.draft)) }
     fun later(hours: Long) =
         ZonedDateTime.now(zone)
             .plusHours(hours)
@@ -211,7 +213,7 @@ internal fun ChatFollowups(
             Spacer(Modifier.height(12.dp))
             OutlinedTextField(
                 value = body,
-                onValueChange = { body = it },
+                onValueChange = { body = protectedComment(it) },
                 modifier = Modifier.fillMaxWidth(),
                 enabled = !busy,
                 label = { Text("Message") },

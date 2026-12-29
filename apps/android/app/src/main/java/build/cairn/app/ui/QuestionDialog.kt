@@ -185,7 +185,11 @@ internal fun QuestionDialog(
                                 if (field.secret)
                                     OutlinedTextField(
                                         answers[field.id].orEmpty(),
-                                        { answers = answers + (field.id to it.take(10000)) },
+                                        {
+                                            answers =
+                                                answers +
+                                                    (field.id to protectedComment(it).take(10000))
+                                        },
                                         Modifier.fillMaxWidth(),
                                         label = { Text("Réponse privée") },
                                         visualTransformation = PasswordVisualTransformation(),
@@ -196,7 +200,11 @@ internal fun QuestionDialog(
                                         if (field.options.isEmpty()) "Réponse"
                                         else "Commentaire ou réponse libre",
                                         answers[field.id].orEmpty(),
-                                        { answers = answers + (field.id to it.take(10000)) },
+                                        {
+                                            answers =
+                                                answers +
+                                                    (field.id to protectedComment(it).take(10000))
+                                        },
                                         2,
                                     )
                             }

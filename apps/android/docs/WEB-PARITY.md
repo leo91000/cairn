@@ -1,5 +1,23 @@
 # Android 0.6.0 / web parity
 
+## Private browser requests and draft protection (2026-12-29)
+
+Both clients replace likely credentials with numbered markers before storing a
+conversation draft. Detection is heuristic. The composer can also mask an
+unrecognized paste manually. Android offers **Paste and hide text** under **+**,
+uses a Compose input transformation before undo or restoration can see the value,
+and protects the review dialog against screenshots. Removed or forgotten values
+cannot be recovered from another page. A confirmed false positive is included
+only in the outgoing message and will become part of history.
+
+Only an owner can decide a private 1Password request. Both clients show the site,
+target field and expiry outside the transcript, and support refusal or revocation.
+Android uses a secure dialog and excludes these requests from notification replies.
+The agent’s **Secrets & plugins** section manages reusable references within
+existing grants. Both clients can browse fields, verify references, inspect
+dependent approvals, duplicate a profile without its field and remove a reference.
+No vault value appears in the selector or in saved Android state.
+
 ## Bot feedback (2026-12-27)
 
 Web and Android render the Discord feedback switch from the same package.
