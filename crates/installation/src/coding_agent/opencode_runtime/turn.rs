@@ -552,6 +552,9 @@ impl Turn<'_> {
                 }),
             )
             .await?;
+            if let Some(event) = crate::coding_agent::comparison_accepted(self.plan, id) {
+                emit(&self.events, event).await?;
+            }
         }
         Ok(())
     }

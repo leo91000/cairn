@@ -88,11 +88,11 @@ async fn finish(s: &Service, chat: &str, status: RunStatus, reply: &str) {
     s.chat_acknowledge(chat, text(&run["chatExecution"], "messageId"))
         .await
         .unwrap();
-    if run["snapshot"]["agent"]["provider"] == "codex" {
+    {
         let chat = chat.to_owned();
         let message = text(&run["chatExecution"], "messageId").to_owned();
         s.store
-            .transaction(move |db| delivered(db, &chat, &message, true))
+            .transaction(move |db| delivered(db, &chat, &message))
             .await
             .unwrap();
     }
@@ -771,8 +771,46 @@ async fn a_switch_is_an_intervention_but_not_proof_of_delivery() {
     f.s.chat_acknowledge(&a, message).await.unwrap();
     let result = read(&f.s, parent).await;
     assert_eq!(result["candidates"][0]["intervened"], true);
+    assert_ne!(result["candidates"][0]["humanInput"], true);
     assert_eq!(result["candidates"][0]["observedModel"], "gpt-5.4");
     assert_eq!(result["candidates"][1]["state"], "stopped");
+}
+
+#[tokio::test]
+async fn replaying_a_receipt_never_proves_a_different_model_accepted_the_same_input() {
+    let f = Fixture::new("local").await;
+    let started = launch(&f).await;
+    let [a, _] = candidates(&started);
+    f.s.chat_tick(&HashSet::new()).await.unwrap();
+    finish(&f.s, &a, RunStatus::Failed, "Worker failed").await;
+    for provider in ["claude", "opencode", "antigravity"] {
+        let mut run = f.s.store.run(&a).await.unwrap();
+        run["snapshot"]["agent"]["provider"] = provider.into();
+        run["snapshot"]["agent"]["model"] = "replacement".into();
+        f.s.store
+            .change_run(
+                &a,
+                RunChanges::snapshot(serde_json::from_value(run["snapshot"].clone()).unwrap()),
+            )
+            .await
+            .unwrap();
+        stage_model(
+            &f.s,
+            &run,
+            &json!({
+                "model": "replacement",
+                "antigravityModel": "replacement",
+            }),
+        )
+        .await
+        .unwrap();
+        f.s.chat_acknowledge(&a, text(&run["chatExecution"], "messageId"))
+            .await
+            .unwrap();
+        let result = read(&f.s, &started["chatId"]).await;
+        assert_eq!(result["candidates"][0]["observedModel"], "gpt-5.4");
+        assert!(result["candidates"][0]["report"].is_null());
+    }
 }
 
 #[tokio::test]
@@ -1172,8 +1210,8 @@ async fn historical_steering_and_duplicate_acknowledgements_preserve_observation
                 &json!({"messageId":message}),
                 &json!({"outcome":"standard"}),
             )?;
-            delivered(db, &chat, &id(), false)?;
-            delivered(db, &chat, &message, true)
+            delivered(db, &chat, &id())?;
+            delivered(db, &chat, &message)
         })
         .await
         .unwrap();

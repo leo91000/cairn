@@ -28,6 +28,17 @@ use std::path::{Path, PathBuf};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+// Saved receipts replay chat.delivered even without launching a provider.
+// Only live admission of this turn can identify a trial's observed model.
+fn comparison_accepted(plan: &Value, id: &str) -> Option<Value> {
+    (plan["comparison"] == true && plan["execution"]["messageId"] == id).then(|| {
+        json!({
+            "type": "comparison.accepted",
+            "messageId": id,
+        })
+    })
+}
+
 /// An execution that compacts the native context instead of delivering a message.
 fn compacting(plan: &Value) -> bool {
     plan["execution"]["operation"] == "compact"

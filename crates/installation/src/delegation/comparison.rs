@@ -107,24 +107,12 @@ pub(crate) async fn stage_model(s: &Service, run: &Value, plan: &Value) -> Resul
 
 // An engine switch can reuse a delivered message ID. Remember only engines
 // that actually acknowledged input, independently of the next prepared run.
-pub(crate) fn delivered(
-    db: &Db<'_>,
-    chat: &str,
-    message: &str,
-    codex_accepted: bool,
-) -> Result<()> {
+pub(crate) fn delivered(db: &Db<'_>, chat: &str, message: &str) -> Result<()> {
     if let Some(mut trial) = db.kv(&trial_key(chat))?
         && let Some(run) = db.run(chat)?
         && run["chatExecution"]["messageId"] == message
     {
         let agent = &run["snapshot"]["agent"];
-        // Saved Codex history can deliver the current UUID before a replacement
-        // model accepts it, including when that replacement subsequently fails.
-        if agent["provider"] == "codex" && trial["launch"]["provider"] == "codex" && !codex_accepted
-        {
-            return Ok(());
-        }
-        // Historical and steering acknowledgements do not accept this turn.
         // Repeating this attempt's start acknowledgement must preserve its speed notice.
         if trial["delivery"] == message
             && trial["provider"] == agent["provider"]
@@ -644,7 +632,7 @@ fn result(
         }
         _ => "stopped",
     };
-    if !running && out.report.is_none() && !reply.is_empty() {
+    if matches!(state, "invalid" | "blocked") && !reply.is_empty() {
         out.report = Some(super::truncated(reply));
     }
     out.state = state.into();

@@ -7,10 +7,6 @@ pub(super) fn acknowledge(db: &Db<'_>, chat_id: &str, message_id: &str) -> Resul
     let Some(mut message) = find_message(db, chat_id, message_id)? else {
         return Ok(());
     };
-    if chat.lifecycle == ConversationLifecycle::Active && message.status != MessageStatus::Cancelled
-    {
-        crate::delegation::comparison::delivered(db, chat_id, message_id, false)?;
-    }
     let settled =
         message.status == MessageStatus::Delivered || message.status == MessageStatus::Cancelled;
     if settled || chat.lifecycle != cairn_contracts::ConversationLifecycle::Active {
