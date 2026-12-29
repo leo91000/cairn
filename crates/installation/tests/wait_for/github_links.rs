@@ -1445,6 +1445,54 @@ async fn shared_reads_deliver_a_transient_check_failure_once_with_its_details() 
 }
 
 #[tokio::test]
+async fn confirmed_failures_survive_an_outage_before_the_single_resume() {
+    let f = Fixture::new().await;
+    f.finish().await;
+    conflict(&f).await;
+    let mut request = wait(&f).await;
+    request["events"] = json!(["failures"]);
+    change(&f, "alice", request).await;
+
+    let mut node = pr_checks::follow_pr();
+    let mut check = pr_checks::check("CI", "COMPLETED", Some("FAILURE"), true);
+    check["id"] = "run-1".into();
+    node["commits"] = pr_checks::pr(&[check], &["CI"])["commits"].clone();
+    for unavailable in [false, true, false] {
+        f.github
+            .state(&json!({"pr": node, "graphqlError": unavailable}));
+        change(&f, "alice", item(&f, "refresh")).await;
+        poll_once(&f.s).await.unwrap();
+        let chat = f.s.chat_detail(&f.chat).await.unwrap();
+        let observation = &chat["wakeup"]["observation"];
+        let result = &observation["pluginResult"];
+        if unavailable {
+            assert_eq!(observation["state"], "unavailable");
+            assert!(result["checkDetails"].is_null());
+            assert!(result["baseline"].is_null());
+            assert_eq!(result["previouslyTriggered"], json!(["failures"]));
+        } else {
+            assert_eq!(observation["state"], "completed", "{observation}");
+            assert_eq!(result["checkDetails"][0]["name"], "CI");
+            assert_eq!(result["checkDetails"][0]["state"], "failure");
+        }
+    }
+
+    assert!(f.tick().await["wakeup"].is_null());
+    let resume = f.resumed_observation().await;
+    assert!(
+        resume.contains("CI") && resume.contains("failures"),
+        "{resume}"
+    );
+    f.finish().await;
+    let mut again = wait(&f).await;
+    again["events"] = json!(["failures"]);
+    change(&f, "alice", again).await;
+    conditions::poll_once(&f.s).await.unwrap();
+    let chat = f.s.chat_detail(&f.chat).await.unwrap();
+    assert!(chat["wakeup"]["observation"].is_null());
+}
+
+#[tokio::test]
 async fn an_older_alias_response_cannot_supersede_a_newer_wait() {
     let f = Fixture::new().await;
     let alias = add_project(&f, "git@github.com:fixture/repo.git").await;

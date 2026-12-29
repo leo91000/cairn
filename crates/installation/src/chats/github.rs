@@ -1720,6 +1720,32 @@ fn reconcile_refresh(
             {
                 continue;
             }
+            // Delivery has already suppressed these blockers on rearm. Keep
+            // only their categories during an outage, never the old evidence.
+            if let Some(prior) = slot
+                .observation
+                .as_ref()
+                .and_then(|o| o.plugin_result.as_ref())
+                && let Some(events) = prior
+                    .0
+                    .get("previouslyTriggered")
+                    .or_else(|| prior.0.get("triggered"))
+                    .and_then(Value::as_array)
+            {
+                let blockers = events
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|event| {
+                        matches!(
+                            *event,
+                            "failures" | "approval_required" | "conflicts" | "reviews"
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                if !blockers.is_empty() {
+                    result["previouslyTriggered"] = json!(blockers);
+                }
+            }
             result["state"] = "unavailable".into();
             result["message"] = "GitHub could no longer confirm this observation. Verify the current state before acting.".into();
             result.as_object_mut().unwrap().remove("currentHeadSha");
@@ -1780,6 +1806,23 @@ fn reconcile_refresh(
                 .0
                 .get("baseline")
                 .is_some_and(|baseline| baseline["opinions"] != latest["baseline"]["opinions"]);
+            // A successful same-head read can restore a blocker withdrawn
+            // during an outage. Only this new read supplies named outcomes.
+            let reconfirmed = slot
+                .observation
+                .as_ref()
+                .is_some_and(|o| o.state == "unavailable")
+                && prior
+                    .0
+                    .get("previouslyTriggered")
+                    .and_then(Value::as_array)
+                    .is_some_and(|events| {
+                        let current = initial_events(snapshot);
+                        events
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .any(|event| current.contains(&event))
+                    });
             let invalidated = new_blocker
                 || details_changed
                 || opinion_changed
@@ -1788,11 +1831,15 @@ fn reconcile_refresh(
                 || (checks_only(member) && snapshot.status != "open")
                 || contradicted("mergeable", "mergeable", snapshot.mergeable.as_deref())
                 || contradicted("status", "open", Some(&snapshot.status));
-            if !invalidated {
+            if !invalidated && !reconfirmed {
                 continue;
             }
             result["state"] = "completed".into();
-            result["message"] = "A later GitHub read invalidated the earlier result. Verify the current state before acting.".into();
+            result["message"] = if reconfirmed {
+                "GitHub confirmed a blocker again after an outage. Verify the current state before acting."
+            } else {
+                "A later GitHub read invalidated the earlier result. Verify the current state before acting."
+            }.into();
             result["previouslyTriggered"] = prior
                 .0
                 .get("previouslyTriggered")
