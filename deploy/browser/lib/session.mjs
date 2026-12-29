@@ -2144,9 +2144,9 @@ export class BrowserSession {
     const destination = { pageOrigin: url.origin, selector }
     const matches = async () => await this.isGuardedDocumentCurrent(guard)
       && await field.evaluate((el, target) => {
+        const candidates = document.querySelectorAll(target.selector)
         return location.origin === target.pageOrigin && el instanceof HTMLInputElement
-          && el.isConnected && el.matches(target.selector)
-          && document.querySelectorAll(target.selector).length === 1
+          && el.isConnected && candidates.length === 1 && candidates[0] === el
       }, destination)
     try {
       if (!await matches())

@@ -222,6 +222,7 @@ async function change(action: 'schedule' | 'send' | 'cancel', item?: ChatFollowu
           maxlength="4000"
           placeholder="What should Cairn check?"
           class="w-full font-normal"
+          @paste.capture="guardChatInput"
           @input.capture="guardChatInput"
         />
       </label>

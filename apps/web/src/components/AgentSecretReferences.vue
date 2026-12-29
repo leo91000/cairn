@@ -111,6 +111,7 @@ async function submit() {
               v-model="editor.name"
               autocomplete="off"
               maxlength="80"
+              @paste.capture="guardChatInput"
               @input.capture="guardChatInput"
             >
           </label>
@@ -127,8 +128,8 @@ async function submit() {
         <div v-if="editor.current?.dependencies.length" class="rounded-xl bg-warning-surface p-3">
           <p>Saving this change revokes these approved fill requests:</p>
           <ul class="text-xs wrap-anywhere">
-            <li v-for="request in editor.current.dependencies" :key="request">
-              {{ request }}
+            <li v-for="{ chatId, requestId } in editor.current.dependencies" :key="`${chatId}:${requestId}`">
+              Conversation {{ chatId }} · Request {{ requestId }}
             </li>
           </ul>
         </div>

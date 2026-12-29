@@ -502,6 +502,7 @@ function cancel() {
           aria-expanded="true"
           aria-controls="command-results"
           :aria-activedescendant="displayedResults.length ? `command-${active}` : undefined"
+          @paste.capture="guardChatInput"
           @input.capture="guardChatInput"
         >
         <kbd class="keycap phone:hidden">Esc</kbd>

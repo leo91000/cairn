@@ -71,7 +71,8 @@ it('reviews manual and automatic replacements individually without persisting th
   const written: string[] = []
   watch(draft, text => written.push(text), { flush: 'sync' })
   draft.value = `first ${token} after`
-  privacy.hide('first ⟦hidden 1⟧ and ', 'manual value', ' after')
+  privacy.hideNext.value = true
+  privacy.insert('first ⟦hidden 1⟧ and ', 'manual value', ' after')
   expect(draft.value).toBe('first ⟦hidden 1⟧ and ⟦hidden 2⟧ after')
   expect(privacy.prepare(draft.value, () => true)).toEqual({ text: draft.value })
   detections.value[1]!.include = true
@@ -101,7 +102,8 @@ it('forgets identical numbered markers when a different draft opens in the same 
 
 it('retains a manually hidden paste inside a detected assignment only for explicit review', () => {
   const privacy = secretDraft(vi.fn())
-  privacy.hide('password="', 'example $&', '"')
+  privacy.hideNext.value = true
+  privacy.insert('password="', 'example $&', '"')
   const redacted = privacy.draft.value
   expect(privacy.detections.value).toHaveLength(1)
   expect(privacy.prepare(redacted, () => true)).toEqual({ text: redacted })
@@ -110,4 +112,29 @@ it('retains a manually hidden paste inside a detected assignment only for explic
     text: 'password="example $&"',
     allowSensitiveText: true,
   })
+})
+
+it('matches clipboard tokens independently of neighboring words before persistence', () => {
+  const detected = vi.fn()
+  const privacy = secretDraft(detected)
+  const written: string[] = []
+  watch(privacy.draft, text => written.push(text), { flush: 'sync' })
+  expect(privacy.insert('left', `${key} and ${token}`, 'right')).toBe(true)
+  expect(written).toEqual(['left⟦hidden 1⟧ and ⟦hidden 2⟧right'])
+  expect(detected.mock.calls).toEqual([[2]])
+  privacy.detections.value[0]!.include = true
+  expect(privacy.prepare(privacy.draft.value, () => true)?.text).toBe(`left${key} and ⟦hidden 2⟧right`)
+  expect(privacy.insert('', 'Task-abcdefghijklmnop', '')).toBe(false)
+})
+
+it('checks surrounding assignments after the clipboard without expanding previous markers', () => {
+  const privacy = secretDraft(vi.fn())
+  privacy.draft.value = token
+  expect(privacy.insert('password="⟦hidden 1⟧ ', `${key} and ${token}`, '" done')).toBe(true)
+  expect(privacy.draft.value).toBe('⟦hidden 4⟧ done')
+  expect(privacy.detections.value).toHaveLength(1)
+  privacy.detections.value[0]!.include = true
+  expect(privacy.prepare(privacy.draft.value, () => true)?.text).toBe(`password="⟦hidden 1⟧ ${key} and ${token}" done`)
+  expect(privacy.insert('API_KEY=', 'synthetic-only-value', '')).toBe(true)
+  expect(privacy.draft.value).toBe('⟦hidden 5⟧')
 })

@@ -325,7 +325,7 @@ test('uploads images and files, previews them and preserves attachments while ed
 test('pasted secrets are replaced before the first draft write and need explicit confirmation to leave', async ({ page, workspace }, testInfo) => {
   const chat = await workspace.api('/api/chats', 'POST', {})
   await workspace.api(`/api/chats/${chat.id}/pause`, 'POST', { paused: true })
-  const fixture = 'ghp_0123456789abcdefghij'
+  const fixture = 'sk-proj-0123456789abcdefghij'
   const manual = 'unrecognized example'
   await page.addInitScript(({ fixture, manual }) => {
     const save = Storage.prototype.setItem
@@ -344,10 +344,10 @@ test('pasted secrets are replaced before the first draft write and need explicit
     Object.defineProperty(event, 'clipboardData', { value: clipboardData })
     return !field.dispatchEvent(event)
   }, text)
-  await composer.fill('Link https://example.com ')
+  await composer.fill('Link https://example.com')
   expect(await paste(`${fixture}\nmiddle ${fixture}`)).toBe(true)
   expect(await paste(` then ${fixture} end`)).toBe(true)
-  const safe = 'Link https://example.com ⟦hidden 1⟧\nmiddle ⟦hidden 2⟧ then ⟦hidden 3⟧ end'
+  const safe = 'Link https://example.com⟦hidden 1⟧\nmiddle ⟦hidden 2⟧ then ⟦hidden 3⟧ end'
   await expect(composer).toHaveValue(safe)
   await expect(page.getByRole('checkbox', { name: /Not a secret/ })).toHaveCount(3)
   await page.getByRole('checkbox', { name: /hidden 2/ }).check()

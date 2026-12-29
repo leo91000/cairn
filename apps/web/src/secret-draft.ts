@@ -32,14 +32,14 @@ export function secretDraft(detected: (count: number) => void) {
     return marker
   }
 
-  function edit(text: string, manual?: { marker: string, value: string }) {
+  function edit(text: string, inserted?: Map<string, string>) {
     const reserved = new Set(text.match(markers))
     let count = 0
     const next = redactSecrets(text, (value) => {
       count++
       // A quoted password assignment can match around the newly hidden paste.
       // Keep that paste in the single outer detection, never resolve old markers.
-      const original = manual ? value.replace(manual.marker, () => manual.value) : value
+      const original = inserted ? value.replace(markers, marker => inserted.get(marker) ?? marker) : value
       return capture(original, reserved)
     })
     // An edited or duplicated marker can no longer identify one place to send.
@@ -56,6 +56,8 @@ export function secretDraft(detected: (count: number) => void) {
     }
 
     detections.value = [...unique].filter(marker => values.has(marker)).map(marker => ({ marker, include: false }))
+    if (inserted)
+      count += detections.value.filter(entry => inserted.has(entry.marker)).length
     safe.value = next
     if (count)
       detected(count)
@@ -78,10 +80,23 @@ export function secretDraft(detected: (count: number) => void) {
       edit(safe.value.replaceAll(marker, ''))
   }
 
-  function hide(before: string, text: string, after: string) {
+  function insert(before: string, text: string, after: string) {
+    // A neighbouring word can hide a token boundary or look like part of
+    // the token. Match clipboard text first, then check contextual assignments.
+    const reserved = new Set((before + text + after).match(markers))
+    const inserted = new Map<string, string>()
+    function replace(value: string) {
+      const marker = capture(value, reserved)
+      inserted.set(marker, value)
+      return marker
+    }
+
+    const next = before + (hideNext.value ? replace(text) : redactSecrets(text, replace)) + after
+    if (!inserted.size && redactSecrets(next) === next)
+      return false
     hideNext.value = false
-    const marker = capture(text, new Set((before + after).match(markers)))
-    edit(before + marker + after, { marker, value: text })
+    edit(next, inserted)
+    return true
   }
 
   function paste(event: ClipboardEvent) {
@@ -99,16 +114,11 @@ export function secretDraft(detected: (count: number) => void) {
 
     const before = field.value.slice(0, field.selectionStart)
     const after = field.value.slice(field.selectionEnd)
-    const next = before + text + after
-    if (!hideNext.value && redactSecrets(next) === next)
+    if (!insert(before, text, after))
       return
 
     // Intercept the whole paste before native maxlength truncation or undo history.
     event.preventDefault()
-    if (hideNext.value)
-      hide(before, text, after)
-    else
-      edit(next)
     field.value = safe.value
     const caret = safe.value.endsWith(after) ? safe.value.length - after.length : safe.value.length
     field.setSelectionRange(caret, caret)
@@ -136,7 +146,7 @@ export function secretDraft(detected: (count: number) => void) {
     detections,
     reviewItems,
     remove,
-    hide,
+    insert,
     hideNext,
     restore,
     paste,

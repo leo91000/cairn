@@ -26,7 +26,7 @@ export interface SavedReference extends FieldReference {
   profileId: string
   revision: string
   name: string
-  dependencies: string[]
+  dependencies: { chatId: string, requestId: string }[]
 }
 
 export interface ReferenceCatalog {

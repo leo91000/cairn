@@ -172,6 +172,7 @@ async function validate() {
           :spellcheck="false"
           maxlength="2000"
           placeholder="op://vault/item/field"
+          @paste.capture="guardChatInput"
           @input.capture="guardChatInput"
         >
         <span class="text-xs text-muted">Enter an op:// reference only. Never paste the value itself.</span>

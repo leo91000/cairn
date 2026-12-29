@@ -186,7 +186,10 @@ test('private browser fills require a checked reference, consent and one matchin
     name: 'Sample site',
     accountId,
     reference,
-    dependencies: [request.requestId],
+    dependencies: [
+      { chatId: chat.id, requestId: request.requestId },
+      { chatId: '00000000-0000-4000-8000-000000000045', requestId: request.requestId },
+    ],
   }
   const decisions: unknown[] = []
   let browsing = true
@@ -250,7 +253,8 @@ test('private browser fills require a checked reference, consent and one matchin
   await expect(save).toBeDisabled()
   await settings.getByRole('button', { name: 'Cancel' }).click()
   await settings.getByRole('button', { name: 'Remove' }).click()
-  await expect(settings.getByText(request.requestId)).toBeVisible()
+  for (const { chatId, requestId } of profile.dependencies)
+    await expect(settings.getByRole('listitem').filter({ hasText: chatId })).toContainText(requestId)
   await settings.getByRole('button', { name: 'Close dialog' }).click()
 
   validated = false
@@ -298,7 +302,7 @@ test('private browser fills require a checked reference, consent and one matchin
 
 // Exercise the browser bridge against real DOM nodes, with no persistent profile,
 // service account or outbound navigation.
-for (const scenario of ['success', 'duplicate', 'duplicate during read', 'replacement', 'navigation', 'read-only input']) {
+for (const scenario of ['success', 'duplicate', 'duplicate during read', 'replacement', 'shadow relocation', 'navigation', 'read-only input']) {
   browserTest(`private fill checks the original input in the browser: ${scenario}`, async ({ page }) => {
     const moduleUrl = new URL('../../deploy/browser/lib/session.mjs', import.meta.url)
     const { BrowserSession } = await import(moduleUrl.href)
@@ -321,6 +325,13 @@ for (const scenario of ['success', 'duplicate', 'duplicate during read', 'replac
           await page.goto(`${origin}/another-form`)
         if (scenario === 'replacement')
           await page.locator(selector).evaluate(el => el.replaceWith(el.cloneNode(true)))
+        if (scenario === 'shadow relocation') {
+          await page.locator(selector).evaluate((el) => {
+            const host = document.createElement('div')
+            el.after(host, el.cloneNode(true))
+            host.attachShadow({ mode: 'open' }).append(el)
+          })
+        }
         if (scenario === 'duplicate during read')
           await page.locator(selector).evaluate(el => el.after(el.cloneNode(true)))
         if (scenario === 'read-only input')
