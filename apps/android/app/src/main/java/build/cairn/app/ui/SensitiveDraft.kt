@@ -265,3 +265,25 @@ internal fun ConfirmSensitiveSend(
         dismissButton = { TextButton(onClick = review::revoke) { Text("Garder masqué") } },
     )
 }
+
+@Composable
+internal fun ConfirmSensitiveSteer(
+    enabled: Boolean,
+    dismiss: () -> Unit,
+    send: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = dismiss,
+        properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
+        title = { Text("Transmettre ce message maintenant ?") },
+        text = {
+            Text(
+                "Ce message en attente contient un passage qui ressemble à un secret. L’agent le recevra en clair. Confirmez uniquement s’il s’agit d’une fausse alerte."
+            )
+        },
+        confirmButton = {
+            TextButton(onClick = send, enabled = enabled) { Text("Transmettre en clair") }
+        },
+        dismissButton = { TextButton(onClick = dismiss) { Text("Annuler") } },
+    )
+}

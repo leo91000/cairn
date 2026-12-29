@@ -967,7 +967,19 @@ internal fun ChatPage(
             planApproval = PlanApproval(sourceId = sourceId, revision = revision),
         )
     }
-    fun steerQueued(message: ChatMessage) {
+    // Steering edits the queued message. A previous confirmation covered only its first send.
+    var confirmingSteer by
+        remember(id, chat?.agentId, chat?.projectId, pending, active, readOnly) {
+            mutableStateOf<String?>(null)
+        }
+    fun steerQueued(message: ChatMessage, confirmed: Boolean = false) {
+        if (readOnly || !active || state.busy) return
+        val sensitive = sensitiveText.containsMatchIn(message.text)
+        if (sensitive && !confirmed) {
+            confirmingSteer = message.id
+            return
+        }
+        if (sensitive) Analytics.secretReviewed("include")
         vm.perform {
             api.editChatMessage(
                 EditChatMessageInput(
@@ -976,6 +988,7 @@ internal fun ChatPage(
                     message =
                         EditChatMessage(
                             text = message.text,
+                            allowSensitiveText = true.takeIf { sensitive && confirmed },
                             mode = "steer",
                             provider = message.provider,
                             model = message.model,
@@ -988,6 +1001,18 @@ internal fun ChatPage(
             )
         }
     }
+    pending
+        .firstOrNull { it.id == confirmingSteer }
+        ?.let { message ->
+            ConfirmSensitiveSteer(
+                enabled = !state.busy,
+                dismiss = { confirmingSteer = null },
+                send = {
+                    confirmingSteer = null
+                    steerQueued(message, confirmed = true)
+                },
+            )
+        }
     fun setPaused(current: Chat, paused: Boolean) {
         vm.perform {
             api.setChatPaused(SetChatPausedInput(chatId = current.id, paused = paused))
@@ -2404,7 +2429,7 @@ internal fun ChatPage(
                                         canSteer = active,
                                         paused = chat?.paused == true,
                                         edit = ::edit,
-                                        steer = ::steerQueued,
+                                        steer = { steerQueued(it) },
                                         remove = { removing = it },
                                         togglePause = { chat?.let(::togglePause) },
                                         readOnly = readOnly,
@@ -2735,6 +2760,7 @@ internal fun ChatPage(
                                                 !noAgent &&
                                                 !planRequested &&
                                                 composer.attachments.isEmpty() &&
+                                                !composer.review.needsConfirmation(composer.text) &&
                                                 goalCommand(composer.text) == null
                                         )
                                             RoundAction(

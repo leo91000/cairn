@@ -333,6 +333,8 @@ abstract class ImagePasteCases {
                     assertFalse(draft.toString().contains(second))
                 }
                 compose.onNodeWithTag("conversation-send").assertIsEnabled()
+                val schedule = compose.onNodeWithContentDescription("Programmer un message")
+                schedule.assertExists()
                 compose.onNodeWithTag("secret-review").performClick()
                 compose.onAllNodesWithText("Retirer")[0].performScrollTo().performClick()
                 compose.onAllNodesWithText("Retirer")[1].performScrollTo().performClick()
@@ -341,10 +343,12 @@ abstract class ImagePasteCases {
                     .performScrollTo()
                     .performClick()
                 compose.onNodeWithText("Fermer").performClick()
+                schedule.assertDoesNotExist()
                 if (undo) {
                     val reviewed = "before \n⟦masqué 2⟧ after "
                     field.performTextReplacement(reviewed + "⟦masqué 2⟧")
                     field.performTextReplacement(reviewed)
+                    schedule.assertExists()
                     compose.onNodeWithTag("conversation-send").assertIsEnabled().performClick()
                     compose.waitUntil(15000) { sent.isNotEmpty() }
                     assertEquals(reviewed.trim(), sent.single()["text"]?.jsonPrimitive?.content)

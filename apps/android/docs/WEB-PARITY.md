@@ -11,7 +11,9 @@ uses a Compose input transformation before undo or restoration can see the value
 and protects the review dialog against screenshots. Removed or forgotten values
 cannot be recovered from another page. Messages retain markers by default. A
 confirmed false positive is sent in clear text once and becomes part of history.
-An edit or failed attempt requires fresh confirmation.
+An edit, failed attempt or request to steer a queued message requires fresh
+confirmation. Scheduling is unavailable while a passage is selected for clear
+text delivery.
 
 Only an owner can decide a private 1Password request. Both clients show the site,
 target field and expiry outside the transcript, and support refusal or revocation.
