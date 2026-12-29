@@ -114,9 +114,11 @@ export function reviewSession(request: <T>(body: Request, signal: AbortSignal) =
   let metadata = new AbortController()
   let diff = new AbortController()
   let guideRequest = new AbortController()
+  let guideTimer: ReturnType<typeof setTimeout> | undefined
   let refreshNeeded = false
 
   function invalidateGuide() {
+    clearTimeout(guideTimer)
     guideRequest.abort()
     guiding.value = false
     guide.value = ''
@@ -262,7 +264,7 @@ export function reviewSession(request: <T>(body: Request, signal: AbortSignal) =
       if (signal.aborted)
         return false
       review.value = result
-      if (!current.value)
+      if (body.action === 'mark' || !current.value)
         invalidateGuide()
       return true
     }
@@ -280,21 +282,67 @@ export function reviewSession(request: <T>(body: Request, signal: AbortSignal) =
     }
   }
 
+  // A provisional capture can supersede a guide without changing the chat.
+  // Read only the catalogue, newest first, and leave the open patch untouched
+  // while the same comparison is still current.
+  async function verifyGuide(target: Revision, signal: AbortSignal) {
+    try {
+      const list = await request<{ revisions: Revision[] }>({ action: 'list' }, AbortSignal.any([signal, AbortSignal.timeout(10000)]))
+      if (signal.aborted)
+        return false
+
+      const latest = list.revisions.find(item => item.projectId === target.projectId && item.kind === target.kind)
+      if (latest?.revision === target.revision)
+        return true
+
+      revisions.value = list.revisions
+      if (review.value && list.revisions.some(item => item.revision === target.revision)) {
+        review.value = { ...review.value, latest: false }
+        invalidateGuide()
+      }
+      else {
+        clearSelection()
+        error.value = 'This review is no longer available. Refresh to choose another revision.'
+      }
+    }
+    catch (e) {
+      if (!signal.aborted) {
+        invalidateGuide()
+        fail(e)
+      }
+    }
+
+    return false
+  }
+
+  function monitorGuide(target: Revision, signal: AbortSignal) {
+    guideTimer = setTimeout(async () => {
+      if (await verifyGuide(target, signal) && !signal.aborted)
+        monitorGuide(target, signal)
+    }, 5000)
+  }
+
   async function generateGuide() {
     if (busy.value || guiding.value || !current.value || !review.value)
       return false
 
-    const revision = review.value.revision.revision
+    const target = review.value.revision
+    const revision = target.revision
     invalidateGuide()
     guideRequest = new AbortController()
     const { signal } = guideRequest
     guiding.value = true
     error.value = ''
+    monitorGuide(target, signal)
     try {
       const result = await request<{ guide: string, revision: Revision }>({ action: 'guide', revision }, signal)
       if (signal.aborted || result.revision.revision !== revision)
         return false
 
+      // Check after generation as well. A newer capture can have arrived
+      // between the guide's transaction and delivery of its response.
+      if (!await verifyGuide(target, signal) || signal.aborted)
+        return false
       guide.value = result.guide
       return true
     }
@@ -304,8 +352,11 @@ export function reviewSession(request: <T>(body: Request, signal: AbortSignal) =
       return false
     }
     finally {
-      if (!signal.aborted)
+      if (!signal.aborted) {
         guiding.value = false
+        if (!guide.value)
+          invalidateGuide()
+      }
     }
   }
 
@@ -327,6 +378,7 @@ export function reviewSession(request: <T>(body: Request, signal: AbortSignal) =
     showFile,
     write,
     generateGuide,
+    invalidateGuide,
     dispose,
   }
 }

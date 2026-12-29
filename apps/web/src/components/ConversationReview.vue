@@ -48,6 +48,7 @@ const {
   showFile,
   write,
   generateGuide,
+  invalidateGuide,
   dispose,
 } = reviewSession((body, signal) => api(url, { method: 'POST', body: JSON.stringify(body), signal }))
 
@@ -82,6 +83,11 @@ const readCount = computed(() => review.value?.files.filter(file => file.read).l
 const sent = ref(false)
 const annotation = ref<(Annotation & { excerpt: string, revision: string })>()
 const field = ref<HTMLTextAreaElement>()
+
+watch(view, (section) => {
+  if (section !== 'guide')
+    invalidateGuide()
+})
 
 watch(() => selected.value?.revision, () => {
   view.value = 'diff'

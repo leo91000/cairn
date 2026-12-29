@@ -1,5 +1,6 @@
 import type { Review, ReviewFile, Revision } from '../src/code-review'
 import {
+  afterEach,
   describe,
   expect,
   it,
@@ -55,6 +56,10 @@ const draft = {
 } as const
 
 describe('conversation code review', () => {
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
   it('groups files by directory and filters by old and new names', () => {
     const files = [first, second, file('README.md')]
     expect(groupReviewFiles(files, '').map(([folder]) => folder)).toEqual(['src/', 'src/components/', ''])
@@ -146,6 +151,7 @@ describe('conversation code review', () => {
       .mockResolvedValueOnce({ ...review, files: [] })
       .mockResolvedValueOnce({ revision: { ...revision, revision: 'different' }, guide: 'Invalid guide' })
       .mockResolvedValueOnce({ revision, guide: 'Look at tests' })
+      .mockResolvedValueOnce({ revisions: [revision] })
     const session = reviewSession(request)
     await session.refresh('one')
     expect(await session.generateGuide()).toBe(false)
@@ -154,6 +160,79 @@ describe('conversation code review', () => {
     expect(session.guide.value).toBe('Look at tests')
     session.dispose()
     expect(session.guide.value).toBe('')
+  })
+
+  it('checks for a newer provisional capture after generation before displaying a guide', async () => {
+    const partial = { ...revision, revision: 'newer', status: 'partial' }
+    const request = vi.fn()
+      .mockResolvedValueOnce({ ...review, files: [] })
+      .mockResolvedValueOnce({ revision, guide: 'Superseded' })
+      .mockResolvedValueOnce({ revisions: [partial, revision] })
+    const session = reviewSession(request)
+    await session.refresh('one')
+    expect(await session.generateGuide()).toBe(false)
+    expect(session.guide.value).toBe('')
+    expect(session.current.value).toBe(false)
+    expect(session.revisions.value[0]).toEqual(partial)
+  })
+
+  it('aborts a pending guide when a silent provisional capture supersedes it', async () => {
+    vi.useFakeTimers()
+    const pending = Promise.withResolvers<unknown>()
+    const request = vi.fn()
+      .mockResolvedValueOnce({ ...review, files: [] })
+      .mockReturnValueOnce(pending.promise)
+      .mockResolvedValueOnce({ revisions: [{ ...revision, revision: 'newer', status: 'partial' }, revision] })
+    const session = reviewSession(request)
+    await session.refresh('one')
+    const result = session.generateGuide()
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(session.guiding.value).toBe(false)
+    expect(request.mock.calls[1]![1].aborted).toBe(true)
+    pending.resolve({ revision, guide: 'Too late' })
+    expect(await result).toBe(false)
+    expect(session.guide.value).toBe('')
+  })
+
+  it('polls only the catalogue for an open guide and stops after a failed verification', async () => {
+    vi.useFakeTimers()
+    const request = vi.fn()
+      .mockResolvedValueOnce({ ...review, files: [] })
+      .mockResolvedValueOnce({ revision, guide: 'Walkthrough' })
+      .mockResolvedValueOnce({ revisions: [revision] })
+      .mockResolvedValueOnce({
+        revisions: [
+          { ...revision, revision: 'other', projectId: 'other' },
+          { ...revision, revision: 'local', kind: 'local' },
+          revision,
+        ],
+      })
+      .mockRejectedValueOnce(new Error('Verification unavailable'))
+    const session = reviewSession(request)
+    await session.refresh('one')
+    expect(await session.generateGuide()).toBe(true)
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(session.guide.value).toBe('Walkthrough')
+    await vi.advanceTimersByTimeAsync(20000)
+    expect(session.guide.value).toBe('')
+    expect(session.error.value).toBe('Verification unavailable')
+    expect(request.mock.calls.map(([body]) => body.action)).toEqual(['open', 'guide', 'list', 'list', 'list'])
+  })
+
+  it('withdraws a visible guide when another revision appears without a chat update', async () => {
+    vi.useFakeTimers()
+    const request = vi.fn()
+      .mockResolvedValueOnce({ ...review, files: [] })
+      .mockResolvedValueOnce({ revision, guide: 'Walkthrough' })
+      .mockResolvedValueOnce({ revisions: [revision] })
+      .mockResolvedValueOnce({ revisions: [{ ...revision, revision: 'newer', status: 'partial' }, revision] })
+    const session = reviewSession(request)
+    await session.refresh('one')
+    expect(await session.generateGuide()).toBe(true)
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(session.guide.value).toBe('')
+    expect(session.current.value).toBe(false)
+    expect(session.review.value?.revision.revision).toBe('one')
   })
 
   it('chooses a changed project from the latest turn and refuses unverified comparisons', async () => {

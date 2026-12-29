@@ -1280,6 +1280,7 @@ test('reviews a Git turn on desktop and sends all saved comments together on mob
   const project = service.store.projects()[0]!
   const chat = await workspace.api('/api/chats', 'POST', { projectId: project.id })
   await sendMessageAndWaitForSuccess(workspace, chat.id, 'Update the theme. fixture:review-changes')
+  await useRelayForHttpMocks(page)
   await signIn(page, `/chats/${chat.id}`)
 
   const open = async () => {
@@ -1321,10 +1322,30 @@ test('reviews a Git turn on desktop and sends all saved comments together on mob
   await expect(review).toContainText('export const tone = \'red\'')
   await expect(review).toContainText('export const theme = \'dark\'')
   await page.screenshot({ path: test.info().outputPath('code-review-mobile.png'), animations: 'disabled' })
+  // Drop only the response, after the real queue transaction has committed.
+  // Live reconciliation may clear the drafts first. Replay the exact original
+  // request, as another connection retrying the same batch would do.
+  const endpoint = `/api/chats/${chat.id}/review`
+  const lost = page.waitForEvent('requestfailed', request => request.url().endsWith(endpoint) && request.postDataJSON().action === 'send')
+  await page.route(`**${endpoint}`, async (route) => {
+    if (route.request().postDataJSON().action !== 'send')
+      return route.continue()
+    const response = await route.fetch()
+    expect(response.ok()).toBe(true)
+    return route.abort('failed')
+  })
   await review.getByRole('button', { name: 'Send review (3)' }).click()
+  const batch = (await lost).postDataJSON()
+  const replay = await workspace.api(endpoint, 'POST', batch)
+  expect(replay.drafts).toEqual([])
+  await page.reload()
+  await open()
+  await expect(review.getByRole('button', { name: 'Drafts (0)' })).toBeVisible()
   await expect.poll(() => service.chats.detail(chat.id).messages.map(item => item.text))
     .toEqual([expect.stringContaining('fixture:review-changes'), expect.stringMatching(/Keep red for warnings/)])
-  const sent = service.chats.detail(chat.id).messages.at(-1)!.text
+  const message = service.chats.detail(chat.id).messages.at(-1)!
+  expect(message.id).toBe(batch.version)
+  const sent = message.text
   expect(sent).toContain('Check the blue contrast')
   expect(sent).toContain('Add a light option')
   expect(readFileSync(path.join(projectPath, 'palette.ts'), 'utf8')).toBe(original)
