@@ -14,10 +14,11 @@ Pushing the same commit does not change file fingerprints.
 ![File navigation and the selected patch](screenshots/code-review/code-review-desktop.png)
 
 Choose a path to load its patch in pages. Mark files read independently on
-each Cairn account. A changed patch opens unread. Select either line number
+each Cairn account. A changed patch opens unread. Wait for a stable comparison
+before commenting, as the next sample replaces the previous one. Select either line number
 to save a private comment. The drafts for a repository and comparison follow
-you across revisions. Cairn moves a comment only when its excerpt matches a
-single line on that side of the entire file and that line is visible in the patch. Review outdated comments
+you across revisions. Cairn moves a comment only when its excerpt matches exactly
+one line on that side of both complete files and the new match is visible in the patch. Review outdated comments
 and replace or remove them before sending. **Send review** queues the batch
 as one ordinary message with quoted excerpts and exact coordinates. Like any
 message it can appear on a shared conversation link. The review and unsent

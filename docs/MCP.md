@@ -445,6 +445,7 @@ to get the paths, draft version and whether this revision is current. Use
 from `nextOffset`. Line numbers within a file are one-based. Use `guide`
 with `revision` to request the current checklist.
 
+Wait until the selected revision leaves `partial` status before adding a draft.
 With a personal grant, `update_chat_review` (manage) accepts `revision` and
 action `mark` with `path` and boolean `read`, `draft` with a stable UUID `id`,
 `path`, `side` (`old` or `new`), `line` and `comment`, or `remove` with the

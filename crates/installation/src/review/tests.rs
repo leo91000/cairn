@@ -158,10 +158,11 @@ async fn only_unique_anchors_move_and_only_changed_files_reopen() {
                         "a",
                         "1",
                         json!([
-                            {"newLine": 1, "text": "move"},
+                            {"newLine": 1, "text": "move", "newUnique": true},
                             {"newLine": 2, "text": "gone"},
                             {"newLine": 3, "text": "duplicate"},
-                            {"newLine": 4, "text": "hidden duplicate"},
+                            {"newLine": 4, "text": "hidden duplicate", "newUnique": true},
+                            {"newLine": 5, "text": "repeated at source"},
                         ]),
                     ),
                     unchanged(),
@@ -170,7 +171,7 @@ async fn only_unique_anchors_move_and_only_changed_files_reopen() {
             for path in ["a", "b"] {
                 write(db, "mark", &first, json!({"path": path, "read": true}))?;
             }
-            for n in 1..=4 {
+            for n in 1..=5 {
                 write(db, "draft", &first, draft("a", "new", n))?;
             }
             let next = snapshot(
@@ -185,6 +186,7 @@ async fn only_unique_anchors_move_and_only_changed_files_reopen() {
                             {"newLine": 2, "text": "duplicate"},
                             {"newLine": 5, "text": "move", "newUnique": true},
                             {"newLine": 12, "text": "hidden duplicate"},
+                            {"newLine": 13, "text": "repeated at source", "newUnique": true},
                         ]),
                     ),
                     {
@@ -204,6 +206,8 @@ async fn only_unique_anchors_move_and_only_changed_files_reopen() {
             assert_eq!(current["drafts"][1]["excerpt"], "gone");
             assert_eq!(current["drafts"][2]["stale"], true);
             assert_eq!(current["drafts"][3]["stale"], true);
+            assert_eq!(current["drafts"][4]["stale"], true);
+            assert!(current["drafts"][0].get("unique").is_none());
             assert!(write(db, "send", &next, json!({"version": current["version"]})).is_err());
             assert!(read(db, &request("guide", &first, json!({})), None).is_err());
             let guide = read(db, &request("guide", &next, json!({})), None)?;
@@ -309,6 +313,16 @@ async fn missed_and_failed_final_captures_preserve_evidence_without_authorizing_
             assert!(entries.iter().all(|item| item.require_current().is_err()));
             for turn in ["three", "four"] {
                 save(db, "chat", turn, &project, "partial", sample())?;
+                let partial = revisions(db, "chat")?.remove(0);
+                assert!(
+                    write(
+                        db,
+                        "draft",
+                        &partial.revision.revision,
+                        draft("src/lib.rs", "new", 1)
+                    )
+                    .is_err()
+                );
                 if turn == "three" {
                     settle(db, "chat", cairn_contracts::RunStatus::Interrupted)?;
                 } else {

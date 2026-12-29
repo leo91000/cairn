@@ -59,8 +59,9 @@ impl Selection {
     }
 
     fn anchor(&self, db: &Db<'_>, files: &[ReviewFile], mut draft: Value) -> Result<Value> {
-        let fingerprint = draft["fingerprint"].take();
-        draft.as_object_mut().unwrap().remove("fingerprint");
+        let private = draft.as_object_mut().ok_or_else(invalid)?;
+        let fingerprint = private.remove("fingerprint").ok_or_else(invalid)?;
+        let unique = private.remove("unique") == Some(Value::Bool(true));
         draft["moved"] = false.into();
         draft["stale"] = true.into();
         let Some(file) = files.iter().find(|f| f.path == draft["path"]) else {
@@ -71,7 +72,7 @@ impl Selection {
             return Ok(draft);
         }
         // Truncation can hide a second match. Never guess based on proximity.
-        if file.truncated || text(&draft, "excerpt").trim().is_empty() {
+        if !unique || file.truncated || text(&draft, "excerpt").trim().is_empty() {
             return Ok(draft);
         }
         let number = coordinate(text(&draft, "side"))?;
@@ -119,6 +120,11 @@ impl Selection {
     }
 
     fn draft(&self, db: &Db<'_>, args: &Value) -> Result<Value> {
+        if self.revision.status == "partial" {
+            return Err(Error::conflict(
+                "Wait for a stable comparison before commenting.",
+            ));
+        }
         let path = text(args, "path");
         let number = coordinate(text(args, "side"))?;
         let comment = text(args, "comment").trim();
@@ -133,6 +139,7 @@ impl Selection {
         Ok(json!({
             "path": path,
             "fingerprint": self.fingerprint(db, path)?,
+            "unique": if args["side"] == "old" { target.old_unique } else { target.new_unique },
             "side": args["side"],
             "line": args["line"],
             "id": args["id"],
