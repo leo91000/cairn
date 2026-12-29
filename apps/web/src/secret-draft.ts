@@ -31,6 +31,29 @@ export function secretDraft(detected: (count: number) => void) {
     return marker
   }
 
+  // If deleting an undelivered message races a reload, its redacted block
+  // must still compare equal. Number these markers from the message ID and
+  // position only. Never fingerprint a value or revive a saved placeholder.
+  function returnedText(text: string, messageId: string) {
+    let number = 1n
+    for (const char of messageId)
+      number = BigInt.asUintN(64, number * 31n + BigInt(char.charCodeAt(0)))
+
+    const reserved = new Set(text.match(markers))
+    const existing = new Set(safe.value.match(markers))
+    let ordinal = 0
+    return redactSecrets(text, (value) => {
+      let marker: string
+      do {
+        marker = `⟦hidden 0${++ordinal}${number.toString().padStart(20, '0')}⟧`
+      } while (reserved.has(marker))
+
+      if (!existing.has(marker))
+        values.set(marker, value)
+      return marker
+    })
+  }
+
   function edit(text: string, inserted?: Map<string, string>, caret?: Caret) {
     const reserved = new Set(text.match(markers))
     let count = 0
@@ -62,10 +85,16 @@ export function secretDraft(detected: (count: number) => void) {
       detected(count)
   }
 
+  function revoke() {
+    hideNext.value = false
+    for (const entry of detections.value)
+      entry.include = false
+  }
+
   function forget() {
+    revoke()
     values.clear()
     detections.value = []
-    hideNext.value = false
   }
 
   // Drafts can share the same marker text, even within a single mounted chat view.
@@ -128,8 +157,7 @@ export function secretDraft(detected: (count: number) => void) {
     const approved = new Set(detections.value.filter(entry => entry.include).map(entry => entry.marker))
     if (!approved.size)
       return { text }
-    for (const entry of detections.value)
-      entry.include = false
+    revoke()
     if (!confirm(approved.size))
       return
 
@@ -143,12 +171,14 @@ export function secretDraft(detected: (count: number) => void) {
     draft: computed({ get: () => safe.value, set: edit }),
     detections,
     reviewItems,
+    returnedText,
     remove,
     insert,
     hideNext,
     restore,
     paste,
     forget,
+    revoke,
     prepare,
   }
 }

@@ -140,7 +140,12 @@ export function returnedMessages(chat: ChatDetail | null | undefined, account: s
  * choices of the oldest one. A plan request stays one, so a returned plan never changes files, and
  * a returned goal stays a command, which must come first.
  */
-export function restoredComposer(returned: ChatMessage[], draft: string, goal?: ChatDetail['goal']) {
+export function restoredComposer(
+  returned: ChatMessage[],
+  draft: string,
+  goal?: ChatDetail['goal'],
+  capture: (text: string, messageId: string) => string = text => text,
+) {
   const first = returned[0]
   // A restore repeated after a reload does not add a block the draft already holds whole.
   const blocks = new Set(draft.split('\n\n').map(block => block.trim()))
@@ -148,7 +153,9 @@ export function restoredComposer(returned: ChatMessage[], draft: string, goal?: 
   const alreadyRestored = (text: string) => text.includes('\n\n')
     ? boundedDraft.includes(`\n\n${text}\n\n`)
     : blocks.has(text)
-  const texts = returned.map(message => commandText(message.text, goal))
+  // Redact each message in isolation before joining blocks. An unfinished
+  // multiline key in one must never absorb the next message or the draft.
+  const texts = returned.map(message => capture(commandText(message.text, goal), message.id))
     .filter(text => text && !alreadyRestored(text))
     .sort((a, b) => Number(goalCommand(b) !== null) - Number(goalCommand(a) !== null))
 

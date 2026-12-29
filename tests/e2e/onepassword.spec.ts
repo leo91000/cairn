@@ -341,7 +341,7 @@ for (const scenario of ['success', 'duplicate', 'duplicate during read', 'replac
     await page.goto(`${origin}/login`)
     if (scenario === 'disabled at start')
       await page.locator(selector).evaluate(el => el.setAttribute('disabled', ''))
-    await page.locator(selector).evaluate((el) => {
+    await page.locator(selector).first().evaluate((el) => {
       el.addEventListener('input', () => el.setAttribute('data-input', 'received'))
     })
     const session = new BrowserSession({

@@ -661,7 +661,15 @@ function mayWorkIn(id: string, project: string) {
 let started = startingTarget()
 const agentId = ref(started.agentId)
 const projectId = ref(started.projectId)
-watch([agentId, projectId, editing], privacy.forget, { flush: 'sync' })
+watch([agentId, projectId], privacy.forget, { flush: 'sync' })
+watch(editing, (id) => {
+  // A returned edit stays in the same composer. Clear its selection, but
+  // retain its originals while their markers remain in this draft.
+  if (id)
+    privacy.forget()
+  else
+    privacy.revoke()
+}, { flush: 'sync' })
 const keepsStart = () => agentId.value === started.agentId && projectId.value === started.projectId
 
 // Only the reader's own choice changes where the message being written goes.
@@ -2248,7 +2256,7 @@ watch([() => detail.value?.messages, () => state.accountId, readOnly, inactive, 
     // The message comes back as written: its plan request and agent choices included.
     // A draft already written keeps its own agent choices; a plan request stays one either way.
     const empty = !hasDraft.value
-    const composer = restoredComposer(returned, draft.value, chat.goal)
+    const composer = restoredComposer(returned, draft.value, chat.goal, privacy.returnedText)
     draft.value = composer.text
     restoreAttachments(composer.attachments)
     if (empty) {
