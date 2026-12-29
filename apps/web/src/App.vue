@@ -53,6 +53,7 @@ import NavRail from './components/NavRail.vue'
 import SettingsNav from './components/SettingsNav.vue'
 import ShortcutSheet from './components/ShortcutSheet.vue'
 import UiButton from './components/UiButton.vue'
+import { provideDictations } from './dictation-sessions'
 import { snoozeConversation } from './dismissals'
 import { filBadge } from './fil-home'
 import {
@@ -128,6 +129,8 @@ import { fullWidthPage, workspaceSection } from './workspace-section'
 const emit = defineEmits<{ newComposer: [] }>()
 
 useAgentPortraits()
+provideDictations()
+
 const router = useRouter()
 const route = useRoute()
 const paletteOpen = ref(false)

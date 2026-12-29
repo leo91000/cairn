@@ -134,6 +134,7 @@ import VisualEditor from '../components/VisualEditor.vue'
 import { contextNeedsAttention, contextSummary } from '../context-usage'
 import { drawerSwipe } from '../conversation-drawers'
 import { useConversationSide } from '../conversation-side'
+import { useDictations } from '../dictation-sessions'
 import { takeTransferredConversationText } from '../draft-transfer'
 import { needsAnswer, recentPairs } from '../fil-home'
 import { launchMessage } from '../first-send'
@@ -1050,7 +1051,9 @@ const projects = computed(() => [{
 const draftScope = captureWorkspaceDraftScope(state.accountId, state.installationId, state.installationSlug)
 // The destination picker and the draft can have different identities. A plain
 // draft can target the same project as a separate deep-linked draft.
+const sessions = useDictations()
 const draftKey = ref('')
+const hasComposition = computed(() => hasDraft.value || sessions.has(draftKey.value))
 const dictationTarget = computed(() => targetReady.value ? draftKey.value : '')
 const vocabularyKey = computed(() => projectVocabularyKey(draftScope, (detail.value ? detail.value.projectId : projectId.value) ?? ''))
 const suggestedTerms = computed(() => [...new Set([headerProject.value, ...skillNames.value])]
@@ -1157,7 +1160,7 @@ function attachVisual(source: VisualSource, file: File, comment: string) {
 
 function dictate() {
   const field = composerForm.value?.querySelector('textarea')
-  dictation.value?.open(field?.selectionEnd ?? draft.value.length)
+  dictation.value?.open(field?.selectionEnd ?? draft.value.length, { agentId: agentId.value, projectId: projectId.value })
 }
 
 function insertTranscript(text: string, caret: number) {
@@ -1203,7 +1206,8 @@ function validateProject() {
 let keptUnchecked = false
 
 function keepDraftTarget() {
-  const saved = draftTarget(draftKey.value, draftAccess.value)
+  const pending = sessions.get(draftKey.value)
+  const saved = draftTarget(draftKey.value, draftAccess.value, draft.value.trim() ? undefined : pending?.destination)
   const asked = startingTarget({ shown: false })
   const agent = !!draftAgent.value && draftAgent.value === asked.agentId
   const fits = !!saved && (!asked.projectId || !state.agents.length || mayWorkIn(saved.agentId, asked.projectId))
@@ -1231,7 +1235,7 @@ function saveTarget() {
 // Words left by a link that asked for no project were picked up, then erased: what follows is a plain message.
 function leaveAside() {
   const { agentId, projectId } = started.draft
-  if (draft.value || chatId.value || linkedProject.value || projectId !== NO_PROJECT
+  if (draft.value || sessions.has(draftKey.value) || chatId.value || linkedProject.value || projectId !== NO_PROJECT
     || draftKey.value !== workspaceDraftKey(draftScope, undefined, agentId, projectId)) {
     return
   }
@@ -1250,7 +1254,8 @@ function loadDraft({ keepPlanning = false, previousKey, afresh = false }: { keep
 
     if (!selectedChatId.value && !linkedProject.value) {
       const { agentId } = started.draft
-      started = { ...started, draft: afresh ? { agentId, projectId: '' } : plainDraft(draftScope, agentId) }
+      const pending = sessions.has(workspaceDraftKey(draftScope, undefined, agentId, ''))
+      started = { ...started, draft: afresh || pending ? { agentId, projectId: '' } : plainDraft(draftScope, agentId) }
     }
 
     const target = asStarted ? started.draft : { agentId: agentId.value, projectId: projectId.value }
@@ -1273,7 +1278,7 @@ function loadDraft({ keepPlanning = false, previousKey, afresh = false }: { keep
       saveDraftTarget(draftKey.value, undefined)
     }
 
-    if (!selectedChatId.value && draft.value.trim())
+    if (!selectedChatId.value && (draft.value.trim() || sessions.has(draftKey.value)))
       keepDraftTarget()
   }
   finally {
@@ -1370,14 +1375,14 @@ watch([agentId, projectId], () => {
 watch([() => state.agents, () => listStatus.projects.phase], () => {
   if (chatId.value || busy.value || !state.agents.length)
     return
-  if (started.waiting && !hasDraft.value && keepsStart())
+  if (started.waiting && !hasComposition.value && keepsStart())
     applyTarget()
-  else if (keptUnchecked && keepsStart() && draft.value.trim())
+  else if (keptUnchecked && keepsStart() && (draft.value.trim() || sessions.has(draftKey.value)))
     keepDraftTarget()
 })
 // Showing another project moves a composer still empty there; words already written keep their place.
 watch(() => shownProject.value?.id, () => {
-  if (!chatId.value && !linkedProject.value && !hasDraft.value && !busy.value && !createdChat.value)
+  if (!chatId.value && !linkedProject.value && !hasComposition.value && !busy.value && !createdChat.value)
     applyTarget()
 })
 // A full list can repeat the previous conversation after a rename has
@@ -1451,13 +1456,13 @@ async function focusNewComposer(withContext = false) {
   if (withContext) {
     // Words already written only move for what the link itself asks.
     const target = startingTarget()
-    const moved = hasDraft.value
+    const moved = hasComposition.value
       ? agentId.value !== requestedAgent() || (linkedProject.value && projectId.value !== draftProject.value)
       : agentId.value !== target.agentId || projectId.value !== target.projectId
     if (moved)
       loadConversation(undefined, undefined)
   }
-  else if (!hasDraft.value && !busy.value && keepsStart()) {
+  else if (!hasComposition.value && !busy.value && keepsStart()) {
     // Emptied since the Fil shows another project: new work starts there.
     applyTarget()
   }
@@ -1538,7 +1543,7 @@ const edgeSwipe = drawerSwipe((direction) => {
   && !openedSubagent.value && !document.querySelector('dialog:modal, :popover-open'))
 
 defineExpose({
-  hasDictations: () => !!dictation.value?.hasSessions(),
+  hasDictations: () => sessions.size > 0,
   newConversation,
   focusNewComposer,
   /** Who would receive words that start a new conversation from here. */

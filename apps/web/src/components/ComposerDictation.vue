@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import type { Capture } from '../dictation'
+import type { Destination, Session } from '../dictation-sessions'
+import type { DraftTarget } from '../workspace-drafts'
 import {
   computed,
   onBeforeUnmount,
@@ -16,34 +18,10 @@ import {
   localFrench,
   moveInsertion,
 } from '../dictation'
+import { clear, useDictations } from '../dictation-sessions'
 import { recordForNode } from '../record-dictation'
-import { onDraftCleanup } from '../workspace-drafts'
 import Modal from './Modal.vue'
 import UiButton from './UiButton.vue'
-
-interface Destination { id: string, name: string }
-
-interface Session {
-  key: string
-  projectKey: string
-  chatId?: string
-  draft: string
-  at: number
-  vocabulary: string
-  phase: 'choose' | 'starting' | 'listening' | 'processing' | 'confirm' | 'review' | 'failed'
-  modal: boolean
-  error: string
-  local?: boolean
-  nodes?: Destination[]
-  node?: Destination
-  original: string
-  text: string
-  controller: AbortController
-  permission?: PermissionStatus
-  timer?: number
-  stop?: () => void
-  audio?: Float32Array
-}
 
 const props = defineProps<{
   target: string
@@ -59,7 +37,7 @@ const emit = defineEmits<{ insert: [draft: string, caret: number] }>()
 
 // Only the originating draft can show or insert its result. Switching conversations
 // stops the microphone; the review stays here until explicitly inserted or discarded.
-const sessions = shallowReactive(new Map<string, Session>())
+const sessions = useDictations()
 const current = computed(() => sessions.get(props.target))
 const remote = computed(() => !!props.chatId && state.installationRole === 'owner')
 const active = computed(() => !!current.value)
@@ -71,15 +49,6 @@ const labels = {
   confirm: 'Recording ready',
   review: 'Review French dictation',
   failed: 'Dictation failed',
-}
-
-function clear(session: Session) {
-  window.clearTimeout(session.timer)
-  session.audio?.fill(0)
-  session.audio = undefined
-  session.controller.abort()
-  session.stop = undefined
-  session.permission = undefined
 }
 
 function discard(session: Session) {
@@ -111,13 +80,13 @@ watch(current, (session, previous) => {
   pause(previous)
   if (session && props.disabled)
     discard(session)
-})
+}, { immediate: true })
 // A project selection can change without loading a different draft. Never
 // reuse the previous project's vocabulary or pending review in that case.
 watch([current, () => props.projectKey], ([session, projectKey]) => {
   if (session && session.projectKey !== projectKey)
     discard(session)
-})
+}, { immediate: true })
 watch(() => props.covered, (covered) => {
   if (covered)
     pause(current.value)
@@ -126,23 +95,12 @@ watch(() => props.disabled, (disabled) => {
   if (disabled && current.value)
     discard(current.value)
 })
-watch(() => state.installationRole, (role) => {
-  for (const session of sessions.values()) {
-    if (session.node && role !== 'owner')
-      discard(session)
-  }
-})
 watch([current, () => props.draft], ([session, draft]) => {
   if (session) {
     session.at = moveInsertion(session.draft, draft, session.at)
     session.draft = draft
   }
-})
-
-watch(() => [state.accountId, state.installationId, state.signingOut, state.authenticated], () => {
-  for (const session of sessions.values())
-    discard(session)
-}, { flush: 'sync' })
+}, { immediate: true })
 
 function visibilityChanged() {
   if (document.hidden)
@@ -150,20 +108,12 @@ function visibilityChanged() {
 }
 
 document.addEventListener('visibilitychange', visibilityChanged)
-const unsubscribe = onDraftCleanup((matches) => {
-  for (const session of sessions.values()) {
-    if (matches(session.key))
-      discard(session)
-  }
-})
 onBeforeUnmount(() => {
   document.removeEventListener('visibilitychange', visibilityChanged)
-  unsubscribe()
-  for (const session of sessions.values())
-    discard(session)
+  pause(current.value)
 })
 
-function open(at: number) {
+function open(at: number, destination: DraftTarget) {
   if (!props.target || props.disabled || props.covered)
     return
   if (current.value) {
@@ -179,6 +129,7 @@ function open(at: number) {
 
   const session = shallowReactive<Session>({
     key: props.target,
+    destination,
     projectKey: props.projectKey,
     chatId: props.chatId,
     draft: props.draft,
@@ -351,7 +302,7 @@ async function transcribe(session: Session) {
 
 function retry(session: Session) {
   discard(session)
-  open(session.at)
+  open(session.at, session.destination)
 }
 
 function insert(session: Session) {
@@ -376,7 +327,6 @@ defineExpose({
   open,
   active,
   reset,
-  hasSessions: () => sessions.size > 0,
 })
 </script>
 

@@ -7,6 +7,7 @@ import {
   expectChatReady,
   expectSingleScroll,
   initializeRepository,
+  openChatDetails,
   signIn,
   test,
   useRelayForHttpMocks,
@@ -452,6 +453,7 @@ test('French local dictation follows edits and returns only to the original draf
 })
 
 test('the phone Fil keeps hidden reviews with their original conversation', async ({ page, workspace }) => {
+  test.setTimeout(60000)
   await page.setViewportSize({ width: 390, height: 844 })
   const first = await workspace.api('/api/chats', 'POST', {})
   const second = await workspace.api('/api/chats', 'POST', {})
@@ -465,25 +467,29 @@ test('the phone Fil keeps hidden reviews with their original conversation', asyn
   const dialog = await openDictation(page)
   await dialog.getByRole('button', { name: 'Dictate on this device' }).click()
   await expect(page.getByRole('button', { name: 'Stop dictation' })).toBeVisible()
-  const back = page.getByRole('link', { name: 'Fil', exact: true })
-  const row = (id: string) => filList(page).locator(`[data-fil-key="chat:${id}"]`)
-  await back.click()
+  const back = async () => {
+    await page.getByRole('button', { name: 'Conversations', exact: true }).click()
+    await page.getByRole('link', { name: 'Back to the Fil', exact: true }).click()
+    await showWholeFil(page)
+  }
+  const row = (id: string) => filList(page).locator(`[data-fil-key="chat:${id}"]`).getByRole('button', { name: /^Open “/ })
+  await back()
   await expect(page.locator('html')).toHaveAttribute('data-mic-closed', 'true')
   await row(second.id).click()
   await message.fill('Separate message')
   await page.evaluate(() => window.dispatchEvent(new Event('deliver-transcript')))
   await expect(message).toHaveValue('Separate message')
   await expect(page.getByText('Review French dictation', { exact: true })).toBeHidden()
-  await back.click()
+  await back()
   await row(first.id).click()
   await page.getByRole('button', { name: 'Review', exact: true }).click()
   await expect(dialog.getByLabel('Reviewed transcript')).toHaveValue('carne et a c p')
   await dialog.getByLabel('Reviewed transcript').fill('Cairn')
   await dialog.getByRole('button', { name: 'Close dialog' }).click()
-  await back.click()
+  await back()
   await row(second.id).click()
   await expect(message).toHaveValue('Separate message')
-  await back.click()
+  await back()
   await row(first.id).click()
   await page.getByRole('button', { name: 'Review', exact: true }).click()
   await expect(dialog.getByLabel('Reviewed transcript')).toHaveValue('Cairn')
@@ -491,27 +497,60 @@ test('the phone Fil keeps hidden reviews with their original conversation', asyn
   await expect(message).toHaveValue('Origin Cairn')
 })
 
-test('the plain draft stays distinct from a link to the same project during dictation', async ({ page, workspace }) => {
-  const project = await workspace.service.project({ name: 'Speech project', path: workspace.projectPath })
+for (const initial of ['Test ici.', '']) {
+  test(`the ${initial ? 'written' : 'voice-only'} plain draft stays distinct from a link to the same project during dictation`, async ({ page, workspace }) => {
+    const project = await workspace.service.project({ name: 'Speech project', path: workspace.projectPath })
+    await page.setViewportSize({ width: 1440, height: 900 })
+    await mockSpeech(page)
+    await signIn(page, `/chats?project=${project.id}`)
+    await page.getByRole('navigation', { name: 'Workspace navigation' }).getByRole('link', { name: 'New conversation', exact: true }).click()
+    await expect(page).toHaveURL(/\/chats$/)
+    const message = page.getByRole('textbox', { name: 'Message', exact: true })
+    if (initial)
+      await message.fill(initial)
+    await chooseTarget(page, 'Project', 'Speech project')
+    const dialog = await openDictation(page)
+    await dialog.getByRole('button', { name: 'Dictate on this device' }).click()
+    await expect(page.getByRole('button', { name: 'Stop dictation' })).toBeVisible()
+    await page.goBack()
+    await expect(message).toHaveValue('')
+    await expect(page.locator('html')).toHaveAttribute('data-mic-closed', 'true')
+    await page.evaluate(() => window.dispatchEvent(new Event('deliver-transcript')))
+    await expect(page.getByText('Review French dictation', { exact: true })).toBeHidden()
+    await page.goForward()
+    await expect(message).toHaveValue(initial)
+    await page.getByRole('button', { name: 'Review', exact: true }).click()
+    await expect(dialog.getByLabel('Reviewed transcript')).toHaveValue('carne et a c p')
+  })
+}
+
+test('deleting another conversation leaves the original dictation review available', async ({ page, workspace }) => {
+  test.setTimeout(60000)
   await page.setViewportSize({ width: 1440, height: 900 })
+  const first = await workspace.api('/api/chats', 'POST', {})
+  const second = await workspace.api('/api/chats', 'POST', {})
+  for (const [chat, title] of [[first, 'Keep this review'], [second, 'Delete this conversation']] as const) {
+    workspace.service.store.put('chats', { id: chat.id, title })
+    workspace.service.chatRun(chat.id, title)
+  }
+
   await mockSpeech(page)
-  await signIn(page, `/chats?project=${project.id}`)
-  await page.getByRole('navigation', { name: 'Workspace navigation' }).getByRole('link', { name: 'New conversation', exact: true }).click()
-  await expect(page).toHaveURL(/\/chats$/)
-  const message = page.getByRole('textbox', { name: 'Message', exact: true })
-  await message.fill('Test ici.')
-  await chooseTarget(page, 'Project', 'Speech project')
+  await signIn(page, `/chats/${first.slug}`)
+  await showWholeFil(page)
   const dialog = await openDictation(page)
   await dialog.getByRole('button', { name: 'Dictate on this device' }).click()
-  await expect(page.getByRole('button', { name: 'Stop dictation' })).toBeVisible()
-  await page.goBack()
-  await expect(message).toHaveValue('')
-  await expect(page.locator('html')).toHaveAttribute('data-mic-closed', 'true')
+  await page.getByRole('button', { name: 'Stop dictation' }).click()
   await page.evaluate(() => window.dispatchEvent(new Event('deliver-transcript')))
-  await expect(page.getByText('Review French dictation', { exact: true })).toBeHidden()
-  await page.goForward()
-  await expect(message).toHaveValue('Test ici.')
-  await page.getByRole('button', { name: 'Review', exact: true }).click()
+  const review = page.getByRole('button', { name: 'Review', exact: true })
+  await expect(review).toBeVisible()
+  const row = (id: string) => filList(page).locator(`[data-fil-key="chat:${id}"]`)
+  await row(second.id).click()
+  await expect(page).toHaveURL(new RegExp(`/chats/${second.slug}$`))
+  await (await openChatDetails(page)).action('Delete conversation').click()
+  await page.getByRole('dialog', { name: 'Delete conversation?', exact: true }).getByRole('button', { name: 'Delete now', exact: true }).click()
+  await expect(page).toHaveURL(/\/chats$/)
+  await row(first.id).click()
+  await review.click()
   await expect(dialog.getByLabel('Reviewed transcript')).toHaveValue('carne et a c p')
 })
 
