@@ -1461,7 +1461,7 @@ fn record_delivery(
             // pointing at the same PR. Only the scheduled link owns rearm.
             let key = key(
                 &link.item.chat_id,
-                text(&request, "projectId"),
+                text(request, "projectId"),
                 &link.item.kind,
                 link.item.number,
             );
