@@ -78,7 +78,9 @@ emulator and development server throughout.
 For a login, choose **Private browser on Beacon**, check the remote address and use **Take control** before typing.
 Agent snapshots and input are denied during control. If the controller
 disconnects or its display stops updating due to a capture error, the relay
-ends the session. Returning control lets the agent act as the signed-in user.
+ends the session. If a browser or emulator command is interrupted before
+acknowledgement, the session ends to prevent a delayed action during takeover.
+Returning control lets the agent act as the signed-in user.
 New tabs and sign-in popups become the active display until they close.
 Only use trusted sites and accounts suitable for delegation. The site itself
 and the Live host can see the data. A remote browser cannot directly use a

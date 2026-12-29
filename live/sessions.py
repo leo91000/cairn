@@ -176,7 +176,14 @@ class Session:
         elif event["action"] not in {"tap", "swipe", "key", "text", "navigate"}:
             raise web.HTTPBadRequest()
         if self.kind == "browser":
-            await self.browser.dispatch(event)
+            try:
+                await self.browser.dispatch(event)
+            except asyncio.CancelledError:
+                # A detached request cannot recall a command in the Playwright
+                # driver. Prevent takeover before the control lock is released.
+                self.expiry = 0
+                self.revoke()
+                raise
             if include_elements:
                 self.frame, elements = await self.browser.capture_with_elements()
                 return self.frame, elements

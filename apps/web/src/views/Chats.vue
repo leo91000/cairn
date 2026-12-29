@@ -1059,7 +1059,13 @@ const visual = shallowRef<VisualSource>()
 const comparing = ref(false)
 const canEditImage = computed(() => !busy.value && !inactive.value && targetReady.value && !readOnly.value && !noAgent.value && !state.signingOut)
 const canCapture = computed(() => canEditImage.value && state.installationRole === 'owner' && attachments.value.length < MAX_ATTACHMENTS)
+// Only reuse names issued by this composer. Imported filenames may contain
+// private information and must not survive the first flattened export.
+const flattened = new WeakSet<File>()
 const visualName = computed(() => {
+  if (visual.value && flattened.has(visual.value.file))
+    return visual.value.file.name
+
   const prefix = visual.value?.id ? 'annotated' : 'live'
   let number = 1
   const names = new Set(attachments.value.map(item => item.name))
@@ -1101,6 +1107,7 @@ function attachVisual(source: VisualSource, file: File, comment: string) {
   const problem = saveImage(source, file)
   if (problem)
     return problem
+  flattened.add(file)
   if (line)
     appendComment(line)
   visual.value = undefined

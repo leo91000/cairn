@@ -614,6 +614,31 @@ async function syntheticImage(page: Page, type: string) {
   }, type)
 }
 
+test('re-editing keeps the safe image name already used in a comment', async ({ page, workspace }) => {
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  await signIn(page, `/chats/${chat.id}`)
+  const buffer = Buffer.from(await syntheticImage(page, 'image/png'), 'base64')
+  await page.getByLabel('Attach files', { exact: true }).setInputFiles(['private.png', 'another.png'].map(name => ({
+    name,
+    mimeType: 'image/png',
+    buffer,
+  })))
+  const edit = async (name: string, comment = '') => {
+    await page.getByRole('button', { name: `Annotate ${name}` }).click()
+    const editor = page.getByRole('dialog', { name: 'Annotate image' })
+    if (comment)
+      await editor.getByLabel('Draft comment').fill(comment)
+    await editor.getByRole('button', { name: 'Replace in draft' }).click()
+    await expect(editor).toBeHidden()
+  }
+
+  await edit('private.png', 'First')
+  await edit('annotated-1.png')
+  await expect(page.getByRole('button', { name: 'Preview annotated-1.png' })).toBeVisible()
+  await edit('another.png', 'Second')
+  await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toHaveValue('annotated-1.png — First\n\nannotated-2.png — Second')
+})
+
 test('redacted images upload only flattened pixels and retry with the same attachment', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   const chat = await workspace.api('/api/chats', 'POST', {})

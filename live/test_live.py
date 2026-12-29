@@ -210,6 +210,29 @@ class Live(unittest.IsolatedAsyncioTestCase):
             )
         await self.call("stop")
 
+    async def test_cancelled_browser_input_cannot_outlive_a_control_handoff(self):
+        await self.start("browser")
+        started = asyncio.Event()
+        driver = asyncio.get_running_loop().create_future()
+
+        async def dispatch(event):
+            started.set()
+            await asyncio.shield(driver)
+
+        with patch.object(self.session.browser, "dispatch", side_effect=dispatch):
+            async with asyncio.timeout(5):
+                command = asyncio.create_task(self.session.agent_frame({"action": "key", "key": "Enter"}))
+                await started.wait()
+                human = asyncio.create_task(self.session.take("human"))
+                command.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await command
+                with self.assertRaises(web.HTTPConflict):
+                    await human
+                self.assertFalse(driver.done())
+                driver.set_result(None)
+                self.assertFalse(self.session.active())
+
     async def test_cancelled_worker_input_cannot_outlive_a_control_handoff(self):
         for kind in ("android", "nodeBrowser"):
             worker = await self.start(kind)
