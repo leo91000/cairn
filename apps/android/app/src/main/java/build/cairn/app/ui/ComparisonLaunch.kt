@@ -235,7 +235,18 @@ internal fun CompareModels(
                                         draftProgress(draftKey, open()) {
                                             it.copy(comparison = request)
                                         }
-                                        target.startModelComparison(request)
+                                        try {
+                                            target.startModelComparison(request)
+                                        } catch (e: ApiException) {
+                                            if (e.status == 410) {
+                                                composer.comparison = null
+                                                preview = null
+                                                draftProgress(draftKey, open()) {
+                                                    it.copy(comparison = null)
+                                                }
+                                            }
+                                            throw e
+                                        }
                                     }
                                 Analytics.comparisonStarted(
                                     launch.maxConcurrentTasks,

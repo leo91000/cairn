@@ -478,7 +478,16 @@ fn replay(db: &Db<'_>, input: &StartModelComparisonInput) -> Result<Option<Strin
     let parent = value
         .as_str()
         .ok_or_else(|| Error::conflict("Invalid comparison receipt."))?;
-    let (_, record) = load(db, parent)?;
+    let (_, record) = load(db, parent).map_err(|error| {
+        if error.status == 404 {
+            Error::new(
+                410,
+                "This comparison was deleted. Review the revision to start a new comparison.",
+            )
+        } else {
+            error
+        }
+    })?;
     if record.input != *input {
         return Err(Error::conflict(
             "This comparison request ID has already been used.",

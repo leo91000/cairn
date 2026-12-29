@@ -654,7 +654,11 @@ async fn deleting_an_idle_comparison_requires_confirmation_for_an_open_question(
 #[tokio::test]
 async fn deleting_parent_releases_trials_without_replaying_generated_input() {
     let f = Fixture::new("local").await;
-    let started = launch(&f).await;
+    let mut args = request(&f).await;
+    let started = call(&f.s, "start_model_comparison", args.clone())
+        .await
+        .unwrap();
+    let original = started["chatId"].clone();
     let children = candidates(&started);
     f.s.store
         .transaction(move |db| {
@@ -668,6 +672,13 @@ async fn deleting_parent_releases_trials_without_replaying_generated_input() {
         })
         .await
         .unwrap();
+    let gone = call(&f.s, "start_model_comparison", args.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(gone.status, 410);
+    args["requestId"] = id().into();
+    let replacement = call(&f.s, "start_model_comparison", args).await.unwrap();
+    assert_ne!(replacement["chatId"], original);
 }
 
 #[tokio::test]

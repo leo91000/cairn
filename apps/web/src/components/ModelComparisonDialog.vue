@@ -111,7 +111,13 @@ async function submit() {
     request.confirmed()
   }
   catch (e) {
-    if (e instanceof ApiError && e.status === 409) {
+    if (e instanceof ApiError && e.status === 410) {
+      // The server retains the deleted parent's receipt. Require a fresh preview.
+      attempt?.confirmed()
+      attempt = undefined
+      base.value = undefined
+    }
+    else if (e instanceof ApiError && e.status === 409) {
       // Another revision must use its own receipt, even after reloading the tab.
       attempt = undefined
       base.value = undefined

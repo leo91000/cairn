@@ -273,7 +273,9 @@ and quota can change after the preview.
    a fresh UUID `requestId`, `task` (up to 40,000 characters), `tests` (one
    to eight ordered local commands of up to 500 characters each), and
    `maxConcurrentTasks` (1 or 2). Repeat the identical request after a lost
-   response. A changed branch tip before capture requires another preview.
+   response. If the original comparison was deleted, the receipt is retired
+   (HTTP 410). Preview again and use a new UUID only for an intentional
+   new launch. A changed branch tip before capture requires another preview.
 3. Save the returned parent `chatId`. Call `get_model_comparison({chatId})`
    to follow the two children. Open either child using its own `chatId` to
    inspect activity or answer questions. Missing, invalid and blocked reports

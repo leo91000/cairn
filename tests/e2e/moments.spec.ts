@@ -383,6 +383,8 @@ test.describe('Model comparison', () => {
 
         if (starts.length === 2)
           return route.abort()
+        if (starts.length === 3)
+          return route.fulfill({ status: 410, json: { error: 'Comparison deleted' } })
         return route.fulfill({ json: results })
       }
 
@@ -487,12 +489,17 @@ test.describe('Model comparison', () => {
     await start.click()
     await expect(dialog.getByRole('alert')).toBeVisible()
     await start.click()
+    await expect(dialog.getByRole('alert')).toContainText('Comparison deleted')
+    expect(starts).toHaveLength(3)
+    await dialog.getByRole('button', { name: 'Check revision' }).click()
+    await start.click()
     const view = page.getByRole('region', { name: 'Model comparison' })
     await expect(view).toContainText('Execution failed')
     await expect(view).toContainText('Queue paused')
     await expect(view).toContainText('Fallback to Standard')
     await expect(view).toContainText('Additional input or model change')
-    expect(starts).toHaveLength(3)
+    expect(starts).toHaveLength(4)
+    expect(starts[3]).not.toBe(starts[2])
     expect(starts[0]).toBeTruthy()
     expect(starts[1]).not.toBe(starts[0])
     expect(starts[2]).toBe(starts[1])

@@ -40,9 +40,16 @@ internal class ComparisonReceipts(private val context: Context) {
                 .joinToString("") { "%02x".format(it) }
         val name = "${scope(workspace)}launch:$digest"
         val requestId = reserve(name, input.requestId)
-        val result = send(input.copy(requestId = requestId))
-
         val key = stringPreferencesKey(name)
+        val result =
+            try {
+                send(input.copy(requestId = requestId))
+            } catch (e: ApiException) {
+                if (e.status == 410) {
+                    context.dataStore.edit { if (it[key] == requestId) it.remove(key) }
+                }
+                throw e
+            }
         context.dataStore.edit { if (it[key] == requestId) it.remove(key) }
         return result
     }
