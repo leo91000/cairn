@@ -628,13 +628,27 @@ async function syntheticImage(page: Page, type: string) {
 
 test('re-editing keeps the safe image name already used in a comment', async ({ page, workspace }) => {
   const chat = await workspace.api('/api/chats', 'POST', {})
-  await signIn(page, `/chats/${chat.id}`)
-  const buffer = Buffer.from(await syntheticImage(page, 'image/png'), 'base64')
-  await page.getByLabel('Attach files', { exact: true }).setInputFiles(['private.png', 'another.png'].map(name => ({
-    name,
-    mimeType: 'image/png',
-    buffer,
-  })))
+  await useRelayForHttpMocks(page)
+  const { promise: gate, resolve: release } = Promise.withResolvers<void>()
+  await page.route(`**/api/chats/${chat.slug}**`, async (route) => {
+    await gate
+    await route.continue()
+  })
+  try {
+    await signIn(page, `/chats/${chat.slug}`)
+    const buffer = Buffer.from(await syntheticImage(page, 'image/png'), 'base64')
+    await page.getByLabel('Attach files', { exact: true }).setInputFiles(['private.png', 'another.png'].map(name => ({
+      name,
+      mimeType: 'image/png',
+      buffer,
+    })))
+    await expect(page.getByRole('button', { name: 'Preview private.png' })).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Annotate private.png' })).toHaveCount(0)
+  }
+  finally {
+    release()
+  }
+
   const edit = async (name: string, comment = '') => {
     await page.getByRole('button', { name: `Annotate ${name}` }).click()
     const editor = page.getByRole('dialog', { name: 'Annotate image' })
@@ -789,6 +803,7 @@ test('Live captures respect control, select a historical element and compare dra
   await useRelayForHttpMocks(page)
   const chat = await workspace.api('/api/chats', 'POST', {})
   await signIn(page, `/chats/${chat.id}`)
+  await expectChatReady(page)
   const jpeg = await syntheticImage(page, 'image/jpeg')
   const id = '1'.repeat(32)
   let controlled = true

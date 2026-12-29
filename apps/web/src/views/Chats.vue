@@ -3151,7 +3151,7 @@ function key(event: KeyboardEvent) {
                   :attachments="attachments"
                   :previews="previews"
                   :states="attachmentStates"
-                  :editable-images="editableImages"
+                  :editable-images="canEditImage ? editableImages : []"
                   :disabled="busy"
                   class="mb-1.5"
                   @annotate="annotate"
