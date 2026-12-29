@@ -300,15 +300,24 @@ local function observe(input: any, name: string, instance: string?, readChecks: 
         end
         -- A snapshot seeds future comments. Surface existing blockers once
         -- when activating a watch, then accept the returned baseline on rearm.
-        if watch and not previous.watching then
+        if watch then
             previous = table.clone(previous)
-            previous.mergeable = nil
-            previous.failures = nil
-            if previous.review == "changes_requested" or previous.review == "review_required" then
+            local watched = if type(previous.watching) == "table" then previous.watching else {}
+            local function starting(event: string): boolean
+                return table.find(input.events, event) ~= nil and not table.find(watched, event)
+            end
+            if starting("conflicts") then
+                previous.mergeable = nil
+            end
+            if starting("failures") or starting("approval_required") then
+                previous.failures = nil
+            end
+            if (previous.review == "changes_requested" and starting("reviews"))
+                or (previous.review == "review_required" and starting("approval_required")) then
                 previous.review = nil
             end
+            result.baseline.watching = input.events
         end
-        result.baseline.watching = watch
         pullState(result, item, checks, previous, changes)
         if watch and status ~= "open" then
             result.state = "closed"

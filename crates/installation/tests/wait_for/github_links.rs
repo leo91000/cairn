@@ -284,43 +284,50 @@ async fn both_mcp_tools_share_links_and_only_a_delegating_person_can_set_alerts(
 
 #[tokio::test]
 async fn revoking_a_member_drops_their_subscription_before_the_next_read() {
-    let f = Fixture::new().await;
-    common::relay_fixture::claimed(&f.s).await.unwrap();
-    common::relay_fixture::allow_member(&f.s, "member", MAIN_AGENT_ID).await;
-    conflict(&f).await;
-    let app = cairn_installation::http::router(f.s.clone()).await.unwrap();
-    let mut remind = item(&f, "remind");
-    remind["events"] = json!(["conflicts"]);
-    let request = common::request("POST", &format!("/api/chats/{}/github-links", f.chat))
+    for action in ["link", "refresh", "remind"] {
+        let f = Fixture::new().await;
+        common::relay_fixture::claimed(&f.s).await.unwrap();
+        common::relay_fixture::allow_member(&f.s, "member", MAIN_AGENT_ID).await;
+        let app = cairn_installation::http::router(f.s.clone()).await.unwrap();
+        let mut remind = item(&f, action);
+        if action != "link" {
+            conflict(&f).await;
+        }
+        if action == "remind" {
+            remind["events"] = json!(["conflicts"]);
+        }
+        let request = common::request("POST", &format!("/api/chats/{}/github-links", f.chat))
+            .extension(InstallationIdentity::trusted(
+                InstallationRole::Member,
+                "member",
+            ))
+            .header("content-type", "application/json")
+            .body(Body::from(remind.to_string()))
+            .unwrap();
+        let response = common::send(&app, request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let request = common::request(
+            "DELETE",
+            &format!("/api/agents/{MAIN_AGENT_ID}/accounts/member"),
+        )
         .extension(InstallationIdentity::trusted(
-            InstallationRole::Member,
-            "member",
+            InstallationRole::Owner,
+            "fixture-owner",
         ))
         .header("content-type", "application/json")
-        .body(Body::from(remind.to_string()))
+        .body(Body::from("null"))
         .unwrap();
-    let response = common::send(&app, request).await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let request = common::request(
-        "DELETE",
-        &format!("/api/agents/{MAIN_AGENT_ID}/accounts/member"),
-    )
-    .extension(InstallationIdentity::trusted(
-        InstallationRole::Owner,
-        "fixture-owner",
-    ))
-    .header("content-type", "application/json")
-    .body(Body::from("null"))
-    .unwrap();
-    let response = common::send(&app, request).await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let count = f.calls().len();
-    poll_once(&f.s).await.unwrap();
-    assert_eq!(f.calls().len(), count);
-    assert_eq!(
-        list(&f.s, "member", "alertsOnly=true").await["links"],
-        json!([])
-    );
+        let response = common::send(&app, request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let count = f.calls().len();
+        poll_once(&f.s).await.unwrap();
+        assert_eq!(f.calls().len(), count);
+        common::relay_fixture::allow_member(&f.s, "member", MAIN_AGENT_ID).await;
+        assert_eq!(
+            list(&f.s, "member", "alertsOnly=true").await["links"],
+            json!([])
+        );
+    }
 }
 
 #[tokio::test]
@@ -443,14 +450,15 @@ async fn a_failed_rerun_withdraws_an_unread_success() {
     change(&f, "alice", remind).await;
     for (outcome, count) in [("SUCCESS", 1), ("FAILURE", 0)] {
         let mut node = pr_checks::follow_pr();
-        node["commits"] = pr_checks::pr(
-            &[pr_checks::check("CI", "COMPLETED", Some(outcome), true)],
-            &["CI"],
-        )["commits"]
-            .clone();
+        let mut check = pr_checks::check("CI", "COMPLETED", Some(outcome), true);
+        check["id"] = format!("run-{outcome}").into();
+        node["commits"] = pr_checks::pr(&[check], &["CI"])["commits"].clone();
         f.github.state(&json!({"pr":node}));
         change(&f, "alice", item(&f, "refresh")).await;
         poll_once(&f.s).await.unwrap();
+        let current = list(&f.s, "alice", &format!("chatId={}", f.chat)).await;
+        assert_eq!(current["links"][0]["unavailable"], false);
+        assert_eq!(current["links"][0]["checks"], outcome.to_ascii_lowercase());
         assert_eq!(
             list(&f.s, "alice", "alertsOnly=true").await["links"]
                 .as_array()
@@ -459,4 +467,92 @@ async fn a_failed_rerun_withdraws_an_unread_success() {
             count
         );
     }
+}
+
+#[tokio::test]
+async fn a_workspace_cursor_cannot_suppress_another_readers_comments() {
+    let f = Fixture::new().await;
+    conflict(&f).await;
+    let input = json!({
+        "type":"github_follow",
+        "projectId":f.project,
+        "kind":"pull",
+        "number":7,
+        "baseline":{"comments":{"at":"2099-01-01T00:00:00Z", "ids":[]}},
+    });
+    let _ = f.schedule(input).await;
+    let mut remind = item(&f, "remind");
+    remind["events"] = json!(["comments"]);
+    change(&f, "alice", remind).await;
+    let mut node = pr_checks::follow_pr();
+    node["comments"]["nodes"] = json!([{
+        "id":"a", "createdAt":"2026-02-01T00:00:00Z",
+        "author":{"__typename":"User"},
+    }]);
+    f.github.state(&json!({"pr":node}));
+    poll_once(&f.s).await.unwrap();
+    let inbox = list(&f.s, "alice", "alertsOnly=true").await;
+    assert_eq!(inbox["links"][0]["alerts"], json!(["comments"]));
+}
+
+#[tokio::test]
+async fn linked_wait_does_not_repeat_a_conflict_after_an_independent_refresh() {
+    let f = Fixture::new().await;
+    f.finish().await;
+    conflict(&f).await;
+    change(&f, "alice", wait(&f).await).await;
+    conditions::poll_once(&f.s).await.unwrap();
+    let chat = f.s.chat_detail(&f.chat).await.unwrap();
+    assert_eq!(
+        chat["wakeup"]["observation"]["pluginResult"]["triggered"],
+        json!(["conflicts"])
+    );
+    assert!(f.tick().await["wakeup"].is_null());
+    f.finish().await;
+    change(&f, "alice", item(&f, "refresh")).await;
+    poll_once(&f.s).await.unwrap();
+    change(&f, "alice", wait(&f).await).await;
+    conditions::poll_once(&f.s).await.unwrap();
+    let chat = f.s.chat_detail(&f.chat).await.unwrap();
+    assert!(
+        chat["wakeup"]["observation"].is_null(),
+        "{}",
+        chat["wakeup"]
+    );
+    assert!(chat["wakeup"]["display"].is_object());
+}
+
+#[tokio::test]
+async fn a_new_selection_detects_a_conflict_after_a_comments_only_watch() {
+    let f = Fixture::new().await;
+    let mut pr = pr_checks::follow_pr();
+    pr["mergeable"] = "CONFLICTING".into();
+    f.github.state(&json!({"pr":pr}));
+    let mut input = json!({
+        "projectId": f.project,
+        "type": "github_follow",
+        "kind": "pull",
+        "number": 7,
+    });
+    let snapshot = f.schedule(input.clone()).await;
+    input["headSha"] = SHA.into();
+    input["baseline"] = snapshot["observation"]["pluginResult"]["baseline"].clone();
+    input["events"] = json!(["comments"]);
+    pr["comments"]["nodes"] = json!([{
+        "id": "hello", "createdAt":"2026-02-01T00:00:00Z",
+        "author":{"__typename":"User"},
+    }]);
+    f.github.state(&json!({"pr":pr}));
+    let result = f.schedule(input.clone()).await;
+    assert_eq!(
+        result["observation"]["pluginResult"]["triggered"],
+        json!(["comments"])
+    );
+    input["events"] = json!(["comments", "conflicts"]);
+    input["baseline"] = result["observation"]["pluginResult"]["baseline"].clone();
+    let result = f.schedule(input).await;
+    assert_eq!(
+        result["observation"]["pluginResult"]["triggered"],
+        json!(["conflicts"])
+    );
 }

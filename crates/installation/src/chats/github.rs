@@ -37,6 +37,10 @@ struct Link {
     next: Option<i64>,
     wakeup: Option<String>,
     waiting_member: Option<String>,
+    pending_member: Option<String>,
+    // Independent of the latest summary and any person's reminder cursor.
+    reported: BTreeMap<String, Value>,
+    personal_baseline: Option<Value>,
 }
 
 fn key(chat: &str, project: &str, kind: &str, number: i32) -> String {
@@ -209,6 +213,7 @@ fn create(
     kind: &str,
     number: i32,
     inferred: bool,
+    member: Option<&str>,
 ) -> Result<()> {
     let chat = text(run, "chatId");
     let key = key(chat, project, kind, number);
@@ -248,6 +253,9 @@ fn create(
         next: None,
         wakeup: None,
         waiting_member: None,
+        pending_member: member.map(str::to_owned),
+        reported: BTreeMap::new(),
+        personal_baseline: None,
     }
     .save(db, &key, Some(now()))
 }
@@ -280,7 +288,7 @@ pub(crate) fn infer(db: &Db<'_>, run: &Value, member: &WaitCondition) -> Result<
         .and_then(|n| i32::try_from(n).ok())
         && matches!(kind, "pull" | "issue")
         && number > 0
-        && let Err(error) = create(db, run, project, kind, number, true)
+        && let Err(error) = create(db, run, project, kind, number, true, None)
         && error.status >= 500
     {
         return Err(error);
@@ -306,7 +314,8 @@ pub(crate) fn revoke_member(db: &Db<'_>, account: &str) -> Result<()> {
     for (key, mut link) in db.keys_as::<Link>(LINKS)? {
         let reminder = link.reminders.get(account).is_some_and(|r| r.member);
         let waiting = link.waiting_member.as_deref() == Some(account);
-        if (!reminder && !waiting)
+        let pending = link.pending_member.as_deref() == Some(account);
+        if (!reminder && !waiting && !pending)
             || crate::agent_access::authorize_member_chat_in(db, account, &link.item.chat_id)
                 .is_ok()
         {
@@ -314,6 +323,10 @@ pub(crate) fn revoke_member(db: &Db<'_>, account: &str) -> Result<()> {
         }
         if reminder {
             link.reminders.remove(account);
+        }
+        if pending {
+            link.pending_member = None;
+            link.item.unavailable = true;
         }
         if waiting {
             if let Some(mut chat) = db.conversation(&link.item.chat_id)?
@@ -415,6 +428,8 @@ fn schedule(
         ));
     }
     let mut request = link.request();
+    // Suppress only the blockers already delivered for this exact state.
+    request["baseline"]["watching"] = json!(link.reported.keys().collect::<Vec<_>>());
     request["events"] = json!(events);
     if let Some(sha) = &item.head_sha {
         request["headSha"] = sha.clone().into();
@@ -538,6 +553,7 @@ pub(crate) fn observe_wait(
         return Ok(());
     }
     let watching = link.reminders.values().any(|r| !r.events.is_empty());
+    let caller_cursor = !wakeup.starts_with(WAKE) && request.get("baseline").is_some();
     if let Some((mut snapshot, source)) = snapshot
         && snapshot
             .repository
@@ -546,19 +562,33 @@ pub(crate) fn observe_wait(
         // Never feed an agent-provided baseline or its diffs to another reader.
         snapshot.triggered.clear();
         snapshot.baseline["watching"] = false.into();
-        let personal = watching.then(|| link.baseline.clone());
+        if caller_cursor {
+            // The plugin can preserve caller-supplied values across unknown
+            // readings. Update the display, then refresh with our own cursor.
+            snapshot.baseline = link.baseline.clone();
+        }
+        if watching && link.personal_baseline.is_none() {
+            link.personal_baseline = Some(link.baseline.clone());
+        }
         let new_head = link.item.head_sha != snapshot.head_sha;
         let subscribed = std::mem::take(&mut link.reminders);
         publish(&mut link, snapshot, source.clone());
         link.reminders = subscribed;
-        if let Some(baseline) = personal {
-            link.baseline = baseline;
+        if link.wakeup.as_deref() == Some(wakeup)
+            && let Some(result) = observed.and_then(|o| o.result.as_ref())
+            && let Some(triggered) = result["triggered"].as_array()
+        {
+            for event in triggered.iter().filter_map(Value::as_str) {
+                if let Some(marker) = blocker_marker(&link.baseline, event) {
+                    link.reported.insert(event.to_owned(), marker);
+                }
+            }
         }
         prune_alerts(&mut link, new_head);
     } else {
         link.item.unavailable = true;
     }
-    let next = (watching || link.item.unavailable).then(now);
+    let next = (watching || link.item.unavailable || caller_cursor).then(now);
     link.save(db, &key, next)
 }
 
@@ -663,6 +693,7 @@ pub(crate) fn update(
                 &input.kind,
                 input.number,
                 false,
+                member,
             )?;
         }
         action => {
@@ -677,11 +708,19 @@ pub(crate) fn update(
                 }
             } else if action == "remind" && input.events.as_ref().is_some_and(Vec::is_empty) {
                 link.reminders.remove(account()?);
+                if !link.reminders.values().any(|r| !r.events.is_empty()) {
+                    next = None;
+                    link.pending_member = None;
+                    link.personal_baseline = None;
+                }
             } else {
                 let run = required(db.run(&chat_id)?, "Start the conversation first.")?;
                 link.authorize(db, &run)?;
                 match action {
-                    "refresh" => next = Some(now()),
+                    "refresh" => {
+                        link.pending_member = member.map(str::to_owned);
+                        next = Some(now());
+                    }
                     "wait" => {
                         schedule(db, &mut link, input, &run, origin)?;
                         link.waiting_member = member.map(str::to_owned);
@@ -740,6 +779,14 @@ impl Probe {
             return Err(Error::conflict("GitHub link changed."));
         }
         require_live(&conversation(db, &link.item.chat_id)?)?;
+        if let Some(account) = &link.pending_member {
+            crate::agent_access::authorize_member_chat_in(db, account, &link.item.chat_id)?;
+        }
+        for (account, person) in &link.reminders {
+            if person.member && !person.events.is_empty() {
+                crate::agent_access::authorize_member_chat_in(db, account, &link.item.chat_id)?;
+            }
+        }
         link.authorize(db, run)
     }
 }
@@ -760,6 +807,17 @@ struct Snapshot {
     triggered: Vec<String>,
 }
 
+fn blocker_marker(baseline: &Value, event: &str) -> Option<Value> {
+    let value = match event {
+        "conflicts" => &baseline["mergeable"],
+        "reviews" => &baseline["opinions"],
+        "failures" => &baseline["failures"],
+        "approval_required" => return Some(json!([baseline["review"], baseline["failures"]])),
+        _ => return None,
+    };
+    Some(value.clone())
+}
+
 fn publish(link: &mut Link, snapshot: Snapshot, source: ObservationSource) {
     let item = &mut link.item;
     let new_head = item.head_sha != snapshot.head_sha;
@@ -772,6 +830,9 @@ fn publish(link: &mut Link, snapshot: Snapshot, source: ObservationSource) {
     item.observed_at = Some(now());
     item.unavailable = false;
     link.baseline = snapshot.baseline;
+    link.reported.retain(|event, marker| {
+        !new_head && blocker_marker(&link.baseline, event).as_ref() == Some(marker)
+    });
     link.source = Some(source);
     prune_alerts(link, new_head);
     let item = &link.item;
@@ -825,6 +886,8 @@ async fn refresh(s: &Service, probe: Probe, request: Value, run: Value) -> Resul
                 .then_some((snapshot, source))
             });
             if let Some((snapshot, source)) = observed {
+                link.pending_member = None;
+                link.personal_baseline = None;
                 publish(&mut link, snapshot, source);
             } else {
                 link.item.unavailable = true;
@@ -861,7 +924,10 @@ pub async fn poll_once(s: &Service) -> Result<()> {
                     continue;
                 };
                 let run = db.run(&link.item.chat_id)?.unwrap_or(Value::Null);
-                let request = link.request();
+                let mut request = link.request();
+                if let Some(personal) = link.personal_baseline {
+                    request["baseline"] = personal;
+                }
                 probes.push((
                     Probe {
                         key,
