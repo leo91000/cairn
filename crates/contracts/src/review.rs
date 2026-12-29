@@ -90,6 +90,14 @@ pub struct ReviewRevision {
 pub struct ReviewFile {
     pub path: String,
     pub old_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub old_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub new_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub old_no_newline: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub new_no_newline: bool,
     pub kind: String,
     pub binary: bool,
     pub truncated: bool,

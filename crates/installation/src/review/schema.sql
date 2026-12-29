@@ -24,8 +24,10 @@ CREATE TABLE review_marks (
     project TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
     account TEXT NOT NULL,
     fingerprint TEXT NOT NULL,
+    patch TEXT NOT NULL,
     PRIMARY KEY (chat, project, account, fingerprint)
 ) WITHOUT ROWID;
+CREATE INDEX review_by_patch ON review_marks(chat, project, account, patch);
 
 CREATE TABLE review_batches (
     chat TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,

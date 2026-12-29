@@ -440,8 +440,11 @@ of installation-management access. Native question tools are not used.
 [Code review](chats.md#review-code-changes) uses the same operations on the
 public MCP and `cairn_installation`. All take `chatId`. Use `read_chat_review`
 (read) with action `list` to discover revisions, then `open` with `revision`
-to get the paths, draft version and whether this revision is current. Use
-`file` with `revision`, `path` and optional zero-based `offset`, continuing
+to get the paths, draft version and whether this revision is current.
+File metadata includes Git modes (`oldMode`, `newMode`) when available.
+`oldNoNewline` or `newNoNewline` flags a missing final newline in a nonempty
+text blob. Missing flags on an incomplete preview do not prove a newline.
+Use `file` with `revision`, `path` and optional zero-based `offset`, continuing
 from `nextOffset`. Line numbers within a file are one-based. Use `guide`
 with `revision` to request the current checklist.
 

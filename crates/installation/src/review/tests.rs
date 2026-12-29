@@ -186,6 +186,46 @@ async fn read_marks_follow_complete_patches_but_drafts_verify_whole_files() {
 }
 
 #[tokio::test]
+async fn read_marks_survive_preview_limits_but_follow_mode_and_final_newline_changes() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(root.path()).unwrap();
+    store
+        .transaction(|db| {
+            let project = fixture(db)?;
+            let file = |identity: &str| {
+                let mut item = change("a", identity, json!([{"newLine": 1, "text": "line"}]));
+                item.file.new_mode = Some("100644".into());
+                item
+            };
+            let mut limited = file("1");
+            limited.file.truncated = true;
+            limited.lines.clear();
+            let first = snapshot(db, &project, vec![limited])?;
+            write(db, "mark", &first, json!({"path": "a", "read": true}))?;
+            let complete = snapshot(db, &project, vec![file("1")])?;
+            let open = |revision: &str| read(db, &request("open", revision, json!({})), Some("a"));
+            assert_eq!(open(&complete)?["files"][0]["read"], true);
+            write(db, "mark", &complete, json!({"path": "a", "read": false}))?;
+            assert_eq!(open(&first)?["files"][0]["read"], false);
+            write(db, "mark", &complete, json!({"path": "a", "read": true}))?;
+            db.0.execute("DELETE FROM review_revisions WHERE revision=?", [&complete])?;
+            prune(db, "chat")?;
+            assert_eq!(open(&first)?["files"][0]["read"], true);
+            let mut executable = file("2");
+            executable.file.new_mode = Some("100755".into());
+            let next = snapshot(db, &project, vec![executable])?;
+            assert_eq!(open(&next)?["files"][0]["read"], false);
+            let mut unterminated = file("3");
+            unterminated.file.new_no_newline = true;
+            let next = snapshot(db, &project, vec![unterminated])?;
+            assert_eq!(open(&next)?["files"][0]["read"], false);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn different_masked_lines_cannot_inherit_a_comment() {
     let root = tempfile::tempdir().unwrap();
     let store = Store::open(root.path()).unwrap();

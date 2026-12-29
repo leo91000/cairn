@@ -13,7 +13,8 @@ Pushing the same commit does not change file fingerprints.
 
 ![File navigation and the selected patch](screenshots/code-review/code-review-desktop.png)
 
-Choose a path to load its patch in pages. Mark files read independently on
+Choose a path to load its patch in pages. Check mode changes and missing
+final newlines on either side. Mark files read independently on
 each Cairn account. A changed patch opens unread. Wait for a stable comparison
 before commenting, as the next sample replaces the previous one. Select either line number
 to save a private comment. The drafts for a repository and comparison follow

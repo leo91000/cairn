@@ -1520,6 +1520,8 @@ async fn captured_review(s: &Service, chat: &str) -> String {
             let file = json!({
                 "path": "main.rs",
                 "kind": "added",
+                "newMode": "100755",
+                "newNoNewline": true,
                 "binary": false,
                 "truncated": false,
                 "added": 1,
@@ -1556,6 +1558,10 @@ async fn review_tools_share_patches_but_only_the_reader_can_submit_their_batch_o
         )
         .await;
         assert_eq!(result(&listed)["revisions"][0]["revision"], revision);
+
+        let opened = read("read_chat_review", request("open")).await;
+        assert_eq!(result(&opened)["files"][0]["newMode"], "100755");
+        assert_eq!(result(&opened)["files"][0]["newNoNewline"], true);
 
         let mut file = request("file");
         file["path"] = "main.rs".into();

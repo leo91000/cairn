@@ -212,22 +212,24 @@ impl Selection {
     ) -> Result<()> {
         let project = &self.revision.project_id;
         if args["action"] == "mark" {
-            let fingerprint: String =
+            // The same blobs can appear with and without a preview as the
+            // other files in a capture consume more of the output budget.
+            let (fingerprint, patch): (String, String) =
                 db.0.query_row(
-                    "SELECT patch FROM review_files WHERE revision=? AND path=?",
+                    "SELECT fingerprint,patch FROM review_files WHERE revision=? AND path=?",
                     params![self.revision.revision, text(args, "path")],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?
                 .ok_or_else(|| Error::not_found("File not found in this revision."))?;
             let sql = match args["read"].as_bool() {
-                Some(true) => "INSERT OR IGNORE INTO review_marks VALUES(?,?,?,?)",
+                Some(true) => "INSERT OR IGNORE INTO review_marks VALUES(?,?,?,?,?)",
                 Some(false) => {
-                    "DELETE FROM review_marks WHERE chat=? AND project=? AND account=? AND fingerprint=?"
+                    "DELETE FROM review_marks WHERE chat=? AND project=? AND account=? AND (fingerprint=? OR patch=?)"
                 }
                 None => return Err(Error::bad("Specify whether the file was read.")),
             };
-            db.0.execute(sql, params![chat, project, account, fingerprint])?;
+            db.0.execute(sql, params![chat, project, account, fingerprint, patch])?;
             return Ok(());
         }
 

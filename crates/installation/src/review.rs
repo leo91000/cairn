@@ -92,6 +92,11 @@ fn validate(view: &Comparison) -> Result<()> {
         let file = &change.file;
         if !valid_path(&file.path)
             || file.old_path.as_ref().is_some_and(|p| !valid_path(p))
+            || file
+                .old_mode
+                .iter()
+                .chain(&file.new_mode)
+                .any(|mode| !matches!(mode.as_str(), "100644" | "100755" | "120000" | "160000"))
             || !matches!(
                 file.kind.as_str(),
                 "modified" | "added" | "deleted" | "renamed" | "conflict"
@@ -360,8 +365,16 @@ fn prune(db: &Db<'_>, chat: &str) -> Result<()> {
         (SELECT rowid FROM review_revisions WHERE chat=? ORDER BY rowid DESC LIMIT -1 OFFSET 128)",
         [chat],
     )?;
-    db.0.execute("DELETE FROM review_marks WHERE chat=?1 AND fingerprint NOT IN
-        (SELECT f.patch FROM review_files f JOIN review_revisions r USING(revision) WHERE r.chat=?1)", [chat])?;
+    db.0.execute(
+        "WITH retained AS (
+             SELECT f.fingerprint, f.patch FROM review_files f
+             JOIN review_revisions r USING(revision) WHERE r.chat=?1
+         )
+         DELETE FROM review_marks WHERE chat=?1
+             AND fingerprint NOT IN (SELECT fingerprint FROM retained)
+             AND patch NOT IN (SELECT patch FROM retained)",
+        [chat],
+    )?;
     Ok(())
 }
 
@@ -426,9 +439,13 @@ impl Selection {
 
     fn files(&self, db: &Db<'_>, chat: &str, account: Option<&str>) -> Result<Vec<ReviewFile>> {
         let mut query = db.0.prepare_cached(
-            "SELECT f.metadata, m.account IS NOT NULL FROM review_files f
-             LEFT JOIN review_marks m ON m.chat=? AND m.project=? AND m.account=? AND m.fingerprint=f.patch
-             WHERE f.revision=? ORDER BY f.path"
+            "SELECT f.metadata, EXISTS (
+                 SELECT 1 FROM review_marks m
+                 WHERE m.chat=?1 AND m.project=?2 AND m.account=?3 AND m.fingerprint=f.fingerprint
+                 UNION ALL
+                 SELECT 1 FROM review_marks m
+                 WHERE m.chat=?1 AND m.project=?2 AND m.account=?3 AND m.patch=f.patch
+             ) FROM review_files f WHERE f.revision=?4 ORDER BY f.path",
         )?;
         let mut rows = query.query(params![
             chat,
