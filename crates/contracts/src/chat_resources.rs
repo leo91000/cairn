@@ -148,8 +148,9 @@ pub enum LiveSessionAction {
     Input,
 }
 
+// Discarding misplaced redaction instructions would turn an annotation into a fresh frame.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ManageLiveSessionInput {
     pub chat_id: ConversationId,
     pub action: LiveSessionAction,

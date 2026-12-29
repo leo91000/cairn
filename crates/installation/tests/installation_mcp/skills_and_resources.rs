@@ -2199,6 +2199,24 @@ async fn live_sessions_require_the_owner_or_management_authority_on_both_tools()
             ]
         }
     });
+    // This session would otherwise return the fresh JPEG above. Never drop misplaced
+    // redactions or silently substitute the current screen for an expired reference.
+    let misplaced = json!({
+        "action": "frame",
+        "chatId": chat,
+        "id": mark["id"],
+        "reference": "expired",
+        "marks": mark["event"]["marks"]
+    });
+    let http = common::send(&app, request(&owner, &misplaced)).await;
+    assert_eq!(http.status(), StatusCode::BAD_REQUEST);
+    let public = public_call(&s, &["manage"], name, misplaced.clone()).await;
+    let internal = client.call(name, misplaced).await;
+    for response in [public, internal] {
+        assert_eq!(response["result"]["isError"], true);
+        assert!(response["result"]["structuredContent"]["jpeg"].is_null());
+    }
+
     let public = public_call(&s, &["manage"], name, mark.clone()).await;
     let internal = client.call(name, mark.clone()).await;
     for response in [public, internal] {
