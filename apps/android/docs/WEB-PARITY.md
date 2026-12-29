@@ -6,7 +6,8 @@ On both platforms, owners can search Connections for the installation's approved
 The owner names an instance, reviews its distribution and compatibility, then
 prepares it with a dedicated API key. Replacing a key preserves the profile.
 Android uses a scrollable sheet with radio buttons. A change of profile clears
-the key. The search stays local to the loaded list.
+the key. The search stays local to the loaded list. Both apps show Kiro and
+other qualification-only profiles as unavailable and disable key submission.
 
 Both editors require an explicit instance and model, Firecracker on Linux
 x86-64 and YOLO access. They show matching machines within the agent’s grants.

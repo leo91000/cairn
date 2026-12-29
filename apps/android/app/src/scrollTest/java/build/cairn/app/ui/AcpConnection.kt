@@ -26,7 +26,7 @@ internal fun ComposeContentTestRule.connectAcp() {
                             "GET /api/installations" -> beaconInstallationsFixture()
                             "GET /api/account/session" -> beaconAccountFixture("fixture")
                             "GET /api/installations/fixture/api/accounts/providers/acp" ->
-                                """{"kind":"available","providers":[{"id":"gemini-v1","name":"Gemini CLI 1.0"},{"id":"vibe-v1","name":"$vibe"}]}"""
+                                """{"kind":"available","providers":[{"id":"gemini-v1","name":"Gemini CLI 1.0"},{"id":"vibe-v1","name":"$vibe"},{"id":"qualification-only-kiro","name":"Kiro"}]}"""
                             "POST /api/installations/fixture/api/accounts" -> {
                                 assertEquals("fixture", request.getHeader("X-CSRF-Token"))
                                 sent +=
@@ -69,6 +69,8 @@ internal fun ComposeContentTestRule.connectAcp() {
             waitUntil(15000) { onAllNodesWithText(vibe).fetchSemanticsNodes().isNotEmpty() }
             val submit = onNodeWithText("Préparer et connecter")
             submit.assertIsNotEnabled()
+            onNodeWithText("Kiro", substring = true).assertIsNotEnabled()
+            onNode(hasText("Clé API") and !isEnabled()).assertIsNotEnabled()
             onNodeWithText("Nom de l’instance").performScrollTo().performTextInput("Studio")
             onNodeWithTag("acp-search").performScrollTo().performTextInput("python")
             onNodeWithText("Gemini CLI 1.0").assertDoesNotExist()

@@ -696,6 +696,12 @@ private fun AccountKeyField(
     )
 }
 
+private val ApiKeyProvider.qualificationOnly: Boolean
+    get() = id.startsWith("qualification-only-")
+
+private val ApiKeyProvider.acpLabel: String
+    get() = if (qualificationOnly) "$name · En qualification, connexion indisponible" else name
+
 /** Only offers profiles from the installation. Changing a key keeps the exact profile. */
 @Composable
 private fun AcpProfilePicker(
@@ -712,7 +718,7 @@ private fun AcpProfilePicker(
     }
     val current = profiles.find { it.id == selected }
     if (replacing) {
-        Note(current?.name ?: "Ce profil ACP n’est plus autorisé. La clé reste inchangée.")
+        Note(current?.acpLabel ?: "Ce profil ACP n’est plus autorisé. La clé reste inchangée.")
         return
     }
     if (profiles.isEmpty()) {
@@ -735,18 +741,19 @@ private fun AcpProfilePicker(
     val shown = profiles.filter { matches(it, query) }
     if (shown.isEmpty()) Note("Aucun moteur trouvé.")
     shown.forEach { profile ->
+        val selectable = !busy && !profile.qualificationOnly
         Surface(
             selected = profile.id == selected,
-            enabled = !busy,
+            enabled = selectable,
             onClick = {
-                if (profile.id != selected) choose(profile.id)
+                if (selectable && profile.id != selected) choose(profile.id)
             },
             modifier = Modifier.fillMaxWidth(),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                RadioButton(selected = profile.id == selected, onClick = null, enabled = !busy)
+                RadioButton(selected = profile.id == selected, onClick = null, enabled = selectable)
                 Text(
-                    profile.name,
+                    profile.acpLabel,
                     Modifier.weight(1f).padding(8.dp),
                     style = MaterialTheme.typography.bodyMedium,
                 )
@@ -792,15 +799,12 @@ internal fun AccountSignInSheet(
     val antigravity = agent.accountSignIn
     val googleCloud = antigravity && modelProvider == GOOGLE_CLOUD
     val usesKey = agent.apiKeys && !(antigravity && modelProvider == GOOGLE_ACCOUNT)
+    val acpApproved = acp && keyProviders.any { it.id == modelProvider && !it.qualificationOnly }
     val keyReady =
         when {
             googleCloud ->
                 credentials.isNotBlank() && googleCloudCredentialsError(credentials) == null
-            acp ->
-                name.isNotBlank() &&
-                    !loadingProviders &&
-                    keyProviders.any { it.id == modelProvider } &&
-                    apiKey.isNotBlank()
+            acp -> name.isNotBlank() && !loadingProviders && acpApproved && apiKey.isNotBlank()
             antigravity -> apiKey.isNotBlank()
             else -> !loadingProviders && keyProviders.isNotEmpty() && apiKey.isNotBlank()
         }
@@ -1004,10 +1008,7 @@ internal fun AccountSignInSheet(
                         AccountKeyField(
                             apiKey,
                             "Clé API",
-                            enabled =
-                                !state.busy &&
-                                    !loadingProviders &&
-                                    (!acp || keyProviders.any { it.id == modelProvider }),
+                            enabled = !state.busy && !loadingProviders && (!acp || acpApproved),
                             help =
                                 (if (modelProvider == "opencode-go")
                                     "La clé est chiffrée sur votre installation. L’usage OpenCode Go est vérifié automatiquement."
@@ -1081,7 +1082,7 @@ internal fun AccountSignInSheet(
                         enabled = !state.busy && (!usesKey || keyReady),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        submit()
+                        if (!acp || keyReady) submit()
                     }
                 }
                 flow.state == "failed" -> {
