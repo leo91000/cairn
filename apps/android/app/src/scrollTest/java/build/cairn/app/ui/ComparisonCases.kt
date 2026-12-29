@@ -270,8 +270,10 @@ abstract class ComparisonCases {
                 compose.onNodeWithText("A · Réussi     B · Non exécuté").assertExists()
                 assertEquals("retry", actions.first().getValue("action").jsonPrimitive.content)
                 assertEquals(RIGHT, actions.first().getValue("candidateId").jsonPrimitive.content)
+                await(hasTestTag("comparison-choose-A") and isEnabled())
                 compose.onNodeWithTag("comparison-choose-A").performScrollTo().performClick()
-                compose.waitUntil(10_000) { opened.get() == LEFT }
+                await(hasText("A · Terminé · Solution retenue"))
+                assertEquals(LEFT, opened.get())
                 assertEquals("choose", actions.last().getValue("action").jsonPrimitive.content)
                 assertEquals(LEFT, actions.last().getValue("candidateId").jsonPrimitive.content)
             } finally {
