@@ -130,6 +130,7 @@ async function apply() {
         key: item.key,
         at: item.readAt ?? item.at,
         snoozedUntil: item.kind === 'snoozed' ? item.wakeAt : undefined,
+        snoozeTrigger: item.snoozeTrigger,
       })))
       if (ok)
         count = batch.length

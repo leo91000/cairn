@@ -69,6 +69,8 @@ it('keeps queue order stable until refreshed, while respecting eligibility and o
   expect(conversationQueue(rows, 'snoozed', 'title', [])).toEqual([snooze])
   expect(sameObservation(older, { ...older, readAt: 4 })).toBe(false)
   expect(sameObservation(snooze, { ...snooze, wakeAt: 101 })).toBe(false)
+  expect(sameObservation(snooze, { ...snooze, snoozeTrigger: 'attention' })).toBe(false)
+  expect(sameObservation({ ...snooze, snoozeTrigger: 'attention' }, { ...snooze, snoozeTrigger: 'quota' })).toBe(false)
   expect(sameObservation(older, undefined)).toBe(false)
 })
 
@@ -91,16 +93,18 @@ function hit(occurrence: number): SearchHit {
 
 const page = (hits: SearchHit[], nextCursor: string | null = null) => ({ hits, nextCursor, stale: false })
 
-function start(running = false, initial = [item('chat')]) {
+function start(running = false, initial = [item('chat')], group?: string[]) {
   const scope = effectScope()
-  const input = shallowRef<SearchChatsInput>({ query: 'Sensitive phrase', projectId: 'project' })
+  const input = shallowRef<SearchChatsInput>({ query: 'Sensitive phrase', projectId: 'project', groupId: group ? 'release' : undefined })
   const items = shallowRef(initial)
-  const search = scope.run(() => useConversationSearch(input, items, shallowRef(running)))!
+  const members = shallowRef(group)
+  const search = scope.run(() => useConversationSearch(input, items, shallowRef(running), members))!
   return {
     scope,
     search,
     input,
     items,
+    members,
   }
 }
 
@@ -139,6 +143,67 @@ it('rejects a stale occurrence and can return directly to the remaining results'
   expect(search.passage.value).toBeUndefined()
   search.back()
   expect(search.hits.value).toEqual([hit(1)])
+  scope.stop()
+})
+
+it('preserves the reading position through unrelated group edits and restarts pagination on return', async () => {
+  const original = hit(0)
+  const other = hit(1)
+  other.anchor.chatId = 'other'
+  mocks.api.mockResolvedValueOnce(page(Array.from({ length: 20 }, (_, i) => hit(i)), 'old cursor'))
+    .mockResolvedValueOnce(page([original]))
+    .mockResolvedValueOnce(page([other, original]))
+  const {
+    search,
+    scope,
+    members,
+    items,
+  } = start(false, [item('chat'), item('removed')], ['chat', 'removed'])
+  await vi.advanceTimersByTimeAsync(300)
+  await search.load(original.anchor)
+
+  members.value = ['chat', 'removed']
+  await nextTick()
+  expect(search.nextCursor.value).toBe('old cursor')
+  members.value = ['chat', 'other']
+  items.value = [item('chat'), item('other')]
+  await vi.advanceTimersByTimeAsync(300)
+  expect(search.selected.value).toBe(original.anchor)
+  expect(search.passage.value).toBe(original)
+  expect(search.nextCursor.value).toBeNull()
+  expect(mocks.api).toHaveBeenCalledTimes(2)
+
+  search.back()
+  await vi.advanceTimersByTimeAsync(300)
+  expect(search.hits.value).toEqual([other, original])
+  expect(JSON.parse(mocks.api.mock.calls[2][1].body)).toEqual({ query: 'Sensitive phrase', projectId: 'project', groupId: 'release' })
+  scope.stop()
+})
+
+it('keeps an explicit invalidation in the reader when the selected chat leaves a group', async () => {
+  mocks.api.mockResolvedValueOnce(page([hit(0)])).mockResolvedValueOnce(page([hit(0)]))
+  const {
+    search,
+    scope,
+    members,
+    items,
+  } = start(false, [item('chat')], ['chat'])
+  await vi.advanceTimersByTimeAsync(300)
+  await search.load(hit(0).anchor)
+
+  members.value = []
+  items.value = []
+  await nextTick()
+  expect(search.selected.value).toEqual(hit(0).anchor)
+  expect(search.error.value).toMatch(/no longer available/)
+  expect(search.passage.value).toBeUndefined()
+  expect(search.hits.value).toEqual([])
+
+  members.value = undefined
+  await nextTick()
+  search.back()
+  await vi.advanceTimersByTimeAsync(300)
+  expect(mocks.api).toHaveBeenCalledTimes(2)
   scope.stop()
 })
 

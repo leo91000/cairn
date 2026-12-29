@@ -21,7 +21,7 @@ const changed = 'This passage changed or is no longer available. Return to the r
  * Results live only as long as this account's dialog. Every passage is read afresh by
  * revision and occurrence. The live Fil can withdraw access even during a request.
  */
-export function useConversationSearch(input: Ref<SearchChatsInput>, items: Ref<FilItem[]>, running?: Ref<boolean>) {
+export function useConversationSearch(input: Ref<SearchChatsInput>, items: Ref<FilItem[]>, running?: Ref<boolean>, members?: Ref<string[] | undefined>) {
   const byId = computed(() => new Map(items.value.map(item => [item.chatId, item])))
   // The response can outrun the Fil stream, especially with a saved list at startup.
   // Keep the search order, rendering a passage only once its conversation is visible.
@@ -38,6 +38,7 @@ export function useConversationSearch(input: Ref<SearchChatsInput>, items: Ref<F
   const current = computed(() => selected.value && byId.value.get(selected.value.chatId))
   const index = computed(() => selected.value ? hits.value.findIndex(hit => anchorKey(hit.anchor) === anchorKey(selected.value!)) : -1)
   let request: AbortController | undefined
+  let reloadOnReturn = false
 
   function cancel() {
     request?.abort()
@@ -80,7 +81,7 @@ export function useConversationSearch(input: Ref<SearchChatsInput>, items: Ref<F
     })
   })
 
-  function back() {
+  function closePassage() {
     cancel()
     error.value = ''
     selected.value = undefined
@@ -88,7 +89,8 @@ export function useConversationSearch(input: Ref<SearchChatsInput>, items: Ref<F
   }
 
   function reset() {
-    back()
+    reloadOnReturn = false
+    closePassage()
     matches.value = []
     withdrawn.clear()
     nextCursor.value = null
@@ -113,6 +115,8 @@ export function useConversationSearch(input: Ref<SearchChatsInput>, items: Ref<F
 
   async function load(open?: SearchAnchor) {
     cancel()
+    if (input.value.groupId && members && !members.value)
+      return
     const controller = new AbortController()
     request = controller
     const { signal } = controller
@@ -190,7 +194,24 @@ export function useConversationSearch(input: Ref<SearchChatsInput>, items: Ref<F
       void load()
   }
 
-  watch(input, (criteria, _, cleanup) => {
+  function back() {
+    if (reloadOnReturn)
+      refresh()
+    else
+      closePassage()
+  }
+
+  watch([() => input.value, () => JSON.stringify(members?.value)], ([criteria], [previous], cleanup) => {
+    // A membership refresh invalidates pagination, but should not move the reader.
+    // The visibility watcher handles removal of the selected conversation itself.
+    if (criteria === previous && selected.value) {
+      if (passage.value)
+        cancel()
+      nextCursor.value = null
+      reloadOnReturn = true
+      return
+    }
+
     reset()
     if (!criteria.query)
       return

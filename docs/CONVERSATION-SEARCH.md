@@ -16,8 +16,7 @@ Use double quotes for adjacent words, for example `"rolling update" staging`.
 Every term must occur in the same record, in any order. Terms match literal
 substrings. The first term or phrase supplies the highlighted occurrences.
 Case is ignored, accents are significant, and whitespace folds even across
-lines. Markdown links contribute their visible labels. Code and table cells
-are searchable. The historical reader uses plain text, preserving line breaks.
+lines. Markdown links contribute their visible labels. Code, table cells and text in HTML blocks are searchable. The historical reader uses plain text, preserving line breaks.
 
 Open a hit to recheck the selected occurrence against its revision and read
 up to 3,000 characters on either side. Use the previous and next controls to
@@ -69,6 +68,9 @@ personal state. No account ID is accepted in a request body.
 - `snooze_chat` accepts a `wait` action with `trigger` set to `attention`
   or `quota`. Pass the same observed `finishedAt` and fallback `until`
   as for a timed snooze. Use `restore` to bring it back early.
+- To acknowledge an active reminder via `mark_read`, include its observed
+  `snoozedUntil` and `snoozeTrigger` if present. This protects reminders
+  rescheduled with a different trigger at the same time.
 
 Each page checks current access in a database snapshot. Search interleaves
 delegation trees and reads at most 32 hits, stopping after 2,048 records or

@@ -46,6 +46,18 @@ internal enum class QueueSort(val label: String) {
 }
 
 internal fun Feed.queue(section: QueueSection, sort: QueueSort): List<FeedItem> {
+    fun priority(item: FeedItem): Int =
+        when {
+            item.kind in
+                setOf(
+                    FeedKind.QUESTION,
+                    FeedKind.FAILED_CHAT,
+                    FeedKind.RECONNECT,
+                    FeedKind.REVIEW,
+                ) -> 0
+            item.unread -> 1
+            else -> 2
+        }
     val items =
         when (section) {
             QueueSection.ALL -> sections.flatMap { it.items }
@@ -54,7 +66,10 @@ internal fun Feed.queue(section: QueueSection, sort: QueueSort): List<FeedItem> 
             QueueSection.SNOOZED -> waiting.filter { it.kind == FeedKind.SNOOZED }
         }
     return when (sort) {
-        QueueSort.PRIORITY -> items
+        QueueSort.PRIORITY ->
+            if (section == QueueSection.SNOOZED) items.sortedBy { it.wakeAt ?: Long.MAX_VALUE }
+            else
+                items.sortedWith(compareBy<FeedItem> { priority(it) }.thenByDescending { it.stamp })
         QueueSort.NEWEST -> items.sortedByDescending { it.stamp }
         QueueSort.OLDEST -> items.sortedBy { it.stamp }
         QueueSort.TITLE -> items.sortedBy { it.title.lowercase() }
@@ -76,6 +91,7 @@ internal fun FeedItem.sameObservation(current: FeedItem?): Boolean =
         readAt == current.readAt &&
         snoozeAt == current.snoozeAt &&
         wakeAt == current.wakeAt &&
+        snoozeTrigger == current.snoozeTrigger &&
         unread == current.unread
 
 internal fun List<FeedItem>.nextAfter(selected: Set<String>): FeedItem? =
@@ -171,6 +187,7 @@ internal fun ConversationQueue(
                         ReadMark(
                             target = ReadTarget.A(chatId = checkNotNull(it.chatId)),
                             finishedAt = it.readAt,
+                            snoozeTrigger = it.snoozeTrigger,
                             snoozedUntil = it.wakeAt.takeIf { _ -> it.kind == FeedKind.SNOOZED },
                         )
                     }

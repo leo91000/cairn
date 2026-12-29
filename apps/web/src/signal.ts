@@ -1,5 +1,6 @@
 import type { Provider } from '../../../packages/contracts/accounts'
 import type { ChatView } from '../../../packages/contracts/chats'
+import type { SnoozeTrigger } from '../../../packages/contracts/generated/typescript/SnoozeTrigger'
 import type { TimelineEntry } from '../../../packages/contracts/live'
 import type { ActivityEntry } from './activity'
 import type { UsableAgents } from './agent-use'
@@ -47,6 +48,7 @@ export interface FilItem {
   pendingQuestions?: number
   /** Latest observed activity that a snooze is allowed to cover. */
   snoozeAt?: number
+  snoozeTrigger?: SnoozeTrigger
   quotaWait?: boolean
   /** The opening of the agent's final message, for finished work not read yet. */
   preview?: string
@@ -154,6 +156,7 @@ export function filOf(
       waiting.push({
         ...base,
         kind: 'snoozed',
+        snoozeTrigger: chat.snoozeTrigger ?? undefined,
         subtitle: chat.snoozeTrigger === 'quota' ? 'Until quota returns' : chat.snoozeTrigger === 'attention' ? 'Until you’re needed' : 'Snoozed',
         wakeAt: snoozedUntil,
       })

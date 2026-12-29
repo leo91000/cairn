@@ -315,6 +315,7 @@ function read(item: FilItem) {
       key: item.key,
       at: item.readAt,
       snoozedUntil: item.kind === 'snoozed' ? item.wakeAt : undefined,
+      snoozeTrigger: item.snoozeTrigger,
     }])
   }
 }

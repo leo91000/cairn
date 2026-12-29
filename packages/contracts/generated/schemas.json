@@ -9229,6 +9229,17 @@
           "minimum": 1,
           "type": "integer"
         },
+        "snoozeTrigger": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SnoozeTrigger"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Include the observed trigger when dismissing a conditional reminder."
+        },
         "snoozedUntil": {
           "description": "The observed deadline when explicitly marking a snoozed conversation as read.",
           "format": "int64",

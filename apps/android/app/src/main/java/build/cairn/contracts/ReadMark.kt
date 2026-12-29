@@ -8,6 +8,8 @@ import kotlinx.serialization.Serializable
 data class ReadMark(
     val finishedAt: Long,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val snoozeTrigger: SnoozeTrigger? = null,
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val snoozedUntil: Long? = null,
     val target: ReadTarget,
 ) {

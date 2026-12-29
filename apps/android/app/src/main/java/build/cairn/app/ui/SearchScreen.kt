@@ -213,10 +213,8 @@ private fun SearchContent(
     }
     val request =
         if (showConversations && query.isNotBlank()) filters.request(query.trim()) else null
-    val results =
-        key(groups.list.find { it.id == filters.group }?.chatIds) {
-            rememberResults(vm.api, request, byId, joinLatest, vm)
-        }
+    val members = groups.list.find { it.id == filters.group }?.chatIds
+    val results = rememberResults(vm.api, request, byId, members, joinLatest, vm)
     val topAgent = hits.firstOrNull { it.kind == SearchKind.AGENT }
     Column(Modifier.fillMaxSize()) {
         Row(

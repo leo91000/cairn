@@ -18,7 +18,7 @@ import { date } from '../time'
 import Modal from './Modal.vue'
 import UiButton from './UiButton.vue'
 
-const props = defineProps<{ criteria: SearchChatsInput, items: FilItem[] }>()
+const props = defineProps<{ criteria: SearchChatsInput, items: FilItem[], members?: string[] }>()
 const emit = defineEmits<{ join: [to: string] }>()
 const labels: Record<SearchSource, string> = {
   title: 'Title',
@@ -43,7 +43,7 @@ const {
   back,
   next,
 }
-  = useConversationSearch(toRef(props, 'criteria'), toRef(props, 'items'), running)
+  = useConversationSearch(toRef(props, 'criteria'), toRef(props, 'items'), running, toRef(props, 'members'))
 
 const titleLimit = ref(5)
 const titles = computed(() => props.criteria.source ? [] : matchingTitles(props.items, props.criteria.query))

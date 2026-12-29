@@ -158,14 +158,14 @@ internal fun ConversationControls(
     }
 }
 
-internal class SearchResults {
+internal class SearchResults(selection: MutableState<SearchAnchor?>) {
     var rows by mutableStateOf<List<Passage>>(emptyList())
     var loading by mutableStateOf(true)
     var error by mutableStateOf(false)
     var stale by mutableStateOf(false)
     var cursor by mutableStateOf<String?>(null)
     var page by mutableIntStateOf(0)
-    var selected by mutableStateOf<SearchAnchor?>(null)
+    var selected by selection
 }
 
 @Composable
@@ -173,10 +173,13 @@ internal fun rememberResults(
     api: CairnApi,
     request: SearchChatsInput?,
     chats: Map<String, Chat>,
+    members: List<String>?,
     openChat: (String) -> Unit,
     vm: CairnViewModel,
 ): SearchResults {
-    val results = remember(api, request) { SearchResults() }
+    // A group refresh restarts its scan without remounting an open reader.
+    val selection = remember(api, request) { mutableStateOf<SearchAnchor?>(null) }
+    val results = remember(api, request, members) { SearchResults(selection) }
     if (request == null) return results
     LaunchedEffect(results, results.page) {
         results.loading = true

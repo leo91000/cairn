@@ -106,7 +106,11 @@ internal fun rememberFeedBrowser(
         deletable(item)?.let { id -> { deletion.delete(id) } }
     fun markRead(items: List<FeedItem>) {
         val snoozed = items.singleOrNull()?.takeIf { it.kind == FeedKind.SNOOZED }
-        vm.markRead(items.map { it.read }, snoozedUntil = snoozed?.wakeAt)
+        vm.markRead(
+            items.map { it.read },
+            snoozedUntil = snoozed?.wakeAt,
+            snoozeTrigger = snoozed?.snoozeTrigger,
+        )
     }
 
     var snoozing by remember { mutableStateOf<FeedItem?>(null) }

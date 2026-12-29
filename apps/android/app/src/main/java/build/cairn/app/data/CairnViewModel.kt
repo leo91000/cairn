@@ -646,15 +646,25 @@ internal constructor(
         }
     }
 
-    private fun readMark(key: String, at: Long, snoozedUntil: Long?) =
+    private fun readMark(
+        key: String,
+        at: Long,
+        snoozedUntil: Long?,
+        snoozeTrigger: SnoozeTrigger?,
+    ) =
         ReadMark(
             target = ReadTarget.A(chatId = key.removePrefix("chat:")),
             finishedAt = at,
             snoozedUntil = snoozedUntil,
+            snoozeTrigger = snoozeTrigger,
         )
 
     /** Marks the observed conversation activity as read on every device. */
-    fun markRead(items: List<Pair<String, Long>>, snoozedUntil: Long? = null) {
+    fun markRead(
+        items: List<Pair<String, Long>>,
+        snoozedUntil: Long? = null,
+        snoozeTrigger: SnoozeTrigger? = null,
+    ) {
         val target = connection ?: return
         if (!state.value.session.authenticated || state.value.signingOut) return
         val unread =
@@ -669,7 +679,11 @@ internal constructor(
                 batch.forEach { (key, at) -> localReads[key] = maxOf(localReads[key] ?: 0, at) }
                 try {
                     target.markRead(
-                        MarkReadInput(batch.map { (key, at) -> readMark(key, at, snoozedUntil) })
+                        MarkReadInput(
+                            batch.map { (key, at) ->
+                                readMark(key, at, snoozedUntil, snoozeTrigger)
+                            }
+                        )
                     )
                 } catch (e: Exception) {
                     if (e is CancellationException) throw e

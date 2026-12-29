@@ -27,6 +27,10 @@ pub struct ReadMark {
     #[schemars(range(min = 1, max = 9007199254740991_i64))]
     #[ts(optional, type = "number")]
     pub snoozed_until: Option<i64>,
+    /// Include the observed trigger when dismissing a conditional reminder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub snooze_trigger: Option<SnoozeTrigger>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]

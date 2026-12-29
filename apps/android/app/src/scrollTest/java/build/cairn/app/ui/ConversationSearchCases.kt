@@ -6,6 +6,7 @@ import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.test.core.app.ApplicationProvider
 import build.cairn.app.data.*
+import build.cairn.contracts.SnoozeTrigger
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.flow.first
 import okhttp3.mockwebserver.*
@@ -37,6 +38,7 @@ abstract class ConversationSearchCases {
     private var chats by mutableStateOf(listOf(first, second))
     private var account by mutableStateOf("owner")
     @Volatile private var revision = "1"
+    @Volatile private var groupIds = listOf(first.id)
     private val calls = CopyOnWriteArrayList<Pair<String, String>>()
     private val opened = mutableListOf<String>()
 
@@ -69,7 +71,7 @@ abstract class ConversationSearchCases {
                                 path.endsWith("/hook-rules") -> """{"rules":[]}"""
                                 path.endsWith("/chats/search") -> results(payload)
                                 path.endsWith("/chats/organize") ->
-                                    """{"groups":[{"id":"launch","name":"Launch","chatIds":["${first.id}"]}]}"""
+                                    """{"groups":[{"id":"launch","name":"Launch","chatIds":${wireJson.encodeToString(groupIds)}}]}"""
                                 path.endsWith("/reads") -> """{"read":1,"readAt":121}"""
                                 path.endsWith("/snoozes") ->
                                     """{"chatId":"${first.id}","snoozedUntil":1800000000000}"""
@@ -158,6 +160,29 @@ abstract class ConversationSearchCases {
     }
 
     @Test
+    fun changingGroupMembershipKeepsAnUnrelatedPassageOpen() = journey {
+        compose.onNodeWithText("Tous les groupes").performScrollTo().performClick()
+        waitFor(hasText("Launch"))
+        compose.onNodeWithText("Launch").performClick()
+        compose.onNodeWithTag("search-field").performTextInput("migration")
+        waitFor(hasTestTag("passage-0"))
+        compose.onNodeWithTag("passage-0").performScrollTo().performClick()
+        waitFor(hasTestTag("passage-reader"))
+        val count = calls.count { it.first.endsWith("/chats/search") }
+        groupIds = listOf(first.id, second.id)
+        compose.mainClock.advanceTimeBy(30_100)
+        compose.waitUntil(30_000) { calls.count { it.first.endsWith("/chats/search") } > count }
+        compose.onNodeWithTag("passage-reader").assertTextContains("Étape 0", substring = true)
+        assertEquals(
+            1,
+            calls.count { it.first.endsWith("/chats/search") && it.second.contains("open") },
+        )
+        groupIds = listOf(second.id)
+        compose.mainClock.advanceTimeBy(30_100)
+        waitFor(hasText("Ce passage a changé ou n’est plus disponible."))
+    }
+
+    @Test
     fun queueConfirmsObservedReadAdvancesAndAddsToAPersonalGroup() = journey {
         compose.onNodeWithText("Sélectionner la première").performScrollTo().performClick()
         compose.onNodeWithText("Marquer comme lues").performScrollTo().performClick()
@@ -179,6 +204,23 @@ abstract class ConversationSearchCases {
         compose.waitUntil(10_000) {
             calls.any { it.first.endsWith("/chats/organize") && it.second.contains(second.id) }
         }
+    }
+
+    @Test
+    fun readingASnoozedConversationSendsItsExactTriggerAndDeadline() = journey {
+        val deadline = System.currentTimeMillis() + 60_000
+        compose.runOnIdle {
+            chats =
+                listOf(first.copy(snoozedUntil = deadline, snoozeTrigger = SnoozeTrigger.attention))
+        }
+        compose.onNodeWithText("Reportées").performScrollTo().performClick()
+        compose.onNodeWithText("Sélectionner la première").performScrollTo().performClick()
+        compose.onNodeWithText("Marquer comme lues").performScrollTo().performClick()
+        compose.onNodeWithText("Confirmer").performClick()
+        compose.waitUntil(20_000) { calls.any { it.first.endsWith("/reads") } }
+        val payload = calls.single { it.first.endsWith("/reads") }.second
+        assertTrue(payload.contains("\"snoozedUntil\":$deadline"))
+        assertTrue(payload.contains("\"snoozeTrigger\":\"attention\""))
     }
 
     @Test

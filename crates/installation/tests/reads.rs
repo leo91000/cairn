@@ -1975,6 +1975,35 @@ async fn groups_and_search_obey_account_scope_across_all_three_transports() {
 }
 
 #[tokio::test]
+async fn stale_dismissal_preserves_a_replacement_with_the_same_deadline() {
+    let app = App::new().await;
+    let chat = app.finished_chat().await;
+    let chat_id = text(&chat, "id");
+    let at = now();
+    let until = at + 60_000;
+    let mut read = chat_read(chat_id, &json!(at));
+    read["snoozedUntil"] = json!(until);
+    for action in [
+        json!({ "kind": "snooze", "finishedAt": at, "until": until }),
+        json!({ "kind": "wait", "finishedAt": at, "until": until, "trigger": "attention" }),
+    ] {
+        let (status, response) = app.snooze(&app.owner, chat_id, action).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+    }
+    assert_eq!(
+        app.read(&app.owner, std::slice::from_ref(&read)).await.0,
+        StatusCode::OK
+    );
+    let list = app.get(&app.owner, "/api/chats").await;
+    assert_eq!(find(&list, "id", chat_id)["snoozeTrigger"], "attention");
+
+    read["snoozeTrigger"] = json!("attention");
+    assert_eq!(app.read(&app.owner, &[read]).await.0, StatusCode::OK);
+    let list = app.get(&app.owner, "/api/chats").await;
+    assert!(find(&list, "id", chat_id)["snoozedUntil"].is_null());
+}
+
+#[tokio::test]
 async fn conditional_snoozes_follow_transitions_even_when_the_reader_is_offline() {
     let app = App::new().await;
     let chat = app.finished_chat().await;

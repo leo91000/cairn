@@ -65,5 +65,6 @@ export function conversationQueue(items: FilItem[], view: QueueView, sort: Queue
 /** A selection is an observation. Never silently replace it with a new unread turn. */
 export function sameObservation(item: FilItem, current?: FilItem) {
   return current?.kind === item.kind && current.readAt === item.readAt && current.snoozeAt === item.snoozeAt
-    && current.wakeAt === item.wakeAt && isUnread(current) === isUnread(item)
+    && current.wakeAt === item.wakeAt && current.snoozeTrigger === item.snoozeTrigger
+    && isUnread(current) === isUnread(item)
 }

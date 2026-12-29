@@ -550,7 +550,8 @@ internal fun SnoozeConversationDialog(
     quota: Boolean,
     snooze: (Long, SnoozeTrigger?) -> Unit,
 ) {
-    var trigger by remember(quota) { mutableStateOf<SnoozeTrigger?>(null) }
+    var trigger by remember { mutableStateOf<SnoozeTrigger?>(null) }
+    val quotaEnded = trigger == SnoozeTrigger.quota && !quota
     val zone = ZoneId.systemDefault()
     var date by remember {
         mutableStateOf(Instant.ofEpochMilli(tomorrowMorning()).atZone(zone).toLocalDateTime())
@@ -575,6 +576,11 @@ internal fun SnoozeConversationDialog(
                 ) {
                     trigger = if (it.isEmpty()) null else SnoozeTrigger.valueOf(it)
                 }
+                if (quotaEnded)
+                    Text(
+                        "L’attente de quota est terminée. Choisissez un autre rappel.",
+                        color = MaterialTheme.colorScheme.error,
+                    )
                 Text("Au plus tard dans 30 jours", style = MaterialTheme.typography.labelLarge)
                 DateAndTime(date, LocalDate.now(zone).plusDays(30)) { date = it }
             }
@@ -582,7 +588,8 @@ internal fun SnoozeConversationDialog(
         confirmButton = {
             Button(
                 enabled =
-                    until != null &&
+                    !quotaEnded &&
+                        until != null &&
                         until > System.currentTimeMillis() &&
                         until <= System.currentTimeMillis() + 30L * 86400000,
                 onClick = { if (until != null) snooze(until, trigger) },

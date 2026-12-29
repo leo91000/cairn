@@ -50,6 +50,22 @@ it('keeps successful batches when a later batch fails', async () => {
   expect(mocked.notify).toHaveBeenCalledWith('Offline')
 })
 
+it('sends the observed reminder trigger even when the completion was already read', async () => {
+  localReads['chat:paused'] = 10
+  await markRead([{
+    key: 'chat:paused',
+    at: 10,
+    snoozedUntil: 100,
+    snoozeTrigger: 'quota',
+  }])
+  expect(JSON.parse(mocked.api.mock.calls[0][1].body).items).toEqual([{
+    target: { kind: 'chat', chatId: 'paused' },
+    finishedAt: 10,
+    snoozedUntil: 100,
+    snoozeTrigger: 'quota',
+  }])
+})
+
 it('clears optimistic marks across accounts and installations and ignores stale failures', async () => {
   let fail!: (error: Error) => void
   mocked.api.mockImplementationOnce(() => new Promise((_, reject) => fail = reject))

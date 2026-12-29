@@ -39,7 +39,9 @@ const busy = computed(() => saving.value || processing.value)
 const error = ref('')
 const all = computed(() => filViews(props.fil).all)
 const agents = computed(() => new Map(all.value.map(item => [item.agentKey, item.agent])))
-const items = computed(() => filteredConversations(all.value, projectId.value, agentId.value, group.value))
+const items = computed(() => groupId.value && !group.value
+  ? []
+  : filteredConversations(all.value, projectId.value, agentId.value, group.value))
 const criteria = computed<SearchChatsInput>(() => ({
   query: query.value.trim(),
   projectId: projectId.value || undefined,
@@ -247,25 +249,23 @@ onBeforeUnmount(() => {
           Reload groups
         </UiButton>
       </p>
-      <template v-if="!groupId || group">
-        <ConversationMatches
-          v-if="criteria.query"
-          :key="JSON.stringify(group?.chatIds)"
-          :criteria="criteria"
-          :items="items"
-          @join="emit('join', $event)"
-        />
-        <ConversationQueue
-          v-else
-          :key="filters"
-          :items="items"
-          :groups="groups"
-          :group-id="groupId"
-          :change-group="changeGroup"
-          @busy="processing = $event"
-          @join="emit('join', $event)"
-        />
-      </template>
+      <ConversationMatches
+        v-if="criteria.query"
+        :criteria="criteria"
+        :members="group?.chatIds"
+        :items="items"
+        @join="emit('join', $event)"
+      />
+      <ConversationQueue
+        v-else-if="!groupId || group"
+        :key="filters"
+        :items="items"
+        :groups="groups"
+        :group-id="groupId"
+        :change-group="changeGroup"
+        @busy="processing = $event"
+        @join="emit('join', $event)"
+      />
     </div>
   </Modal>
 </template>

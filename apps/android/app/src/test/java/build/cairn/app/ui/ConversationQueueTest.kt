@@ -5,6 +5,7 @@ import build.cairn.app.data.LiveSnapshot
 import build.cairn.app.data.ReadingPosition
 import build.cairn.app.data.Workspace
 import build.cairn.contracts.ConversationGroup
+import build.cairn.contracts.SnoozeTrigger
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -94,6 +95,13 @@ class ConversationQueueTest {
         assertFalse(selected.sameObservation(selected.copy(unread = false)))
         assertFalse(selected.sameObservation(selected.copy(wakeAt = 25)))
         assertFalse(selected.sameObservation(null))
+        val snoozed =
+            buildFeed(listOf(third.copy(snoozeTrigger = SnoozeTrigger.attention)), now = 50)
+                .waiting
+                .single()
+        assertEquals(SnoozeTrigger.attention, snoozed.snoozeTrigger)
+        assertFalse(snoozed.sameObservation(snoozed.copy(snoozeTrigger = null)))
+        assertFalse(snoozed.sameObservation(snoozed.copy(snoozeTrigger = SnoozeTrigger.quota)))
     }
 
     @Test
@@ -102,6 +110,17 @@ class ConversationQueueTest {
         val snapshot = LiveSnapshot(position = paused)
         assertTrue(snapshot.openingPosition(joinLatest = true)?.follow == true)
         assertEquals(paused, snapshot.openingPosition(joinLatest = false))
+    }
+
+    @Test
+    fun unreadPriorityPutsAnOlderQuestionAheadOfANewerReply() {
+        val feed =
+            buildFeed(
+                listOf(first, second.copy(unread = true, pendingQuestions = 1, updatedAt = 5)),
+                now = 50,
+            )
+        assertEquals(second.id, feed.queue(QueueSection.UNREAD, QueueSort.PRIORITY).first().chatId)
+        assertEquals(first.id, feed.queue(QueueSection.UNREAD, QueueSort.NEWEST).first().chatId)
     }
 
     @Test

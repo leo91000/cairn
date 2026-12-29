@@ -97,13 +97,14 @@ impl Db<'_> {
         chat_id: &str,
         finished_at: i64,
         observed_until: Option<i64>,
+        observed_trigger: Option<SnoozeTrigger>,
     ) -> Result<()> {
         self.0
             .prepare_cached(
                 "DELETE FROM account_snoozes WHERE account_id=?1 AND chat_id=?2
-                 AND finished_at<=?3 AND (snoozed_until<=?3 OR snoozed_until=?4)",
+                 AND finished_at<=?3 AND (snoozed_until<=?3 OR (snoozed_until=?4 AND wake_on IS ?5))",
             )?
-            .execute(params![account, chat_id, finished_at, observed_until])?;
+            .execute(params![account, chat_id, finished_at, observed_until, observed_trigger.map(trigger_name)])?;
         Ok(())
     }
 

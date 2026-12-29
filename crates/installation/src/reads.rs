@@ -327,7 +327,13 @@ pub(crate) async fn mark(
                 let ReadTarget::Chat { chat_id } = &item.target;
                 let id = chat_id.to_string();
                 db.mark_read(&account, &id, item.finished_at)?;
-                db.acknowledge_snooze(&account, &id, item.finished_at, item.snoozed_until)?;
+                db.acknowledge_snooze(
+                    &account,
+                    &id,
+                    item.finished_at,
+                    item.snoozed_until,
+                    item.snooze_trigger,
+                )?;
             }
             Ok(())
         })
