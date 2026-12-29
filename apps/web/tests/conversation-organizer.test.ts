@@ -134,6 +134,25 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
+it('rejects oversized pasted terms before local title matching or server lookup', async () => {
+  const {
+    search,
+    scope,
+    input,
+    items,
+  } = start()
+  input.value = { query: 'x'.repeat(32768) }
+  await vi.advanceTimersByTimeAsync(300)
+  expect(search.error.value).toBe('Use up to 200 characters.')
+  expect(mocks.api).not.toHaveBeenCalled()
+  expect(matchingTitles(items.value, input.value.query)).toEqual([])
+
+  const title = item('one', { title: '𐐀'.repeat(201) })
+  expect(matchingTitles([title], '𐐀'.repeat(200))).toEqual([title])
+  expect(matchingTitles([title], title.title)).toEqual([])
+  scope.stop()
+})
+
 it('continues past empty pages and revalidates the precise anchor without reporting private text', async () => {
   mocks.api.mockResolvedValueOnce(page([], 'cursor')).mockResolvedValueOnce(page([hit(0), hit(1)])).mockResolvedValueOnce(page([hit(1)]))
   const { search, scope } = start()

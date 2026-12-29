@@ -13,7 +13,7 @@ import {
 import { searchChats } from '../../../packages/contracts/generated/searchChats'
 import { analytics } from './analytics'
 import { api, apiOnce } from './api'
-import { anchorKey } from './conversation-organizer'
+import { anchorKey, exceedsSearchLimit } from './conversation-organizer'
 
 const changed = 'This passage changed or is no longer available. Return to the results or search again.'
 
@@ -223,7 +223,7 @@ export function useConversationSearch(input: Ref<SearchChatsInput>, items: Ref<F
     reset()
     if (!criteria.query)
       return
-    if ([...criteria.query].length > 200) {
+    if (exceedsSearchLimit(criteria.query)) {
       error.value = 'Use up to 200 characters.'
       return
     }

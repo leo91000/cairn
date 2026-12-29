@@ -28,8 +28,16 @@ function foldWhitespace(text: string) {
   return text.trim().replace(/\s+/gu, ' ')
 }
 
+export function exceedsSearchLimit(query: string) {
+  // At most two UTF-16 code units per code point. Avoid expanding large pastes.
+  return query.length > 400 || [...query].length > 200
+}
+
 /** Keep title matches available while the server searches older messages. */
 export function matchingTitles(items: FilItem[], query: string) {
+  if (exceedsSearchLimit(query))
+    return []
+
   const terms = foldWhitespace(query).split('"').flatMap((part, index) => index % 2 ? part.trim() : part.split(' ')).filter(Boolean)
   if (!terms.length)
     return []
