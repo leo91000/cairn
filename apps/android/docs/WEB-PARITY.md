@@ -6,6 +6,13 @@ Both clients start two delegated tasks from one text draft, one Git project and
 an agent allowed to delegate. They preview the same revision, model settings,
 test plan, per-task time limit and concurrency limit. Android uses its native model picker in a
 bottom sheet and stacks the candidate reports below a shared test summary.
+Web starts with two slots and copies candidate A into B for editing.
+Android starts with one slot and suggests a different connected provider
+for B when available. Both let the user review and change the candidates
+and slot count before launch. After a branch conflict, web clears the
+preview automatically. On Android, choose **Prepare another comparison**
+to preview the latest revision.
+
 The parent conversation reopens the comparison. Both clients show partial
 failures, partial results from blocked trials, skipped tests, changed,
 unchanged or unknown test setup, requested and observed
