@@ -36,6 +36,8 @@ pub enum Operation {
     },
     Frame {
         id: SessionId,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        event: Option<Map<String, Value>>,
     },
     Input {
         id: SessionId,
@@ -106,6 +108,11 @@ mod tests {
             json!({ "action": "list" }),
             json!({ "action": "create", "kind": "nodeBrowser", "title": "Project" }),
             json!({ "action": "open", "id": id, "ownerId": "owner" }),
+            json!({ "action": "frame", "id": id }),
+            json!({
+                "action": "frame", "id": id,
+                "event": { "reference": "opaque", "marks": [] }
+            }),
             json!({ "action": "input", "id": id, "event": { "action": "key", "key": "Tab" } }),
         ] {
             body["chatId"] = json!("chat");
