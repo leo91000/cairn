@@ -102,22 +102,23 @@ class Loopback(BaseHTTPRequestHandler):
         if self.path == "/mcp":
             self.mcp(json.loads(raw))
         elif "streamGenerateContent" in self.path or ":generateContent" in self.path:
+            blocked = self.server.answer is None
             self.respond(
                 {
                     "candidates": [
                         {
                             "content": {
                                 "role": "model",
-                                "parts": [{"text": self.server.answer}],
+                                "parts": [] if blocked else [{"text": self.server.answer}],
                             },
-                            "finishReason": "STOP",
+                            "finishReason": "SAFETY" if blocked else "STOP",
                             "index": 0,
                         }
                     ],
                     "usageMetadata": {
                         "promptTokenCount": 10,
-                        "candidatesTokenCount": 4,
-                        "totalTokenCount": 14,
+                        "candidatesTokenCount": 0 if blocked else 4,
+                        "totalTokenCount": 10 if blocked else 14,
                     },
                 },
                 stream="streamGenerateContent" in self.path,
@@ -237,12 +238,12 @@ async def call(process, method, *, gemini_usage=False, **params):
     raise RuntimeError(f"Child exited during {method}")
 
 
-async def turn(profile, argv, home, server, saved):
+async def turn(profile, argv, home, server, saved, *, blocked=False):
     cwd = home / "work"
     cwd.mkdir(exist_ok=True)
     url = f"http://127.0.0.1:{server.server_port}"
     server.grant = "Bearer synthetic-second" if saved else "Bearer synthetic-first"
-    server.answer = "RESUMED" if saved else "INITIAL"
+    server.answer = None if blocked else ("RESUMED" if saved else "INITIAL")
     server.discovered = False
     process = await asyncio.create_subprocess_exec(
         *argv,
@@ -304,6 +305,14 @@ async def turn(profile, argv, home, server, saved):
         if profile == "gemini":
             require(result["usage"]["totalTokens"] > 0, "Missing Gemini usage")
             require(result["_meta"]["quota"]["model_usage"], "Missing Gemini model usage")
+            if blocked:
+                # The pinned CLI reports success on this input-only response.
+                # The Rust model guard must reject it even after an earlier answer.
+                require(not text and result["usage"]["outputTokens"] == 0, "Unexpected blocked stream")
+                require(not server.failures, ", ".join(server.failures))
+                print("gemini SAFETY reproduced input-only end_turn without visible text", flush=True)
+                return sid
+            require(result["usage"]["outputTokens"] > 0, "Missing Gemini output tokens")
         require(text == server.answer, "Missing or unexpected stream")
         require(server.discovered, "Missing MCP tools/list with the current grant")
         require(not server.failures, ", ".join(server.failures))
@@ -332,6 +341,10 @@ async def qualify(archives, kiro):
                     argv = command(profile, archives, Path(root) / "binary", kiro)
                     saved = await turn(profile, argv, home, server, None)
                     await turn(profile, argv, home, server, saved)
+                    if profile == "gemini":
+                        isolated = Path(root) / "blocked"
+                        isolated.mkdir()
+                        await turn(profile, argv, isolated, server, None, blocked=True)
         finally:
             server.shutdown()
 

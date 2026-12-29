@@ -783,6 +783,7 @@ fn gemini_model_usage_and_configuration_reports_must_match_an_explicit_choice() 
         expected: "large".into(),
         approved: vec!["large".into(), "small".into()],
         gemini: true,
+        visible_answer: false,
         final_usage: false,
     };
     for update in [
@@ -808,6 +809,7 @@ fn gemini_does_not_confirm_a_failed_stream_with_an_empty_usage_report() {
         approved: vec!["auto".into()],
         expected: "auto".into(),
         gemini: true,
+        visible_answer: false,
         final_usage: false,
     };
     assert!(guard.check(&report).is_err());
@@ -815,20 +817,44 @@ fn gemini_does_not_confirm_a_failed_stream_with_an_empty_usage_report() {
     assert!(guard.check(&report).is_err());
     report["_meta"]["quota"]["model_usage"] = json!([{"model": "native"}]);
     let finished = json!({"sessionUpdate": "usage_update", "used": 3});
+    let answer = json!({
+        "sessionUpdate": "agent_message_chunk",
+        "content": {"type": "text", "text": "Visible reply"},
+    });
+    let whitespace = json!({
+        "sessionUpdate": "agent_message_chunk",
+        "content": {"type": "text", "text": "  "},
+    });
+    guard.observe(&finished).unwrap();
+    assert!(guard.check(&report).is_err());
+    guard.observe(&answer).unwrap();
+    assert!(guard.check(&report).is_err());
     guard.observe(&finished).unwrap();
     guard.check(&report).unwrap();
+
+    // A SAFETY response can still finish with positive input usage and
+    // cumulative output from before a tool or a replacement stream.
     for boundary in [
         "tool_call",
         "tool_call_update",
         "agent_thought_chunk",
-        "agent_message_chunk",
+        "retry",
     ] {
-        guard.observe(&json!({"sessionUpdate": boundary})).unwrap();
+        if boundary == "retry" {
+            guard.begin_stream();
+        } else {
+            guard.observe(&json!({"sessionUpdate": boundary})).unwrap();
+        }
+        guard.observe(&whitespace).unwrap();
+        guard.observe(&finished).unwrap();
+        assert!(guard.check(&report).is_err());
+        guard.observe(&answer).unwrap();
+        guard.observe(&whitespace).unwrap();
         assert!(guard.check(&report).is_err());
         guard.observe(&finished).unwrap();
         guard.check(&report).unwrap();
     }
-    guard.begin_stream();
+    report["usage"] = json!({"inputTokens": 10, "outputTokens": 0, "totalTokens": 10});
     assert!(guard.check(&report).is_err());
 }
 

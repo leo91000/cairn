@@ -980,7 +980,14 @@ impl Session {
                 let Some(prompt) = &mut self.pending else {
                     return Ok(Vec::new());
                 };
+                let reset = self.catalog.is_some()
+                    && [&update["_meta"], &metadata]
+                        .iter()
+                        .any(|meta| meta["retry"] == true && meta["reset"] == true);
                 if let Some(guard) = &mut self.catalog {
+                    if reset {
+                        guard.begin_stream();
+                    }
                     guard.observe(&update)?;
                 }
                 let step = match text(&update, "sessionUpdate") {
@@ -1015,10 +1022,6 @@ impl Session {
                         // Gemini marks the first replacement chunk after a
                         // native retry. Replace the active answer in both the
                         // stream and the durable response, keeping its item ID.
-                        let reset = self.catalog.is_some()
-                            && [&update["_meta"], &metadata]
-                                .iter()
-                                .any(|meta| meta["retry"] == true && meta["reset"] == true);
                         if reset {
                             prompt.answer_bytes += prompt.answer.len();
                             prompt.answer.clear();

@@ -463,6 +463,7 @@ pub(super) struct ModelGuard {
     expected: String,
     approved: Vec<String>,
     gemini: bool,
+    visible_answer: bool,
     final_usage: bool,
 }
 
@@ -472,11 +473,13 @@ impl ModelGuard {
             expected: launch.model.clone(),
             approved: launch.models.clone(),
             gemini: launch.profile == "gemini",
+            visible_answer: false,
             final_usage: false,
         }
     }
 
     pub(super) fn begin_stream(&mut self) {
+        self.visible_answer = false;
         self.final_usage = false;
     }
 
@@ -485,9 +488,13 @@ impl ModelGuard {
             "usage_update" => {
                 self.final_usage = update["used"].as_u64().is_some_and(|used| used > 0);
             }
-            "agent_message_chunk" | "agent_thought_chunk" | "tool_call" | "tool_call_update" => {
-                self.begin_stream();
+            "agent_message_chunk" => {
+                self.final_usage = false;
+                let content = &update["content"];
+                self.visible_answer |=
+                    content["type"] == "text" && !text(content, "text").trim().is_empty();
             }
+            "agent_thought_chunk" | "tool_call" | "tool_call_update" => self.begin_stream(),
             "current_model_update" | "config_option_update" => self.check(update)?,
             _ => {}
         }
@@ -495,12 +502,14 @@ impl ModelGuard {
     }
 
     pub(super) fn check(&self, report: &Value) -> Result<()> {
-        // Gemini CLI 0.74.1 can turn an invalid stream into end_turn with
-        // nonzero totals from an earlier tool round. Only the Finished event
-        // publishes usage_update for the final model stream.
+        // Gemini CLI 0.74.1 can emit usage_update and end_turn even when a
+        // blocked stream has only input tokens. Totals can include earlier
+        // tool rounds, so require visible text in the final stream as well.
         if self.gemini
             && report["stopReason"] == "end_turn"
-            && (!self.final_usage
+            && (!self.visible_answer
+                || !self.final_usage
+                || report["usage"]["outputTokens"].as_u64().unwrap_or_default() == 0
                 || report["usage"]["totalTokens"].as_u64().unwrap_or_default() == 0
                 || report["_meta"]["quota"]["model_usage"]
                     .as_array()
