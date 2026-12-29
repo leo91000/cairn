@@ -2027,12 +2027,22 @@ async fn delayed_restore_cannot_wake_a_replacement_with_the_same_deadline() {
     let list = app.get(&app.owner, "/api/chats").await;
     assert_eq!(find(&list, "id", chat_id)["snoozeTrigger"], "attention");
 
-    let action =
-        json!({ "kind": "restore", "finishedAt": at, "until": until, "trigger": "attention" });
+    let action = json!({
+        "kind": "restore",
+        "finishedAt": at,
+        "until": until,
+        "trigger": "attention"
+    });
     let (status, response) = app.snooze(&app.owner, chat_id, action).await;
     assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response, json!({ "chatId": chat_id, "snoozedUntil": null }));
+
+    // The Fil keeps the due reminder until the account acknowledges it.
     let list = app.get(&app.owner, "/api/chats").await;
-    assert!(find(&list, "id", chat_id)["snoozedUntil"].is_null());
+    let reminder = find(&list, "id", chat_id);
+    assert_eq!(reminder["readAt"], reminder["snoozedUntil"]);
+    assert!(reminder["readAt"].as_i64().unwrap() < until);
+    assert_eq!(reminder["unread"], true);
 }
 
 #[tokio::test]
