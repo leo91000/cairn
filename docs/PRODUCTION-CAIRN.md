@@ -53,10 +53,18 @@ work and update separately through their existing host supervisor.
 
 ## Data-preserving upgrades
 
-New installations create schema 52. The manager upgrades schemas 50 and 51 to it at
-startup, in one transaction that only adds the tables for conversation goals and for
-the events kept to try rules. It refuses
-any other version without changing the database. To upgrade a database on schemas
+New installations create schema 53. The manager upgrades schemas 50 through
+52 at startup in one transaction. It adds any missing tables for conversation
+goals and rule samples. To allow [ACP instances](ACP.md), it copies and
+rebuilds `agents`, `coding_agent_accounts`, `account_leases`,
+`conversation_executions` and `chat_messages`, restoring indexes and triggers.
+This applies to every upgrade, including installations that never use ACP.
+Allow free space and startup time for table copies, rebuilt indexes and WAL
+growth. Rehearse on a copy to estimate the peak space for your installation.
+An older manager cannot open schema 53.
+
+The manager refuses other schema versions without changing the database.
+To upgrade a database on schemas
 39 to 49, start Cairn v0.99.1 on it once, then install the current release. Before
 updating, stop the manager and keep a consistent database/WAL backup together
 with its installation identity, configuration, data roots and node state.

@@ -367,11 +367,9 @@ pub(super) async fn open(
         previous,
     )
     .await?;
-    if started
-        .secrets
-        .iter()
-        .any(|secret| *secret == id || (secret.len() >= 8 && id.contains(secret)))
-    {
+    // Session identities are persisted verbatim so they must be safe before
+    // thread.started. Redacting an ID would break exact session recovery.
+    if started.secrets.iter().any(|secret| id.contains(secret)) {
         return Err(Error::bad_gateway("Invalid ACP session identity."));
     }
     Ok((client, id))

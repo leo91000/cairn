@@ -325,7 +325,11 @@ for line in sys.stdin:
     if method == "initialize":
         result = {"protocolVersion":1, "agentCapabilities":{"loadSession":True,"mcpCapabilities":{"http":True}}}
     elif method in ("session/new", "session/load"):
-        assert params["mcpServers"][0]["headers"][0]["value"] == "Bearer synthetic"
+        grant = params["mcpServers"][0]["headers"][0]["value"]
+        if grant == "Bearer abc123":
+            send(id=frame["id"], result={"sessionId":"sid-abc123-test", "models":{"currentModelId":"large"}})
+            continue
+        assert grant == "Bearer synthetic"
         if method == "session/load":
             assert params["sessionId"] == "saved"
             if Path("refuse").exists():
@@ -526,6 +530,19 @@ for line in sys.stdin:
         let error = fixture.execute(false).await.0.unwrap_err();
         assert!(!error.message.contains("private"));
         assert!(fixture.calls().ends_with("session/load\n"));
+    }
+
+    #[tokio::test]
+    async fn a_session_identity_containing_a_short_grant_is_never_published() {
+        let mut fixture = Fixture::new().await;
+        fixture.plan["acpMcp"][0]["headers"][0]["value"] = "Bearer abc123".into();
+        let (result, events) = fixture.execute(false).await;
+        let error = result.unwrap_err();
+        assert!(!error.message.contains("abc123"));
+        assert!(!events.iter().any(|event| event["type"] == "thread.started"));
+        assert!(!json!(events).to_string().contains("abc123"));
+        assert!(fixture.calls().ends_with("session/new\n"));
+        assert!(!fixture.root.path().join("result").exists());
     }
 
     #[tokio::test]
