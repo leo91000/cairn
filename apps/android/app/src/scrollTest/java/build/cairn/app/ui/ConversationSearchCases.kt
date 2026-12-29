@@ -1,7 +1,10 @@
 package build.cairn.app.ui
 
 import android.app.Application
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.test.core.app.ApplicationProvider
@@ -108,18 +111,22 @@ abstract class ConversationSearchCases {
                         val snapshot = LiveSnapshot(state = LiveState(chats = chats))
                         CompositionLocalProvider(LocalFilSnapshot provides snapshot) {
                             CairnTheme {
-                                SearchScreen(
-                                    vm,
-                                    state.copy(
-                                        session =
-                                            state.session.copy(account = CairnAccount(account, ""))
-                                    ),
-                                    {},
-                                    { opened += it },
-                                    {},
-                                    {},
-                                    {},
-                                )
+                                Box(Modifier.systemBarsPadding()) {
+                                    SearchScreen(
+                                        vm,
+                                        state.copy(
+                                            session =
+                                                state.session.copy(
+                                                    account = CairnAccount(account, "")
+                                                )
+                                        ),
+                                        {},
+                                        { opened += it },
+                                        {},
+                                        {},
+                                        {},
+                                    )
+                                }
                             }
                         }
                     }
