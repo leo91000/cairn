@@ -1263,3 +1263,39 @@ async fn an_older_alias_response_cannot_supersede_a_newer_wait() {
             .any(|entry| entry["unavailable"] == true)
     );
 }
+
+#[tokio::test]
+async fn an_inferred_link_withdraws_stale_check_success_without_borrowing_a_grant() {
+    for pushed in [true, false] {
+        let f = Fixture::new().await;
+        pr_checks::pending(&f);
+        let request =
+            json!({"type":"github_pr_checks","projectId":f.project,"prNumber":7,"headSha":SHA});
+        assert_eq!(f.schedule(request).await["deferred"], true);
+        f.finish().await;
+        let success = pr_checks::check("CI", "COMPLETED", Some("SUCCESS"), true);
+        f.github
+            .state(&json!({"pr":pr_checks::pr(&[success],&["CI"])}));
+        conditions::poll_once(&f.s).await.unwrap();
+        let ready = f.s.chat_detail(&f.chat).await.unwrap();
+        assert_eq!(
+            ready["wakeup"]["observation"]["pluginResult"]["conclusion"],
+            "success"
+        );
+        let mut node = pr_checks::follow_pr();
+        if pushed {
+            node["headRefOid"] = "2".repeat(40).into();
+        }
+        f.github.state(&json!({"pr":node}));
+        poll_once(&f.s).await.unwrap();
+        let updated = f.s.chat_detail(&f.chat).await.unwrap();
+        let observation = &updated["wakeup"]["observation"];
+        assert_eq!(
+            observation["state"],
+            if pushed { "superseded" } else { "unavailable" }
+        );
+        assert!(observation["pluginResult"].is_null());
+        f.tick().await;
+        assert!(!f.resumed_observation().await.contains("success"));
+    }
+}

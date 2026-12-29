@@ -530,6 +530,19 @@ fn followed(condition: &WaitCondition) -> bool {
         if plugin_id == "github" && condition_type == "github_follow")
 }
 
+fn checks_only(condition: &WaitCondition) -> bool {
+    matches!(condition, WaitCondition::Plugin { plugin_id, condition_type, .. }
+        if plugin_id == "github" && condition_type == "github_pr_checks")
+}
+
+fn matches_item(request: &Value, item: &GithubLink) -> bool {
+    if request["type"] == "github_pr_checks" {
+        item.kind == "pull" && request["prNumber"] == item.number
+    } else {
+        request["kind"] == item.kind && request["number"] == item.number
+    }
+}
+
 /// A group observes each GitHub item once. Otherwise separate observations
 /// could settle different event selections against contradictory PR heads.
 pub(crate) fn distinct_targets(db: &Db<'_>, run: &Value, group: &[WaitCondition]) -> Result<()> {
@@ -544,22 +557,13 @@ pub(crate) fn distinct_targets(db: &Db<'_>, run: &Value, group: &[WaitCondition]
         }
     }
     if !targets.is_empty() {
-        for member in group {
-            if let WaitCondition::Plugin {
-                plugin_id,
-                condition_type,
-                ..
-            } = member
-                && plugin_id == "github"
-                && condition_type == "github_pr_checks"
-            {
-                let request = waits::condition_wire(member);
-                let name = repository(db, run, &request)?.to_ascii_lowercase();
-                if targets.contains(&(name, request["prNumber"].as_i64())) {
-                    return Err(Error::bad(
-                        "Select check events in github_follow instead of observing the same PR twice.",
-                    ));
-                }
+        for member in group.iter().filter(|member| checks_only(member)) {
+            let request = waits::condition_wire(member);
+            let name = repository(db, run, &request)?.to_ascii_lowercase();
+            if targets.contains(&(name, request["prNumber"].as_i64())) {
+                return Err(Error::bad(
+                    "Select check events in github_follow instead of observing the same PR twice.",
+                ));
             }
         }
     }
@@ -594,7 +598,7 @@ pub(crate) fn newer_read(
     condition: &WaitCondition,
     started_at: i64,
 ) -> Result<bool> {
-    if !followed(condition) {
+    if !followed(condition) && !checks_only(condition) {
         return Ok(false);
     }
     let request = waits::condition_wire(condition);
@@ -603,8 +607,7 @@ pub(crate) fn newer_read(
     };
     let prefix = format!("{LINKS}{}:", text(run, "chatId"));
     Ok(db.keys_as::<Link>(&prefix)?.into_iter().any(|(_, link)| {
-        request["number"] == link.item.number
-            && link.item.kind == request["kind"]
+        matches_item(&request, &link.item)
             && link.item.repository.eq_ignore_ascii_case(&repo)
             && link.item.observed_at.is_some_and(|at| at > started_at)
             && link.authorize(db, run).is_ok()
@@ -1123,7 +1126,7 @@ pub(crate) fn revise_frozen(wakeup: &ChatWakeup, frozen: &mut cairn_contracts::W
         return;
     };
     for (index, member) in waits::sources(condition).into_iter().enumerate() {
-        if !followed(member) {
+        if !followed(member) && !checks_only(member) {
             continue;
         }
         let (current, accepted) = if let Some(slots) = &wakeup.members {
@@ -1197,12 +1200,12 @@ fn supersede_on_refresh(
     };
     let mut changed = false;
     for (index, member) in waits::sources(condition).into_iter().enumerate() {
-        if !followed(member) {
+        if !followed(member) && !checks_only(member) {
             continue;
         }
         let request = waits::condition_wire(member);
-        if request["number"] != link.item.number
-            || request["kind"] != "pull"
+        if !matches_item(&request, &link.item)
+            || link.item.kind != "pull"
             || !repository(db, run, &request)
                 .is_ok_and(|repo| repo.eq_ignore_ascii_case(&link.item.repository))
         {
@@ -1277,11 +1280,13 @@ fn supersede_on_refresh(
             let contradicted = |field: &str, value: &str, latest: Option<&str>| {
                 prior.0.get(field).and_then(Value::as_str) == Some(value) && latest != Some(value)
             };
-            if !contradicted("review", "approved", snapshot.review.as_deref())
-                && !contradicted("checks", "success", snapshot.checks.as_deref())
-                && !contradicted("mergeable", "mergeable", snapshot.mergeable.as_deref())
-                && !contradicted("status", "open", Some(&snapshot.status))
-            {
+            let invalidated = contradicted("review", "approved", snapshot.review.as_deref())
+                || contradicted("checks", "success", snapshot.checks.as_deref())
+                || contradicted("conclusion", "success", snapshot.checks.as_deref())
+                || (checks_only(member) && snapshot.status != "open")
+                || contradicted("mergeable", "mergeable", snapshot.mergeable.as_deref())
+                || contradicted("status", "open", Some(&snapshot.status));
+            if !invalidated {
                 continue;
             }
             result["state"] = "completed".into();
@@ -1292,21 +1297,33 @@ fn supersede_on_refresh(
             result["mergeable"] = json!(snapshot.mergeable);
             result["blocking"] = json!(snapshot.blocking);
         }
-        let observation = waits::observed_from_wire(&result)?;
-        let source = if request["projectId"] == link.item.project_id {
-            source.clone()
+        let observation = if checks_only(member) {
+            // A follow grant cannot publish plugin data as a pr_checks
+            // observation. Withdraw the contradicted evidence only.
+            let superseded = result["state"] == "superseded";
+            cairn_contracts::WaitObservation {
+                state: if superseded { "superseded" } else { "unavailable" }.into(),
+                message: Some("A later GitHub read invalidated the check result. Verify the current head and checks before acting.".into()),
+                ..Default::default()
+            }
         } else {
-            source.related_github_read(db, run, &request, &link.item.project_id)?
+            let observation = waits::observed_from_wire(&result)?;
+            let source = if request["projectId"] == link.item.project_id {
+                source.clone()
+            } else {
+                source.related_github_read(db, run, &request, &link.item.project_id)?
+            };
+            let observed = conditions::Observed {
+                started_at: now(),
+                result: Some(result),
+                display: None,
+                source: Some(source),
+                check_after: None,
+                github_snapshot: None,
+            };
+            waits::record_observation_source(db, run, &wakeup.id, member, &observed)?;
+            observation
         };
-        let observed = conditions::Observed {
-            started_at: now(),
-            result: Some(result),
-            display: None,
-            source: Some(source),
-            check_after: None,
-            github_snapshot: None,
-        };
-        waits::record_observation_source(db, run, &wakeup.id, member, &observed)?;
         *slot = WaitMemberProgress {
             observation: Some(observation.clone()),
             ..Default::default()
