@@ -1843,10 +1843,30 @@ async fn detaching_a_child_drops_only_requester_dependent_subscribers() {
     let f = Fixture::new().await;
     f.finish().await;
     common::relay_fixture::claimed(&f.s).await.unwrap();
+    // A real requester must cover the child's delegation, installation
+    // and GitHub grants before either account can subscribe.
     let requester =
-        f.s.agent_fixture(json!({"name":"Requester"}), None)
-            .await
-            .unwrap();
+        f.s.agent_fixture(
+            json!({
+                "name": "Requester",
+                "access": { "installation": true, "delegation": true },
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    common::save_plugin(
+        &f.s,
+        "github",
+        &json!({
+            "name": "Shared",
+            "enabled": true,
+            "agentIds": [MAIN_AGENT_ID, requester["id"]],
+        }),
+        Some(&f.instance),
+    )
+    .await
+    .unwrap();
     common::relay_fixture::allow_member(&f.s, "member", text(&requester, "id")).await;
     let parent =
         f.s.chat_create(json!({"agentId":requester["id"]}))
