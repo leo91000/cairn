@@ -562,6 +562,30 @@ class ComposerStateTest {
     }
 
     @Test
+    fun `agent replacement after a lost first reply needs a fresh global message identifier`() {
+        val original = composer()
+        answer = { _, path -> if (path.endsWith("/messages")) refusal(503) else null }
+        original.sendAndWait(context(null, provider = "claude"))
+        val previous = sentIds().single()
+        assertEquals(CREATED, original.createdId)
+        val restored = ComposerState(vm.chatDrafts.getValue(KEY))
+        val next = java.util.UUID.randomUUID().toString()
+        val secondChat = java.util.UUID.randomUUID().toString()
+        restored.changeAgent(next, emptyList())
+        restored.createdId = null
+        answer = { method, path ->
+            if (method == "POST" && path == "/chats")
+                json(wireJson.encodeToString(Chat(id = secondChat)))
+            else null
+        }
+        restored.sendAndWait(context(null, provider = "claude"))
+        assertEquals(2, posts("/chats").size)
+        val retry = posts("/chats/$secondChat/messages").single()
+        assertEquals("Bonjour", retry.getValue("text").jsonPrimitive.content)
+        assertNotEquals(previous, retry.getValue("id").jsonPrimitive.content)
+    }
+
+    @Test
     fun `rotation during an existing conversation upload preserves both retry identifiers`() =
         rotateBeforeLostResponse(context(CREATED), pauseCreation = false)
 

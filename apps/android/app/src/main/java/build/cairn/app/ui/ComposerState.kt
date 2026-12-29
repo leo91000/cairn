@@ -434,7 +434,10 @@ private constructor(
         // one joins.
         fun keyOf(message: EditChatMessage): String {
             val asked = wireJson.encodeToJsonElement(message.copy(mode = "queue", provider = ""))
-            return "${context.draftKey}/${editing.orEmpty()}/$asked/$planApproval/${objective != null}"
+            // The same first draft may move to another agent after access to the first
+            // was revoked. Its previous message ID belongs to that agent's conversation.
+            val destination = context.chatId ?: "${context.draftKey}/$agent"
+            return "$destination/${editing.orEmpty()}/$asked/$planApproval/${objective != null}"
         }
         val key = keyOf(chosen)
         // Another coding agent makes another message. A first try left it to the server when the
