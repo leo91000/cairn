@@ -17,7 +17,9 @@ Choose a path to load its patch in pages. Check mode changes and missing
 final newlines on either side. Mark files read independently on
 each Cairn account. A changed patch opens unread. Wait for a stable comparison
 before commenting, as the next sample replaces the previous one. Select either line number
-to save a private comment. The drafts for a repository and comparison follow
+to save a private comment. The same paste protection as other secondary chat
+fields masks likely credentials. Review comments have no override for false
+positives. The drafts for a repository and comparison follow
 you across revisions. Cairn moves a comment only when its excerpt matches exactly
 one line on that side of both complete files and the new match is visible
 in the patch. Excerpts with redaction markers stay outdated when the file

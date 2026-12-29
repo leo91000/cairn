@@ -1621,3 +1621,130 @@ async fn review_tools_share_patches_but_only_the_reader_can_submit_their_batch_o
     assert_eq!(messages.len(), 1);
     assert!(messages[0].text.contains("Handle startup errors"));
 }
+
+#[tokio::test]
+async fn both_mcp_endpoints_block_sensitive_text_without_a_review_override() {
+    let root = TempDir::new().unwrap();
+    let (s, client) = main_client(&root).await;
+    let sample = "ghp_0123456789abcdefghij";
+    for internal in [false, true] {
+        let invoke = client.caller(internal, &["manage", "run"]);
+        let schema = invoke(
+            "search",
+            json!({
+                "names": ["send_chat_message", "edit_chat_message"],
+                "detail": "schema",
+            }),
+        )
+        .await;
+        assert!(!result(&schema).to_string().contains("allowSensitiveText"));
+
+        let created = invoke("create_chat", json!({})).await;
+        let chat = &result(&created)["id"];
+        let id = uuid::Uuid::new_v4();
+        let queued = invoke(
+            "send_chat_message",
+            json!({
+                "chatId": chat,
+                "message": { "id": id, "text": "Untouched", "mode": "queue" },
+            }),
+        )
+        .await;
+        assert_eq!(result(&queued)["status"], "queued");
+
+        for mut message in [
+            json!({ "text": sample }),
+            json!({ "text": sample, "allowSensitiveText": true }),
+        ] {
+            let edit = invoke(
+                "edit_chat_message",
+                json!({ "chatId": chat, "messageId": id, "message": message }),
+            )
+            .await;
+            message["id"] = json!(uuid::Uuid::new_v4());
+            let send = invoke(
+                "send_chat_message",
+                json!({ "chatId": chat, "message": message }),
+            )
+            .await;
+            for response in [edit, send] {
+                assert_eq!(response["result"]["isError"], true);
+                assert!(!response.to_string().contains(sample));
+            }
+        }
+
+        for (operation, input) in [
+            (
+                "ask_chat_side_question",
+                json!({
+                    "chatId": chat,
+                    "question": { "id": id, "text": sample },
+                }),
+            ),
+            (
+                "answer_chat_question",
+                json!({
+                    "chatId": chat,
+                    "questionId": "question",
+                    "answer": { "id": id, "answers": { "field": { "comment": sample } } },
+                }),
+            ),
+            (
+                "update_chat_followup",
+                json!({
+                    "chatId": chat,
+                    "id": id,
+                    "action": "schedule",
+                    "at": cairn_installation::config::now() + 60_000,
+                    "text": sample,
+                }),
+            ),
+        ] {
+            let response = invoke(operation, input).await;
+            assert_eq!(response["result"]["isError"], true);
+            assert!(response.to_string().contains("Possible secret"));
+            assert!(!response.to_string().contains(sample));
+        }
+        let detail = s.chat_detail(chat.as_str().unwrap()).await.unwrap();
+        assert_eq!(detail["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(detail["messages"][0]["text"], "Untouched");
+        assert!(!detail.to_string().contains(sample));
+    }
+}
+
+#[tokio::test]
+async fn app_false_positive_confirmation_is_scoped_to_one_send_or_edit() {
+    let root = TempDir::new().unwrap();
+    let (s, client) = main_client(&root).await;
+    let created = client.call("create_chat", json!({})).await;
+    let chat = text(result(&created), "id");
+    let app = common::relay_fixture::router(s.clone()).await.unwrap();
+    let owner = common::RelayContext::new(&common::relay_fixture::context(&s).await);
+    let id = uuid::Uuid::new_v4();
+    let path = format!("/api/chats/{chat}/messages");
+    for (method, path, mut body) in [
+        (
+            "POST",
+            path.clone(),
+            json!({ "id": id, "text": "ghp_0123456789abcdefghij" }),
+        ),
+        (
+            "PUT",
+            format!("{path}/{id}"),
+            json!({ "text": "sk-test-0123456789abcdefghij" }),
+        ),
+    ] {
+        let (status, error) = account_http(&app, &owner, method, &path, body.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(error["code"], "sensitive_text");
+        assert!(!error.to_string().contains("0123456789abcdefghij"));
+        let detail = s.chat_detail(chat).await.unwrap();
+        assert!(!detail.to_string().contains(text(&body, "text")));
+
+        body["allowSensitiveText"] = true.into();
+        let (status, sent) = account_http(&app, &owner, method, &path, body.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(sent["text"], body["text"]);
+        assert!(sent.get("allowSensitiveText").is_none());
+    }
+}

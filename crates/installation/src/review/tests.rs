@@ -104,6 +104,12 @@ async fn batches_are_personal_atomic_and_idempotent() {
                     change("b", "2", json!([{"newLine": 1, "text": "another"}])),
                 ],
             )?;
+            let mut unsafe_draft = draft("a", "old", 7);
+            unsafe_draft["comment"] = "MY_SECRET=synthetic-password".into();
+            let error = write(db, "draft", &revision, unsafe_draft).unwrap_err();
+            assert_eq!(error.code.as_deref(), Some("sensitive_text"));
+            assert!(!error.message.contains("synthetic"));
+
             let first = draft("a", "old", 7);
             let one = write(db, "draft", &revision, first.clone())?;
             assert_eq!(one, write(db, "draft", &revision, first.clone())?);

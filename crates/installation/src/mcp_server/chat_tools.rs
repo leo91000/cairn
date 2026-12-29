@@ -564,6 +564,7 @@ pub(crate) async fn invoke(
             | ChatOperationId::SetChatShare
             | ChatOperationId::RevokeChatShare
             | ChatOperationId::UploadChatAttachment
+            | ChatOperationId::ManageSecretRequests
             | ChatOperationId::GetConversationRetention
             | ChatOperationId::SetConversationRetention => authorize,
         }
@@ -911,6 +912,7 @@ pub(crate) async fn invoke(
         | ChatOperationId::SetChatShare
         | ChatOperationId::RevokeChatShare
         | ChatOperationId::UploadChatAttachment
+        | ChatOperationId::ManageSecretRequests
         | ChatOperationId::GetConversationRetention
         | ChatOperationId::SetConversationRetention => Err(Error::not_found("Unknown tool")),
     }

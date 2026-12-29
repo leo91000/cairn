@@ -3,6 +3,10 @@ import type { MessageMode } from './MessageMode'
 import type { PlanApproval } from './PlanApproval'
 
 export interface ChatMessageInput {
+/**
+ * One reviewed false positive in the apps. Unavailable through management tools.
+ */
+  allowSensitiveText?: boolean
   planApproval?: PlanApproval
   id: string
   text: string
@@ -24,4 +28,5 @@ export interface ChatMessageInput {
    */
   goal?: boolean
   speed: string
+
 }

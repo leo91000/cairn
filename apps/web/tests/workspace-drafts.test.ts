@@ -1428,3 +1428,22 @@ it('moves where a draft was going only with the draft itself', () => {
   expect(readWorkspaceDraft(authorized).text).toBe('A later message')
   expect(readDraftTarget(authorized)).toEqual({ agentId: 'main', projectId: '' })
 })
+
+it('keeps recognized secrets out of session drafts and recovery snapshots, even at quota', () => {
+  const secret = 'ghp_0123456789abcdefghij'
+  const session = new Map<string, string>()
+  const local = new Map<string, string>()
+  vi.stubGlobal('localStorage', boundedStorage(local, 100000))
+  vi.stubGlobal('sessionStorage', boundedStorage(session, 10000))
+  saveWorkspaceDraft(chat, `before ${secret} after`, 'false', { scope })
+  expect(readWorkspaceDraft(chat).text).toBe('before ⟦hidden⟧ after')
+  const snapshot = stashAccountDrafts(scope.accountId, scope.installationId)
+  expect(snapshot).toBeTruthy()
+  expect(local.get(backupKey(snapshot!))).toContain('before ⟦hidden⟧ after')
+
+  vi.stubGlobal('sessionStorage', boundedStorage(session, 1))
+  saveWorkspaceDraft(chat, `next ${secret} after`, 'false', { scope })
+  expect(readWorkspaceDraft(chat).text).toBe('next ⟦hidden⟧ after')
+  expect([...local.values()].join('')).toContain('next ⟦hidden⟧ after')
+  expect([...session.values(), ...local.values()].join('')).not.toContain(secret)
+})

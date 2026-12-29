@@ -568,7 +568,7 @@ private fun WorkspaceApp(
     /** The main agent writes rules: these words wait in a new conversation with it. */
     fun askMain(text: String) {
         val draft = newDraftKey()
-        vm.chatDrafts[draft] = ChatDraft(text = text)
+        vm.chatDrafts[draft] = ChatDraft(text = safeDraftText(text))
         backdrop.request()
         launcher.launch()
         nav.navigate("new-chat?agent=$MAIN_AGENT_ID&project=&draft=${segment(draft)}")

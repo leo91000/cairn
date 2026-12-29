@@ -445,6 +445,7 @@ private fun ReviewDiff(state: CodeReviewState, file: ReviewFile, detail: ReviewD
 @Composable
 private fun ReviewEditor(state: CodeReviewState, target: ReviewAnchor) {
     var comment by remember(target) { mutableStateOf("") }
+    val (field, edit) = protectedEditor(comment) { comment = it }
     val exceedsLimit = comment.codePointCount(0, comment.length) > 2000
     val id = remember(target, comment.trim()) { UUID.randomUUID() }
     val side = if (target.side == "old") "Avant" else "Après"
@@ -456,8 +457,8 @@ private fun ReviewEditor(state: CodeReviewState, target: ReviewAnchor) {
             overflow = TextOverflow.Ellipsis,
         )
         OutlinedTextField(
-            comment,
-            { comment = it },
+            field,
+            edit,
             Modifier.fillMaxWidth().testTag("review-comment"),
             enabled = !state.busy,
             maxLines = 4,

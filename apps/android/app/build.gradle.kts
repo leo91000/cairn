@@ -1,3 +1,4 @@
+import groovy.json.JsonOutput
 import java.io.IOException
 import java.net.ConnectException
 import java.net.SocketTimeoutException
@@ -79,6 +80,13 @@ android {
             "String",
             "BEACON_SERVICE_ORIGIN",
             "\"${beaconOrigin.removeSuffix("/")}\"",
+        )
+        buildConfigField(
+            "String",
+            "SENSITIVE_PATTERNS",
+            JsonOutput.toJson(
+                rootProject.file("../../crates/contracts/src/sensitive-patterns.json").readText()
+            ),
         )
         firebaseConfiguration.forEach { (name, value) ->
             buildConfigField("String", "FIREBASE_$name", "\"$value\"")
@@ -187,6 +195,7 @@ tasks.withType<Test>().configureEach {
         systemProperty(property, fixture.absolutePath)
     }
 
+    corpus("cairn.sensitiveTextCorpus", "sensitive-text.json")
     corpus("cairn.activityCorpus", "activity-events.json")
     corpus("cairn.timelineCorpus", "timeline-corpus.json")
     corpus("cairn.pluginFormCorpus", "plugin-form-values.json")

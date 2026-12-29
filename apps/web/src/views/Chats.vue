@@ -97,6 +97,7 @@ import AssistantPicker from '../components/AssistantPicker.vue'
 import AttachMenu from '../components/AttachMenu.vue'
 import ChatFollowups from '../components/ChatFollowups.vue'
 import ChatQuestions from '../components/ChatQuestions.vue'
+import ChatSecretRequests from '../components/ChatSecretRequests.vue'
 import ChatSideQuestions from '../components/ChatSideQuestions.vue'
 import ChatSwitcher from '../components/ChatSwitcher.vue'
 import ComposerAttachments from '../components/ComposerAttachments.vue'
@@ -190,6 +191,8 @@ import {
   headerStatus,
   isExclusivelySuspended,
 } from '../run-status'
+import { secretDraft } from '../secret-draft'
+import { redactSecrets } from '../sensitive-text'
 import { phoneLayoutKey } from '../settings-paths'
 import { backgroundWait, identityColor } from '../signal'
 import { chatSkills } from '../skill-mentions'
@@ -292,7 +295,37 @@ const restoringMotion = provideLiveMoments(
   () => !live.synced.value || catchingUp.value,
   () => live.replayRevision.value,
 )
-const draft = ref('')
+const textarea = ref<InstanceType<typeof SkillTextarea>>()
+const privacy = secretDraft(count => analytics.track('secret_detected', { count }))
+const {
+  draft,
+  detections,
+  hideNext,
+  reviewItems,
+} = privacy
+
+watch([chatId, draftAgent, draftProject, linkedProject, () => state.accountId, () => state.installationId, () => state.signingOut], privacy.forget, { flush: 'sync' })
+window.addEventListener('pagehide', privacy.forget)
+onBeforeUnmount(() => {
+  window.removeEventListener('pagehide', privacy.forget)
+  privacy.forget()
+})
+
+function hidePaste() {
+  hideNext.value = !hideNext.value
+  if (hideNext.value)
+    analytics.track('secret_reviewed', { action: 'hide' })
+  textarea.value?.focus()
+}
+
+function discardSecrets(marker?: string) {
+  analytics.track('secret_reviewed', { action: 'remove' })
+  if (marker)
+    privacy.remove(marker)
+  else
+    privacy.forget()
+}
+
 const model = ref('')
 const reasoning = ref('')
 const speed = ref('')
@@ -385,7 +418,6 @@ const sideQuestionCounts = computed(() => {
 
   return counts
 })
-const textarea = ref<InstanceType<typeof SkillTextarea>>()
 const assistantPicker = ref<InstanceType<typeof AssistantPicker>>()
 const composerForm = ref<HTMLFormElement>()
 const installation = inject(installationKey, null)
@@ -633,6 +665,15 @@ function mayWorkIn(id: string, project: string) {
 let started = startingTarget()
 const agentId = ref(started.agentId)
 const projectId = ref(started.projectId)
+watch([agentId, projectId], privacy.forget, { flush: 'sync' })
+watch(editing, (id) => {
+  // A returned edit stays in the same composer. Clear its selection, but
+  // retain its originals while their markers remain in this draft.
+  if (id)
+    privacy.forget()
+  else
+    privacy.revoke()
+}, { flush: 'sync' })
 const keepsStart = () => agentId.value === started.agentId && projectId.value === started.projectId
 
 // Only the reader's own choice changes where the message being written goes.
@@ -956,7 +997,7 @@ let readingRevision = 0
 const canFoldComposer = computed(() => !!detail.value && timeline.value.length > 0
   && !readOnly.value && !noAgent.value && !editing.value && !held.value && !pending.value.length
   && !responding.value && !quota.value && !detail.value.wakeup && !canStopRun(detail.value.execution) && !planning.value
-  && !attachments.value.length && !dragging.value && !submitting.value && !detail.value.codingAgentSwitch)
+  && !reviewItems.value.length && !hideNext.value && !attachments.value.length && !dragging.value && !submitting.value && !detail.value.codingAgentSwitch)
 const compactComposer = computed(() => canFoldComposer.value && !writing.value)
 
 watch(streamPath, () => {
@@ -1137,7 +1178,7 @@ function loadDraft({ keepPlanning = false, previousKey, afresh = false }: { keep
     const conversationText = window.location.pathname === '/chats'
       ? takeTransferredConversationText(draftScope.accountId, draftScope.installationId)
       : undefined
-    draft.value = conversationText ?? saved.text ?? ''
+    privacy.restore(conversationText ?? saved.text ?? '')
     if (saved.plan !== null || !keepPlanning)
       planning.value = saved.plan === 'true'
     if (conversationText !== undefined) {
@@ -1165,7 +1206,7 @@ const stopDraftCleanup = onDraftCleanup((matches) => {
   if (matches(draftKey)) {
     draftKey = ''
     draftEdited = false
-    draft.value = ''
+    privacy.restore('')
     planning.value = false
   }
 })
@@ -1344,6 +1385,7 @@ async function focusNewComposer(withContext = false) {
 }
 
 function replaceComposition() {
+  privacy.forget()
   const generation = ++compositionGeneration
   busy.value = false
   submitting.value = false
@@ -1453,6 +1495,18 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
   if (goal)
     mode = 'queue'
   const text = planApproval ? 'Implement the plan you proposed.' : command ? command.objective : originalDraft.trim()
+  const approved = planApproval ? [] : detections.value.filter(entry => entry.include).map(entry => entry.marker)
+  const deliveryText = planApproval
+    ? { text }
+    : privacy.prepare(text, count =>
+        // Ask synchronously so navigation or another edit cannot change the confirmed message.
+        // eslint-disable-next-line no-alert
+        window.confirm(`Send ${count} hidden ${count === 1 ? 'value' : 'values'} as ordinary text? Only confirm if the detection was wrong. The agent will receive the text and it will be stored in this conversation.`))
+  if (!deliveryText)
+    return
+  if (approved.length)
+    analytics.track('secret_reviewed', { action: 'include' })
+
   // Submission authority belongs to the originating draft, never the draft
   // navigation might load while creation or attachment uploads are outstanding.
   const requestedPlan = !planApproval && originalPlan
@@ -1517,6 +1571,7 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
     const keyOf = (changes = {}) => JSON.stringify({
       chatId: chat.id,
       editing: editingMessage,
+      approved,
       ...content,
       ...changes,
       mode: '',
@@ -1553,11 +1608,13 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
       }
     }
 
+    // Only the confirmed HTTP request may contain the original false positive.
+    // Retry state and the optimistic message keep the redacted version.
+    const message = { ...submission.message, ...deliveryText }
     if (editingMessage) {
-      await editChatMessage(api, { chatId: chat.id, messageId: editingMessage, message: submission.message })
+      await editChatMessage(api, { chatId: chat.id, messageId: editingMessage, message })
     }
     else {
-      const message = submission.message
       await sendChatMessage(api, { chatId: chat.id, message })
       analytics.track('conversation_message_sent', {
         coding_agent: choices.provider || undefined,
@@ -2088,10 +2145,28 @@ async function update(message: ChatMessage, mode?: 'steer') {
   error.value = ''
   try {
     const reference = { chatId: message.chatId, messageId: message.id }
-    if (mode)
-      await editChatMessage(api, { ...reference, message: { ...message, mode, attachmentIds: message.attachments.map(attachment => attachment.id) } })
-    else
+    if (mode) {
+      const detected = redactSecrets(message.text) !== message.text
+      // The queue contains ordinary chat text. An earlier confirmation applied
+      // only to the original send, never to a later change in delivery.
+      // eslint-disable-next-line no-alert
+      if (detected && !window.confirm('This queued message may contain a secret. Send it to the agent now? Only confirm if the detection was wrong.'))
+        return
+      if (detected)
+        analytics.track('secret_reviewed', { action: 'include' })
+      await editChatMessage(api, {
+        ...reference,
+        message: {
+          ...message,
+          mode,
+          attachmentIds: message.attachments.map(attachment => attachment.id),
+          ...(detected ? { allowSensitiveText: true } : {}),
+        },
+      })
+    }
+    else {
       await deleteChatMessage(api, reference)
+    }
   }
   catch (e) {
     if (generation === compositionGeneration && message.chatId === selectedChatId.value)
@@ -2196,7 +2271,7 @@ watch([() => detail.value?.messages, () => state.accountId, readOnly, inactive, 
     // The message comes back as written: its plan request and agent choices included.
     // A draft already written keeps its own agent choices; a plan request stays one either way.
     const empty = !hasDraft.value
-    const composer = restoredComposer(returned, draft.value, chat.goal)
+    const composer = restoredComposer(returned, draft.value, chat.goal, privacy.returnedText)
     draft.value = composer.text
     restoreAttachments(composer.attachments)
     if (empty) {
@@ -2727,6 +2802,13 @@ function key(event: KeyboardEvent) {
             >
               Cleanup will retry: {{ detail.environmentError }}
             </UiNotice>
+            <ChatSecretRequests
+              v-if="detail && !readOnly && detail.id === selectedChatId && state.installationRole === 'owner'"
+              :key="`${state.accountId}:${state.installationId}:${detail.id}`"
+              :chat-id="detail.id"
+              :agent="headerAgent"
+              :active="active"
+            />
             <ChatQuestions
               v-if="detail"
               ref="questionCard"
@@ -2998,6 +3080,47 @@ function key(event: KeyboardEvent) {
                 <p v-if="goalHint" class="mb-1.5! px-2 text-xs text-muted" data-testid="goal-hint">
                   {{ goalHint }}
                 </p>
+                <div v-if="reviewItems.length || hideNext" class="mb-2 grid max-h-36 gap-2 overflow-auto rounded-xl bg-soft p-2 text-xs">
+                  <p role="status">
+                    {{ hideNext ? 'Your next text paste will be hidden.' : 'Possible secrets removed. Only the numbered markers will be saved in drafts.' }}
+                    <button
+                      v-if="hideNext"
+                      type="button"
+                      class="font-semibold text-accent"
+                      @click="hidePaste"
+                    >
+                      Cancel hidden paste
+                    </button>
+                    Detection can miss secrets. For passwords, ask the agent to request a private 1Password fill.
+                  </p>
+                  <div v-if="reviewItems.length" class="flex flex-wrap items-center gap-2">
+                    <div v-for="{ marker, entry } in reviewItems" :key="marker" class="inline-flex flex-wrap items-center gap-2 rounded-xl border border-line bg-surface px-2 py-1">
+                      <label v-if="entry" class="inline-flex! flex-row! items-center gap-1 text-xs!">
+                        <input v-model="entry.include" type="checkbox" :disabled="busy">
+                        {{ marker }} · Not a secret, include on send
+                      </label>
+                      <span v-else>{{ marker }} · Original forgotten</span>
+                      <button
+                        type="button"
+                        class="font-semibold text-accent"
+                        :aria-label="`Remove ${marker}`"
+                        :disabled="busy"
+                        @click="discardSecrets(marker)"
+                      >
+                        Remove
+                      </button>
+                    </div>
+                    <button
+                      v-if="detections.length"
+                      type="button"
+                      class="font-semibold text-accent"
+                      :disabled="busy"
+                      @click="discardSecrets()"
+                    >
+                      Forget originals
+                    </button>
+                  </div>
+                </div>
                 <div class="composer-entry">
                   <SkillTextarea
                     ref="textarea"
@@ -3005,11 +3128,14 @@ function key(event: KeyboardEvent) {
                     :compact="compactComposer"
                     :skills="skills"
                     aria-label="Message"
+                    autocomplete="off"
+                    :spellcheck="false"
                     :disabled="readOnly || noAgent"
                     :placeholder="compactComposer ? `Message ${headerAgent}…` : readOnly || noAgent ? 'Only people with access to this agent can write here' : planning ? 'Describe what to plan… The agent proposes without changing anything' : liveWait?.wakeup ? (held ? 'Add to the queue — this cancels the wait' : 'Reply now — this cancels the wait') : diskWait ? 'Add a message…' : steers ? 'Message the agent while it works…' : responding ? 'Add a follow-up…' : skills.length ? `${centred && !detail ? 'Give a task to an agent' : 'Message your agent'}… Type $ for skills` : centred && !detail ? 'Give a task to an agent…' : 'Message your agent…'"
                     :menu-below="centred"
                     :rows="feedShown ? 1 : 2"
                     maxlength="50000"
+                    @paste="privacy.paste"
                     @focus="beginWriting"
                     @input="beginWriting"
                     @click="beginWriting"
@@ -3021,8 +3147,11 @@ function key(event: KeyboardEvent) {
                   <div class="flex min-w-0 flex-1 items-center gap-1" :class="{ 'flex-wrap gap-y-2': centred }">
                     <AttachMenu
                       :trigger-class="iconButton"
-                      :disabled="busy || readOnly || noAgent || attachments.length >= MAX_ATTACHMENTS"
+                      :disabled="busy || readOnly || noAgent"
+                      :full="attachments.length >= MAX_ATTACHMENTS"
+                      :hiding="hideNext"
                       @files="addFiles"
+                      @hide-paste="hidePaste"
                     />
                     <ComposerTarget
                       v-if="centred && !detail && targetReady"
@@ -3070,7 +3199,7 @@ function key(event: KeyboardEvent) {
                        leftover draft cannot be sent, so stopping stays offered. -->
                   <div class="flex shrink-0 items-center gap-1">
                     <button
-                      v-if="detail && !editing && !readOnly && !noAgent && !planning && !attachments.length && !compactComposer && !goalCommand(draft)"
+                      v-if="detail && !editing && !readOnly && !noAgent && !planning && !attachments.length && !detections.some(entry => entry.include) && !compactComposer && !goalCommand(draft)"
                       type="button"
                       class="round-action text-muted hover:bg-hover"
                       aria-label="Schedule message"

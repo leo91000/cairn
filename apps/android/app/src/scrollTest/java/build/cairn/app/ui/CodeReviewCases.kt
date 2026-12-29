@@ -111,7 +111,7 @@ abstract class CodeReviewCases {
                     id = "next",
                     line = 9,
                     side = "new",
-                    comment = "Second page",
+                    comment = "Second page [secret retiré]",
                     excerpt = "next",
                 )
             val two = marked.copy(drafts = listOf(old, next))
@@ -141,7 +141,7 @@ abstract class CodeReviewCases {
             await("+ next")
             annotate("Avant, ligne 8", old.comment)
             await("Annotations (1)")
-            annotate("Après, ligne 9", next.comment)
+            annotate("Après, ligne 9", "Second page MY_SECRET=synthetic-password")
             await("Annotations (2)")
             compose.onNodeWithContentDescription("Retour").performClick()
             click("b.txt")

@@ -23,6 +23,7 @@ import {
   reviewSession,
   reviewTitles,
 } from '../code-review'
+import { guardChatInput } from '../guard-chat-input'
 import {
   Check,
   FileCode,
@@ -461,6 +462,8 @@ watch([
           :disabled="writing"
           rows="4"
           required
+          @paste.capture="guardChatInput"
+          @input.capture="guardChatInput"
           @input="updateCommentId"
         />
       </label>
