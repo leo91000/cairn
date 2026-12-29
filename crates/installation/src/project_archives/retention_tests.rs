@@ -609,7 +609,7 @@ async fn a_push_is_not_prepared_only_to_be_trimmed() {
         let inventory = Inventory::of_manager(cache.data()).await.unwrap();
         let inventory = inventory.replacing("a", &cache.path("a-new"));
         assert!(inventory.is_replacement());
-        inventory.background_fits(bytes, inventory.budget(Usable::of_node(usable)))
+        inventory.background_fits(bytes, inventory.budget_for(Usable::of_node(usable), bytes))
     };
     // With less than the target free, trimming starts at the floor.
     for usable in [0, 40 * GIB, KEEP_FREE + GIB] {

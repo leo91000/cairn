@@ -46,7 +46,10 @@ impl Session {
     }
 
     async fn receive_plan(&self, defer: bool, observation: &mut PlanObservation) -> Result<Value> {
-        let request = json!({ "deferArchives": defer });
+        let request = json!({
+            "deferArchives": defer,
+            crate::project_archives::LARGE_ARCHIVES: true,
+        });
         let response = send(self, "plan", &request).await?;
         observation.responded(&response);
         let response = accept(response, "plan").await?;

@@ -80,10 +80,15 @@ current branch cannot select an older version.
 
 This costs a local ZIP read and space for repacking. Large replacements may
 save little. No predecessor is pinned against a start for a future refresh.
-The node still downloads a complete ZIP on a miss. The two versions can
-exceed the cache budget together, and a speculative delta scan can make a
-miss slower. The transfer protocol, node admission and exact-hit path are
-unchanged.
+On a reserved miss of at least 16 MiB, the node looks for another cached
+ZIP of the same project in its catalogue or its last 256 foreground hints.
+The connector keeps these hints in memory until restart, independently of
+eviction. It can offer up to 2,048 BLAKE3 hashes of content-defined blocks
+(2–8 MiB except the last). An authorized manager sends matching block
+indices and the remaining bytes. The node still reserves and writes a full ZIP.
+Losing the predecessor mid-transfer can interrupt it. A saved partial takes
+priority and resumes by byte offset. Serialized transfers, missing predecessors
+and older managers use the full ZIP. An exact hit skips the block scan.
 
 Only repository seeds are shared. Credentials, generated homes, installed skills
 and files edited in a conversation are excluded. The seed retains the available Git history,
@@ -93,8 +98,9 @@ Downloads verify both encoded length and BLAKE3 before atomic publication. A
 foreground cache hit on either the master or node is rehashed before it becomes
 a conversation seed, including ZIP names and Unix permissions outside payload CRCs.
 
-A project set of more than 2 GiB of encoded archives keeps the established
-file-transfer path, as does a single archive above that size. The node
+The encoded limit for a single ZIP and for all archives of one start is
+4 GiB minus one byte. Older nodes without `largeArchives` retain the 2 GiB
+limit. Projects exceeding these bounds use file transfer when allowed. The node
 also reclaims unpinned old objects against actual pool pressure, reserving room
 for missing downloads and the final extracted filesystem before admission. Initial
 home/configuration, project and inbox transfers can reclaim unused archives
@@ -207,8 +213,9 @@ of `room / 4`, and keeps the smaller result.
   does not expire anything, so the target does not apply to the manager.
 - **Small projects.** One ninth of the budget is out of reach of archives above
   128 MiB, so a large project cannot push out all the small ones.
-- **Starts.** A start may always use 2.25 GiB, the largest archive plus the small
-  share, whatever the budget. Beyond its budget it evicts superseded archives, the previous
+- **Starts.** A start may always use 2.25 GiB, enough for a 2 GiB archive and
+  the small share. When a larger verified ZIP fits its staging reservation
+  but exceeds cache capacity, the node links it only into the run. Beyond its budget it evicts superseded archives, the previous
   revision of its own project included, then the least recently used ones, and only
   when that makes the new archive fit.
 - **Background work.** Builds, refreshes and preloads replace superseded archives
@@ -222,7 +229,7 @@ of `room / 4`, and keeps the smaller result.
   charged for it only while it is current, because it then stays after the run.
 - **New revisions.** An archive that replaces one of its own project may exceed the
   budget by half, up to where trimming starts, or use 2.25 GiB. On a node with less than
-  about 2 GiB left beyond the target, only the latter. Otherwise a push would cost a
+  the larger of 2 GiB and the incoming ZIP size left beyond the target, only the latter. Otherwise a push would cost a
   project in use its place after a small loss of free space, while idle projects keep
   theirs. A build and its archive are judged by the space free before the build, because
   its checkout goes away when it ends.
@@ -258,7 +265,7 @@ which no run used it. Other superseded archives stay until their space is needed
 Markers and indexes of projects that no longer exist, or now use local mode, go after a
 day without use. Those of a project whose base branch, source or location changed go at
 the next pass, since it needs another archive. Losing a marker or `node-catalog` changes
-only the order of eviction, and which archives give way to a preload. Without its index, an archive on the manager is deleted, and the
+eviction order, preload choices and the availability of block reuse. Without its index, an archive on the manager is deleted, and the
 project is cloned again.
 
 Each manager checkout logs `project_archive_checkout` and each eviction logs
@@ -412,7 +419,9 @@ not an independent copy: if the disk damages them after preparation, a start tha
 not reached its node fails with a checksum error instead of using them or a newer
 commit. New conversations discard the damaged cache entry and clone again. A manager version older than pins cannot restore a conversation
 prepared with one; its node files are unaffected, but do not roll back past this
-change without expanding or expiring those environments.
+change without expanding or expiring those environments. The same precaution
+applies to pins larger than 2 GiB before rolling back to a manager enforcing
+the previous 2 GiB limit, even if it understands pins.
 
 An interrupted seed HTTP body returns a transport error before replacing host
 staging. Its partial temporary tree is discarded and the previous tree is retained.

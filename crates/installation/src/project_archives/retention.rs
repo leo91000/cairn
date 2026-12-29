@@ -5,7 +5,7 @@
 //! first. An archive that a run still links occupies its blocks whatever the
 //! cache does, so it is neither charged to a start nor evicted.
 use super::{
-    Archive, MAX_ARCHIVE_BYTES,
+    Archive, LEGACY_ARCHIVE_BYTES, MAX_ARCHIVE_BYTES,
     catalog::Catalog,
     node::{SUPERSEDED_GRACE, partial},
 };
@@ -17,8 +17,8 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-/// Room for the largest archive beside the share kept for small projects.
-const FLOOR: u64 = MAX_ARCHIVE_BYTES / 8 * 9;
+/// Keep the same floor on small disks. Larger ZIPs require actual headroom.
+const FLOOR: u64 = LEGACY_ARCHIVE_BYTES / 8 * 9;
 const CEILING: u64 = 8 * FLOOR;
 /// One part in this many of the budget is out of reach of large archives.
 const SMALL_SHARE: u64 = 9;
@@ -113,6 +113,11 @@ impl Budget {
     /// Whether `load` fits, or at least `incoming`, which it includes.
     fn accepts(self, load: Load, incoming: Option<u64>) -> bool {
         self.admits(load) || incoming.is_some_and(|bytes| self.shares(load, bytes))
+    }
+
+    pub(super) fn fits_start(self, bytes: u64) -> bool {
+        self.at_least(Self::floor())
+            .admits(Load::default().with(bytes))
     }
 
     fn admits(self, load: Load) -> bool {
@@ -291,6 +296,10 @@ impl Inventory {
     /// cache holds, so it has until the next trim: a project in use must not lose its
     /// place to idle ones when free space drops a little.
     pub(super) fn budget(&self, usable: Usable) -> Budget {
+        self.budget_for(usable, MAX_ARCHIVE_BYTES)
+    }
+
+    pub(super) fn budget_for(&self, usable: Usable, incoming: u64) -> Budget {
         let room = usable.with(self.evictable_bytes());
         let mut budget = Budget::for_room(room.disk, 0);
         if let Some(bytes) = room.budget {
@@ -299,7 +308,7 @@ impl Inventory {
         if self.replacement {
             // Its own archive takes space before that trim measures it.
             let left = usable.budget;
-            let left = left.map(|bytes| bytes.saturating_sub(MAX_ARCHIVE_BYTES));
+            let left = left.map(|bytes| bytes.saturating_sub(incoming.max(LEGACY_ARCHIVE_BYTES)));
             self.trim_limit(budget, left)
         } else {
             budget

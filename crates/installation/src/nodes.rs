@@ -1184,6 +1184,10 @@ pub async fn internal(State(app): State<App>, request: Request) -> Result<Json<V
             let mut offers = crate::project_archives::catalog(s, &node).await?;
             if input.body[crate::project_archives::ADAPTIVE_CACHE] != true {
                 crate::project_archives::limit_to_fixed_cache(&mut offers);
+            } else if input.body[crate::project_archives::LARGE_ARCHIVES] != true {
+                offers.retain(|entry| {
+                    entry.archive.bytes <= crate::project_archives::LEGACY_ARCHIVE_BYTES
+                });
             }
             serde_json::to_value(offers)?
         }
