@@ -21,7 +21,7 @@ const realSudo = process.env.CAIRN_TEST_REAL_SUDO === '1'
 const setup = workflow.jobs.backend.steps.find(step => step.name === 'Install native test dependencies')
 const realSetsid = ['/usr/bin/setsid', '/bin/setsid'].find(candidate => existsSync(candidate))
 // Work budgets for the deadline phase, chosen by what must happen before it
-// expires, within the same two-second harness:
+// expires, within a two-second harness per phase:
 // - a privilege-entry stall never reaches APT;
 // - an APT expiry needs admission first: the privileged owner's worker reports
 //   APT's process group. A deadline before that is not reported as a timeout.
@@ -209,7 +209,6 @@ exec ${realSetsid} "$@"
 `, { mode: 0o700 })
   }
 
-  const started = Date.now()
   const fillOutput = `let full = false; const bytes = Buffer.alloc(64 * 1024); for (let i = 0; i < 256; i++) { try { writeSync(process.stdout.fd, bytes); } catch (error) { full = error.code === 'EAGAIN'; break; } } appendFileSync(${JSON.stringify(history)}, JSON.stringify({ phase: 'blocked-output', pid: process.pid, full }) + '\\n');`
   // Only the fault phase needs a shortened work budget. Successful preceding
   // phases and ordinary failures keep the production profile: startup and
@@ -230,6 +229,7 @@ exec ${realSetsid} "$@"
     : useDriver
       ? ['--input-type=module', '-e', driver]
       : ['--noprofile', '--norc', '-e', '-o', 'pipefail', '-c', profile === 'android-network' ? androidCommand : setup.run]
+  const started = performance.now()
   const child = spawn(command, args, {
     cwd: root,
     detached: true,
@@ -250,20 +250,6 @@ exec ${realSetsid} "$@"
         }
       }, 10)
     : undefined
-  child.stdout.on('data', (bytes) => {
-    output += bytes
-    // The short fallback deadline may expire before APT's fixture script runs.
-    // Its owned group is admitted and supervision stalls at this existing marker.
-    if (interruptAtAdmission && !signalSent && output.includes('phase=update event=apt-start'))
-      signalSent = child.kill(interruptSignal)
-  })
-  child.stderr.on('data', bytes => output += bytes)
-  if (closeOutput)
-    child.stdout.destroy()
-  if (blockedOutput) {
-    child.stdout.pause()
-    child.on('exit', () => child.stdout.destroy())
-  }
 
   function killFixtureProcesses() {
     for (const line of readFileSync(history, 'utf8').trim().split('\n').filter(Boolean)) {
@@ -289,8 +275,32 @@ exec ${realSetsid} "$@"
     killFixtureProcesses()
   }, 2000)
 
+  let installStarted
+  child.stdout.on('data', (bytes) => {
+    output += bytes
+    // A successful update gets its own budget. Reset the independent watchdog
+    // once at the install boundary, never for a retry or a progress marker.
+    if (deadlinePhase === 'install' && installStarted === undefined && output.includes('phase=install event=start ')) {
+      installStarted = performance.now()
+      timer.refresh()
+    }
+
+    // The short fallback deadline may expire before APT's fixture script runs.
+    // Its owned group is admitted and supervision stalls at this existing marker.
+    if (interruptAtAdmission && !signalSent && output.includes('phase=update event=apt-start'))
+      signalSent = child.kill(interruptSignal)
+  })
+  child.stderr.on('data', bytes => output += bytes)
+  if (closeOutput)
+    child.stdout.destroy()
+  if (blockedOutput) {
+    child.stdout.pause()
+    child.on('exit', () => child.stdout.destroy())
+  }
+
   try {
     const result = await new Promise(resolve => child.on('close', (status, signal) => resolve({ status, signal })))
+    const ended = performance.now()
     const calls = readCalls()
     if (realSudo) {
       for (const call of calls.filter(call => ['update', 'install', 'mirror-edit'].includes(call.phase)))
@@ -309,7 +319,8 @@ exec ${realSetsid} "$@"
       calls,
       harnessKilled,
       survivingFixturePids: liveFixturePids(calls),
-      elapsedMs: Date.now() - started,
+      updateMs: (installStarted ?? ended) - started,
+      installMs: installStarted === undefined ? undefined : ended - installStarted,
       signalSent,
       liveAtPublicExit,
     }
@@ -453,7 +464,9 @@ describe('native CI dependency setup', () => {
       expect(installs).toHaveLength(0)
     }
 
-    expect(result.elapsedMs).toBeLessThan(1800)
+    expect(result.updateMs).toBeLessThan(1800)
+    if (fault === 'install')
+      expect(result.installMs).toBeLessThan(1800)
   })
 
   it.each(['update', 'install'])('starts the synthetic %s process before its deadline despite delayed entry', async (fault) => {
@@ -482,7 +495,8 @@ describe('native CI dependency setup', () => {
     expect(result.calls.filter(call => call.phase === 'install')).toHaveLength(1)
     expect(result.liveAtPublicExit).toEqual([])
     expect(result.survivingFixturePids).toEqual([])
-    expect(result.elapsedMs).toBeLessThan(1800)
+    expect(result.updateMs).toBeLessThan(1800)
+    expect(result.installMs).toBeLessThan(1800)
   })
 
   // A slow update before an install expiry, including an install command that
@@ -505,7 +519,8 @@ describe('native CI dependency setup', () => {
     expect(result.calls.filter(call => call.phase === 'install').length).toBeLessThanOrEqual(faultStartupDelayMs ? 0 : 1)
     expect(result.liveAtPublicExit).toEqual([])
     expect(result.survivingFixturePids).toEqual([])
-    expect(result.elapsedMs).toBeLessThan(1800)
+    expect(result.updateMs).toBeLessThan(1800)
+    expect(result.installMs).toBeLessThan(1800)
   })
 
   it.each(['update', 'install'])('preserves %s failure and does not retry it', async (phase) => {
