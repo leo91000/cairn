@@ -7,9 +7,9 @@ mod blocked_turn;
 
 use crate::common;
 
+mod github_links;
 mod groups;
 mod pr_checks;
-mod github_links;
 
 use cairn_installation::{
     chats::wait_for,

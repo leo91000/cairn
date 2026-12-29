@@ -678,9 +678,12 @@ fn github_hint(condition: &Value, name: &str, payload: &Value) -> bool {
                 && payload["workflow_run"]["id"].as_u64().is_some()
                 && payload["workflow_run"]["id"] == condition["runId"]
         }
-        Some("github_follow") => same_sha || payload["number"] == condition["number"]
-            || payload["issue"]["number"] == condition["number"]
-            || payload["pull_request"]["number"] == condition["number"],
+        Some("github_follow") => {
+            same_sha
+                || payload["number"] == condition["number"]
+                || payload["issue"]["number"] == condition["number"]
+                || payload["pull_request"]["number"] == condition["number"]
+        }
         Some("github_pr_checks") if name == "pull_request" => {
             payload["number"].as_u64().is_some() && payload["number"] == condition["prNumber"]
         }
@@ -699,7 +702,14 @@ pub(super) fn github_webhook(
 ) -> Result<bool> {
     if !matches!(
         name,
-        "workflow_run" | "pull_request" | "check_run" | "check_suite" | "status" | "pull_request_review" | "issues" | "issue_comment"
+        "workflow_run"
+            | "pull_request"
+            | "check_run"
+            | "check_suite"
+            | "status"
+            | "pull_request_review"
+            | "issues"
+            | "issue_comment"
     ) {
         return Ok(false);
     }

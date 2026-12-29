@@ -460,7 +460,8 @@ pub(crate) async fn invoke(
         ChatOperationId::ResumeChat
             | ChatOperationId::ResumeChatWait
             | ChatOperationId::SwitchChatCodingAgent
-    ) || (operation == ChatOperationId::UpdateGithubLinks && args["action"] == "wait")
+    ) || (operation == ChatOperationId::UpdateGithubLinks
+        && args["action"] == "wait")
         || (operation == ChatOperationId::SetChatPaused && args["paused"] != true)
         || (operation == ChatOperationId::UpdateChatGoal && args["action"] == "resume");
     if origin.known() {
@@ -640,19 +641,31 @@ pub(crate) async fn invoke(
         }
         ChatOperationId::ListGithubLinks => {
             let input = serde_json::from_value(args)?;
-            if member.is_some() { crate::agent_access::confirm_memberships(s).await; }
-            s.store.read_snapshot(move |db| {
-                authorize.authorize(db)?;
-                Ok(serde_json::to_value(chats::github::list(db, &input, reader.as_deref(), member.as_deref())?)?)
-            }).await
+            if member.is_some() {
+                crate::agent_access::confirm_memberships(s).await;
+            }
+            s.store
+                .read_snapshot(move |db| {
+                    authorize.authorize(db)?;
+                    Ok(serde_json::to_value(chats::github::list(
+                        db,
+                        &input,
+                        reader.as_deref(),
+                        member.as_deref(),
+                    )?)?)
+                })
+                .await
         }
         ChatOperationId::UpdateGithubLinks => {
             let input = serde_json::from_value(args)?;
             commit_authority.recheck().await?;
-            let links = s.store.transaction(move |db| {
-                commit_authority.authorize(db)?;
-                chats::github::update(db, &input, reader.as_deref(), member.as_deref(), &origin)
-            }).await?;
+            let links = s
+                .store
+                .transaction(move |db| {
+                    commit_authority.authorize(db)?;
+                    chats::github::update(db, &input, reader.as_deref(), member.as_deref(), &origin)
+                })
+                .await?;
             s.worker.notify();
             s.plugins.github_changed.notify_one();
             s.plugins.conditions_changed.notify_one();
