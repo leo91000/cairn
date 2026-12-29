@@ -3,6 +3,7 @@
 mod acp;
 mod antigravity;
 pub mod antigravity_runtime;
+pub(crate) mod catalog;
 mod claude;
 pub mod claude_process;
 pub mod claude_session;
@@ -10,6 +11,8 @@ mod codex;
 pub(crate) mod codex_background;
 pub(crate) mod codex_login;
 pub mod codex_process;
+mod generic;
+pub(crate) mod generic_runtime;
 pub mod mcp;
 mod opencode;
 pub mod opencode_runtime;
@@ -204,6 +207,7 @@ impl Provider {
             Self::Claude => &claude::Claude,
             Self::Opencode => &opencode::Opencode,
             Self::Antigravity => &antigravity::Antigravity,
+            Self::Acp => &generic::Acp,
         }
     }
 }

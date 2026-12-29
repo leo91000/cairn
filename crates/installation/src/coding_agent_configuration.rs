@@ -47,16 +47,17 @@ pub(crate) fn parse(provider: Provider, document: &str) -> Result<Value> {
                 .map_err(|error| Error::bad(format!("Invalid TOML: {}", error.message())))?;
             serde_json::to_value(value)?
         }
-        Provider::Claude | Provider::Antigravity if document.trim().is_empty() => json!({}),
-        Provider::Claude | Provider::Antigravity => {
-            serde_json::from_str(document).map_err(|error| {
+        Provider::Claude | Provider::Antigravity | Provider::Acp if document.trim().is_empty() => {
+            json!({})
+        }
+        Provider::Claude | Provider::Antigravity | Provider::Acp => serde_json::from_str(document)
+            .map_err(|error| {
                 Error::bad(format!(
                     "Invalid JSON at line {}, column {}.",
                     error.line(),
                     error.column()
                 ))
-            })?
-        }
+            })?,
         Provider::Opencode if document.trim().is_empty() => json!({}),
         Provider::Opencode => {
             jsonc_parser::parse_to_serde_value(document, &document::options(provider)).map_err(
@@ -194,7 +195,7 @@ fn mappings(provider: Provider) -> &'static [(&'static str, &'static str)] {
         Provider::Claude => &[("/model", "model"), ("/effortLevel", "reasoning")],
         Provider::Opencode => &[("/model", "model")],
         // `agy` takes its model from Cairn's launch arguments, never from settings.
-        Provider::Antigravity => &[],
+        Provider::Antigravity | Provider::Acp => &[],
     }
 }
 
@@ -309,6 +310,15 @@ pub(crate) fn resolve_fallback(
 /// Validate resolved preferences while preserving empty, inheriting profile fields.
 pub(crate) fn validate_profile(db: &Db<'_>, agent: &Agent) -> Result<()> {
     let provider = Provider::from(agent.settings.provider);
+    if provider == Provider::Acp {
+        let (instance, _) = crate::coding_agent::catalog::selection(&agent.settings.model)?;
+        if !db
+            .coding_account(instance)?
+            .is_some_and(|a| a.provider == provider && a.is_active())
+        {
+            return Err(crate::coding_agent::catalog::invalid_selection());
+        }
+    }
     let mut value = record(db, provider, None)?.value;
     let mut own = record(db, provider, Some(agent.id))?;
     clear_changed_profile_settings(&mut own, db.agent(&agent.id.to_string())?.as_ref(), agent)?;
@@ -654,6 +664,7 @@ fn managed(provider: Provider) -> Vec<ManagedCodingAgentSetting> {
                 "Custom executable commands and their environments are not supported. Use Cairn skills and plugins.",
             ));
         }
+        Provider::Acp => {}
         Provider::Antigravity => {
             entries.push((
                 "permissions.allow / toolPermission / agentMode",
@@ -679,6 +690,9 @@ fn managed(provider: Provider) -> Vec<ManagedCodingAgentSetting> {
 }
 
 pub(crate) fn validate(provider: Provider, value: &Value) -> Result<()> {
+    if provider == Provider::Acp && value != &json!({}) {
+        return Err(Error::bad("ACP instances do not accept native settings."));
+    }
     if provider == Provider::Opencode && contains_interpolation(value) {
         return Err(Error::bad(
             "OpenCode file and environment substitutions are not supported. Use literal configuration values so Cairn can validate and freeze them before execution.",
@@ -806,7 +820,7 @@ pub(crate) fn validate(provider: Provider, value: &Value) -> Result<()> {
             "/tools",
             "/small_model",
         ],
-        Provider::Antigravity => &[],
+        Provider::Antigravity | Provider::Acp => &[],
     };
     for path in blocked {
         if value.pointer(path).is_some() {
@@ -1158,6 +1172,7 @@ fn settings(
                 &[],
             ),
         ],
+        Provider::Acp => &[],
         Provider::Antigravity => &[(
             "/enableTerminalSandbox",
             "Terminal sandbox",
@@ -1202,6 +1217,9 @@ pub(crate) fn view(
     input: CodingAgentConfigurationInput,
 ) -> Result<CodingAgentConfiguration> {
     let provider = Provider::from(input.provider);
+    if provider == Provider::Acp {
+        return Err(Error::bad("ACP instances are configured in Connections."));
+    }
     let (value, inherited, record, agent, sources) = effective(db, provider, input.agent_id)?;
     let mut customized = paths(&record.value);
     customized.extend(record.removed);
@@ -1223,7 +1241,7 @@ pub(crate) fn view(
     Ok(CodingAgentConfiguration {
         provider: input.provider, agent_id: input.agent_id, agent_name: agent.map(|a| a.settings.name),
         revision: format!("{}:{sources}", record.revision),
-        filename: match provider { Provider::Codex => "config.toml", Provider::Claude => "settings.json", Provider::Opencode => "opencode.jsonc", Provider::Antigravity => "settings.json" }.into(),
+        filename: match provider { Provider::Codex => "config.toml", Provider::Claude => "settings.json", Provider::Opencode => "opencode.jsonc", Provider::Antigravity | Provider::Acp => "settings.json" }.into(),
         document, inherited_document: render(provider, &inherited)?, customized_paths: customized.iter().cloned().collect(),
         settings: settings(provider, &value, &customized), managed: managed(provider),
         notices: vec!["Changes apply to the next message, including existing conversations. An active turn keeps its current configuration.".into(), "The native process may restart between messages to load the new settings. The saved conversation and workspace are preserved.".into()],
@@ -1260,6 +1278,9 @@ pub(crate) fn edit_by(
         return Err(Error::bad("Too many settings or an invalid setting path."));
     }
     let provider = Provider::from(input.provider);
+    if provider == Provider::Acp {
+        return Err(Error::bad("ACP instances are configured in Connections."));
+    }
     let target = CodingAgentConfigurationInput {
         provider: input.provider,
         agent_id: input.agent_id,
@@ -1548,6 +1569,23 @@ pub(crate) fn freeze_message(
 ) -> Result<()> {
     let provider = Provider::of_run(snapshot)?;
     let agent_id = text(&snapshot["snapshot"]["agent"], "id");
+    if provider == Provider::Acp {
+        let model = text(&snapshot["snapshot"]["agent"], "model");
+        let (instance, _) = crate::coding_agent::catalog::selection(model)?;
+        let revision = db
+            .coding_account(instance)?
+            .filter(|a| a.provider == Provider::Acp)
+            .and_then(|a| a.model_provider)
+            .ok_or_else(crate::coding_agent::catalog::invalid_selection)?;
+        snapshot["snapshot"]["nativeConfiguration"] = json!({
+            "provider":"acp",
+            "agentId":agent_id,
+            "document":"{}",
+            "revision":revision,
+            "configuredPaths":[],
+        });
+        return Ok(());
+    }
     let frozen = self::snapshot(db, provider, agent_id)?;
     let native = parse(provider, &frozen.document)?;
     let previous_frozen = previous
@@ -1624,6 +1662,7 @@ pub(crate) fn apply(plan: &mut Value, frozen: &Value) -> Result<()> {
         Provider::Claude => "claudeSettings",
         Provider::Opencode => "opencodeConfig",
         Provider::Antigravity => "antigravitySettings",
+        Provider::Acp => return Ok(()),
     };
     let managed = plan[key].clone();
     if managed.is_object() {

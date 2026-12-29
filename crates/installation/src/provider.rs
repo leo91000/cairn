@@ -60,6 +60,10 @@ impl Provider {
         }
     }
 
+    pub(crate) fn uses_acp_receipts(self) -> bool {
+        matches!(self, Self::Antigravity | Self::Acp)
+    }
+
     /// Whether the coding agent can compact its native context on request.
     pub fn compacts_context(self) -> bool {
         matches!(self, Self::Codex | Self::Claude | Self::Antigravity)

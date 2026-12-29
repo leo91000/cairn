@@ -846,8 +846,8 @@ pub(crate) fn requeue(
         checkpoint.native_recovery_turn = None;
         checkpoint.antigravity_manual_resume = if resumable
             && state.session_id.is_some()
-            && crate::provider::Provider::of_run(&run).ok()
-                == Some(crate::provider::Provider::Antigravity)
+            && crate::provider::Provider::of_run(&run)
+                .is_ok_and(crate::provider::Provider::uses_acp_receipts)
         {
             run["chatExecution"]["messageId"].as_str().map(|message| {
                 super::checkpoint::AntigravityManualResume {

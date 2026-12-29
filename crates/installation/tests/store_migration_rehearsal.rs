@@ -14,8 +14,8 @@ fn rehearsal_reports_a_current_copy() {
     assert_eq!(
         store_migration::upgrade_copy(copy.path()).unwrap(),
         json!({
-            "versionBefore": 52,
-            "versionAfter": 52,
+            "versionBefore": 53,
+            "versionAfter": 53,
             "quickCheck": "ok",
             "foreignKeyCheck": "ok",
         })
@@ -32,7 +32,7 @@ fn rehearsal_refuses_missing_or_unsupported_databases_with_private_diagnostics()
     assert!(!database.exists());
 
     let db = Connection::open(&database).unwrap();
-    for version in [49, 50, 51, 52, 53] {
+    for version in [49, 50, 51, 52, 53, 54] {
         db.pragma_update(None, "user_version", version).unwrap();
         let error = store_migration::upgrade_copy(root.path()).unwrap_err();
         assert_eq!(error.message, MESSAGE);
@@ -62,6 +62,7 @@ async fn older_copies_gain_the_missing_tables_and_keep_their_data() {
             "DROP TABLE conversation_goals; DROP TABLE plugin_hook_samples;",
         ),
         (51, "DROP TABLE plugin_hook_samples;"),
+        (52, ""),
     ] {
         let copy = tempfile::tempdir().unwrap();
         let store = Store::open(copy.path()).unwrap();
@@ -72,6 +73,14 @@ async fn older_copies_gain_the_missing_tables_and_keep_their_data() {
         let db = Connection::open(&file).unwrap();
         let fresh = schema(&db);
         db.execute_batch(missing).unwrap();
+        // Recreate the previous release's exact provider checks on this disposable copy.
+        db.execute_batch("PRAGMA writable_schema=ON;").unwrap();
+        db.execute(
+            "UPDATE sqlite_schema SET sql=replace(sql, ?1, ?2) WHERE type='table'",
+            ["'antigravity','acp')", "'antigravity')"],
+        )
+        .unwrap();
+        db.execute_batch("PRAGMA writable_schema=RESET;").unwrap();
         db.pragma_update(None, "user_version", version).unwrap();
         assert_ne!(schema(&db), fresh);
         drop(db);
@@ -80,7 +89,7 @@ async fn older_copies_gain_the_missing_tables_and_keep_their_data() {
             store_migration::upgrade_copy(copy.path()).unwrap(),
             json!({
                 "versionBefore": version,
-                "versionAfter": 52,
+                "versionAfter": 53,
                 "quickCheck": "ok",
                 "foreignKeyCheck": "ok",
             })

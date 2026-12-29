@@ -264,6 +264,11 @@ impl<'a> Request<'a> {
         // Windows nodes have no Antigravity engine and cannot protect a
         // read-only workspace.
         let agent = &run["snapshot"]["agent"];
+        if agent["provider"] == "acp"
+            && (local_unconfigured || native || node["capabilities"]["os"] == "windows")
+        {
+            return false;
+        }
         if node["capabilities"]["os"] == "windows"
             && (agent["provider"] == "antigravity"
                 || crate::execution::Sandbox::is_read_only(&policy(agent)["sandbox"]))

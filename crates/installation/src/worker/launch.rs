@@ -1153,7 +1153,7 @@ impl Execution<'_> {
             Ok(session) => session,
             Err(error)
                 if error.is_conflict()
-                    && self.provider == Provider::Antigravity
+                    && self.provider.uses_acp_receipts()
                     && self.run["sessionId"].is_null() =>
             {
                 // Without a manager-confirmed session, a workload's receipt

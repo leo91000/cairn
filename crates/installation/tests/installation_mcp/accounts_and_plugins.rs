@@ -429,7 +429,7 @@ async fn model_catalogs_and_unsupported_account_capabilities_share_all_three_tra
     let owner = common::RelayContext::new(&common::relay_fixture::context(&s).await);
     let member =
         common::RelayContext::new(&common::relay_fixture::member_context(&s, "member").await);
-    for provider in ["codex", "claude", "opencode"] {
+    for provider in ["codex", "claude", "opencode", "acp"] {
         for (tool, path) in [
             ("list_models", format!("/api/{provider}/models")),
             (
@@ -450,6 +450,30 @@ async fn model_catalogs_and_unsupported_account_capabilities_share_all_three_tra
                 if provider == "codex" {
                     assert_eq!(expected["connected"], false, "{expected}");
                 }
+            } else if provider == "acp" {
+                assert_eq!(expected["providers"].as_array().unwrap().len(), 3);
+                assert!(
+                    expected["providers"][0]["name"]
+                        .as_str()
+                        .unwrap()
+                        .contains("SHA-256")
+                );
+                for rpc in McpEndpoint::both(&app, &public, agent_token) {
+                    let (_, response) = rpc
+                        .call(
+                            "connect_coding_agent_account",
+                            json!({
+                                "provider":"acp",
+                                "name":"Refused",
+                                "modelProvider":expected["providers"][0]["id"],
+                                "apiKey":"private-synthetic-acp",
+                            }),
+                        )
+                        .await;
+                    assert_eq!(result(&response)["kind"], "humanRequired");
+                    assert!(!response.to_string().contains("private-synthetic-acp"));
+                }
+                assert!(!s.config.data_dir.join("acp-archives").exists());
             } else if provider != "opencode" {
                 assert_eq!(expected["kind"], "unsupported");
                 assert_eq!(expected["capability"], "apiKey");

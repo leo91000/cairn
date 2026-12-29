@@ -71,6 +71,11 @@ pub(crate) async fn validate(
         ));
     }
     let provider = Provider::of_run(run)?;
+    crate::coding_agent::catalog::validate_change(
+        &run["snapshot"]["agent"],
+        provider.as_str(),
+        &selection.model,
+    )?;
     validate_preserved_model(run, selection)?;
     if provider == Provider::Codex && selection.speed.is_empty() {
         selection.speed = text(&run["snapshot"]["agent"], "speed").to_owned();
