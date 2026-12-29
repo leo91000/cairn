@@ -1,0 +1,301 @@
+package build.cairn.app.ui
+
+import android.Manifest
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.unit.dp
+import build.cairn.app.data.*
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
+
+@Composable
+internal fun VoiceComposer(
+    vm: CairnViewModel,
+    draftKey: String,
+    draftScope: String,
+    composer: ComposerState,
+    chatId: String?,
+    project: String,
+    projectName: String?,
+    enabled: Boolean,
+    open: Boolean,
+    show: (Boolean) -> Unit,
+) {
+    val voice = vm.dictations[draftKey]
+    val context = LocalContext.current.applicationContext
+    val jobScope = rememberCoroutineScope()
+    val lexicon = remember(project, draftScope) { ProjectLexicon(context, draftScope, project) }
+    var vocabulary by remember(lexicon) { mutableStateOf("") }
+    var notice by remember(lexicon) { mutableStateOf("") }
+    var loaded by remember(lexicon) { mutableStateOf(false) }
+    var nodes by remember(chatId) { mutableStateOf<List<DictationNode>?>(null) }
+    var loading by remember { mutableStateOf(false) }
+    val permission =
+        rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { allowed ->
+            notice =
+                if (allowed) "Micro autorisé. Choisissez où dicter."
+                else "Micro refusé. Autorisez-le dans les paramètres Android."
+        }
+
+    if (voice != null) {
+        SideEffect { voice.follow(composer.text) }
+        DisposableEffect(voice) {
+            // Leaving the page ends capture. Review still belongs to the original draft.
+            onDispose { voice.stop() }
+        }
+        androidx.lifecycle.compose.LifecycleEventEffect(
+            androidx.lifecycle.Lifecycle.Event.ON_STOP
+        ) {
+            voice.stop()
+        }
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            TextButton(
+                onClick = {
+                    if (voice.phase == VoicePhase.Listening) voice.stop()
+                    show(true)
+                },
+                modifier = Modifier.weight(1f).testTag("voice-status"),
+            ) {
+                Text(
+                    when (voice.phase) {
+                        VoicePhase.Listening -> "Micro actif · arrêter"
+                        VoicePhase.Transcribing -> "Transcription…"
+                        VoicePhase.Review -> "Relire la dictée"
+                        VoicePhase.Failed -> "Dictée impossible · détails"
+                    }
+                )
+            }
+            TextButton({ vm.dictations.cancel(draftKey) }) { Text("Annuler") }
+        }
+    }
+    if (!open) return
+    LaunchedEffect(lexicon) {
+        if (loaded) return@LaunchedEffect
+        try {
+            vocabulary = lexicon.read()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            notice = "Impossible de lire le lexique local."
+        }
+        loaded = true
+    }
+
+    fun begin(node: DictationNode?) {
+        if (!context.hasMicrophoneAccess()) {
+            permission.launch(Manifest.permission.RECORD_AUDIO)
+            return
+        }
+        if (!enabled || !loaded || !vm.canSaveChatDraft(draftKey, draftScope)) return
+        val api = if (node == null) null else vm.api
+        val draft =
+            VoiceDraft(project, composer.editing, node, composer.text, composer.field.selection.max)
+        vm.dictations.start(
+            draftKey,
+            draft,
+            vocabulary,
+            permitted = {
+                vm.canSaveChatDraft(draftKey, draftScope) &&
+                    (api == null || vm.state.value.isOwner && vm.api === api)
+            },
+        ) { target, bytes ->
+            checkNotNull(api).transcribe(checkNotNull(chatId), target, bytes)
+        }
+        notice = ""
+        show(false)
+    }
+
+    AlertDialog(
+        onDismissRequest = { show(false) },
+        title = { Text("Dictée en français") },
+        text = {
+            Column(
+                Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                when (voice?.phase) {
+                    VoicePhase.Listening -> Button({ voice.stop() }) { Text("Arrêter") }
+                    VoicePhase.Transcribing -> {
+                        Text("Transcription en cours…")
+                        LinearProgressIndicator()
+                    }
+                    VoicePhase.Failed ->
+                        Text(voice.failure, color = MaterialTheme.colorScheme.error)
+                    VoicePhase.Review -> {
+                        Text("Original", style = MaterialTheme.typography.labelLarge)
+                        Text(voice.original)
+                        OutlinedTextField(
+                            voice.reviewed,
+                            { if (it.length <= 50000) voice.reviewed = it },
+                            label = { Text("Texte à insérer") },
+                            modifier = Modifier.testTag("voice-review"),
+                        )
+                        TextButton({ voice.reviewed = voice.original }) {
+                            Text("Rétablir l’original")
+                        }
+                        TextButton({ voice.reviewed = correctFrench(voice.original, vocabulary) }) {
+                            Text("Réappliquer le lexique à l’original")
+                        }
+                        if (composer.text.length + voice.reviewed.length > 50000)
+                            Text(
+                                "Le message dépasse 50 000 caractères.",
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                    }
+                    null -> {
+                        Text(
+                            "30 s maximum. Relisez le texte avant de l’insérer. Aucun envoi de message automatique."
+                        )
+                        if (context.localSpeechAvailable()) {
+                            Button({ begin(null) }, enabled = enabled && loaded) {
+                                Text("Dicter hors ligne sur cet appareil")
+                            }
+                            Text("Modèle français Android requis. Le son reste sur cet appareil.")
+                        } else {
+                            Text(
+                                "Reconnaissance hors ligne indisponible. Android 12 et un modèle français local sont nécessaires."
+                            )
+                        }
+                        if (chatId != null) {
+                            HorizontalDivider()
+                            Text(
+                                "Sur un nœud, le son transite par l’installation. Il sera envoyé uniquement au nœud choisi pour cette dictée à l’arrêt du micro."
+                            )
+                            TextButton(
+                                {
+                                    loading = true
+                                    jobScope.launch {
+                                        try {
+                                            nodes = vm.api.dictationNodes(chatId)
+                                        } catch (e: CancellationException) {
+                                            throw e
+                                        } catch (_: Exception) {
+                                            nodes = emptyList()
+                                        } finally {
+                                            loading = false
+                                        }
+                                    }
+                                },
+                                enabled = !loading,
+                            ) {
+                                Text("Rechercher les nœuds")
+                            }
+                            if (loading) LinearProgressIndicator()
+                            else if (nodes?.isEmpty() == true)
+                                Text(
+                                    "Aucun nœud disponible. Réessayez ou choisissez la dictée locale."
+                                )
+                            else
+                                nodes?.forEach { node ->
+                                    OutlinedButton({ begin(node) }, enabled = enabled && loaded) {
+                                        Text("Dicter et envoyer le son à ${node.name} (${node.id})")
+                                    }
+                                }
+                        }
+                    }
+                }
+                if (voice == null || voice.phase == VoicePhase.Review) {
+                    HorizontalDivider()
+                    OutlinedTextField(
+                        vocabulary,
+                        { if (it.length <= 2048) vocabulary = it },
+                        enabled = loaded,
+                        label = {
+                            Text(
+                                if (project.isEmpty()) "Lexique hors projet"
+                                else "Lexique du projet"
+                            )
+                        },
+                        placeholder = { Text("a cé pé=ACP\nkerne=Cairn") },
+                        supportingText = {
+                            Text(
+                                "Une correction par ligne, sous la forme expression=terme. Conservé sur cet appareil."
+                            )
+                        },
+                        modifier = Modifier.testTag("voice-lexicon"),
+                    )
+                    if (
+                        !projectName.isNullOrBlank() &&
+                            !projectName.contains('=') &&
+                            !projectName.contains('\n')
+                    ) {
+                        TextButton({
+                            val suggestion = "${projectName.lowercase()}=$projectName"
+                            vocabulary =
+                                listOf(vocabulary, suggestion)
+                                    .filter { it.isNotBlank() }
+                                    .joinToString("\n")
+                                    .take(2048)
+                        }) {
+                            Text("Suggérer le nom du projet")
+                        }
+                    }
+                    TextButton(
+                        {
+                            jobScope.launch {
+                                try {
+                                    lexicon.save(vocabulary)
+                                    notice = "Lexique enregistré."
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (_: Exception) {
+                                    notice = "Impossible d’enregistrer le lexique."
+                                }
+                            }
+                        },
+                        enabled = loaded,
+                    ) {
+                        Text("Enregistrer le lexique")
+                    }
+                }
+                if (notice.isNotBlank()) Text(notice)
+            }
+        },
+        confirmButton = {
+            if (voice?.phase == VoicePhase.Review) {
+                TextButton(
+                    {
+                        if (
+                            vm.dictations[draftKey] !== voice ||
+                                !vm.canSaveChatDraft(draftKey, draftScope)
+                        )
+                            return@TextButton
+                        composer.insertTranscript(voice)
+                        vm.dictations.cancel(draftKey)
+                        show(false)
+                    },
+                    enabled =
+                        enabled &&
+                            voice.reviewed.isNotBlank() &&
+                            voice.reviewed.length + composer.text.length <= 50000,
+                ) {
+                    Text("Insérer dans le brouillon")
+                }
+            } else if (voice != null) {
+                TextButton({ vm.dictations.cancel(draftKey) }) { Text("Abandonner la dictée") }
+            }
+        },
+        dismissButton = { TextButton({ show(false) }) { Text("Fermer") } },
+    )
+}
+
+internal fun ComposerState.insertTranscript(voice: VoiceDraft) {
+    voice.follow(text)
+    field.edit {
+        replace(voice.position, voice.position, voice.reviewed)
+        selection = TextRange(voice.position + voice.reviewed.length)
+    }
+}

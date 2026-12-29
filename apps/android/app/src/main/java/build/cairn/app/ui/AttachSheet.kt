@@ -133,6 +133,7 @@ internal suspend fun photoThumbnail(context: Context, uri: Uri): Bitmap? =
 internal fun AttachSheet(
     remaining: Int,
     attach: (uris: List<Uri>, staged: () -> Unit) -> Unit,
+    dictate: (() -> Unit)? = null,
     close: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -211,6 +212,11 @@ internal fun AttachSheet(
                         if (selected.size == 1) "Joindre 1 photo"
                         else "Joindre ${selected.size} photos"
                     )
+                }
+            if (dictate != null)
+                AttachmentAction(CairnIcons.Chat, "Dicter en français") {
+                    close()
+                    dictate()
                 }
             if (context.packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY))
                 AttachmentAction(CairnIcons.Camera, "Appareil photo") {

@@ -289,6 +289,7 @@ internal fun ChatPage(
             else -> ResumeReasoningIntent.Untouched
         }
     var followupEditor by remember(id) { mutableStateOf<FollowupEditor?>(null) }
+    var dictating by remember(draftKey) { mutableStateOf(false) }
     var attaching by rememberSaveable(id) { mutableStateOf(false) }
     var follow by rememberSaveable(id) { mutableStateOf(true) }
     var showLive by rememberSaveable(id) { mutableStateOf(false) }
@@ -813,6 +814,7 @@ internal fun ChatPage(
         else pending.find { it.id == composer.editing }?.mode ?: "queue"
     val questions = chat?.questions.orEmpty().filter { it.status == "pending" }
     fun clearDraft() {
+        vm.dictations.cancel(draftKey)
         setResumeReasoningIntent(ResumeReasoningIntent.Untouched)
         composer.clear(vm.files)
     }
@@ -867,7 +869,7 @@ internal fun ChatPage(
         composer.send(vm, context, mode, plan, planApproval, objective)
     }
     fun edit(message: ChatMessage) {
-        if (!composer.isEmpty) {
+        if (!composer.isEmpty || vm.dictations[draftKey] != null) {
             vm.report(
                 IllegalStateException(
                     "Envoyez ou effacez votre brouillon avant de modifier la file d’attente."
@@ -2415,6 +2417,38 @@ internal fun ChatPage(
                                     ) {
                                         choosingTarget = it.takeIf { choosingTarget != it }
                                     }
+                                val voiceProject =
+                                    if (id == null) composer.project else chat?.projectId.orEmpty()
+                                val voice = vm.dictations[draftKey]
+                                if (
+                                    readOnly ||
+                                        noAgent ||
+                                        (voice != null &&
+                                            (voice.editing != composer.editing ||
+                                                ((chat != null || id == null) &&
+                                                    voice.project != voiceProject)))
+                                ) {
+                                    LaunchedEffect(draftKey) {
+                                        vm.dictations.cancel(draftKey)
+                                        dictating = false
+                                    }
+                                } else if (dictating || voice != null) {
+                                    key(draftKey) {
+                                        VoiceComposer(
+                                            vm,
+                                            draftKey,
+                                            draftScope,
+                                            composer,
+                                            id.takeIf { state.isOwner },
+                                            voiceProject,
+                                            state.projects.find { it.id == voiceProject }?.name,
+                                            composerEnabled && (id == null || chat != null),
+                                            dictating,
+                                        ) {
+                                            dictating = it
+                                        }
+                                    }
+                                }
                                 if (planBlocked)
                                     Text(
                                         if (planAllowed)
@@ -2616,6 +2650,7 @@ internal fun ChatPage(
                                         if (attaching)
                                             AttachSheet(
                                                 remaining = 8 - composer.attachments.size,
+                                                dictate = { dictating = true },
                                                 attach = { uris, staged ->
                                                     composer.attach(vm, uris, staged = staged)
                                                 },

@@ -441,6 +441,7 @@ internal fun longRequest(path: String): Boolean {
     val route = path.substringBefore('?')
     return route == "/projects/import" ||
         route == "/hook-rules/try" ||
+        (route.startsWith("/chats/") && route.endsWith("/dictation")) ||
         route == "/skills/uploads" ||
         (route.startsWith("/skills/") &&
             (route.endsWith("/import") ||

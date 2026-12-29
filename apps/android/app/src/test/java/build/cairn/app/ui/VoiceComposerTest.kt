@@ -1,0 +1,94 @@
+package build.cairn.app.ui
+
+import android.Manifest
+import android.app.Application
+import androidx.test.core.app.ApplicationProvider
+import build.cairn.app.data.*
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.*
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+
+@OptIn(ExperimentalCoroutinesApi::class)
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
+class VoiceComposerTest {
+    private val app = ApplicationProvider.getApplicationContext<Application>()
+    private val lexicon = "a cé pé=ACP\nkerne=Cairn\nCairn=wrong\nl'agent=l’agent"
+
+    @Test
+    fun frenchTermsUseWholeWordsAndDoNotCascade() {
+        assertEquals(
+            "N’envoie pas l’agent ACP à Cairn, ni au kerneau.",
+            correctFrench("N’envoie pas L'agent A CÉ PÉ à kerne, ni au kerneau.", lexicon),
+        )
+        assertEquals("ACP + C++", correctFrench("a cé pé + c++", "$lexicon\nc++=C++"))
+    }
+
+    @Test
+    fun localReviewKeepsItsOwnConversationAndMovesWithInterveningEdits() = runTest {
+        shadowOf(app).grantPermissions(Manifest.permission.RECORD_AUDIO)
+        val delayed = CompletableDeferred<String>()
+        val dictations = Dictations(app, this, local = { _, _ -> delayed.await() })
+        val composerA = ComposerState(ChatDraft(text = "vers |"))
+        val composerB = ComposerState(ChatDraft(text = "B"))
+        val voice = VoiceDraft("project", null, null, composerA.text, 5)
+        dictations.start("a", voice, lexicon, { true }) { _, _ -> error("Local only") }
+        runCurrent()
+        composerA.field.edit { replace(0, 0, "\$skill ") }
+        voice.follow(composerA.text)
+        composerA.field.edit { replace(length, length, "collé") }
+        voice.stop()
+        delayed.complete("kerne")
+        advanceUntilIdle()
+        assertNull(dictations["b"])
+        assertEquals(VoicePhase.Review, dictations["a"]?.phase)
+        assertEquals("kerne", voice.original)
+        assertEquals("Cairn", voice.reviewed)
+        assertEquals("\$skill vers |collé", composerA.text)
+        composerA.insertTranscript(voice)
+        assertEquals("\$skill vers Cairn|collé", composerA.text)
+        assertEquals("B", composerB.text)
+    }
+
+    @Test
+    fun requestUsesOnlyTheChosenNodeAndRevocationCancelsAnInFlightResult() = runTest {
+        shadowOf(app).grantPermissions(Manifest.permission.RECORD_AUDIO)
+        val node = DictationNode("node", "Choisi")
+        val audio = byteArrayOf(1, 2, 3, 4)
+        val dictations =
+            Dictations(
+                app,
+                this,
+                record = { _, _ -> audio },
+                local = { _, _ -> error("No fallback") },
+            )
+        val delayed = CompletableDeferred<String>()
+        val voice = VoiceDraft("project", null, node, "", 0)
+        var cancelled = false
+        dictations.start("a", voice, lexicon, { true }) { target, pcm ->
+            assertSame(node, target)
+            assertArrayEquals(byteArrayOf(1, 2, 3, 4), pcm)
+            try {
+                delayed.await()
+            } finally {
+                cancelled = true
+            }
+        }
+        runCurrent()
+        assertEquals(VoicePhase.Transcribing, voice.phase)
+        shadowOf(app).denyPermissions(Manifest.permission.RECORD_AUDIO)
+        advanceTimeBy(200)
+        delayed.complete("trop tard")
+        advanceUntilIdle()
+        assertTrue(cancelled)
+        assertArrayEquals(ByteArray(4), audio)
+        assertEquals(VoicePhase.Failed, voice.phase)
+        assertEquals("", voice.original)
+    }
+}
