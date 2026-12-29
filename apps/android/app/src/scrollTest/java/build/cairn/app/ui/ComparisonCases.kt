@@ -143,17 +143,24 @@ abstract class ComparisonCases {
                                             wireJson
                                                 .parseToJsonElement(request.body.readUtf8())
                                                 .jsonObject
-                                    val retried = second.copy(
-                                        state = "complete", error = null, report = "Résultat B",
-                                        tests = listOf("skipped", "passed"),
-                                        files = listOf("second.kt", "common.kt"),
-                                        added = 5, removed = 2,
-                                        canRetry = false, canChoose = true,
-                                    )
+                                    val retried =
+                                        second.copy(
+                                            state = "complete",
+                                            error = null,
+                                            report = "Résultat B",
+                                            tests = listOf("skipped", "passed"),
+                                            files = listOf("second.kt", "common.kt"),
+                                            added = 5,
+                                            removed = 2,
+                                            canRetry = false,
+                                            canChoose = true,
+                                        )
                                     wireJson.encodeToString(
                                         comparison.copy(
                                             selectedId = LEFT.takeIf { actions.size == 2 },
-                                            candidates = if (actions.isEmpty()) comparison.candidates else listOf(first, retried),
+                                            candidates =
+                                                if (actions.isEmpty()) comparison.candidates
+                                                else listOf(first, retried),
                                         )
                                     )
                                 }
@@ -271,7 +278,9 @@ abstract class ComparisonCases {
         val action = AtomicReference<Pair<String, String?>>()
         compose.setContent {
             CairnTheme {
-                Page { ComparisonSummary(data, true, false, {}, { name, id -> action.set(name to id) }) }
+                Page {
+                    ComparisonSummary(data, true, false, {}, { name, id -> action.set(name to id) })
+                }
             }
         }
         compose.onNodeWithText("Tout arrêter").assertDoesNotExist()

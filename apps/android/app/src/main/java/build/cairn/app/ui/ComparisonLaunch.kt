@@ -38,7 +38,9 @@ internal data class ComparisonChoice(
         val preferences = agent.codingAgentDefaults?.get(provider) ?: catalog.nativeDefaults
         return CodingAgentPreferences(
             model = own?.model.orEmpty().ifBlank { preferences?.model.orEmpty() },
-            reasoning = if (model.isNotBlank()) "" else own?.reasoning.orEmpty().ifBlank { preferences?.reasoning.orEmpty() },
+            reasoning =
+                if (model.isNotBlank()) ""
+                else own?.reasoning.orEmpty().ifBlank { preferences?.reasoning.orEmpty() },
             speed = own?.speed.orEmpty().ifBlank { preferences?.speed.orEmpty() },
         )
     }
@@ -48,7 +50,8 @@ internal data class ComparisonChoice(
         val defaults = defaults(agent, catalog)
         val entry = selectedModel(catalog, model, defaults.model, provider)
         val name = model.ifBlank { defaults.model.ifBlank { entry?.model.orEmpty() } }
-        if (name.isBlank() || name.codePointCount(0, name.length) > 120 || !catalog.connected) return null
+        if (name.isBlank() || name.codePointCount(0, name.length) > 120 || !catalog.connected)
+            return null
         return ComparisonCandidate(
             provider = provider,
             model = name,
@@ -269,9 +272,8 @@ private fun ComparisonSetup(
     task: String,
     ready: (ComparisonBase, StartModelComparisonInput) -> Unit,
 ) {
-    var first by rememberForm(
-        ComparisonChoice(provider, composer.model, composer.reasoning, composer.speed)
-    )
+    var first by
+        rememberForm(ComparisonChoice(provider, composer.model, composer.reasoning, composer.speed))
     val other =
         codingAgents
             .firstOrNull {

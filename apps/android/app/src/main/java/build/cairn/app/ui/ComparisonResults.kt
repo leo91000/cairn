@@ -88,24 +88,27 @@ internal fun ComparisonResults(
 
     fun act(action: String, candidate: String?) {
         vm.perform {
-            val updated = try {
-                api.updateModelComparison(
-                    UpdateModelComparisonInput(
-                        chatId = chatId,
-                        action = action,
-                        candidateId = candidate,
+            val updated =
+                try {
+                    api.updateModelComparison(
+                        UpdateModelComparisonInput(
+                            chatId = chatId,
+                            action = action,
+                            candidateId = candidate,
+                        )
                     )
-                )
-            } catch (e: ApiException) {
-                if (e.status in listOf(401, 403, 404)) comparison = null
-                revision++
-                throw e
-            }
+                } catch (e: ApiException) {
+                    if (e.status in listOf(401, 403, 404)) comparison = null
+                    revision++
+                    throw e
+                }
             // Supersede any read still in flight before rendering the new state.
             revision++
             comparison = updated
             failure = null
-            if (action == "choose" && updated.selectedId != null && updated.selectedId == candidate) {
+            if (
+                action == "choose" && updated.selectedId != null && updated.selectedId == candidate
+            ) {
                 Analytics.comparisonChosen()
                 if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
                     openChat(updated.selectedId)
@@ -114,7 +117,8 @@ internal fun ComparisonResults(
     }
 
     // Restore the scroll offset only once the content can accommodate it.
-    val content = if (comparison == null) modifier else modifier.verticalScroll(rememberScrollState())
+    val content =
+        if (comparison == null) modifier else modifier.verticalScroll(rememberScrollState())
     Column(
         content.fillMaxWidth().padding(16.dp).testTag("comparison-results"),
         verticalArrangement = Arrangement.spacedBy(14.dp),
@@ -190,10 +194,13 @@ internal fun ComparisonSummary(
         )
         Text("Demande · ${item.requested.description()}", style = style.titleSmall)
         if (item.state == "deleted") return@forEachIndexed
-        val observed = codingAgents.find { it.provider == item.observedProvider }?.label
-            ?: item.observedProvider ?: "Moteur inconnu"
-        val changed = item.observedProvider?.let { it != item.requested.provider } == true ||
-            item.observedModel?.let { it != item.requested.model } == true
+        val observed =
+            codingAgents.find { it.provider == item.observedProvider }?.label
+                ?: item.observedProvider
+                ?: "Moteur inconnu"
+        val changed =
+            item.observedProvider?.let { it != item.requested.provider } == true ||
+                item.observedModel?.let { it != item.requested.model } == true
         Text(
             "Observé · $observed · ${item.observedModel ?: "Modèle inconnu"}",
             color = if (changed) signal.warning else MaterialTheme.colorScheme.onSurface,
@@ -213,7 +220,10 @@ internal fun ComparisonSummary(
         }
         val unique = item.files.filterNot(shared::contains)
         if (unique.isNotEmpty()) {
-            Text(if (comparable) "Fichiers propres à $letter" else "Fichiers déclarés par $letter", style = style.titleSmall)
+            Text(
+                if (comparable) "Fichiers propres à $letter" else "Fichiers déclarés par $letter",
+                style = style.titleSmall,
+            )
             Text(unique.joinToString("\n"), style = style.bodyMedium)
         }
         item.report?.let { report ->

@@ -270,6 +270,7 @@ test.describe('Model comparison', () => {
 
   async function simulate(page: Page) {
     const revision = 'ab47c07d894e0c3f56a83a4cb6a0197e41c34acd'
+    const nextRevision = '3c1a6c85bea6127f5d9c9ae40cef014bf6554c9f'
     const task = 'Keep search filters when returning to the list.'
     const commands = ['pnpm test', 'pnpm check']
     const starts: string[] = []
@@ -286,7 +287,7 @@ test.describe('Model comparison', () => {
     const results = {
       chatId: 'parent',
       task,
-      revision,
+      revision: nextRevision,
       branch: 'main',
       tests: commands,
       maxConcurrentTasks: 1,
@@ -338,24 +339,24 @@ test.describe('Model comparison', () => {
 
       if (path.endsWith('/comparison/preview')) {
         expect(request.postDataJSON().candidates.map((item: { model: string }) => item.model)).toEqual(['quick', 'deep'])
-        return route.fulfill({ json: { revision, branch: 'main' } })
+        return route.fulfill({ json: { revision: moved ? revision : nextRevision, branch: 'main' } })
       }
 
       if (path === '/api/chats/comparison') {
         const input = request.postDataJSON()
         expect(input).toMatchObject({
           task,
-          revision,
+          revision: moved ? revision : nextRevision,
           tests: commands,
           maxConcurrentTasks: 1,
         })
+        starts.push(input.requestId)
         if (moved) {
           moved = false
           return route.fulfill({ status: 409, json: { error: 'Preview again' } })
         }
 
-        starts.push(input.requestId)
-        if (starts.length === 1)
+        if (starts.length === 2)
           return route.abort()
         return route.fulfill({ json: results })
       }
@@ -423,12 +424,15 @@ test.describe('Model comparison', () => {
       revision,
       starts,
     } = await simulate(page)
+    await page.setViewportSize({ width: 390, height: 900 })
     await page.goto(`${comparisonUrl()}#/chats?project=project`)
     const compare = page.getByRole('button', { name: 'Compare models' })
     await expect(compare).toBeDisabled()
     await page.getByRole('textbox', { name: 'Message', exact: true }).fill(task)
     await compare.click()
     const dialog = page.getByRole('dialog', { name: 'Compare models' })
+    await expect.poll(() => dialog.evaluate(element => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(1)
+    await page.setViewportSize({ width: 1280, height: 900 })
     await dialog.getByRole('group', { name: 'Candidate B' }).getByRole('button').click()
     const picker = page.getByRole('dialog', { name: 'Agent & model' })
     await picker.getByText('Deep thinker', { exact: true }).click()
@@ -447,9 +451,10 @@ test.describe('Model comparison', () => {
     await start.click()
     const view = page.getByRole('region', { name: 'Model comparison' })
     await expect(view).toContainText('Execution failed')
-    expect(starts).toHaveLength(2)
+    expect(starts).toHaveLength(3)
     expect(starts[0]).toBeTruthy()
-    expect(starts[1]).toBe(starts[0])
+    expect(starts[1]).not.toBe(starts[0])
+    expect(starts[2]).toBe(starts[1])
     await view.getByRole('button', { name: 'Retry B' }).click()
     await expect(view).toContainText('Different from request')
     await expect(view).toContainText('Changes reported')

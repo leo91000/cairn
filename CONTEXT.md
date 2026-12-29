@@ -308,6 +308,11 @@ does not steer in-flight work, does not enter the queue, and does not alter the
 conversation history.
 _Avoid_: steering, message, conversation fork
 
+**Model comparison**:
+One draft and one ordered test plan sent to two delegated tasks on private
+copies of a single Git commit. An idle parent records the comparison. A
+person can select one candidate and continue in that conversation.
+
 **Delegated task**:
 A conversation that an agent authorized to delegate creates from a conversation,
 possibly on another coding agent and another model, for work that belongs to it.

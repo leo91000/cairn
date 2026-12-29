@@ -111,8 +111,12 @@ async function submit() {
     request.confirmed()
   }
   catch (e) {
-    if (e instanceof ApiError && e.status === 409)
+    if (e instanceof ApiError && e.status === 409) {
+      // Another revision must use its own receipt, even after reloading the tab.
+      attempt = undefined
       base.value = undefined
+    }
+
     error.value = (e as Error).message || 'Connection lost. Retry with the same settings to recover this request.'
   }
   finally {

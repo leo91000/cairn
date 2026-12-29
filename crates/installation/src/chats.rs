@@ -884,6 +884,10 @@ fn require_sendable(
     messages: &[Message],
     id: &str,
 ) -> Result<()> {
+    if crate::delegation::comparison::is_parent(db, &chat.id)? {
+        return Err(Error::conflict("Continue in a comparison candidate."));
+    }
+
     let undelivered = messages
         .iter()
         .filter(|message| {

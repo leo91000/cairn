@@ -11,6 +11,23 @@ use comparison_base::tests::Fixture;
 use std::collections::HashSet;
 
 async fn call(s: &Arc<Service>, name: &str, args: Value) -> Result<Value> {
+    if matches!(name, "preview_model_comparison" | "start_model_comparison") {
+        let path = if name == "preview_model_comparison" {
+            "/api/chats/comparison/preview"
+        } else {
+            "/api/chats/comparison"
+        };
+        return Box::pin(crate::api::dispatch(s, &crate::http::Input {
+            method: "POST".into(),
+            path: path.into(),
+            query: std::collections::HashMap::new(),
+            headers: axum::http::HeaderMap::new(),
+            body: args,
+            identity: Some(crate::auth::InstallationIdentity::trusted(
+                crate::auth::InstallationRole::Owner, "owner",
+            )),
+        })).await;
+    }
     chat_operation(name)
         .unwrap()
         .invoke(s, args, ResumeContext::Human("owner".into()), None)
@@ -92,6 +109,7 @@ async fn one_receipt_two_tasks_one_slot_and_no_parent_turn() {
     let s = &f.s;
     assert_eq!(s.chat_list().await.unwrap().len(), 3);
     assert_eq!(s.chat_detail(&parent).await.unwrap()["isComparison"], true);
+    assert_eq!(s.chat_send(&parent, json!({ "id": id(), "text": "Third trial" })).await.unwrap_err().status,409);
     let mut changed = args;
     changed["tests"] = json!(["true"]);
     assert_eq!(

@@ -247,6 +247,62 @@ Only use a route's `provider/model` when a specific connection is requested.
 Delegation rejects models absent from connected accounts before creating a
 conversation; a connected account with exhausted usage may still queue normally.
 
+## Comparing models
+
+On web or Android, start with a new text draft, one Git project and an agent
+with delegation and a writable managed Linux workspace. **Compare models**
+uses two distinct model or reasoning configurations. Choose one execution slot
+to run sequentially, or two to allow overlap. Each trial consumes its own
+provider quota and uses the agent's usual run limits.
+
+Both public MCP and `cairn_installation` expose the same operations. The
+public grant needs `manage` for preview, launch and updates, and `read` for
+results. Discover connected models with `list_models` first. Availability
+and quota can change after the preview.
+
+1. Call `preview_model_comparison` with `agentId`, `projectId` and two
+   `candidates`. Each needs `provider` and an explicit `model`. Supply
+   `reasoning` and `speed` when applicable. Review the returned `branch` and
+   `revision` before launching.
+2. Call `start_model_comparison` with those same arguments, `revision`,
+   a fresh UUID `requestId`, `task` (up to 40,000 characters), `tests` (one
+   to eight ordered local commands of up to 500 characters each), and
+   `maxConcurrentTasks` (1 or 2). Repeat the identical request after a lost
+   response. A changed branch tip before capture requires another preview.
+3. Save the returned parent `chatId`. Call `get_model_comparison({chatId})`
+   to follow the two children. Open either child using its own `chatId` to
+   inspect activity or answer questions. Missing, invalid and blocked reports
+   are distinct from execution failures. A deleted child no longer exposes
+   its report. The execution snapshot identifies the engine and model used
+   by Cairn, which can differ from the request after a switch. It cannot
+   attest to internal routing at a provider.
+4. Call `update_model_comparison` with the parent `chatId`, an `action`
+   and the child's chat ID as `candidateId`. Use `retry` on a failed
+   candidate to resume its own queue or turn. Use `stop` to stop one
+   candidate, or omit `candidateId` to stop both before selection.
+5. On explicit instruction, use `choose` once. The result is retained in
+   the parent. Send subsequent messages to the chosen child to continue
+   with its history, checkout and normal agent permissions. The other
+   candidate remains independent. Stop it individually if it is still busy.
+   Normal environment expiration rules apply.
+
+The parent spends no model turn. Both children use the same immutable
+shallow Git snapshot of the configured base branch. The local source's
+uncommitted edits are excluded. The initial detached checkouts have no
+remote, including after selection. Each counts toward the delegated
+snapshot limits (128 MiB compressed per snapshot, 128 snapshots and 2 GiB
+per installation). A trial has no Cairn installation, browser, plugin,
+additional project or delegation tools. Cairn neither publishes the changes
+nor runs test commands on the installation server.
+
+Use trusted repositories and local commands only. Each candidate executes
+the common plan in its own workspace and reports the test outcomes,
+test-harness changes and file statistics. A report must match the commands
+in order. Inspect the conversation to verify these claims before choosing.
+The trial instructions prohibit external actions. The selected engine and
+node retain their ordinary shell and network boundaries, including the
+privileges of a native administrator if admitted.
+
 ## Managing conversations
 
 Public MCP clients and agents with installation access share the same chat operations,

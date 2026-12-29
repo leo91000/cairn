@@ -558,7 +558,8 @@ pub fn prompt(run: &Value, _chat: bool) -> String {
     } else {
         ""
     };
-    let deliverables = if run["isolated"] == true {
+    let trial = run["snapshot"]["delegation"] == "comparison";
+    let deliverables = if run["isolated"] == true && !trial {
         "When the user requests files, screenshots, videos or documents, publish \
             each finished deliverable with cairn_workspace.publish_artifact. Use a stable \
             key for revisions and a shared group for related screenshots. Artifacts are \
@@ -586,7 +587,7 @@ pub fn prompt(run: &Value, _chat: bool) -> String {
         .map(|project| project_line(run, project))
         .collect::<Vec<_>>()
         .join("\n");
-    let git_history = if projects.is_empty() {
+    let git_history = if projects.is_empty() || trial {
         ""
     } else {
         "Git projects may start with one branch at depth 1. Before reviews, comparisons, \
@@ -696,7 +697,7 @@ pub fn prompt(run: &Value, _chat: bool) -> String {
         } else {
             &projects
         },
-        presentation = if run["isolated"] == true && !crate::chats::planning(run) {
+        presentation = if run["isolated"] == true && !trial && !crate::chats::planning(run) {
             "Use prose for facts and simple tables for short comparisons. Respect requests for text alone. \
                 Embed a published, self-contained HTML file (up to 512 KiB) with its returned inlineMarkdown only \
                 for requested prototypes or when changing a value or exploring a visualization \
@@ -716,7 +717,7 @@ pub fn prompt(run: &Value, _chat: bool) -> String {
         } else {
             String::new()
         },
-        waiting = if run["isolated"] == true && run["snapshot"]["delegation"] != "comparison" {
+        waiting = if run["isolated"] == true && !trial {
             crate::waits::INSTRUCTIONS
         } else {
             ""

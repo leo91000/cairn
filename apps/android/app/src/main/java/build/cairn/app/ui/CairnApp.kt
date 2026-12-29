@@ -855,7 +855,10 @@ private fun WorkspaceApp(
                                     entry.arguments?.getString("id"),
                                     openChat = {
                                         val previous = nav.previousBackStackEntry
-                                        if (previous?.destination?.route == "chat/{id}" && previous.arguments?.getString("id") == it) {
+                                        if (
+                                            previous?.destination?.route == "chat/{id}" &&
+                                                previous.arguments?.getString("id") == it
+                                        ) {
                                             nav.popBackStack()
                                         } else nav.navigate("chat/$it") { popUpTo("fil") }
                                     },
