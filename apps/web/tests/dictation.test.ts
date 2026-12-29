@@ -12,6 +12,7 @@ import {
   localFrench,
   moveInsertion,
 } from '../src/dictation'
+import { insertSkill, mentionAt } from '../src/skill-mentions'
 
 afterEach(() => vi.unstubAllGlobals())
 
@@ -34,6 +35,13 @@ it('preserves all draft edits around a moving insertion point, including mention
   expect(insertSpeech('Please use $format here!', final, 'Cairn')).toEqual({ draft: 'Please use $format Cairn here!', caret: 24 })
   expect(insertSpeech('L’.', 2, 'application').draft).toBe('L’application.')
   expect(moveInsertion('before or after', 'before after', 9)).toBe(7)
+})
+
+it.each(['Use $for here', 'Use $fmt here'])('keeps the whole skill when completing %s around the dictation caret', (draft) => {
+  const caret = 7
+  const { text } = insertSkill(draft, mentionAt(draft, caret)!, 'format')
+  const at = moveInsertion(draft, text, caret)
+  expect(insertSpeech(text, at, 'Cairn')).toEqual({ draft: 'Use $format Cairn here', caret: 17 })
 })
 
 it('encodes signed 16-bit little-endian PCM with clipping', () => {

@@ -1,3 +1,5 @@
+import { mentionAt } from './skill-mentions'
+
 /** A right-biased insertion point. Never replace text typed while listening. */
 export function moveInsertion(before: string, after: string, at: number) {
   let prefix = 0
@@ -13,8 +15,11 @@ export function moveInsertion(before: string, after: string, at: number) {
 }
 
 export function insertSpeech(draft: string, at: number, speech: string) {
-  const left = draft.slice(0, at)
-  const right = draft.slice(at)
+  // A completion can share both a prefix and a suffix with the old query.
+  // The rebased caret then falls inside the completed skill token.
+  const insertion = mentionAt(draft, at)?.end ?? at
+  const left = draft.slice(0, insertion)
+  const right = draft.slice(insertion)
   const start = left && !/[\s'’([{]$/u.test(left) && !/^[.,…)]/u.test(speech) ? ' ' : ''
   const end = right && !/^[\s.,…)\]}]/u.test(right) && !/['’]$/u.test(speech) ? ' ' : ''
   const text = left + start + speech + end
