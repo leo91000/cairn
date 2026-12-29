@@ -28,9 +28,6 @@ struct Reminder {
     member: bool,
     events: Vec<String>,
     alerts: Vec<String>,
-    // If an agent read ahead of the reminder poll, a new subscription
-    // starts from the event state displayed to this reader.
-    starting: BTreeMap<String, String>,
     unconfirmed: BTreeSet<String>,
 }
 
@@ -50,7 +47,6 @@ struct Link {
     pending: BTreeSet<String>,
     // Independent of the latest summary and any person's reminder cursor.
     reported: BTreeMap<String, BTreeSet<String>>,
-    personal_baseline: Option<Value>,
 }
 
 fn key(chat: &str, project: &str, kind: &str, number: i32) -> String {
@@ -265,7 +261,6 @@ fn create(
         waiting_member: None,
         pending: BTreeSet::from([member.unwrap_or_default().to_owned()]),
         reported: BTreeMap::new(),
-        personal_baseline: None,
     }
     .save(db, &key, Some(now()))
 }
@@ -402,22 +397,79 @@ fn initial_events(item: &GithubLink) -> Vec<&'static str> {
     current
 }
 
-fn event_marker(baseline: &Value, event: &str) -> String {
-    let fields: &[&str] = match event {
-        "comments" => &["comments", "reviewComments"],
-        "reviews" => &["headSha", "review", "opinions"],
-        "failures" => &["headSha", "failures"],
-        "success" => &["headSha", "checks"],
-        "approval_required" => &["headSha", "review", "failures"],
-        "conflicts" => &["headSha", "mergeable"],
-        "queue" => &["queued", "exit"],
-        _ => &["status", "reopened"],
+/// Account reminders compare consecutive trusted observations of the link.
+/// A wait may have a different selection or an arbitrary caller baseline.
+/// Neither the wait's triggers nor its delivery history belong to a person.
+fn reminder_changed(previous: &Value, current: &Value, item: &GithubLink, event: &str) -> bool {
+    let open = item.status == "open";
+    let new_head = previous["headSha"] != current["headSha"];
+    let added = |field: &str, suffix: &str| {
+        current[field].as_array().into_iter().flatten().any(|id| {
+            id.as_str().is_some_and(|id| id.ends_with(suffix))
+                && (new_head
+                    || !previous[field]
+                        .as_array()
+                        .is_some_and(|ids| ids.contains(id)))
+        })
     };
-    let values = fields
-        .iter()
-        .map(|field| &baseline[*field])
-        .collect::<Vec<_>>();
-    crate::auth::hex_digest(&json!(values).to_string())
+    let transition = |field: &str| {
+        current[field].as_str().is_some_and(|id| !id.is_empty())
+            && previous[field] != current[field]
+    };
+    match event {
+        "closed" | "merged" => item.status == event && previous["status"] != event,
+        "reopened" => open && (previous["status"] == "closed" || transition("reopened")),
+        "comments" => {
+            ["comments", "reviewComments"].iter().any(|field| {
+                let before = &previous[*field];
+                let after = &current[*field];
+                text(after, "at") > text(before, "at")
+                    || (after["at"] == before["at"]
+                        && after["ids"].as_array().into_iter().flatten().any(|id| {
+                            !before["ids"].as_array().is_some_and(|ids| ids.contains(id))
+                        }))
+            })
+        }
+        _ if !open => false,
+        "queue" => current["queued"] == false && (previous["queued"] == true || transition("exit")),
+        "success" => {
+            item.checks.as_deref() == Some("success")
+                && (new_head || previous["checks"] != "success")
+        }
+        "conflicts" => {
+            initial_events(item).contains(&"conflicts")
+                && (new_head || previous["mergeable"] != current["mergeable"])
+        }
+        "failures" => item.checks.as_deref() != Some("unknown") && added("failures", ""),
+        "approval_required" => {
+            (current["review"] == "review_required"
+                && (new_head || previous["review"] != current["review"]))
+                || (item.checks.as_deref() != Some("unknown")
+                    && added("failures", ":ACTION_REQUIRED"))
+        }
+        "reviews" => {
+            let withdrawn = !new_head
+                && current["opinionsComplete"] == true
+                && previous["opinions"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|id| {
+                        id.as_str().is_some_and(|id| id.ends_with(":APPROVED"))
+                            && !current["opinions"]
+                                .as_array()
+                                .is_some_and(|ids| ids.contains(id))
+                    });
+            withdrawn
+                || added("opinions", "")
+                || ((new_head || previous["review"] != current["review"])
+                    && (matches!(
+                        item.review.as_deref(),
+                        Some("approved" | "changes_requested")
+                    ) || (!new_head && previous["review"] == "approved")))
+        }
+        _ => false,
+    }
 }
 
 fn unconfirmed(item: &GithubLink, event: &str) -> bool {
@@ -665,7 +717,6 @@ pub(crate) fn observe_wait(
     if link.authorize(db, run).is_err() {
         return Ok(());
     }
-    let watching = link.reminders.values().any(|r| !r.events.is_empty());
     let caller_cursor = !wakeup.starts_with(WAKE) && request.get("baseline").is_some();
     if let Some((mut snapshot, source)) = snapshot
         && snapshot
@@ -673,21 +724,12 @@ pub(crate) fn observe_wait(
             .eq_ignore_ascii_case(&link.item.repository)
     {
         // Never feed an agent-provided baseline or its diffs to another reader.
-        snapshot.triggered.clear();
         snapshot.baseline["watching"] = false.into();
         if !caller_cursor {
             link.pending.remove("");
         }
-        if caller_cursor {
-            snapshot.reconcile_cursor(&link.baseline);
-        }
-        if watching && link.personal_baseline.is_none() {
-            link.personal_baseline = Some(link.baseline.clone());
-        }
-        let new_head = link.item.head_sha != snapshot.head_sha;
-        let subscribed = std::mem::take(&mut link.reminders);
+        snapshot.reconcile_cursor(&link.baseline);
         publish(&mut link, snapshot, source.clone());
-        link.reminders = subscribed;
         if link.wakeup.as_deref() == Some(wakeup)
             && let Some(result) = observed.and_then(|o| o.result.as_ref())
             && let Some(triggered) = result["triggered"].as_array()
@@ -699,7 +741,6 @@ pub(crate) fn observe_wait(
                 }
             }
         }
-        prune_alerts(&mut link, new_head);
     } else {
         link.item.unavailable = true;
     }
@@ -711,6 +752,7 @@ pub(crate) fn observe_wait(
         };
         link.pending.insert(requester);
     }
+    let watching = link.reminders.values().any(|r| !r.events.is_empty());
     let next = (watching || !link.pending.is_empty()).then(now);
     link.save(db, &key, next)
 }
@@ -867,11 +909,8 @@ pub(crate) fn update(
                 }
             } else if action == "remind" && input.events.as_ref().is_some_and(Vec::is_empty) {
                 link.reminders.remove(account()?);
-                if !link.reminders.values().any(|r| !r.events.is_empty()) {
-                    if link.pending.is_empty() {
-                        next = None;
-                    }
-                    link.personal_baseline = None;
+                if link.pending.is_empty() && link.reminders.values().all(|r| r.events.is_empty()) {
+                    next = None;
                 }
             } else {
                 let run = required(db.run(&chat_id)?, "Start the conversation first.")?;
@@ -893,16 +932,10 @@ pub(crate) fn update(
                         let person = link.reminders.entry(account()?.to_owned()).or_default();
                         let initial = initial_events(&link.item);
                         person.alerts.retain(|name| events.contains(name));
-                        person.starting.retain(|name, _| events.contains(name));
                         person.unconfirmed.retain(|name| events.contains(name));
                         for name in &events {
                             if person.events.contains(name) {
                                 continue;
-                            }
-                            if link.personal_baseline.is_some() {
-                                person
-                                    .starting
-                                    .insert(name.clone(), event_marker(&link.baseline, name));
                             }
                             if initial.contains(&name.as_str()) {
                                 if !person.alerts.contains(name) {
@@ -976,7 +1009,6 @@ struct Snapshot {
     checks: Option<String>,
     blocking: Vec<String>,
     baseline: Value,
-    triggered: Vec<String>,
     observed_comments: Option<Value>,
     observed_review_comments: Option<Value>,
 }
@@ -989,7 +1021,10 @@ impl Snapshot {
             ("comments", self.observed_comments.take()),
             ("reviewComments", self.observed_review_comments.take()),
         ] {
-            let Some(mut current) = current else { continue };
+            let mut current = current.unwrap_or_else(|| self.baseline[field].clone());
+            if !current.is_object() {
+                continue;
+            }
             let prior = &previous[field];
             let before = text(prior, "at");
             let after = text(&current, "at");
@@ -1071,7 +1106,7 @@ fn publish(link: &mut Link, snapshot: Snapshot, source: ObservationSource) {
     item.blocking = snapshot.blocking;
     item.observed_at = Some(now());
     item.unavailable = false;
-    link.baseline = snapshot.baseline;
+    let previous = std::mem::replace(&mut link.baseline, snapshot.baseline);
     link.reported.retain(|event, delivered| {
         // Partial recovery removes resolved identities, not the remaining
         // failures. A later recurrence can be delivered again.
@@ -1089,16 +1124,11 @@ fn publish(link: &mut Link, snapshot: Snapshot, source: ObservationSource) {
             if activate || !unconfirmed(item, event) {
                 person.unconfirmed.remove(event);
             }
-            let changed = snapshot.triggered.contains(event)
-                && person
-                    .starting
-                    .get(event)
-                    .is_none_or(|start| *start != event_marker(&link.baseline, event));
+            let changed = reminder_changed(&previous, &link.baseline, item, event);
             if (activate || changed) && !person.alerts.contains(event) {
                 person.alerts.push(event.clone());
             }
         }
-        person.starting.clear();
         if item.kind == "pull" && item.status != "open" {
             person.events.clear();
             person.unconfirmed.clear();
@@ -1239,7 +1269,7 @@ fn supersede_on_refresh(
         if slot
             .observation
             .as_ref()
-            .is_some_and(|o| o.state == "superseded")
+            .is_some_and(|o| matches!(o.state.as_str(), "superseded" | "timed_out"))
             || (slot.observation.is_none() && now() >= wakeup.wake_at)
         {
             continue;
@@ -1406,7 +1436,6 @@ async fn refresh(s: &Service, probe: Probe, request: Value, run: Value) -> Resul
             if let Some((snapshot, source)) = observed {
                 supersede_on_refresh(db, &run, &link, Some(&snapshot), &source)?;
                 link.pending.clear();
-                link.personal_baseline = None;
                 publish(&mut link, snapshot, source);
             } else {
                 if let Some(source) = &link.source
@@ -1448,10 +1477,7 @@ pub async fn poll_once(s: &Service) -> Result<()> {
                     continue;
                 };
                 let run = db.run(&link.item.chat_id)?.unwrap_or(Value::Null);
-                let mut request = link.request();
-                if let Some(personal) = link.personal_baseline {
-                    request["baseline"] = personal;
-                }
+                let request = link.request();
                 probes.push((
                     Probe {
                         member_only: !link.pending.contains("")

@@ -164,7 +164,9 @@ local function pullState(result: any, pr: any, checks: any, previous: any, chang
     result.review, baseline.opinions = reviews(pr, head)
     baseline.review = result.review
     local lostApproval = false
-    if pr.latestOpinionatedReviews.pageInfo and pr.latestOpinionatedReviews.pageInfo.hasNextPage == false then
+    baseline.opinionsComplete = pr.latestOpinionatedReviews.pageInfo ~= nil
+        and pr.latestOpinionatedReviews.pageInfo.hasNextPage == false
+    if baseline.opinionsComplete then
         for _, opinion in previous.opinions or {} do
             if string.match(opinion, ":APPROVED$") and not table.find(baseline.opinions, opinion) then
                 lostApproval = true

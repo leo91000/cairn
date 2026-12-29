@@ -875,6 +875,30 @@ async fn deferred_member_reads_and_deadlines_reconcile_even_without_a_revocation
 }
 
 #[tokio::test]
+async fn a_push_after_the_deadline_cannot_replace_a_queued_timeout() {
+    let f = Fixture::new().await;
+    f.finish().await;
+    conflict(&f).await;
+    let mut request = wait(&f).await;
+    request["events"] = json!(["comments"]);
+    change(&f, "alice", request).await;
+    f.due().await;
+    assert!(f.tick().await["wakeup"].is_null());
+    assert!(f.resumed_observation().await.contains("timed_out"));
+    let mut node = pr_checks::follow_pr();
+    node["headRefOid"] = "2".repeat(40).into();
+    f.github.state(&json!({"pr":node}));
+    change(&f, "alice", item(&f, "refresh")).await;
+    poll_once(&f.s).await.unwrap();
+    let staged =
+        f.s.store
+            .kv(&format!("github-staged:{}", f.chat))
+            .await
+            .unwrap();
+    assert!(staged.is_none(), "{staged:?}");
+}
+
+#[tokio::test]
 async fn queued_prompts_use_the_new_head_without_emitting_a_second_wakeup() {
     let f = Fixture::new().await;
     f.finish().await;
@@ -942,6 +966,35 @@ async fn an_initial_workspace_read_cannot_overwrite_a_newer_refresh() {
     assert_eq!(observer.await.unwrap().unwrap_err().status, 409);
     let view = list(&f.s, "alice", &format!("chatId={}", f.chat)).await;
     assert_eq!(view["links"][0]["headSha"], other);
+}
+
+#[tokio::test]
+async fn a_new_subscriber_sees_closure_after_an_agent_observed_reopening() {
+    let f = Fixture::new().await;
+    let mut issue = pr_checks::follow_issue();
+    issue["state"] = "CLOSED".into();
+    f.github.state(&json!({"issue":issue}));
+    let read = json!({"type":"github_follow","projectId":f.project,"kind":"issue","number":7});
+    f.schedule(read.clone()).await;
+    let mut remind = item(&f, "remind");
+    remind["kind"] = "issue".into();
+    remind["events"] = json!(["closed", "reopened"]);
+    change(&f, "alice", remind.clone()).await;
+    issue["state"] = "OPEN".into();
+    f.github.state(&json!({"issue":issue}));
+    f.schedule(read).await;
+    change(&f, "bob", remind).await;
+    issue["state"] = "CLOSED".into();
+    f.github.state(&json!({"issue":issue}));
+    poll_once(&f.s).await.unwrap();
+    assert_eq!(
+        list(&f.s, "bob", "alertsOnly=true").await["links"][0]["alerts"],
+        json!(["closed"])
+    );
+    assert_eq!(
+        list(&f.s, "alice", "alertsOnly=true").await["links"][0]["alerts"],
+        json!(["reopened", "closed"])
+    );
 }
 
 #[tokio::test]
