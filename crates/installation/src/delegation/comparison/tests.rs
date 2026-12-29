@@ -922,3 +922,78 @@ async fn a_default_speed_change_cannot_collapse_two_queued_configurations() {
         assert_eq!(run["snapshot"]["agent"]["speed"], speed);
     }
 }
+
+#[tokio::test]
+async fn the_next_turn_restores_the_selected_edit_in_the_same_private_checkout() {
+    use crate::{
+        execution, plugins::run_credentials::RunCredentials, worker::checkpoint::RunCheckpoint,
+    };
+    use std::{fs, path::Path};
+
+    let f = Fixture::new("local").await;
+    let started = launch(&f).await;
+    let [a, _] = candidates(&started);
+    let s = &f.s;
+    s.chat_tick(&HashSet::new()).await.unwrap();
+    let run = s.store.run(&a).await.unwrap();
+    let seed = crate::delegation::snapshot::preparation_run(&s.store, &run)
+        .await
+        .unwrap();
+    let generation = id();
+    let prepared = Box::pin(execution::prepare(
+        &seed,
+        &s.config,
+        &RunCredentials::default(),
+        None,
+        Some(&generation),
+    ))
+    .await
+    .unwrap();
+    let path = Path::new(text(&prepared["workspaces"][0], "path"));
+    fs::write(path.join("file"), "candidate edit").unwrap();
+    finish(s, &a, RunStatus::Succeeded, &report().to_string()).await;
+    s.store
+        .save_checkpoint_boundary(
+            &a,
+            json!({
+                "prepared": prepared,
+                "generation": generation,
+                "workspaceInitialized": true,
+            }),
+        )
+        .await
+        .unwrap();
+
+    call(
+        s,
+        "update_model_comparison",
+        json!({
+            "chatId": started["chatId"],
+            "action": "choose",
+            "candidateId": a,
+        }),
+    )
+    .await
+    .unwrap();
+    s.chat_send(&a, json!({ "id": id(), "text": "Finish the edit" }))
+        .await
+        .unwrap();
+    s.chat_tick(&HashSet::new()).await.unwrap();
+    let next = s.store.run(&a).await.unwrap();
+    assert_eq!(next["status"], "queued");
+    let checkpoint = RunCheckpoint::load(&s.store, &a).await.unwrap().unwrap();
+    let restored = Box::pin(execution::restore(
+        &next,
+        checkpoint.prepared().unwrap().clone(),
+        &s.config,
+        &RunCredentials::default(),
+    ))
+    .await
+    .unwrap();
+    let restored = Path::new(text(&restored["workspaces"][0], "path"));
+    assert_eq!(restored, path);
+    assert_eq!(
+        fs::read_to_string(restored.join("file")).unwrap(),
+        "candidate edit"
+    );
+}
