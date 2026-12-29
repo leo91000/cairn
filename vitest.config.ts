@@ -7,6 +7,7 @@ isolateTestCredentials()
 // These fixtures time real privilege entry, process retirement and publication.
 // Keep their short deadlines independent of other test files spawning helpers.
 const deadlineTests = [
+  'scripts/tests/ci-backend-action-exit.test.mjs',
   'scripts/tests/ci-backend-durable.test.mjs',
   'scripts/tests/native-ci-dependencies.test.mjs',
 ]
