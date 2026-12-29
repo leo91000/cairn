@@ -105,7 +105,8 @@ The public MCP and `cairn_installation` expose
 `list_coding_agent_account_providers`, `list_coding_agent_accounts` and
 `list_models` under the same read authorization. Pass `provider: "acp"` where
 applicable. Use the complete opaque model ID from that instance in agent
-settings. The UUID prefix identifies the account and the suffix selects a native
+settings and set `reasoning` to `""`. The UUID prefix identifies the account
+and the suffix selects a native
 model. A message may select another model on that same account. Management
 grants do not authorize preparing programs, providing keys or reading the
 manifest. A delegated task can use an allowed ACP agent within its existing

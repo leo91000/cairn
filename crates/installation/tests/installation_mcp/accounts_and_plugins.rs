@@ -2066,15 +2066,19 @@ async fn acp_owner_approval_and_instance_selection_across_transports() {
             "reasoning": "",
             "access": { "backend": "firecracker", "sandbox": "yolo" },
         });
-        let (_, refused) = rpc.call("save_agent", agent.clone()).await;
+        let (_, refused) = rpc.call("save_agent", create_profile(agent.clone())).await;
         assert_eq!(refused["result"]["isError"], true, "{refused}");
+        assert!(
+            refused.to_string().contains("ACP instance and model"),
+            "{refused}"
+        );
         agent["model"] = models["models"][0]["model"].clone();
-        let (_, response) = rpc.call("save_agent", agent.clone()).await;
+        let (_, response) = rpc.call("save_agent", create_profile(agent.clone())).await;
         assert_eq!(result(&response)["model"], agent["model"]);
 
         let path = s.config.data_dir.join("acp-policy.json");
         std::fs::write(&path, br#"{"allow":[]}"#).unwrap();
-        let (_, blocked) = rpc.call("save_agent", agent).await;
+        let (_, blocked) = rpc.call("save_agent", create_profile(agent)).await;
         assert_eq!(blocked["result"]["isError"], true, "{blocked}");
         assert!(blocked.to_string().contains("ACP policy"), "{blocked}");
         std::fs::write(path, policy.to_string()).unwrap();
