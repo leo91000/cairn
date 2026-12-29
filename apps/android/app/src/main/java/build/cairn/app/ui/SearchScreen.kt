@@ -33,6 +33,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import build.cairn.app.data.*
+import build.cairn.contracts.SearchSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
@@ -55,6 +56,9 @@ internal data class SearchHit(
     val avatar: String = title,
 )
 
+private val queryParts = Regex(""""([^"]*)"|[^\s"]+""")
+private val spaces = Regex("""\s+""")
+
 /** Matches titles, agents, projects and descriptions; titles first. */
 internal fun searchWorkspace(
     query: String,
@@ -62,25 +66,35 @@ internal fun searchWorkspace(
     state: Workspace,
     rules: List<JsonObject> = emptyList(),
 ): List<SearchHit> {
-    val q = query.trim()
-    if (q.isEmpty()) return emptyList()
-    fun String.hit() = contains(q, ignoreCase = true)
-    val hits = mutableListOf<Pair<Int, SearchHit>>()
-    chats.forEach {
-        val extra = "${it.agentName} ${it.projectName.orEmpty()}"
-        if (it.title.hit() || extra.hit())
-            hits +=
-                (if (it.title.hit()) 0 else 1) to
-                    SearchHit(
-                        SearchKind.CHAT,
-                        it.id,
-                        it.title,
-                        listOfNotNull(it.agentName.ifBlank { null }, it.projectName)
-                            .joinToString(" · "),
-                        it.agentId,
-                        it.agentName.ifBlank { it.title },
-                    )
+    val terms =
+        queryParts
+            .findAll(query)
+            .map { it.value.trim('"').trim().replace(spaces, " ") }
+            .filter { it.isNotEmpty() }
+            .toList()
+    if (terms.isEmpty()) return emptyList()
+    fun String.hit(): Boolean {
+        val normalized = replace(spaces, " ")
+        return terms.all { normalized.contains(it, ignoreCase = true) }
     }
+    val hits = mutableListOf<Pair<Int, SearchHit>>()
+    chats
+        .filter { it.lifecycle == "active" }
+        .forEach {
+            val extra = "${it.agentName} ${it.projectName.orEmpty()}"
+            if (it.title.hit() || extra.hit())
+                hits +=
+                    (if (it.title.hit()) 0 else 1) to
+                        SearchHit(
+                            SearchKind.CHAT,
+                            it.id,
+                            it.title,
+                            listOfNotNull(it.agentName.ifBlank { null }, it.projectName)
+                                .joinToString(" · "),
+                            it.agentId,
+                            it.agentName.ifBlank { it.title },
+                        )
+        }
     // Members start conversations only with the agents they may use.
     state.agents
         .filter { canUseAgent(state.usableAgents, it.id) }
@@ -140,7 +154,35 @@ fun SearchScreen(
     openAgent: (String) -> Unit,
     open: (String) -> Unit,
 ) {
-    val live = rememberLive(vm, state, "/chats/stream")
+    if (state.signingOut || !state.session.authenticated) return
+    key(state.session.account?.id, vm.api.cacheScope) {
+        SearchContent(vm, state, back, openChat, newChat, openAgent, open)
+    }
+}
+
+@Composable
+private fun SearchContent(
+    vm: CairnViewModel,
+    state: Workspace,
+    back: () -> Unit,
+    openChat: (String) -> Unit,
+    newChat: (String) -> Unit,
+    openAgent: (String) -> Unit,
+    open: (String) -> Unit,
+) {
+    val live = rememberFilConversations(vm, state)
+    val chats = live.state?.chats.orEmpty().filter { it.lifecycle == "active" }
+    val groups = rememberGroups(vm.api)
+    var filters by remember { mutableStateOf(ConversationFilters()) }
+    val filtered =
+        remember(chats, filters, groups.list) { filters.conversations(chats, groups.list) }
+    val byId = remember(filtered) { filtered.associateBy { it.id } }
+    var manage by remember { mutableStateOf(false) }
+    if (manage)
+        GroupManager(groups, chats.map { it.id }.toSet(), close = { manage = false }) {
+            filters = filters.copy(group = it)
+            manage = false
+        }
     var query by rememberSaveable { mutableStateOf("") }
     var scope by rememberSaveable { mutableStateOf<String?>(null) }
     var rules by remember(vm.api.cacheScope) { mutableStateOf<List<JsonObject>?>(null) }
@@ -157,12 +199,25 @@ fun SearchScreen(
     val focus = remember { FocusRequester() }
     LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
     val hits =
-        remember(query, live.state?.chats, state, rules) {
-            searchWorkspace(query, live.state?.chats.orEmpty(), state, rules.orEmpty())
+        remember(query, filtered, state, rules) {
+            searchWorkspace(query, filtered, state, rules.orEmpty())
         }
     val missingRules = rules == null && (scope == null || scope == SearchKind.RULE.name)
     val showRulesError = missingRules && rulesUnavailable
-    val shown = hits.filter { scope == null || it.kind.name == scope }
+    val showConversations = scope == null || scope == SearchKind.CHAT.name
+    val shown = hits.filter {
+        (scope == null || it.kind.name == scope) &&
+            (it.kind != SearchKind.CHAT ||
+                filters.source == null ||
+                filters.source == SearchSource.title) &&
+            (it.kind == SearchKind.CHAT || filters == ConversationFilters())
+    }
+    val request =
+        if (showConversations && query.isNotBlank()) filters.request(query.trim()) else null
+    val results =
+        key(groups.list.find { it.id == filters.group }?.chatIds) {
+            rememberResults(vm.api, request, byId, openChat, vm)
+        }
     val topAgent = hits.firstOrNull { it.kind == SearchKind.AGENT }
     Column(Modifier.fillMaxSize()) {
         Row(
@@ -187,7 +242,16 @@ fun SearchScreen(
                 Spacer(Modifier.width(10.dp))
                 BasicTextField(
                     query,
-                    { query = it.take(200) },
+                    {
+                        query =
+                            if (it.codePointCount(0, it.length) > 200)
+                                it.substring(0, it.offsetByCodePoints(0, 200))
+                            else it
+                        if (query.isBlank()) {
+                            scope = null
+                            filters = filters.copy(source = null)
+                        }
+                    },
                     Modifier.weight(1f).focusRequester(focus).testTag("search-field"),
                     singleLine = true,
                     textStyle =
@@ -210,7 +274,11 @@ fun SearchScreen(
                 )
                 if (query.isNotEmpty())
                     androidx.compose.material3.IconButton(
-                        onClick = { query = "" },
+                        onClick = {
+                            query = ""
+                            scope = null
+                            filters = filters.copy(source = null)
+                        },
                         Modifier.offset(x = 12.dp),
                     ) {
                         Icon(
@@ -223,11 +291,30 @@ fun SearchScreen(
             }
             TextButton(onClick = back) { Text("Annuler") }
         }
+        if (query.isBlank()) {
+            ConversationControls(chats, filters, groups.list, false, { manage = true }) {
+                filters = it
+            }
+            ConversationQueue(
+                vm,
+                state,
+                chats,
+                filtered,
+                groups,
+                filters,
+                { filters = filters.copy(group = it) },
+                openChat,
+            )
+            return@Column
+        }
         Row(
             Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             SignalChip("Tout", scope == null) { scope = null }
+            if (showConversations && filters != ConversationFilters()) {
+                TextButton(onClick = { filters = ConversationFilters() }) { Text("Réinitialiser") }
+            }
             SearchKind.entries.forEach { kind ->
                 SignalChip(
                     kind.label,
@@ -235,10 +322,11 @@ fun SearchScreen(
                     hits
                         .count { it.kind == kind }
                         .takeIf {
-                            query.isNotBlank() && (kind != SearchKind.RULE || rules != null)
+                            kind != SearchKind.CHAT && (kind != SearchKind.RULE || rules != null)
                         },
                 ) {
                     scope = if (scope == kind.name) null else kind.name
+                    if (kind != SearchKind.CHAT) filters = ConversationFilters()
                 }
             }
         }
@@ -246,6 +334,12 @@ fun SearchScreen(
             Modifier.weight(1f).imePadding(),
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 24.dp),
         ) {
+            if (showConversations)
+                item {
+                    ConversationControls(chats, filters, groups.list, true, { manage = true }) {
+                        filters = it
+                    }
+                }
             if (showRulesError)
                 item {
                     Notice(
@@ -254,16 +348,7 @@ fun SearchScreen(
                         tone = NoticeTone.WARNING,
                     )
                 }
-            if (query.isBlank() && !showRulesError)
-                item {
-                    Text(
-                        "Conversations, agents, règles, projets et skills.",
-                        Modifier.padding(horizontal = 4.dp, vertical = 16.dp),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            if (scope == null && topAgent != null)
+            if (scope == null && topAgent != null && filters == ConversationFilters())
                 item(key = "actions") {
                     Eyebrow("Actions", Modifier.padding(start = 4.dp, top = 16.dp, bottom = 8.dp))
                     SignalCard(Modifier.fillMaxWidth(), padding = PaddingValues(6.dp)) {
@@ -278,7 +363,7 @@ fun SearchScreen(
                         }
                     }
                 }
-            if (query.isNotBlank() && shown.isEmpty() && !showRulesError)
+            if (!showConversations && shown.isEmpty() && !showRulesError)
                 item {
                     Text(
                         if (missingRules) "Chargement des règles…"
@@ -309,6 +394,7 @@ fun SearchScreen(
                         }
                     }
                 }
+                if (kind == SearchKind.CHAT && showConversations) passageResults(results, byId)
             }
         }
     }

@@ -27,11 +27,13 @@ const labels: Record<SearchSource, string> = {
   plan: 'Plan',
 }
 
+const running = ref(false)
 const {
   hits,
   nextCursor,
   selected,
   passage,
+  newer,
   current,
   index,
   error,
@@ -41,15 +43,21 @@ const {
   back,
   next,
 }
-  = useConversationSearch(toRef(props, 'criteria'), toRef(props, 'items'))
+  = useConversationSearch(toRef(props, 'criteria'), toRef(props, 'items'), running)
 
 const titleLimit = ref(5)
-const titles = computed(() => props.criteria.source && props.criteria.source !== 'title' ? [] : matchingTitles(props.items, props.criteria.query))
+const titles = computed(() => props.criteria.source ? [] : matchingTitles(props.items, props.criteria.query))
 watch(() => props.criteria, () => titleLimit.value = 5)
 const marker = ref<HTMLElement>()
 const observed = ref<FilItem>()
 const chat = computed(() => chatList.value.find(value => value.id === selected.value?.chatId))
-const version = computed(() => [chat.value?.revision, chat.value?.lastActivityAt, chat.value?.updatedAt].join('/'))
+watch(chat, (value) => {
+  running.value = value?.status === 'running' || value?.status === 'queued'
+})
+const version = computed(() => {
+  const value = chat.value
+  return [value?.revision, value?.lastActivityAt, value?.updatedAt, value?.finishedAt, value?.pendingQuestions, value?.status].join('/')
+})
 const original = ref('')
 watch(selected, () => {
   observed.value = current.value
@@ -90,7 +98,7 @@ function acknowledge() {
       </UiButton>
     </template>
     <h3 class="px-2 pt-3 text-xs font-semibold text-muted">
-      Matching passages
+      {{ criteria.source === 'title' ? 'Matching titles' : 'Matching passages' }}
     </h3>
     <button
       v-for="hit in hits"
@@ -124,7 +132,7 @@ function acknowledge() {
       Load more results
     </UiButton>
     <p v-else-if="!hits.length && !selected" class="p-3 text-sm text-muted">
-      No matching passages.
+      {{ criteria.source === 'title' ? 'No matching titles.' : 'No matching passages.' }}
     </p>
   </div>
   <Modal
@@ -179,7 +187,7 @@ function acknowledge() {
           {{ passage.before }}<mark ref="marker">{{ passage.matched }}</mark>{{ passage.after }}
         </article>
         <div class="flex flex-wrap items-center justify-end gap-2">
-          <span v-if="version !== original" role="status" class="mr-auto text-xs text-accent">New activity</span>
+          <span v-if="newer || version !== original" role="status" class="mr-auto text-xs text-accent">New activity</span>
           <UiButton
             v-if="observed && isUnread(observed) && isUnread(current) && observed.readAt === current.readAt"
             size="small"

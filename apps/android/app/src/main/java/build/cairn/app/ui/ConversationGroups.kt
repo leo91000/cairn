@@ -1,0 +1,208 @@
+package build.cairn.app.ui
+
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
+import build.cairn.app.analytics.Analytics
+import build.cairn.app.data.CairnApi
+import build.cairn.contracts.ConversationGroup
+import build.cairn.contracts.OrganizationAction
+import build.cairn.contracts.OrganizeChatsInput
+import build.cairn.contracts.organizeChats
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+
+/**
+ * Owned by one screen for one account and installation. Serialize edits with background refresh.
+ */
+internal class ConversationGroups(private val api: CairnApi, private val scope: CoroutineScope) {
+    var list by mutableStateOf<List<ConversationGroup>>(emptyList())
+        private set
+
+    var pending by mutableStateOf(false)
+        private set
+
+    var error by mutableStateOf(false)
+        private set
+
+    fun submit(operation: OrganizationAction = OrganizationAction.A(), done: () -> Unit = {}) {
+        if (pending) return
+        pending = true
+        error = false
+        scope.launch {
+            try {
+                list = api.organizeChats(OrganizeChatsInput(operation)).groups
+                val action =
+                    when (operation) {
+                        is OrganizationAction.A -> null
+                        is OrganizationAction.B -> "create"
+                        is OrganizationAction.C -> "rename"
+                        is OrganizationAction.D -> "delete"
+                        is OrganizationAction.E -> "add"
+                        is OrganizationAction.F -> "remove"
+                    }
+                if (action != null)
+                    Analytics.track("conversation_group_changed", mapOf("action" to action))
+                done()
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                error = true
+            } finally {
+                pending = false
+            }
+        }
+    }
+}
+
+@Composable
+internal fun rememberGroups(api: CairnApi): ConversationGroups {
+    val scope = rememberCoroutineScope()
+    val groups = remember(api) { ConversationGroups(api, scope) }
+    val owner = LocalLifecycleOwner.current
+    LaunchedEffect(owner, groups) {
+        owner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            do {
+                groups.submit()
+                delay(30_000)
+            } while (!groups.error)
+        }
+    }
+    return groups
+}
+
+@Composable
+internal fun GroupManager(
+    groups: ConversationGroups,
+    members: Set<String>,
+    close: () -> Unit,
+    choose: (String?) -> Unit,
+) {
+    var editing by remember { mutableStateOf(false) }
+    var selected by remember { mutableStateOf<ConversationGroup?>(null) }
+    var deleting by remember { mutableStateOf(false) }
+    var name by remember { mutableStateOf("") }
+    var query by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = close,
+        title = { Text("Mes groupes") },
+        text = {
+            Column {
+                Text("Regroupez vos conversations par objectif, même si leurs projets diffèrent.")
+                if (groups.error)
+                    TextButton(onClick = { groups.submit() }) {
+                        Text("Groupes indisponibles · Réessayer")
+                    }
+                if (groups.list.size > 6)
+                    SearchField("Filtrer mes groupes", query, Modifier) { query = it }
+                LazyColumn(Modifier.weight(1f, fill = false)) {
+                    items(
+                        groups.list.filter { it.name.contains(query, ignoreCase = true) },
+                        key = { it.id },
+                    ) { group ->
+                        TextButton(onClick = { choose(group.id) }) {
+                            Text("${group.name} (${group.chatIds.count { it in members }})")
+                        }
+                        Row {
+                            TextButton(
+                                onClick = {
+                                    selected = group
+                                    name = group.name
+                                    editing = true
+                                }
+                            ) {
+                                Text("Renommer")
+                            }
+                            TextButton(
+                                onClick = {
+                                    selected = group
+                                    deleting = true
+                                }
+                            ) {
+                                Text("Supprimer")
+                            }
+                        }
+                        HorizontalDivider()
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    selected = null
+                    name = ""
+                    editing = true
+                }
+            ) {
+                Text("Créer un groupe")
+            }
+        },
+        dismissButton = { TextButton(onClick = close) { Text("Fermer") } },
+    )
+    if (editing || deleting) {
+        fun cancel() {
+            editing = false
+            deleting = false
+        }
+        val group = selected
+        AlertDialog(
+            onDismissRequest = ::cancel,
+            title = {
+                Text(
+                    if (deleting) "Supprimer le groupe ?"
+                    else if (group == null) "Nouveau groupe" else "Renommer le groupe"
+                )
+            },
+            text = {
+                Column {
+                    if (deleting) Text("Les conversations de « ${group?.name} » seront conservées.")
+                    else
+                        OutlinedTextField(
+                            name,
+                            { name = it.take(80) },
+                            Modifier.testTag("group-name"),
+                            label = { Text("Objectif") },
+                            singleLine = true,
+                        )
+                    if (groups.error)
+                        Text(
+                            "Modification impossible. Réessayez.",
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = !groups.pending && (deleting || name.isNotBlank()),
+                    onClick = {
+                        val change =
+                            when {
+                                deleting && group != null ->
+                                    OrganizationAction.D(groupId = group.id)
+                                group != null ->
+                                    OrganizationAction.C(groupId = group.id, name = name.trim())
+                                else -> OrganizationAction.B(name = name.trim())
+                            }
+                        groups.submit(change) {
+                            cancel()
+                            query = ""
+                            if (change is OrganizationAction.D) choose(null)
+                        }
+                    },
+                ) {
+                    Text(if (deleting) "Supprimer" else "Enregistrer")
+                }
+            },
+            dismissButton = { TextButton(onClick = ::cancel) { Text("Annuler") } },
+        )
+    }
+}

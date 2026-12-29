@@ -1,0 +1,188 @@
+package build.cairn.app.ui
+
+import android.app.Application
+import androidx.compose.runtime.*
+import androidx.compose.ui.test.*
+import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.test.core.app.ApplicationProvider
+import build.cairn.app.data.*
+import java.util.concurrent.CopyOnWriteArrayList
+import kotlinx.coroutines.flow.first
+import okhttp3.mockwebserver.*
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+
+abstract class ConversationSearchCases {
+    protected open fun captureReader() {}
+
+    @get:Rule val compose = createComposeRule()
+
+    private val first =
+        Chat(
+            id = "46d045dd-9bce-51e3-8a99-65aa9384efc9",
+            title = "Préparer le déploiement",
+            status = "succeeded",
+            unread = true,
+            updatedAt = 120,
+            readAt = 110,
+        )
+    private val second =
+        first.copy(
+            id = "46d045dd-9bce-51e3-8a99-65aa9384efca",
+            title = "Second",
+            updatedAt = 100,
+            readAt = 90,
+        )
+    private var chats by mutableStateOf(listOf(first, second))
+    private var account by mutableStateOf("owner")
+    private val calls = CopyOnWriteArrayList<Pair<String, String>>()
+    private val opened = mutableListOf<String>()
+
+    private fun results(body: String): String {
+        if (!body.contains("cursor") && !body.contains("open"))
+            return """{"hits":[],"nextCursor":"page2","stale":false}"""
+        fun hit(index: Int) =
+            """{"anchor":{"chatId":"${first.id}","source":"agent","entryId":"old","revision":"1","occurrence":$index},"title":"Préparer le déploiement","matched":"migration","before":"Étape $index · Préparation\n\nLa nouvelle structure est prête. Le service reste accessible pendant la ","after":" sans interruption.\n\nLes écritures sont vérifiées sur les deux versions avant la bascule. On peut revenir en arrière tant que l’ancien schéma est conservé.\n\nLes contrôles ont réussi sur les trois environnements de test." ,"updatedAt":10}"""
+        val hits =
+            when {
+                !body.contains("open") -> listOf(hit(0), hit(1))
+                body.contains("\"occurrence\":1") -> listOf(hit(1))
+                else -> listOf(hit(0))
+            }
+        return """{"hits":[${hits.joinToString(",")}],"nextCursor":null,"stale":false}"""
+    }
+
+    private fun journey(check: () -> Unit) {
+        MockWebServer().use { server ->
+            server.dispatcher =
+                object : Dispatcher() {
+                    override fun dispatch(request: RecordedRequest): MockResponse {
+                        val path = request.requestUrl!!.encodedPath
+                        val payload = request.body.readUtf8()
+                        calls += path to payload
+                        val body =
+                            when {
+                                path.endsWith("/account/session") ->
+                                    """{"authenticated":true,"csrf":"fixture","account":{"id":"owner","email":"owner@example.test"},"installations":[{"id":"fixture","name":"Fixture","role":"owner","online":true}]}"""
+                                path.endsWith("/hook-rules") -> """{"rules":[]}"""
+                                path.endsWith("/chats/search") -> results(payload)
+                                path.endsWith("/chats/organize") ->
+                                    """{"groups":[{"id":"launch","name":"Launch","chatIds":["${first.id}"]}]}"""
+                                path.endsWith("/reads") -> """{"read":1,"readAt":121}"""
+                                path.endsWith("/snoozes") ->
+                                    """{"chatId":"${first.id}","snoozedUntil":1800000000000}"""
+                                else -> emptyCollectionBody(path)
+                            }
+                        return MockResponse()
+                            .setHeader("Content-Type", "application/json")
+                            .setBody(body)
+                    }
+                }
+            val vault =
+                object : SessionVault {
+                    override fun read(origin: String): String? = null
+
+                    override fun write(origin: String, cookie: String?) = Unit
+                }
+            val vm =
+                CairnViewModel(
+                    ApplicationProvider.getApplicationContext<Application>(),
+                    vault,
+                    beaconOrigin = "",
+                )
+            val origin = server.url("/").toString()
+            FixtureUi(compose).use { fixture ->
+                fixture.setContent(vm) {
+                    var connected by remember { mutableStateOf(false) }
+                    LaunchedEffect(Unit) {
+                        vm.state.first { it.ready }
+                        vm.connect(origin)
+                        connected = true
+                    }
+                    if (connected) {
+                        val state = vm.state.value
+                        val snapshot = LiveSnapshot(state = LiveState(chats = chats))
+                        CompositionLocalProvider(LocalFilSnapshot provides snapshot) {
+                            CairnTheme {
+                                SearchScreen(
+                                    vm,
+                                    state.copy(
+                                        session =
+                                            state.session.copy(account = CairnAccount(account, ""))
+                                    ),
+                                    {},
+                                    { opened += it },
+                                    {},
+                                    {},
+                                    {},
+                                )
+                            }
+                        }
+                    }
+                }
+                waitFor(hasTestTag("search-field"))
+                check()
+            }
+        }
+    }
+
+    private fun waitFor(matcher: SemanticsMatcher) {
+        compose.waitUntil(30_000) { compose.onAllNodes(matcher).fetchSemanticsNodes().isNotEmpty() }
+    }
+
+    @Test
+    fun openingAnOldOccurrenceKeepsNewActivityUnreadAndRemovesDeletedPassages() = journey {
+        compose.onNodeWithTag("search-field").performTextInput("migration")
+        waitFor(hasTestTag("passage-1"))
+        compose.onNodeWithTag("passage-1").performScrollTo().performClick()
+        waitFor(hasTestTag("passage-reader"))
+        compose.onNodeWithTag("passage-reader").assertTextContains("Étape 1", substring = true)
+        compose.onNodeWithText("Précédent").performClick()
+        waitFor(hasTestTag("passage-reader") and hasText("Étape 0", substring = true))
+        compose.runOnIdle { chats = listOf(first.copy(updatedAt = 200), second) }
+        waitFor(hasText("Nouvelle activité", substring = true))
+        captureReader()
+        compose.runOnIdle { chats = listOf(second) }
+        waitFor(hasText("Ce passage a changé ou n’est plus disponible."))
+        compose.onNodeWithText("Retour aux résultats").performClick()
+        compose.onNodeWithTag("passage-0").assertDoesNotExist()
+        assertTrue(opened.isEmpty())
+        assertFalse(calls.any { it.first.endsWith("/reads") || it.first.endsWith("/stream") })
+        compose.runOnIdle { account = "other" }
+        compose.onNodeWithTag("search-field").assert(!hasText("migration", substring = true))
+    }
+
+    @Test
+    fun queueConfirmsObservedReadAdvancesAndAddsToAPersonalGroup() = journey {
+        compose.onNodeWithText("Sélectionner la première").performScrollTo().performClick()
+        compose.onNodeWithText("Marquer comme lues").performScrollTo().performClick()
+        assertFalse(calls.any { it.first.endsWith("/reads") })
+        compose.runOnIdle { chats = listOf(first.copy(readAt = 210), second) }
+        compose.onNodeWithText("Confirmer").performClick()
+        waitFor(hasContentDescription("Sélectionner Second") and isOn())
+        assertTrue(
+            calls.single { it.first.endsWith("/reads") }.second.contains("\"finishedAt\":110")
+        )
+        waitFor(hasText("Ajouter au groupe"))
+        compose.onNodeWithText("Ajouter au groupe").performScrollTo().performClick()
+        compose.onNodeWithText("Launch").performClick()
+        compose.waitUntil(10_000) {
+            calls.any { it.first.endsWith("/chats/organize") && it.second.contains(second.id) }
+        }
+    }
+
+    @Test
+    fun snoozeUntilAttentionIncludesTheObservedActivityAndDeadline() = journey {
+        compose.onNodeWithText("Sélectionner la première").performScrollTo().performClick()
+        compose.onNodeWithText("Reporter").performScrollTo().performClick()
+        compose.onNodeWithText("Nouvelle activité").performScrollTo().performClick()
+        compose.onNodeWithText("Prochaine intervention").performClick()
+        compose.onNode(hasText("Reporter") and hasAnyAncestor(isDialog())).performClick()
+        compose.waitUntil(10_000) { calls.any { it.first.endsWith("/snoozes") } }
+        val payload = calls.single { it.first.endsWith("/snoozes") }.second
+        assertTrue(payload.contains("\"finishedAt\":110"))
+        assertTrue(payload.contains("\"trigger\":\"attention\""))
+        assertTrue(payload.contains("\"until\":"))
+    }
+}

@@ -47,6 +47,10 @@ const canRestore = computed(() => selected.value.every(item => item.kind === 'sn
 const canRead = computed(() => selected.value.every(item => isUnread(item) || item.kind === 'snoozed'))
 const canWait = computed(() => selected.value.every(item => item.quotaWait))
 const controls = ref<HTMLElement>()
+const following = computed(() => {
+  const last = rows.value.findLastIndex(row => ids.value.has(row.chatId))
+  return rows.value[last + 1]
+})
 let disposed = false
 onBeforeUnmount(() => disposed = true)
 
@@ -103,8 +107,7 @@ async function apply() {
     return
   }
 
-  const last = rows.value.findLastIndex(row => ids.value.has(row.chatId))
-  const following = rows.value[last + 1]
+  const next = following.value
   const current = () => new Map(rows.value.map(row => [row.chatId, row]))
   const observed = current()
   if (batch.some(item => !sameObservation(item, observed.get(item.chatId)))) {
@@ -156,8 +159,8 @@ async function apply() {
 
     // Only advance single actions, never a bulk operation. Keep the next observed
     // version selected so a new reply cannot be acknowledged by a second click.
-    const advance = batch.length === 1 && !editing.value && following && sameObservation(following, current().get(following.chatId))
-    select(advance ? [following] : [])
+    const advance = batch.length === 1 && !editing.value && next && sameObservation(next, current().get(next.chatId))
+    select(advance ? [next] : [])
     status.value = advance ? 'Updated. Next conversation selected.' : `Updated ${count} ${count === 1 ? 'conversation' : 'conversations'}.`
     await nextTick()
     controls.value?.focus()
@@ -204,6 +207,14 @@ async function apply() {
     </div>
     <div ref="controls" tabindex="-1" class="flex flex-wrap items-center gap-2 text-xs">
       <strong class="mr-auto">{{ rows.length }} {{ rows.length === 1 ? 'conversation' : 'conversations' }}</strong>
+      <UiButton
+        v-if="following && selected.length <= 1"
+        size="small"
+        :disabled="busy"
+        @click="select([following])"
+      >
+        {{ selected.length ? 'Select next' : 'Select first' }}
+      </UiButton>
       <UiButton
         v-if="shown.length && !selected.length"
         size="small"

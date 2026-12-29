@@ -5,8 +5,10 @@ import android.app.TimePickerDialog
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -28,6 +30,7 @@ import build.cairn.contracts.ReplaceHookRuleInput
 import build.cairn.contracts.RuleCondition
 import build.cairn.contracts.RuleNode
 import build.cairn.contracts.SchedulePreviewInput
+import build.cairn.contracts.SnoozeTrigger
 import build.cairn.contracts.createHookRule
 import build.cairn.contracts.previewSchedule
 import build.cairn.contracts.replaceHookRule
@@ -533,8 +536,21 @@ internal fun PickRow(
     }
 }
 
+internal fun SnoozeTrigger?.description() =
+    when (this) {
+        SnoozeTrigger.attention -> "Prochaine intervention"
+        SnoozeTrigger.quota -> "Retour du quota"
+        null -> "Nouvelle activité"
+    }
+
 @Composable
-internal fun SnoozeConversationDialog(title: String, dismiss: () -> Unit, snooze: (Long) -> Unit) {
+internal fun SnoozeConversationDialog(
+    title: String,
+    dismiss: () -> Unit,
+    quota: Boolean,
+    snooze: (Long, SnoozeTrigger?) -> Unit,
+) {
+    var trigger by remember(quota) { mutableStateOf<SnoozeTrigger?>(null) }
     val zone = ZoneId.systemDefault()
     var date by remember {
         mutableStateOf(Instant.ofEpochMilli(tomorrowMorning()).atZone(zone).toLocalDateTime())
@@ -545,15 +561,31 @@ internal fun SnoozeConversationDialog(title: String, dismiss: () -> Unit, snooze
         onDismissRequest = dismiss,
         title = { Text("Reporter la conversation") },
         text = {
-            Column {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
                 Text(title)
-                DateAndTime(date) { date = it }
+                Choice(
+                    label = "Me rappeler à la prochaine occurrence",
+                    selected = trigger?.name.orEmpty(),
+                    choices =
+                        listOf(null, SnoozeTrigger.attention, SnoozeTrigger.quota)
+                            .filter { quota || it != SnoozeTrigger.quota }
+                            .map {
+                                it?.name.orEmpty() to it.description()
+                            },
+                ) {
+                    trigger = if (it.isEmpty()) null else SnoozeTrigger.valueOf(it)
+                }
+                Text("Au plus tard dans 30 jours", style = MaterialTheme.typography.labelLarge)
+                DateAndTime(date, LocalDate.now(zone).plusDays(30)) { date = it }
             }
         },
         confirmButton = {
             Button(
-                enabled = until != null && until > System.currentTimeMillis(),
-                onClick = { until?.let(snooze) },
+                enabled =
+                    until != null &&
+                        until > System.currentTimeMillis() &&
+                        until <= System.currentTimeMillis() + 30L * 86400000,
+                onClick = { if (until != null) snooze(until, trigger) },
             ) {
                 Text("Reporter")
             }

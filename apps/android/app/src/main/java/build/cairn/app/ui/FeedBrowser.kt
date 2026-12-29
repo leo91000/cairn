@@ -111,9 +111,13 @@ internal fun rememberFeedBrowser(
 
     var snoozing by remember { mutableStateOf<FeedItem?>(null) }
     snoozing?.let { item ->
-        SnoozeConversationDialog(item.title, dismiss = { snoozing = null }) { until ->
+        SnoozeConversationDialog(
+            item.title,
+            dismiss = { snoozing = null },
+            quota = everyChat?.find { it.id == item.chatId }?.awaitingQuota() == true,
+        ) { until, trigger ->
             snoozing = null
-            item.chatId?.let { vm.snooze(it, item.snoozeAt, until) }
+            item.chatId?.let { vm.snooze(it, item.snoozeAt, until, trigger) }
         }
     }
     // A long press shows what a conversation holds and what can be done with it, unread.

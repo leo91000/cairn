@@ -17,8 +17,8 @@ import {
 } from '../src/conversation-organizer'
 import { useConversationSearch } from '../src/conversation-search'
 
-const mocks = vi.hoisted(() => ({ api: vi.fn(), track: vi.fn() }))
-vi.mock('../src/api', () => ({ api: mocks.api }))
+const mocks = vi.hoisted(() => ({ api: vi.fn(), apiOnce: vi.fn(), track: vi.fn() }))
+vi.mock('../src/api', () => ({ api: mocks.api, apiOnce: mocks.apiOnce }))
 vi.mock('../src/analytics', () => ({ analytics: { track: mocks.track } }))
 
 function item(chatId: string, attrs: Partial<FilItem> = {}): FilItem {
@@ -74,7 +74,13 @@ it('keeps queue order stable until refreshed, while respecting eligibility and o
 
 function hit(occurrence: number): SearchHit {
   return {
-    anchor: { chatId: 'chat', source: 'agent', entryId: 'entry', revision: 'v1', occurrence },
+    anchor: {
+      chatId: 'chat',
+      source: 'agent',
+      entryId: 'entry',
+      revision: 'v1',
+      occurrence,
+    },
     title: 'Private title',
     before: 'Before',
     matched: 'Sensitive phrase',
@@ -85,23 +91,30 @@ function hit(occurrence: number): SearchHit {
 
 const page = (hits: SearchHit[], nextCursor: string | null = null) => ({ hits, nextCursor, stale: false })
 
-function start() {
+function start(running = false) {
   const scope = effectScope()
   const input = shallowRef<SearchChatsInput>({ query: 'Sensitive phrase', projectId: 'project' })
   const items = shallowRef([item('chat')])
-  const search = scope.run(() => useConversationSearch(input, items))!
-  return { scope, search, input, items }
+  const search = scope.run(() => useConversationSearch(input, items, shallowRef(running)))!
+  return {
+    scope,
+    search,
+    input,
+    items,
+  }
 }
 
 beforeEach(() => {
   vi.resetAllMocks()
   vi.useFakeTimers()
 })
-afterEach(() => vi.useRealTimers())
+afterEach(() => {
+  vi.useRealTimers()
+  vi.unstubAllGlobals()
+})
 
 it('continues past empty pages and revalidates the precise anchor without reporting private text', async () => {
-  mocks.api.mockResolvedValueOnce(page([], 'cursor')).mockResolvedValueOnce(page([hit(0), hit(1)]))
-    .mockResolvedValueOnce(page([hit(1)]))
+  mocks.api.mockResolvedValueOnce(page([], 'cursor')).mockResolvedValueOnce(page([hit(0), hit(1)])).mockResolvedValueOnce(page([hit(1)]))
   const { search, scope } = start()
   await vi.advanceTimersByTimeAsync(300)
   expect(search.hits.value).toHaveLength(2)
@@ -152,4 +165,41 @@ it('cannot restore a deleted passage or publish a stale response after a scope c
   old.resolve(page([hit(0)]))
   await nextTick()
   expect(active.search.hits.value).toEqual([])
+})
+
+it('keeps content results separate from titles and supports a title-only search', async () => {
+  const entry = hit(0)
+  const title: SearchHit = { ...entry, anchor: { ...entry.anchor, source: 'title' } }
+  mocks.api.mockResolvedValueOnce(page([title, entry])).mockResolvedValueOnce(page([title]))
+  const { search, scope, input } = start()
+  await vi.advanceTimersByTimeAsync(300)
+  expect(search.hits.value).toEqual([entry])
+  input.value = { ...input.value, source: 'title' }
+  await nextTick()
+  expect(search.hits.value).toEqual([])
+  await vi.advanceTimersByTimeAsync(300)
+  expect(search.hits.value).toEqual([title])
+  scope.stop()
+})
+
+it('checks visible live passages without shifting text, acknowledging work or tracking background requests', async () => {
+  const tab = { hidden: true }
+  vi.stubGlobal('document', tab)
+  mocks.api.mockResolvedValueOnce(page([hit(0)])).mockResolvedValueOnce({ ...page([hit(0)]), latestRevision: '17' })
+  mocks.apiOnce.mockResolvedValueOnce({ ...page([hit(1)]), latestRevision: '18' })
+  const { search, scope } = start(true)
+  await vi.advanceTimersByTimeAsync(300)
+  await search.load(hit(0).anchor)
+  await vi.advanceTimersByTimeAsync(6000)
+  expect(mocks.apiOnce).not.toHaveBeenCalled()
+  tab.hidden = false
+  await vi.advanceTimersByTimeAsync(6000)
+  expect(search.newer.value).toBe(true)
+  expect(search.passage.value).toEqual(hit(0))
+  expect(mocks.track).toHaveBeenCalledTimes(2)
+  expect(mocks.apiOnce.mock.calls[0][0]).toBe('/chats/search')
+  search.back()
+  await vi.advanceTimersByTimeAsync(6000)
+  expect(mocks.apiOnce).toHaveBeenCalledTimes(1)
+  scope.stop()
 })

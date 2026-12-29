@@ -12,7 +12,7 @@ import {
 } from 'vue'
 import { searchChats } from '../../../packages/contracts/generated/searchChats'
 import { analytics } from './analytics'
-import { api } from './api'
+import { api, apiOnce } from './api'
 import { anchorKey } from './conversation-organizer'
 
 const changed = 'This passage changed or is no longer available. Return to the results or search again.'
@@ -21,7 +21,7 @@ const changed = 'This passage changed or is no longer available. Return to the r
  * Results live only as long as this account's dialog. Every passage is read afresh by
  * revision and occurrence. The live Fil can withdraw access even during a request.
  */
-export function useConversationSearch(input: Ref<SearchChatsInput>, items: Ref<FilItem[]>) {
+export function useConversationSearch(input: Ref<SearchChatsInput>, items: Ref<FilItem[]>, running?: Ref<boolean>) {
   const byId = computed(() => new Map(items.value.map(item => [item.chatId, item])))
   const hits = shallowRef<SearchHit[]>([])
   const nextCursor = ref<string | null>(null)
@@ -29,6 +29,8 @@ export function useConversationSearch(input: Ref<SearchChatsInput>, items: Ref<F
   const error = ref('')
   const selected = shallowRef<SearchAnchor>()
   const passage = shallowRef<SearchHit>()
+  const newer = ref(false)
+  let latestRevision: string | undefined
   const current = computed(() => selected.value && byId.value.get(selected.value.chatId))
   const index = computed(() => selected.value ? hits.value.findIndex(hit => anchorKey(hit.anchor) === anchorKey(selected.value!)) : -1)
   let request: AbortController | undefined
@@ -40,6 +42,39 @@ export function useConversationSearch(input: Ref<SearchChatsInput>, items: Ref<F
   }
 
   onScopeDispose(cancel)
+
+  // A streaming reply can advance without changing the chat summary. Check the
+  // revision while the reader is visible, without replacing the text under it.
+  watch(passage, (hit, _, cleanup) => {
+    newer.value = false
+    const observed = latestRevision
+    if (!hit || !observed || !running)
+      return
+    const controller = new AbortController()
+    const { signal } = controller
+    let checking = false
+    const timer = setInterval(async () => {
+      if (!running.value || document.hidden || newer.value || checking)
+        return
+      checking = true
+      try {
+        const response = await searchChats((path, options) => apiOnce(path, { ...options, signal }), {
+          ...input.value,
+          open: hit.anchor,
+        })
+        if (!signal.aborted && (response.stale || response.latestRevision !== observed))
+          newer.value = true
+      }
+      catch { /* The next visible interval will try again. */ }
+      finally {
+        checking = false
+      }
+    }, 6000)
+    cleanup(() => {
+      clearInterval(timer)
+      controller.abort()
+    })
+  })
 
   function back() {
     cancel()
@@ -103,13 +138,16 @@ export function useConversationSearch(input: Ref<SearchChatsInput>, items: Ref<F
             return
           }
 
+          latestRevision = response.latestRevision
           passage.value = response.hits[0]
           analytics.track('conversation_passage_opened', { source: open.source })
           return
         }
 
         const known = new Set(hits.value.map(hit => anchorKey(hit.anchor)))
-        const added = response.hits.filter(({ anchor }) => byId.value.has(anchor.chatId) && !known.has(anchorKey(anchor)))
+        // The default view already has an immediate section for matching titles.
+        const added = response.hits.filter(({ anchor }) => (criteria.source === 'title' || anchor.source !== 'title')
+          && byId.value.has(anchor.chatId) && !known.has(anchorKey(anchor)))
         hits.value = [...hits.value, ...added]
         nextCursor.value = response.nextCursor
         if (!nextCursor.value || hits.value.length - start >= 20)
@@ -168,6 +206,7 @@ export function useConversationSearch(input: Ref<SearchChatsInput>, items: Ref<F
     nextCursor,
     selected,
     passage,
+    newer,
     current,
     index,
     error,

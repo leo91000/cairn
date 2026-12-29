@@ -28,6 +28,7 @@ import build.cairn.contracts.MarkReadInput
 import build.cairn.contracts.ReadMark
 import build.cairn.contracts.ReadTarget
 import build.cairn.contracts.SetConversationSnoozeInput
+import build.cairn.contracts.SnoozeTrigger
 import build.cairn.contracts.getInstallationOverview
 import build.cairn.contracts.listAccountMethods
 import build.cairn.contracts.listAgents
@@ -609,8 +610,11 @@ internal constructor(
         localReads.clear()
     }
 
-    fun snooze(chatId: String, finishedAt: Long, until: Long) =
-        updateSnooze(chatId) { ConversationSnoozeAction.A(finishedAt, until) }
+    fun snooze(chatId: String, finishedAt: Long, until: Long, trigger: SnoozeTrigger? = null) =
+        updateSnooze(chatId) {
+            if (trigger == null) ConversationSnoozeAction.A(finishedAt, until)
+            else ConversationSnoozeAction.C(finishedAt, trigger, until)
+        }
 
     fun restoreSnooze(chatId: String) = updateSnooze(chatId) { ConversationSnoozeAction.B() }
 
