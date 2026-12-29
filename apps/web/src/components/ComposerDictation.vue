@@ -155,7 +155,7 @@ function open(at: number, destination: DraftTarget) {
   }
 }
 
-function saveVocabulary(session: Session) {
+function validateVocabulary(session: Session) {
   if (current.value !== session || session.projectKey !== props.projectKey || props.disabled)
     return false
   session.savedVocabulary = undefined
@@ -167,19 +167,24 @@ function saveVocabulary(session: Session) {
     return false
   }
 
+  session.error = ''
+  return true
+}
+
+function saveVocabulary(session: Session) {
+  if (!validateVocabulary(session))
+    return
+
   try {
     if (session.vocabulary.trim())
       localStorage.setItem(session.projectKey, session.vocabulary)
     else
       localStorage.removeItem(session.projectKey)
     session.savedVocabulary = session.vocabulary
-    session.error = ''
   }
   catch {
     session.error = 'Browser storage unavailable. Changes apply to this recording only.'
   }
-
-  return true
 }
 
 function review(session: Session, text: string) {
@@ -197,7 +202,7 @@ function review(session: Session, text: string) {
 }
 
 async function start(session: Session, node?: Destination) {
-  if (current.value !== session || session.phase !== 'choose' || props.disabled || props.covered || (node && !remote.value) || !saveVocabulary(session))
+  if (current.value !== session || session.phase !== 'choose' || props.disabled || props.covered || (node && !remote.value) || !validateVocabulary(session))
     return
   const { signal } = session.controller
   session.node = node
@@ -436,7 +441,7 @@ defineExpose({
             Vocabulary · {{ projectName || 'All projects' }}
           </summary>
           <label class="mt-3 grid gap-2 text-xs text-muted">
-            One alias=term per line, stored in this browser for this project. The longest matching alias wins.
+            One alias=term per line. The longest matching alias wins. Choose Save vocabulary to keep these terms in this browser for the project.
             <textarea
               v-model="current.vocabulary"
               rows="4"
@@ -468,7 +473,7 @@ defineExpose({
             <UiButton size="small" @click="saveVocabulary(current)">
               Save vocabulary
             </UiButton>
-            <UiButton v-if="current.phase === 'review'" size="small" @click="saveVocabulary(current) && (current.text = correctFrench(current.original, current.vocabulary))">
+            <UiButton v-if="current.phase === 'review'" size="small" @click="validateVocabulary(current) && (current.text = correctFrench(current.original, current.vocabulary))">
               Reapply to original
             </UiButton>
             <span v-if="current.savedVocabulary === current.vocabulary" role="status" class="text-xs text-muted">

@@ -74,7 +74,9 @@ l'appli=l’application
 
 The vocabulary belongs to the project on this device. Choose **Save vocabulary**
 to update it without starting the microphone or replacing manual transcript
-edits. To remove the vocabulary, clear the field and save. Use only public terms,
+edits. Starting a recording and reapplying corrections use only the open
+review’s copy. Neither action updates the project vocabulary. To remove it,
+clear the field and save. Use only public terms,
 never credentials. Both apps refuse to save a vocabulary containing a recognized
 secret. They check each full line and each side of the assignment. A vocabulary
 does not become a recognition prompt. The apps suggest whole-word

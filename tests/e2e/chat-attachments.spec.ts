@@ -455,6 +455,56 @@ test('voice and image comments protect pasted fragments and the lexicon refuses 
   await expect(page.locator('html')).not.toHaveAttribute('data-unsafe-draft', 'true')
 })
 
+test('a retained dictation cannot replace a newer vocabulary saved in the same project', async ({ page, workspace }) => {
+  test.setTimeout(60000)
+  await page.setViewportSize({ width: 1440, height: 900 })
+  const first = await workspace.api('/api/chats', 'POST', {})
+  const second = await workspace.api('/api/chats', 'POST', {})
+  for (const chat of [first, second])
+    workspace.service.chatRun(chat.id, 'Vocabulary review')
+
+  await mockSpeech(page)
+  await signIn(page, `/chats/${first.slug}`)
+  await showWholeFil(page)
+  const row = (id: string) => filList(page).locator(`[data-fil-key="chat:${id}"]`)
+  const dialog = page.getByRole('dialog', { name: 'French dictation' })
+  const field = dialog.getByLabel('Project vocabulary')
+  const transcript = dialog.getByLabel('Reviewed transcript')
+  const toggle = dialog.getByText(/Vocabulary ·/)
+  for (const [chat, terms, expected] of [[first, 'carne=Cairn', 'Cairn et a c p'], [second, 'a c p=ACP', 'carne et ACP']] as const) {
+    await expect(page).toHaveURL(new RegExp(`/chats/${chat.slug}$`))
+    await openDictation(page)
+    await toggle.click()
+    await expect(field).toHaveValue('')
+    await field.fill(terms)
+    if (chat === second) {
+      await dialog.getByRole('button', { name: 'Save vocabulary' }).click()
+      await expect(dialog.getByText('Vocabulary saved.')).toBeVisible()
+    }
+
+    await dialog.getByRole('button', { name: 'Dictate on this device' }).click()
+    await page.getByRole('button', { name: 'Stop dictation' }).click()
+    await page.evaluate(() => window.dispatchEvent(new Event('deliver-transcript')))
+    await page.getByRole('button', { name: 'Review', exact: true }).click()
+    await expect(transcript).toHaveValue(expected)
+    await dialog.getByRole('button', { name: 'Close dialog' }).click()
+    await expect(dialog).toBeHidden()
+    await row(chat === first ? second.id : first.id).click()
+  }
+
+  await expect(page).toHaveURL(new RegExp(`/chats/${first.slug}$`))
+  await page.getByRole('button', { name: 'Review', exact: true }).click()
+  await dialog.getByRole('button', { name: 'Restore original' }).click()
+  await expect(transcript).toHaveValue('carne et a c p')
+  await toggle.click()
+  await dialog.getByRole('button', { name: 'Reapply to original' }).click()
+  await expect(transcript).toHaveValue('Cairn et a c p')
+  await dialog.getByRole('button', { name: 'Insert into draft' }).click()
+  await openDictation(page)
+  await toggle.click()
+  await expect(field).toHaveValue('a c p=ACP')
+})
+
 test('French local dictation follows edits and returns only to the original draft', async ({ page, workspace }) => {
   await page.setViewportSize({ width: 1440, height: 900 })
   await useRelayForHttpMocks(page)
