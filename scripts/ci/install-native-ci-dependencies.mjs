@@ -158,9 +158,9 @@ function hasPhaseClosure(closedPath) {
   }
 }
 
-async function waitForPhaseClosure(closedPath, deadline) {
+async function waitForPhaseClosure(closedPath, deadline, cancellationSettled) {
   for (;;) {
-    if (hasPhaseClosure(closedPath))
+    if (cancellationSettled() && hasPhaseClosure(closedPath))
       return true
 
     const remaining = deadline - performance.now()
@@ -499,7 +499,12 @@ export async function installNativeCiDependencies({
       if (phaseAuthorized) {
         const closedPath = `${controlPath}.${phase}.closed`
         const deadline = Math.min(phaseDeadline, performance.now() + killAfterSeconds * 1000)
-        const closed = await waitForPhaseClosure(closedPath, deadline)
+
+        // The guard publishes group closure before checking the cancellation
+        // marker to retire a stalled controller. If the sudo fallback won the
+        // race, keep that marker until the controller disconnects too.
+        const cancellationSettled = () => !interruptedCode || controlSocket.destroyed
+        const closed = await waitForPhaseClosure(closedPath, deadline, cancellationSettled)
         if (!closed) {
           marker(write, phase, 'cleanup-unknown')
           if (result.status === 0)
