@@ -25,6 +25,7 @@ from browser import Browser
 from display import agent_jpeg, decode, element_boxes
 from gateway import COOKIE, Gateway
 from playwright.async_api import Error as BrowserError
+from playwright.async_api import TimeoutError as BrowserTimeout
 from playwright.async_api import async_playwright
 from sessions import token
 
@@ -233,6 +234,67 @@ class Live(unittest.IsolatedAsyncioTestCase):
                 driver.set_result(None)
                 self.assertFalse(self.session.active())
 
+    async def check_navigation_timeout(self, browser, expected_error):
+        # Hold the response before commit, then queue a takeover while
+        # Playwright is still waiting for the navigation.
+        intercepted = asyncio.Event()
+        release = asyncio.Event()
+        url = "https://delayed.test/"
+
+        async def delayed(route):
+            intercepted.set()
+            await release.wait()
+            with contextlib.suppress(BrowserError):
+                await route.fulfill(status=200, body="Late page")
+
+        browser.page.set_default_navigation_timeout(1000)
+        await browser.page.route(url, delayed)
+        command = asyncio.create_task(self.session.agent_frame({"action": "navigate", "url": url}))
+        try:
+            async with asyncio.timeout(10):
+                await intercepted.wait()
+                with self.assertRaises(web.HTTPConflict):
+                    await self.session.take("human")
+                with self.assertRaises(expected_error):
+                    await command
+                self.assertFalse(self.session.active())
+                self.assertIsNone(self.session.controller)
+        finally:
+            release.set()
+            command.cancel()
+            await asyncio.gather(command, return_exceptions=True)
+
+    async def test_private_navigation_timeout_blocks_takeover(self):
+        await self.start("browser")
+        await self.check_navigation_timeout(self.session.browser, BrowserTimeout)
+
+    async def test_node_navigation_timeout_blocks_takeover(self):
+        socket = await self.start("nodeBrowser")
+        browser = Browser(allow_local=True)
+        worker = asyncio.create_task(connect.node_browser(socket, lambda **kwargs: browser))
+        try:
+            async with asyncio.timeout(12):
+                while not self.session.ready:
+                    await asyncio.sleep(0.02)
+            await self.check_navigation_timeout(browser, web.HTTPGatewayTimeout)
+            async with asyncio.timeout(5):
+                await worker
+        finally:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+
+    async def test_legacy_node_navigation_failure_is_ambiguous(self):
+        worker = await self.start("nodeBrowser")
+        self.session.frame = b"ready"
+        event = {"action": "key", "key": "Back"}
+        command = asyncio.create_task(self.session.agent_frame(event))
+        sent = await worker.receive_json(timeout=4)
+        await worker.send_json({"reference": sent["reference"], "failed": True})
+        with self.assertRaises(web.HTTPGatewayTimeout):
+            await command
+        with self.assertRaises(web.HTTPConflict):
+            await self.session.take("human")
+
     async def test_cancelled_worker_input_cannot_outlive_a_control_handoff(self):
         for kind in ("android", "nodeBrowser"):
             worker = await self.start(kind)
@@ -348,6 +410,7 @@ class Live(unittest.IsolatedAsyncioTestCase):
                 url = str(target.make_url("/"))
                 await self.call("input", event={"action": "navigate", "url": url})
                 self.assertEqual(self.session.node_address, url)
+                await self.call("input", 400, event={"action": "navigate", "url": "invalid"})
                 await self.call("input", 400, event={"action": "key", "key": "Delete"})
                 for size, dimensions in (
                     ("phone", (390, 844)),

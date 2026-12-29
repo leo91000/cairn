@@ -255,6 +255,7 @@ async def proxy(ws, client, port):
 
 async def node_browser(ws, browser_factory):
     from playwright.async_api import Error as BrowserError
+    from playwright.async_api import TimeoutError as BrowserTimeout
 
     async with browser_factory(allow_local=True) as browser:
         address = None
@@ -274,6 +275,11 @@ async def node_browser(ws, browser_factory):
                     try:
                         if command["event"]["action"] != "snapshot":
                             await browser.dispatch(command["event"])
+                    except (BrowserTimeout, TimeoutError):
+                        # A late commit can still change the page. Never send
+                        # a normal acknowledgement, even to an older relay.
+                        await ws.send_json({"timedOut": reference})
+                        return
                     except (BrowserError, KeyError, TypeError, ValueError):
                         failed = True
 
@@ -291,6 +297,7 @@ async def node_browser(ws, browser_factory):
                             "address": address,
                             "reference": reference,
                             "failed": failed,
+                            "settled": True,
                             "supportsElements": True,
                             "elements": elements,
                         }

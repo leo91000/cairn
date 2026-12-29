@@ -9,6 +9,7 @@ import secrets
 
 from aiohttp import WSMsgType, web
 from display import agent_jpeg, element_boxes
+from playwright.async_api import TimeoutError as BrowserTimeout
 
 
 def token():
@@ -178,9 +179,9 @@ class Session:
         if self.kind == "browser":
             try:
                 await self.browser.dispatch(event)
-            except asyncio.CancelledError:
-                # A detached request cannot recall a command in the Playwright
-                # driver. Prevent takeover before the control lock is released.
+            except (asyncio.CancelledError, BrowserTimeout, TimeoutError):
+                # Chromium can commit a navigation even after the caller
+                # cancels or Playwright stops waiting for the response.
                 self.expiry = 0
                 self.revoke()
                 raise
@@ -196,7 +197,10 @@ class Session:
     async def _worker_frame(self, event, include_elements):
         ack = asyncio.get_running_loop().create_future()
         reference = token()
-        self.pending_input = (reference, ack)
+        navigation = self.kind == "nodeBrowser" and (
+            event["action"] == "navigate" or (event["action"] == "key" and event.get("key") == "Back")
+        )
+        self.pending_input = (reference, ack, navigation)
         try:
             await self.worker.send_json({
                 "reference": reference,
@@ -267,12 +271,23 @@ class Session:
                 self.node_address = str(update.get("address", ""))[:2048]
                 self.supports_elements = update.get("supportsElements") is True
                 if self.pending_input:
-                    expected, pending = self.pending_input
-                    if update.get("reference") == expected and not pending.done():
-                        if update.get("failed"):
-                            pending.set_exception(ValueError("Node action failed"))
-                        else:
-                            pending.set_result((self.frame, update.get("elements", [])))
+                    expected, pending, navigation = self.pending_input
+                    if pending.done():
+                        return
+                    acknowledged = update.get("reference") == expected
+                    # Older node browsers did not distinguish a navigation
+                    # timeout from a definitive rejection.
+                    uncertain = (
+                        navigation and acknowledged and update.get("failed") and not update.get("settled")
+                    )
+                    if update.get("timedOut") == expected or uncertain:
+                        self.expiry = 0
+                        self.revoke()
+                        pending.set_exception(web.HTTPGatewayTimeout())
+                    elif acknowledged and update.get("failed"):
+                        pending.set_exception(ValueError("Node action failed"))
+                    elif acknowledged:
+                        pending.set_result((self.frame, update.get("elements", [])))
         elif self.kind == "web" and message.type == WSMsgType.TEXT:
             item = message.json()
             stream = self.streams.get(item["id"])
