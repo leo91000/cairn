@@ -94,10 +94,10 @@ class Capture(unittest.TestCase):
         self.assertEqual(head, view["head"])
         self.assertEqual(["a.txt", "b.txt"], [f["path"] for f in view["files"]])
         self.assertEqual([
-            {"oldLine": 1, "newLine": 1, "text": "a"},
-            {"oldLine": 2, "text": "dirty before"},
-            {"newLine": 2, "text": "final edit"},
-            {"oldLine": 3, "newLine": 3, "text": "c"},
+            {"oldLine": 1, "oldUnique": True, "newLine": 1, "newUnique": True, "text": "a"},
+            {"oldLine": 2, "oldUnique": True, "text": "dirty before"},
+            {"newLine": 2, "newUnique": True, "text": "final edit"},
+            {"oldLine": 3, "oldUnique": True, "newLine": 3, "newUnique": True, "text": "c"},
         ], view["files"][0]["lines"])
         self.assertFalse(self.comparison(view, "local")["files"])
         self.assertEqual(3, len(self.comparison(view, "branch")["files"]))
@@ -190,11 +190,11 @@ class Capture(unittest.TestCase):
         self.assertEqual(["a.txt"], [f["path"] for f in view["files"]])
         self.assertEqual((1, 1), (view["files"][0]["added"], view["files"][0]["removed"]))
         self.assertEqual([
-            {"oldLine": 1, "newLine": 1, "text": "upstream"},
-            {"oldLine": 2, "newLine": 2, "text": "a"},
-            {"oldLine": 3, "newLine": 3, "text": "b"},
-            {"oldLine": 4, "text": "previous topic"},
-            {"newLine": 4, "text": "new topic"},
+            {"oldLine": 1, "oldUnique": True, "newLine": 1, "newUnique": True, "text": "upstream"},
+            {"oldLine": 2, "oldUnique": True, "newLine": 2, "newUnique": True, "text": "a"},
+            {"oldLine": 3, "oldUnique": True, "newLine": 3, "newUnique": True, "text": "b"},
+            {"oldLine": 4, "oldUnique": True, "text": "previous topic"},
+            {"newLine": 4, "newUnique": True, "text": "new topic"},
         ], view["files"][0]["lines"])
 
     def test_merge_preserves_only_new_topic_edit_alongside_upstream_insert(self):
@@ -287,6 +287,73 @@ class Capture(unittest.TestCase):
         self.assertTrue(missing["warnings"])
         self.assertFalse(missing["files"])
 
+    def test_uniqueness_uses_entire_corresponding_file(self):
+        distant = "".join(f"line {i}\n" for i in range(20))
+        self.write("a.txt", "duplicate old\ncontext\n" + distant + "duplicate old\nduplicate new\n")
+        self.before()
+        self.write("a.txt", "duplicate new\ncontext\n" + distant + "duplicate old\nduplicate new\n")
+        lines = self.after()["files"][0]["lines"]
+        self.assertEqual({"oldLine": 1, "text": "duplicate old"}, lines[0])
+        self.assertEqual({"newLine": 1, "text": "duplicate new"}, lines[1])
+        self.assertTrue(lines[2]["oldUnique"])
+        self.assertTrue(lines[2]["newUnique"])
+        self.assertEqual(1, sum(line["text"] == "duplicate new" for line in lines))
+
+    def test_amended_rebased_commit_keeps_only_topic_changes(self):
+        self.write("upstream.txt", "incoming\n")
+        self.commit("Upstream")
+        self.git("checkout", "-b", "topic", self.root)
+        self.write("a.txt", "topic\n")
+        self.commit("Topic")
+        self.before()
+        self.git("rebase", "main")
+        self.write("b.txt", "amended\n")
+        self.git("add", "b.txt")
+        self.git("commit", "--amend", "--no-edit")
+        view = self.after()
+        self.assertEqual(["b.txt"], [f["path"] for f in view["files"]])
+        self.assertIn("imports excluded", str(view["warnings"]))
+
+    def test_upstream_rename_of_topic_edit_is_not_local(self):
+        self.git("mv", "a.txt", "renamed.txt")
+        self.commit("Upstream rename")
+        self.git("checkout", "-b", "topic", self.root)
+        self.write("a.txt", "previous work\n")
+        self.commit("Topic edit")
+        self.before()
+        self.git("merge", "--no-edit", "main")
+        self.assertEqual([], self.after("progress")["files"])
+        self.write("renamed.txt", "new work\n")
+        files = self.after()["files"]
+        self.assertEqual(["renamed.txt"], [f["path"] for f in files])
+        self.assertEqual("modified", files[0]["kind"])
+        self.assertEqual("previous work", files[0]["lines"][0]["text"])
+
+    def test_upstream_edit_of_topic_rename_is_not_local(self):
+        self.write("a.txt", "upstream edit\n")
+        self.commit("Upstream")
+        self.git("checkout", "-b", "topic", self.root)
+        self.git("mv", "a.txt", "renamed.txt")
+        self.commit("Topic rename")
+        self.before()
+        self.git("merge", "--no-edit", "main")
+        self.assertEqual([], self.after("progress")["files"])
+        self.write("renamed.txt", "new work\n")
+        files = self.after()["files"]
+        self.assertEqual(["renamed.txt"], [f["path"] for f in files])
+        self.assertEqual("upstream edit", files[0]["lines"][0]["text"])
+
+    def test_ambiguous_upstream_rename_is_retained_and_flagged(self):
+        self.git("mv", "a.txt", "copy1.txt")
+        self.write("copy2.txt", "a\nb\nc\n")
+        self.commit("Ambiguous move")
+        self.git("checkout", "-b", "topic", self.root)
+        self.before()
+        self.git("merge", "--ff-only", "main")
+        view = self.after()
+        self.assertIn("Mixed", str(view["warnings"]))
+        self.assertEqual(["a.txt", "copy1.txt", "copy2.txt"], [f["path"] for f in view["files"]])
+
     def test_merge_and_rebase_exclude_imports_but_keep_mixed_resolutions(self):
         self.git("checkout", "-b", "topic")
         self.write("a.txt", "topic\n")
@@ -343,7 +410,7 @@ class Capture(unittest.TestCase):
         for view in (pending, self.after()):
             self.assertEqual(["a.txt"], [f["path"] for f in view["files"]])
             self.assertIn("Mixed", str(view["warnings"]))
-            self.assertEqual({"newLine": 1, "text": "incoming"}, view["files"][0]["lines"][-1])
+            self.assertEqual({"newLine": 1, "newUnique": True, "text": "incoming"}, view["files"][0]["lines"][-1])
 
     def test_clean_merge_does_not_attribute_independent_upstream_lines(self):
         self.write("a.txt", "upstream\nb\nc\n")
@@ -360,7 +427,7 @@ class Capture(unittest.TestCase):
         view = self.after()
         self.assertEqual(1, len(view["files"]))
         self.assertEqual((1, 1), (view["files"][0]["added"], view["files"][0]["removed"]))
-        self.assertEqual({"oldLine": 1, "newLine": 1, "text": "upstream"},
+        self.assertEqual({"oldLine": 1, "oldUnique": True, "newLine": 1, "newUnique": True, "text": "upstream"},
                          view["files"][0]["lines"][0])
 
     def test_clean_rebase_excludes_import_beside_new_topic_edit(self):
@@ -374,7 +441,7 @@ class Capture(unittest.TestCase):
         view = self.after()
         self.assertEqual(1, len(view["files"]))
         self.assertEqual((1, 1), (view["files"][0]["added"], view["files"][0]["removed"]))
-        self.assertEqual({"newLine": 3, "text": "topic"}, view["files"][0]["lines"][-1])
+        self.assertEqual({"newLine": 3, "newUnique": True, "text": "topic"}, view["files"][0]["lines"][-1])
 
     def test_rebase_resolution_accepting_incoming_content_is_retained(self):
         self.write("a.txt", "incoming\n")
@@ -391,7 +458,7 @@ class Capture(unittest.TestCase):
         view = self.after()
         self.assertEqual(["a.txt"], [f["path"] for f in view["files"]])
         self.assertIn("Mixed", str(view["warnings"]))
-        self.assertEqual({"newLine": 1, "text": "incoming"}, view["files"][0]["lines"][-1])
+        self.assertEqual({"newLine": 1, "newUnique": True, "text": "incoming"}, view["files"][0]["lines"][-1])
 
     def test_no_repository_or_missing_baseline_never_invents_turn_changes(self):
         self.digest = ""

@@ -323,6 +323,10 @@ def fill(file, old, new, contents, budget):
     if left == right:
         return
 
+    # A hunk can omit a second occurrence thousands of lines away. Verify
+    # both full sides independently before making an anchor relocatable.
+    left_counts = collections.Counter(left.split(b"\n"))
+    right_counts = collections.Counter(right.split(b"\n"))
     old_line = new_line = None
     for raw in patch(left, right):
         if raw.startswith(b"@@ "):
@@ -342,7 +346,13 @@ def fill(file, old, new, contents, budget):
         else:
             file["removed"] += 1
         if not file["truncated"]:
-            line["text"] = raw[1:].decode()
+            text = raw[1:]
+            line["text"] = text.decode()
+            if line["text"].strip():
+                if "oldLine" in line and left_counts[text] == 1:
+                    line["oldUnique"] = True
+                if "newLine" in line and right_counts[text] == 1:
+                    line["newUnique"] = True
             budget -= len(encode(line)) + 1
             if budget >= 0 and len(raw) <= 8192:
                 file["lines"].append(line)
@@ -350,21 +360,30 @@ def fill(file, old, new, contents, budget):
                 file["truncated"] = True
 
 
-def changes(old, new, hidden, conflicts):
-    # Infer a rename only from a unique identical object. Ambiguous movements
-    # remain separate additions and deletions.
-    changed = sorted(path for path in (old.keys() | new.keys() | conflicts) - hidden
-                     if old.get(path) != new.get(path) or path in conflicts)
+def renames(old, new, ignored=frozenset()):
+    # Only unique identical objects establish a move. Keep all possible
+    # endpoints of ambiguous moves visible for review.
     deleted = collections.defaultdict(list)
     added = collections.defaultdict(list)
-    for path in changed:
-        if path not in conflicts:
-            if path not in new:
-                deleted[old[path][1]].append(path)
-            if path not in old:
-                added[new[path][1]].append(path)
-    renamed = {names[0]: deleted[oid][0] for oid, names in added.items()
-               if len(names) == 1 and len(deleted[oid]) == 1}
+    for path in old.keys() - new.keys() - ignored:
+        deleted[old[path][1]].append(path)
+    for path in new.keys() - old.keys() - ignored:
+        added[new[path][1]].append(path)
+    moved = {}
+    ambiguous = set()
+    for oid in deleted.keys() & added.keys():
+        if len(deleted[oid]) == len(added[oid]) == 1:
+            moved[added[oid][0]] = deleted[oid][0]
+        else:
+            ambiguous.update(deleted[oid])
+            ambiguous.update(added[oid])
+    return moved, ambiguous
+
+
+def changes(old, new, hidden, conflicts):
+    changed = sorted(path for path in (old.keys() | new.keys() | conflicts) - hidden
+                     if old.get(path) != new.get(path) or path in conflicts)
+    renamed, _ = renames(old, new, hidden | conflicts)
     sources = set(renamed.values())
     for path in changed:
         if path in sources:
@@ -477,6 +496,12 @@ def graph_merges(base, head):
     raise Unavailable
 
 
+def commit_parents(commit):
+    # Read the commit itself. A shallow boundary can hide parents from rev-list.
+    header = git("cat-file", "commit", commit).split(b"\n\n", 1)[0]
+    return [line for line in header.splitlines() if line.startswith(b"parent ")]
+
+
 def import_parents(base, head):
     # Every transition carries the pre-import topic, incoming tip, and result.
     # Walk back to the turn boundary, then apply the imports oldest first.
@@ -493,6 +518,17 @@ def import_parents(base, head):
     for index, (sha, action) in enumerate(log):
         if sha == base:
             break
+        # An amend replaces a commit instead of descending from it. Bridge
+        # only an explicit amendment with exactly the same ordered parents.
+        if not rebased and action.startswith(b"commit (amend):"):
+            if index + 1 == len(log):
+                raise Unavailable
+            previous = log[index + 1][0]
+            if commit_parents(sha) != commit_parents(previous):
+                raise Unavailable
+            operations.extend(graph_merges(sha, cursor))
+            cursor = previous
+            continue
         # Pull inherits its own reflog action even when it invokes rebase.
         step = re.match(rb"^(?:rebase|pull(?: .+?)?) \(([a-z]+)\):", action)
         if step and step[1] == b"finish":
@@ -574,14 +610,53 @@ def exclude_imports(view, initial, final, start, conflicts, warnings, contents, 
         view["warnings"].append("Mixed edits and conflict resolutions may include upstream lines.")
 
 
+def align_renames(initial, common, incoming, topic, merged, conflicts):
+    upstream, uncertain = renames(common, incoming)
+    local, ambiguous = renames(common, topic)
+    uncertain.update(ambiguous)
+    handled = set()
+    excluded = False
+
+    # An upstream rename can carry a topic edit to a new name. Move only
+    # the starting bytes, preserving any edits made during the turn.
+    for target, source in upstream.items():
+        if (source in conflicts or target in conflicts or source in uncertain or target in uncertain
+                or source not in initial or source not in topic or target in topic or target in initial
+                or source in merged or merged.get(target) != topic[source]
+                or incoming[target] != common[source]):
+            uncertain.update((source, target))
+            continue
+        initial[target] = initial.pop(source)
+        handled.update((source, target))
+        excluded = True
+
+    # Conversely, Git can apply an upstream edit at the topic's new name.
+    # Preserve the rename itself if it happened after the turn started.
+    for target, source in local.items():
+        if incoming.get(source) == common[source]:
+            continue
+        original = target if target in initial else source
+        if (source in conflicts or target in conflicts or source in uncertain or target in uncertain
+                or source not in incoming or target in incoming or source in merged
+                or merged.get(target) != incoming[source] or topic[target] != common[source]
+                or (source in initial and target in initial) or initial.get(original) != common[source]):
+            uncertain.update((source, target))
+            continue
+        initial[original] = incoming[source]
+        handled.update((source, target))
+        excluded = True
+    return handled, uncertain, excluded
+
+
 def apply_import(initial, common, incoming, topic, merged, conflicts, contents, deadline, remaining):
-    mixed = excluded = False
+    handled, uncertain, excluded = align_renames(initial, common, incoming, topic, merged, conflicts)
+    mixed = False
     for path in sorted(common.keys() | incoming.keys()):
         ancestor, theirs = common.get(path), incoming.get(path)
-        if ancestor == theirs:
+        if ancestor == theirs or path in handled:
             continue
         before, ours, actual = initial.get(path), topic.get(path), merged.get(path)
-        if path in conflicts:
+        if path in conflicts or path in uncertain:
             mixed = True
             continue
 
