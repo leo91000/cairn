@@ -182,7 +182,7 @@ fn compact_stop_tool(step: &mut Value) {
 /// receipt, delivery and provider-diagnostic handling as the headless adapter.
 pub(super) struct Session {
     client: Client<ChildStdin>,
-    catalog: bool,
+    catalog: Option<generic_runtime::ModelGuard>,
     pub id: String,
     pub compact_available: bool,
     pending: Option<Prompt>,
@@ -482,7 +482,7 @@ impl Session {
         let (client, id) = generic_runtime::open(child, plan, launch, previous).await?;
         Ok(Self {
             client,
-            catalog: true,
+            catalog: Some(generic_runtime::ModelGuard::new(&launch.launch)),
             id,
             compact_available: false,
             pending: None,
@@ -635,7 +635,7 @@ impl Session {
         }
         Ok(Self {
             client,
-            catalog: false,
+            catalog: None,
             id,
             compact_available: compact_available == Some(true),
             pending: None,
@@ -872,7 +872,7 @@ impl Session {
         wait: Duration,
         completed: Option<&Value>,
     ) -> (String, Option<NativeWarning>) {
-        if self.catalog || (prompt.deferred_text.is_empty() && completed.is_none()) {
+        if self.catalog.is_some() || (prompt.deferred_text.is_empty() && completed.is_none()) {
             return (String::new(), None);
         }
         let mut errors = self
@@ -949,14 +949,14 @@ impl Session {
     }
 
     pub async fn events(&mut self, message: Message) -> Result<Vec<Event>> {
-        if !self.catalog
+        if self.catalog.is_none()
             && let Some(supported) = offers_compaction(&message, &self.id)
         {
             self.compact_available = supported;
         }
         match message {
             Message::Request { id, method, params }
-                if self.catalog
+                if self.catalog.is_some()
                     && method == "session/request_permission"
                     && self.pending.as_ref().is_some_and(|p| !p.cancelling) =>
             {
@@ -971,10 +971,17 @@ impl Session {
                 mut update,
                 metadata,
             } if session_id == self.id => {
-                drop(metadata);
                 let Some(prompt) = &mut self.pending else {
                     return Ok(Vec::new());
                 };
+                if let Some(guard) = &self.catalog
+                    && matches!(
+                        text(&update, "sessionUpdate"),
+                        "current_model_update" | "config_option_update"
+                    )
+                {
+                    guard.check(&update)?;
+                }
                 let step = match text(&update, "sessionUpdate") {
                     "agent_message_chunk" => {
                         let content = &update["content"];
@@ -1004,8 +1011,19 @@ impl Session {
                                 "Antigravity response exceeded the supported limit.",
                             ));
                         }
+                        // Gemini marks the first replacement chunk after a
+                        // native retry. Replace the active answer in both the
+                        // stream and the durable response, keeping its item ID.
+                        let reset = self.catalog.is_some()
+                            && [&update["_meta"], &metadata]
+                                .iter()
+                                .any(|meta| meta["retry"] == true && meta["reset"] == true);
+                        if reset {
+                            prompt.answer_bytes += prompt.answer.len();
+                            prompt.answer.clear();
+                        }
                         let released = prompt.release_presented(&mut self.next_step);
-                        let warning = if self.catalog {
+                        let warning = if self.catalog.is_some() {
                             None
                         } else if executor_warning(delta).is_some() {
                             Some(DeferredText::Warning(delta.into()))
@@ -1019,7 +1037,11 @@ impl Session {
                             prompt.deferred_text.push(warning);
                             None
                         } else if prompt.deferred_text.is_empty() {
-                            prompt.append_answer(delta, &mut self.next_step)
+                            let mut step = prompt.append_answer(delta, &mut self.next_step);
+                            if reset && let Some(step) = &mut step {
+                                step["replace_answer"] = true.into();
+                            }
+                            step
                         } else {
                             // Keep succeeding text in order until the worker
                             // log can distinguish answer text from a refusal.
@@ -1049,7 +1071,7 @@ impl Session {
                         // ACP tool details can contain credentials and arbitrary command
                         // output. For catalog agents retain only typed activity, never
                         // project native arguments or transcripts into the timeline.
-                        if self.catalog {
+                        if self.catalog.is_some() {
                             update = generic_runtime::tool_activity(&update);
                         }
                         let id = text(&update, "toolCallId");
@@ -1175,7 +1197,7 @@ impl Session {
                     ));
                 }
                 if let Err(error) = &result {
-                    if self.catalog {
+                    if self.catalog.is_some() {
                         return Err(if error.code == -32000 {
                             generic_runtime::auth_error()
                         } else {
@@ -1202,6 +1224,9 @@ impl Session {
                         }
                         _ => {}
                     }
+                }
+                if let (Some(guard), Ok(report)) = (&self.catalog, &result) {
+                    guard.check(report)?;
                 }
                 let (status, error, acknowledged) = match &result {
                     Ok(result) => prompt_stop(result)?,

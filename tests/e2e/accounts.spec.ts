@@ -106,19 +106,20 @@ isolatedWorkspaceTest('ACP connects a local profile and pins the chosen instance
   const bytes = '#!/bin/false\n'
   const sha256 = createHash('sha256').update(bytes).digest('hex')
   await writeFile(program, bytes, { mode: 0o700 })
+  const local = {
+    name: 'LocalFixture',
+    version: '1.0.0',
+    license: 'MIT',
+    program,
+    sha256,
+    args: [],
+    env: {},
+    keyEnv: 'ACP_FIXTURE_KEY',
+    models: ['alpha', 'beta'],
+  }
   await writeFile(path.join(dataDir, 'acp-policy.json'), JSON.stringify({
     allow: [],
-    local: [{
-      name: 'LocalFixture',
-      version: '1.0.0',
-      license: 'MIT',
-      program,
-      sha256,
-      args: [],
-      env: {},
-      keyEnv: 'ACP_FIXTURE_KEY',
-      models: ['alpha', 'beta'],
-    }],
+    local: [local, { ...local, env: { ACP_REGION: 'private-test-region' } }],
   }))
 
   await signIn(page)
@@ -126,7 +127,14 @@ isolatedWorkspaceTest('ACP connects a local profile and pins the chosen instance
   const dialog = page.getByRole('dialog', { name: 'Add an account' })
   await dialog.getByRole('radio', { name: /^ACP/ }).click()
   await dialog.getByLabel('Instance name').fill('Review')
-  await dialog.getByRole('radio', { name: /LocalFixture 1\.0\.0/ }).check()
+  const revisions = dialog.getByRole('radio', { name: /LocalFixture 1\.0\.0/ })
+  await expect(revisions).toHaveCount(2)
+  const { providers } = await workspace.api('/api/accounts/providers/acp')
+  expect(providers[0].id).not.toBe(providers[1].id)
+  for (const { id } of providers)
+    await expect(dialog.getByRole('radio', { name: new RegExp(id) })).toHaveCount(1)
+  await expect(dialog).not.toContainText('private-test-region')
+  await revisions.first().check()
   await expect(dialog).toContainText(sha256)
   await expect(dialog.getByRole('radio', { name: /Gemini CLI|Mistral Vibe|Kiro CLI/ })).toHaveCount(0)
   await dialog.getByLabel('API key', { exact: true }).fill('synthetic-review-key')

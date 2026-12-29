@@ -325,7 +325,7 @@ for line in sys.stdin:
                 send(id=frame["id"], error={"code":-32002, "message":"private-instance-key"})
                 continue
             text("old answer")
-        result = {"sessionId":"saved"}
+        result = {"sessionId":"saved", "models":{"currentModelId":"large"}}
     elif method == "session/prompt":
         assert params["sessionId"] == "saved"
         prompt = params["prompt"][0]["text"]
@@ -334,11 +334,20 @@ for line in sys.stdin:
             break
         update("child", sessionUpdate="agent_message_chunk", content={"type":"text","text":"late child"})
         text("partial")
-        if prompt.endswith("stop"):
+        if prompt.endswith("replace"):
+            update("saved", sessionUpdate="agent_message_chunk", content={"type":"text","text":"corrected"}, _meta={"retry":True, "reset":True})
+            result = {"stopReason":"end_turn"}
+        elif prompt.endswith("switch"):
+            update("saved", sessionUpdate="current_model_update", currentModelId="small")
+            result = {"stopReason":"end_turn"}
+        elif prompt.endswith("truncated"):
+            text(" tail: " + os.environ["ACP_SECRET"][:-1])
+            break
+        elif prompt.endswith("stop"):
             cancel = json.loads(sys.stdin.readline())
             assert cancel["method"] == "session/cancel"
             Path("cancelled").touch()
-            text(" tail")
+            text(" tail" + os.environ["ACP_SECRET"][:-1])
             result = {"stopReason":"cancelled"}
         elif prompt.endswith("lost"):
             text(" tail")
@@ -373,7 +382,7 @@ for line in sys.stdin:
                 "name": "local", "version": "1", "license": "MIT", "program": program,
                 "sha256": format!("{:x}", Sha256::digest(PROGRAM.as_bytes())),
                 "args": ["literal $HOME"], "env": { "ACP_TEST": "literal" },
-                "keyEnv": "ACP_SECRET", "models": ["default"],
+                "keyEnv": "ACP_SECRET", "models": ["large", "small"],
             });
             std::fs::write(
                 service.config.data_dir.join("acp-policy.json"),
@@ -394,7 +403,7 @@ for line in sys.stdin:
                 )
                 .await
                 .unwrap();
-            let model = format!("{}/default", account.id);
+            let model = format!("{}/large", account.id);
             let lease = service
                 .accounts
                 .acquire(&service, &crate::config::id(), Provider::Acp, &model)
@@ -485,6 +494,51 @@ for line in sys.stdin:
         let error = fixture.execute(false).await.0.unwrap_err();
         assert!(!error.message.contains("private"));
         assert!(fixture.calls().ends_with("session/load\n"));
+    }
+
+    #[tokio::test]
+    async fn replacement_chunk_replaces_the_draft_in_events_and_recovery() {
+        let mut fixture = Fixture::new().await;
+        fixture.plan["execution"]["text"] = "replace".into();
+        for recovery in [false, true] {
+            fixture.plan["execution"]["recovery"] = recovery.into();
+            let (result, events) = fixture.execute(false).await;
+            result.unwrap();
+            assert!(events.iter().any(|e| e["item"]["text"] == "corrected"));
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| e.to_string().contains("partialcorrected"))
+            );
+        }
+        let answer = std::fs::read_to_string(fixture.root.path().join("result")).unwrap();
+        assert_eq!(answer, "corrected");
+        assert_eq!(fixture.calls().matches("session/prompt").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn model_change_after_delivery_stops_before_success_and_disallows_replay() {
+        let mut fixture = Fixture::new().await;
+        fixture.plan["execution"]["text"] = "switch".into();
+        let (result, events) = fixture.execute(false).await;
+        assert!(result.unwrap_err().message.contains("small"));
+        assert!(!events.iter().any(|e| e["type"] == "turn.completed"));
+        fixture.plan["execution"]["recovery"] = true.into();
+        assert!(fixture.execute(false).await.0.is_err());
+        assert_eq!(fixture.calls().matches("session/prompt").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn interrupted_answer_never_releases_an_unfinished_secret() {
+        let mut fixture = Fixture::new().await;
+        fixture.plan["execution"]["text"] = "truncated".into();
+        let (result, events) = fixture.execute(false).await;
+        assert!(result.is_err());
+        assert!(
+            events
+                .iter()
+                .any(|e| text(&e["item"], "text").trim_end() == "partial tail:")
+        );
     }
 
     #[tokio::test]
@@ -584,5 +638,24 @@ async fn explicit_default_on_reopen_cannot_silently_keep_the_previous_model() {
         if let Err(error) = selection {
             assert!(error.message.contains("large"));
         }
+    }
+}
+
+#[test]
+fn gemini_model_usage_and_configuration_reports_must_match_an_explicit_choice() {
+    let mut guard = ModelGuard {
+        expected: "large".into(),
+        approved: vec!["large".into(), "small".into()],
+        gemini: true,
+    };
+    for update in [
+        json!({"_meta":{"quota":{"model_usage":[{"model":"small"}]}}}),
+        json!({"configOptions":[{"category":"model","currentValue":"small"}]}),
+        json!({"modelId":"small"}),
+    ] {
+        guard.expected = "large".into();
+        assert!(guard.check(&update).unwrap_err().message.contains("small"));
+        guard.expected = "auto".into();
+        guard.check(&update).unwrap();
     }
 }

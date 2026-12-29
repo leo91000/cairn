@@ -144,7 +144,7 @@ impl ExecutionAdapter for Acp {
             .of(s, Provider::Acp)
             .await?
             .into_iter()
-            .filter(|a| a.is_active())
+            .filter(crate::accounts::Account::is_active)
         {
             let Some(profile) = profiles
                 .iter()

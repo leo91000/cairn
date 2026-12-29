@@ -403,19 +403,74 @@ fn model_option(session: &Value) -> Option<&Value> {
         .find(|option| option["category"] == "model" || option["id"] == "model")
 }
 
-/// Only mention identifiers approved in the pinned profile. Native response
-/// strings, including error payloads, can contain arbitrary account details.
-fn model_refusal(session: &Value, models: &[String]) -> Error {
-    let effective = model_option(session).map_or_else(
-        || text(&session["models"], "currentModelId"),
-        |opt| text(opt, "currentValue"),
-    );
-    let current = models
+fn effective_model(report: &Value) -> Option<&str> {
+    model_option(report)
+        .and_then(|option| option["currentValue"].as_str())
+        .or_else(|| report["models"]["currentModelId"].as_str())
+        .or_else(|| report["currentModelId"].as_str())
+        .or_else(|| report["modelId"].as_str())
+}
+
+pub(super) struct ModelGuard {
+    expected: String,
+    approved: Vec<String>,
+    gemini: bool,
+}
+
+impl ModelGuard {
+    pub(super) fn new(launch: &catalog::Launch) -> Self {
+        Self {
+            expected: launch.model.clone(),
+            approved: launch.models.clone(),
+            gemini: launch.profile == "gemini",
+        }
+    }
+
+    pub(super) fn check(&self, report: &Value) -> Result<()> {
+        // A single implicit default permits the engine to name its actual
+        // model. Gemini's auto router can also use more than one model.
+        if (self.expected == "default" && self.approved.len() == 1)
+            || (self.gemini && self.expected == "auto")
+        {
+            return Ok(());
+        }
+        let usage = report["_meta"]["quota"]["model_usage"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|_| self.gemini)
+            .filter_map(|entry| entry["model"].as_str());
+        if let Some(actual) = effective_model(report)
+            .into_iter()
+            .chain(usage)
+            .find(|reported| *reported != self.expected)
+        {
+            let current = approved_label(actual, &self.approved);
+            return Err(Error::coded(
+                409,
+                "acp_model_changed",
+                format!(
+                    "The ACP agent reported a different model after submission.{current} Verify completed work before sending a new message."
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Native response strings can contain credentials. Only display identifiers
+/// approved in the pinned profile.
+fn approved_label(effective: &str, models: &[String]) -> String {
+    models
         .iter()
         .find(|approved| *approved == effective)
         .map_or_else(String::new, |model| {
             format!(" Last reported model: {model}.")
-        });
+        })
+}
+
+fn model_refusal(session: &Value, models: &[String]) -> Error {
+    let current = approved_label(effective_model(session).unwrap_or_default(), models);
     Error::conflict(format!(
         "The ACP agent did not confirm the requested model. No prompt was sent.{current}"
     ))
@@ -464,7 +519,7 @@ async fn select_model<W: AsyncWrite + Unpin>(
         {
             return Err(model_refusal(&response, models));
         }
-    } else if session["models"]["currentModelId"] != model {
+    } else if effective_model(session) != Some(model) {
         let offered = session["models"]["availableModels"]
             .as_array()
             .into_iter()
@@ -485,29 +540,21 @@ async fn select_model<W: AsyncWrite + Unpin>(
                         session_id, update, ..
                     } = event
                         && session_id == id
+                        && effective_model(&update).is_some()
                     {
-                        if update["sessionUpdate"] == "current_model_update" {
-                            reported = Some(json!({
-                                "models": { "currentModelId": update["currentModelId"] }
-                            }));
-                        } else if model_option(&update).is_some() {
-                            reported = Some(update);
-                        }
+                        reported = Some(update);
                     }
                 },
             )
             .await;
-        let response = reply.as_ref().ok().filter(|value| {
-            value["models"]["currentModelId"].is_string() || model_option(value).is_some()
-        });
-        if let Some(effective) = response.or(reported.as_ref()) {
-            let selected = model_option(effective).map_or_else(
-                || text(&effective["models"], "currentModelId"),
-                |opt| text(opt, "currentValue"),
-            );
-            if selected != model || reply.is_err() {
-                return Err(model_refusal(effective, models));
-            }
+        let response = reply
+            .as_ref()
+            .ok()
+            .filter(|value| effective_model(value).is_some());
+        if let Some(report) = response.or(reported.as_ref())
+            && (effective_model(report) != Some(model) || reply.is_err())
+        {
+            return Err(model_refusal(report, models));
         }
         reply.map_err(|_| refused())?;
     }
@@ -566,7 +613,11 @@ pub(super) async fn interrupted<T>(
     error: Option<&Error>,
 ) -> Result<T> {
     let code = "acp_unconfirmed";
-    let message = if error.is_some_and(|e| e.code.as_deref() == Some("acp_auth")) {
+    let message = if let Some(error) =
+        error.filter(|e| e.code.as_deref() == Some("acp_model_changed"))
+    {
+        error.message.as_str()
+    } else if error.is_some_and(|e| e.code.as_deref() == Some("acp_auth")) {
         "ACP authentication failed. Check this instance's API key in Connections. Send a new message to continue."
     } else {
         "Cairn could not confirm what happened in the interrupted ACP turn. Send a new message to continue."

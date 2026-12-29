@@ -1183,6 +1183,7 @@ impl Turn<'_> {
                 "step_index": index,
                 "state": "DONE",
                 "text_delta": answer,
+                "interrupted": true,
             }))
             .await?;
         }
@@ -1248,6 +1249,10 @@ impl Turn<'_> {
             return Ok(());
         }
         let entry = self.items.entry(index).or_default();
+        if self.catalog_secrets.is_some() && step["replace_answer"] == true {
+            entry.content.clear();
+            self.acp_snapshot_at = None;
+        }
         let delta = text(step, "text_delta");
         if entry.content.len() + delta.len() > ANSWER_LIMIT {
             return Err(Error::bad_gateway(
@@ -1299,7 +1304,8 @@ impl Turn<'_> {
         };
         let redacted;
         let content = if let Some(secrets) = self.catalog_secrets {
-            redacted = generic_runtime::redact(content, secrets, acp_preview);
+            let incomplete = acp_preview || step["interrupted"] == true;
+            redacted = generic_runtime::redact(content, secrets, incomplete);
             &redacted
         } else {
             content

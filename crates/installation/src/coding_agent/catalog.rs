@@ -249,12 +249,13 @@ fn profiles_at(directory: &Path) -> Result<Vec<Profile>> {
         }
     }
     for local in policy.local {
+        let id = local.id()?;
         entries.push(Profile {
-            id: local.id()?,
             name: format!(
-                "Local · {} {} · {} · owner program · SHA-256 {} · {TARGET}",
+                "Local · {} {} · manifest {id} · {} · owner program · SHA-256 {} · {TARGET}",
                 local.name, local.version, local.license, local.sha256
             ),
+            id,
             models: local.models.clone(),
             local: Some(local),
         });
@@ -632,10 +633,22 @@ mod tests {
             "program":program,"sha256":format!("{:x}",Sha256::digest(bytes)),
             "args":["literal"],"env":{},"keyEnv":"ACP_KEY","models":["first","second"],
         });
-        tokio::fs::write(&policy, json!({"allow":[],"local":[manifest]}).to_string())
-            .await
-            .unwrap();
-        let profile = profiles(&s).await.unwrap().pop().unwrap();
+        let mut other = manifest.clone();
+        other["env"]["ACP_REGION"] = "second-region".into();
+        tokio::fs::write(
+            &policy,
+            json!({"allow":[],"local":[other, manifest]}).to_string(),
+        )
+        .await
+        .unwrap();
+        let mut profiles = profiles(&s).await.unwrap();
+        assert_ne!(profiles[0].name, profiles[1].name);
+        assert!(
+            profiles
+                .iter()
+                .all(|p| p.name.contains(&p.id) && !p.name.contains("second-region"))
+        );
+        let profile = profiles.pop().unwrap();
         let mut instances = Vec::new();
         for name in ["one", "two"] {
             let account = s
