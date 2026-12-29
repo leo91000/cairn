@@ -1,5 +1,5 @@
-//! Keep Git transfers resumable across the short lifetime of an MCP execute
-//! worker. Only the original request or a freshly authorized replay can publish.
+//! Keep Git transfers resumable across the short lifetime of a relay or MCP
+//! request. Only the original request or a freshly authorized replay can publish.
 use super::{Base, prepare, resolve};
 use crate::{
     authorization::Authorization,
@@ -16,7 +16,7 @@ use std::{
 use tokio::sync::oneshot;
 
 tokio::task_local! {
-    pub(crate) static MCP_REQUEST: String;
+    pub(crate) static PREPARATION_REQUEST: String;
 }
 
 #[cfg(test)]
@@ -103,8 +103,8 @@ pub(crate) async fn capture(
     authority: Authorization,
     expected: Option<&str>,
 ) -> Result<Capture> {
-    let request =
-        MCP_REQUEST.try_with(|input| format!("{input}:{}:{}", project.revision, agent["revision"]));
+    let request = PREPARATION_REQUEST
+        .try_with(|input| format!("{input}:{}:{}", project.revision, agent["revision"]));
     let (s, agent, project) = (service.clone(), agent.clone(), project.clone());
     let expected = expected.map(str::to_owned);
     let work = async move {

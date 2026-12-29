@@ -301,11 +301,12 @@ and quota can change after the preview.
    conversation. Neither is available on an unselected trial.
    Normal environment expiration rules apply.
 
-The 30-second execute deadline still applies. When Git preparation takes
-more than 15 seconds, repeat the identical preview or start call in another
-execute request. Use the same authorization and request ID. The manager
-can finish preparing Git objects in the background. It retains up to four
-pending MCP transfers and discards unclaimed results after two minutes.
+The relay and MCP execute deadlines still apply. When Git preparation
+takes more than 15 seconds, repeat the same preview or start action in
+the app or repeat the identical call in another execute request. Use the
+same authorization and request ID. The manager can finish preparing Git
+objects in the background. It retains up to four pending transfers and
+discards unclaimed results after two minutes.
 Only a live, reauthorized request can publish conversations. After a
 restart, an unpublished preparation starts over.
 

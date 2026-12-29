@@ -1346,3 +1346,72 @@ async fn both_mcp_workers_can_resume_git_preparation_without_a_background_launch
         assert_eq!(f.s.chat_list().await.unwrap().len(), before + 3);
     }
 }
+
+#[tokio::test]
+async fn authenticated_http_routes_resume_slow_preparations_and_reopen_the_pair() {
+    use axum::{
+        body::{Body, to_bytes},
+        http::Request,
+    };
+    use std::time::Duration;
+    use tower::ServiceExt;
+
+    let f = Fixture::new("local").await;
+    let router = crate::http::router(f.s.clone()).await.unwrap();
+    let send = |method: &str, path: &str, body: &Value| {
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", "localhost")
+            .header("content-type", "application/json")
+            .extension(crate::auth::InstallationIdentity::trusted(
+                crate::auth::InstallationRole::Owner,
+                "owner",
+            ))
+            .body(if method == "GET" {
+                Body::empty()
+            } else {
+                Body::from(body.to_string())
+            })
+            .unwrap();
+        let app = router.clone();
+        Box::pin(async move {
+            let response = app.oneshot(request).await.unwrap();
+            let status = response.status().as_u16();
+            let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+            (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+        })
+    };
+    let mut launch = request(&f).await;
+    let preview = json!({
+        "agentId": launch["agentId"],
+        "projectId": launch["projectId"],
+        "candidates": launch["candidates"],
+    });
+    let wait = &comparison_base::preparations::TEST_WAIT;
+    let preview_path = "/api/chats/comparison/preview";
+    let (status, pending) = wait
+        .scope(Duration::ZERO, send("POST", preview_path, &preview))
+        .await;
+    assert_eq!(status, 503, "{pending}");
+    let (status, base) = send("POST", preview_path, &preview).await;
+    assert_eq!(status, 200, "{base}");
+    assert_eq!(base["revision"], launch["revision"]);
+    launch["revision"] = base["revision"].clone();
+
+    let path = "/api/chats/comparison";
+    let (status, pending) = wait
+        .scope(Duration::ZERO, send("POST", path, &launch))
+        .await;
+    assert_eq!(status, 503, "{pending}");
+    assert!(f.s.chat_list().await.unwrap().is_empty());
+    let (status, started) = send("POST", path, &launch).await;
+    assert_eq!(status, 200, "{started}");
+    assert_eq!(send("POST", path, &launch).await.1, started);
+    let read = format!("/api/chats/{}/comparison", text(&started, "chatId"));
+    assert_eq!(send("GET", &read, &Value::Null).await.1, started);
+    let (status, stopped) = send("POST", &read, &json!({"action":"stop"})).await;
+    assert_eq!(status, 200, "{stopped}");
+    assert_eq!(stopped["stopped"], true);
+    assert_eq!(f.s.chat_list().await.unwrap().len(), 3);
+}

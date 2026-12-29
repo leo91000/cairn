@@ -44,7 +44,7 @@ impl Authorization {
                 }
             };
             let key = crate::auth::digest(&format!("{caller}:{name}:{args}"));
-            return crate::delegation::comparison_base::preparations::MCP_REQUEST
+            return crate::delegation::comparison_base::preparations::PREPARATION_REQUEST
                 .scope(key, Box::pin(self.operation(s, name, args)))
                 .await;
         }

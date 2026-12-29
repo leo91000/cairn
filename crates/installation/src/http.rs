@@ -811,6 +811,29 @@ async fn api(State(app): State<App>, request: Request) -> Result<Response> {
     };
     let mut input = Input::read(request).await?;
     let s = &app.service;
+    // These are collection operations. All other paths, including a GET
+    // for a conversation with the slug "comparison", still resolve normally.
+    if input.method == "POST"
+        && matches!(
+            input.path.as_str(),
+            "/api/chats/comparison" | "/api/chats/comparison/preview"
+        )
+    {
+        let caller = input
+            .identity
+            .as_ref()
+            .ok_or_else(|| Error::unauthorized("A verified identity is required."))?;
+        let key = crate::auth::digest(&format!(
+            "http:{}:{}:{}",
+            caller.oauth_binding(),
+            input.path,
+            input.body
+        ));
+        let result = crate::delegation::comparison_base::preparations::PREPARATION_REQUEST
+            .scope(key, Box::pin(crate::api::dispatch(s, &input)))
+            .await?;
+        return Ok(Json(result).into_response());
+    }
     if let Some(rest) = input.path.strip_prefix("/api/chats/") {
         let (key, tail) = rest.split_once('/').unwrap_or((rest, ""));
         if key != "stream" && uuid(key).is_err() {
