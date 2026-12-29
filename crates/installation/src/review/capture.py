@@ -452,6 +452,13 @@ def before(root, key, previous):
     head = resolve("HEAD")
     warnings = set()
     snapshot = worktree(head, tree(head, warnings), warnings)
+    # A conflict can span turns. Save only object IDs, never the rebase
+    # instructions, branch names or commit subjects.
+    for state in ("rebase-merge/", "rebase-apply/"):
+        onto = resolve(state + "onto")
+        if onto:
+            snapshot["rebase"] = [onto, resolve(state + "orig-head"), resolve("REBASE_HEAD")]
+            break
     # Checking out a side branch and returning can visit the same HEAD twice.
     # Record the bounded sequence of IDs only, never reflog subjects or URLs.
     snapshot["reflog"] = []
@@ -994,6 +1001,77 @@ def changed_entries(data, warnings):
         yield path, old, new
 
 
+REBASE_STEP = re.compile(rb"^(?:rebase|pull(?: .+?)?) \(([a-z]+)\):")
+
+
+def inherited_picks(start, log, warnings, deadline):
+    # A clean pick has its own reflog record. A manual resolution uses
+    # "continue" or leaves no record at all when the commit becomes empty.
+    # Only import picks that match an original patch after the stopped one.
+    picks = {}
+    if "rebase" not in start:
+        return picks
+    remaining = 4 * MIB
+
+    def patch_entries(commit):
+        nonlocal remaining
+        if time.monotonic() >= deadline:
+            raise Unavailable
+        data = git("diff-tree", "-r", "-z", "--raw", "--no-commit-id", "--no-renames",
+                   "--no-abbrev", "--no-ext-diff", "--no-textconv", commit, "--", limit=remaining)
+        remaining -= len(data)
+        return {path: (old, new) for path, old, new in changed_entries(data, warnings)}
+
+    try:
+        onto, original, stopped = start["rebase"]
+        originals = None
+        for index in reversed(range(len(log) - 1)):
+            sha, action = log[index]
+            step = REBASE_STEP.match(action)
+            if action.startswith(b"commit: "):
+                # The agent may commit a resolution before --continue.
+                continue
+            if not step or step[1] in (b"start", b"abort", b"finish"):
+                break
+            if step[1] == b"continue":
+                continue
+            if step[1] != b"pick":
+                raise Unavailable
+            replay = patch_entries(sha)
+            if index == len(log) - 2 and replay.keys() & set(start["conflicts"]):
+                # The apply backend also labels the first resolution as
+                # a pick. It is not part of the unplayed suffix.
+                continue
+            if originals is None:
+                if (not stopped or not original or merge_base(start["head"], onto) != onto
+                        or merge_base(original, stopped) != stopped):
+                    raise Unavailable
+                originals = git("rev-list", "--first-parent", "--max-count=129", original,
+                                "^" + stopped, "--").decode().splitlines()
+                if len(originals) > 128:
+                    raise Unavailable
+            while originals:
+                source = patch_entries(originals.pop())
+                if source.keys() != replay.keys():
+                    continue
+                try:
+                    for path, (before, after) in replay.items():
+                        old, new = source[path]
+                        if (before, after) != (old, new):
+                            check_merge(before, old, new, after, {}, deadline)
+                except (OSError, Unavailable):
+                    continue
+                previous = log[index + 1][0]
+                picks[previous, sha, sha] = replay
+                break
+            else:
+                raise Unavailable
+    except Unavailable:
+        # An uncertain replay must not invalidate a later verified merge.
+        warnings.add("Some inherited rebase changes could not be verified and may include replayed work.")
+    return picks
+
+
 def octopus_imports(paths, previous, sources, result, linked, action, warnings, deadline):
     # Git omits the original HEAD from a fast-forwardable octopus. Require
     # both the merge event and evidence that a parent contains that HEAD.
@@ -1030,7 +1108,7 @@ def octopus_imports(paths, previous, sources, result, linked, action, warnings, 
     return branch._replace(overlaps=branch.overlaps | overlaps)
 
 
-def import_parents(start, head, log, pending, events, deadline, final, warnings):
+def import_parents(start, head, log, pending, events, deadline, final, warnings, picks):
     # Walk forward, retaining the imports that led to each visited tip.
     # A checkout can leave a branch and later return to it via either a
     # fast-forward or a merge. Neither operation invalidates the history
@@ -1050,11 +1128,27 @@ def import_parents(start, head, log, pending, events, deadline, final, warnings)
     branches = branch_logs(events)
     linked = linked_histories(start, branches, tips, deadline)
 
+    inherited = "rebase" in start
     rebasing = None
     for index in reversed(range(len(log) - 1)):
         sha, action = log[index]
         previous = log[index + 1][0]
-        step = re.match(rb"^(?:rebase|pull(?: .+?)?) \(([a-z]+)\):", action)
+        step = REBASE_STEP.match(action)
+        if inherited:
+            if step and step[1] == b"finish" and sha == previous:
+                inherited = False
+                continue
+            if step and step[1] == b"abort" and sha == start["rebase"][1]:
+                inherited = False
+                paths.setdefault(sha, BranchHistory(sha, {}))
+                continue
+            if step and step[1] == b"start":
+                inherited = False
+            replay = previous, sha, sha
+            if replay in picks and parents.get(sha) == [previous]:
+                branch = paths[previous]
+                paths[sha] = branch._replace(imports=branch.imports | {replay: ()})
+                continue
         if step and step[1] == b"start":
             if rebasing:
                 raise Unavailable
@@ -1426,8 +1520,10 @@ def exclude_imports(view, initial, final, start, conflicts, warnings, contents, 
         if view["head"] == start["head"] and not pending and (not reset_tips or initial == final):
             return
         shared = list(history("--all", 512, selectors=True))
-        branch = import_parents(start, view["head"], log[:boundary + 1], pending, shared,
-                                deadline, final, warnings)
+        segment = log[:boundary + 1]
+        picks = inherited_picks(start, segment, warnings, deadline)
+        branch = import_parents(start, view["head"], segment, pending, shared,
+                                deadline, final, warnings, picks)
         operations = branch.imports
         if branch.overlaps:
             conflicts.update(branch.overlaps)
@@ -1453,11 +1549,9 @@ def exclude_imports(view, initial, final, start, conflicts, warnings, contents, 
                 initial.update(checkout)
                 excluded = True
             operations = dict.fromkeys(nested, ()) | operations
-        for (topic_head, tip, integrated), guards in operations.items():
+        for operation, guards in operations.items():
             if time.monotonic() >= deadline:
                 raise Unavailable
-            prefix, nested, unknown = incoming_prefix(topic_head, tip, local, verified)
-            unverified |= unknown
             protected = conflicts.copy()
             for ours, theirs, result in guards:
                 if time.monotonic() >= deadline:
@@ -1466,8 +1560,17 @@ def exclude_imports(view, initial, final, start, conflicts, warnings, contents, 
                     tree(merge_base(ours, theirs), warnings), tree(ours, warnings),
                     tree(theirs, warnings), tree(result, warnings) if result else final, contents, deadline,
                 ))
-            steps = import_steps(topic_head, tip, integrated, prefix, nested,
-                                 protected, final, warnings, contents, deadline)
+            if operation in picks:
+                patch = picks[operation]
+                old = {path: left for path, (left, _) in patch.items() if left}
+                new = {path: right for path, (_, right) in patch.items() if right}
+                steps = [(old, new, old, new, protected)]
+            else:
+                topic_head, tip, integrated = operation
+                prefix, nested, unknown = incoming_prefix(topic_head, tip, local, verified)
+                unverified |= unknown
+                steps = import_steps(topic_head, tip, integrated, prefix, nested,
+                                     protected, final, warnings, contents, deadline)
             for common, incoming, topic, merged, blocked in steps:
                 uncertain, removed, remaining = apply_import(
                     initial, common, incoming, topic, merged, blocked, contents, deadline, remaining,

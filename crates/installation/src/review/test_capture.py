@@ -1823,6 +1823,87 @@ class Capture(unittest.TestCase):
         self.git("add", "a.txt")
         self.assertEqual("modified", self.after()["files"][0]["kind"])
 
+    def prepare_inherited_conflict(self, operation, remaining=False):
+        self.write("a.txt", "incoming\n")
+        self.write("already-present.txt", "first import\n")
+        self.commit("First upstream change")
+        self.git("branch", "upstream1")
+        self.write("c.txt", "later import\n")
+        self.commit("Second upstream change")
+        self.git("checkout", "-b", "topic", self.root)
+        self.write("a.txt", "topic\n")
+        self.commit("Conflicting change")
+        if remaining:
+            self.write("future.txt", "earlier topic work\n")
+            self.commit("Later topic work")
+            self.write("b.txt", "existing topic edit\n")
+            self.commit("Another topic edit")
+        self.git(*operation, "upstream1", status=1)
+        self.before()
+
+    def finish_inherited_conflict(self, operation):
+        self.write("a.txt", "resolution\n")
+        self.git("add", "a.txt")
+        self.git(operation, "--continue")
+        self.git("merge", "--no-edit", "main")
+        view = self.after("progress")
+        self.assertNotIn("incomplete", str(view["warnings"]))
+        self.assertIn("imports excluded", str(view["warnings"]))
+        self.assertEqual(["a.txt"], [f["path"] for f in view["files"]])
+        self.assertEqual("resolution", view["files"][0]["lines"][-1]["text"])
+        self.assertIn("<<<<<<<", str(view["files"][0]["lines"]))
+
+    def test_inherited_rebase_does_not_invalidate_later_merge(self):
+        self.prepare_inherited_conflict(("rebase",))
+        self.finish_inherited_conflict("rebase")
+
+    def test_inherited_merge_does_not_invalidate_later_merge(self):
+        self.prepare_inherited_conflict(("merge",))
+        self.finish_inherited_conflict("merge")
+
+    def test_inherited_rebase_keeps_resolution_and_new_edits_after_clean_picks(self):
+        self.prepare_inherited_conflict(("rebase",), remaining=True)
+        self.finish_inherited_conflict("rebase")
+        self.write("b.txt", "new work\n")
+        self.git("rm", "future.txt")
+        self.commit("Work after replay")
+        self.write("c.txt", "new edit after import\n")
+        view = self.after()
+        self.assertEqual([("a.txt", "modified"), ("b.txt", "modified"),
+                          ("c.txt", "modified"), ("future.txt", "deleted")],
+                         [(f["path"], f["kind"]) for f in view["files"]])
+        self.assertEqual(["existing topic edit", "later import", "earlier topic work"],
+                         [f["lines"][0]["text"] for f in view["files"][1:]])
+
+    def test_inherited_apply_rebase_recognizes_first_pick_as_resolution(self):
+        self.prepare_inherited_conflict(("rebase", "--apply"), remaining=True)
+        self.finish_inherited_conflict("rebase")
+
+    def test_inherited_rebase_dropped_resolution_and_clean_remaining_picks(self):
+        self.prepare_inherited_conflict(("rebase",), remaining=True)
+        self.git("checkout", "--ours", "a.txt")
+        self.git("add", "a.txt")
+        self.git("rebase", "--continue")
+        self.git("merge", "--no-edit", "main")
+        view = self.after()
+        self.assertEqual(["a.txt"], [f["path"] for f in view["files"]])
+        self.assertIn("<<<<<<<", str(view["files"][0]["lines"]))
+
+    def test_unverified_inherited_picks_do_not_invalidate_later_merge(self):
+        self.prepare_inherited_conflict(("rebase",), remaining=True)
+        stopped = self.git("rev-parse", "REBASE_HEAD")
+        self.git("update-ref", "-d", "REBASE_HEAD")
+        self.key = uuid.uuid4().hex
+        self.before()
+        self.git("update-ref", "REBASE_HEAD", stopped)
+        self.write("a.txt", "resolution\n")
+        self.git("add", "a.txt")
+        self.git("rebase", "--continue")
+        self.git("merge", "--no-edit", "main")
+        view = self.after()
+        self.assertIn("may include replayed work", str(view["warnings"]))
+        self.assertEqual(["a.txt", "b.txt", "future.txt"], [f["path"] for f in view["files"]])
+
     def check_crlf_checkout(self):
         (self.repo / "a.txt").unlink()
         (self.repo / "b.txt").unlink()
