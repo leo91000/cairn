@@ -61,6 +61,7 @@ export const comparisonStates: Record<string, string> = {
   question: 'Needs an answer',
   failed: 'Execution failed',
   stopped: 'Stopped',
+  paused: 'Paused',
   deleted: 'Deleted',
   missing: 'No report',
   invalid: 'Invalid report',

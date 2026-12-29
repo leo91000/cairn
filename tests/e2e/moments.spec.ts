@@ -300,6 +300,7 @@ test.describe('Model comparison', () => {
         canRetry: !!index,
         canChoose: !index,
         intervened: !!index,
+        queuePaused: !!index,
         files: index ? [] : ['src/search.ts'],
         added: index ? undefined : 28,
         removed: index ? undefined : 4,
@@ -451,6 +452,7 @@ test.describe('Model comparison', () => {
     await start.click()
     const view = page.getByRole('region', { name: 'Model comparison' })
     await expect(view).toContainText('Execution failed')
+    await expect(view).toContainText('Queue paused')
     expect(starts).toHaveLength(3)
     expect(starts[0]).toBeTruthy()
     expect(starts[1]).not.toBe(starts[0])

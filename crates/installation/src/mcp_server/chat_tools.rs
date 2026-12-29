@@ -591,8 +591,14 @@ pub(crate) async fn invoke(
         | ChatOperationId::PreviewModelComparison
         | ChatOperationId::GetModelComparison
         | ChatOperationId::UpdateModelComparison => {
-            crate::delegation::comparison::invoke(s, operation, args, commit_authority, origin)
-                .await
+            Box::pin(crate::delegation::comparison::invoke(
+                s,
+                operation,
+                args,
+                commit_authority,
+                origin,
+            ))
+            .await
         }
         ChatOperationId::GetChatCodingAgentOptions => {
             chats::coding_agent::options_live(s, text(&args, "chatId"), authorize).await

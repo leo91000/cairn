@@ -26,6 +26,7 @@ import kotlinx.coroutines.CancellationException
 internal fun comparisonState(state: String) =
     when (state) {
         "queued" -> "En file"
+        "paused" -> "En pause"
         "running" -> "En cours"
         "waiting" -> "En attente"
         "question" -> "Question en attente"
@@ -194,6 +195,7 @@ internal fun ComparisonSummary(
         )
         Text("Demande · ${item.requested.description()}", style = style.titleSmall)
         if (item.state == "deleted") return@forEachIndexed
+        if (item.queuePaused == true) Text("File d’attente en pause", color = signal.warning)
         val observed =
             codingAgents.find { it.provider == item.observedProvider }?.label
                 ?: item.observedProvider
@@ -207,7 +209,7 @@ internal fun ComparisonSummary(
         )
         val duration =
             item.durationMs?.let { "${it / 60_000} min ${it / 1000 % 60} s" } ?: "Durée inconnue"
-        val tokens = item.tokens?.let { "$it jetons" } ?: "Consommation inconnue"
+        val tokens = item.tokens?.let { "$it jetons du fil Codex" } ?: "Consommation inconnue"
         Text("$duration · $tokens", style = style.bodyMedium)
         if (item.intervened) Text("Intervention humaine", color = signal.warning)
         if (item.changedTests == true) Text("Dispositif de test modifié", color = signal.warning)

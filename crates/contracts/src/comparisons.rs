@@ -116,6 +116,9 @@ pub struct ComparisonResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "number")]
     pub tokens: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub queue_paused: Option<bool>,
     pub intervened: bool,
     pub can_retry: bool,
     pub can_choose: bool,

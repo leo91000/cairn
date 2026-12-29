@@ -42,6 +42,10 @@ pub(crate) fn trial_key(id: &str) -> String {
     format!("comparison-trial:{id}")
 }
 
+pub(crate) fn stopped_key(id: &str) -> String {
+    format!("comparison-stopped:{id}")
+}
+
 pub(crate) fn is_parent(db: &Db<'_>, id: &str) -> Result<bool> {
     Ok(db
         .0
@@ -89,6 +93,12 @@ fn message(candidate: &ComparisonCandidate, task: &str) -> Result<Value> {
             "Select an explicit coding agent and model for each trial.",
         ));
     }
+    if let Some(speed) = candidate.speed.as_deref().filter(|value| !value.is_empty()) {
+        crate::models::validate_speed(speed)?;
+        if candidate.provider != "codex" {
+            return Err(Error::bad("Speed applies only to Codex."));
+        }
+    }
     chats::parse_message(json!({
         "id": id(),
         "provider": candidate.provider,
@@ -105,9 +115,12 @@ fn validate(db: &Db<'_>, agent: &Value, candidates: &[ComparisonCandidate]) -> R
     };
     let first = select_engine(db, agent, &message(a, "Compare")?)?;
     let second = select_engine(db, agent, &message(b, "Compare")?)?;
-    if ["provider", "model", "reasoning", "speed"]
-        .iter()
-        .all(|field| first[field] == second[field])
+    let same_speed = crate::models::service_tier(text(&first, "speed"))
+        == crate::models::service_tier(text(&second, "speed"));
+    if same_speed
+        && ["provider", "model", "reasoning"]
+            .iter()
+            .all(|field| first[field] == second[field])
     {
         return Err(Error::bad("Choose two different configurations."));
     }
@@ -191,6 +204,8 @@ fn create(
             candidate.model.chars().take(84).collect::<String>()
         );
         db.save_conversation(&child)?;
+        // A/B labels are final. Automatic titles would require extra model turns.
+        crate::chat_titles::set_manual(db, child_id)?;
         db.audit(
             "chat.delegated",
             &json!({
@@ -312,6 +327,7 @@ fn result(
         removed: None,
         duration_ms: None,
         tokens: None,
+        queue_paused: None,
         intervened: false,
         can_retry: false,
         can_choose: false,
@@ -330,6 +346,9 @@ fn result(
             "Comparison result not found",
         )?)?);
     }
+    out.queue_paused = chat.paused.then_some(true);
+    let stopped = chat.paused && db.kv(&stopped_key(id))?.is_some();
+    let pending = db.has_pending_messages(id)?;
     let run = db.run(id)?;
     let status = chats::conversation_status(db, &chat, run.as_ref())?;
     let error = super::task_error(db, &chat, run.as_ref())?;
@@ -347,15 +366,22 @@ fn result(
             .first()
             .is_none_or(|m| initial.as_ref().and_then(Value::as_str) != Some(m.id.as_str()));
     let run = run.unwrap_or(Value::Null);
-    let agent = &run["snapshot"]["agent"];
-    out.observed_provider = agent["provider"].as_str().map(str::to_owned);
-    out.observed_model = agent["model"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    out.tokens = run["usage"]["threadTokens"]
-        .as_i64()
-        .filter(|tokens| *tokens > 0 && out.observed_provider.as_deref() == Some("codex"));
+    // A prepared snapshot alone does not establish that the engine received
+    // this turn. Provider-internal routing remains opaque.
+    if messages.iter().any(|message| {
+        message.status == chats::MessageStatus::Delivered
+            && run["chatExecution"]["messageId"] == message.id
+    }) {
+        let agent = &run["snapshot"]["agent"];
+        out.observed_provider = agent["provider"].as_str().map(str::to_owned);
+        out.observed_model = agent["model"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        out.tokens = run["usage"]["threadTokens"]
+            .as_i64()
+            .filter(|tokens| *tokens > 0 && out.observed_provider.as_deref() == Some("codex"));
+    }
     out.duration_ms = run["finishedAt"]
         .as_i64()
         .zip(
@@ -370,8 +396,10 @@ fn result(
         _ if questions > 0 => "question",
         "running" | "waiting" if running => status.as_str(),
         _ if running => "queued",
+        _ if stopped && pending => "stopped",
         "failed" | "interrupted" => "failed",
         _ if out.error.is_some() => "failed",
+        _ if chat.paused && pending => "paused",
         "succeeded" if run["outcome"]["status"] == "blocked" => "blocked",
         "succeeded" if reply.is_empty() => "missing",
         "succeeded" => {
@@ -397,12 +425,14 @@ fn result(
         && record.chosen.is_none()
         && state == "failed"
         && !chat.environment_expired
-        && (db.has_pending_messages(id)?
+        && !stopped
+        && (pending
             || match db.run_state(id)? {
                 Some(state) => crate::worker::control::has_saved_work_resume(db, &run, &state)?,
                 None => false,
             });
     out.can_choose = record.chosen.is_none()
+        && !pending
         && !chat.environment_expired
         && matches!(state, "complete" | "invalid" | "missing" | "blocked");
     Ok(out)
@@ -638,12 +668,17 @@ async fn update(
                             "Choose a finished candidate with a retained workspace.",
                         ));
                     }
+                    let agent =
+                        enabled(db, &parent.agent_id, &record.input.project_id.to_string())?;
+                    let run = required(db.run(&id)?, "Candidate run not found")?;
+                    chats::require_workspace_access(&run, &agent)?;
                     native::authorize_chat_in(db, &id, &origin)?;
                     selected.can_choose = false;
                     db.set(&result_key(&id), &serde_json::to_value(selected)?, None)?;
                     record.chosen = Some(id.clone());
                     db.set(&key(&root), &serde_json::to_value(record)?, None)?;
                     db.delete(&trial_key(&id))?;
+                    db.delete(&stopped_key(&id))?;
                     db.audit(
                         "comparison.chosen",
                         &json!({ "chatId": root, "candidateId": id }),

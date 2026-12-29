@@ -33,10 +33,13 @@ async fn call(s: &Arc<Service>, name: &str, args: Value) -> Result<Value> {
         ))
         .await;
     }
-    chat_operation(name)
-        .unwrap()
-        .invoke(s, args, ResumeContext::Human("owner".into()), None)
-        .await
+    Box::pin(chat_operation(name).unwrap().invoke(
+        s,
+        args,
+        ResumeContext::Human("owner".into()),
+        None,
+    ))
+    .await
 }
 
 async fn request(f: &Fixture) -> Value {
@@ -104,8 +107,8 @@ async fn one_receipt_two_tasks_one_slot_and_no_parent_turn() {
     let f = Fixture::new("local").await;
     let args = request(&f).await;
     let (a, b) = tokio::join!(
-        call(&f.s, "start_model_comparison", args.clone()),
-        call(&f.s, "start_model_comparison", args.clone()),
+        Box::pin(call(&f.s, "start_model_comparison", args.clone())),
+        Box::pin(call(&f.s, "start_model_comparison", args.clone())),
     );
     let started = a.unwrap();
     assert_eq!(started, b.unwrap());
@@ -132,9 +135,17 @@ async fn one_receipt_two_tasks_one_slot_and_no_parent_turn() {
     );
 
     s.chat_tick(&HashSet::new()).await.unwrap();
+    for child in [&a, &b] {
+        crate::chat_titles::enqueue(s, child).await.unwrap();
+    }
+    let queued = read(s, &json!(parent)).await;
+    assert!(queued["candidates"][0]["observedProvider"].is_null());
     s.store
         .read(move |db| {
             assert!(db.run(&parent)?.is_none());
+            for child in [&a, &b] {
+                assert!(db.kv(&crate::chat_titles::keys(child)[0])?.is_none());
+            }
             assert_eq!(db.delegated_conversations(&parent)?.len(), 2);
             let first = db.conversation_messages(&a)?;
             let second = db.conversation_messages(&b)?;
@@ -160,6 +171,16 @@ async fn partial_preparation_failure_retries_one_child_stop_fences_the_tree() {
     f.s.store
         .transaction(move |db| {
             chats::pause_in(db, &failed, true)?;
+            let (parent, record, index) = candidate(
+                db,
+                &db.conversation(&failed)?
+                    .unwrap()
+                    .requested_by
+                    .unwrap()
+                    .chat_id,
+                &failed,
+            )?;
+            assert_eq!(result(db, &parent, &record, index)?.state, "paused");
             db.set(&format!("chat-error:{failed}"), &json!("No capacity"), None)?;
             Ok(())
         })
@@ -314,14 +335,14 @@ async fn missing_report_failed_execution_pending_question_and_deleted_candidate(
 #[tokio::test]
 async fn tools_share_the_same_result_and_recheck_grants() {
     let f = Fixture::new("local").await;
-    let args = request(&f).await;
+    let mut args = request(&f).await;
     let public = |scope: &str, name: &'static str, args| {
-        crate::mcp_server::operation(
+        Box::pin(crate::mcp_server::operation(
             &f.s,
             ResumeContext::Public(scope.split_whitespace().map(str::to_owned).collect(), None),
             name,
             args,
-        )
+        ))
     };
     assert_eq!(
         public("read", "start_model_comparison", args.clone())
@@ -339,7 +360,7 @@ async fn tools_share_the_same_result_and_recheck_grants() {
             403
         );
     }
-    let started = public("manage run", "start_model_comparison", args)
+    let started = public("manage run", "start_model_comparison", args.clone())
         .await
         .unwrap();
     for scope in ["manage", "run"] {
@@ -371,19 +392,59 @@ async fn tools_share_the_same_result_and_recheck_grants() {
             .await
             .unwrap();
     let bearer = bearer_for_agent(&f.s, text(&caller, "id"), "Read comparison").await;
-    let retrieved =
-        crate::installation_mcp::operation(&f.s, &bearer, "get_model_comparison", get.clone())
-            .await
-            .unwrap();
+    let retrieved = Box::pin(crate::installation_mcp::operation(
+        &f.s,
+        &bearer,
+        "get_model_comparison",
+        get.clone(),
+    ))
+    .await
+    .unwrap();
     assert_eq!(retrieved, read(&f.s, &started["chatId"]).await);
+    let preview = json!({
+        "agentId": args["agentId"],
+        "projectId": args["projectId"],
+        "candidates": args["candidates"],
+    });
+    let installed = |name: &'static str, input| {
+        Box::pin(crate::installation_mcp::operation(
+            &f.s, &bearer, name, input,
+        ))
+    };
+    let base = installed("preview_model_comparison", preview)
+        .await
+        .unwrap();
+    assert_eq!(base["revision"], args["revision"]);
+    args["requestId"] = id().into();
+    args["maxConcurrentTasks"] = 2.into();
+    let pair = installed("start_model_comparison", args).await.unwrap();
+    let [left, right] = candidates(&pair);
+    f.s.store
+        .read(move |db| {
+            assert!(tree::can_launch(db, &right, &HashSet::from([left]))?);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let stop = json!({"chatId":pair["chatId"],"action":"stop"});
+    let stopped = installed("update_model_comparison", stop.clone())
+        .await
+        .unwrap();
+    assert_eq!(stopped["stopped"], true);
     let mut revoked = caller;
     revoked["access"]["installation"] = false.into();
     f.s.store.put_agent_fixture(revoked).await.unwrap();
     assert!(
-        crate::installation_mcp::operation(&f.s, &bearer, "get_model_comparison", get)
-            .await
-            .is_err()
+        Box::pin(crate::installation_mcp::operation(
+            &f.s,
+            &bearer,
+            "get_model_comparison",
+            get
+        ))
+        .await
+        .is_err()
     );
+    assert!(installed("update_model_comparison", stop).await.is_err());
     let mut revoked = f.agent.clone();
     revoked["access"]["delegation"] = false.into();
     f.s.store.put_agent_fixture(revoked).await.unwrap();
@@ -466,6 +527,8 @@ async fn trial_input_is_fixed_and_held_for_retry_before_process_launch() {
     let result = read(&f.s, parent).await;
     assert_eq!(result["candidates"][0]["canRetry"], true);
     assert_eq!(result["candidates"][1]["state"], "queued");
+    assert_eq!(result["candidates"][1]["queuePaused"], true);
+    assert!(result["candidates"][0]["observedProvider"].is_null());
     call(
         &f.s,
         "update_model_comparison",
@@ -482,4 +545,56 @@ async fn trial_input_is_fixed_and_held_for_retry_before_process_launch() {
         retried["chatExecution"]["messageId"],
         before["chatExecution"]["messageId"]
     );
+}
+
+#[tokio::test]
+async fn choosing_after_a_workspace_grant_reduction_keeps_both_candidates() {
+    let f = Fixture::new("local").await;
+    let started = launch(&f).await;
+    let [a, _] = candidates(&started);
+    let parent = &started["chatId"];
+    f.s.chat_tick(&HashSet::new()).await.unwrap();
+    finish(&f.s, &a, RunStatus::Succeeded, &report().to_string()).await;
+    let mut restricted = f.agent.clone();
+    restricted["access"]["sandbox"] = "read-only".into();
+    restricted["revision"] = id().into();
+    f.s.store.put_agent_fixture(restricted).await.unwrap();
+    let error = call(
+        &f.s,
+        "update_model_comparison",
+        json!({
+            "action": "choose",
+            "chatId": parent,
+            "candidateId": a,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.status, 409);
+    assert!(read(&f.s, parent).await["selectedId"].is_null());
+}
+
+#[tokio::test]
+async fn preview_rejects_equivalent_standard_speeds_and_speed_on_other_engines() {
+    let f = Fixture::new("local").await;
+    for second in [
+        json!({"provider":"codex","model":"gpt-5.4","speed":"standard"}),
+        json!({"provider":"claude","model":"claude-sonnet-5","speed":"priority"}),
+    ] {
+        let input = json!({
+            "agentId": f.agent["id"],
+            "projectId": f.project.id,
+            "candidates": [
+                {"provider":"codex","model":"gpt-5.4"},
+                second,
+            ],
+        });
+        assert_eq!(
+            call(&f.s, "preview_model_comparison", input)
+                .await
+                .unwrap_err()
+                .status,
+            400
+        );
+    }
 }

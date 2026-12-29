@@ -212,6 +212,7 @@ function differentModel(item: ComparisonResult) {
             </div>
             <div class="font-medium" role="status">
               {{ comparisonStates[item.state] || item.state }}
+              <span v-if="item.queuePaused && !['paused', 'stopped'].includes(item.state)"> · Queue paused</span>
               <p v-if="item.error" class="text-danger">
                 {{ item.error }}
               </p>
@@ -234,7 +235,7 @@ function differentModel(item: ComparisonResult) {
               </div>
               <div>
                 <dt class="text-xs text-muted">
-                  Duration · tokens
+                  Duration · Codex thread tokens
                 </dt>
                 <dd>{{ item.durationMs == null ? 'Unknown' : duration(item.durationMs) }} · {{ item.tokens?.toLocaleString() ?? 'Unknown' }}</dd>
               </div>

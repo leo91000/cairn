@@ -299,6 +299,30 @@ abstract class ComparisonCases {
     }
 
     @Test
+    fun pausedQueueKeepsTheTrialStatusAndOnlyRunningTrialsCanStop() {
+        val done = first.copy(queuePaused = true, tokens = 123)
+        var trial by mutableStateOf(second.copy(state = "paused", canRetry = false))
+        compose.setContent {
+            val data = comparison.copy(candidates = listOf(done, trial))
+            CairnTheme {
+                Page { ComparisonSummary(data, true, false, {}, { _, _ -> fail() }) }
+            }
+        }
+        compose.onNodeWithText("A · Terminé").assertExists()
+        compose.onNodeWithText("File d’attente en pause").assertExists()
+        compose.onNodeWithText("123 jetons du fil Codex", substring = true).assertExists()
+        compose.onNodeWithText("B · En pause").assertExists()
+        compose.onNodeWithText("Tout arrêter").assertDoesNotExist()
+        compose.onNodeWithText("Arrêter B").assertDoesNotExist()
+
+        compose.runOnIdle { trial = trial.copy(state = "running", queuePaused = true) }
+        compose.onNodeWithText("B · En cours").assertExists()
+        compose.onAllNodesWithText("File d’attente en pause").assertCountEquals(2)
+        compose.onNodeWithText("Arrêter B").assertIsEnabled()
+        compose.onNodeWithText("Tout arrêter").assertIsEnabled()
+    }
+
+    @Test
     fun afterSelectionOnlyTheOtherTrialCanBeStopped() {
         val running = second.copy(state = "running", canRetry = false)
         val data = comparison.copy(selectedId = LEFT, candidates = listOf(first, running))

@@ -323,6 +323,13 @@ pub(crate) fn stop_chat_in(
     crate::chats::hold_queued_answers(db, id)?;
     crate::chats::goals::pause(db, id)?;
     let chat = crate::chats::pause_in(db, id, true)?;
+    if crate::delegation::comparison::trial(db, id)? {
+        db.set(
+            &crate::delegation::comparison::stopped_key(id),
+            &Value::Bool(true),
+            None,
+        )?;
+    }
     let chat_id = text(&chat, "id");
     stop_turn_in(db, chat_id, executing.contains(chat_id))?;
     required(db.conversation_boundary(id)?, "Chat not found")

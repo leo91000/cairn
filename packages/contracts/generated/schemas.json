@@ -3250,6 +3250,12 @@
             "null"
           ]
         },
+        "queuePaused": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "removed": {
           "format": "uint32",
           "minimum": 0,

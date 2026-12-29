@@ -1675,6 +1675,9 @@ pub(crate) fn pause_in(db: &Db<'_>, id: &str, paused: bool) -> Result<Value> {
     }
     if !paused {
         db.delete(&held_answers_key(id))?;
+        if crate::delegation::comparison::trial(db, id)? {
+            db.delete(&crate::delegation::comparison::stopped_key(id))?;
+        }
     }
     chat.paused = paused;
     chat.updated_at = now();

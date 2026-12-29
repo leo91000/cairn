@@ -16,6 +16,7 @@ export interface ComparisonResult {
   removed?: number
   durationMs?: number
   tokens?: number
+  queuePaused?: boolean
   intervened: boolean
   canRetry: boolean
   canChoose: boolean
