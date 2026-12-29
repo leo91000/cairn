@@ -329,9 +329,11 @@ impl Execution<'_> {
         if !native && launch.wait_input.is_none() {
             let publication = workspace.authorization.clone();
             let turn = turn.clone();
+            let review_chat = self.id.clone();
             self.checkpoint
                 .decide(move |c, db| {
                     publication.authorize_in(db)?;
+                    crate::review::claimed(db, &review_chat)?;
                     c.record_launch(turn);
                     Ok(())
                 })
@@ -555,6 +557,7 @@ impl Execution<'_> {
                                             )?;
                                             wait_input.authorize(db, &run)?;
                                         }
+                                        crate::review::claimed(db, &run_id)?;
                                         if native {
                                             c.record_native_dispatch(
                                                 turn,
@@ -1553,6 +1556,7 @@ impl Execution<'_> {
                             )));
                         }
                     }
+                    crate::review::claimed(db, &run_id)?;
                     if let Some(native) = admission.as_ref().filter(|native| native.replacement) {
                         c.record_native_dispatch(launched_turn, turn, native.recovery_deadline);
                     } else {

@@ -7,7 +7,10 @@ use std::{path::Path, process::Stdio, time::Duration};
 use tokio::{process::Command, sync::mpsc};
 
 pub(crate) fn projects(run: &Value, prepared: &Value) -> Vec<Value> {
-    if crate::chats::planning(run) || run["chatExecution"]["messageId"].as_str().is_none() {
+    if crate::chats::planning(run)
+        || crate::chats::is_compaction(run)
+        || run["chatExecution"]["messageId"].as_str().is_none()
+    {
         return Vec::new();
     }
 
@@ -161,7 +164,7 @@ impl Capture {
             if provisional && self.samples.sent >= SAMPLE_BUDGET {
                 break;
             }
-            let opened = checkout.digest == "opened";
+            let opened = checkout.digest == "opened" || checkout.digest.starts_with("opened:");
             if opened && !checkout.present().await {
                 continue;
             }
@@ -213,6 +216,18 @@ impl Capture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compaction_does_not_supersede_the_last_user_turn() {
+        let mut run = json!({
+            "chatExecution": {"messageId": "compact:id", "operation": "compact"},
+            "snapshot": {"availableProjects": [{"id": id()}]},
+        });
+        let prepared = json!({"projectRoot": "/checkout"});
+        assert!(projects(&run, &prepared).is_empty());
+        run["chatExecution"] = json!({"messageId": id()});
+        assert_eq!(projects(&run, &prepared).len(), 1);
+    }
 
     #[test]
     fn unchanged_or_over_budget_samples_do_not_consume_guest_output() {

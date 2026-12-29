@@ -352,6 +352,10 @@ async fn late_worker_failure_supersedes_only_the_current_turn() {
             snapshot(db, &project, vec![])?;
             snapshot(db, &project, vec![])?;
             let current = revisions(db, "chat")?.remove(0);
+            db.0.execute(
+                "UPDATE review_revisions SET metadata=json_set(metadata,'$.status','interrupted') WHERE revision=?",
+                [&current.revision.revision],
+            )?;
             let boundary = json!({"chatExecution": {"messageId": current.revision.turn_id}});
             db.0.execute(
                 "INSERT INTO conversation_executions(chat_id,status,created_at,recovery_pending,

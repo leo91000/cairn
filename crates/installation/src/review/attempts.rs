@@ -7,7 +7,7 @@ fn reserve(
     chat: &str,
     turn: &str,
     project: &cairn_contracts::Project,
-    opened: bool,
+    opened: Option<&str>,
 ) -> Result<Value> {
     let project_id = project.id.to_string();
     let previous =
@@ -36,9 +36,9 @@ fn reserve(
     if let Some((key, prior_turn, digest)) = &previous
         && prior_turn == turn
     {
-        // If a launch was lost before recording its digest, do not silently
-        // replace it with a new dirty baseline partway through this turn.
-        return Ok(json!({ "key": key, "digest": digest.as_deref().unwrap_or("") }));
+        // Null means the worker has never committed a launch. A replacement
+        // preparation can safely collect the first sample in that case.
+        return Ok(json!({ "key": key, "digest": digest }));
     }
     let key = id();
     db.0.execute(
@@ -49,7 +49,7 @@ fn reserve(
             project.revision,
             turn,
             key,
-            opened.then_some("opened")
+            opened.map(|oid| format!("opened:{oid}"))
         ],
     )?;
     Ok(json!({ "key": key, "previous": previous.map(|entry| entry.0) }))
@@ -59,9 +59,16 @@ pub(crate) fn opened(db: &Db<'_>, run: &Value, entry: &Value) -> Result<()> {
     let turn = text(&run["chatExecution"], "messageId");
     if !turn.is_empty()
         && !crate::chats::planning(run)
+        && !crate::chats::is_compaction(run)
         && let Some(project) = db.project(text(entry, "projectId"))?
     {
-        reserve(db, text(run, "chatId"), turn, &project, true)?;
+        reserve(
+            db,
+            text(run, "chatId"),
+            turn,
+            &project,
+            Some(text(entry, "revision")),
+        )?;
     }
     Ok(())
 }
@@ -96,12 +103,22 @@ pub(crate) async fn prepare(s: &Service, chat: &str, plan: &mut Value) -> Result
                         p["id"] == project_id && project_workspaces::unchanged(&project, p)
                     })
                 {
-                    entry["baseline"] = reserve(db, &chat, &turn, &project, false)?;
+                    entry["baseline"] = reserve(db, &chat, &turn, &project, None)?;
                 }
             }
             Ok(Value::Array(projects))
         })
         .await?;
+    Ok(())
+}
+
+/// Commit this marker with the worker's dispatch claim. An empty digest
+/// prevents replacing a lost baseline with an already modified workspace.
+pub(crate) fn claimed(db: &Db<'_>, chat: &str) -> Result<()> {
+    db.0.execute(
+        "UPDATE review_baselines SET digest='' WHERE chat=? AND digest IS NULL",
+        [chat],
+    )?;
     Ok(())
 }
 
@@ -112,7 +129,7 @@ pub(super) fn remember(db: &Db<'_>, chat: &str, frame: &Value) -> Result<()> {
     }
     db.0.execute(
         "UPDATE review_baselines SET digest=?1 WHERE chat=?2 AND project=?3 AND turn=?4
-         AND snapshot=?5 AND digest IS NULL",
+         AND snapshot=?5 AND digest=''",
         params![
             digest,
             chat,
@@ -137,7 +154,7 @@ mod tests {
             .transaction(|db| {
                 let project = super::super::tests::fixture(db)?;
                 let previous = super::super::tests::snapshot(db, &project, vec![])?;
-                let plan = reserve(db, "chat", "turn", &project, false)?;
+                let plan = reserve(db, "chat", "turn", &project, None)?;
                 assert!(
                     read(
                         db,
@@ -148,6 +165,12 @@ mod tests {
                     )
                     .is_err()
                 );
+                let prepared_again = reserve(db, "chat", "turn", &project, None)?;
+                assert_eq!(prepared_again["key"], plan["key"]);
+                assert!(prepared_again["digest"].is_null());
+                claimed(db, "chat")?;
+                let uncertain = reserve(db, "chat", "turn", &project, None)?;
+                assert_eq!(uncertain["digest"], "");
                 let frame = json!({
                     "projectId": project.id.to_string(),
                     "turnId": "turn",
@@ -160,10 +183,10 @@ mod tests {
                 assert_eq!(entries.len(), 5);
                 assert_eq!(entries[0].revision.status, "interrupted");
                 assert!(entries.iter().all(|e| e.require_current().is_err()));
-                let retry = reserve(db, "chat", "turn", &project, false)?;
+                let retry = reserve(db, "chat", "turn", &project, None)?;
                 assert_eq!(retry["key"], plan["key"]);
                 assert_eq!(retry["digest"], frame["digest"]);
-                let next = reserve(db, "chat", "next", &project, false)?;
+                let next = reserve(db, "chat", "next", &project, None)?;
                 assert_ne!(next["key"], retry["key"]);
                 assert_eq!(next["previous"], retry["key"]);
                 Ok(())

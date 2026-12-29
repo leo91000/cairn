@@ -13,7 +13,7 @@ use crate::{
     store::Db,
     validation::text,
 };
-pub(crate) use attempts::{opened, prepare};
+pub(crate) use attempts::{claimed, opened, prepare};
 use cairn_contracts::{ConversationLifecycle, ReviewFile, ReviewLine, ReviewRevision};
 pub use capture::Capture;
 pub(crate) use capture::projects;
@@ -293,18 +293,16 @@ pub(crate) fn settle(db: &Db<'_>, chat: &str, status: cairn_contracts::RunStatus
         status.as_str()
     };
     // Finalization and output failures can supersede an adapter's success.
-    if status != cairn_contracts::RunStatus::Succeeded {
-        db.0.execute(
-            "UPDATE review_revisions SET metadata=json_set(metadata,'$.status',?2)
-             WHERE rowid IN (SELECT MAX(rowid) FROM review_revisions
-                WHERE chat=?1 AND json_extract(metadata,'$.turnId')=(
-                    SELECT json_extract(boundary,'$.chatExecution.messageId')
-                    FROM conversation_executions WHERE chat_id=?1
-                ) GROUP BY project,kind)
-             AND json_extract(metadata,'$.status')='completed'",
-            params![chat, outcome],
-        )?;
-    }
+    db.0.execute(
+        "UPDATE review_revisions SET metadata=json_set(metadata,'$.status',?2)
+         WHERE rowid IN (SELECT MAX(rowid) FROM review_revisions
+            WHERE chat=?1 AND json_extract(metadata,'$.turnId')=(
+                SELECT json_extract(boundary,'$.chatExecution.messageId')
+                FROM conversation_executions WHERE chat_id=?1
+            ) GROUP BY project,kind)
+         AND json_extract(metadata,'$.status') NOT IN ('partial',?2)",
+        params![chat, outcome],
+    )?;
     db.0.execute(
         "UPDATE review_revisions SET metadata=json_set(metadata,
              '$.status',?2,'$.warnings[#]','Final comparison unavailable. Any displayed patch is an earlier sample.')
