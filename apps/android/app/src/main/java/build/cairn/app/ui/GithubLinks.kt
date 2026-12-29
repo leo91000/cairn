@@ -96,6 +96,8 @@ private data class ItemKey(
     val number: Int,
 )
 
+private data class FollowEditor(val item: ItemKey, val headSha: String?, val revision: String)
+
 private fun GithubLink.key() = ItemKey(chatId, projectId, kind, number)
 
 private fun UpdateGithubLinksInput.key() = ItemKey(chatId, projectId, kind, number)
@@ -307,7 +309,7 @@ internal fun ConversationGithubLinks(
 ) {
     val list = rememberLinks(api, ListGithubLinksInput(chatId = chat.id))
     val scope = rememberCoroutineScope()
-    var expanded by remember { mutableStateOf<ItemKey?>(null) }
+    var editor by remember { mutableStateOf<FollowEditor?>(null) }
     LaunchedEffect(Unit) {
         Analytics.track("github_links_opened", mapOf("surface" to "conversation"))
     }
@@ -325,7 +327,7 @@ internal fun ConversationGithubLinks(
                 val refreshing = link.key() in list.refreshing
                 ItemSummary(link, refreshing)
                 val active = !list.busy && !refreshing
-                val following = expanded == link.key()
+                val current = editor?.takeIf { it.item == link.key() }
                 var removing by remember { mutableStateOf(false) }
                 fun change(name: String) {
                     scope.launch { list.change(link.action(name)) }
@@ -343,10 +345,14 @@ internal fun ConversationGithubLinks(
                         Text("Délier")
                     }
                     FilledTonalButton(
-                        onClick = { expanded = if (following) null else link.key() },
+                        onClick = {
+                            editor =
+                                if (current != null) null
+                                else FollowEditor(link.key(), link.headSha, chat.revision)
+                        },
                         enabled = !list.busy,
                     ) {
-                        Text(if (following) "Réduire" else "Configurer le suivi")
+                        Text(if (current != null) "Réduire" else "Configurer le suivi")
                     }
                 }
                 if (removing) {
@@ -373,19 +379,19 @@ internal fun ConversationGithubLinks(
                         },
                     )
                 }
-                if (following) {
-                    val initialHead = remember { link.headSha }
-                    if (initialHead != link.headSha) {
+                if (current != null) {
+                    if (current.headSha != link.headSha) {
                         Text(
                             "Le commit a changé. Fermez le suivi et vérifiez la nouvelle version.",
                             color = MaterialTheme.colorScheme.error,
                         )
                     } else
                         key(link.events) {
-                            WatchOptions(link, chat, active, queueEmpty) { input ->
+                            WatchOptions(link, chat, current.revision, active, queueEmpty) { input
+                                ->
                                 scope.launch {
                                     if (list.change(input)) {
-                                        expanded = null
+                                        editor = null
                                         if (input.action == "wait") close()
                                     }
                                 }
@@ -542,6 +548,7 @@ private fun ItemSummary(link: GithubLink, refreshing: Boolean = false) {
 private fun WatchOptions(
     link: GithubLink,
     chat: Chat,
+    revision: String,
     enabled: Boolean,
     queueEmpty: Boolean,
     change: (UpdateGithubLinksInput) -> Unit,
@@ -592,7 +599,12 @@ private fun WatchOptions(
             }
         }
     }
-    if (canWait) {
+    if (revision != chat.revision) {
+        Text(
+            "La conversation a changé. Vérifiez-la avant de programmer une reprise.",
+            color = MaterialTheme.colorScheme.error,
+        )
+    } else if (canWait) {
         val fence =
             link.headSha
                 ?.let {
@@ -620,6 +632,7 @@ private fun WatchOptions(
                         .copy(
                             events = selected.toList(),
                             headSha = link.headSha,
+                            expectedRevision = revision,
                             timeoutSeconds = timeout,
                         )
                 )

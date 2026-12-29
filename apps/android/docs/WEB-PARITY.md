@@ -7,7 +7,8 @@ link opens GitHub and shows its last observation, review, required checks and
 blockers. An unavailable source hides stale state. The Fil offers private
 reminders and reverse lookup by `owner/repo#number` or GitHub URL. Dismissing a
 reminder leaves read marks alone. The optional one-time agent wait uses the
-same event choices, requires a deadline and pins the full pull request head.
+same event choices, requires a deadline and pins the conversation revision
+and full pull request head.
 
 On Android, open **PR et tickets GitHub** in the conversation panel or the
 branch button in the Fil header. Native bottom sheets and filter chips replace

@@ -2,6 +2,7 @@ package build.cairn.app.ui
 
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
@@ -26,6 +27,7 @@ abstract class GithubLinksCases {
         Chat(
             id = chatId,
             title = "Release",
+            revision = "original",
             execution = ConversationExecution(chatId = chatId, status = "succeeded"),
         )
     private val sha = "a".repeat(40)
@@ -140,9 +142,29 @@ abstract class GithubLinksCases {
             )
             assertEquals(JsonArray(listOf(JsonPrimitive("failures"))), writes[1]["events"])
             assertFalse("headSha" in writes[1])
+            assertFalse("expectedRevision" in writes[1])
+            assertEquals(JsonPrimitive("original"), writes[2]["expectedRevision"])
             assertEquals(JsonPrimitive(sha), writes[2]["headSha"])
             assertEquals(JsonPrimitive(3600), writes[2]["timeoutSeconds"])
             assertEquals(writes[1]["events"], writes[2]["events"])
+        }
+    }
+
+    @Test
+    fun changingConversationWhileEditingBlocksAnAgentWait() {
+        MockWebServer().use { server ->
+            val api = fixture(server)
+            val current = mutableStateOf(chat)
+            compose.setContent {
+                CairnTheme { ConversationGithubLinks(api, current.value, true) {} }
+            }
+            click("Configurer le suivi")
+            click("Décisions de revue")
+            compose.onNodeWithText("Programmer la reprise de l’agent").assertIsEnabled()
+            compose.runOnIdle { current.value = chat.copy(revision = "changed") }
+            waitFor("La conversation a changé. Vérifiez-la avant de programmer une reprise.")
+            compose.onNodeWithText("Programmer la reprise de l’agent").assertDoesNotExist()
+            assertTrue(posts().isEmpty())
         }
     }
 
