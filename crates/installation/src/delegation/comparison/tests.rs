@@ -379,14 +379,77 @@ async fn missing_report_failed_execution_pending_question_and_deleted_candidate(
     assert_eq!(stopped["candidates"][0]["state"], "stopped");
 }
 
+const DIGEST: &str = "comparison-fixture";
+
+async fn public_grant(s: &Service, revoke_after_capture: Option<&'static str>) {
+    use axum::{Json, Router, routing::post};
+    use std::os::unix::fs::PermissionsExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let packs = crate::delegation::snapshot::directory(&s.config);
+    let app = Router::new().route(
+        "/api/relay/00000000-0000-4000-8000-000000000055/plugin-mcp-authorization",
+        post(move |Json(input): Json<Value>| {
+            let packs = packs.clone();
+            async move {
+                let captured =
+                    std::fs::read_dir(packs).is_ok_and(|mut files| files.next().is_some());
+                let revoked =
+                    captured && revoke_after_capture.is_some_and(|scope| input["scope"] == scope);
+                Json(input["credentialDigest"] == DIGEST && !revoked)
+            }
+        }),
+    );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let directory = s.config.data_dir.join("installation-relay");
+    std::fs::create_dir_all(&directory).unwrap();
+    let identity = directory.join("identity.json");
+    std::fs::write(
+        &identity,
+        json!({
+            "origin": format!("http://{address}"),
+            "installationId": "00000000-0000-4000-8000-000000000055",
+            "token": "fixture-only",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::set_permissions(identity, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+#[tokio::test]
+async fn losing_either_public_scope_during_capture_prevents_publication() {
+    for revoked in ["manage", "run"] {
+        let f = Fixture::new("local").await;
+        let args = request(&f).await;
+        public_grant(&f.s, Some(revoked)).await;
+        let error = Box::pin(crate::mcp_server::operation(
+            &f.s,
+            ResumeContext::Public(vec!["manage".into(), "run".into()], Some(DIGEST.into())),
+            "start_model_comparison",
+            args,
+        ))
+        .await
+        .unwrap_err();
+        assert_eq!(error.status, 403);
+        assert!(error.message.contains("revoked"));
+        assert!(f.s.chat_list().await.unwrap().is_empty());
+    }
+}
+
 #[tokio::test]
 async fn tools_share_the_same_result_and_recheck_grants() {
     let f = Fixture::new("local").await;
     let mut args = request(&f).await;
+    public_grant(&f.s, None).await;
     let public = |scope: &str, name: &'static str, args| {
         Box::pin(crate::mcp_server::operation(
             &f.s,
-            ResumeContext::Public(scope.split_whitespace().map(str::to_owned).collect(), None),
+            ResumeContext::Public(
+                scope.split_whitespace().map(str::to_owned).collect(),
+                Some(DIGEST.into()),
+            ),
             name,
             args,
         ))
@@ -1299,6 +1362,7 @@ async fn both_mcp_workers_can_resume_git_preparation_without_a_background_launch
     use std::time::Duration;
 
     let f = Fixture::new("local").await;
+    public_grant(&f.s, None).await;
     f.s.code_mode.use_worker(crate::common::plugin_worker());
     let agent =
         f.s.store
@@ -1310,7 +1374,7 @@ async fn both_mcp_workers_can_resume_git_preparation_without_a_background_launch
             .unwrap();
     let bearer = bearer_for_agent(&f.s, text(&agent, "id"), "Compare models").await;
     for auth in [
-        Caller::Public(vec!["manage".into(), "run".into()], None),
+        Caller::Public(vec!["manage".into(), "run".into()], Some(DIGEST.into())),
         Caller::Installation(bearer),
     ] {
         let args = request(&f).await;
@@ -1515,4 +1579,19 @@ async fn a_blocker_preserves_partial_evidence_and_never_invents_results() {
             assert!(result["changedTests"].is_null());
         }
     }
+}
+
+#[tokio::test]
+async fn an_opencode_trial_cannot_silently_drop_its_requested_effort() {
+    let f = Fixture::new("local").await;
+    let run = json!({
+        "snapshot": {"agent": {
+            "provider": "opencode",
+            "model": "auto/model",
+            "reasoning": "high",
+        }},
+    });
+    let route = json!({"model":"other/model", "reasoning":""});
+    let error = stage_model(&f.s, &run, &route).await.unwrap_err();
+    assert_eq!(error.status, 409);
 }

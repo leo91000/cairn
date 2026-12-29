@@ -272,7 +272,7 @@ test.describe('Model comparison', () => {
     const revision = 'ab47c07d894e0c3f56a83a4cb6a0197e41c34acd'
     const nextRevision = '3c1a6c85bea6127f5d9c9ae40cef014bf6554c9f'
     const task = 'Keep search filters when returning to the list.'
-    const commands = ['pnpm test', 'pnpm check']
+    const commands = ['pnpm test', 'printf \'a  b\'']
     const starts: string[] = []
     const retries: string[] = []
     const models = ['quick', 'deep'].map((model, index) => ({
@@ -398,7 +398,7 @@ test.describe('Model comparison', () => {
               changedTests: true,
               added: 15,
               removed: 1,
-              files: ['src/search.ts', 'tests/search.ts'],
+              files: ['src/search.ts', 'tests/search {2}results.ts'],
               observedProvider: 'claude',
               observedModel: 'standard',
               tests: ['passed', 'failed'],
@@ -481,6 +481,8 @@ test.describe('Model comparison', () => {
     expect(retries[1]).toBe(retries[0])
     await expect(view).toContainText('Changes reported')
     await expect(view).toContainText('B only')
+    await expect(view.getByRole('rowheader').last()).toHaveText(/printf 'a {2}b'/, { useInnerText: true })
+    await expect(view.locator('code').filter({ hasText: 'results.ts' })).toHaveText(/search {2}results\.ts/, { useInnerText: true })
     await expect(view).toContainText('skipped')
     for (const width of [1280, 390]) {
       await page.setViewportSize({ width, height: 900 })

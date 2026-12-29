@@ -349,7 +349,7 @@ function differentModel(item: ComparisonResult) {
             </thead>
             <tbody>
               <tr v-for="(command, index) in comparison.tests" :key="index" class="border-t border-line">
-                <th scope="row" class="py-2 pr-2 font-mono font-normal">
+                <th scope="row" class="py-2 pr-2 font-mono font-normal whitespace-pre-wrap">
                   {{ command }}
                 </th>
                 <td v-for="item in comparison.candidates" :key="item.chatId" :class="{ 'font-semibold text-danger': item.tests[index] === 'failed' }">
@@ -367,7 +367,7 @@ function differentModel(item: ComparisonResult) {
             <dt>{{ group.label }}</dt>
             <dd class="grid gap-1">
               <span v-if="!group.files.length" class="text-muted">None</span>
-              <code v-for="file in group.files" :key="file">{{ file }}</code>
+              <code v-for="file in group.files" :key="file" class="whitespace-pre-wrap">{{ file }}</code>
             </dd>
           </dl>
         </div>
@@ -379,7 +379,7 @@ function differentModel(item: ComparisonResult) {
             <p v-if="item.report" class="text-sm whitespace-pre-wrap">
               {{ item.report }}
             </p>
-            <code v-if="!changes && item.files.length" class="mt-2 block text-sm">{{ item.files.join(', ') }}</code>
+            <code v-if="!changes && item.files.length" class="mt-2 block text-sm whitespace-pre-wrap">{{ item.files.join('\n') }}</code>
           </div>
         </template>
       </template>

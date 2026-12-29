@@ -147,6 +147,30 @@ impl ChatOperation {
         if self.needs_run_scope() {
             context.require_scope("run")?;
         }
+        // Git preparation can outlive the public request. Carry its grant
+        // through capture, publication, and later controls over either child.
+        let public_comparison = match &context {
+            ResumeContext::Public(_, credential)
+                if matches!(
+                    self.id,
+                    ChatOperationId::PreviewModelComparison
+                        | ChatOperationId::StartModelComparison
+                        | ChatOperationId::GetModelComparison
+                        | ChatOperationId::UpdateModelComparison
+                ) =>
+            {
+                let digest = credential.clone().ok_or_else(|| {
+                    Error::unauthorized("A current public MCP authorization is required.")
+                })?;
+                let mut proof =
+                    super::plugin_packages::Authority::public_scoped(Some(digest), self.scope);
+                if self.needs_run_scope() {
+                    proof = proof.also_require_public_scope("run");
+                }
+                Some(crate::authorization::Authorization::live(s, proof))
+            }
+            _ => None,
+        };
         let (bearer, origin) = match context {
             ResumeContext::Human(account) => (None, crate::native::policy::Origin::Human(account)),
             ResumeContext::Public(..) => (None, crate::native::policy::public_origin()),
@@ -342,13 +366,21 @@ impl ChatOperation {
             | ChatOperationId::SetChatShare
             | ChatOperationId::RevokeChatShare => unreachable!("sharing is served above"),
         };
+        let management = async {
+            if let Some(authority) = public_comparison {
+                authority.recheck().await?;
+                Ok(authority)
+            } else {
+                crate::installation_mcp::management_authorization(s, bearer.as_deref()).await
+            }
+        };
         let mut result = crate::native::policy::DELEGATION
             .scope(origin, async {
                 crate::mcp_server::chat_tools::invoke(
                     s,
                     self.id,
                     args,
-                    bearer.as_deref(),
+                    management,
                     reader,
                     member_account,
                     delivery,

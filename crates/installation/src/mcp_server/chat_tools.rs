@@ -6,7 +6,6 @@ use crate::{
     config::now,
     conversation_lifecycle::require_active,
     error::{Error, Result, required},
-    installation_mcp::management_authorization,
     service::Service,
     store::Db,
     validation::text,
@@ -450,7 +449,7 @@ pub(crate) async fn invoke(
     s: &Arc<Service>,
     operation: ChatOperationId,
     args: Value,
-    bearer: Option<&str>,
+    management: impl Future<Output = Result<crate::authorization::Authorization>>,
     reader: Option<String>,
     member_account: Option<String>,
     delivery: chats::Delivery,
@@ -489,7 +488,7 @@ pub(crate) async fn invoke(
             _ => {}
         }
     }
-    let management = management_authorization(s, bearer).await?;
+    let management = management.await?;
     let control_id = control.then(|| text(&args, "chatId").to_owned());
     let commit_id = control_id.clone();
     let control_origin = origin.clone();

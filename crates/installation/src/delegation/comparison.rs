@@ -87,6 +87,15 @@ pub(crate) async fn stage_model(s: &Service, run: &Value, plan: &Value) -> Resul
     } else {
         &plan["model"]
     };
+    let agent = &run["snapshot"]["agent"];
+    if agent["provider"] == "opencode"
+        && !text(agent, "reasoning").is_empty()
+        && plan["reasoning"] != agent["reasoning"]
+    {
+        return Err(Error::conflict(
+            "The resolved OpenCode route no longer offers the trial's reasoning effort.",
+        ));
+    }
     let staged = json!({
         "attempt": id(),
         "messageId": run["chatExecution"]["messageId"],
@@ -995,6 +1004,8 @@ async fn update(
                 trial["retries"][&request] = true.into();
                 db.set(&key, &trial, None)
             });
+            // A queue-only retry bypasses the worker's saved-session checks.
+            authority.recheck().await?;
             crate::mcp_server::chat_tools::set_paused(s, id, false, authority, commit).await?;
         }
         _ => return Err(Error::bad("Choose, retry or stop a trial.")),

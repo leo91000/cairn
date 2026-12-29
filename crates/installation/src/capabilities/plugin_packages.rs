@@ -277,6 +277,11 @@ impl Authority {
         Ok(authority)
     }
 
+    pub(crate) fn also_require_public_scope(mut self, scope: &'static str) -> Self {
+        self.additional_public_scope = Some(scope);
+        self
+    }
+
     pub(crate) fn public_scoped(public_credential: Option<String>, scope: &'static str) -> Self {
         Self {
             public_credential,
