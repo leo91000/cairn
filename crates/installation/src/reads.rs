@@ -74,10 +74,10 @@ fn snooze_activity_at(chat: &Value) -> Option<i64> {
 pub(crate) fn detail_reminder(db: &Db<'_>, account: &str, chat: &mut Value) -> Result<()> {
     if chat["lifecycle"] == "active"
         && let Some(activity_at) = snooze_activity_at(chat)
-        && let Some(until) = db.snoozed_until(account, text(chat, "id"), activity_at)?
+        && let Some(until) = db.snoozed_until(account, text(chat, "id"), activity_at, true)?
         && until <= now()
     {
-        chat["readAt"] = until.into();
+        chat["readAt"] = activity_at.max(until).into();
     }
     Ok(())
 }
@@ -402,11 +402,21 @@ pub(crate) async fn snooze(
                     .max(failure_at)
                     .unwrap_or(conversation.updated_at)
                     .max(conversation.last_activity_at.unwrap_or(0));
-                if snooze.finished_at >= activity_at {
-                    db.set_snooze(&account, &chat, Some(snooze))?;
+                if snooze.finished_at >= activity_at
+                    && db.set_snooze(&account, &chat, Some(snooze))?
+                {
+                    return Ok(Some(snooze.until));
+                }
+                // A stale timed request historically returns the still-applicable
+                // timed deadline. Never report a different wake rule as applied,
+                // even if the two deadlines happen to be identical.
+                if trigger.is_some() {
+                    return Err(Error::conflict(
+                        "The conversation changed. Review it before snoozing.",
+                    ));
                 }
                 Ok(db
-                    .snoozed_until(&account, &chat, activity_at)?
+                    .snoozed_until(&account, &chat, activity_at, false)?
                     .filter(|until| *until > at))
             } else {
                 db.restore_snooze(&account, &chat, at)?;
@@ -423,6 +433,33 @@ pub(crate) async fn snooze(
 #[cfg(test)]
 mod tests {
     use super::preview;
+
+    #[tokio::test]
+    async fn synchronized_read_preserves_work_after_a_conditional_reminder_woke() {
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(root.path()).unwrap();
+        store
+            .transaction(|db| {
+                let mut chat = serde_json::json!({
+                    "id": "run", "lifecycle": "active", "readAt": 3_000
+                });
+                db.save_conversation_boundary(&chat)?;
+                let snooze = super::StoredSnooze {
+                    finished_at: 1_000,
+                    until: 2_000,
+                    trigger: Some(super::SnoozeTrigger::Attention),
+                };
+                db.set_snooze("reader", "run", Some(snooze))?;
+                super::detail_reminder(db, "reader", &mut chat)?;
+                assert_eq!(chat["readAt"], 3_000);
+                chat["readAt"] = 1_500.into();
+                super::detail_reminder(db, "reader", &mut chat)?;
+                assert_eq!(chat["readAt"], 2_000);
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
 
     #[tokio::test]
     async fn unread_previews_do_not_read_execution_snapshots() {

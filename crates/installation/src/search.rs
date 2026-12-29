@@ -164,15 +164,19 @@ fn open(
 }
 
 /// Each slot records a chat index, an inclusive event position, and the
-/// number of occurrences already emitted at that position. No source text,
-/// account information, conversation IDs or query terms go into the cursor.
+/// offset and revision for an unfinished document. Tuple encoding leaves
+/// room in the cursor for a full page of active conversations.
+type Slot = (usize, i64, Option<(u32, String)>);
+
+/// No source text, account information, conversation IDs or query terms
+/// go into the cursor.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Cursor {
     ceiling: i64,
     order: String,
     next: usize,
-    pending: VecDeque<(usize, i64, u32)>,
+    pending: VecDeque<Slot>,
 }
 
 impl Cursor {
@@ -187,10 +191,13 @@ impl Cursor {
             if cursor.pending.len() > PAGE
                 || cursor.order.len() != 64
                 || cursor.ceiling < 0
-                || cursor
-                    .pending
-                    .iter()
-                    .any(|&(index, position, _)| index >= cursor.next || position < 0)
+                || cursor.pending.iter().any(|(index, position, resume)| {
+                    *index >= cursor.next
+                        || *position < 0
+                        || resume.as_ref().is_some_and(|(_, revision)| {
+                            revision.len() > 24 || !revision.bytes().all(|b| b.is_ascii_hexdigit())
+                        })
+                })
             {
                 return Err(invalid());
             }
@@ -225,7 +232,7 @@ impl Cursor {
 
     fn refill(&mut self, chats: &[Chat]) {
         while self.pending.len() < PAGE && self.next < chats.len() {
-            self.pending.push_back((self.next, i64::MAX, 0));
+            self.pending.push_back((self.next, i64::MAX, None));
             self.next += 1;
         }
     }
@@ -236,6 +243,7 @@ struct Page {
     hits: Vec<SearchHit>,
     bytes: usize,
     documents: usize,
+    stale: bool,
 }
 
 impl Page {
@@ -256,13 +264,23 @@ impl Page {
             // Reserve room on this page for independent conversations.
             let quota = (PAGE - self.hits.len()).div_ceil(cursor.pending.len());
             let stop = self.hits.len() + quota;
-            let (index, mut position, mut skip) = cursor.pending.pop_front().unwrap();
+            let (index, mut position, mut resume) = cursor.pending.pop_front().unwrap();
             let chat = &chats[index];
             let finished = documents::batch(db, chat, source, position, |at, document| {
                 self.documents += 1;
+                let mut offset = 0;
+                if let Some((skip, revision)) = resume.take() {
+                    if position != at
+                        || document.as_ref().is_none_or(|doc| doc.revision != revision)
+                    {
+                        self.stale = true;
+                        return false;
+                    }
+                    offset = skip;
+                }
+
                 if let Some(document) = document {
                     self.bytes += document.text.len();
-                    let offset = if position == at { skip } else { 0 };
                     for (n, range) in query
                         .matches(&document.text)
                         .enumerate()
@@ -270,18 +288,21 @@ impl Page {
                     {
                         if self.hits.len() == stop {
                             position = at;
-                            skip = n as u32;
+                            resume = Some((n as u32, document.revision.clone()));
                             return false;
                         }
                         self.hits.push(document.hit(chat, n as u32, range, 64));
                     }
                 }
-                skip = 0;
                 position = at - 1;
                 !self.full() && self.hits.len() < stop
             })?;
+            if self.stale || (finished && resume.is_some()) {
+                self.stale = true;
+                return Ok(());
+            }
             if !finished {
-                cursor.pending.push_back((index, position, skip));
+                cursor.pending.push_back((index, position, resume));
             }
             cursor.refill(chats);
         }
@@ -328,7 +349,13 @@ pub(crate) fn search(
             next_cursor: None,
         });
     }
-    if !cursor.bind(&chats) {
+    let mut page = Page::default();
+    if cursor.bind(&chats) {
+        page.scan(db, &mut cursor, &chats, input.source, &query)?;
+    } else {
+        page.stale = true;
+    }
+    if page.stale {
         return Ok(SearchChatsOutput {
             hits: Vec::new(),
             next_cursor: None,
@@ -336,8 +363,6 @@ pub(crate) fn search(
             stale: true,
         });
     }
-    let mut page = Page::default();
-    page.scan(db, &mut cursor, &chats, input.source, &query)?;
     let next_cursor = if cursor.pending.is_empty() {
         None
     } else {

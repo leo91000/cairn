@@ -5,6 +5,7 @@ use super::{Chat, text::readable};
 use crate::{error::Result, store::Db, timeline};
 use cairn_contracts::{SearchAnchor, SearchSource, TimelineContent};
 use rusqlite::{OptionalExtension, params};
+use std::collections::{HashMap, HashSet};
 
 pub(super) struct Document {
     pub source: SearchSource,
@@ -19,7 +20,7 @@ impl Document {
         Self {
             source: SearchSource::Title,
             entry_id: "title".into(),
-            revision: blake3::hash(chat.title.as_bytes()).to_hex().to_string(),
+            revision: blake3::hash(chat.title.as_bytes()).to_hex()[..24].to_owned(),
             updated_at: chat.updated_at,
             text: readable(&chat.title, false),
         }
@@ -37,7 +38,7 @@ impl Document {
                 else {
                     return Ok(None);
                 };
-                plan(db, &chat.id, id)
+                plan(db, &chat.id, id, &mut None)
             }
         }
     }
@@ -81,43 +82,89 @@ fn message(db: &Db<'_>, chat: &str, id: &str) -> Result<Option<Document>> {
     }))
 }
 
-// Match the transcript's proposal supersession rule. Item IDs may recur
-// across turn/attempt boundaries. An anonymous plan has no successor key.
-fn plan(db: &Db<'_>, chat: &str, id: i64) -> Result<Option<Document>> {
-    Ok(db
-        .0
-        .prepare_cached(
-            "SELECT created_at, json_extract(payload,'$.item.text')
-         FROM events p
-         WHERE chat_id=?1 AND id=?2 AND type='item.completed'
+/// The same request can be replayed after an attempt boundary. Within a
+/// turn a provider may introduce or omit a request ID on a later update.
+/// Track the most recent event for each logical proposal, just as the live
+/// reader does. Reading identities alone avoids hydrating superseded bodies.
+fn current_plans(db: &Db<'_>, chat: &str) -> Result<HashSet<i64>> {
+    let mut statement = db.0.prepare_cached(
+        "SELECT id, json_quote(json_extract(payload,'$.item.id')),
+            COALESCE(CAST(json_extract(payload,'$.item.request_id') AS TEXT),''),
+            (SELECT max(id) FROM events
+             WHERE chat_id=p.chat_id AND id<p.id
+               AND (type IN ('turn.started','turn.completed','turn.failed')
+                    OR (type='status' AND json_type(payload,'$.attempt')='true')))
+         FROM events p WHERE chat_id=? AND type='item.completed'
            AND json_extract(payload,'$.item.type')='proposed_plan'
            AND COALESCE(json_extract(payload,'$.item.parent_id'),'')=''
            AND json_type(payload,'$.item.text')='text'
-           AND NOT EXISTS (
-             SELECT 1 FROM events n
-             WHERE n.chat_id=p.chat_id AND n.id>p.id
-               AND n.type='item.completed'
-               AND json_extract(n.payload,'$.item.type')='proposed_plan'
-               AND COALESCE(json_extract(n.payload,'$.item.parent_id'),'')=''
-               AND n.id<COALESCE((
-                 SELECT min(id) FROM events WHERE chat_id=p.chat_id AND id>p.id AND
-                    (type IN ('turn.started','turn.completed','turn.failed')
-                     OR (type='status' AND json_type(payload,'$.attempt')='true'))
-               ),9223372036854775807)
-               AND json_extract(n.payload,'$.item.id')=json_extract(p.payload,'$.item.id')
-           )",
-        )?
-        .query_row(params![chat, id], |row| {
-            let text: String = row.get(1)?;
-            Ok(Document {
-                source: SearchSource::Plan,
-                entry_id: format!("plan:{id}"),
-                revision: id.to_string(),
-                updated_at: row.get(0)?,
-                text: readable(&text, true),
-            })
+           AND json_extract(payload,'$.item.text')!=''
+         ORDER BY id",
+    )?;
+    let mut rows = statement.query([chat])?;
+    let mut requests = HashMap::new();
+    let mut in_turn: HashMap<String, (i64, String)> = HashMap::new();
+    let mut turn = None;
+    let mut visible = HashSet::new();
+    while let Some(row) = rows.next()? {
+        let id: i64 = row.get(0)?;
+        let item: String = row.get(1)?;
+        let mut request: String = row.get(2)?;
+        let boundary: Option<i64> = row.get(3)?;
+        if boundary != turn {
+            in_turn.clear();
+            turn = boundary;
+        }
+
+        let same_turn = in_turn.get(&item);
+        if request.is_empty()
+            && let Some((_, previous_request)) = same_turn
+        {
+            request.clone_from(previous_request);
+        }
+        let replay = if request.is_empty() {
+            None
+        } else {
+            requests.insert((item.clone(), request.clone()), id)
+        };
+        let compatible =
+            same_turn.filter(|(_, previous)| previous.is_empty() || *previous == request);
+        if let Some(previous) = replay.or_else(|| compatible.map(|(event, _)| *event)) {
+            visible.remove(&previous);
+        }
+        in_turn.insert(item, (id, request));
+        visible.insert(id);
+    }
+    Ok(visible)
+}
+
+fn plan(
+    db: &Db<'_>,
+    chat: &str,
+    id: i64,
+    current: &mut Option<HashSet<i64>>,
+) -> Result<Option<Document>> {
+    if current.is_none() {
+        *current = Some(current_plans(db, chat)?);
+    }
+    if current
+        .as_ref()
+        .is_none_or(|visible| !visible.contains(&id))
+    {
+        return Ok(None);
+    }
+    Ok(db.0.prepare_cached(
+        "SELECT created_at, json_extract(payload,'$.item.text') FROM events WHERE chat_id=? AND id=?",
+    )?.query_row(params![chat, id], |row| {
+        let text: String = row.get(1)?;
+        Ok(Document {
+            source: SearchSource::Plan,
+            entry_id: format!("plan:{id}"),
+            revision: id.to_string(),
+            updated_at: row.get(0)?,
+            text: readable(&text, true),
         })
-        .optional()?)
+    }).optional()?)
 }
 
 /// Return up to one batch of identifiers, loading bodies only as needed.
@@ -157,6 +204,7 @@ pub(super) fn batch(
         source.is_none_or(|s| s == SearchSource::Agent),
         source.is_none_or(|s| s == SearchSource::Plan),
     ])?;
+    let mut plans = None;
     for _ in 0..64 {
         let Some(row) = rows.next()? else {
             return Ok(true);
@@ -164,7 +212,7 @@ pub(super) fn batch(
         let position = row.get(0)?;
         let document = match row.get::<_, Option<String>>(1)? {
             Some(id) => message(db, &chat.id, &id)?,
-            None => plan(db, &chat.id, position)?,
+            None => plan(db, &chat.id, position, &mut plans)?,
         };
         if !visit(position, document) {
             break;

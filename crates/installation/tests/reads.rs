@@ -2000,10 +2000,29 @@ async fn conditional_snoozes_follow_transitions_even_when_the_reader_is_offline(
     };
 
     schedule("attention").await;
+    let original = current().await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
     change(json!({ "status": "running", "finishedAt": null })).await;
     change(json!({ "status": "succeeded", "finishedAt": now() })).await;
     assert_eq!(current().await["snoozeTrigger"], "attention");
     assert_eq!(current().await["unread"], false);
+
+    let stale = json!({
+        "kind": "snooze",
+        "finishedAt": original["readAt"],
+        "until": original["snoozedUntil"],
+    });
+    let (status, response) = app.snooze(&app.owner, chat_id, stale).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert!(response["snoozedUntil"].is_null());
+    let mut stale = action("attention");
+    stale["finishedAt"] = original["readAt"].clone();
+    assert_eq!(
+        app.snooze(&app.owner, chat_id, stale).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(current().await["snoozedUntil"], original["snoozedUntil"]);
+
     change(json!({ "status": "failed", "finishedAt": now() })).await;
     change(json!({ "status": "running", "finishedAt": null })).await;
     let returned = current().await;

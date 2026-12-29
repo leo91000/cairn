@@ -145,13 +145,18 @@ impl Db<'_> {
         account: &str,
         chat_id: &str,
         activity_at: i64,
+        include_conditional: bool,
     ) -> Result<Option<i64>> {
         Ok(self
             .0
             .prepare_cached(
-                "SELECT snoozed_until FROM account_snoozes WHERE account_id=? AND chat_id=? AND (finished_at>=? OR wake_on IS NOT NULL)",
+                "SELECT snoozed_until FROM account_snoozes WHERE account_id=?1 AND chat_id=?2
+                 AND ((wake_on IS NULL AND finished_at>=?3) OR (?4 AND wake_on IS NOT NULL))",
             )?
-            .query_row(params![account, chat_id, activity_at], |row| row.get(0))
+            .query_row(
+                params![account, chat_id, activity_at, include_conditional],
+                |row| row.get(0),
+            )
             .optional()?)
     }
 
@@ -160,8 +165,8 @@ impl Db<'_> {
         account: &str,
         chat_id: &str,
         snooze: Option<StoredSnooze>,
-    ) -> Result<()> {
-        match snooze {
+    ) -> Result<bool> {
+        let changed = match snooze {
             Some(snooze) => {
                 self.0
                     .prepare_cached(
@@ -169,14 +174,14 @@ impl Db<'_> {
                          SET finished_at=excluded.finished_at,snoozed_until=excluded.snoozed_until,wake_on=excluded.wake_on
                          WHERE excluded.finished_at >= account_snoozes.finished_at",
                     )?
-                    .execute(params![account, chat_id, snooze.finished_at, snooze.until, snooze.trigger.map(trigger_name)])?;
+                    .execute(params![account, chat_id, snooze.finished_at, snooze.until, snooze.trigger.map(trigger_name)])?
             }
             None => {
                 self.0
                     .prepare_cached("DELETE FROM account_snoozes WHERE account_id=? AND chat_id=?")?
-                    .execute(params![account, chat_id])?;
+                    .execute(params![account, chat_id])?
             }
-        }
-        Ok(())
+        };
+        Ok(changed != 0)
     }
 }

@@ -249,3 +249,56 @@ async fn pages_diversify_delegation_families_and_resume_inside_a_message() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn proposals_keep_distinct_requests_and_retire_replays_across_turns() {
+    fixture(|db| {
+        let propose = |text: &str, request: Option<&str>| {
+            let payload = json!({
+                "item": { "id": "p", "type": "proposed_plan", "text": text, "request_id": request }
+            });
+            db.event(ID, &EventKind::ItemCompleted, "", Some(&payload))
+        };
+        propose("Plan A", Some("first"))?;
+        propose("Plan B", Some("second"))?;
+        propose("Plan C", None)?;
+        let mut request = input("plan");
+        request.source = Some(SearchSource::Plan);
+        let first = search(db, request.clone(), None)?.hits;
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[0].after, " C");
+        assert_eq!(first[1].after, " A");
+
+        db.event(ID, &EventKind::TurnCompleted, "", None)?;
+        propose("Plan D", Some("first"))?;
+        let current = search(db, request.clone(), None)?.hits;
+        assert_eq!(current.len(), 2);
+        assert_eq!(current[0].after, " D");
+        assert_eq!(current[1], first[0]);
+
+        request.open = Some(first[1].anchor.clone());
+        assert!(search(db, request.clone(), None)?.stale);
+        request.open = Some(first[0].anchor.clone());
+        assert!(!search(db, request, None)?.stale);
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_page_offset_cannot_skip_matches_in_a_rewritten_document() {
+    fixture(|db| {
+        reply(db, ID, "stream", &"term ".repeat(40))?;
+        let mut request = input("term");
+        let page = search(db, request.clone(), None)?;
+        assert_eq!(page.hits.len(), PAGE);
+        request.cursor = page.next_cursor;
+        assert!(request.cursor.is_some());
+        reply(db, ID, "stream", &"term ".repeat(5))?;
+        let stale = search(db, request, None)?;
+        assert!(stale.stale && stale.hits.is_empty());
+        assert_eq!(search(db, input("term"), None)?.hits.len(), 5);
+        Ok(())
+    })
+    .await;
+}
