@@ -679,6 +679,77 @@ test('re-editing keeps the safe image name already used in a comment', async ({ 
   await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toHaveValue('annotated-1.png — First\n\nannotated-2.png — Second')
 })
 
+test('comparison replaces both imported JPEGs atomically and sends only fresh PNGs', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  await workspace.api(`/api/chats/${chat.id}/pause`, 'POST', { paused: true })
+  await signIn(page, `/chats/${chat.id}`)
+  const uploads: string[] = []
+  await page.route(/\/attachments\/[^/?]+\?name=/, (route) => {
+    uploads.push(route.request().url())
+    return route.continue()
+  })
+
+  const jpeg = Buffer.from(await syntheticImage(page, 'image/jpeg'), 'base64')
+  const metadata = Buffer.from('Exif\0\0private-location-fixture')
+  const buffer = Buffer.concat([
+    jpeg.subarray(0, 2),
+    Buffer.from([0xFF, 0xE1, 0, metadata.length + 2]),
+    metadata,
+    jpeg.subarray(2),
+  ])
+  const inputNames = ['private-a.jpg', 'private-b.jpg']
+  await page.getByLabel('Attach files', { exact: true }).setInputFiles(inputNames.map(name => ({
+    name,
+    mimeType: 'image/jpeg',
+    buffer,
+  })))
+  await page.getByRole('button', { name: 'Compare images' }).click()
+  const modal = page.getByRole('dialog', { name: 'Compare draft images' })
+  await modal.getByLabel('Before comment').fill('Current')
+  await modal.getByLabel('After comment').fill('Target')
+
+  // Fail the second export once. No part of the first should reach the draft.
+  await page.evaluate(() => {
+    const original = HTMLCanvasElement.prototype.toBlob
+    let calls = 0
+    HTMLCanvasElement.prototype.toBlob = function (callback, type, quality) {
+      if (++calls === 2) {
+        HTMLCanvasElement.prototype.toBlob = original
+        callback(null)
+      }
+      else {
+        original.call(this, callback, type, quality)
+      }
+    }
+  })
+  const add = modal.getByRole('button', { name: 'Add comparison to draft' })
+  await add.click()
+  await expect(modal.getByRole('alert')).toContainText('Could not prepare')
+  await modal.getByRole('button', { name: 'Close dialog' }).click()
+  const message = page.getByRole('textbox', { name: 'Message', exact: true })
+  await expect(message).toHaveValue('')
+  for (const name of inputNames)
+    await expect(page.getByRole('button', { name: `Preview ${name}` })).toBeVisible()
+
+  await page.getByRole('button', { name: 'Compare images' }).click()
+  await modal.getByLabel('Before comment').fill('Current')
+  await modal.getByLabel('After comment').fill('Target')
+  await add.click()
+  await expect(message).toHaveValue('Before (image 1, comparison-1.png) — Current\nAfter (image 2, comparison-2.png) — Target')
+  expect(uploads).toHaveLength(0)
+  await page.getByRole('button', { name: 'Queue', exact: true }).click()
+  await expect.poll(() => workspace.service.store.chatMessages(chat.id)).toHaveLength(1)
+  expect(uploads.map(url => new URL(url).searchParams.get('name')).sort()).toEqual(['comparison-1.png', 'comparison-2.png'])
+  for (const url of uploads) {
+    const response = await page.request.get(`${url.split('?')[0]}/stream`)
+    expect(response.ok()).toBe(true)
+    const bytes = await response.body()
+    expect(bytes.subarray(1, 4).toString()).toBe('PNG')
+    expect(bytes.includes(metadata)).toBe(false)
+  }
+})
+
 test('redacted images upload only flattened pixels and retry with the same attachment', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   const chat = await workspace.api('/api/chats', 'POST', {})

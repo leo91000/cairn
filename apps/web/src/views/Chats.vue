@@ -13,6 +13,7 @@ import type { LiveWait } from '../chat-wait'
 import type { ConversationAction } from '../components/ConversationPanel.vue'
 import type { CachedHistory } from '../history-cache'
 import type { ResumeReasoningIntent } from '../speeds'
+import type { ImageExport } from '../use-chat-attachments'
 import type { VisualSource } from '../visual-context'
 import {
   computed,
@@ -212,6 +213,7 @@ import {
 import { iconButton } from '../ui'
 import { useChatAttachments } from '../use-chat-attachments'
 import { useLiveRun } from '../use-live-run'
+import { flatten, imageOrdinal } from '../visual-context'
 import { workspaceActionsKey, workspaceFilKey } from '../workspace-actions'
 import {
   activeWorkingDraftId,
@@ -659,7 +661,7 @@ const {
   attachmentsBlocked,
   editableImages,
   imageSource,
-  saveImage,
+  saveImages,
   removeAttachment,
   clearAttachments,
   addFiles,
@@ -1062,16 +1064,20 @@ const canCapture = computed(() => canEditImage.value && state.installationRole =
 // Only reuse names issued by this composer. Imported filenames may contain
 // private information and must not survive the first flattened export.
 const flattened = new WeakSet<File>()
+
+function nextImageName(prefix: string, names: Set<string>) {
+  let number = 1
+  while (names.has(`${prefix}-${number}.png`))
+    number++
+  const name = `${prefix}-${number}.png`
+  names.add(name)
+  return name
+}
+
 const visualName = computed(() => {
   if (visual.value && flattened.has(visual.value.file))
     return visual.value.file.name
-
-  const prefix = visual.value?.id ? 'annotated' : 'live'
-  let number = 1
-  const names = new Set(attachments.value.map(item => item.name))
-  while (names.has(`${prefix}-${number}.png`))
-    number++
-  return `${prefix}-${number}.png`
+  return nextImageName(visual.value?.id ? 'annotated' : 'live', new Set(attachments.value.map(item => item.name)))
 })
 
 watch([dictationTarget, vocabularyKey, editing, canEditImage], () => {
@@ -1091,25 +1097,60 @@ function capture(source: VisualSource) {
     visual.value = source
 }
 
-function appendComment(comment: string) {
+function commitImages(images: ImageExport[], comment: string) {
   const next = [draft.value, comment].filter(Boolean).join('\n\n')
   if (!canEditImage.value || next.length > 50000)
     return 'Check access and keep the draft under 50,000 characters.'
+  const problem = saveImages(images)
+  if (problem)
+    return problem
+  for (const { file } of images)
+    flattened.add(file)
   draft.value = next
+}
+
+async function attachComparison(chosen: { id: string, comment: string }[], signal: AbortSignal) {
+  const names = new Set(attachments.value.map(item => item.name))
+  const images: ImageExport[] = []
+  for (const { id } of chosen) {
+    const file = imageSource(id)
+    if (!file || signal.aborted || !comparing.value || !canEditImage.value)
+      return 'Draft unavailable.'
+    const source = { id, file }
+    if (flattened.has(file)) {
+      images.push({ source, file })
+      continue
+    }
+
+    // Decode one import at a time. Never attach the original bytes or name.
+    const bitmap = await createImageBitmap(file)
+    try {
+      signal.throwIfAborted()
+      if (bitmap.width * bitmap.height > 16777216 || Math.max(bitmap.width, bitmap.height) > 8192)
+        return 'Use images up to 16 megapixels and 8192 pixels per side.'
+      images.push({ source, file: await flatten(bitmap, [], nextImageName('comparison', names)) })
+    }
+    finally {
+      bitmap.close()
+    }
+  }
+
+  if (signal.aborted || !comparing.value)
+    return 'Comparison closed.'
+  const labels = chosen.map(({ id, comment }, index) => {
+    const ordinal = imageOrdinal(attachments.value, id)
+    return `${index ? 'After' : 'Before'} (image ${ordinal}, ${images[index].file.name}) — ${comment}`
+  })
+  return commitImages(images, labels.join('\n'))
 }
 
 function attachVisual(source: VisualSource, file: File, comment: string) {
   if (!canEditImage.value || visual.value !== source || (!source.id && !canCapture.value))
     return 'Draft unavailable.'
   const line = comment && `${file.name} — ${comment}`
-  if (line && draft.value.length + line.length + 2 > 50000)
-    return 'Shorten the comment to keep this draft under 50,000 characters.'
-  const problem = saveImage(source, file)
+  const problem = commitImages([{ source, file }], line)
   if (problem)
     return problem
-  flattened.add(file)
-  if (line)
-    appendComment(line)
   visual.value = undefined
   beginWriting()
 }
@@ -2418,7 +2459,7 @@ function key(event: KeyboardEvent) {
     :images="editableImages"
     :attachments="attachments"
     :previews="previews"
-    :append="appendComment"
+    :attach="attachComparison"
     @close="comparing = false"
   />
   <ConversationSharing

@@ -1,6 +1,11 @@
 <script setup lang="ts">
 import type { ChatAttachment } from '../../../../packages/contracts/chats'
-import { computed, onMounted, ref } from 'vue'
+import {
+  computed,
+  onBeforeUnmount,
+  onMounted,
+  ref,
+} from 'vue'
 import { analytics } from '../analytics'
 import { imageOrdinal } from '../visual-context'
 import Modal from './Modal.vue'
@@ -10,7 +15,7 @@ const props = defineProps<{
   images: ChatAttachment[]
   attachments: ChatAttachment[]
   previews: Record<string, string>
-  append: (comment: string) => string | undefined
+  attach: (chosen: { id: string, comment: string }[], signal: AbortSignal) => Promise<string | undefined>
 }>()
 const emit = defineEmits<{ close: [] }>()
 const chosen = ref([props.images[0].id, props.images[1].id])
@@ -31,13 +36,32 @@ function ordinal(id: string) {
   return imageOrdinal(props.attachments, id)
 }
 
-function add() {
-  const labels = chosen.value.map((id, index) => {
-    return `${index ? 'After' : 'Before'} (image ${ordinal(id)}) — ${comments.value[index].trim()}`
-  })
-  error.value = props.append(labels.join('\n')) ?? ''
-  if (!error.value)
-    emit('close')
+const busy = ref(false)
+const lifetime = new AbortController()
+
+function close() {
+  lifetime.abort()
+  emit('close')
+}
+
+onBeforeUnmount(() => lifetime.abort())
+
+async function add() {
+  if (busy.value || lifetime.signal.aborted)
+    return
+  busy.value = true
+  const selection = chosen.value.map((id, index) => ({ id, comment: comments.value[index].trim() }))
+  try {
+    error.value = await props.attach(selection, lifetime.signal) ?? ''
+    if (!error.value && !lifetime.signal.aborted)
+      close()
+  }
+  catch {
+    error.value = 'Could not prepare comparison images. Try smaller JPEG, PNG or WebP files.'
+  }
+  finally {
+    busy.value = false
+  }
 }
 
 onMounted(() => analytics.track('visual_comparison_opened'))
@@ -48,11 +72,11 @@ onMounted(() => analytics.track('visual_comparison_opened'))
     title="Compare draft images"
     wide
     mobile-fullscreen
-    @close="emit('close')"
+    @close="close"
   >
     <div class="grid gap-4 p-5 text-sm">
       <p class="text-xs text-muted">
-        These images are fixed snapshots. Check that the theme, revision and framing match before comparing them.
+        Adding the comparison replaces the selected imports with flattened PNGs in your draft. Check that the theme, revision and framing match before comparing them.
       </p>
       <p v-if="different" role="status" class="text-warning">
         The image dimensions differ.
@@ -61,7 +85,12 @@ onMounted(() => analytics.track('visual_comparison_opened'))
         <section v-for="(label, index) in ['Before', 'After']" :key="label" class="grid min-w-0 content-start gap-2">
           <label class="grid min-w-0 gap-1">
             {{ label }}
-            <select v-model="chosen[index]" class="w-full rounded-lg border border-line p-2" @change="comments[index] = ''">
+            <select
+              v-model="chosen[index]"
+              class="w-full rounded-lg border border-line p-2"
+              :disabled="busy"
+              @change="comments[index] = ''"
+            >
               <option v-for="image in images" :key="image.id" :value="image.id">
                 {{ ordinal(image.id) }} · {{ image.name }}
               </option>
@@ -79,6 +108,7 @@ onMounted(() => analytics.track('visual_comparison_opened'))
           </p>
           <textarea
             v-model="comments[index]"
+            :disabled="busy"
             :aria-label="`${label} comment`"
             rows="2"
             maxlength="2000"
@@ -90,7 +120,7 @@ onMounted(() => analytics.track('visual_comparison_opened'))
       <p v-if="error" role="alert" class="text-danger">
         {{ error }}
       </p>
-      <UiButton variant="primary" :disabled="chosen[0] === chosen[1] || !comments.some(text => text.trim())" @click="add">
+      <UiButton variant="primary" :disabled="busy || chosen[0] === chosen[1] || !comments.some(text => text.trim())" @click="add">
         Add comparison to draft
       </UiButton>
     </div>

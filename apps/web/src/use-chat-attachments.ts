@@ -18,6 +18,11 @@ import {
   validateSelection,
 } from './attachments'
 
+export interface ImageExport {
+  source: VisualSource
+  file: File
+}
+
 interface Composer {
   busy: Ref<boolean>
   error: Ref<string>
@@ -50,7 +55,7 @@ export function useChatAttachments({
   // Rejected files must be removed before sending; nothing is sent while a file uploads.
   const attachmentsBlocked = computed(() => Object.values(attachmentStates.value).some(item => item.status === 'rejected' || item.status === 'uploading'))
 
-  function removeAttachment(id: string) {
+  function releaseFile(id: string) {
     if (previews.value[id])
       URL.revokeObjectURL(previews.value[id])
     delete previews.value[id]
@@ -58,6 +63,10 @@ export function useChatAttachments({
     files.delete(id)
     attempted.delete(id)
     uploaded.delete(id)
+  }
+
+  function removeAttachment(id: string) {
+    releaseFile(id)
     attachments.value = attachments.value.filter(attachment => attachment.id !== id)
   }
 
@@ -101,37 +110,74 @@ export function useChatAttachments({
     }
   }
 
-  function saveImage(source: VisualSource, file: File) {
+  // Prepare the entire selection before replacing anything. Both comparison
+  // images must still be editable and fit together in the current draft.
+  function saveImages(images: ImageExport[]) {
     if (busy.value || !canAdd())
       return 'Draft unavailable.'
-    const position = attachments.value.findIndex(item => item.id === source.id)
-    if (source.id && (position < 0 || files.get(source.id) !== source.file || attempted.has(source.id)))
-      return 'The original image is no longer editable.'
 
-    const remaining = attachments.value.filter(item => item.id !== source.id)
+    const replaced = new Set<string>()
+    for (const { source } of images) {
+      if (!source.id)
+        continue
+      if (replaced.has(source.id) || files.get(source.id) !== source.file || !editableImages.value.some(item => item.id === source.id))
+        return 'The original image is no longer editable.'
+      replaced.add(source.id)
+    }
+
+    const remaining = attachments.value.filter(item => !replaced.has(item.id))
     const selection = validateSelection(remaining.map(item => ({
       size: item.size,
       rejected: attachmentStates.value[item.id]?.status === 'rejected',
-    })), [file])
-    if (selection.error || selection.rejected[0])
-      return selection.error || selection.rejected[0]!
+    })), images.map(image => image.file))
+    const problem = selection.error || selection.rejected.find(reason => reason)
+    if (problem)
+      return problem
 
-    const id = crypto.randomUUID()
-    const preview = URL.createObjectURL(file)
-    if (source.id)
-      removeAttachment(source.id)
-    files.set(id, file)
-    previews.value[id] = preview
-    attachments.value.splice(source.id ? position : attachments.value.length, 0, {
+    const staged: (ImageExport & { id: string, preview: string })[] = []
+    try {
+      for (const { source, file } of images) {
+        if (source.file !== file) {
+          staged.push({
+            source,
+            file,
+            id: crypto.randomUUID(),
+            preview: URL.createObjectURL(file),
+          })
+        }
+      }
+    }
+    catch {
+      for (const { preview } of staged)
+        URL.revokeObjectURL(preview)
+      return 'Could not prepare image previews.'
+    }
+
+    const next = [...attachments.value]
+    for (const {
+      source,
+      file,
       id,
-      name: file.name,
-      size: file.size,
-      kind: 'image',
-      mediaType: file.type,
-      chatId: '',
-      digest: '',
-      createdAt: 0,
-    })
+      preview,
+    } of staged) {
+      const position = source.id ? next.findIndex(item => item.id === source.id) : next.length
+      if (source.id)
+        releaseFile(source.id)
+      files.set(id, file)
+      previews.value[id] = preview
+      next.splice(position, source.id ? 1 : 0, {
+        id,
+        name: file.name,
+        size: file.size,
+        kind: 'image',
+        mediaType: file.type,
+        chatId: '',
+        digest: '',
+        createdAt: 0,
+      })
+    }
+
+    attachments.value = next
   }
 
   // An attachment already sent in this chat goes back into the draft as the same record; it has
@@ -224,7 +270,7 @@ export function useChatAttachments({
     attachmentsBlocked,
     editableImages,
     imageSource,
-    saveImage,
+    saveImages,
     removeAttachment,
     clearAttachments,
     addFiles,
