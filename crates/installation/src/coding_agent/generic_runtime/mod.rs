@@ -254,13 +254,19 @@ pub(super) async fn launch(config: &Config, home: &Path, plan: &Value) -> Result
     }
     for server in plan["acpMcp"].as_array().into_iter().flatten() {
         for variable in server["env"].as_array().into_iter().flatten() {
-            if server["name"] == "cairn_browser"
-                && variable["name"] == "CAIRN_BROWSER_NO_SANDBOX"
-                && variable["value"] == "1"
-            {
-                continue;
+            // Match MCP's short-value rule for ordinary flags such as DEBUG=1.
+            // Always protect explicitly named credentials, even when short.
+            let value = text(variable, "value");
+            let name = text(variable, "name").to_ascii_uppercase();
+            let credential = name.split('_').any(|part| {
+                matches!(
+                    part,
+                    "KEY" | "TOKEN" | "PASSWORD" | "PASS" | "SECRET" | "AUTH" | "CREDENTIAL"
+                )
+            });
+            if value.len() > 3 || credential {
+                secrets.push(value.to_owned());
             }
-            secrets.push(text(variable, "value").to_owned());
         }
         for header in server["headers"].as_array().into_iter().flatten() {
             let value = text(header, "value");
@@ -479,7 +485,7 @@ impl ModelGuard {
     pub(super) fn observe(&mut self, update: &Value) -> Result<()> {
         match text(update, "sessionUpdate") {
             "usage_update" => {
-                self.final_usage = update["used"].as_u64().is_some_and(|used| used > 0)
+                self.final_usage = update["used"].as_u64().is_some_and(|used| used > 0);
             }
             "agent_message_chunk" | "agent_thought_chunk" | "tool_call" | "tool_call_update" => {
                 self.begin_stream();

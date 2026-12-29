@@ -106,11 +106,11 @@ The public MCP and `cairn_installation` expose
 `list_models` under the same read authorization. Pass `provider: "acp"` where
 applicable. Use the complete opaque model ID from that instance in agent
 settings and set `reasoning` to `""`. The UUID prefix identifies the account
-and the suffix selects a native
-model. A message may select another model on that same account. Management
-grants do not authorize preparing programs, providing keys or reading the
-manifest. A delegated task can use an allowed ACP agent within its existing
-access. The VM's account lease, frozen revision and current policy must agree.
+and the suffix selects a native model. A message may select another model
+on that same account. Management grants do not authorize preparing programs,
+providing keys or reading the manifest. A delegated task can use an allowed
+ACP agent within its existing access. The VM's account lease, frozen revision
+and current policy must agree.
 
 The transport reuses the turn receipts and stop protocol in
 [ADR 0090](adr/0090-antigravity-coding-agent.md). An ACP provider never falls back to

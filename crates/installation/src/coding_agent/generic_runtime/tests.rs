@@ -344,6 +344,10 @@ for line in sys.stdin:
         if prompt.endswith("replace"):
             update("saved", sessionUpdate="agent_message_chunk", content={"type":"text","text":"corrected"}, _meta={"retry":True, "reset":True})
             result = {"stopReason":"end_turn"}
+        elif prompt.endswith("flags"):
+            text(" 10 files xy")
+            text("z private-command-value synthetic")
+            result = {"stopReason":"end_turn"}
         elif prompt.endswith("switch"):
             update("saved", sessionUpdate="current_model_update", currentModelId="small")
             result = {"stopReason":"end_turn"}
@@ -522,6 +526,37 @@ for line in sys.stdin:
         let error = fixture.execute(false).await.0.unwrap_err();
         assert!(!error.message.contains("private"));
         assert!(fixture.calls().ends_with("session/load\n"));
+    }
+
+    #[tokio::test]
+    async fn command_flags_preserve_numbers_and_credentials_stay_private_on_replay() {
+        let mut fixture = Fixture::new().await;
+        fixture.plan["execution"]["text"] = "flags".into();
+        fixture.plan["acpMcp"].as_array_mut().unwrap().push(json!({
+            "name": "fixture",
+            "command": "fixture",
+            "args": [],
+            "env": [
+                { "name": "DEBUG", "value": "1" },
+                { "name": "CI", "value": "0" },
+                { "name": "API_TOKEN", "value": "xyz" },
+                { "name": "CUSTOM", "value": "private-command-value" },
+            ],
+        }));
+        let expected = "partial 10 files [redacted] [redacted] [redacted]";
+        for recovery in [false, true] {
+            fixture.plan["execution"]["recovery"] = recovery.into();
+            let (result, events) = fixture.execute(false).await;
+            result.unwrap();
+            assert!(events.iter().any(|e| e["item"]["text"] == expected));
+            for event in events {
+                let output = event.to_string();
+                assert!(!output.contains("files xy"));
+                assert!(!output.contains("synthetic"));
+            }
+        }
+        let answer = std::fs::read_to_string(fixture.root.path().join("result")).unwrap();
+        assert_eq!(answer, expected);
     }
 
     #[tokio::test]
