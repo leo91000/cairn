@@ -47,13 +47,13 @@ abstract class ConversationSearchCases {
     @Volatile private var revision = "1"
     @Volatile private var groupIds = listOf(first.id)
     @Volatile private var groupTwoIds = emptyList<String>()
-    @Volatile private var membershipGate: CountDownLatch? = null
+    @Volatile private var groupWriteGate: CountDownLatch? = null
     @Volatile private var replyChanged = false
     @Volatile private var groupDeleted = false
     @Volatile private var groupCount = 1
     @Volatile private var installation = "fixture"
     private lateinit var restoration: StateRestorationTester
-    private val failNextListing = AtomicBoolean(false)
+    private val failNextOrganization = AtomicBoolean(false)
     private val calls = CopyOnWriteArrayList<Pair<String, String>>()
     private val opened = mutableListOf<String>()
     private val joined = mutableListOf<String>()
@@ -99,16 +99,15 @@ abstract class ConversationSearchCases {
                             return MockResponse()
                                 .setResponseCode(409)
                                 .setBody("""{"error":"Changed"}""")
-                        if (path.endsWith("/chats/organize") && failNextListing.getAndSet(false))
-                            return MockResponse().setResponseCode(503)
-                        if (path.endsWith("/chats/organize") && payload.contains("\"chatIds\""))
-                            membershipGate?.let { check(it.await(30, TimeUnit.SECONDS)) }
-                        if (
-                            path.endsWith("/chats/organize") &&
-                                payload.contains("\"kind\":\"delete\"")
-                        ) {
-                            if (payload.contains("\"groupId\":\"launch\"")) groupDeleted = true
-                            else if (payload.contains("\"groupId\":\"g2\"")) groupCount = 1
+                        if (path.endsWith("/chats/organize")) {
+                            if (!payload.contains("\"kind\":\"list\""))
+                                groupWriteGate?.let { check(it.await(30, TimeUnit.SECONDS)) }
+                            if (failNextOrganization.getAndSet(false))
+                                return MockResponse().setResponseCode(503)
+                            if (payload.contains("\"kind\":\"delete\"")) {
+                                if (payload.contains("\"groupId\":\"launch\"")) groupDeleted = true
+                                else if (payload.contains("\"groupId\":\"g2\"")) groupCount = 1
+                            }
                         }
                         val body =
                             when {
@@ -289,6 +288,41 @@ abstract class ConversationSearchCases {
         }
 
     @Test
+    fun savingAGroupLocksTheEditorAndAFailureKeepsTheDraftForRetry() = journey {
+        compose.onNodeWithText("Mes groupes").performScrollTo().performClick()
+        waitFor(hasText("Renommer"))
+        compose.onNodeWithText("Renommer").performScrollTo().performClick()
+        val name = compose.onNodeWithTag("group-name")
+        val save = compose.onNodeWithTag("group-edit-confirm")
+        val cancel = compose.onNode(hasText("Annuler") and hasAnyAncestor(isDialog()))
+        name.performTextReplacement("Launch draft")
+        val rename = CountDownLatch(1)
+        groupWriteGate = rename
+        try {
+            save.performClick()
+            compose.waitUntil(10_000) { calls.any { it.second.contains("\"kind\":\"rename\"") } }
+            name.assertIsNotEnabled()
+            cancel.assertIsNotEnabled()
+            save.assertIsNotEnabled()
+            failNextOrganization.set(true)
+        } finally {
+            rename.countDown()
+        }
+
+        waitFor(hasText("Modification impossible. Réessayez."))
+        name.assertIsEnabled().assertTextContains("Launch draft")
+        cancel.assertIsEnabled()
+        name.performTextReplacement("Launch final")
+        save.assertIsEnabled().performClick()
+        compose.waitUntil(10_000) {
+            compose.onAllNodesWithTag("group-name").fetchSemanticsNodes().isEmpty()
+        }
+        assertTrue(
+            calls.last { it.first.endsWith("/chats/organize") }.second.contains("Launch final")
+        )
+    }
+
+    @Test
     fun groupFilterCanStillBeClearedWhenTheListShrinks() =
         journey(initialGroups = 7) {
             compose.onNodeWithText("Mes groupes").performScrollTo().performClick()
@@ -347,9 +381,9 @@ abstract class ConversationSearchCases {
             1,
             calls.count { it.first.endsWith("/chats/search") && it.second.contains("open") },
         )
-        failNextListing.set(true)
+        failNextOrganization.set(true)
         compose.mainClock.advanceTimeBy(30_100)
-        compose.waitUntil(30_000) { !failNextListing.get() }
+        compose.waitUntil(30_000) { !failNextOrganization.get() }
         compose.onNodeWithTag("passage-reader").assertTextContains("Étape 0", substring = true)
         groupIds = listOf(second.id)
         compose.mainClock.advanceTimeBy(60_100)
@@ -434,7 +468,7 @@ abstract class ConversationSearchCases {
     fun lateMembershipEditsKeepANewerSearchReaderAndQueueSelection() =
         journey(initialGroups = 2) {
             val add = CountDownLatch(1)
-            membershipGate = add
+            groupWriteGate = add
             try {
                 compose.onNodeWithText("Sélectionner la première").performScrollTo().performClick()
                 waitFor(hasText("Ajouter au groupe"))
@@ -461,7 +495,7 @@ abstract class ConversationSearchCases {
             compose.onNodeWithText("Launch").performScrollTo().assertIsDisplayed()
 
             val remove = CountDownLatch(1)
-            membershipGate = remove
+            groupWriteGate = remove
             try {
                 compose.onNodeWithText("Sélectionner la première").performScrollTo().performClick()
                 compose.onNodeWithText("Retirer du groupe").performScrollTo().performClick()

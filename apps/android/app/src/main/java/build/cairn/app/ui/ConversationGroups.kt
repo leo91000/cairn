@@ -31,8 +31,20 @@ internal class ConversationGroups(private val api: CairnApi, private val scope: 
     var list by mutableStateOf<List<ConversationGroup>>(emptyList())
         private set
 
-    var pending by mutableStateOf(false)
-        private set
+    private var inFlight by mutableStateOf<OrganizationAction?>(null)
+
+    val pending: Boolean
+        get() = inFlight != null
+
+    // Refreshes and queue membership changes do not own the editor's draft.
+    val savingEditor: Boolean
+        get() =
+            when (inFlight) {
+                is OrganizationAction.B,
+                is OrganizationAction.C,
+                is OrganizationAction.D -> true
+                else -> false
+            }
 
     var loaded by mutableStateOf(false)
         private set
@@ -50,7 +62,7 @@ internal class ConversationGroups(private val api: CairnApi, private val scope: 
         done: () -> Unit = {},
     ) {
         if (pending) return
-        pending = true
+        inFlight = operation
         if (!automatic) editError = false
         scope.launch {
             try {
@@ -73,7 +85,7 @@ internal class ConversationGroups(private val api: CairnApi, private val scope: 
                 if (e is CancellationException) throw e
                 if (operation is OrganizationAction.A) listError = true else editError = true
             } finally {
-                pending = false
+                inFlight = null
             }
         }
     }
@@ -109,7 +121,7 @@ internal fun GroupManager(
     var name by remember { mutableStateOf("") }
     var query by remember { mutableStateOf("") }
     Dialog(
-        onDismissRequest = close,
+        onDismissRequest = { if (!groups.savingEditor) close() },
         properties = DialogProperties(usePlatformDefaultWidth = false),
     ) {
         Surface(Modifier.fillMaxSize()) {
@@ -180,10 +192,15 @@ internal fun GroupManager(
         }
     }
     if (editing || deleting) {
-        fun cancel() {
+        fun finish() {
             editing = false
             deleting = false
         }
+
+        fun cancel() {
+            if (!groups.savingEditor) finish()
+        }
+
         val group = selected
         AlertDialog(
             onDismissRequest = ::cancel,
@@ -199,8 +216,9 @@ internal fun GroupManager(
                     else
                         OutlinedTextField(
                             name,
-                            { name = it.take(80) },
+                            { if (!groups.savingEditor) name = it.take(80) },
                             Modifier.testTag("group-name"),
+                            enabled = !groups.savingEditor,
                             label = { Text("Objectif") },
                             singleLine = true,
                         )
@@ -225,7 +243,7 @@ internal fun GroupManager(
                                 else -> OrganizationAction.B(name = name.trim())
                             }
                         groups.submit(change) {
-                            cancel()
+                            finish()
                             query = ""
                             if (change is OrganizationAction.D) {
                                 deleted(change.groupId)
@@ -237,7 +255,9 @@ internal fun GroupManager(
                     Text(if (deleting) "Supprimer" else "Enregistrer")
                 }
             },
-            dismissButton = { TextButton(onClick = ::cancel) { Text("Annuler") } },
+            dismissButton = {
+                TextButton(onClick = ::cancel, enabled = !groups.savingEditor) { Text("Annuler") }
+            },
         )
     }
 }

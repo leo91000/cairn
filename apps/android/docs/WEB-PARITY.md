@@ -957,12 +957,14 @@ With an empty query, use the same screen to organize conversations across
 projects. Both clients support creating, renaming and deleting personal groups,
 changing multiple memberships, filtering the queue by attention, unread or
 snoozed state, and ordering it by priority, date or title. Membership edits keep
-the current filters. On Android, a pending edit also leaves a newer selection
-or an open passage intact. Android uses native selection controls and the date
-and time pickers. After marking a single conversation read, snoozing it or
-lifting its snooze, the next row is selected. A snooze can end at new activity, when human
-attention is needed, or when an existing quota wait ends. A deadline still
-applies in every case. Deleting a group keeps its conversations.
+the current filters. On Android, a pending membership edit also leaves a newer
+selection or an open passage intact. Both clients lock the group editor while
+saving and keep the draft available for retry on failure. Android uses native
+selection controls and the date and time pickers. After marking a single
+conversation read, snoozing it or lifting its snooze, the next row is selected.
+A snooze can end at new activity, when human attention is needed, or when an
+existing quota wait ends. A deadline still applies in every case. Deleting a
+group keeps its conversations.
 
 ## Schedules and Fil (ADR-0094)
 
