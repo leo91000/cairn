@@ -815,7 +815,21 @@ mod tests {
                 .open(root.path(), None, json!([]), |_| {})
                 .await
                 .unwrap();
-            assert!(!text(&opened, "sessionId").is_empty());
+            let session_id = text(&opened, "sessionId");
+            assert!(!session_id.is_empty());
+            if r.profile == "vibe" {
+                // No Vibe config or loopback model aliases in this home.
+                super::super::generic_runtime::select_model(
+                    &mut client,
+                    &opened,
+                    session_id,
+                    &launch.model,
+                    &launch.models,
+                )
+                .await
+                .unwrap();
+                println!("Vibe confirmed its bundled model {}", launch.model);
+            }
             child.kill().await.unwrap();
             println!(
                 "{} verified archive, ACP v1, HTTP MCP, load capability and session creation",

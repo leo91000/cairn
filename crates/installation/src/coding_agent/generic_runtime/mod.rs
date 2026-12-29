@@ -59,10 +59,14 @@ fn validate_turn(plan: &Value) -> Result<()> {
     Ok(())
 }
 
-async fn environment(guest: &Path, home: &Path) -> Result<Environment> {
+async fn environment(
+    guest: &Path,
+    home: &Path,
+    inherited: impl Iterator<Item = (String, String)>,
+) -> Result<Environment> {
     // Use a positive list instead of guessing every possible vendor's auth
     // variables. The private HOME also separates Gemini CLI from agy.
-    let env: Environment = std::env::vars()
+    let inherited: Environment = inherited
         .filter(|(key, _)| {
             matches!(
                 key.as_str(),
@@ -89,7 +93,10 @@ async fn environment(guest: &Path, home: &Path) -> Result<Environment> {
             )
         })
         .collect();
-    let mut env = crate::toolkit::toolchain_environment(guest, env);
+    // The guest has already placed its selected build launcher first on PATH.
+    // Take the managed homes from the toolkit without prepending the shims again.
+    let mut env = crate::toolkit::toolchain_environment(guest, Environment::new());
+    env.extend(inherited);
     for (name, path) in [
         ("HOME", home.to_owned()),
         ("GH_CONFIG_DIR", guest.join(".config/gh")),
@@ -190,7 +197,7 @@ pub(super) async fn launch(config: &Config, home: &Path, plan: &Value) -> Result
     .await?;
     let mut launch = catalog::prepare_launch(plan, home, &credentials).await?;
     let cwd = Path::new(text(plan, "cwd"));
-    let mut env = environment(&config.home, home).await?;
+    let mut env = environment(&config.home, home, std::env::vars()).await?;
     env.extend(launch.env.drain());
     match launch.profile.as_str() {
         "gemini" => {
@@ -519,7 +526,7 @@ fn model_refusal(session: &Value, models: &[String]) -> Error {
     ))
 }
 
-async fn select_model<W: AsyncWrite + Unpin>(
+pub(super) async fn select_model<W: AsyncWrite + Unpin>(
     client: &mut Client<W>,
     session: &Value,
     id: &str,

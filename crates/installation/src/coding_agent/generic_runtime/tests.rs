@@ -730,3 +730,24 @@ fn gemini_does_not_confirm_a_failed_stream_with_an_empty_usage_report() {
     report["_meta"]["quota"]["model_usage"] = json!([{"model": "native"}]);
     guard.check(&report).unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn keeps_the_managed_cache_launcher_ahead_of_toolchain_shims() {
+    let guest = tempfile::tempdir().unwrap();
+    let home = guest.path().join(".acp");
+    let path = "/usr/local/lib/cairn-mbx/bin:/home/node/.cargo/bin:/usr/bin";
+    let inherited = Environment::from([
+        ("PATH".into(), path.into()),
+        ("CAIRN_BUILD_CACHE".into(), "fixture".into()),
+        ("CARGO_BUILD_JOBS".into(), "4".into()),
+        ("GEMINI_API_KEY".into(), "unrelated".into()),
+    ]);
+    let env = environment(guest.path(), &home, inherited.into_iter())
+        .await
+        .unwrap();
+    assert_eq!(env["PATH"], path);
+    assert_eq!(env["CAIRN_BUILD_CACHE"], "fixture");
+    assert_eq!(env["CARGO_BUILD_JOBS"], "4");
+    assert!(!env.contains_key("GEMINI_API_KEY"));
+}
