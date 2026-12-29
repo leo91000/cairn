@@ -235,6 +235,21 @@ local function observe(input: any, name: string, instance: string?, readChecks: 
     if pull then
         -- Rules may be unavailable even though reviews and comments are readable.
         local ok, report = pcall(readChecks)
+        if ok and report and report.state == "superseded" and input.headSha then
+            -- A push observed anywhere in the read invalidates this watch, even
+            -- if the branch moves back before the next request.
+            return {
+                state = "superseded",
+                repository = name,
+                kind = input.kind,
+                number = input.number,
+                status = string.lower(report.pullRequestState),
+                headSha = report.headSha,
+                currentHeadSha = report.currentHeadSha,
+                triggered = cairn.array({}),
+                display = report.display,
+            }
+        end
         if ok then
             checks = report
         end
