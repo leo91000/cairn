@@ -365,6 +365,8 @@ class Live(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.call("list", scope=other))["sessions"], [])
         for action in ("renew", "stop", "revoke", "input", "frame", "open", "share"):
             await self.call(action, 404, scope=other, human=True)
+        await self.call("frame", 404, scope=other, marks=[], reference="expired")
+        await self.call("input", 404, scope=other, event={"marks": []})
         self.assertEqual(len((await self.call("list"))["sessions"]), 1)
         await self.call("renew")
         self.session.renew_by = 0

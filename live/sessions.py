@@ -343,12 +343,6 @@ class Sessions:
 
     async def execute(self, body):
         action = body["action"]
-        if "marks" in body or "reference" in body:
-            raise web.HTTPBadRequest()
-        if action == "input":
-            event = body.get("event")
-            if not isinstance(event, dict) or "marks" in event or "reference" in event:
-                raise web.HTTPBadRequest()
         scope = body["scope"]
         chat = body["chatId"]
         if not re.fullmatch(r"[a-f0-9]{64}", scope):
@@ -381,6 +375,12 @@ class Sessions:
         session = self.sessions.get(body.get("id"))
         if not session or session.scope != scope or session.chat != chat or not session.active():
             raise web.HTTPNotFound()
+        if "marks" in body or "reference" in body:
+            raise web.HTTPBadRequest()
+        if action == "input":
+            event = body.get("event")
+            if not isinstance(event, dict) or "marks" in event or "reference" in event:
+                raise web.HTTPBadRequest()
         if action == "renew":
             session.renew_by = now() + 30
         elif action == "stop":
