@@ -167,7 +167,7 @@ internal fun ReferencePicker(
         Field(
             "Référence op://",
             value.reference,
-            { choose(ReferenceSelection(value.accountId, protectedComment(it))) },
+            { choose(ReferenceSelection(value.accountId, protectedComment(it, value.reference))) },
             enabled = enabled,
             keyboardOptions = InputKeyboards.Password,
         )
@@ -365,14 +365,16 @@ private fun ProfileEditor(
         Button(onClick = { editing = true }) { Text("Ajouter une référence") }
         return
     }
-    Field("Nom", name, { name = protectedComment(it) }, enabled = !busy)
+    Field("Nom", name, { name = protectedComment(it, name) }, enabled = !busy)
     ReferencePicker(api, agentId, catalog, initial, !busy, false) { checked = it }
     if (current != null) {
         Text(
             "Modifier ou retirer cette référence révoque les autorisations suivantes. Aucun élément du coffre ne sera supprimé."
         )
         if (current.dependencies.isEmpty()) Text("Aucune autorisation en cours.")
-        current.dependencies.forEach { Text(it) }
+        current.dependencies.forEach {
+            Text("Conversation ${it.chatId} · Demande ${it.requestId}")
+        }
         TextButton(
             onClick = { if (deleting) save("delete") else deleting = true },
             enabled = !busy,

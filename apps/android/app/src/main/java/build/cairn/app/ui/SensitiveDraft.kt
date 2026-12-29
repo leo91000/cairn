@@ -41,29 +41,42 @@ internal class SensitiveDraft : InputTransformation {
     override fun TextFieldBuffer.transformInput() {
         val candidate = asCharSequence().toString()
         if (candidate == originalText.toString()) return
-        mask()
+        // A word before a pasted sk- token can hide its boundary. Scan each inserted
+        // fragment first, before considering assignments completed by the edit.
+        val fragments = List(changes.changeCount) { changes.getRange(it) }
+        val fresh = replaceDetections(fragments)
+        mask(fresh)
     }
 
-    private fun TextFieldBuffer.mask(manual: String? = null) {
-        revoke()
+    private fun TextFieldBuffer.replaceDetections(
+        fragments: List<TextRange>,
+        fresh: Set<String> = emptySet(),
+    ): Set<String> {
         val candidate = asCharSequence().toString()
         val markers = hiddenMarker.findAll(candidate).map { it.value }.toSet()
-        val replacements =
-            sensitiveText
-                .findAll(candidate)
-                .map {
-                    // A surrounding assignment may cover this paste. Expand only its fresh marker.
-                    val original =
-                        if (manual == null) it.value
-                        else it.value.replace(manual, values.getValue(manual))
-                    it.range to capture(original, markers)
-                }
-                .toList()
-        replacements.asReversed().forEach { (range, marker) ->
+        val detections = fragments.flatMap { range ->
+            sensitiveText.findAll(candidate.substring(range.min, range.max)).map {
+                // Expand only this edit's detections. Earlier markers stay redacted.
+                val original =
+                    hiddenMarker.replace(it.value) { marker ->
+                        if (marker.value in fresh) values.getValue(marker.value) else marker.value
+                    }
+                (range.min + it.range.first until range.min + it.range.last + 1) to
+                    capture(original, markers)
+            }
+        }
+        detections.asReversed().forEach { (range, marker) ->
             replace(range.first, range.last + 1, marker)
         }
+        return detections.map { it.second }.toSet()
+    }
+
+    private fun TextFieldBuffer.mask(fresh: Set<String> = emptySet()) {
+        revoke()
+        val context = replaceDetections(listOf(TextRange(0, length)), fresh)
         reconcile(asCharSequence().toString())
-        if (replacements.isNotEmpty()) Analytics.secretDetected(replacements.size)
+        val count = (context + fresh).count { it in values }
+        if (count > 0) Analytics.secretDetected(count)
     }
 
     /** Undo and redo can bypass the IME input transformation. */
@@ -84,7 +97,7 @@ internal class SensitiveDraft : InputTransformation {
             val start = selection.min
             replace(start, selection.max, marker)
             selection = TextRange(start + marker.length)
-            mask(marker)
+            mask(setOf(marker))
         }
         Analytics.secretReviewed("hide")
     }

@@ -505,7 +505,7 @@ private fun ColumnScope.SideQuestionContent(
         if (!compact) SideQuestionContext(side)
         OutlinedTextField(
             value = side.text,
-            onValueChange = { side.editText(protectedComment(it).takeCodePoints(4000)) },
+            onValueChange = { side.editText(protectedComment(it, side.text).takeCodePoints(4000)) },
             enabled = !state.busy,
             maxLines = if (compact) 1 else 4,
             shape = RoundedCornerShape(20.dp),

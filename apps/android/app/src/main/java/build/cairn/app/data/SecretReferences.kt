@@ -18,6 +18,8 @@ internal data class SecretRequests(val agentId: String, val requests: List<Secre
 @Serializable
 internal data class ReferenceEntry(val id: String, val name: String, val reference: String? = null)
 
+@Serializable internal data class SecretDependency(val chatId: String, val requestId: String)
+
 @Serializable
 internal data class SecretProfile(
     val profileId: String,
@@ -25,7 +27,7 @@ internal data class SecretProfile(
     val name: String,
     val accountId: String,
     val reference: String,
-    val dependencies: List<String>,
+    val dependencies: List<SecretDependency>,
 )
 
 @Serializable

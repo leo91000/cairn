@@ -3,20 +3,23 @@
 ## Private browser requests and draft protection (2026-12-29)
 
 Both clients replace likely credentials with numbered markers before storing a
-conversation draft. Detection is heuristic. The composer can also mask an
+conversation draft. They scan both the pasted text and the result of the edit,
+so a neighboring word cannot hide a token boundary. Detection is heuristic.
+The composer can also mask an
 unrecognized paste manually. Android offers **Paste and hide text** under **+**,
 uses a Compose input transformation before undo or restoration can see the value,
 and protects the review dialog against screenshots. Removed or forgotten values
-cannot be recovered from another page. Messages retain markers by default. A confirmed false positive is sent in
-clear text once and becomes part of history. An edit or failed attempt requires
-fresh confirmation.
+cannot be recovered from another page. Messages retain markers by default. A
+confirmed false positive is sent in clear text once and becomes part of history.
+An edit or failed attempt requires fresh confirmation.
 
 Only an owner can decide a private 1Password request. Both clients show the site,
 target field and expiry outside the transcript, and support refusal or revocation.
 Android uses a secure dialog and excludes these requests from notification replies.
 The agent’s **Secrets & plugins** section manages reusable references within
-existing grants. Both clients can browse fields or enter a reference directly, verify it, inspect
-dependent approvals, duplicate a profile without its field and remove a reference.
+existing grants. Both clients can browse fields or enter a reference directly,
+verify it, inspect dependent approvals by conversation and request, duplicate
+a profile without its field and remove a reference.
 No vault value appears in the selector or in saved Android state.
 
 ## Bot feedback (2026-12-27)

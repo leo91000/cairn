@@ -49,7 +49,7 @@ abstract class SecretHandoffCases {
                                 "/api/secret-references" ->
                                     when (action) {
                                         "list" ->
-                                            """{"profiles":[{"profileId":"profile","revision":"v1","name":"Demo","accountId":"account","reference":"$reference","dependencies":["req"]}],"accounts":[{"id":"account","name":"Test account"}]}"""
+                                            """{"profiles":[{"profileId":"profile","revision":"v1","name":"Demo","accountId":"account","reference":"$reference","dependencies":[{"chatId":"chatA","requestId":"req"},{"chatId":"chatB","requestId":"req"}]}],"accounts":[{"id":"account","name":"Test account"}]}"""
                                         "validate" ->
                                             """{"valid":true,"verification":"fixture-version"}"""
                                         "browse" ->
@@ -178,7 +178,8 @@ abstract class SecretHandoffCases {
         assertFalse("profileId" in save)
         assertEquals(JsonPrimitive(reference), save["reference"])
         click("Modifier")
-        waitFor("req")
+        waitFor("Conversation chatA · Demande req")
+        waitFor("Conversation chatB · Demande req")
         click("Retirer la référence")
         click("Confirmer le retrait")
         val delete = action("delete")

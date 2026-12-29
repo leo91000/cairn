@@ -188,7 +188,12 @@ internal fun QuestionDialog(
                                         {
                                             answers =
                                                 answers +
-                                                    (field.id to protectedComment(it).take(10000))
+                                                    (field.id to
+                                                        protectedComment(
+                                                                it,
+                                                                answers[field.id].orEmpty(),
+                                                            )
+                                                            .take(10000))
                                         },
                                         Modifier.fillMaxWidth(),
                                         label = { Text("Réponse privée") },
@@ -203,7 +208,12 @@ internal fun QuestionDialog(
                                         {
                                             answers =
                                                 answers +
-                                                    (field.id to protectedComment(it).take(10000))
+                                                    (field.id to
+                                                        protectedComment(
+                                                                it,
+                                                                answers[field.id].orEmpty(),
+                                                            )
+                                                            .take(10000))
                                         },
                                         2,
                                     )

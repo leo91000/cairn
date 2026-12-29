@@ -15,6 +15,35 @@ import org.robolectric.annotation.Config
 @Config(sdk = [36])
 class SensitiveDraftTest {
     @Test
+    fun matchPasteAndContextSeparatelyWithoutAbsorbingAdjacentWords() {
+        val token = "sk-proj-0123456789abcdefghij"
+        assertEquals("left[secret retiré]right", protectedComment("left${token}right", "leftright"))
+        val task = "Task-abcdefghijklmnop"
+        val composer = ComposerState(ChatDraft(text = "leftright"))
+        composer.field.edit {
+            replace(4, 4, "$token $task $token")
+            with(composer.review) { transformInput() }
+        }
+        assertEquals("left⟦masqué 1⟧ $task ⟦masqué 2⟧right", composer.text)
+        assertFalse(composer.draft(null).text.contains(token))
+        composer.review.include("⟦masqué 2⟧", composer.text)
+        assertEquals(
+            "left⟦masqué 1⟧ $task ${token}right",
+            composer.review.forDelivery(composer.text, composer.text),
+        )
+
+        val context = ComposerState(ChatDraft(text = "password=''"))
+        context.field.edit {
+            replace(length - 1, length - 1, token)
+            with(context.review) { transformInput() }
+        }
+        val outer = hiddenMarker.matchEntire(context.text)!!.value
+        assertTrue(context.ready)
+        context.review.include(outer, context.text)
+        assertEquals("password='$token'", context.review.forDelivery(context.text, context.text))
+    }
+
+    @Test
     fun largeQuotedAssignmentsAreHandledWithoutRecursion() {
         val longValue = "x".repeat(45000)
         assertEquals("⟦masqué 0⟧", safeDraftText("password: '$longValue'"))

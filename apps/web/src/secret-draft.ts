@@ -85,6 +85,7 @@ export function secretDraft(detected: (count: number) => void) {
     // the token. Match clipboard text first, then check contextual assignments.
     const reserved = new Set((before + text + after).match(markers))
     const inserted = new Map<string, string>()
+
     function replace(value: string) {
       const marker = capture(value, reserved)
       inserted.set(marker, value)

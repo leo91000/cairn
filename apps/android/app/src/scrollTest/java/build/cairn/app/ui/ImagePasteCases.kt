@@ -27,6 +27,34 @@ import org.junit.Assert.*
 abstract class ImagePasteCases {
     @get:Rule val compose = createAndroidComposeRule<ComponentActivity>()
 
+    @Test
+    fun pastingTokensBetweenWordsMasksOnlyTheClipboardMatches() {
+        val composer = ComposerState(ChatDraft(text = "leftright"))
+        compose.setContent {
+            CairnTheme {
+                BasicTextField(state = composer.field, inputTransformation = composer.review)
+            }
+        }
+        val field = compose.onNode(hasSetTextAction())
+        field.performClick()
+        compose.runOnIdle {
+            composer.field.edit { selection = androidx.compose.ui.text.TextRange(4) }
+        }
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val one = "sk-0123456789abcdefghij"
+        val two = "sk-proj-0123456789abcdefghij"
+        compose.runOnIdle {
+            app.getSystemService(ClipboardManager::class.java)
+                .setPrimaryClip(ClipData.newPlainText("fixture", "$one Task-abcdefghijklmnop $two"))
+        }
+        field.performSemanticsAction(SemanticsActions.PasteText)
+        field.assertTextContains("left⟦masqué 1⟧ Task-abcdefghijklmnop ⟦masqué 2⟧right")
+        compose.runOnIdle {
+            assertFalse(composer.draft(null).text.contains(one))
+            assertFalse(composer.draft(null).text.contains(two))
+        }
+    }
+
     @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
     @Test
     fun editorUndoAndRedoNeverRestoreAPrivateValueOrItsApproval() {

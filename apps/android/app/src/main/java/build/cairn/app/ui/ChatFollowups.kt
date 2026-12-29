@@ -213,7 +213,7 @@ internal fun ChatFollowups(
             Spacer(Modifier.height(12.dp))
             OutlinedTextField(
                 value = body,
-                onValueChange = { body = protectedComment(it) },
+                onValueChange = { body = protectedComment(it, body) },
                 modifier = Modifier.fillMaxWidth(),
                 enabled = !busy,
                 label = { Text("Message") },

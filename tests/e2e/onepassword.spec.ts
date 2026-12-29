@@ -332,6 +332,7 @@ for (const scenario of ['success', 'duplicate', 'duplicate during read', 'replac
             host.attachShadow({ mode: 'open' }).append(el)
           })
         }
+
         if (scenario === 'duplicate during read')
           await page.locator(selector).evaluate(el => el.after(el.cloneNode(true)))
         if (scenario === 'read-only input')
