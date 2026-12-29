@@ -1096,6 +1096,44 @@ fn prune_alerts(link: &mut Link, new_head: bool) {
     }
 }
 
+/// Keep the accepted job/task outcomes and null losing slots frozen. Only
+/// the GitHub evidence can be withdrawn by a later read during retirement.
+pub(crate) fn revise_frozen(wakeup: &ChatWakeup, frozen: &mut cairn_contracts::WaitObservation) {
+    let Some(condition) = &wakeup.condition else {
+        return;
+    };
+    for (index, member) in waits::sources(condition).into_iter().enumerate() {
+        if !followed(member) {
+            continue;
+        }
+        let (current, accepted) = if let Some(slots) = &wakeup.members {
+            let Some(accepted) = frozen
+                .members
+                .as_mut()
+                .and_then(|members| members.get_mut(index))
+                .and_then(|entry| entry.result.as_deref_mut())
+            else {
+                continue;
+            };
+            (
+                slots.get(index).and_then(|slot| slot.observation.as_ref()),
+                accepted,
+            )
+        } else {
+            (wakeup.progress.observation.as_ref(), &mut *frozen)
+        };
+        if let Some(current) = current
+            && (matches!(current.state.as_str(), "superseded" | "unavailable")
+                || current
+                    .plugin_result
+                    .as_ref()
+                    .is_some_and(|result| result.0.contains_key("previouslyTriggered")))
+        {
+            *accepted = current.clone();
+        }
+    }
+}
+
 /// A separate read may confirm a push while an older poll is in flight,
 /// or while its completed result is waiting for execution capacity. Persist
 /// supersession in the same transaction so neither can launch on old data.
@@ -1143,9 +1181,6 @@ fn supersede_on_refresh(
             continue;
         }
         let request = waits::condition_wire(member);
-        let Some(expected) = request["headSha"].as_str() else {
-            continue;
-        };
         if request["number"] != link.item.number
             || request["kind"] != "pull"
             || !repository(db, run, &request)
@@ -1166,6 +1201,17 @@ fn supersede_on_refresh(
         let slot = match &mut wakeup.members {
             Some(members) => &mut members[index],
             None => &mut wakeup.progress,
+        };
+        // An immediate snapshot can sit in an all-group until another
+        // member settles. Its observed head is as binding as a watch pin.
+        let recorded_head = slot
+            .observation
+            .as_ref()
+            .and_then(|o| o.plugin_result.as_ref())
+            .and_then(|result| result.0.get("headSha"))
+            .and_then(Value::as_str);
+        let Some(expected) = request["headSha"].as_str().or(recorded_head) else {
+            continue;
         };
         if slot
             .observation
@@ -1289,6 +1335,9 @@ async fn refresh(s: &Service, probe: Probe, request: Value, run: Value) -> Resul
         conditions::observe_with(s, &run, &condition, None, Some(probe.clone())).await
     }
     .await;
+    // A group may have registered during the remote read. Join the
+    // receipt queue before a changed head can settle an any-group.
+    let _receipt = s.worker.lock_job_receipts(text(&run, "chatId")).await.0;
     s.store
         .transaction(move |db| {
             let Some(mut link) = db

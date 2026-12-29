@@ -1303,6 +1303,7 @@ pub(crate) fn validate_frozen_observation(
         return Ok(observed);
     };
     let mut observation = serde_json::from_value(observed)?;
+    crate::chats::github::revise_frozen(wakeup, &mut observation);
     let requester_error = crate::delegation::authorize_run(db, run)
         .err()
         .map(unavailable);

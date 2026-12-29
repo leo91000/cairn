@@ -1137,3 +1137,71 @@ async fn an_authorized_alias_of_the_same_repository_also_supersedes_the_wait() {
         assert!(f.resumed_observation().await.contains("superseded"));
     }
 }
+
+#[tokio::test]
+async fn a_snapshot_in_an_all_group_keeps_its_observed_head_until_dispatch() {
+    let f = Fixture::new().await;
+    let first = f.target().await;
+    let mut node = pr_checks::follow_pr();
+    f.github.state(&json!({"pr":node}));
+    let group = f
+        .group(
+            "all",
+            vec![
+                json!({"type":"github_follow","kind":"pull","projectId":f.project,"number":7}),
+                json!({"type":"task_finished","chatId":first["chatId"]}),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(group["deferred"], true);
+    f.finish().await;
+    node["headRefOid"] = "2".repeat(40).into();
+    f.github.state(&json!({"pr":node}));
+    change(&f, "alice", item(&f, "refresh")).await;
+    poll_once(&f.s).await.unwrap();
+    f.set_status(&first, "succeeded").await;
+    wait_for::tick_groups(&f.s, &HashSet::new()).await.unwrap();
+    let ready = f.s.chat_detail(&f.chat).await.unwrap();
+    let members = &ready["wakeup"]["observation"]["members"];
+    assert_eq!(members[0]["result"]["state"], "superseded", "{members}");
+    assert!(members[1]["result"].is_object());
+}
+
+#[tokio::test]
+async fn takeover_does_not_restore_old_approval_when_a_paused_group_resumes() {
+    let f = Fixture::new().await;
+    let first = f.target().await;
+    let mut node = pr_checks::follow_pr();
+    node["reviewDecision"] = "APPROVED".into();
+    node["latestOpinionatedReviews"]["nodes"] = json!([{
+        "id":"a","state":"APPROVED","commit":{"oid":SHA}
+    }]);
+    f.github.state(&json!({"pr":node}));
+    let group = f
+        .group(
+            "all",
+            vec![
+                json!({"type":"github_follow","kind":"pull","projectId":f.project,"number":7}),
+                json!({"type":"task_finished","chatId":first["chatId"]}),
+            ],
+        )
+        .await
+        .unwrap();
+    f.set_status(&first, "succeeded").await;
+    wait_for::tick_groups(&f.s, &HashSet::new()).await.unwrap();
+    f.age_wait().await;
+    let (status, result) = f.resume_wait(&group["wakeup"]["id"]).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    f.s.chat_pause(&f.chat, true).await.unwrap();
+    node["latestOpinionatedReviews"]["nodes"] = json!([]);
+    f.github.state(&json!({"pr":node}));
+    change(&f, "alice", item(&f, "refresh")).await;
+    poll_once(&f.s).await.unwrap();
+    f.s.chat_pause(&f.chat, false).await.unwrap();
+    f.tick().await;
+    let resumed = f.resumed_observation().await;
+    assert!(resumed.contains("invalidated"), "{resumed}");
+    assert!(!resumed.contains("approved"));
+    assert!(resumed.contains(text(&first, "chatId")));
+}
