@@ -1090,6 +1090,40 @@ class Capture(unittest.TestCase):
         self.commit("Text attributes")
         self.check_crlf_checkout()
 
+    def test_clean_pull_and_later_edits_with_ident_and_working_tree_encoding(self):
+        self.prepare_pull()
+        self.write("../repo/.gitattributes", "*.txt ident\n*.ps1 working-tree-encoding=UTF-16LE\n")
+        self.write("../repo/version.txt", "$Id$\noriginal\n")
+        self.write("../repo/check.ps1", "original\n".encode("utf-16-le"))
+        self.git("-C", "../repo", "add", "-A")
+        self.git("-C", "../repo", "commit", "-m", "New checkout transformations")
+        self.before()
+        self.git("pull")
+        self.assertEqual("", self.git("status", "--short"))
+        clean = self.after("progress")
+        self.assertEqual([], clean["files"])
+        self.assertEqual([], self.comparison(clean, "local")["files"])
+        version = (self.repo / "version.txt").read_text()
+        self.assertIn("$Id: ", version)
+        self.write("version.txt", version.replace("original", "edited"))
+        self.write("check.ps1", "edited\n".encode("utf-16-le"))
+        edited = self.after()
+        for view in (edited, self.comparison(edited, "local")):
+            self.assertEqual(["check.ps1", "version.txt"], [f["path"] for f in view["files"]])
+            for file in view["files"]:
+                self.assertFalse(file["binary"])
+                self.assertEqual((1, 1), (file["added"], file["removed"]))
+                self.assertEqual("edited", file["lines"][-1]["text"])
+
+    def test_unknown_encoding_is_omitted_with_a_warning(self):
+        self.before()
+        self.write(".gitattributes", "a.txt working-tree-encoding=unavailable\n")
+        self.write("a.txt", "uninterpreted bytes\n")
+        view = self.after()
+        for item in (view, self.comparison(view, "local")):
+            self.assertIn("working-tree encodings", str(item["warnings"]))
+            self.assertNotIn("uninterpreted bytes", str(item))
+
     def test_core_autocrlf_normalizes_clean_checkout_and_edit(self):
         self.git("config", "core.autocrlf", "true")
         self.check_crlf_checkout()
@@ -1143,6 +1177,7 @@ class Capture(unittest.TestCase):
         unresolved = self.after("progress")
         self.assertEqual("conflict", unresolved["files"][0]["kind"])
         self.assertIn("unresolved", str(unresolved["warnings"]))
+        self.assertIn("Rebase in progress", str(unresolved["warnings"]))
         self.write("a.txt", "resolution\n")
         self.git("add", "a.txt")
         self.git("rebase", "--continue")

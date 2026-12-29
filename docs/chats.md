@@ -38,7 +38,10 @@ After a new revision arrives, generate another checklist.
 Capture runs with the working copy's permissions in non-Plan turns. It requires
 Git and Python 3.9 or later at the standard Linux paths. No fetch, checkout,
 reset or index write is performed. Ignored untracked files and common private
-paths are excluded. Review text passes through the agent output redactor.
+paths are excluded. Capture normalizes text line endings, Git identifier
+expansion and common working-tree encodings. Unsupported encodings are
+omitted with a warning. External clean filters never run, so their checkout
+transformations may appear as changes. Review text passes through the agent output redactor.
 Workload reports describe observed changes, including concurrent edits. They
 cannot prove who wrote a line. Exact unique renames are detected by content.
 Submodule updates show the superproject's recorded commit pointers.

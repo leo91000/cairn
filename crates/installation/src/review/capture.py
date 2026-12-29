@@ -172,32 +172,65 @@ def blob_id(head, data):
     return digest.hexdigest()
 
 
-def eol_rules(paths):
+def checkout_rules(paths, warnings):
     # check-attr reads per-path settings without running clean filters.
     # Limit each batch to 512 paths of at most 256 bytes.
     default = git("config", "--get", "core.autocrlf", status=(0, 1)).strip().lower()
     automatic = default in (b"true", b"yes", b"on", b"1", b"input")
     rules = {}
     paths = sorted(paths)
+    names = ("text", "eol", "crlf", "ident", "working-tree-encoding", "filter")
+    width = 3 * len(names)
     for offset in range(0, len(paths), 512):
         batch = paths[offset:offset + 512]
-        raw = git("check-attr", "-z", "text", "eol", "crlf", "--", *batch)
+        raw = git("check-attr", "-z", *names, "--", *batch)
         entries = raw.removesuffix(b"\0").split(b"\0")
-        if len(entries) != 9 * len(batch):
+        if len(entries) != width * len(batch):
             raise Unavailable
-        for i in range(0, len(entries), 9):
-            path, _, text, _, _, eol, _, _, legacy = entries[i:i + 9]
+        for i in range(0, len(entries), width):
+            path = entries[i].decode()
+            text, eol, legacy, ident, encoding, driver = entries[i + 2:i + width:3]
             if text == b"unspecified":
                 text = legacy
-            if text == b"unset":
-                continue
-            if text == b"auto":
-                rules[path.decode()] = "auto"
-            elif text in (b"set", b"input") or eol in (b"lf", b"crlf"):
-                rules[path.decode()] = "text"
-            elif automatic:
-                rules[path.decode()] = "auto"
+            newline = None
+            if text != b"unset":
+                if text == b"auto":
+                    newline = "auto"
+                elif text in (b"set", b"input") or eol in (b"lf", b"crlf"):
+                    newline = "text"
+                elif automatic:
+                    newline = "auto"
+            if driver not in (b"unspecified", b"unset"):
+                warnings.add("External filters were not run. Their checkout changes may appear in the patch.")
+            rules[path] = newline, ident == b"set", encoding
     return rules
+
+
+ENCODINGS = {
+    b"UTF8": "utf-8", b"UTF16": "utf-16",
+    b"UTF16LE": "utf-16-le", b"UTF16BE": "utf-16-be",
+    b"UTF32": "utf-32", b"UTF32LE": "utf-32-le", b"UTF32BE": "utf-32-be",
+    b"ISO88591": "latin-1", b"WINDOWS1252": "cp1252",
+}
+
+
+def checkout_bytes(data, rules, indexed, warnings):
+    newline, ident, encoding = rules
+    if data and encoding not in (b"unspecified", b"unset"):
+        # Never pass an arbitrary repository-supplied codec name to Python.
+        codec = ENCODINGS.get(encoding.upper().replace(b"-", b""))
+        try:
+            if not codec:
+                raise Unavailable
+            data = data.decode(codec).encode("utf-8")
+        except (UnicodeError, Unavailable):
+            warnings.add("Files with unsupported or invalid working-tree encodings were omitted.")
+            raise Unavailable from None
+    if b"\r\n" in data:
+        data = canonical_text(data, newline, indexed)
+    if ident:
+        data = re.sub(rb"\$Id:[^$\n]*\$", b"$Id$", data)
+    return data
 
 
 def canonical_text(data, rule, indexed):
@@ -237,7 +270,6 @@ def worktree(head, committed, warnings):
     ignored = set()
     indexed = {}
     conflicts = collections.defaultdict(list)
-    rules = None
     for entry in index.split(b"\0"):
         if not entry:
             continue
@@ -268,6 +300,7 @@ def worktree(head, committed, warnings):
         if len(paths) + len(ignored) > MAX_PATHS:
             raise Unavailable
 
+    rules = checkout_rules(paths, warnings)
     dirty = {}
     contents = {}
     remaining = 256 * MIB
@@ -298,11 +331,9 @@ def worktree(head, committed, warnings):
             remaining -= len(data)
             if not trust_filemode and mode != "120000":
                 mode = "100755" if path in executable else "100644"
-            if mode != "120000" and b"\r\n" in data:
-                if rules is None:
-                    rules = eol_rules(paths)
+            if mode != "120000":
                 try:
-                    data = canonical_text(data, rules.get(path), indexed.get(path))
+                    data = checkout_bytes(data, rules[path], indexed.get(path), warnings)
                 except Unavailable:
                     ignored.add(path)
                     continue
@@ -1202,6 +1233,8 @@ def after(root, key, digest, branch, deadline):
         local["warnings"].append("Some sparse, unreadable or oversized paths were omitted.")
     if conflicts:
         local["warnings"].append("The index contains unresolved conflicts.")
+    if resolve("rebase-merge/onto") or resolve("rebase-apply/onto"):
+        local["warnings"].append("Rebase in progress. Files may be absent until later commits replay.")
 
     view = result(head)
     view["warnings"].extend(local["warnings"])
