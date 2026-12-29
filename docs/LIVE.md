@@ -96,6 +96,23 @@ access to a web preview, including writes, for at most five minutes from
 issuance. **Revoke access** cancels all current web visitors and invalidates
 outstanding links. It cannot undo writes or remove downloaded data.
 
+## Capturing visual context
+
+The Live session list can request an image of a browser or disposable
+emulator for the current draft. This action is unavailable during exclusive
+control. The image travels through the installation and Beacon. Inspect it
+locally before attaching a flattened copy. A Web session serves HTTP and has
+no rendered screen. Use a node browser to show a development server in Live.
+
+Browser snapshots can include up to 160 visible element rectangles in the
+top document, smallest first. Their coordinates refer to the captured pixels.
+Moving or replacing an element later never retargets the annotation. Scrolling
+or a navigation during capture may leave only the image. Select the area
+manually for moving content, frames and emulators. Geometry excludes selectors,
+element text and addresses. The image itself can still contain sensitive data.
+Switching a browser viewport resizes the active tab and may trigger reflow.
+It leaves the browser's user agent and input devices unchanged.
+
 ## Beacon operator setup
 
 Configure this once per Beacon deployment. Installation owners do not need a
@@ -191,6 +208,34 @@ keys, rotation, theme, GPS and screen size. For example, use
 `"event": {"action":"key","key":"Home"}` with `input`.
 Never share a link without
 explicit authorization. These tools do not launch shell commands.
+
+To resize a browser, send `input` with
+`"event": {"action":"viewport","size":"phone"}`. Sizes are `phone` (390 × 844),
+`tablet` (768 × 1024) and `desktop` (1280 × 800). Restart older node browsers
+after upgrading the installation to use resizing and element geometry.
+
+A fresh `frame` or `input` returns `jpeg`, an opaque `reference` and optional
+`elements`. Each element gives `x`, `y`, `width` and `height` as fractions
+of the image dimensions, relative to the top left. For an annotated copy use
+`frame` with its reference and one to 32 rectangles in the same coordinates.
+
+```json
+{
+  "reference": "<reference returned with the frame>",
+  "marks": [
+    { "action": "redact", "x": 0, "y": 0, "width": 1, "height": 0.1 },
+    { "action": "box", "x": 0.3, "y": 0.2, "width": 0.4, "height": 0.2 }
+  ]
+}
+```
+
+Pass this object as `event`. The response contains only `annotated: true`
+and a flattened `jpeg`. The relay keeps the two latest requested images in
+session memory. Takeover, revocation or session end clears the references.
+A reference cannot authorize input or cross sessions, chats or installations.
+An expired reference fails without capturing a replacement. Redaction protects
+the copy you choose to share. It cannot remove a previous frame from an agent
+or requester that already received it.
 
 For Cairn itself, build from `apps/android` using the fixed HTTPS origin of
 your Beacon. See [Android configuration](../apps/android/README.md#build-and-connect).

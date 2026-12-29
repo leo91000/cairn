@@ -76,13 +76,14 @@ async fn gateway(s: &Service, body: &Request) -> Result<Value> {
         .map_err(|_| unavailable())?;
     match response.status().as_u16() {
         200 => {}
+        400 => return Err(Error::bad("Invalid or unsupported Live action.")),
         401 => return Err(Error::unauthorized("Installation identity revoked.")),
         404 | 501 if matches!(body.operation, Operation::List {}) => return disabled(body),
         403 => return Err(Error::forbidden("Live access refused.")),
         404 => return Err(Error::not_found("Live session expired.")),
         409 => {
             return Err(Error::conflict(
-                "Waiting for the viewer to return control or the session to start.",
+                "Live is unavailable during control, before startup or after a capture expires.",
             ));
         }
         429 => return Err(Error::conflict("Live session limit reached.")),
@@ -94,7 +95,16 @@ async fn gateway(s: &Service, body: &Request) -> Result<Value> {
     {
         return Err(unavailable());
     }
-    response.json().await.map_err(|_| unavailable())
+    let result = response.json().await.map_err(|_| unavailable())?;
+    validate_answer(&body.operation, result)
+}
+
+fn validate_answer(operation: &Operation, result: Value) -> Result<Value> {
+    // Older relays ignore a frame's event and return the unredacted current screen.
+    if matches!(operation, Operation::Frame { event: Some(_), .. }) && result["annotated"] != true {
+        return Err(Error::unavailable("Live annotation unavailable."));
+    }
+    Ok(result)
 }
 
 async fn check(s: &Service, auth: Authority, chat: String) -> Result<()> {
@@ -144,8 +154,26 @@ pub(crate) fn tool() -> Value {
                 "id": { "type": "string" },
                 "event": {
                     "type": "object",
+                    "description": "Browser input includes viewport with size phone, tablet or desktop. Frame returns a JPEG, an opaque reference and optional element bounds, smallest first. To annotate one of the last two captures use frame with reference and marks in normalized image coordinates. References expire on takeover or revocation and cannot control the browser.",
                     "properties": {
-                        "action": { "enum": ["navigate", "tap", "swipe", "key", "text", "dark", "rotate", "resolution", "location"] },
+                        "action": { "enum": ["navigate", "viewport", "tap", "swipe", "key", "text", "dark", "rotate", "resolution", "location"] },
+                        "reference": { "type": "string" },
+                        "marks": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 32,
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "action": { "enum": ["box", "redact"] },
+                                    "x": { "type": "number", "minimum": 0, "maximum": 1 },
+                                    "y": { "type": "number", "minimum": 0, "maximum": 1 },
+                                    "width": { "type": "number", "exclusiveMinimum": 0, "maximum": 1 },
+                                    "height": { "type": "number", "exclusiveMinimum": 0, "maximum": 1 }
+                                },
+                                "required": ["action", "x", "y", "width", "height"]
+                            }
+                        },
                         "url": { "type": "string" },
                         "x": { "type": "integer" },
                         "y": { "type": "integer" },
@@ -155,11 +183,14 @@ pub(crate) fn tool() -> Value {
                         "text": { "type": "string" },
                         "enabled": { "type": "boolean" },
                         "rotation": { "type": "integer", "minimum": 0, "maximum": 3 },
-                        "size": { "enum": ["720x1280", "1080x1920", "reset"] },
+                        "size": { "enum": ["720x1280", "1080x1920", "reset", "phone", "tablet", "desktop"] },
                         "lat": { "type": "number", "minimum": -90, "maximum": 90 },
                         "lon": { "type": "number", "minimum": -180, "maximum": 180 }
                     },
-                    "required": ["action"]
+                    "anyOf": [
+                        { "required": ["action"] },
+                        { "required": ["reference", "marks"] }
+                    ]
                 }
             }
         }
@@ -286,6 +317,20 @@ pub(crate) async fn workspace(s: &Service, bearer: &str, args: &Value) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn annotation_does_not_fall_back_to_an_unredacted_frame() {
+        let operation = Operation::Frame {
+            id: "a".repeat(32).try_into().unwrap(),
+            event: Some(serde_json::Map::new()),
+        };
+        assert!(validate_answer(&operation, json!({ "jpeg": "raw" })).is_err());
+        let marked = json!({
+            "jpeg": "flattened",
+            "annotated": true,
+        });
+        assert_eq!(validate_answer(&operation, marked.clone()).unwrap(), marked);
+    }
 
     #[test]
     fn only_eligible_writable_agents_can_use_beacon_live() {

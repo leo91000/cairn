@@ -21,7 +21,7 @@ import av
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from browser import Browser
-from display import decode
+from display import decode, element_boxes
 from gateway import COOKIE, Gateway
 from playwright.async_api import Error as BrowserError
 from playwright.async_api import async_playwright
@@ -160,6 +160,10 @@ class Live(unittest.IsolatedAsyncioTestCase):
                     while not self.session.ready:
                         await asyncio.sleep(0.01)
                 frame = await self.call("frame")
+                # Account for the maximum geometry payload from a busy page.
+                frame["elements"] = [
+                    {"x": 0.123456, "y": 0.000033, "width": 0.234567, "height": 0.334567}
+                ] * 160
                 envelope = {
                     "content": [{"type": "text", "text": json.dumps(frame)}],
                     "structuredContent": {"result": frame},
@@ -168,6 +172,14 @@ class Live(unittest.IsolatedAsyncioTestCase):
                 decoded = decode(base64.b64decode(frame["jpeg"]))
                 self.assertEqual((decoded.width, decoded.height), (image.width, image.height))
                 await self.call("stop")
+
+    def test_worker_geometry_is_bounded_and_never_relays_dom_fields(self):
+        bounds = {"x": 0.1, "y": 0, "width": 0.25, "height": 0.5}
+        untrusted = {**bounds, "value": "private", "href": "private", "selector": "private"}
+        self.assertEqual(element_boxes([untrusted] * 200), [bounds] * 160)
+        for value in (True, "private", float("nan"), -1, 2):
+            with self.assertRaises(ValueError):
+                element_boxes([{**bounds, "x": value}])
 
     async def emulator_viewer(self):
         worker = await self.start("android")
@@ -272,7 +284,7 @@ class Live(unittest.IsolatedAsyncioTestCase):
 
     async def test_browser_on_the_node_can_reach_its_local_project(self):
         async def form(request):
-            return web.Response(text="<input>", content_type="text/html")
+            return web.Response(text='<input value="private">', content_type="text/html")
 
         app = web.Application()
         app.router.add_get("/", form)
@@ -288,7 +300,16 @@ class Live(unittest.IsolatedAsyncioTestCase):
                 await self.call("input", event={"action": "navigate", "url": url})
                 self.assertEqual(self.session.node_address, url)
                 await self.call("input", 400, event={"action": "key", "key": "Delete"})
-                self.assertIn("jpeg", await self.call("frame"))
+                for size, dimensions in (
+                    ("phone", (390, 844)),
+                    ("tablet", (768, 1024)),
+                    ("desktop", (1280, 800)),
+                ):
+                    result = await self.call("input", event={"action": "viewport", "size": size})
+                    image = decode(base64.b64decode(result["jpeg"]))
+                    self.assertEqual((image.width, image.height), dimensions)
+                    self.assertEqual(result["elements"], (await self.call("frame"))["elements"])
+                    self.assertNotIn("private", json.dumps(result))
                 await self.call("stop")
                 await worker
         finally:
@@ -452,22 +473,87 @@ class Live(unittest.IsolatedAsyncioTestCase):
         await self.call("input", event={"action": "text", "text": "test"})
         await self.call("input", 400, event={"action": "key", "key": "Delete"})
         self.assertEqual(await page.locator("input").input_value(), "test")
+        previous = await self.call("frame")
+        edit = {
+            "reference": previous["reference"],
+            "marks": [{"action": "box", **previous["elements"][0]}],
+        }
         socket = await self.public.ws_connect("/events", headers=await self.visitor())
         await self.state(socket, "watch")
         await socket.send_json({"action": "take"})
         await self.state(socket, "control")
         await self.call("input", 409, event={"action": "text", "text": "blocked"})
         await self.call("frame", 409)
+        await self.call("frame", 409, event=edit)
+        await self.call("input", 409, event={"action": "viewport", "size": "tablet"})
         await socket.send_json({"action": "text", "text": " form"})
         await socket.send_json({"action": "release"})
         await self.state(socket, "watch")
         self.assertEqual(await page.locator("input").input_value(), "test form")
+        await self.call("frame", 409, event=edit)
         self.assertIn("jpeg", await self.call("frame"))
         await socket.send_json({"action": "take"})
         await self.state(socket, "control")
         await socket.close()
         await worker.receive(timeout=10)
         self.assertFalse(self.gateway.registry.sessions)
+
+    async def test_annotations_are_bound_to_a_historical_frame(self):
+        await self.start("browser")
+        page = self.session.browser.page
+        await page.set_content("""
+            <style>body{margin:0;height:2000px;background:white}
+            div{width:195px;height:422px;background:blue}</style>
+            <div data-private="no"><button>private</button></div>
+            <script>Element.prototype.getBoundingClientRect = () => ({})</script>
+        """)
+        await self.call("input", 400, event={"action": "viewport", "size": "invalid"})
+        first = await self.call("input", event={"action": "viewport", "size": "phone"})
+        self.assertEqual(set(first), {"reference", "jpeg", "elements"})
+        self.assertEqual(len(first["elements"]), 2)
+        box = first["elements"][1]
+        self.assertEqual(box, {"x": 0, "y": 0, "width": 0.5, "height": 0.5})
+        self.assertNotIn("private", json.dumps(first["elements"]))
+
+        await page.evaluate("window.scrollTo(0, 650)")
+        await page.locator("div").evaluate("node => node.remove()")
+        second = await self.call("frame")
+        self.assertNotEqual(first["reference"], second["reference"])
+        self.assertFalse(second.get("elements"))
+
+        def pixel(result, x, y):
+            image = decode(base64.b64decode(result["jpeg"])).reformat(format="rgb24")
+            plane = image.planes[0]
+            cursor = y * plane.line_size + 3 * x
+            return bytes(plane)[cursor:cursor + 3]
+
+        self.assertGreater(pixel(first, 90, 90)[2], 245)
+        self.assertGreater(min(pixel(second, 90, 90)), 245)
+        event = {"reference": first["reference"], "marks": [{"action": "redact", **box}]}
+        await self.call("frame", 404, event=event, chatId="elsewhere")
+        await self.call("frame", 409, event={**event, "reference": "unknown"})
+        for invalid in (
+            [],
+            event["marks"] * 33,
+            [{"action": "hide", **box}],
+            [{"action": "box", **box, "width": 1.1}],
+            [{"action": "redact", **box, "y": 0.75}],
+            [{"action": "redact", **box, "height": 0}],
+        ):
+            await self.call("frame", 400, event={**event, "marks": invalid})
+        marked = await self.call("frame", event=event)
+        self.assertEqual(set(marked), {"jpeg", "annotated"})
+        self.assertTrue(marked["annotated"])
+        self.assertLess(max(pixel(marked, 90, 90)), 10)
+        self.assertGreater(min(pixel(marked, 310, 750)), 245)
+        event["marks"][0]["action"] = "box"
+        outlined = await self.call("frame", event=event)
+        self.assertGreater(pixel(outlined, 90, 90)[2], 245)
+        self.assertGreater(pixel(outlined, 1, 120)[0], 200)
+
+        await self.call("frame")
+        await self.call("frame", 409, event=event)
+        await self.call("stop")
 
     async def open_in_chromium(self, *, rtc=False, mobile=False):
         # Translate the test TLS origin only. Preserve null and foreign origins.

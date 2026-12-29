@@ -272,15 +272,28 @@ async def node_browser(ws, browser_factory):
                     command = message.json()
                     reference = command["reference"]
                     try:
-                        await browser.dispatch(command["event"])
+                        if command["event"]["action"] != "snapshot":
+                            await browser.dispatch(command["event"])
                     except (BrowserError, KeyError, TypeError, ValueError):
                         failed = True
 
-                await ws.send_bytes(await browser.capture())
+                # Only collect geometry for an explicit snapshot request. Keep
+                # it paired with the image immediately preceding the acknowledgement.
+                if reference and command.get("includeElements") and not failed:
+                    frame, elements = await browser.capture_with_elements()
+                else:
+                    frame, elements = await browser.capture(), []
+                await ws.send_bytes(frame)
                 if address != browser.page.url or reference:
                     address = browser.page.url
                     await ws.send_json(
-                        {"address": address, "reference": reference, "failed": failed}
+                        {
+                            "address": address,
+                            "reference": reference,
+                            "failed": failed,
+                            "supportsElements": True,
+                            "elements": elements,
+                        }
                     )
         finally:
             pending.cancel()
