@@ -2264,15 +2264,18 @@ async fn dictation_requires_a_destination_and_separate_consent_across_transports
         .unwrap();
     // The default agent has only the local node. Explicitly grant the
     // synthetic decoder before opening the conversation.
-    let main = s.agent_fixture(
-        json!({
-            "access": {
-                "installation": true,
-                "nodes": [cairn_installation::nodes::LOCAL_NODE_ID, id]
-            }
-        }),
-        Some(MAIN_AGENT_ID),
-    ).await.unwrap();
+    let main = s
+        .agent_fixture(
+            json!({
+                "access": {
+                    "installation": true,
+                    "nodes": [cairn_installation::nodes::LOCAL_NODE_ID, id]
+                }
+            }),
+            Some(MAIN_AGENT_ID),
+        )
+        .await
+        .unwrap();
     let (run, client) = active_run(&s, &main).await;
     let chat = text(&run, "chatId");
     let name = "dictate_chat";
