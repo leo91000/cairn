@@ -1,0 +1,204 @@
+import type { Review, ReviewFile, Revision } from '../src/code-review'
+import {
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vitest'
+import { groupReviewFiles, reviewSession } from '../src/code-review'
+
+const revision: Revision = {
+  revision: 'one',
+  projectId: 'frontend',
+  projectName: 'Website',
+  turnId: 'first',
+  kind: 'turn',
+  status: 'failed',
+  head: 'a'.repeat(40),
+  base: 'b'.repeat(40),
+  createdAt: '2026-03-19T14:00:00Z',
+  warnings: [],
+  count: 2,
+}
+
+function file(path: string, extra?: Partial<ReviewFile>): ReviewFile {
+  return {
+    path,
+    kind: 'modified',
+    binary: false,
+    truncated: false,
+    added: 1,
+    removed: 1,
+    read: false,
+    ...extra,
+  }
+}
+
+const first = file('src/main.ts')
+const second = file('src/components/Entry.vue', { kind: 'renamed', oldPath: 'src/Entry.vue' })
+const review: Review = {
+  revision,
+  files: [first, second],
+  drafts: [],
+  version: 'a',
+  latest: true,
+}
+const draft = {
+  id: 'one',
+  path: first.path,
+  side: 'old',
+  line: 42,
+  comment: 'Why remove it?',
+  excerpt: 'item',
+  moved: false,
+  stale: false,
+} as const
+
+describe('conversation code review', () => {
+  it('groups files by directory and filters by old and new names', () => {
+    const files = [first, second, file('README.md')]
+    expect(groupReviewFiles(files, '').map(([folder]) => folder)).toEqual(['src/', 'src/components/', ''])
+    expect(groupReviewFiles(files, ' src/entry ')).toEqual([['src/components/', [second]]])
+    expect(groupReviewFiles(files, '/components')).toEqual([['src/components/', [second]]])
+  })
+
+  it('requests one diff at a time and ignores a late page even when another repository has the same path', async () => {
+    const slow = Promise.withResolvers<unknown>()
+    const other = { ...revision, projectId: 'tools', revision: 'two' }
+    const request = vi.fn()
+      .mockResolvedValueOnce({ revisions: [revision, other] })
+      .mockResolvedValueOnce(review)
+      .mockReturnValueOnce(slow.promise)
+      .mockResolvedValueOnce({ ...review, revision: other })
+      .mockResolvedValueOnce({ lines: [{ newLine: 30, text: 'first page' }], nextOffset: 1 })
+      .mockResolvedValueOnce({ lines: [{ newLine: 31, text: 'second page' }] })
+    const session = reviewSession(request)
+    await session.refresh()
+    expect(request.mock.calls.map(([body]) => body.action)).toEqual(['list', 'open', 'file'])
+    expect(session.reading.value).toBe(true)
+    await session.refresh('two')
+    expect(request.mock.calls[2]![1].aborted).toBe(true)
+    await session.showFile(first, [0, session.page.value!.nextOffset!])
+    expect(request.mock.lastCall![0]).toEqual({
+      action: 'file',
+      revision: 'two',
+      path: first.path,
+      offset: 1,
+    })
+    slow.resolve({ lines: [{ newLine: 1, text: 'wrong project' }] })
+    await slow.promise
+    expect(session.page.value?.lines[0]?.text).toBe('second page')
+    expect(session.offsets.value).toEqual([0, 1])
+
+    await session.showFile(file('logo.png', { binary: true }))
+    expect(session.page.value).toBeUndefined()
+    expect(request).toHaveBeenCalledTimes(6)
+  })
+
+  it('keeps moved drafts, blocks stale ones, and retries the same batch version after a lost response', async () => {
+    const withDrafts = { ...review, files: [], drafts: [{ ...draft, moved: true }, { ...draft, id: 'two', stale: true }] }
+    const cleaned = { ...withDrafts, drafts: withDrafts.drafts.slice(0, 1), version: 'b' }
+    const request = vi.fn()
+      .mockResolvedValueOnce(withDrafts)
+      .mockResolvedValueOnce(cleaned)
+      .mockRejectedValueOnce(new Error('Lost connection'))
+      .mockResolvedValueOnce({ ...cleaned, drafts: [], version: 'c' })
+    const session = reviewSession(request)
+    await session.refresh('one')
+    expect(await session.write({ action: 'send', version: 'a' })).toBe(false)
+    expect(await session.write({ action: 'remove', id: 'two' })).toBe(true)
+    expect(session.review.value?.drafts).toEqual(cleaned.drafts)
+    expect(session.canSend.value).toBe(true)
+    const send = () => session.write({ action: 'send', version: session.review.value!.version })
+    expect(await send()).toBe(false)
+    expect(session.error.value).toBe('Lost connection')
+    expect(await Promise.all([send(), send()])).toEqual([true, false])
+    expect(request.mock.calls.slice(2).map(([body]) => body)).toEqual([
+      { action: 'send', revision: 'one', version: 'b' },
+      { action: 'send', revision: 'one', version: 'b' },
+    ])
+    expect(session.canSend.value).toBe(false)
+  })
+
+  it('invalidates an in-flight guide on a live update and preserves the earlier selected revision', async () => {
+    const slow = Promise.withResolvers<unknown>()
+    const selected = { ...review, files: [], drafts: [draft] }
+    const request = vi.fn()
+      .mockResolvedValueOnce(selected)
+      .mockReturnValueOnce(slow.promise)
+      .mockResolvedValueOnce({ revisions: [{ ...revision, revision: 'two' }, revision] })
+      .mockResolvedValueOnce({ ...selected, latest: false })
+    const session = reviewSession(request)
+    await session.refresh('one')
+    const guide = session.generateGuide()
+    await session.refresh()
+    slow.resolve({ guide: 'Superseded', revision })
+    expect(await guide).toBe(false)
+    expect(session.guide.value).toBe('')
+    expect(session.review.value?.revision.revision).toBe('one')
+    expect(session.canSend.value).toBe(false)
+    expect(await session.generateGuide()).toBe(false)
+    expect(request).toHaveBeenCalledTimes(4)
+  })
+
+  it('only displays a guide returned for the requested revision', async () => {
+    const request = vi.fn()
+      .mockResolvedValueOnce({ ...review, files: [] })
+      .mockResolvedValueOnce({ revision: { ...revision, revision: 'different' }, guide: 'Invalid guide' })
+      .mockResolvedValueOnce({ revision, guide: 'Look at tests' })
+    const session = reviewSession(request)
+    await session.refresh('one')
+    expect(await session.generateGuide()).toBe(false)
+    expect(session.guide.value).toBe('')
+    expect(await session.generateGuide()).toBe(true)
+    expect(session.guide.value).toBe('Look at tests')
+    session.dispose()
+    expect(session.guide.value).toBe('')
+  })
+
+  it('chooses a changed project from the latest turn and refuses unverified comparisons', async () => {
+    const changed = {
+      ...revision,
+      projectId: 'services',
+      revision: 'partial',
+      status: 'partial',
+    }
+    const empty = { ...revision, count: 0 }
+    const request = vi.fn()
+      .mockResolvedValueOnce({ revisions: [empty, changed, { ...revision, turnId: 'earlier' }] })
+      .mockResolvedValueOnce({
+        ...review,
+        revision: changed,
+        files: [],
+        drafts: [draft],
+      })
+      .mockResolvedValueOnce({
+        ...review,
+        revision: { ...empty, base: null },
+        files: [],
+        drafts: [draft],
+      })
+    const session = reviewSession(request)
+    await session.refresh()
+    expect(request.mock.lastCall![0]).toEqual({ action: 'open', revision: 'partial' })
+    expect(session.canSend.value).toBe(false)
+    expect(await session.generateGuide()).toBe(false)
+    await session.refresh('one')
+    expect(session.canSend.value).toBe(false)
+    expect(await session.generateGuide()).toBe(false)
+  })
+
+  it('discards all personal state on revocation and rejects subsequent writes', async () => {
+    const request = vi.fn()
+      .mockResolvedValueOnce({ revisions: [revision] })
+      .mockResolvedValueOnce({ ...review, files: [], drafts: [draft] })
+      .mockRejectedValueOnce(Object.assign(new Error('Revoked'), { status: 403 }))
+    const session = reviewSession(request)
+    await session.refresh()
+    expect(await session.write({ action: 'remove', id: draft.id })).toBe(false)
+    expect(session.revisions.value).toEqual([])
+    expect(session.review.value).toBeUndefined()
+    expect(await session.write({ action: 'send', version: 'a' })).toBe(false)
+    expect(request).toHaveBeenCalledTimes(3)
+  })
+})

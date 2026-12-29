@@ -490,6 +490,14 @@ export function chatFixture() {
         }
       }
 
+      if (text.includes('fixture:review-changes')) {
+        // Only this test's checkout contains the fixture's original text.
+        if (readFileSync('palette.ts', 'utf8') !== 'export const tone = \'red\'\n')
+          throw new Error('Review fixture needs a private project checkout')
+        writeFileSync('palette.ts', 'export const tone = \'blue\'\n')
+        writeFileSync('theme.ts', 'export const theme = \'dark\'\n')
+      }
+
       if (text.includes('fixture:activity')) {
         for (const event of activityEvents.filter(event => event.type.startsWith('item.'))) {
           const { item } = event

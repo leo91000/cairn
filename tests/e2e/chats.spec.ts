@@ -2,7 +2,10 @@ import type { Page } from '@playwright/test'
 import type { Workspace } from './fixtures'
 import type { ResumeDiagnosticRecord } from './resume-diagnostic'
 import { Buffer } from 'node:buffer'
+import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
+import { readFileSync, writeFileSync } from 'node:fs'
+import path from 'node:path'
 import { MAIN_AGENT_ID } from '../../packages/contracts/constants'
 import { fillSessionStorage } from './account-draft-journey'
 import { enableChatPlan } from './chat-plan-setup'
@@ -12,6 +15,7 @@ import {
   expectChatReady,
   expectSingleScroll,
   initializeRepository,
+  openChatDetails,
   signIn,
   isolatedWorkspaceTest as test,
   useRelayForHttpMocks,
@@ -1263,4 +1267,65 @@ test('sending with full session storage preserves the empty Plan composer on rel
   await page.reload()
   await expect(composer).toHaveValue('')
   await expect(plan).toHaveAttribute('aria-pressed', 'true')
+})
+
+test('reviews a Git turn on desktop and sends all saved comments together on mobile', async ({ page, workspace }) => {
+  test.setTimeout(60000)
+  const { projectPath, service } = workspace
+  initializeRepository(projectPath)
+  const original = 'export const tone = \'red\'\n'
+  writeFileSync(path.join(projectPath, 'palette.ts'), original)
+  execFileSync('git', ['-C', projectPath, 'add', 'palette.ts'])
+  execFileSync('git', ['-C', projectPath, '-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '-m', 'Initial palette'])
+  const project = service.store.projects()[0]!
+  const chat = await workspace.api('/api/chats', 'POST', { projectId: project.id })
+  await sendMessageAndWaitForSuccess(workspace, chat.id, 'Update the theme. fixture:review-changes')
+  await signIn(page, `/chats/${chat.id}`)
+
+  const open = async () => {
+    const panel = await openChatDetails(page)
+    await panel.action('Review changes').click()
+  }
+
+  const review = page.getByRole('dialog', { name: 'Review changes' })
+  const comment = async (side: string, text: string) => {
+    await review.getByRole('button', { name: `Comment on ${side} line 1` }).click()
+    const editor = page.getByRole('dialog', { name: 'Add review comment' })
+    await editor.getByRole('textbox', { name: 'Comment' }).fill(text)
+    await editor.getByRole('button', { name: 'Save draft' }).click()
+    await expect(editor).toBeHidden()
+  }
+
+  await open()
+  await review.getByRole('button', { name: 'palette.ts', exact: true }).click()
+  await expect(review.getByRole('region', { name: 'File diff' })).toContainText('export const tone = \'blue\'')
+  await review.getByRole('button', { name: 'Mark read' }).click()
+  await expect(review).toContainText('1/2 read')
+  await comment('old', 'Keep red for warnings')
+  await comment('new', 'Check the blue contrast')
+  await review.getByRole('button', { name: 'theme.ts', exact: true }).click()
+  await comment('new', 'Add a light option')
+  await review.getByRole('button', { name: 'Guide', exact: true }).click()
+  await review.getByRole('button', { name: 'Generate review guide' }).click()
+  await expect(review.getByRole('region', { name: 'Review guide' }).locator('pre')).not.toBeEmpty()
+  await review.getByRole('button', { name: 'Diff', exact: true }).click()
+  await page.screenshot({ path: test.info().outputPath('code-review-desktop.png'), animations: 'disabled' })
+  await review.getByRole('button', { name: 'Close dialog' }).click()
+
+  await page.setViewportSize({ width: 390, height: 844 })
+  await open()
+  await expect(review).toContainText('1/2 read')
+  await review.getByRole('button', { name: 'Drafts (3)' }).click()
+  await expect(review.getByRole('article')).toHaveCount(3)
+  await expect(review).toContainText('palette.ts · old line 1')
+  await expect(review).toContainText('export const tone = \'red\'')
+  await expect(review).toContainText('export const theme = \'dark\'')
+  await page.screenshot({ path: test.info().outputPath('code-review-mobile.png'), animations: 'disabled' })
+  await review.getByRole('button', { name: 'Send review (3)' }).click()
+  await expect.poll(() => service.chats.detail(chat.id).messages.map(item => item.text))
+    .toEqual([expect.stringContaining('fixture:review-changes'), expect.stringMatching(/Keep red for warnings/)])
+  const sent = service.chats.detail(chat.id).messages.at(-1)!.text
+  expect(sent).toContain('Check the blue contrast')
+  expect(sent).toContain('Add a light option')
+  expect(readFileSync(path.join(projectPath, 'palette.ts'), 'utf8')).toBe(original)
 })
