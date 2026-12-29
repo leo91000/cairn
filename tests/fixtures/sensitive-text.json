@@ -1,5 +1,11 @@
 [
   {
+    "text": "textsk-proj-0123456789abcdefghij",
+    "matches": [
+      "sk-proj-0123456789abcdefghij"
+    ]
+  },
+  {
     "text": "No secrets. Visit https://example.com or use op://vault/item/password. Task-abcdefghijklmnop.",
     "matches": []
   },

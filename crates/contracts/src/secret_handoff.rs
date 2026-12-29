@@ -45,13 +45,20 @@ pub struct SecretRequestsResult {
 
 #[derive(Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
+pub struct SecretReferenceDependency {
+    pub chat_id: Uuid,
+    pub request_id: Uuid,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct SecretReferenceView {
     pub profile_id: Uuid,
     pub revision: String,
     pub name: String,
     pub account_id: Uuid,
     pub reference: String,
-    pub dependencies: Vec<Uuid>,
+    pub dependencies: Vec<SecretReferenceDependency>,
 }
 
 #[derive(Serialize, JsonSchema)]

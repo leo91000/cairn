@@ -132,7 +132,9 @@ On the agent page under **Secrets & plugins**, manage private browser fills
 against saved permissions. Save a name and a verified reference. Each use
 still needs approval. A duplicate starts without a field or consent. Changes
 and removals revoke dependent approvals together, and a stale list must be
-refreshed before editing. Deleting a connection removes its local profiles.
+refreshed before editing. Each dependency identifies both the conversation
+and the request. Request IDs are unique only within a conversation.
+Deleting a connection removes its local profiles.
 These operations never edit or delete any item in the external vault.
 
 Management clients with `manage` can use `manage_secret_references` with

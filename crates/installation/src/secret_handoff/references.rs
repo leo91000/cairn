@@ -113,7 +113,10 @@ impl Profile {
             "name": self.name,
             "accountId": self.source.account_id,
             "reference": self.source.reference,
-            "dependencies": uses.iter().map(|(_, id)| id).collect::<Vec<_>>(),
+            "dependencies": uses.iter().map(|(chat, id)| json!({
+                "chatId": chat,
+                "requestId": id,
+            })).collect::<Vec<_>>(),
         }))
     }
 

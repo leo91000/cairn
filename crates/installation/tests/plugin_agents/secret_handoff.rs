@@ -550,7 +550,10 @@ async fn changing_or_deleting_a_profile_requires_the_current_dependency_set() {
             .iter()
             .find(|row| row["profileId"] == profile["profileId"])
             .unwrap();
-        assert_eq!(selected["dependencies"], json!([request]));
+        assert_eq!(
+            selected["dependencies"],
+            json!([{ "chatId": b.chat, "requestId": request }])
+        );
         edit["revision"] = selected["revision"].clone();
         b.post(REFERENCES, edit).await;
         b.assert_status(&request, "revoked").await;
@@ -601,6 +604,85 @@ async fn changing_or_deleting_a_profile_requires_the_current_dependency_set() {
     assert_eq!(b.workspace(ungranted).await["isError"], true);
     b.assert_status(&request, "revoked").await;
     assert!(b.fill(handoff(&request)).await.is_err());
+}
+
+#[tokio::test]
+async fn profile_dependencies_distinguish_the_same_request_id_in_two_chats() {
+    let mut b = Browser::new().await;
+    let verification = b.verification(FIELD).await;
+    b.post(
+        REFERENCES,
+        json!({
+            "action": "save",
+            "name": "Shared login",
+            "accountId": b.account,
+            "reference": FIELD,
+            "verification": verification,
+        }),
+    )
+    .await;
+    let list = json!({ "action": "list" });
+    let request = id();
+    let first = b.chat.clone();
+    for index in 0..2 {
+        if index == 1 {
+            b.f.bearer = common::bearer_for_agent(&b.f.s, MAIN_AGENT_ID, "Other").await;
+            let run = cairn_installation::project_workspaces::authorize(&b.f.s, &b.f.bearer)
+                .await
+                .unwrap();
+            b.chat = text(&run, "chatId").to_owned();
+            assert_ne!(first, b.chat);
+        }
+        let profile = b.post(REFERENCES, list.clone()).await["profiles"][0].clone();
+        b.create(&request).await;
+        b.post(
+            REQUESTS,
+            json!({
+                "action": "approve",
+                "profileId": profile["profileId"],
+                "revision": profile["revision"],
+                "requestId": request,
+                "verification": verification,
+            }),
+        )
+        .await;
+    }
+    let catalog = b.post(REFERENCES, list.clone()).await;
+    let profile = &catalog["profiles"][0];
+    let dependencies = profile["dependencies"].as_array().unwrap();
+    assert_eq!(dependencies.len(), 2);
+    for chat in [&first, &b.chat] {
+        assert!(dependencies.contains(&json!({ "chatId": chat, "requestId": request })));
+    }
+    let public = common::relay_fixture::grant(&b.f.s, &["manage", "read"]).await;
+    for (endpoint, token) in [("/mcp", &public), ("/mcp-installation", &b.f.bearer)] {
+        let response = common::mcp_tool(
+            &b.app,
+            endpoint,
+            token,
+            "manage_secret_references",
+            json!({ "action": "list", "agentId": MAIN_AGENT_ID }),
+        )
+        .await;
+        no_values(&response);
+        assert_eq!(response["result"]["structuredContent"]["result"], catalog);
+    }
+    b.post(
+        REFERENCES,
+        json!({
+            "action": "delete",
+            "profileId": profile["profileId"],
+            "revision": profile["revision"],
+        }),
+    )
+    .await;
+    for chat in [first, b.chat.clone()] {
+        b.chat = chat;
+        assert_eq!(
+            b.post(REQUESTS, list.clone()).await["requests"][0]["status"],
+            "revoked"
+        );
+    }
 }
 
 #[tokio::test]
