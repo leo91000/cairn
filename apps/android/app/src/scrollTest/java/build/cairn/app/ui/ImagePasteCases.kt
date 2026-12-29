@@ -198,6 +198,19 @@ abstract class ImagePasteCases {
                 compose.onNodeWithTag("voice-lexicon").assertExists()
                 compose.onNodeWithText("Fermer").performClick()
                 compose.runOnIdle {
+                    vm.visualDraft =
+                        VisualDraft(
+                            "inaccessible",
+                            null,
+                            pinned = VisualFrame(source, comment = "private annotation"),
+                        )
+                }
+                compose.onNodeWithText("Oublier la capture d’un autre brouillon…").performClick()
+                compose.onNodeWithText("private annotation", substring = true).assertDoesNotExist()
+                compose.onNodeWithContentDescription("Capture annotée").assertDoesNotExist()
+                compose.onNodeWithText("Oublier la capture").performClick()
+                compose.runOnIdle {
+                    assertNull(vm.visualDraft)
                     vm.openCapture(chat.id, vm.draftScope, null, VisualFrame(source))
                 }
                 compose.onNodeWithText("Masquer").performClick()

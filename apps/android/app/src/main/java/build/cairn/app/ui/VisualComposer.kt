@@ -124,6 +124,35 @@ internal fun rememberVisualPicker(
     }
 }
 
+/** The original conversation may have disappeared while this draft was open. */
+@Composable
+internal fun ForeignCaptureNotice(vm: CairnViewModel, key: String, scope: String) {
+    val other = vm.visualDraft ?: return
+    if (other.draftKey == key || vm.draftScope != scope) return
+    var confirming by remember(other) { mutableStateOf(false) }
+    TextButton({ confirming = true }) { Text("Oublier la capture d’un autre brouillon…") }
+    if (confirming)
+        AlertDialog(
+            onDismissRequest = { confirming = false },
+            title = { Text("Oublier cette capture ?") },
+            text = {
+                Text(
+                    "Les annotations et la comparaison en cours seront perdues. Le message et ses pièces jointes seront conservés."
+                )
+            },
+            confirmButton = {
+                TextButton({
+                    if (vm.visualDraft === other && vm.canSaveChatDraft(key, scope))
+                        vm.visualDraft = null
+                    confirming = false
+                }) {
+                    Text("Oublier la capture")
+                }
+            },
+            dismissButton = { TextButton({ confirming = false }) { Text("Annuler") } },
+        )
+}
+
 /** A submission identifier says nothing about files added after a failed send. */
 internal fun ComposerState.imagesForAnnotation(visual: VisualDraft?) = attachments.filter {
     it.editableImage && it !in visual?.originals.orEmpty()
@@ -137,7 +166,8 @@ internal fun DraftImageAction(
     composer: ComposerState,
     enabled: Boolean,
 ) {
-    val images = composer.imagesForAnnotation(vm.visualDraft)
+    val visual = vm.visualDraft?.takeIf { it.draftKey == draftKey }
+    val images = composer.imagesForAnnotation(visual)
     if (images.isEmpty()) return
     var choose by remember { mutableStateOf(false) }
     val jobs = rememberCoroutineScope()
@@ -171,7 +201,7 @@ internal fun DraftImageAction(
         enabled = enabled,
     ) {
         Text(
-            if (vm.visualDraft?.pinned != null) "Comparer avec une pièce jointe"
+            if (visual?.pinned != null) "Comparer avec une pièce jointe"
             else "Annoter une pièce jointe"
         )
     }

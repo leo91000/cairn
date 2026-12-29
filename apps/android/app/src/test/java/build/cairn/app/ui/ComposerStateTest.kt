@@ -19,6 +19,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.mockwebserver.*
@@ -612,6 +613,8 @@ class ComposerStateTest {
         assertTrue(sentIds().isNotEmpty())
         val restored = checkNotNull(saver.restore(checkNotNull(saved)))
         assertEquals(sentIds().first(), restored.submissionId)
+        assertEquals(!pauseCreation, restored.attachments.single().uploadAttempted)
+        restored.persist(vm, context.draftKey, vm.draftScope, page)
         assertTrue(restored.attachments.single().uploadAttempted)
         answer = { _, _ -> null }
         open = true
@@ -631,6 +634,53 @@ class ComposerStateTest {
                 post.getValue("attachmentIds").jsonArray.single().jsonPrimitive.content,
             )
         }
+    }
+
+    private fun image(id: String) =
+        staged(id).copy(attachment = file(id).copy(kind = "image", mediaType = "image/png"))
+
+    @Test
+    fun `only images whose upload began are locked after a failure`() {
+        val pages = listOf(image("one"), image("two"))
+        val original = composer(files = pages)
+        answer = { _, path -> if (path == "/chats") refusal(503) else null }
+        original.sendAndWait(context(null))
+        assertEquals(pages, original.imagesForAnnotation(null))
+        answer = { method, _ -> if (method == "PUT") refusal(503) else null }
+        original.sendAndWait(context(null))
+        assertEquals(listOf(pages.last()), original.imagesForAnnotation(null))
+        val reopened = ComposerState(vm.chatDrafts.getValue(KEY))
+        assertEquals(listOf(pages.last()), reopened.imagesForAnnotation(null))
+    }
+
+    @Test
+    fun `a stale page cannot unlock an image attempted after the first PUT`() {
+        val original = composer(files = listOf(image("one"), image("two")))
+        val pending = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        answer = { method, path ->
+            if (method == "PUT" && path.endsWith("/one")) {
+                pending.countDown()
+                check(resume.await(20, TimeUnit.SECONDS))
+            }
+            if (method == "PUT" && path.endsWith("/two")) refusal(503) else null
+        }
+        original.persist(vm, CREATED, vm.draftScope, null)
+        original.send(vm, context(CREATED), "queue", false)
+        val stale =
+            try {
+                until { pending.count == 0L }
+                open = false
+                val snapshot = ComposerState(vm.chatDrafts.getValue(CREATED))
+                assertEquals("two", snapshot.imagesForAnnotation(null).single().attachment.id)
+                snapshot
+            } finally {
+                resume.countDown()
+            }
+        until { !vm.state.value.busy }
+        stale.persist(vm, CREATED, vm.draftScope, null)
+        assertTrue(stale.imagesForAnnotation(null).isEmpty())
+        assertTrue(vm.chatDrafts.getValue(CREATED).attachments.all { it.uploadAttempted })
     }
 
     @Test

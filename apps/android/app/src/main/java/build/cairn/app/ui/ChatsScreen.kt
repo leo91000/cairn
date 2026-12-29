@@ -2483,6 +2483,8 @@ internal fun ChatPage(
                                         }
                                     }
                                 }
+                                if (visual == null && !readOnly && !noAgent)
+                                    ForeignCaptureNotice(vm, draftKey, draftScope)
                                 if (visual != null) {
                                     if (readOnly || noAgent || visual.editing != composer.editing) {
                                         LaunchedEffect(visual) {

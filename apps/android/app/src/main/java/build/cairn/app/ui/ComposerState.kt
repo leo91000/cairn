@@ -254,11 +254,28 @@ private constructor(
             createdId = held.created
     }
 
+    /** Attempts made after a rotation snapshot must also lock the restored copy. */
+    private fun resumeUploads(held: ChatDraft?) {
+        if (held == null || attachments.none { it.editableImage }) return
+        attachments = attachments.map { image ->
+            if (
+                image.editableImage &&
+                    held.attachments.any {
+                        it.uploadAttempted && it.attachment.id == image.attachment.id
+                    }
+            )
+                image.copy(uploadAttempted = true)
+            else image
+        }
+    }
+
     fun persist(vm: CairnViewModel, key: String, scope: String, page: String?) {
         val previous = vm.chatDrafts[key]
         val writer = previous?.page
         val replaced = page != null && writer != null && writer != page
-        if (replaced || !vm.canSaveChatDraft(key, scope)) return
+        if (!vm.canSaveChatDraft(key, scope)) return
+        resumeUploads(previous)
+        if (replaced) return
         if (page != null) resumeCreation(previous)
         val next = draft(page)
         // The last draft written comes last, so its place picks it up again.
@@ -393,9 +410,7 @@ private constructor(
         // A restored page must know the retry identity even if creation or the first
         // attachment PUT is still waiting for its reply. Draft keys survive both operations.
         if (context.chatId == null) resumeCreation(vm.chatDrafts[context.draftKey])
-        attachments = attachments.map {
-            if (it.editableImage) it.copy(uploadAttempted = true) else it
-        }
+        resumeUploads(vm.chatDrafts[context.draftKey])
         sendingProvider = context.provider
         val direct =
             editing == null &&
@@ -447,7 +462,7 @@ private constructor(
         }
 
         val chatId = context.chatId ?: createdId ?: create(vm, context, plan)
-        upload(vm, chatId)
+        upload(vm, context.draftKey, chatId)
         // The conversation can move to a fallback while the files are in flight.
         val provider = sendingProvider
         val content =
@@ -559,12 +574,23 @@ private constructor(
     }
 
     /** Uploads the files this conversation does not hold yet. */
-    private suspend fun upload(vm: CairnViewModel, chatId: String) {
+    private suspend fun upload(vm: CairnViewModel, draftKey: String, chatId: String) {
         for (entry in attachments.toList()) {
             if (entry.localPath == null || entry.attachment.chatId == chatId) continue
             val key = entry.attachment.id
             uploadErrors.remove(key)
             uploadProgress[key] = 0f
+            if (entry.editableImage) {
+                // Commit only this attempt before suspension. Later files may never leave the
+                // device.
+                fun lock(items: List<DraftAttachment>) = items.map {
+                    if (it.attachment.id == key) it.copy(uploadAttempted = true) else it
+                }
+                attachments = lock(attachments)
+                vm.chatDrafts[draftKey]?.let { held ->
+                    vm.chatDrafts[draftKey] = held.copy(attachments = lock(held.attachments))
+                }
+            }
             val uploaded =
                 try {
                     vm.api.upload(
