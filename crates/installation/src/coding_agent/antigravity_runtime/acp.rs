@@ -1,4 +1,5 @@
 use super::{GEMINI, GOOGLE_CLOUD, failure, hook::Mode, turn};
+use crate::coding_agent::generic_runtime;
 use crate::platform::libc;
 use crate::{
     attachments,
@@ -181,6 +182,7 @@ fn compact_stop_tool(step: &mut Value) {
 /// receipt, delivery and provider-diagnostic handling as the headless adapter.
 pub(super) struct Session {
     client: Client<ChildStdin>,
+    catalog: bool,
     pub id: String,
     pub compact_available: bool,
     pending: Option<Prompt>,
@@ -471,6 +473,27 @@ fn offers_compaction(message: &Message, id: &str) -> Option<bool> {
 }
 
 impl Session {
+    pub async fn open_catalog(
+        child: &mut Child,
+        plan: &Value,
+        launch: &generic_runtime::Started,
+        previous: &str,
+    ) -> Result<Self> {
+        let (client, id) = generic_runtime::open(child, plan, launch, previous).await?;
+        Ok(Self {
+            client,
+            catalog: true,
+            id,
+            compact_available: false,
+            pending: None,
+            next_step: 0,
+            stderr: Arc::default(),
+            native_disk_diagnostics: false,
+            settles_subagents: false,
+            lasting_subagents: false,
+        })
+    }
+
     pub async fn open(
         child: &mut Child,
         plan: &Value,
@@ -612,6 +635,7 @@ impl Session {
         }
         Ok(Self {
             client,
+            catalog: false,
             id,
             compact_available: compact_available == Some(true),
             pending: None,
@@ -848,7 +872,7 @@ impl Session {
         wait: Duration,
         completed: Option<&Value>,
     ) -> (String, Option<NativeWarning>) {
-        if prompt.deferred_text.is_empty() && completed.is_none() {
+        if self.catalog || (prompt.deferred_text.is_empty() && completed.is_none()) {
             return (String::new(), None);
         }
         let mut errors = self
@@ -925,10 +949,20 @@ impl Session {
     }
 
     pub async fn events(&mut self, message: Message) -> Result<Vec<Event>> {
-        if let Some(supported) = offers_compaction(&message, &self.id) {
+        if !self.catalog
+            && let Some(supported) = offers_compaction(&message, &self.id)
+        {
             self.compact_available = supported;
         }
         match message {
+            Message::Request { id, method, params }
+                if self.catalog
+                    && method == "session/request_permission"
+                    && self.pending.as_ref().is_some_and(|p| !p.cancelling) =>
+            {
+                let outcome = generic_runtime::permission(&self.id, &params);
+                self.client.reply(id, Ok(outcome)).await?;
+            }
             Message::Request { id, method, params } => {
                 self.client.respond(id, method, params).await?;
             }
@@ -971,7 +1005,9 @@ impl Session {
                             ));
                         }
                         let released = prompt.release_presented(&mut self.next_step);
-                        let warning = if executor_warning(delta).is_some() {
+                        let warning = if self.catalog {
+                            None
+                        } else if executor_warning(delta).is_some() {
                             Some(DeferredText::Warning(delta.into()))
                         } else if presented_warning(delta) {
                             Some(DeferredText::Presented(delta.into()))
@@ -1010,6 +1046,13 @@ impl Session {
                                 "Antigravity returned an invalid tool call ID.",
                             ));
                         }
+                        // ACP tool details can contain credentials and arbitrary command
+                        // output. For catalog agents retain only typed activity, never
+                        // project native arguments or transcripts into the timeline.
+                        if self.catalog {
+                            update = generic_runtime::tool_activity(&update);
+                        }
+                        let id = text(&update, "toolCallId");
                         let new_tool = !prompt.tools.contains_key(id);
                         if prompt.tools.len() >= 16_384 && new_tool {
                             return Err(Error::bad_gateway(
@@ -1132,6 +1175,13 @@ impl Session {
                     ));
                 }
                 if let Err(error) = &result {
+                    if self.catalog {
+                        return Err(if error.code == -32000 {
+                            generic_runtime::auth_error()
+                        } else {
+                            Error::bad_gateway("The ACP agent rejected the prompt.")
+                        });
+                    }
                     if crate::coding_agent::acp::native_disk_failure(error) {
                         return Err(turn::antigravity_disk_error());
                     }
