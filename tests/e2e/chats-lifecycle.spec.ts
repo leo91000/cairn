@@ -2163,3 +2163,37 @@ test('a scheduled message starts a turn after its deadline despite intervening c
   expect(detail.messages[1].createdAt).toBeGreaterThanOrEqual(at)
   expect((await workspace.api(path)).followups ?? []).toHaveLength(0)
 })
+
+test('steering a previously confirmed queued false positive needs a new decision', async ({ page, workspace }) => {
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  await signIn(page, `/chats/${chat.id}`)
+  const composer = page.getByRole('textbox', { name: 'Message', exact: true })
+  await composer.fill('Review navigation fixture:chat-hang')
+  await page.getByRole('button', { name: 'Send', exact: true }).click()
+  await expect(page.getByTestId('message-delivered')).toBeVisible({ timeout: 15000 })
+
+  const fixture = 'ghp_0123456789abcdefghij'
+  const prompts: string[] = []
+  page.on('dialog', async (dialog) => {
+    prompts.push(dialog.message())
+    if (prompts.length === 2)
+      await dialog.dismiss()
+    else
+      await dialog.accept()
+  })
+  await composer.fill(fixture)
+  await page.getByRole('checkbox', { name: /Not a secret/ }).check()
+  await page.getByRole('button', { name: 'Send after this turn', exact: true }).click()
+  const queued = page.getByTestId('queued-message')
+  await expect(queued).toContainText(fixture)
+  const now = queued.getByRole('button', { name: 'Now', exact: true })
+  await now.click()
+  expect(prompts).toHaveLength(2)
+  await expect(queued).toContainText(fixture)
+  await now.click()
+  await expect(queued).toHaveCount(0)
+  await expect(page.locator('.activity-message').filter({ hasText: fixture })).toBeVisible()
+  expect(prompts).toHaveLength(3)
+  expect(prompts.join('')).not.toContain(fixture)
+  await page.getByRole('button', { name: 'Stop response', exact: true }).click()
+})

@@ -190,6 +190,7 @@ import {
   isExclusivelySuspended,
 } from '../run-status'
 import { secretDraft } from '../secret-draft'
+import { redactSecrets } from '../sensitive-text'
 import { phoneLayoutKey } from '../settings-paths'
 import { backgroundWait, identityColor } from '../signal'
 import { chatSkills } from '../skill-mentions'
@@ -2121,10 +2122,28 @@ async function update(message: ChatMessage, mode?: 'steer') {
   error.value = ''
   try {
     const reference = { chatId: message.chatId, messageId: message.id }
-    if (mode)
-      await editChatMessage(api, { ...reference, message: { ...message, mode, attachmentIds: message.attachments.map(attachment => attachment.id) } })
-    else
+    if (mode) {
+      const detected = redactSecrets(message.text) !== message.text
+      // The queue contains ordinary chat text. An earlier confirmation applied
+      // only to the original send, never to a later change in delivery.
+      // eslint-disable-next-line no-alert
+      if (detected && !window.confirm('This queued message may contain a secret. Send it to the agent now? Only confirm if the detection was wrong.'))
+        return
+      if (detected)
+        analytics.track('secret_reviewed', { action: 'include' })
+      await editChatMessage(api, {
+        ...reference,
+        message: {
+          ...message,
+          mode,
+          attachmentIds: message.attachments.map(attachment => attachment.id),
+          ...(detected ? { allowSensitiveText: true } : {}),
+        },
+      })
+    }
+    else {
       await deleteChatMessage(api, reference)
+    }
   }
   catch (e) {
     if (generation === compositionGeneration && message.chatId === selectedChatId.value)
