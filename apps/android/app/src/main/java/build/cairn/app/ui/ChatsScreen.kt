@@ -458,7 +458,10 @@ internal fun ChatPage(
 
     // A member the owner has not yet given any agent cannot start a conversation.
     val noAgent = id == null && state.usableAgents?.isEmpty() == true
-    val composerEnabled = !state.busy && !readOnly && !noAgent
+    // Observe the original writer's acknowledgement. The persistence effect reconciles
+    // this page before its restored text or attachment can be submitted again.
+    val acknowledged = vm.receiptFor(draftKey, composer.submissionId) != null
+    val composerEnabled = !state.busy && !readOnly && !noAgent && !acknowledged
     val composerFocus = remember { FocusRequester() }
     val focusManager = LocalFocusManager.current
     var writing by rememberSaveable(id) { mutableStateOf(false) }

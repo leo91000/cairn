@@ -40,6 +40,7 @@ import build.cairn.contracts.listUsableAgents
 import build.cairn.contracts.markRead
 import build.cairn.contracts.snoozeChat
 import java.io.IOException
+import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -197,6 +198,11 @@ internal constructor(
     internal var visualDraft by mutableStateOf<VisualDraft?>(null)
     internal val dictations = Dictations(application, viewModelScope)
     val chatDrafts = mutableMapOf<String, ChatDraft>()
+    private val receipts = androidx.compose.runtime.mutableStateMapOf<String, DraftReceipt>()
+
+    internal fun receiptFor(key: String, submissionId: String): DraftReceipt? =
+        receipts[key]?.takeIf { it.id == submissionId }
+
     // Retained pages may still try to save on disposal after deletion.
     private val deletedChatDrafts = mutableSetOf<String>()
 
@@ -210,6 +216,7 @@ internal constructor(
 
     fun discardDeletedChatDraft(chatId: String) {
         deletedChatDrafts.add(chatId)
+        receipts.remove(chatId)
         discardComposerTools(chatId)
         chatDrafts.remove(chatId)?.let { files.discard(it.attachments) }
     }
@@ -258,24 +265,13 @@ internal constructor(
         if (!open) draftRevision++
     }
 
-    /** Forgets the message just sent, whether or not its page is still open. */
-    fun draftSent(key: String, text: String, open: Boolean) {
+    /** A rotated page can still hold this reservation after its original writer finishes. */
+    internal fun draftSent(key: String, receipt: DraftReceipt, open: Boolean) {
+        val held = chatDrafts[key]?.takeIf { it.submissionId == receipt.id } ?: return
+        receipts[key] = receipt
         discardComposerTools(key)
-        val held = chatDrafts[key]?.takeIf { it.text.trim() == text } ?: return
         chatDrafts[key] =
-            held.copy(
-                text = "",
-                attachments = emptyList(),
-                rejected = emptyList(),
-                editing = null,
-                submissionId = "",
-                submissionKey = "",
-                submissionProvider = "",
-                submissionModel = "",
-                submissionMovedKey = "",
-                page = held.page.takeIf { open }.orEmpty(),
-                created = null,
-            )
+            receipt.remaining(held).copy(page = if (open || held.page == null) held.page else "")
         if (!open) draftRevision++
     }
 
@@ -320,6 +316,7 @@ internal constructor(
         if (scope != null) draftScope = scope
         chatDrafts.values.forEach { files.discard(it.attachments) }
         chatDrafts.clear()
+        receipts.clear()
         deletedChatDrafts.clear()
         sentDrafts.clear()
     }
@@ -1540,6 +1537,37 @@ data class ChatDraft(
 ) {
     val kept
         get() = text.isNotBlank() || attachments.isNotEmpty()
+}
+
+/**
+ * Only the latest successful reservation for a draft is kept in memory. An older page can clear
+ * exactly the submitted files and unchanged text without retaining a second message body.
+ */
+internal class DraftReceipt(sent: ChatDraft) {
+    val id = sent.submissionId
+    private val body = fingerprint(sent.text)
+    private val attachments = sent.attachments.mapTo(mutableSetOf()) { it.attachment.id }
+    private val rejected = sent.rejected.mapTo(mutableSetOf()) { it.id }
+    private val editing = sent.editing
+
+    private fun fingerprint(text: String) =
+        MessageDigest.getInstance("SHA-256").digest(text.toByteArray())
+
+    fun remaining(draft: ChatDraft): ChatDraft {
+        require(id.isNotBlank() && id == draft.submissionId)
+        return draft.copy(
+            text = if (body.contentEquals(fingerprint(draft.text))) "" else draft.text,
+            attachments = draft.attachments.filterNot { it.attachment.id in attachments },
+            rejected = draft.rejected.filterNot { it.id in rejected },
+            editing = draft.editing.takeUnless { it == editing },
+            submissionId = "",
+            submissionKey = "",
+            submissionProvider = "",
+            submissionModel = "",
+            submissionMovedKey = "",
+            created = null,
+        )
+    }
 }
 
 /** Where a conversation starts: an agent, and a project or every project it may use. */

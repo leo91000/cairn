@@ -269,11 +269,24 @@ private constructor(
         }
     }
 
+    private fun acknowledge(receipt: DraftReceipt) {
+        if (submissionId != receipt.id) return
+        val remaining = receipt.remaining(draft(null))
+        if (remaining.text.isEmpty()) field.clearText()
+        attachments = remaining.attachments
+        rejected = remaining.rejected
+        editing = remaining.editing
+        createdId = null
+        uploadErrors.clear()
+        forgetSubmission()
+    }
+
     fun persist(vm: CairnViewModel, key: String, scope: String, page: String?) {
         val previous = vm.chatDrafts[key]
         val writer = previous?.page
         val replaced = page != null && writer != null && writer != page
         if (!vm.canSaveChatDraft(key, scope)) return
+        vm.receiptFor(key, submissionId)?.let(::acknowledge)
         resumeUploads(previous)
         if (replaced) return
         if (page != null) resumeCreation(previous)
@@ -384,6 +397,10 @@ private constructor(
         /** What the conversation keeps working toward, when this message sets its goal. */
         objective: String? = null,
     ) {
+        vm.receiptFor(context.draftKey, submissionId)?.let {
+            acknowledge(it)
+            return
+        }
         vm.perform {
             try {
                 sendingDraft(context.draftKey) {
@@ -464,8 +481,9 @@ private constructor(
             )
         }
 
+        val submitted = draft(page = null)
         val chatId = context.chatId ?: createdId ?: create(vm, context, plan)
-        upload(vm, context.draftKey, chatId)
+        upload(vm, context.draftKey, chatId, submitted.attachments)
         // The conversation can move to a fallback while the files are in flight.
         val provider = sendingProvider
         val content =
@@ -475,11 +493,12 @@ private constructor(
                 reasoning = reasoning,
                 speed = speed,
             )
-        val edited = editing
+        val edited = submitted.editing
+        val messageId = submitted.submissionId
         if (edited == null)
             outgoing =
                 ChatMessage(
-                    id = submissionId,
+                    id = messageId,
                     chatId = chatId,
                     text = content.text,
                     model = content.model,
@@ -487,15 +506,15 @@ private constructor(
                     mode = mode,
                     status = "sending",
                     createdAt = System.currentTimeMillis(),
-                    attachments = attachments.map { it.attachment },
+                    attachments =
+                        attachments.map { it.attachment }.filter { it.id in content.attachmentIds },
                     provider = content.provider,
                     plan = plan,
                     speed = content.speed.orEmpty(),
                 )
-        if (direct && context.chatId != null) context.launch(submissionId)
+        if (direct && context.chatId != null) context.launch(messageId)
         try {
             if (edited == null) {
-                val messageId = submissionId
                 vm.api.sendChatMessage(
                     SendChatMessageInput(
                         chatId = chatId,
@@ -523,7 +542,7 @@ private constructor(
                         "coding_agent" to provider.ifEmpty { null },
                         "mode" to if (direct && mode != "steer") "send" else mode,
                         "plan_mode" to plan,
-                        "attachment_count" to attachments.size,
+                        "attachment_count" to submitted.attachments.size,
                         "plan_approval" to (planApproval != null),
                     ),
                 )
@@ -542,9 +561,11 @@ private constructor(
             }
             throw e
         }
-        if (planApproval == null) vm.draftSent(context.draftKey, text.trim(), context.open())
+        val receipt = DraftReceipt(submitted)
+        if (planApproval == null) vm.draftSent(context.draftKey, receipt, context.open())
         context.sent()
-        clear(vm.files)
+        acknowledge(receipt)
+        vm.files.discard(submitted.attachments)
         if (context.chatId == null) opened(vm, context, chatId, plan)
     }
 
@@ -577,8 +598,13 @@ private constructor(
     }
 
     /** Uploads the files this conversation does not hold yet. */
-    private suspend fun upload(vm: CairnViewModel, draftKey: String, chatId: String) {
-        for (entry in attachments.toList()) {
+    private suspend fun upload(
+        vm: CairnViewModel,
+        draftKey: String,
+        chatId: String,
+        submitted: List<DraftAttachment>,
+    ) {
+        for (entry in submitted) {
             if (entry.localPath == null || entry.attachment.chatId == chatId) continue
             val key = entry.attachment.id
             uploadErrors.remove(key)

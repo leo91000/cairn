@@ -660,6 +660,81 @@ class ComposerStateTest {
         }
     }
 
+    @Test
+    fun `a successful upload clears the restored composer and its retained snapshot`() =
+        rotateBeforeAccepted(edit = false)
+
+    @Test
+    fun `a successful upload preserves edits made on the restored page`() =
+        rotateBeforeAccepted(edit = true)
+
+    private fun rotateBeforeAccepted(edit: Boolean) {
+        val sentImage = image("sent-image").copy(visualRole = VisualRole.Capture)
+        val later = if (edit) listOf(image("later")) else emptyList()
+        val caption = "Capture"
+        val nextText = if (edit) "Next message" else ""
+        val original = composer(caption, listOf(sentImage))
+        val pending = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        answer = { method, _ ->
+            if (method == "PUT") {
+                pending.countDown()
+                check(resume.await(20, TimeUnit.SECONDS))
+            }
+            null
+        }
+        original.persist(vm, CREATED, vm.draftScope, null)
+        original.send(vm, context(CREATED), "queue", false)
+        val saver = ComposerState.saver(null)
+        val restored =
+            try {
+                until { pending.count == 0L }
+                open = false
+                val saved = with(saver) { SaverScope { true }.save(original) }
+                val page = checkNotNull(saver.restore(checkNotNull(saved)))
+                assertTrue(page.submissionId.isNotBlank())
+                if (edit) {
+                    page.field.setTextAndPlaceCursorAtEnd(nextText)
+                    page.attachments = page.attachments + later
+                }
+                page.persist(vm, CREATED, vm.draftScope, null)
+                page
+            } finally {
+                resume.countDown()
+            }
+        until { !vm.state.value.busy }
+        assertEquals(1, sent)
+        assertFalse(java.io.File(checkNotNull(sentImage.localPath)).exists())
+        fun assertRemaining(draft: ChatDraft) {
+            assertEquals(nextText, draft.text)
+            assertEquals(later, draft.attachments)
+            assertEquals("", draft.submissionId)
+        }
+        assertRemaining(vm.chatDrafts.getValue(CREATED))
+        // A send event may race the first persistence effect after acknowledgement.
+        val late = ComposerState(restored.draft(null))
+        late.send(vm, context(CREATED), "queue", false)
+        assertFalse(vm.state.value.busy)
+        assertRemaining(late.draft(null))
+        restored.persist(vm, CREATED, vm.draftScope, null)
+        assertRemaining(restored.draft(null))
+        assertRemaining(vm.chatDrafts.getValue(CREATED))
+        assertEquals(
+            caption,
+            posts("/chats/$CREATED/messages").single().getValue("text").jsonPrimitive.content,
+        )
+        if (edit) {
+            assertTrue(java.io.File(checkNotNull(later.single().localPath)).exists())
+            open = true
+            restored.sendAndWait(context(CREATED))
+            assertEquals(2, sentIds().distinct().size)
+            assertEquals(
+                listOf("sent-image", "later"),
+                calls.filter { it.first == "PUT" }.map { it.second.substringAfterLast('/') },
+            )
+        }
+    }
+
     private fun image(id: String) =
         staged(id).copy(attachment = file(id).copy(kind = "image", mediaType = "image/png"))
 
@@ -760,8 +835,9 @@ class ComposerStateTest {
         val bitmap =
             android.graphics.Bitmap.createBitmap(2, 2, android.graphics.Bitmap.Config.ARGB_8888)
         vm.visualDraft = VisualDraft(KEY, null, pinned = VisualFrame(bitmap))
-        vm.chatDrafts[KEY] = ChatDraft(text = "draft")
-        vm.draftSent(KEY, "draft", open = true)
+        val sent = ChatDraft(text = "draft", submissionId = "accepted")
+        vm.chatDrafts[KEY] = sent
+        vm.draftSent(KEY, DraftReceipt(sent), open = true)
         assertNull(vm.dictations[KEY])
         assertNull(vm.visualDraft)
     }
