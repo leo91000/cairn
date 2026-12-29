@@ -398,8 +398,10 @@ mod waits;
 
 pub use waits::*;
 
+mod comparisons;
 mod delegated_tasks;
 
+pub use comparisons::*;
 pub use delegated_tasks::*;
 
 #[cfg(test)]

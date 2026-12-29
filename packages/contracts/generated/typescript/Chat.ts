@@ -23,8 +23,12 @@ import type { SideQuestionUnavailable } from './SideQuestionUnavailable'
 
 export interface Chat {
 /**
- * Confirmed send times for the calendar. Message bodies are detail-only.
+ * This conversation groups two model trials. Fetch results separately.
  */
+  isComparison?: boolean
+  /**
+   * Confirmed send times for the calendar. Message bodies are detail-only.
+   */
   scheduledTimes?: number[]
   followups?: Array<ChatFollowup>
   id: string
