@@ -27,6 +27,7 @@ internal class SensitiveDraft : InputTransformation {
     private var next = 1
     private var reviewedText = ""
     private var included by mutableStateOf(emptySet<String>())
+    var confirmSend by mutableStateOf<Pair<String, Boolean>?>(null)
 
     private fun capture(value: String, existing: Set<String>): String {
         var marker: String
@@ -40,33 +41,59 @@ internal class SensitiveDraft : InputTransformation {
     override fun TextFieldBuffer.transformInput() {
         val candidate = asCharSequence().toString()
         if (candidate == originalText.toString()) return
+        mask()
+    }
+
+    private fun TextFieldBuffer.mask(manual: String? = null) {
         revoke()
+        val candidate = asCharSequence().toString()
         val markers = hiddenMarker.findAll(candidate).map { it.value }.toSet()
-        values.keys.retainAll(markers)
         val replacements =
             sensitiveText
                 .findAll(candidate)
                 .map {
-                    it.range to capture(it.value, markers)
+                    // A surrounding assignment may cover this paste. Expand only its fresh marker.
+                    val original =
+                        if (manual == null) it.value
+                        else it.value.replace(manual, values.getValue(manual))
+                    it.range to capture(original, markers)
                 }
                 .toList()
-        if (replacements.isEmpty()) return
         replacements.asReversed().forEach { (range, marker) ->
             replace(range.first, range.last + 1, marker)
         }
-        Analytics.secretDetected(replacements.size)
+        reconcile(asCharSequence().toString())
+        if (replacements.isNotEmpty()) Analytics.secretDetected(replacements.size)
+    }
+
+    /** Undo and redo can bypass the IME input transformation. */
+    fun reconcile(text: String) {
+        if (reviewedText != text && included.isNotEmpty()) revoke()
+        if (values.isEmpty()) return
+        val remaining = mutableSetOf<String>()
+        hiddenMarker.findAll(text).forEach {
+            if (!remaining.add(it.value)) values.remove(it.value)
+        }
+        values.keys.retainAll(remaining)
     }
 
     fun hide(field: TextFieldState, value: String) {
-        revoke()
         field.edit {
             val marker =
                 capture(value, hiddenMarker.findAll(asCharSequence()).map { it.value }.toSet())
             val start = selection.min
             replace(start, selection.max, marker)
             selection = TextRange(start + marker.length)
+            mask(marker)
         }
         Analytics.secretReviewed("hide")
+    }
+
+    /** Reopening an existing queued message starts a new review, with no inherited approvals. */
+    fun editQueued(text: String): String {
+        clear()
+        val reserved = hiddenMarker.findAll(text).map { it.value }.toSet()
+        return sensitiveText.replace(text) { capture(it.value, reserved) }
     }
 
     fun clear() {
@@ -77,6 +104,7 @@ internal class SensitiveDraft : InputTransformation {
     fun revoke() {
         reviewedText = ""
         included = emptySet()
+        confirmSend = null
     }
 
     fun canInclude(marker: String, text: String) =
@@ -85,8 +113,10 @@ internal class SensitiveDraft : InputTransformation {
     fun included(marker: String, text: String) =
         marker in included && reviewedText == text && canInclude(marker, text)
 
+    fun needsConfirmation(text: String) = included.isNotEmpty() && reviewedText == text
+
     fun include(marker: String, text: String) {
-        require(canInclude(marker, text))
+        if (!canInclude(marker, text)) return
         if (reviewedText != text) revoke()
         reviewedText = text
         included = included + marker
@@ -105,6 +135,7 @@ internal class SensitiveDraft : InputTransformation {
                 .forEach {
                     replace(it.range.first, it.range.last + 1, "")
                 }
+            mask()
         }
         Analytics.secretReviewed("remove")
     }
@@ -129,8 +160,9 @@ internal class SensitiveDraft : InputTransformation {
 internal fun SensitiveDraftReview(composer: ComposerState, enabled: Boolean) {
     val text = composer.text
     val markers = remember(text) { hiddenMarker.findAll(text).map { it.value }.distinct().toList() }
-    if (markers.isEmpty()) return
     val review = composer.review
+    SideEffect { review.reconcile(text) }
+    if (markers.isEmpty()) return
     var open by remember(composer) { mutableStateOf(false) }
     TextButton(
         onClick = { open = true },
@@ -178,4 +210,35 @@ internal fun SensitiveDraftReview(composer: ComposerState, enabled: Boolean) {
             },
             confirmButton = { TextButton(onClick = { open = false }) { Text("Fermer") } },
         )
+}
+
+@Composable
+internal fun ConfirmSensitiveSend(
+    review: SensitiveDraft,
+    enabled: Boolean,
+    send: (String, Boolean) -> Unit,
+) {
+    val (mode, plan) = review.confirmSend ?: return
+    AlertDialog(
+        onDismissRequest = review::revoke,
+        properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
+        title = { Text("Envoyer en clair ?") },
+        text = {
+            Text(
+                "Les passages sélectionnés seront visibles dans la conversation et enregistrés dans l’historique. Confirmez uniquement les fausses alertes."
+            )
+        },
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    review.confirmSend = null
+                    send(mode, plan)
+                },
+                enabled = enabled,
+            ) {
+                Text("Envoyer en clair")
+            }
+        },
+        dismissButton = { TextButton(onClick = review::revoke) { Text("Garder masqué") } },
+    )
 }

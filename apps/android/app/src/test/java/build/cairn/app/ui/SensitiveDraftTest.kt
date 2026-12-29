@@ -1,6 +1,7 @@
 package build.cairn.app.ui
 
 import androidx.compose.runtime.saveable.SaverScope
+import androidx.compose.ui.text.TextRange
 import build.cairn.app.data.*
 import java.io.File
 import kotlinx.serialization.json.*
@@ -17,6 +18,61 @@ class SensitiveDraftTest {
     fun largeQuotedAssignmentsAreHandledWithoutRecursion() {
         val longValue = "x".repeat(45000)
         assertEquals("⟦masqué 0⟧", safeDraftText("password: '$longValue'"))
+    }
+
+    @Test
+    fun manualPasteWithinQuotedAssignmentKeepsOneReviewAndOnlyTheNewValue() {
+        val composer = ComposerState(ChatDraft(text = "password=''"))
+        composer.field.edit { selection = TextRange(length - 1) }
+        composer.review.hide(composer.field, "example")
+        val marker = hiddenMarker.matchEntire(composer.text)!!.value
+        assertTrue(composer.ready)
+        composer.review.include(marker, composer.text)
+        assertEquals(
+            "password='example'",
+            composer.review.forDelivery(composer.text, composer.text),
+        )
+        composer.field.edit {
+            replace(0, length, "password='$marker'")
+            with(composer.review) { transformInput() }
+        }
+        val outer = hiddenMarker.matchEntire(composer.text)!!.value
+        assertNotEquals(marker, outer)
+        composer.review.include(outer, composer.text)
+        assertEquals(
+            "password='$marker'",
+            composer.review.forDelivery(composer.text, composer.text),
+        )
+    }
+
+    @Test
+    fun switchingProjectsRevokesConsentAndForgetsTheOriginal() {
+        val composer = ComposerState(ChatDraft())
+        composer.review.hide(composer.field, "fixture")
+        val marker = composer.text
+        composer.review.include(marker, marker)
+        composer.project = "another"
+        composer.project = ""
+        assertEquals(marker, composer.review.forDelivery(marker, marker))
+        assertFalse(composer.review.canInclude(marker, composer.text))
+    }
+
+    @Test
+    fun duplicatedMarkerCannotBeIncludedEvenWhenRestored() {
+        val composer = ComposerState(ChatDraft())
+        composer.review.hide(composer.field, "fixture")
+        val marker = composer.text
+        composer.review.include(marker, marker)
+        composer.field.edit {
+            replace(length, length, marker)
+            with(composer.review) { transformInput() }
+        }
+        composer.field.edit {
+            replace(0, marker.length, "")
+            with(composer.review) { transformInput() }
+        }
+        assertFalse(composer.review.canInclude(marker, composer.text))
+        assertEquals(marker, composer.review.forDelivery(marker, marker))
     }
 
     @Test

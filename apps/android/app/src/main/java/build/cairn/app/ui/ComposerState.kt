@@ -89,7 +89,14 @@ private constructor(
 
     /** Where a new conversation starts. */
     var agent by mutableStateOf(draft.target?.agent.orEmpty())
-    var project by mutableStateOf(draft.target?.project.orEmpty())
+    private var projectId by mutableStateOf(draft.target?.project.orEmpty())
+    var project: String
+        get() = projectId
+        set(value) {
+            if (value != projectId) review.clear()
+            projectId = value
+        }
+
     var agentProposed by mutableStateOf(draft.agentProposed)
 
     /** The conversation created for a first message that has yet to reach it. */
@@ -182,7 +189,7 @@ private constructor(
         // Its agent may have been edited or deleted since the choice.
         val previous = catalog.ifEmpty { providerOf(agent) }
         val kept = codingAgent.isNotEmpty() || previous == providerOf(next)
-        if (agent != next) review.revoke()
+        if (agent != next) review.clear()
         agent = next
         if (kept) return
         model = ""
@@ -309,8 +316,7 @@ private constructor(
     /** [agentProvider] is null until the agent is read: the server then keeps picking its own. */
     fun edit(message: ChatMessage, agentProvider: String?) {
         editing = message.id
-        review.clear()
-        field.setTextAndPlaceCursorAtEnd(safeDraftText(message.text))
+        field.setTextAndPlaceCursorAtEnd(review.editQueued(message.text))
         provider = message.provider.ifBlank { agentProvider.orEmpty() }
         forgetCatalog()
         model = message.model

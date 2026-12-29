@@ -6,6 +6,7 @@ import android.content.ClipboardManager
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.SemanticsActions
@@ -25,6 +26,41 @@ import org.junit.Assert.*
 
 abstract class ImagePasteCases {
     @get:Rule val compose = createAndroidComposeRule<ComponentActivity>()
+
+    @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+    @Test
+    fun editorUndoAndRedoNeverRestoreAPrivateValueOrItsApproval() {
+        val composer = ComposerState(ChatDraft())
+        compose.setContent {
+            CairnTheme {
+                Column {
+                    BasicTextField(state = composer.field, inputTransformation = composer.review)
+                    SensitiveDraftReview(composer, enabled = true)
+                }
+            }
+        }
+        val value = "ghp_0123456789abcdefghij"
+        compose.onNode(hasSetTextAction()).performTextInput(value)
+        val marker = compose.runOnIdle {
+            hiddenMarker.matchEntire(composer.text)!!.value.also {
+                composer.review.include(it, composer.text)
+            }
+        }
+        compose.runOnIdle {
+            assertTrue(composer.field.undoState.canUndo)
+            composer.field.undoState.undo()
+        }
+        compose.runOnIdle {
+            assertEquals("", composer.text)
+            assertTrue(composer.field.undoState.canRedo)
+            composer.field.undoState.redo()
+        }
+        compose.runOnIdle {
+            assertEquals(marker, composer.text)
+            assertFalse(composer.review.included(marker, composer.text))
+            assertEquals(marker, composer.review.forDelivery(composer.text, composer.text))
+        }
+    }
 
     @Test fun pastedImageJoinsTheAttachmentsAndIsSentWithTheMessage() = conversation(false)
 
@@ -216,6 +252,7 @@ abstract class ImagePasteCases {
                     return
                 }
                 compose.onNodeWithTag("conversation-send").assertIsEnabled().performClick()
+                compose.onNodeWithText("Envoyer en clair").performClick()
                 compose.waitUntil(15000) { sent.isNotEmpty() }
                 assertEquals(
                     "before \n$second after",

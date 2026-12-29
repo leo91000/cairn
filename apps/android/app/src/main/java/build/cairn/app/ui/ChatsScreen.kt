@@ -728,6 +728,7 @@ internal fun ChatPage(
     val defaultReasoning = inheritedAssistant?.reasoning.orEmpty()
     val defaultSpeed = inheritedAssistant?.speed.orEmpty()
     fun chooseProvider(value: String) {
+        if (value != chosenProvider) composer.review.clear()
         val saved = editedMessage?.takeIf { editedProvider == value }
         setResumeReasoningIntent(ResumeReasoningIntent.Untouched)
         composer.provider = value
@@ -830,8 +831,15 @@ internal fun ChatPage(
         requestedMode: String,
         plan: Boolean = planRequested,
         planApproval: PlanApproval? = null,
+        confirmed: Boolean = false,
     ) {
         if (readOnly || noAgent) return
+        if (
+            planApproval == null && !confirmed && composer.review.needsConfirmation(composer.text)
+        ) {
+            composer.review.confirmSend = requestedMode to plan
+            return
+        }
         // Editing a queued message keeps what it is: only a new message sets or changes the goal.
         val command =
             if (planApproval != null || composer.editing != null) null
@@ -867,6 +875,12 @@ internal fun ChatPage(
                 openChat = openChat,
             )
         composer.send(vm, context, mode, plan, planApproval, objective)
+    }
+    DisposableEffect(composer, chat?.agentId, chat?.projectId) {
+        onDispose { composer.review.clear() }
+    }
+    ConfirmSensitiveSend(composer.review, composerEnabled) { mode, plan ->
+        send(mode, plan, confirmed = true)
     }
     fun edit(message: ChatMessage) {
         if (!composer.isEmpty) {

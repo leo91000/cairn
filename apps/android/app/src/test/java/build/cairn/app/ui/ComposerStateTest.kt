@@ -684,6 +684,24 @@ class ComposerStateTest {
     }
 
     @Test
+    fun `editing a queued false positive allows fresh selective inclusion`() {
+        val composer = composer("")
+        val first = "ghp_0123456789abcdefghij"
+        val second = "Bearer SyntheticFixture000"
+        composer.edit(ChatMessage(id = QUEUED, text = "$first or $second"), "claude")
+        val markers = hiddenMarker.findAll(composer.text).map { it.value }.toList()
+        assertEquals(2, markers.distinct().size)
+        assertFalse(composer.draft(null).toString().contains(first))
+        assertFalse(composer.draft(null).toString().contains(second))
+        composer.review.include(markers.last(), composer.text)
+        composer.sendAndWait(context(CREATED))
+        val edit = calls.single { it.second == "/chats/$CREATED/messages/$QUEUED" }
+        val body = wireJson.parseToJsonElement(edit.third).jsonObject
+        assertEquals("${markers.first()} or $second", body.getValue("text").jsonPrimitive.content)
+        assertTrue(body.getValue("allowSensitiveText").jsonPrimitive.boolean)
+    }
+
+    @Test
     fun `an edited message shows no copy of itself while it is saved`() {
         val composer = composer("")
         composer.edit(

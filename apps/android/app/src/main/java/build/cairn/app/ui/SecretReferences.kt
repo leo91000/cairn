@@ -167,7 +167,7 @@ internal fun ReferencePicker(
         Field(
             "Référence op://",
             value.reference,
-            { choose(ReferenceSelection(value.accountId, protectedComment(it).trim())) },
+            { choose(ReferenceSelection(value.accountId, protectedComment(it))) },
             enabled = enabled,
             keyboardOptions = InputKeyboards.Password,
         )

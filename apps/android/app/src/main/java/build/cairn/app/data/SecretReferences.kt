@@ -47,7 +47,7 @@ internal data class ReferenceSelection(
 
     fun write(body: JsonObjectBuilder) {
         body.put("accountId", accountId)
-        body.put("reference", reference)
+        body.put("reference", reference.trim())
     }
 }
 
