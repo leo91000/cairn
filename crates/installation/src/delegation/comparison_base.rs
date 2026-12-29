@@ -1,6 +1,8 @@
 //! A comparison pins a single authorized branch tip before admitting either
 //! candidate. Preparation of either workspace (including retries after a
 //! restart) reads only the captured objects, never the moving branch.
+pub(crate) mod preparations;
+
 use super::snapshot;
 use crate::{
     authorization::Authorization,

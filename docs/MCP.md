@@ -301,6 +301,14 @@ and quota can change after the preview.
    conversation. Neither is available on an unselected trial.
    Normal environment expiration rules apply.
 
+The 30-second execute deadline still applies. When Git preparation takes
+more than 15 seconds, repeat the identical preview or start call in another
+execute request. Use the same authorization and request ID. The manager
+can finish preparing Git objects in the background. It retains up to four
+pending MCP transfers and discards unclaimed results after two minutes.
+Only a live, reauthorized request can publish conversations. After a
+restart, an unpublished preparation starts over.
+
 The parent spends no model turn. Both children use the same immutable
 shallow Git snapshot of the configured base branch. The local source's
 uncommitted edits are excluded. The initial detached checkouts have no

@@ -9,7 +9,7 @@ pub(super) fn acknowledge(db: &Db<'_>, chat_id: &str, message_id: &str) -> Resul
     };
     if chat.lifecycle == ConversationLifecycle::Active && message.status != MessageStatus::Cancelled
     {
-        crate::delegation::comparison::delivered(db, chat_id, message_id)?;
+        crate::delegation::comparison::delivered(db, chat_id, message_id, false)?;
     }
     let settled =
         message.status == MessageStatus::Delivered || message.status == MessageStatus::Cancelled;

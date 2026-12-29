@@ -1416,6 +1416,15 @@ impl Chat<'_> {
         let prior_request = self.proposal_request.clone();
         self.acknowledge(text(&plan["execution"], "messageId"))
             .await?;
+        // A replayed user item may have acknowledged the same message before
+        // turn/start. Only its successful reply identifies a new trial attempt.
+        if plan["comparison"] == true {
+            self.emit(json!({
+                "type": "comparison.accepted",
+                "messageId": plan["execution"]["messageId"],
+            }))
+            .await?;
+        }
         if continuing && plan["backend"] == "native" && prior_request.is_some() {
             self.proposal_request = prior_request;
         }

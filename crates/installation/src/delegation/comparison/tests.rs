@@ -88,6 +88,14 @@ async fn finish(s: &Service, chat: &str, status: RunStatus, reply: &str) {
     s.chat_acknowledge(chat, text(&run["chatExecution"], "messageId"))
         .await
         .unwrap();
+    if run["snapshot"]["agent"]["provider"] == "codex" {
+        let chat = chat.to_owned();
+        let message = text(&run["chatExecution"], "messageId").to_owned();
+        s.store
+            .transaction(move |db| delivered(db, &chat, &message, true))
+            .await
+            .unwrap();
+    }
     s.store
         .save_checkpoint_boundary(chat, json!({ "workspaceInitialized": true }))
         .await
@@ -754,6 +762,13 @@ async fn a_switch_is_an_intervention_but_not_proof_of_delivery() {
         })
         .await
         .unwrap();
+    let replacement = f.s.store.run(&a).await.unwrap();
+    stage_model(&f.s, &replacement, &json!({"model":"gpt-5.5"}))
+        .await
+        .unwrap();
+    let message = text(&replacement["chatExecution"], "messageId");
+    // A resumed thread confirms the original input, but the new start fails.
+    f.s.chat_acknowledge(&a, message).await.unwrap();
     let result = read(&f.s, parent).await;
     assert_eq!(result["candidates"][0]["intervened"], true);
     assert_eq!(result["candidates"][0]["observedModel"], "gpt-5.4");
@@ -1157,8 +1172,8 @@ async fn historical_steering_and_duplicate_acknowledgements_preserve_observation
                 &json!({"messageId":message}),
                 &json!({"outcome":"standard"}),
             )?;
-            delivered(db, &chat, &id())?;
-            delivered(db, &chat, &message)
+            delivered(db, &chat, &id(), false)?;
+            delivered(db, &chat, &message, true)
         })
         .await
         .unwrap();
@@ -1238,4 +1253,58 @@ async fn restarted_manager_admits_the_same_pair_sequentially_in_one_slot() {
         assert_eq!(completed["candidates"][index]["state"], "complete");
     }
     manager.shutdown.cancel();
+}
+
+#[tokio::test]
+async fn both_mcp_workers_can_resume_git_preparation_without_a_background_launch() {
+    use crate::mcp_server::code_mode::{self, Authorization as Caller};
+    use std::time::Duration;
+
+    let f = Fixture::new("local").await;
+    f.s.code_mode.use_worker(crate::common::plugin_worker());
+    let agent =
+        f.s.store
+            .put_agent_fixture(json!({
+                "id": id(),
+                "access": { "installation": true },
+            }))
+            .await
+            .unwrap();
+    let bearer = bearer_for_agent(&f.s, text(&agent, "id"), "Compare models").await;
+    for auth in [
+        Caller::Public(vec!["manage".into(), "run".into()], None),
+        Caller::Installation(bearer),
+    ] {
+        let args = request(&f).await;
+        let before = f.s.chat_list().await.unwrap().len();
+        let execute = || {
+            Box::pin(code_mode::call(
+                &f.s,
+                auth.clone(),
+                "execute",
+                json!({
+                    "code": "return await cairn.start_model_comparison(input);",
+                    "input": args,
+                }),
+            ))
+        };
+        // Force the transport's polling window to expire during the local clone.
+        let pending = comparison_base::preparations::TEST_WAIT
+            .scope(Duration::ZERO, execute())
+            .await
+            .unwrap();
+        assert_eq!(pending["isError"], true, "{pending}");
+        assert!(
+            pending["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Preparing the Git comparison")
+        );
+        assert_eq!(f.s.chat_list().await.unwrap().len(), before);
+        let done = execute().await.unwrap();
+        assert_ne!(done["isError"], true, "{done}");
+        assert_eq!(f.s.chat_list().await.unwrap().len(), before + 3);
+        assert_eq!(execute().await.unwrap(), done);
+        assert_eq!(f.s.chat_list().await.unwrap().len(), before + 3);
+    }
 }

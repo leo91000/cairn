@@ -33,6 +33,25 @@ pub(crate) enum Authorization {
 
 impl Authorization {
     async fn invoke(&self, s: &Arc<Service>, name: &str, args: Value) -> Result<Value> {
+        if matches!(name, "preview_model_comparison" | "start_model_comparison") {
+            let caller = match self {
+                Self::Public(_, credential) => format!(
+                    "public:{}",
+                    crate::auth::digest(credential.as_deref().unwrap_or_default())
+                ),
+                Self::Installation(bearer) => {
+                    format!("installation:{}", crate::auth::digest(bearer))
+                }
+            };
+            let key = crate::auth::digest(&format!("{caller}:{name}:{args}"));
+            return crate::delegation::comparison_base::preparations::MCP_REQUEST
+                .scope(key, Box::pin(self.operation(s, name, args)))
+                .await;
+        }
+        self.operation(s, name, args).await
+    }
+
+    async fn operation(&self, s: &Arc<Service>, name: &str, args: Value) -> Result<Value> {
         match self {
             Self::Public(scopes, credential) => {
                 let context =

@@ -1638,6 +1638,29 @@ async fn replay_of_completed_turn_does_not_submit_the_instruction_again() {
     assert_eq!(conversation(&home)["turns"].as_array().unwrap().len(), 1);
 }
 
+#[tokio::test]
+async fn comparison_replay_confirms_delivery_without_accepting_a_replacement_model() {
+    let root = TempDir::new().unwrap();
+    let home = prepare(&root);
+    let config = config(&root);
+    let mut plan = plan(&root, "One instruction");
+    plan["comparison"] = true.into();
+    for resume in [false, true] {
+        if resume {
+            plan["sessionId"] = "fixture-chat".into();
+            plan["execution"]["recovery"] = true.into();
+        }
+        let (events, result) = collect(&config, &home, plan.clone(), 64, Timeout::Unbounded).await;
+        result.unwrap();
+        assert!(events.iter().any(|e| e["type"] == "chat.delivered"));
+        assert_eq!(
+            events.iter().any(|e| e["type"] == "comparison.accepted"),
+            !resume
+        );
+    }
+    assert_eq!(conversation(&home)["turns"].as_array().unwrap().len(), 1);
+}
+
 async fn plan_preset_turns(reports_model: bool) -> Value {
     let root = TempDir::new().unwrap();
     let home = prepare(&root);

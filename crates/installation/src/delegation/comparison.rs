@@ -17,6 +17,7 @@ use cairn_contracts::{
     ConversationRequester, ModelComparison, PreviewModelComparisonInput, Project,
     StartModelComparisonInput, UpdateModelComparisonInput,
 };
+use comparison_base::preparations::{Capture, capture};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -106,12 +107,23 @@ pub(crate) async fn stage_model(s: &Service, run: &Value, plan: &Value) -> Resul
 
 // An engine switch can reuse a delivered message ID. Remember only engines
 // that actually acknowledged input, independently of the next prepared run.
-pub(crate) fn delivered(db: &Db<'_>, chat: &str, message: &str) -> Result<()> {
+pub(crate) fn delivered(
+    db: &Db<'_>,
+    chat: &str,
+    message: &str,
+    codex_accepted: bool,
+) -> Result<()> {
     if let Some(mut trial) = db.kv(&trial_key(chat))?
         && let Some(run) = db.run(chat)?
         && run["chatExecution"]["messageId"] == message
     {
         let agent = &run["snapshot"]["agent"];
+        // Saved Codex history can deliver the current UUID before a replacement
+        // model accepts it, including when that replacement subsequently fails.
+        if agent["provider"] == "codex" && trial["launch"]["provider"] == "codex" && !codex_accepted
+        {
+            return Ok(());
+        }
         // Historical and steering acknowledgements do not accept this turn.
         // Repeating this attempt's start acknowledgement must preserve its speed notice.
         if trial["delivery"] == message
@@ -740,8 +752,17 @@ async fn start(
     };
     check_connected_pair(s, &mut engines).await?;
     let authority = guard_source(authority, &agent, &project, &origin);
-    let base =
-        comparison_base::prepare(s, &agent, &project, authority.clone(), &input.revision).await?;
+    let Capture::Start(base) = Box::pin(capture(
+        s,
+        &agent,
+        &project,
+        authority.clone(),
+        Some(&input.revision),
+    ))
+    .await?
+    else {
+        return Err(Error::conflict("Retry the comparison launch."));
+    };
     authority.recheck().await?;
     let parent = s
         .store
@@ -757,7 +778,7 @@ async fn start(
                 project.settings.base_branch,
                 &engines,
                 &origin,
-                base,
+                *base,
             )
         })
         .await?;
@@ -813,7 +834,11 @@ async fn preview(
         .await?;
     check_connected_pair(s, &mut engines).await?;
     let authority = guard_source(authority, &agent, &project, &origin);
-    let revision = comparison_base::resolve(s, &agent, &project, authority.clone()).await?;
+    let Capture::Preview(revision) =
+        Box::pin(capture(s, &agent, &project, authority.clone(), None)).await?
+    else {
+        return Err(Error::conflict("Repeat the comparison preview."));
+    };
     authority.recheck().await?;
     Ok(serde_json::to_value(ComparisonBase {
         branch: project.settings.base_branch,
