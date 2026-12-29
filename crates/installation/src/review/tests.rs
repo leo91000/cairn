@@ -149,10 +149,24 @@ async fn batches_are_personal_atomic_and_idempotent() {
             assert_eq!(body["annotations"][1]["excerpt"], "[redacted]");
             assert!(!messages[0].text.contains("caller.clone"));
             assert_eq!(body["annotations"][2]["path"], "b");
-            let mut cancelled = messages.into_iter().next().unwrap();
-            cancelled.status = cairn_contracts::MessageStatus::Cancelled;
-            db.save_message(&cancelled)?;
-            assert!(write(db, "send", &revision, json!({"version": all["version"]})).is_err());
+            let retry = || write(db, "send", &revision, json!({"version": all["version"]}));
+            let original = &messages[0];
+            let mut edited = original.clone();
+            edited.text = "A replacement from a second device".into();
+            db.save_message(&edited)?;
+            assert!(retry().is_err());
+
+            edited.text.clone_from(&original.text);
+            edited.status = cairn_contracts::MessageStatus::Cancelled;
+            db.save_message(&edited)?;
+            assert!(retry().is_err());
+
+            db.0.execute("DELETE FROM chat_messages WHERE id=?", [&original.id])?;
+            assert!(retry().is_err());
+            let mut replacement = original.clone();
+            replacement.created_at += 1;
+            db.save_message(&replacement)?;
+            assert!(retry().is_err());
             assert_eq!(db.conversation_messages("chat")?.len(), 1);
             Ok(())
         })

@@ -4,9 +4,29 @@ use crate::{chats, native::policy::Origin};
 #[derive(Default)]
 struct Batch {
     version: String,
-    sent: Option<String>,
+    sent: Option<Receipt>,
     drafts: Vec<Value>,
     retired: Vec<String>,
+}
+
+// A queued message can be edited in place, or withdrawn and its ID reused.
+// Check the accepted content without retaining a second copy of the review.
+#[derive(Serialize, Deserialize)]
+struct Receipt {
+    version: String,
+    created_at: i64,
+    digest: String,
+}
+
+impl Receipt {
+    fn matches(&self, message: &chats::Message) -> bool {
+        message.status != chats::MessageStatus::Cancelled
+            && message.created_at == self.created_at
+            && message.question_id.is_none()
+            && message.attachments.is_empty()
+            && !message.plan
+            && self.digest == format!("{:x}", Sha256::digest(message.text.as_bytes()))
+    }
 }
 
 fn coordinate(side: &str) -> Result<fn(&ReviewLine) -> Option<u32>> {
@@ -49,7 +69,7 @@ impl Selection {
                 |r| {
                     Ok((
                         r.get(0)?,
-                        r.get(1)?,
+                        r.get::<_, Option<String>>(1)?,
                         r.get::<_, String>(2)?,
                         r.get::<_, String>(3)?,
                     ))
@@ -59,7 +79,7 @@ impl Selection {
         match row {
             Some((version, sent, drafts, retired)) => Ok(Batch {
                 version,
-                sent,
+                sent: sent.as_deref().map(serde_json::from_str).transpose()?,
                 drafts: serde_json::from_str(&drafts)?,
                 retired: serde_json::from_str(&retired)?,
             }),
@@ -172,7 +192,7 @@ impl Selection {
         }))
     }
 
-    fn send(&self, db: &Db<'_>, chat: &str, batch: &Batch, origin: &Origin) -> Result<()> {
+    fn send(&self, db: &Db<'_>, chat: &str, batch: &Batch, origin: &Origin) -> Result<Receipt> {
         self.require_current()?;
         let files = self.files(db, chat, None)?;
         let mut annotations = Vec::new();
@@ -211,8 +231,19 @@ impl Selection {
             "text": message,
             "mode": "queue",
         }))?;
-        chats::send_with_delivery(db, chat, input, None, origin, chats::Delivery::AsRequested)?;
-        Ok(())
+        let accepted: chats::Message = serde_json::from_value(chats::send_with_delivery(
+            db,
+            chat,
+            input,
+            None,
+            origin,
+            chats::Delivery::AsRequested,
+        )?)?;
+        Ok(Receipt {
+            version: batch.version.clone(),
+            created_at: accepted.created_at,
+            digest: format!("{:x}", Sha256::digest(accepted.text.as_bytes())),
+        })
     }
 
     pub(super) fn edit(
@@ -251,13 +282,13 @@ impl Selection {
             "send" => {
                 let version = text(args, "version");
                 crate::validation::uuid(version)?;
-                if batch.sent.as_deref() == Some(version) {
+                if let Some(sent) = batch.sent.as_ref().filter(|sent| sent.version == version) {
                     let still_accepted = db
                         .conversation_message(chat, version)?
-                        .is_some_and(|message| message.status != chats::MessageStatus::Cancelled);
+                        .is_some_and(|message| sent.matches(&message));
                     if !still_accepted {
                         return Err(Error::conflict(
-                            "This review message was cancelled or removed. Check the conversation before sending again.",
+                            "This review message changed, was cancelled or was removed. Check the conversation before sending again.",
                         ));
                     }
                     return Ok(());
@@ -265,8 +296,7 @@ impl Selection {
                 if batch.version != version || batch.drafts.is_empty() {
                     return Err(Error::conflict("Review changed. Refresh before sending."));
                 }
-                self.send(db, chat, &batch, origin)?;
-                batch.sent = Some(batch.version);
+                batch.sent = Some(self.send(db, chat, &batch, origin)?);
                 for draft in batch.drafts.drain(..) {
                     batch.retired.push(text(&draft, "id").to_owned());
                 }
@@ -318,7 +348,7 @@ impl Selection {
                 self.revision.kind,
                 account,
                 id(),
-                batch.sent,
+                batch.sent.as_ref().map(serde_json::to_string).transpose()?,
                 serde_json::to_string(&batch.drafts)?,
                 serde_json::to_string(&batch.retired)?,
             ],

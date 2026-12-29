@@ -77,6 +77,11 @@ impl Checkout {
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(true);
+        if let Some(config_home) =
+            std::env::var_os("XDG_CONFIG_HOME").filter(|dir| Path::new(dir).is_absolute())
+        {
+            command.env("XDG_CONFIG_HOME", config_home);
+        }
         if phase == "before" {
             command.arg(text(&self.project["baseline"], "previous"));
         } else {

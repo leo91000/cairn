@@ -244,6 +244,46 @@ class Capture(unittest.TestCase):
         self.assertNotIn("unsupported name", str(view))
         self.assertEqual("deleted", view["files"][1]["kind"])
 
+    def check_user_ignore(self, xdg):
+        home = Path(self.env["HOME"])
+        config = home / ".config"
+        if xdg is not None:
+            self.env["XDG_CONFIG_HOME"] = str(xdg)
+            self.write(config / "git/ignore", "visible.txt\n")
+            if xdg.is_absolute():
+                config = xdg
+            else:
+                self.write(xdg / "git/ignore", "visible.txt\n")
+        self.write(config / "git/ignore", "*.private\na.txt\n")
+        # A Git command that reads either global configuration will fail.
+        self.write(config / "git/config", "[invalid\n")
+        self.write(home / ".gitconfig", "[invalid\n")
+        self.env["GIT_CONFIG_GLOBAL"] = str(home / ".gitconfig")
+        self.write("original.private", "private baseline\n")
+        self.before()
+        snapshot = home / ".cairn-review" / (self.key + ".snapshot")
+        self.assertNotIn("original.private", snapshot.read_text())
+        self.assertEqual({}, json.loads(snapshot.read_text())["contents"])
+
+        self.write("original.private", "private edit\n")
+        self.write("nested/new.private", "private addition\n")
+        self.write("a.txt", "tracked edit\n")
+        self.write("visible.txt", "visible addition\n")
+        for phase in ("progress", "after"):
+            view = self.after(phase)
+            self.assertNotIn("private", str(view))
+            for result in (view, self.comparison(view, "local")):
+                self.assertEqual(["a.txt", "visible.txt"], [f["path"] for f in result["files"]])
+
+    def test_user_ignore_from_default_config_directory(self):
+        self.check_user_ignore(None)
+
+    def test_user_ignore_from_absolute_xdg_config_directory(self):
+        self.check_user_ignore(Path(self.env["HOME"]) / "workload config")
+
+    def test_relative_xdg_directory_does_not_redirect_ignore_into_checkout(self):
+        self.check_user_ignore(Path(".git/relative"))
+
     def prepare_pull(self):
         self.git("clone", "--local", ".", "../client")
         self.write("upstream.txt", "incoming\n")

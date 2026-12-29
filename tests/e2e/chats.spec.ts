@@ -1286,16 +1286,66 @@ test('sending with full session storage preserves the empty Plan composer on rel
   await expect(plan).toHaveAttribute('aria-pressed', 'true')
 })
 
-test('reviews a Git turn on desktop and sends all saved comments together on mobile', async ({ page, workspace }) => {
-  test.setTimeout(60000)
-  const { projectPath, service } = workspace
+async function createGitReviewChat({ projectPath, service, api }: Workspace) {
   initializeRepository(projectPath)
   const original = 'export const tone = \'red\'\n'
   writeFileSync(path.join(projectPath, 'palette.ts'), original)
   execFileSync('git', ['-C', projectPath, 'add', 'palette.ts'])
   execFileSync('git', ['-C', projectPath, '-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '-m', 'Initial palette'])
-  const project = service.store.projects()[0]!
-  const chat = await workspace.api('/api/chats', 'POST', { projectId: project.id })
+  const projectId = service.store.projects()[0]!.id
+  const chat = await api('/api/chats', 'POST', { projectId })
+  return { chat, projectId, original }
+}
+
+test('keeps the final Git turn diff when the adapter fails after editing files', async ({ workspace }) => {
+  test.setTimeout(60000)
+  const { chat, projectId } = await createGitReviewChat(workspace)
+  const turnId = randomUUID()
+  const route = `/api/chats/${chat.id}`
+  await workspace.api(`${route}/messages`, 'POST', {
+    id: turnId,
+    text: 'Update the theme. fixture:review-changes fixture:fail',
+  })
+  await expect.poll(async () => (await workspace.api(route)).execution?.status, { timeout: 30000 }).toBe('failed')
+
+  const endpoint = `${route}/review`
+  const { revisions } = await workspace.api(endpoint, 'POST', { action: 'list' })
+  const turn = revisions.find((item: { kind: string }) => item.kind === 'turn')
+  expect(turn).toMatchObject({
+    turnId,
+    projectId,
+    status: 'failed',
+    count: 2,
+  })
+
+  // A provisional sample can inherit the failure status, but only a final capture is current.
+  const { revision } = turn
+  const detail = await workspace.api(endpoint, 'POST', { action: 'open', revision })
+  expect(detail.latest).toBe(true)
+  expect(detail.files).toMatchObject([
+    { path: 'palette.ts', kind: 'modified' },
+    { path: 'theme.ts', kind: 'added' },
+  ])
+  const { lines } = await workspace.api(endpoint, 'POST', {
+    action: 'file',
+    revision,
+    path: 'palette.ts',
+    offset: 0,
+  })
+  expect(lines).toEqual([
+    { oldLine: 1, newLine: null, text: 'export const tone = \'red\'' },
+    { oldLine: null, newLine: 1, text: 'export const tone = \'blue\'' },
+  ])
+
+  const events = JSON.stringify(workspace.service.store.events(chat.id))
+  expect(events).toContain('The fixture task failed.')
+  expect(events).not.toContain('@review')
+})
+
+test('reviews a Git turn on desktop and sends all saved comments together on mobile', async ({ page, workspace }) => {
+  test.setTimeout(60000)
+  const { projectPath, service } = workspace
+  const { chat, original } = await createGitReviewChat(workspace)
   await sendMessageAndWaitForSuccess(workspace, chat.id, 'Update the theme. fixture:review-changes')
   await useRelayForHttpMocks(page)
   await signIn(page, `/chats/${chat.id}`)

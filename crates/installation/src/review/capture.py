@@ -61,8 +61,17 @@ def git(*args, limit=4 * MIB, cwd=None, descriptors=(), status=(0,)):
     command = ["/usr/bin/git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"]
     if cwd is None:
         command.extend(["--git-dir=.git", "--work-tree=."])
+    environment = GIT_ENV
+    if args[0] == "ls-files":
+        # --exclude-standard needs the workload's git/ignore. Supply just
+        # its XDG location for this listing, keeping global config disabled
+        # and HOME unavailable to repository-supplied config includes.
+        config_home = os.environ.get("XDG_CONFIG_HOME", "")
+        if not os.path.isabs(config_home):
+            config_home = os.path.join(os.environ["HOME"], ".config")
+        environment = dict(GIT_ENV, XDG_CONFIG_HOME=config_home)
     with subprocess.Popen(
-        [*command, *args], env=GIT_ENV, cwd=cwd, pass_fds=descriptors,
+        [*command, *args], env=environment, cwd=cwd, pass_fds=descriptors,
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
     ) as process:
         try:
