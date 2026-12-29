@@ -363,3 +363,20 @@ it('links followed GitHub issues and PRs without treating them as workflows', as
   })).toEqual([{ repository: 'org/repo', label: 'PR #13', url: 'https://github.com/org/repo/pull/13' }])
   expect(githubWaitLinks(condition, ['org/repo'], { state: 'unavailable' })).toEqual([])
 })
+
+it('shows shared GitHub failures and changed heads in resolved wait cards', async () => {
+  const follow: ChatWakeup = {
+    ...wakeup,
+    condition: { type: 'plugin', conditionType: 'github_follow', pluginId: 'github', input: { kind: 'pull', number: 7 } },
+  }
+  for (const [state, tone, title, detail] of [
+    ['completed', 'error', 'PR #7 · open', 'failures'],
+    ['superseded', 'warning', 'PR #7 has a new head', '2222222'],
+  ] as const) {
+    const result = { state, type: 'github_follow', display: { tone, title, detail } }
+    const html = await render({ wakeup: follow, observation: result }, { wakeup: follow, paused: false })
+    expect(html).toContain(title)
+    expect(html).toContain(detail)
+    expect(html).not.toContain('Wait finished')
+  }
+})

@@ -1419,6 +1419,69 @@ pub(crate) fn revise_frozen(wakeup: &ChatWakeup, frozen: &mut cairn_contracts::W
     }
 }
 
+fn record_delivery(
+    db: &Db<'_>,
+    link: &mut Link,
+    wakeup: &str,
+    request: &Value,
+    baseline: &Value,
+    triggered: &[&str],
+) -> Result<()> {
+    if wakeup.starts_with(WAKE) {
+        let deliver = |target: &mut Link| {
+            for event in triggered {
+                let ids = blocker_ids(baseline, event);
+                if !ids.is_empty() {
+                    target.reported.insert((*event).to_owned(), ids);
+                }
+            }
+        };
+        if link.wakeup.as_deref() == Some(wakeup) {
+            deliver(link);
+        } else {
+            // The read and the mission may belong to separate projects
+            // pointing at the same PR. Only the scheduled link owns rearm.
+            let key = key(
+                &link.item.chat_id,
+                text(&request, "projectId"),
+                &link.item.kind,
+                link.item.number,
+            );
+            if let Some(mut target) = db.kv_as::<Link>(&key)?
+                && target.wakeup.as_deref() == Some(wakeup)
+            {
+                deliver(&mut target);
+                // Even with the same visible summary, the other project's
+                // comment, opinion or queue cursor can predate this delivery.
+                // Re-arm only after that project has confirmed a fresh cursor.
+                target.item.unavailable = true;
+                target
+                    .pending
+                    .insert(target.waiting_member.clone().unwrap_or_default());
+                target.save(db, &key, Some(now()))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn shared_display(item: &GithubLink, events: &[&str]) -> Value {
+    let kind = if item.kind == "pull" { "PR" } else { "Issue" };
+    let title = format!("{kind} #{} · {}", item.number, item.status);
+    let tone = if events.contains(&"failures") {
+        "error"
+    } else if item.blocking.is_empty() {
+        "neutral"
+    } else {
+        "warning"
+    };
+    json!({
+        "title": title,
+        "detail": events.join(", "),
+        "tone": tone,
+    })
+}
+
 /// Consume a shared observation against the mission's own cursor. A selected
 /// transition might already be over by the time the next agent poll runs.
 fn shared_result(
@@ -1493,47 +1556,13 @@ fn shared_result(
         db.set(&cursor_key(wakeup, member)?, &baseline, Some(deadline))?;
         return Ok(None);
     }
-    if wakeup.starts_with(WAKE) {
-        let deliver = |target: &mut Link| {
-            for event in &triggered {
-                let ids = blocker_ids(&baseline, event);
-                if !ids.is_empty() {
-                    target.reported.insert((*event).to_owned(), ids);
-                }
-            }
-        };
-        if link.wakeup.as_deref() == Some(wakeup) {
-            deliver(link);
-        } else {
-            // The read and the mission may belong to separate projects
-            // pointing at the same PR. Only the scheduled link owns rearm.
-            let key = key(
-                &link.item.chat_id,
-                text(&request, "projectId"),
-                &link.item.kind,
-                link.item.number,
-            );
-            if let Some(mut target) = db.kv_as::<Link>(&key)?
-                && target.wakeup.as_deref() == Some(wakeup)
-            {
-                deliver(&mut target);
-                // Even with the same visible summary, the other project's
-                // comment, opinion or queue cursor can predate this delivery.
-                // Re-arm only after that project has confirmed a fresh cursor.
-                target.item.unavailable = true;
-                target
-                    .pending
-                    .insert(target.waiting_member.clone().unwrap_or_default());
-                target.save(db, &key, Some(now()))?;
-            }
-        }
-    }
+    record_delivery(db, link, wakeup, &request, &baseline, &triggered)?;
     let mut result = snapshot.clone();
     result["state"] = if terminal { "closed" } else { "completed" }.into();
     result["triggered"] = json!(triggered);
     result["baseline"] = baseline;
     // The snapshot's display describes changes from the link cursor.
-    result.as_object_mut().unwrap().remove("display");
+    result["display"] = shared_display(&link.item, &triggered);
     Ok(Some(result))
 }
 
@@ -1667,7 +1696,9 @@ fn reconcile_refresh(
             result["state"] = "unavailable".into();
             result["message"] = "GitHub could no longer confirm this observation. Verify the current state before acting.".into();
             result.as_object_mut().unwrap().remove("currentHeadSha");
-        } else if same_head {
+        } else if let Some(latest) = current
+            && same_head
+        {
             let snapshot = &link.item;
             let Some(prior) = slot
                 .observation
@@ -1696,7 +1727,35 @@ fn reconcile_refresh(
                 contradicted("checks", value, snapshot.checks.as_deref())
                     || contradicted("conclusion", value, snapshot.checks.as_deref())
             });
+            // The aggregate can stay red while a second named check
+            // fails. Keep a recovered failure as a historical event, but
+            // never present a contradicted individual pass or approval.
+            let prior_details = if checks_only(member) {
+                "checks"
+            } else {
+                "checkDetails"
+            };
+            let details_changed = prior.0.get(prior_details).is_some_and(|details| {
+                details != &latest["checkDetails"]
+                    && (matches!(
+                        snapshot.checks.as_deref(),
+                        Some("failure" | "cancelled" | "pending")
+                    ) || details.as_array().is_some_and(|checks| {
+                        checks.iter().any(|check| {
+                            check["state"] == "success"
+                                && !latest["checkDetails"]
+                                    .as_array()
+                                    .is_some_and(|items| items.contains(check))
+                        })
+                    }))
+            });
+            let opinion_changed = prior
+                .0
+                .get("baseline")
+                .is_some_and(|baseline| baseline["opinions"] != latest["baseline"]["opinions"]);
             let invalidated = new_blocker
+                || details_changed
+                || opinion_changed
                 || outdated_checks
                 || contradicted("review", "approved", snapshot.review.as_deref())
                 || (checks_only(member) && snapshot.status != "open")
@@ -1719,13 +1778,43 @@ fn reconcile_refresh(
             result["blocking"] = json!(snapshot.blocking);
             // Keep the latest named outcomes when another blocker appears
             // before dispatch. Never carry forward stale details.
-            if let Some(current) = current {
-                for field in ["checkDetails", "checksTruncated"] {
-                    if let Some(value) = current.get(field) {
-                        result[field] = value.clone();
-                    }
+            for field in ["checkDetails", "checksTruncated"] {
+                if let Some(value) = latest.get(field) {
+                    result[field] = value.clone();
                 }
             }
+            result["display"] = json!({
+                "tone": "warning",
+                "title": format!("PR #{} changed before resumption", snapshot.number),
+                "detail": snapshot.blocking.join(", "),
+            });
+            let triggered = result["previouslyTriggered"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter(|event| {
+                    matches!(*event, "failures" | "approval_required")
+                        && latest["checks"] != "unknown"
+                })
+                .collect::<Vec<_>>();
+            if !triggered.is_empty() {
+                record_delivery(
+                    db,
+                    link,
+                    &wakeup.id,
+                    &request,
+                    &latest["baseline"],
+                    &triggered,
+                )?;
+            }
+        }
+        if result["state"] == "superseded" {
+            result["display"] = json!({
+                "tone": "warning",
+                "title": format!("PR #{} has a new head", link.item.number),
+                "detail": head.chars().take(7).collect::<String>(),
+            });
         }
         let observation = if checks_only(member) {
             // A follow grant cannot publish plugin data as a pr_checks
@@ -1733,6 +1822,11 @@ fn reconcile_refresh(
             let superseded = result["state"] == "superseded";
             cairn_contracts::WaitObservation {
                 state: if superseded { "superseded" } else { "unavailable" }.into(),
+                display: superseded.then(|| cairn_contracts::WaitResultDisplay {
+                    tone: "warning".into(),
+                    title: "PR head changed".into(),
+                    detail: "Check the latest commit before continuing.".into(),
+                }),
                 message: Some("A later GitHub read invalidated the check result. Verify the current head and checks before acting.".into()),
                 ..Default::default()
             }

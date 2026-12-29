@@ -45,4 +45,25 @@ class GithubTargetTest {
         val unavailable = buildJsonObject { put("state", "unavailable") }
         assertTrue(githubWaitLinks(condition("issue"), display, unavailable).isEmpty())
     }
+
+    @Test
+    fun sharedFailuresAndChangedHeadsUseTheMissionDisplay() {
+        fun result(state: String, tone: String, title: String, detail: String) = buildJsonObject {
+            put("type", "github_follow")
+            put("state", state)
+            putJsonObject("display") {
+                put("tone", tone)
+                put("title", title)
+                put("detail", detail)
+            }
+        }
+        assertEquals(
+            WaitOutcome(WaitTone.ERROR, "PR #7 · open", "failures"),
+            waitOutcome(result("completed", "error", "PR #7 · open", "failures")),
+        )
+        assertEquals(
+            WaitOutcome(WaitTone.WARNING, "PR #7 has a new head", "2222222"),
+            waitOutcome(result("superseded", "warning", "PR #7 has a new head", "2222222")),
+        )
+    }
 }

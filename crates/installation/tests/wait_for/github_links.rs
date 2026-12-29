@@ -706,6 +706,8 @@ async fn a_refresh_that_confirms_a_new_head_supersedes_even_an_in_flight_or_read
         let observed = &ready["wakeup"]["observation"];
         assert_eq!(observed["state"], "superseded", "{observed}");
         assert_eq!(observed["pluginResult"]["currentHeadSha"], other);
+        assert_eq!(observed["display"]["tone"], "warning");
+        assert_eq!(observed["display"]["title"], "PR #7 has a new head");
         let view = list(&f.s, "alice", &format!("chatId={}", f.chat)).await;
         assert_eq!(view["links"][0]["headSha"], other);
         f.tick().await;
@@ -1401,6 +1403,11 @@ async fn shared_reads_deliver_a_transient_check_failure_once_with_its_details() 
     let ready = f.s.chat_detail(&f.chat).await.unwrap();
     let result = &ready["wakeup"]["observation"]["pluginResult"];
     assert_eq!(result["triggered"], json!(["failures"]));
+    assert_eq!(ready["wakeup"]["observation"]["display"]["tone"], "error");
+    assert_eq!(
+        ready["wakeup"]["observation"]["display"]["detail"],
+        "failures"
+    );
     assert_eq!(result["checkDetails"].as_array().unwrap().len(), 1);
     assert!(f.tick().await["wakeup"].is_null());
     assert!(f.resumed_observation().await.contains("failures"));
@@ -2102,4 +2109,42 @@ async fn a_second_blocker_keeps_confirmed_failure_details_on_the_same_head() {
     assert_eq!(result["checkDetails"][0]["name"], "CI");
     assert_eq!(result["checksTruncated"], false);
     assert_eq!(result["checks"], "failure");
+}
+
+#[tokio::test]
+async fn a_second_failed_check_replaces_its_prior_pass_before_the_single_resume() {
+    let f = Fixture::new().await;
+    f.finish().await;
+    conflict(&f).await;
+    let mut request = wait(&f).await;
+    request["events"] = json!(["failures"]);
+    change(&f, "alice", request).await;
+
+    for outcome in ["SUCCESS", "FAILURE"] {
+        let mut a = pr_checks::check("A", "COMPLETED", Some("FAILURE"), true);
+        let mut b = pr_checks::check("B", "COMPLETED", Some(outcome), true);
+        a["id"] = "run-a".into();
+        b["id"] = format!("run-b-{outcome}").into();
+        let mut node = pr_checks::follow_pr();
+        node["commits"] = pr_checks::pr(&[a, b], &["A", "B"])["commits"].clone();
+        f.github.state(&json!({"pr":node}));
+        change(&f, "alice", item(&f, "refresh")).await;
+        poll_once(&f.s).await.unwrap();
+        let ready = f.s.chat_detail(&f.chat).await.unwrap();
+        let result = &ready["wakeup"]["observation"]["pluginResult"];
+        assert_eq!(result["checks"], "failure");
+        assert_eq!(result["checkDetails"][1]["name"], "B");
+        assert_eq!(
+            result["checkDetails"][1]["state"],
+            outcome.to_ascii_lowercase()
+        );
+    }
+    assert!(f.tick().await["wakeup"].is_null());
+    f.finish().await;
+    let mut again = wait(&f).await;
+    again["events"] = json!(["failures"]);
+    change(&f, "alice", again).await;
+    conditions::poll_once(&f.s).await.unwrap();
+    let chat = f.s.chat_detail(&f.chat).await.unwrap();
+    assert!(chat["wakeup"]["observation"].is_null());
 }
