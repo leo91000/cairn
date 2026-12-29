@@ -445,6 +445,10 @@ impl Input {
                 2_000_000
             } else if path == "/api/plugins/packages" && parts.method == "POST" {
                 cairn_plugin_api::MAX_FRAME_BYTES
+            } else if path == "/api/chats/comparison" && parts.method == "POST" {
+                // A 40,000-character draft and 4,000 test characters can use
+                // twelve bytes each as escaped UTF-16 surrogate pairs in JSON.
+                600_000
             } else if (parts.method == "POST"
                 && matches!(
                     path,

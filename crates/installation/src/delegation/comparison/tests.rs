@@ -1397,7 +1397,7 @@ async fn authenticated_http_routes_resume_slow_preparations_and_reopen_the_pair(
     let (status, base) = send("POST", preview_path, &preview).await;
     assert_eq!(status, 200, "{base}");
     assert_eq!(base["revision"], launch["revision"]);
-    launch["revision"] = base["revision"].clone();
+    launch["task"] = "𐐀".repeat(40_000).into();
 
     let path = "/api/chats/comparison";
     let (status, pending) = wait
