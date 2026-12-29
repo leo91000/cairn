@@ -471,6 +471,73 @@ class Capture(unittest.TestCase):
         self.assertEqual(["a.txt"], [f["path"] for f in view["files"]])
         self.assertIn("imports excluded", str(view["warnings"]))
 
+    def test_inherited_conflict_is_local_until_edited_this_turn(self):
+        self.write("a.txt", "incoming\n")
+        self.commit("Upstream")
+        self.git("checkout", "-b", "topic", self.root)
+        self.write("a.txt", "topic\n")
+        self.commit("Topic")
+        self.git("merge", "main", status=1)
+        self.before()
+        self.write("b.txt", "new work\n")
+        view = self.after("progress")
+        self.assertEqual(["b.txt"], [f["path"] for f in view["files"]])
+        self.assertIn("unresolved", str(view["warnings"]))
+        local = self.comparison(view, "local")
+        self.assertEqual(["a.txt", "b.txt"], [f["path"] for f in local["files"]])
+        self.assertEqual("conflict", local["files"][0]["kind"])
+        self.assertIn("unresolved", str(local["warnings"]))
+        self.write("a.txt", "resolution in progress\n")
+        changed = self.after("progress")["files"][0]
+        self.assertEqual(("a.txt", "conflict"), (changed["path"], changed["kind"]))
+        self.git("add", "a.txt")
+        self.assertEqual("modified", self.after()["files"][0]["kind"])
+
+    def check_crlf_checkout(self):
+        (self.repo / "a.txt").unlink()
+        (self.repo / "b.txt").unlink()
+        self.git("checkout-index", "--force", "--all", "--index")
+        self.assertEqual(b"a\r\nb\r\nc\r\n", (self.repo / "a.txt").read_bytes())
+        self.assertEqual("", self.git("status", "--porcelain"))
+        self.before()
+        clean = self.after("progress")
+        self.assertEqual([], self.comparison(clean, "local")["files"])
+        self.write("a.txt", b"a\r\nnew line\r\nc\r\n")
+        view = self.after()
+        for result in (view, self.comparison(view, "local")):
+            self.assertEqual(["a.txt"], [f["path"] for f in result["files"]])
+            change = result["files"][0]
+            self.assertEqual((1, 1), (change["added"], change["removed"]))
+            self.assertEqual("new line", change["lines"][2]["text"])
+        self.commit("Edit")
+        committed = self.after()
+        self.assertFalse(self.comparison(committed, "local")["files"])
+        self.assertEqual(view["files"], committed["files"])
+
+    def test_crlf_text_attribute_normalizes_clean_checkout_and_edit(self):
+        self.write(".gitattributes", "*.txt text eol=crlf\n")
+        self.commit("Text attributes")
+        self.check_crlf_checkout()
+
+    def test_core_autocrlf_normalizes_clean_checkout_and_edit(self):
+        self.git("config", "core.autocrlf", "true")
+        self.check_crlf_checkout()
+
+    def test_crlf_raw_and_auto_indexed_crlf_are_preserved(self):
+        self.write("a.txt", b"a\r\nb\r\nc\r\n")
+        self.commit("Raw CRLF")
+        self.write(".gitattributes", "a.txt text=auto\nb.txt -text\n")
+        self.commit("Attributes")
+        self.git("config", "core.autocrlf", "true")
+        self.before()
+        self.assertFalse(self.comparison(self.after("progress"), "local")["files"])
+        self.write("a.txt", b"a\r\nb2\r\nc\r\n")
+        self.write("b.txt", b"before\r\n")
+        files = self.after()["files"]
+        self.assertEqual(["a.txt", "b.txt"], [f["path"] for f in files])
+        self.assertEqual((1, 1), (files[0]["added"], files[0]["removed"]))
+        self.assertEqual("before\r", files[1]["lines"][-1]["text"])
+
     def test_merge_and_rebase_exclude_imports_but_keep_mixed_resolutions(self):
         self.git("checkout", "-b", "topic")
         self.write("a.txt", "topic\n")
@@ -610,12 +677,12 @@ class Capture(unittest.TestCase):
             self.assertIn("shallow", str(comparison["warnings"]))
 
     def test_ignores_private_paths_and_never_executes_repository_filters(self):
-        self.write(".gitattributes", "*.txt filter=custom diff=custom\n")
+        self.write(".gitattributes", "*.txt text eol=crlf filter=custom diff=custom\n")
         self.commit("Attributes")
         for side in ("filter.custom.clean", "diff.custom.textconv", "core.fsmonitor"):
             self.git("config", side, "touch ran")
         self.before()
-        self.write("a.txt", "changed\n")
+        self.write("a.txt", "changed\r\n")
         for path in (".env", ".ssh/private", "key.pem", "private.ignored", ".env.local"):
             self.write(path, "never reveal\n")
         self.write(".env.example", "safe example\n")
@@ -625,7 +692,8 @@ class Capture(unittest.TestCase):
         self.assertFalse((self.repo / "ran").exists())
         self.assertNotIn("never reveal", str(view))
         self.assertIn("safe example", str(view))
-        self.assertIn("changed", str(view))
+        changed = next(f for f in view["files"] if f["path"] == "a.txt")
+        self.assertEqual("changed", changed["lines"][-1]["text"])
 
     def test_invalid_baseline_cannot_substitute_workload_content(self):
         self.before()

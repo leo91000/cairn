@@ -167,17 +167,82 @@ def blob_id(head, data):
     return digest.hexdigest()
 
 
+def eol_rules(paths):
+    # check-attr reads per-path settings without running clean filters.
+    # Limit each batch to 512 paths of at most 256 bytes.
+    default = git("config", "--get", "core.autocrlf", status=(0, 1)).strip().lower()
+    automatic = default in (b"true", b"yes", b"on", b"1", b"input")
+    rules = {}
+    paths = sorted(paths)
+    for offset in range(0, len(paths), 512):
+        batch = paths[offset:offset + 512]
+        raw = git("check-attr", "-z", "text", "eol", "crlf", "--", *batch)
+        entries = raw.removesuffix(b"\0").split(b"\0")
+        if len(entries) != 9 * len(batch):
+            raise Unavailable
+        for i in range(0, len(entries), 9):
+            path, _, text, _, _, eol, _, _, legacy = entries[i:i + 9]
+            if text == b"unspecified":
+                text = legacy
+            if text == b"unset":
+                continue
+            if text == b"auto":
+                rules[path.decode()] = "auto"
+            elif text in (b"set", b"input") or eol in (b"lf", b"crlf"):
+                rules[path.decode()] = "text"
+            elif automatic:
+                rules[path.decode()] = "auto"
+    return rules
+
+
+def canonical_text(data, rule, indexed):
+    if not rule:
+        return data
+    normalized = data.replace(b"\r\n", b"\n")
+    if rule == "text":
+        return normalized
+
+    # Git's automatic mode preserves binaries and already indexed CRLF blobs.
+    # Avoid a blob lookup for an unchanged checkout in either representation.
+    if b"\0" in normalized or b"\r" in normalized:
+        return data
+    printable = b"\b\t\n\f\x1b" + bytes(range(32, 127)) + bytes(range(128, 256))
+    controls = len(normalized.translate(None, printable))
+    controls -= int(normalized.endswith(b"\x1a"))
+    if controls > (len(normalized) - normalized.count(b"\n") - controls) // 128:
+        return data
+    if indexed and blob_id(indexed, normalized) != indexed:
+        if blob_id(indexed, data) == indexed:
+            return data
+        if b"\r\n" in git("cat-file", "blob", indexed, limit=MAX_BLOB):
+            return data
+    return normalized
+
+
 def worktree(head, committed, warnings):
     # Avoid git status and git add. Either can run arbitrary clean filters.
-    listing = ["ls-files", "-t", "-z", "--cached", "--others", "--exclude-standard"]
+    listing = ["ls-files", "-t", "-z", "--stage", "--cached", "--others", "--exclude-standard"]
     index = git(*listing)
     paths = set()
     ignored = set()
+    indexed = {}
+    conflicts = collections.defaultdict(list)
+    rules = None
     for entry in index.split(b"\0"):
         if not entry:
             continue
-        path = path_name(entry[2:], warnings)
+        raw = entry[2:]
+        metadata = None
+        if not entry.startswith(b"? "):
+            metadata, raw = raw.split(b"\t", 1)
+        path = path_name(raw, warnings)
         if path:
+            if metadata:
+                _, oid, stage = metadata.decode().split()
+                if stage != "0":
+                    conflicts[path].append(metadata.decode())
+                elif OID.fullmatch(oid):
+                    indexed[path] = oid
             if entry.startswith(b"S "):
                 ignored.add(path)
             else:
@@ -207,6 +272,14 @@ def worktree(head, committed, warnings):
         blob = None
         if data is not None:
             remaining -= len(data)
+            if mode != "120000" and b"\r\n" in data:
+                if rules is None:
+                    rules = eol_rules(paths)
+                try:
+                    data = canonical_text(data, rules.get(path), indexed.get(path))
+                except Unavailable:
+                    ignored.add(path)
+                    continue
             oid = blob_id(head, data)
             blob = [mode, oid]
             if committed.get(path) != blob and mode != "120000" and oid not in contents:
@@ -218,14 +291,10 @@ def worktree(head, committed, warnings):
         if committed.get(path) != blob:
             dirty[path] = blob
 
-    conflicts = set()
-    for entry in git("ls-files", "-u", "-z").split(b"\0"):
-        if entry and (path := path_name(entry.split(b"\t", 1)[1], warnings)):
-            conflicts.add(path)
     if git(*listing) != index or resolve("HEAD") != head:
         raise Unavailable
     return dict(head=head, dirty=dirty, contents=contents, skipped=sorted(ignored),
-                conflicts=sorted(conflicts), warnings=sorted(warnings))
+                conflicts=conflicts, warnings=sorted(warnings))
 
 
 def overlay(committed, snapshot):
@@ -872,8 +941,16 @@ def after(root, key, digest, branch, deadline):
             view["warnings"].append("The turn began with unresolved conflicts.")
         contents = start["contents"] | current["contents"]
         exclude_imports(view, initial, final, start, conflicts, omissions, contents, deadline)
+        # Keep inherited conflicts in the local view. A turn must either
+        # change the file or introduce a different set of unmerged stages.
+        prior = start["conflicts"]
+        changed_conflicts = {
+            path for path in conflicts
+            if path not in prior or initial.get(path) != final.get(path)
+            or (isinstance(prior, dict) and prior[path] != current["conflicts"][path])
+        }
         render(view, initial, final, contents, 550 * 1024,
-               deadline, skipped | set(start["skipped"]), conflicts)
+               deadline, skipped | set(start["skipped"]), changed_conflicts)
     except (OSError, Unavailable):
         view["warnings"].append("Turn baseline missing or unverifiable. No turn comparison is available.")
 
