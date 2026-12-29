@@ -137,6 +137,20 @@ it.each(['', 'first line\nnext '])('preserves pasted punctuation and an adjacent
   expect(privacy.prepare(privacy.draft.value, () => true)?.text).toBe(`left${text}right`)
 })
 
+it.each([
+  [`foo ${token}`, 'right'],
+  [`two words\n${key} and ${token}.`, 'right. More words.'],
+  [`a prefix: ${token}`, '.right here'],
+])('manual hiding preserves the words after an embedded token, case %#', (text, after) => {
+  const privacy = secretDraft(vi.fn())
+  privacy.hideNext.value = true
+  expect(privacy.insert('left', text, after)).toBe(true)
+  expect(privacy.draft.value).toBe(`left⟦hidden 1⟧${after}`)
+  expect(privacy.detections.value).toHaveLength(1)
+  privacy.detections.value[0]!.include = true
+  expect(privacy.prepare(privacy.draft.value, () => true)?.text).toBe(`left${text}${after}`)
+})
+
 it('checks surrounding assignments after the clipboard without expanding previous markers', () => {
   const privacy = secretDraft(vi.fn())
   privacy.draft.value = token

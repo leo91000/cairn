@@ -62,7 +62,8 @@ export function redactPaste(
   // A standalone token pasted against another word must not swallow that word.
   // Keep the full contextual span for enclosing assignments and bearer values.
   for (const range of context) {
-    const boundary = boundaries.get(range.start)
+    const insideManualPaste = manual && range.start >= before.length && range.start < end
+    const boundary = insideManualPaste ? end : boundaries.get(range.start)
     if (boundary !== undefined && range.end > boundary && token.test(text.slice(range.start, range.end)))
       range.end = boundary
   }

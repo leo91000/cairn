@@ -33,10 +33,8 @@ internal fun sensitiveRanges(
         insertions
             .filterNot { it.isEmpty() }
             .flatMap { insertion ->
-                if (manual) {
-                    boundaries[insertion.first] = insertion.last
-                    listOf(insertion)
-                } else if (insertion.first == 0 && insertion.last == text.lastIndex) emptyList()
+                if (manual) listOf(insertion)
+                else if (insertion.first == 0 && insertion.last == text.lastIndex) emptyList()
                 else
                     sensitiveText
                         .findAll(text.substring(insertion))
@@ -52,7 +50,10 @@ internal fun sensitiveRanges(
             .findAll(text)
             // Do not absorb a word already in the draft immediately after a token.
             .filterNot {
-                val boundary = boundaries[it.range.first]
+                val start = it.range.first
+                val boundary =
+                    if (manual) insertions.firstOrNull { range -> start in range }?.last
+                    else boundaries[start]
                 boundary != null && it.range.last > boundary && token.matches(it.value)
             }
             .map { it.range }

@@ -15,6 +15,28 @@ import org.robolectric.annotation.Config
 @Config(sdk = [36])
 class SensitiveDraftTest {
     @Test
+    fun manualPasteWithAnEmbeddedTokenKeepsAdjacentWordsAndPunctuation() {
+        val token = "ghp_0123456789abcdefghij"
+        for ((paste, after) in
+            listOf(
+                "foo $token" to "right",
+                "first $token. next $token" to ".right and more",
+                "two words $token." to "right!",
+            )) {
+            val composer = ComposerState(ChatDraft(text = "left$after"))
+            composer.field.edit { selection = TextRange(4) }
+            composer.review.hide(composer.field, paste)
+            val marker = hiddenMarker.find(composer.text)!!.value
+            assertEquals("left$marker$after", composer.text)
+            composer.review.include(marker, composer.text)
+            assertEquals(
+                "left$paste$after",
+                composer.review.forDelivery(composer.text, composer.text),
+            )
+        }
+    }
+
+    @Test
     fun overlappingTokensAndSurroundingCredentialsAreMaskedTogether() {
         val token = "ghp_0123456789abcdefghij"
         for ((prefix, paste) in
