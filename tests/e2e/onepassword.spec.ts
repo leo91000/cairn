@@ -203,8 +203,12 @@ test('private browser fills require a checked reference, consent and one matchin
   const verification = 'fixture-verification'
   let validated = false
   let saved = false
+  let lists = 0
   await page.route('**/secret-requests', (route) => {
     const body = route.request().postDataJSON()
+    // This chat is idle. A transient first failure must not hide the card.
+    if (body.action === 'list' && ++lists === 1)
+      return route.fulfill({ status: 503, json: {} })
     if (body.action !== 'list') {
       decisions.push(body)
       const target = requests.find(item => item.requestId === body.requestId)!
@@ -271,7 +275,8 @@ test('private browser fills require a checked reference, consent and one matchin
   const cards = page.getByRole('region', { name: 'Private requests' })
   const password = cards.getByRole('article').filter({ hasText: request.selector })
   const username = cards.getByRole('article').filter({ hasText: other.selector })
-  await expect(password).toContainText(request.origin)
+  await expect(password).toContainText(request.origin, { timeout: 20000 })
+  expect(lists).toBeGreaterThan(1)
   await expect(username).toContainText(request.origin)
   await password.getByRole('button', { name: 'Review fill' }).click()
   const consent = page.getByRole('dialog', { name: 'Private 1Password request' })

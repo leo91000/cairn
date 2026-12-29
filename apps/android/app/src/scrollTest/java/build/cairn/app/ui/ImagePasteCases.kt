@@ -27,6 +27,36 @@ import org.junit.Assert.*
 abstract class ImagePasteCases {
     @get:Rule val compose = createAndroidComposeRule<ComponentActivity>()
 
+    @Test
+    fun pastingAnAssignmentBeforeAnEarlierTokenKeepsTwoIndependentMarkers() {
+        val composer = ComposerState(ChatDraft(text = "left next"))
+        compose.setContent {
+            CairnTheme {
+                BasicTextField(state = composer.field, inputTransformation = composer.review)
+            }
+        }
+        val field = compose.onNode(hasSetTextAction())
+        field.performClick()
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val first = "ghp_0123456789abcdefghij"
+        for (value in listOf(first, "API_KEY=synthetic-fixture")) {
+            compose.runOnIdle {
+                composer.field.edit { selection = androidx.compose.ui.text.TextRange(4) }
+                app.getSystemService(ClipboardManager::class.java)
+                    .setPrimaryClip(ClipData.newPlainText("fixture", value))
+            }
+            field.performSemanticsAction(SemanticsActions.PasteText)
+        }
+        field.assertTextContains("left⟦masqué 2⟧⟦masqué 1⟧ next")
+        compose.runOnIdle {
+            composer.review.include("⟦masqué 1⟧", composer.text)
+            assertEquals(
+                "left⟦masqué 2⟧$first next",
+                composer.review.forDelivery(composer.text, composer.text),
+            )
+        }
+    }
+
     @OptIn(ExperimentalTestApi::class)
     @Test
     fun secondaryPasteUsesTheSelectionEvenWhenANeighborRepeatsTheFirstLetter() {

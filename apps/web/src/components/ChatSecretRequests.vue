@@ -12,6 +12,7 @@ import {
   watch,
 } from 'vue'
 import { analytics } from '../analytics'
+import { ApiError } from '../api'
 import { references, requests } from '../secret-references'
 import Modal from './Modal.vue'
 import SecretReferencePicker from './SecretReferencePicker.vue'
@@ -58,6 +59,7 @@ async function refresh() {
     return
   const controller = new AbortController()
   listing = controller
+  let retry = false
   try {
     const result = await requests<{ requests: SecretRequest[], agentId: string }>(props.chatId, { action: 'list' }, controller.signal)
     if (controller.signal.aborted)
@@ -73,14 +75,21 @@ async function refresh() {
     agentId.value = result.agentId
     pending.value = next
   }
-  catch {
-    // Background refresh can race a disconnect. The server rechecks expiry,
-    // target, grants and state on every action.
+  catch (failure) {
+    if (controller.signal.aborted)
+      return
+    if (failure instanceof ApiError && [401, 403, 404].includes(failure.status)) {
+      pending.value = []
+      close()
+      return
+    }
+
+    // A disconnected list says nothing about pending requests between turns.
+    retry = true
   }
-  finally {
-    if (!controller.signal.aborted && (props.active || pending.value.length))
-      clock = setTimeout(refresh, 5000)
-  }
+
+  if (!controller.signal.aborted && (retry || props.active || pending.value.length))
+    clock = setTimeout(refresh, 5000)
 }
 
 watch(() => props.active, refresh, { immediate: true })

@@ -15,6 +15,49 @@ import org.robolectric.annotation.Config
 @Config(sdk = [36])
 class SensitiveDraftTest {
     @Test
+    fun partialKeyConsumesAnExistingClosingDelimiter() {
+        val paste = "-----BEGIN PRIVATE KEY-----\nsynthetic"
+        val tail = "\nrest\n-----END PRIVATE KEY-----"
+        for (manual in listOf(false, true)) {
+            val text = "left$paste$tail next"
+            val ranges = sensitiveRanges(text, listOf(4 until 4 + paste.length), manual)
+            assertEquals(paste + tail, text.substring(ranges.single()))
+        }
+    }
+
+    @Test
+    fun completeClipboardCredentialsPreserveTheFollowingTextAndEarlierDetection() {
+        for (paste in
+            listOf(
+                "API_KEY=synthetic-fixture",
+                "Bearer SyntheticFixture000",
+                "-----BEGIN PRIVATE KEY-----\nsynthetic partial",
+            )) {
+            for (manual in listOf(false, true)) {
+                val composer = ComposerState(ChatDraft(text = "leftright"))
+                fun insert(value: String) {
+                    composer.field.edit { selection = TextRange(4) }
+                    if (manual) composer.review.hide(composer.field, value)
+                    else
+                        composer.field.edit {
+                            replace(4, 4, value)
+                            with(composer.review) { transformInput() }
+                        }
+                }
+                insert(paste)
+                assertEquals("left⟦masqué 1⟧right", composer.text)
+                insert(paste)
+                assertEquals("left⟦masqué 2⟧⟦masqué 1⟧right", composer.text)
+                composer.review.include("⟦masqué 1⟧", composer.text)
+                assertEquals(
+                    "left⟦masqué 2⟧${paste}right",
+                    composer.review.forDelivery(composer.text, composer.text),
+                )
+            }
+        }
+    }
+
+    @Test
     fun manualPasteWithAnEmbeddedTokenKeepsAdjacentWordsAndPunctuation() {
         val token = "ghp_0123456789abcdefghij"
         for ((paste, after) in

@@ -17,7 +17,7 @@ abstract class SecretHandoffCases {
     private val requests = CopyOnWriteArrayList<JsonObject>()
     private val status = AtomicReference("pending")
 
-    private fun fixture(test: (CairnApi) -> Unit) {
+    private fun fixture(failFirstList: Boolean = false, test: (CairnApi) -> Unit) {
         MockWebServer().use { server ->
             server.dispatcher =
                 object : Dispatcher() {
@@ -30,6 +30,8 @@ abstract class SecretHandoffCases {
                         val input = wireJson.parseToJsonElement(request.body.readUtf8()).jsonObject
                         requests += input
                         val action = input.getValue("action").jsonPrimitive.content
+                        if (failFirstList && action == "list" && requests.size == 1)
+                            return MockResponse().setResponseCode(503)
                         val response =
                             when (request.path) {
                                 "/api/secret-requests" ->
@@ -96,6 +98,18 @@ abstract class SecretHandoffCases {
         compose.waitUntil(15000) { requests.any { it["action"] == JsonPrimitive(name) } }
         return requests.first { it["action"] == JsonPrimitive(name) }
     }
+
+    @Test
+    fun idleChatRetriesAnUnavailableListAndRecoversTheRevokeAction() =
+        fixture(failFirstList = true) { api ->
+            status.set("approved")
+            compose.setContent { CairnTheme { SecretRequestsBanner(api, "chat", false) } }
+            waitFor("1Password · Demandes privées (1)")
+            assertTrue(requests.count { it["action"] == JsonPrimitive("list") } >= 2)
+            compose.onNodeWithTag("secret-requests").performClick()
+            click("Révoquer")
+            assertEquals(JsonPrimitive("req"), action("revoke")["requestId"])
+        }
 
     @Test
     fun approvalUsesOneVersionOfASavedReferenceAndCanBeRevoked() = fixture { api ->

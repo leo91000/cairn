@@ -40,6 +40,8 @@ internal fun SecretRequestsBanner(
                         result.requests.filter { it.status == "pending" || it.status == "approved" }
                     pending = result.copy(requests = current)
                     if (current.none { it.requestId == selected }) selected = null
+                    // A failed list says nothing about an idle chat's pending approvals.
+                    if (!active && current.isEmpty()) break
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (error: Exception) {
@@ -49,7 +51,6 @@ internal fun SecretRequestsBanner(
                         break
                     }
                 }
-                if (!active && pending?.requests.isNullOrEmpty()) break
                 delay(5000)
             } while (true)
         }

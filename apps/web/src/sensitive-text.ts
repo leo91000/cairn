@@ -2,6 +2,7 @@ import patterns from '../../../packages/contracts/generated/sensitive-patterns.j
 
 const detector = new RegExp(Object.values(patterns).join('|'), 'gi')
 const token = new RegExp(`^(?:${patterns.token})$`, 'i')
+const closedPrivateKey = /^-----BEGIN [\s\S]*-----END (?:[A-Z0-9]+ ){0,3}PRIVATE KEY-----$/i
 export const hiddenMarkers = /⟦hidden \d+⟧/g
 
 interface Range {
@@ -55,17 +56,22 @@ export function redactPaste(
 ) {
   const text = before + insertion + after
   const end = before.length + insertion.length
-  const raw = manual ? [{ start: before.length, end }] : ranges(insertion, before.length)
-  const boundaries = new Map(raw.map(range => [range.start, range.end]))
+  const clipboard = ranges(insertion, before.length)
+  const raw = manual ? [{ start: before.length, end }] : clipboard
+  const boundaries = new Map(clipboard.map(range => [range.start, range.end]))
   const context = ranges(text)
 
-  // A standalone token pasted against another word must not swallow that word.
-  // Keep the full contextual span for enclosing assignments and bearer values.
+  // A complete clipboard match stops before adjacent words or earlier markers.
+  // A partial PEM may continue to an end marker already in the draft. Matches
+  // that begin before the insertion also retain their full contextual span.
   for (const range of context) {
-    const insideManualPaste = manual && range.start >= before.length && range.start < end
-    const boundary = insideManualPaste ? end : boundaries.get(range.start)
-    if (boundary !== undefined && range.end > boundary && token.test(text.slice(range.start, range.end)))
+    const boundary = boundaries.get(range.start)
+    if (boundary !== undefined && range.end > boundary && !closedPrivateKey.test(text.slice(range.start, range.end)))
       range.end = boundary
+
+    const insideManualPaste = manual && range.start >= before.length && range.start < end
+    if (insideManualPaste && range.end > end && token.test(text.slice(range.start, range.end)))
+      range.end = end
   }
 
   // Inspect both original strings before replacing either. Masking a token

@@ -6,6 +6,8 @@ import kotlinx.serialization.json.Json
 private val formats by lazy {
     Json.decodeFromString<Map<String, String>>(BuildConfig.SENSITIVE_PATTERNS)
 }
+private val privateKeyFooter =
+    Regex("-----END (?:[A-Z0-9]+ ){0,3}PRIVATE KEY-----$", RegexOption.IGNORE_CASE)
 private val token by lazy { Regex(formats.getValue("token"), RegexOption.IGNORE_CASE) }
 
 /** Use the same ordered formats for composing locally and for the server's final check. */
@@ -28,33 +30,33 @@ internal fun sensitiveRanges(
     insertions: List<IntRange>,
     manual: Boolean = false,
 ): List<IntRange> {
-    val boundaries = mutableMapOf<Int, Int>()
-    val pasted =
-        insertions
-            .filterNot { it.isEmpty() }
-            .flatMap { insertion ->
-                if (manual) listOf(insertion)
-                else if (insertion.first == 0 && insertion.last == text.lastIndex) emptyList()
-                else
-                    sensitiveText
-                        .findAll(text.substring(insertion))
-                        .map {
-                            val start = insertion.first + it.range.first
-                            boundaries[start] = insertion.last
-                            start..(insertion.first + it.range.last)
-                        }
-                        .toList()
-            }
+    val starts = mutableSetOf<Int>()
+    val pasted = mutableListOf<IntRange>()
+    for (insertion in insertions) {
+        if (insertion.isEmpty()) continue
+        if (manual) pasted += insertion
+        if (insertion.first == 0 && insertion.last == text.lastIndex) continue
+        for (match in sensitiveText.findAll(text.substring(insertion))) {
+            val start = insertion.first + match.range.first
+            starts += start
+            if (!manual) pasted += start..(insertion.first + match.range.last)
+        }
+    }
+
     val contextual =
         sensitiveText
             .findAll(text)
-            // Do not absorb a word already in the draft immediately after a token.
-            .filterNot {
-                val start = it.range.first
-                val boundary =
-                    if (manual) insertions.firstOrNull { range -> start in range }?.last
-                    else boundaries[start]
-                boundary != null && it.range.last > boundary && token.matches(it.value)
+            // Complete clipboard matches keep their own end. A surrounding assignment or
+            // Bearer starts earlier, so its overlap still extends the redaction.
+            .filterNot { match ->
+                val start = match.range.first
+                val completePrivateKey =
+                    match.value.startsWith("-----BEGIN ", ignoreCase = true) &&
+                        privateKeyFooter.containsMatchIn(match.value)
+                (start in starts && !completePrivateKey) ||
+                    (manual &&
+                        insertions.any { start in it && match.range.last > it.last } &&
+                        token.matches(match.value))
             }
             .map { it.range }
     val combined = mutableListOf<IntRange>()

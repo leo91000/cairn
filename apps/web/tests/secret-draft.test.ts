@@ -198,3 +198,44 @@ it('keeps restored markers intact inside new matches without exposing any previo
   privacy.detections.value[0]!.include = true
   expect(privacy.prepare(privacy.draft.value, () => true)?.text).toBe('password=demo-⟦hidden 1⟧ kept')
 })
+
+for (const manual of [false, true]) {
+  const standalonePastes = ['API_KEY=synthetic-fixture', 'Bearer synthetic-fixture', '-----BEGIN PRIVATE KEY-----\nsynthetic']
+
+  it.each(standalonePastes)(`keeps reverse-order pastes independent, manual = ${manual}, case %#`, (text) => {
+    const privacy = secretDraft(vi.fn())
+    const written: string[] = []
+    watch(privacy.draft, value => written.push(value), { flush: 'sync' })
+    expect(privacy.insert('left', token, ' next')).toBe(true)
+    const after = privacy.draft.value.slice('left'.length)
+    expect(redactPaste('left', text, after)).toBe('left⟦hidden⟧⟦hidden 1⟧ next')
+    privacy.hideNext.value = manual
+    expect(privacy.insert('left', text, after)).toBe(true)
+    expect(written).toEqual(['left⟦hidden 1⟧ next', 'left⟦hidden 2⟧⟦hidden 1⟧ next'])
+    expect(privacy.detections.value.map(entry => entry.marker)).toEqual(['⟦hidden 2⟧', '⟦hidden 1⟧'])
+    privacy.detections.value[1]!.include = true
+    expect(privacy.prepare(privacy.draft.value, () => true)?.text).toBe(`left⟦hidden 2⟧${token} next`)
+    privacy.detections.value[0]!.include = true
+    expect(privacy.prepare(privacy.draft.value, () => true)?.text).toBe(`left${text}⟦hidden 1⟧ next`)
+  })
+
+  it.each(standalonePastes)(`keeps the existing suffix after a standalone paste, manual = ${manual}, case %#`, (text) => {
+    const privacy = secretDraft(vi.fn())
+    privacy.hideNext.value = manual
+    expect(privacy.insert('left', `two words\n${text}`, 'right')).toBe(true)
+    expect(privacy.draft.value).toBe(manual ? 'left⟦hidden 1⟧right' : 'lefttwo words\n⟦hidden 1⟧right')
+  })
+
+  it.each([
+    ['password=', token, '/synthetic-tail'],
+    ['Bearer ', token, '/synthetic-tail'],
+    ['', '-----BEGIN PRIVATE KEY-----\nexample', '\nexample\n-----END PRIVATE KEY-----'],
+  ])(`keeps genuine enclosing matches, manual = ${manual}, case %#`, (before, text, after) => {
+    const privacy = secretDraft(vi.fn())
+    privacy.hideNext.value = manual
+    expect(privacy.insert(before, text, `${after} next`)).toBe(true)
+    expect(privacy.draft.value).toBe('⟦hidden 1⟧ next')
+    privacy.detections.value[0]!.include = true
+    expect(privacy.prepare(privacy.draft.value, () => true)?.text).toBe(`${before}${text}${after} next`)
+  })
+}
