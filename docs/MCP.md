@@ -304,7 +304,7 @@ freely composed ordinary messages.
 | Scope | Conversation operations |
 | --- | --- |
 | `read` | `list_chats`, `get_chat`, `read_chat_history`, `read_chat_timeline`, `read_chat_content`, `list_chat_questions`, `list_chat_side_questions`, `list_chat_artifacts`, `read_chat_artifact`, `list_chat_attachments`, `read_chat_attachment` |
-| `manage` | `create_chat`, `fork_chat`, `rename_chat`, `delete_chat`, `upload_chat_attachment`, `set_chat_artifact_visibility`, `delete_chat_artifacts` |
+| `manage` | `create_chat`, `fork_chat`, `rename_chat`, `delete_chat`, `upload_chat_attachment`, `dictate_chat`, `set_chat_artifact_visibility`, `delete_chat_artifacts` |
 | `run` | `update_chat_followup`, `send_chat_message`, `edit_chat_message`, `delete_chat_message`, `resolve_chat_delivery`, `set_chat_paused`, `stop_chat`, `resume_chat`, `resume_chat_wait`, `compact_chat`, `update_chat_goal`, `answer_chat_question`, `cancel_chat_question`, `ask_chat_side_question`, `cancel_chat_side_question` |
 
 `list_chats` lists active conversations, with agent/project filters. Lists and
@@ -794,6 +794,26 @@ and structured result share this envelope for legacy and current MCP versions.
 Native reservations freeze other Cairn workload cgroups and preserve storage
 suspensions. They do not release GPU allocations or stop external host applications.
 
+## French dictation
+
+Both public MCP and `cairn_installation` offer `dictate_chat` with management
+authority. Use `{chatId, action: "status"}` to discover eligible configured
+nodes. Never start a microphone or forward a clip without permission. With the
+person's consent for this audio and node, call with `action: "transcribe"`,
+`chatId`, a fresh UUID `requestId`, the chosen `nodeId`, `consent: true`, and
+`audio` containing base64 little-endian signed 16-bit mono PCM sampled at
+16 kHz (30 seconds maximum, subject to client limits). Optional `vocabulary`
+maps up to 64 literal aliases to replacements. The response includes original
+`text` and, with vocabulary, a separate `suggestion`. Review edits before using
+normal messaging tools. For cancellation use `{chatId, action: "cancel", requestId}`
+with the same authority. Reuse of that request ID is refused for a minute.
+
+A client's [device dictation and lexicon](DICTATION.md) remain private.
+MCP callers can process local samples on their own device and compose locally.
+They cannot access another client's microphone, unpublished drafts or vocabulary.
+Keep private audio out of prompts and traces. The caller controls what it sends
+and may have its own logging or shorter payload limits.
+
 ## Live sessions
 
 Use `manage_live_session` with the `manage` scope to list, open or stop
@@ -803,4 +823,10 @@ browser or disposable Android emulator outside human control. The `frame` and
 installation. The workspace tool `live_session` appears when Beacon offers
 Live to an eligible agent. Use `browser` for the private browser and
 `nodeBrowser` only for test data on the execution node.
+Use browser input `{action:"viewport",size:"phone"}` for responsive layouts.
+A fresh frame can include normalized element rectangles and an opaque reference.
+Return the reference and marks in a frame event to annotate that exact image.
+Compare two returned images locally. For private imports, mask and flatten on
+the caller device before `upload_chat_attachment`. Reuse the same attachment
+and message IDs on retry. Never publish or send as part of annotation.
 See [Live permissions and inputs](LIVE.md#agents).

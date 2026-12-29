@@ -2202,7 +2202,10 @@ async fn live_sessions_require_the_owner_or_management_authority_on_both_tools()
     let public = public_call(&s, &["manage"], name, mark.clone()).await;
     let internal = client.call(name, mark.clone()).await;
     for response in [public, internal] {
-        assert_eq!(result(&response), &json!({ "jpeg": "flattened", "annotated": true }));
+        assert_eq!(
+            result(&response),
+            &json!({ "jpeg": "flattened", "annotated": true })
+        );
     }
 
     for mut command in [
