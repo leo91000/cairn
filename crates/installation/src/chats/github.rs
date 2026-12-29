@@ -1,0 +1,563 @@
+//! Shared conversation links and private, account-scoped GitHub reminders.
+//! Only the ordinary durable wakeup can continue a conversation.
+use super::*;
+use crate::{
+    conversation_writers::{self, EntryWriter},
+    native::policy::Origin,
+    plugins::conditions::{self, ObservationSource},
+    waits,
+};
+use cairn_contracts::{
+    ChatWakeup, GithubLink, GithubLinks, GithubProject, ListGithubLinksInput,
+    UpdateGithubLinksInput, WaitCondition, WaitMemberProgress,
+};
+use futures_util::{StreamExt, stream};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
+
+const LINKS: &str = "github-link:";
+const HIDDEN: &str = "github-hidden:";
+const DUE: &str = "github-due:";
+const WAKE: &str = "github-follow:";
+
+#[derive(Default, Deserialize, Serialize)]
+struct Reminder {
+    events: Vec<String>,
+    alerts: Vec<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Link {
+    item: GithubLink,
+    baseline: Value,
+    source: Option<ObservationSource>,
+    reminders: BTreeMap<String, Reminder>,
+    revision: String,
+    next: Option<i64>,
+    wakeup: Option<String>,
+    waiting_member: Option<String>,
+}
+
+fn key(chat: &str, project: &str, kind: &str, number: i32) -> String {
+    format!("{LINKS}{chat}:{project}:{kind}:{number}")
+}
+
+fn condition(project: &str, kind: &str, number: i32) -> Value {
+    json!({
+        "type": "github_follow",
+        "pluginId": "github",
+        "projectId": project,
+        "kind": kind,
+        "number": number,
+    })
+}
+
+fn repository(db: &Db<'_>, run: &Value, request: &Value) -> Result<String> {
+    waits::access(db, run, request)?;
+    let project = required(db.project(text(request, "projectId"))?, "Project not found")?;
+    let repo = conditions::github_repository(&project.origin)
+        .filter(|name| name.split('/').count() == 2 && name.split('/').all(|part|
+            !matches!(part, "" | "." | "..") && part.len() <= 100
+                && part.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))));
+    repo.ok_or_else(|| Error::bad("Choose an authorized github.com project."))
+}
+
+impl Link {
+    fn request(&self) -> Value {
+        let item = &self.item;
+        let mut request = condition(&item.project_id, &item.kind, item.number);
+        if self.baseline.is_object() {
+            request["baseline"] = self.baseline.clone();
+        }
+        request
+    }
+
+    fn authorize(&self, db: &Db<'_>, run: &Value) -> Result<()> {
+        let request = self.request();
+        if run["chatId"] != self.item.chat_id
+            || repository(db, run, &request)? != self.item.repository
+        {
+            return Err(Error::forbidden("The GitHub project changed."));
+        }
+        if let Some(source) = &self.source {
+            source.authorize(db, run, &request)?;
+        }
+        Ok(())
+    }
+
+    fn save(&mut self, db: &Db<'_>, key: &str, next: Option<i64>) -> Result<()> {
+        self.unschedule(db, key)?;
+        self.revision = id();
+        self.next = next;
+        if let Some(at) = next {
+            db.set_as(&format!("{DUE}{at:015}:{key}"), &key, None)?;
+        }
+        db.set_as(key, self, None)
+    }
+
+    fn unschedule(&self, db: &Db<'_>, key: &str) -> Result<()> {
+        if let Some(at) = self.next {
+            db.delete(&format!("{DUE}{at:015}:{key}"))?;
+        }
+        Ok(())
+    }
+
+    fn visible(mut self, account: Option<&str>, available: bool) -> GithubLink {
+        let item = &mut self.item;
+        if let Some(person) = account.and_then(|account| self.reminders.remove(account)) {
+            item.events = person.events;
+            if available {
+                item.alerts = person.alerts;
+            }
+        }
+        item.unavailable |= !available;
+        if item.unavailable {
+            item.status = "unknown".into();
+            item.head_sha = None;
+            item.review = None;
+            item.checks = None;
+            item.mergeable = None;
+            item.blocking.clear();
+        }
+        self.item
+    }
+}
+
+pub(crate) fn list(db: &Db<'_>, input: &ListGithubLinksInput, reader: Option<&str>, member: Option<&str>) -> Result<GithubLinks> {
+    let chat = input.chat_id.as_ref().map(ToString::to_string);
+    let alerts = input.alerts_only.unwrap_or(false);
+    if chat.is_none() && !alerts && (input.repository.is_none() || input.number.is_none()) {
+        return Err(Error::bad("Choose a conversation, a repository and number, or personal alerts."));
+    }
+    let mut projects = Vec::new();
+    if let Some(chat) = &chat {
+        require_live(&conversation(db, chat)?)?;
+        if let Some(account) = member {
+            crate::agent_access::authorize_member_chat_in(db, account, chat)?;
+        }
+        if let Some(run) = db.run(chat)? {
+            for project in crate::project_workspaces::catalog(&run) {
+                let project_id = text(&project, "id").to_owned();
+                if let Ok(repository) = repository(db, &run, &condition(&project_id, "pull", 1)) {
+                    projects.push(GithubProject { project_id, repository });
+                }
+            }
+        }
+    }
+
+    let prefix = chat.map_or_else(|| LINKS.to_owned(), |id| format!("{LINKS}{id}:"));
+    let mut links = Vec::new();
+    for (_, link) in db.keys_as::<Link>(&prefix)? {
+        let item = &link.item;
+        if input.repository.as_ref().is_some_and(|name| !name.eq_ignore_ascii_case(&item.repository))
+            || input.number.is_some_and(|n| n != item.number)
+            || (alerts && !reader.and_then(|a| link.reminders.get(a)).is_some_and(|r| !r.alerts.is_empty()))
+        {
+            continue;
+        }
+        if member.is_some_and(|a| crate::agent_access::authorize_member_chat_in(db, a, &item.chat_id).is_err()) {
+            continue;
+        }
+        if !db.conversation(&item.chat_id)?.is_some_and(|c| c.lifecycle == ConversationLifecycle::Active) {
+            continue;
+        }
+        let available = db.run(&item.chat_id)?.is_some_and(|run| link.authorize(db, &run).is_ok());
+        let item = link.visible(reader, available);
+        if !alerts || !item.alerts.is_empty() {
+            links.push(item);
+        }
+    }
+    Ok(GithubLinks { links, projects })
+}
+
+fn create(db: &Db<'_>, run: &Value, project: &str, kind: &str, number: i32, inferred: bool) -> Result<()> {
+    let chat = text(run, "chatId");
+    let key = key(chat, project, kind, number);
+    let hidden = format!("{HIDDEN}{key}");
+    if inferred && db.kv(&hidden)?.is_some() {
+        return Ok(());
+    }
+    let repository = repository(db, run, &condition(project, kind, number))?;
+    if let Some(link) = db.kv_as::<Link>(&key)? {
+        return link.authorize(db, run);
+    }
+    db.delete(&hidden)?;
+    let item = GithubLink {
+        chat_id: chat.to_owned(), project_id: project.to_owned(), repository,
+        kind: kind.to_owned(), number, status: "unknown".into(), unavailable: false,
+        head_sha: None, review: None, mergeable: None, checks: None,
+        observed_at: None, blocking: Vec::new(), events: Vec::new(), alerts: Vec::new(),
+    };
+    Link {
+        item, baseline: Value::Null, source: None, reminders: BTreeMap::new(),
+        revision: id(), next: None, wakeup: None, waiting_member: None,
+    }.save(db, &key, Some(now()))
+}
+
+/// Infer only from an explicit project-bound wait. A pasted URL in an untrusted
+/// comment or tool result must never schedule network access.
+pub(crate) fn infer(db: &Db<'_>, run: &Value, member: &WaitCondition) -> Result<()> {
+    let WaitCondition::Plugin { plugin_id, condition_type, project_id: Some(project), input } = member else {
+        return Ok(());
+    };
+    if plugin_id != "github" {
+        return Ok(());
+    }
+    let (kind, number) = match condition_type.as_str() {
+        "github_pr_checks" => ("pull", input.0.get("prNumber")),
+        "github_follow" => (input.0.get("kind").and_then(Value::as_str).unwrap_or(""), input.0.get("number")),
+        _ => return Ok(()),
+    };
+    if let Some(number) = number.and_then(Value::as_i64).and_then(|n| i32::try_from(n).ok())
+        && matches!(kind, "pull" | "issue") && number > 0
+        && let Err(error) = create(db, run, project, kind, number, true)
+        && error.status >= 500
+    {
+        return Err(error);
+    }
+    Ok(())
+}
+
+pub(crate) fn clear(db: &Db<'_>, chat: &str) -> Result<()> {
+    for (key, link) in db.keys_as::<Link>(&format!("{LINKS}{chat}:"))? {
+        link.unschedule(db, &key)?;
+        db.delete(&key)?;
+    }
+    for (key, _) in db.keys(&format!("{HIDDEN}{LINKS}{chat}:"))? {
+        db.delete(&key)?;
+    }
+    Ok(())
+}
+
+fn selection(input: &UpdateGithubLinksInput) -> Result<Vec<String>> {
+    let mut events = required(input.events.clone(), "Choose GitHub events.")?;
+    events.sort();
+    events.dedup();
+    for event in &events {
+        let supported = match event.as_str() {
+            "comments" | "closed" => true,
+            "reopened" => input.kind == "issue",
+            "reviews" | "failures" | "success" | "conflicts" | "merged" | "approval_required" | "queue" => input.kind == "pull",
+            _ => false,
+        };
+        if !supported {
+            return Err(Error::bad("Invalid event for this GitHub item."));
+        }
+    }
+    Ok(events)
+}
+
+fn initial_events(item: &GithubLink) -> Vec<&'static str> {
+    let mut current = Vec::new();
+    for blocker in &item.blocking {
+        match blocker.as_str() {
+            "conflicting" | "behind" => current.push("conflicts"),
+            "failure" | "cancelled" => current.push("failures"),
+            "changes_requested" => current.push("reviews"),
+            "approval_required" | "review_required" => current.push("approval_required"),
+            _ => {}
+        }
+    }
+    current
+}
+
+fn schedule(db: &Db<'_>, link: &mut Link, input: &UpdateGithubLinksInput, run: &Value, origin: &Origin) -> Result<()> {
+    let events = selection(input)?;
+    let seconds = i64::from(input.timeout_seconds.unwrap_or_default());
+    if events.is_empty() || !(1..=86400).contains(&seconds) {
+        return Err(Error::bad("Choose events and a timeout from 1 to 86400 seconds."));
+    }
+    let item = &link.item;
+    let mut chat = conversation(db, &item.chat_id)?;
+    if item.unavailable || !link.baseline.is_object()
+        || (item.kind == "pull" && (item.status != "open" || item.head_sha.is_none() || input.head_sha != item.head_sha))
+    {
+        return Err(Error::conflict("Refresh this GitHub link and verify its current head."));
+    }
+    if chat.wakeup.is_some() || chat.paused || chat.environment_expired || follows_plan(run)
+        || db.has_pending_messages(&chat.id)? || db.has_open_questions(&chat.id)?
+        || !waits::execution_id(run).is_string()
+    {
+        return Err(Error::conflict("Wait requires an idle, successful conversation without another wait."));
+    }
+    let mut request = link.request();
+    request["events"] = json!(events);
+    if let Some(sha) = &item.head_sha {
+        request["headSha"] = sha.clone().into();
+    }
+    if let Some(baseline) = request["baseline"].as_object_mut() {
+        baseline.remove("mergeable");
+        baseline.remove("failures");
+        if item.review.as_deref() == Some("changes_requested") || item.review.as_deref() == Some("review_required") {
+            baseline.remove("review");
+        }
+    }
+    let time = now();
+    let wakeup = ChatWakeup {
+        id: format!("{WAKE}{}", id()),
+        message_id: waits::execution_id(run).as_str().map(str::to_owned),
+        reason: format!("Check GitHub {} #{} for {}. Reconcile remote effects and verify the exact head before acting.", item.repository, item.number, events.join(", ")),
+        seconds, created_at: time, wake_at: time + seconds * 1000,
+        condition: Some(waits::condition_from_wire(&request)?),
+        time_condition: None, members: None,
+        progress: WaitMemberProgress { next_check_at: Some(time), ..WaitMemberProgress::default() },
+    };
+    chat.wakeup = Some(wakeup.clone());
+    if !continuation::resumable(&chat, Some(run)) {
+        return Err(Error::conflict("Only a successful turn can resume from a wait."));
+    }
+    conversation_writers::record_entry(db, &chat.id, &EntryWriter::of(origin))?;
+    link.wakeup = Some(wakeup.id.clone());
+    chat.updated_at = time;
+    db.save_conversation(&chat)?;
+    db.event(&chat.id, &EventKind::ChatWait, &wakeup.reason, Some(&serde_json::to_value(&wakeup)?))?;
+    Ok(())
+}
+
+pub(crate) fn authorized_wait(db: &Db<'_>, chat: &Conversation, run: &Value) -> Result<bool> {
+    let Some(wakeup) = chat.wakeup.as_ref().filter(|w| w.id.starts_with(WAKE)) else {
+        return Ok(true);
+    };
+    let Some(condition) = &wakeup.condition else { return Ok(false); };
+    let request = waits::condition_wire(condition);
+    let key = key(&chat.id, text(&request, "projectId"), text(&request, "kind"), request["number"].as_i64().unwrap_or_default() as i32);
+    Ok(db.kv_as::<Link>(&key)?.is_some_and(|link| link.wakeup.as_ref() == Some(&wakeup.id)
+        && link.waiting_member.as_ref().is_none_or(|account| crate::agent_access::authorize_member_chat_in(db, account, &chat.id).is_ok())
+        && link.authorize(db, run).is_ok()))
+}
+
+pub(crate) fn update(
+    db: &Db<'_>,
+    input: &UpdateGithubLinksInput,
+    reader: Option<&str>,
+    member: Option<&str>,
+    origin: &Origin,
+) -> Result<GithubLinks> {
+    let chat_id = input.chat_id.to_string();
+    let mut chat = conversation(db, &chat_id)?;
+    require_live(&chat)?;
+    crate::validation::uuid(&input.project_id)?;
+    if input.number < 1 || !matches!(input.kind.as_str(), "pull" | "issue") {
+        return Err(Error::bad("Choose a GitHub pull request or issue by number."));
+    }
+    let key = key(&chat_id, &input.project_id, &input.kind, input.number);
+    let account = || reader.filter(|id| !id.is_empty()).ok_or_else(|| Error::forbidden("Personal reminders require a Cairn account."));
+    match input.action.as_str() {
+        "unlink" => {
+            if let Some(link) = db.kv_as::<Link>(&key)? {
+                link.unschedule(db, &key)?;
+                if chat.wakeup.as_ref().is_some_and(|w| Some(&w.id) == link.wakeup.as_ref()) {
+                    chat.wakeup = None;
+                    db.save_conversation(&chat)?;
+                }
+                db.delete(&key)?;
+                db.set(&format!("{HIDDEN}{key}"), &Value::Bool(true), None)?;
+            }
+        }
+        "link" => {
+            let run = required(db.run(&chat_id)?, "Start the conversation first.")?;
+            create(db, &run, &input.project_id, &input.kind, input.number, false)?;
+        }
+        action => {
+            let mut link = required(db.kv_as::<Link>(&key)?, "GitHub link not found.")?;
+            let mut next = link.next;
+            if action == "ack" {
+                if let Some(person) = link.reminders.get_mut(account()?) {
+                    person.alerts.clear();
+                    if person.events.is_empty() {
+                        link.reminders.remove(account()?);
+                    }
+                }
+            } else if action == "remind" && input.events.as_ref().is_some_and(Vec::is_empty) {
+                link.reminders.remove(account()?);
+            } else {
+                let run = required(db.run(&chat_id)?, "Start the conversation first.")?;
+                link.authorize(db, &run)?;
+                match action {
+                    "refresh" => next = Some(now()),
+                    "wait" => {
+                        schedule(db, &mut link, input, &run, origin)?;
+                        link.waiting_member = member.map(str::to_owned);
+                    }
+                    "remind" => {
+                        let events = selection(input)?;
+                        if link.item.unavailable || !link.baseline.is_object() {
+                            return Err(Error::conflict("Wait for a current GitHub observation."));
+                        }
+                        let person = link.reminders.entry(account()?.to_owned()).or_default();
+                        let initial = initial_events(&link.item);
+                        person.alerts.retain(|name| events.contains(name));
+                        for name in &events {
+                            if !person.events.contains(name) && initial.contains(&name.as_str()) && !person.alerts.contains(name) {
+                                person.alerts.push(name.clone());
+                            }
+                        }
+                        person.events = events;
+                        next = Some(now());
+                    }
+                    _ => return Err(Error::bad("Unknown GitHub link action.")),
+                }
+            }
+            link.save(db, &key, next)?;
+        }
+    }
+    list(db, &ListGithubLinksInput {
+        chat_id: Some(input.chat_id), repository: None, number: None, alerts_only: None,
+    }, reader, member)
+}
+
+/// Every request in the plugin, including paginated reads, checks the same
+/// link generation. A late response cannot restore a removed or replaced link.
+#[derive(Clone)]
+pub(crate) struct Probe {
+    key: String,
+    revision: String,
+}
+
+impl Probe {
+    pub(crate) fn authorize(&self, db: &Db<'_>, run: &Value) -> Result<()> {
+        let link = required(db.kv_as::<Link>(&self.key)?, "GitHub link removed.")?;
+        if link.revision != self.revision {
+            return Err(Error::conflict("GitHub link changed."));
+        }
+        require_live(&conversation(db, &link.item.chat_id)?)?;
+        link.authorize(db, run)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Snapshot {
+    repository: String,
+    number: i32,
+    kind: String,
+    status: String,
+    head_sha: Option<String>,
+    mergeable: Option<String>,
+    review: Option<String>,
+    checks: Option<String>,
+    blocking: Vec<String>,
+    baseline: Value,
+    triggered: Vec<String>,
+}
+
+fn publish(link: &mut Link, snapshot: Snapshot, source: ObservationSource) {
+    let item = &mut link.item;
+    item.status = snapshot.status;
+    item.head_sha = snapshot.head_sha;
+    item.mergeable = snapshot.mergeable;
+    item.review = snapshot.review;
+    item.checks = snapshot.checks;
+    item.blocking = snapshot.blocking;
+    item.observed_at = Some(now());
+    item.unavailable = false;
+    link.baseline = snapshot.baseline;
+    link.source = Some(source);
+    for person in link.reminders.values_mut() {
+        for event in &snapshot.triggered {
+            if person.events.contains(event) && !person.alerts.contains(event) {
+                person.alerts.push(event.clone());
+            }
+        }
+        if item.kind == "pull" && item.status != "open" {
+            person.events.clear();
+        }
+    }
+}
+
+async fn refresh(s: &Service, probe: Probe, request: Value, run: Value) -> Result<()> {
+    let condition = waits::condition_from_wire(&request)?;
+    let result = conditions::observe_with(s, &run, &condition, None, Some(probe.clone())).await;
+    s.store.transaction(move |db| {
+        let Some(mut link) = db.kv_as::<Link>(&probe.key)?.filter(|link| link.revision == probe.revision) else {
+            return Ok(());
+        };
+        let observed = result.ok().and_then(|(observation, authority)| {
+            authority.authorize(db).ok()?;
+            let source = observation.source?;
+            source.authorize(db, &run, &request).ok()?;
+            let snapshot: Snapshot = serde_json::from_value(observation.result?).ok()?;
+            (snapshot.repository.eq_ignore_ascii_case(&link.item.repository)
+                && snapshot.kind == link.item.kind && snapshot.number == link.item.number
+                && snapshot.baseline.is_object()).then_some((snapshot, source))
+        });
+        if let Some((snapshot, source)) = observed {
+            publish(&mut link, snapshot, source);
+        } else {
+            link.item.unavailable = true;
+        }
+        let watching = link.reminders.values().any(|r| !r.events.is_empty());
+        let next = if watching {
+            Some(now() + 60_000)
+        } else if link.item.unavailable {
+            Some(now() + 300_000)
+        } else {
+            None
+        };
+        link.save(db, &probe.key, next)
+    }).await
+}
+
+/// Public for the installation integration harness, like the wait observer.
+pub async fn poll_once(s: &Service) -> Result<()> {
+    let probes = s.store.read_snapshot(|db| {
+        let mut stmt = db.0.prepare_cached("SELECT data FROM kv WHERE key>=? AND key<? ORDER BY key LIMIT 16")?;
+        let keys = stmt.query_map(rusqlite::params![DUE, format!("{DUE}{:015}:", now()+1)], |row| row.get::<_, String>(0))?;
+        let mut probes = Vec::new();
+        for row in keys {
+            let key: String = serde_json::from_str(&row?)?;
+            let Some(link) = db.kv_as::<Link>(&key)? else { continue; };
+            let run = db.run(&link.item.chat_id)?.unwrap_or(Value::Null);
+            let request = link.request();
+            probes.push((Probe {key,revision:link.revision},request,run));
+        }
+        Ok(probes)
+    }).await?;
+    let results = stream::iter(probes)
+        .map(|(probe, request, run)| refresh(s, probe, request, run))
+        .buffer_unordered(4).collect::<Vec<_>>().await;
+    for result in results {
+        result?;
+    }
+    Ok(())
+}
+
+/// Revoke a continuation without resuming the agent or blocking its queue.
+/// The observer, the launch transaction and the credential scope independently
+/// reject stale permissions, including while this maintenance pass is pending.
+async fn cancel_revoked(s: &Service) -> Result<()> {
+    let ids = s.store.read(|db| {
+        let mut stmt = db.0.prepare_cached("SELECT chat_id FROM durable_wakeups WHERE id GLOB 'github-follow:*'")?;
+        Ok(stmt.query_map([], |row| row.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?)
+    }).await?;
+    if ids.is_empty() { return Ok(()); }
+    s.store.transaction(move |db| {
+        for id in ids {
+            let Some(mut chat) = db.conversation(&id)? else { continue; };
+            if let Some(run) = db.run(&id)? && !authorized_wait(db, &chat, &run)? {
+                chat.wakeup = None;
+                db.save_conversation(&chat)?;
+            }
+        }
+        Ok(())
+    }).await
+}
+
+pub(crate) async fn maintain(s: Arc<Service>) {
+    let mut timer = tokio::time::interval(Duration::from_secs(10));
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            () = s.shutdown.cancelled() => break,
+            _ = timer.tick() => {},
+            () = s.plugins.github_changed.notified() => {},
+        }
+        tokio::select! {
+            () = s.shutdown.cancelled() => break,
+            result = async { cancel_revoked(&s).await?; poll_once(&s).await } => {
+                if let Err(error) = result {
+                    tracing::warn!(message = error.message, "GitHub link observation failed");
+                }
+            },
+        }
+    }
+}

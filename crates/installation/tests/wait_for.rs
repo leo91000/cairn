@@ -9,6 +9,7 @@ use crate::common;
 
 mod groups;
 mod pr_checks;
+mod github_links;
 
 use cairn_installation::{
     chats::wait_for,

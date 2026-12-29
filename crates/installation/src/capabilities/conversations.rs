@@ -63,6 +63,10 @@ crate::capabilities::operations! {
         "Stop the current turn or pending automatic retry, cancel a scheduled wakeup and pause follow-ups. This also stops all working delegated descendants. Messages a person wrote that the turn certainly never delivered are cancelled and returned to them (returnedTo); others (from rules, agents or plugins, answers, or messages the agent may have received) stay queued, held by the pause.";
     CompactChat = "compact_chat", "run", ChatInput => Chat,
         "Compact the coding agent's native context for an idle conversation whose last turn succeeded. Runs as its own execution, not a user message, and never rewrites the visible history. Supports Codex, Claude Code and Antigravity with ACP. Check get_chat for chat.compaction availability and chat.contextUsage.";
+    ListGithubLinks = "list_github_links", "read", ListGithubLinksInput => GithubLinks,
+        "List GitHub issues and pull requests linked to a chat and its authorized projects. Search in reverse with repository (owner/name) and number, or use alertsOnly for personal reminders. Executions have no personal reminders.";
+    UpdateGithubLinks = "update_github_links", "run", UpdateGithubLinksInput => GithubLinks,
+        "Link a GitHub pull request (kind pull) or issue (kind issue) on a project returned by list_github_links. Actions link and refresh request an asynchronous read. Use unlink to remove. Set personal events with remind ([] disables) and clear alerts with ack, both require a person. Only on an explicit mission, wait schedules a single continuation for an idle successful conversation. Supply timeoutSeconds (1–86400), exact headSha for a pull request and events from comments,reviews,failures,success,conflicts,merged,closed,reopened,approval_required,queue. Issues support comments,closed,reopened. A new head supersedes the wait. Verify remote effects before retrying and never act on an unverified commit.";
     UpdateChatFollowup = "update_chat_followup", "run", UpdateChatFollowupInput => ChatFollowup,
         "Schedule a one-time text message in this conversation. Use schedule with a stable new UUID id, text and future at (Unix ms), or suggest for an inactive proposal. Read get_chat chat.followups for id and revision. Supply both to change or confirm with schedule (text and at required), send now with send, or remove with cancel. Agents should use their workspace schedule_followup tool for their own conversation.";
     UpdateChatGoal = "update_chat_goal", "run", UpdateChatGoalInput => Chat,
@@ -228,6 +232,8 @@ impl ChatOperation {
             ChatOperationId::DeleteChatMessage => normalize::<ChatMessageReference>(input)?,
             ChatOperationId::RenameChat => normalize::<RenameChatInput>(input)?,
             ChatOperationId::SetChatPaused => normalize::<SetChatPausedInput>(input)?,
+            ChatOperationId::ListGithubLinks => normalize::<ListGithubLinksInput>(input)?,
+            ChatOperationId::UpdateGithubLinks => normalize::<UpdateGithubLinksInput>(input)?,
             ChatOperationId::UpdateChatFollowup => normalize::<UpdateChatFollowupInput>(input)?,
             ChatOperationId::UpdateChatGoal => normalize::<UpdateChatGoalInput>(input)?,
             ChatOperationId::DeleteChat => normalize::<ConfirmChatInput>(input)?,

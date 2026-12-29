@@ -187,6 +187,7 @@ impl Worker {
     pub async fn start(self: &Arc<Self>, s: Arc<Service>) -> Result<()> {
         self.initialize(&s).await?;
         self.tasks.spawn(crate::chat_titles::run(s.clone()));
+        self.tasks.spawn(crate::chats::github::maintain(s.clone()));
         self.tasks
             .spawn(crate::project_archives::maintain(s.clone()));
         self.tasks

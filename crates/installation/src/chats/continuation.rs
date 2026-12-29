@@ -716,7 +716,8 @@ pub(crate) fn ready(
     let Some(run) = run else {
         return Ok(false);
     };
-    if retirement_blocks_wait(db, chat, run)?
+    if !super::github::authorized_wait(db, chat, run)?
+        || retirement_blocks_wait(db, chat, run)?
         || !(taken_over(db, chat, run)? || wakeup_holds_queue(db, chat, run)?)
     {
         return Ok(false);

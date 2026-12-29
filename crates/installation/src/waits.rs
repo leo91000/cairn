@@ -868,6 +868,7 @@ pub async fn schedule(s: &Service, bearer: &str, raw: &Value) -> Result<Value> {
         let mut slots = Vec::new();
         let condition_sources = request.condition.as_ref().map(sources).unwrap_or_default();
         for (member, checked) in condition_sources.into_iter().zip(&checked) {
+            crate::chats::github::infer(db, &run, member)?;
             if let Some(checked) = checked.as_ref() {
                 record_observation_source(db, &run, &wakeup_id, member, checked)?;
             }
@@ -1739,6 +1740,10 @@ impl Owner {
 
     pub(crate) fn touch(&mut self, time: i64) {
         self.conversation.updated_at = time;
+    }
+
+    pub(crate) fn github_authorized(&self, db: &Db<'_>, run: &Value) -> Result<bool> {
+        crate::chats::github::authorized_wait(db, &self.conversation, run)
     }
 
     pub(crate) fn resumable(&self, run: &Value) -> bool {

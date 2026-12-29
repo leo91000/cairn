@@ -460,7 +460,8 @@ pub(crate) async fn invoke(
         ChatOperationId::ResumeChat
             | ChatOperationId::ResumeChatWait
             | ChatOperationId::SwitchChatCodingAgent
-    ) || (operation == ChatOperationId::SetChatPaused && args["paused"] != true)
+    ) || (operation == ChatOperationId::UpdateGithubLinks && args["action"] == "wait")
+        || (operation == ChatOperationId::SetChatPaused && args["paused"] != true)
         || (operation == ChatOperationId::UpdateChatGoal && args["action"] == "resume");
     if origin.known() {
         match operation {
@@ -468,6 +469,7 @@ pub(crate) async fn invoke(
                 crate::native::policy::refresh_agent(s, text(&args, "agentId")).await?;
             }
             ChatOperationId::ForkChat
+            | ChatOperationId::UpdateGithubLinks
             | ChatOperationId::UpdateChatFollowup
             | ChatOperationId::SendChatMessage
             | ChatOperationId::EditChatMessage
@@ -497,6 +499,7 @@ pub(crate) async fn invoke(
         }
         Ok(())
     });
+    let member = member_account.clone();
     let authorize = if let Some(account) = member_account {
         match operation {
             ChatOperationId::CreateChat => {
@@ -514,7 +517,8 @@ pub(crate) async fn invoke(
                     crate::agent_access::authorize_member_chat_agent_in(db, &account, &chat_id)
                 })
             }
-            ChatOperationId::UpdateChatFollowup
+            ChatOperationId::UpdateGithubLinks
+            | ChatOperationId::UpdateChatFollowup
             | ChatOperationId::SendChatMessage
             | ChatOperationId::ResolveChatDelivery
             | ChatOperationId::AskChatSideQuestion
@@ -549,6 +553,7 @@ pub(crate) async fn invoke(
             | ChatOperationId::DeleteChatMessage
             | ChatOperationId::CancelChatSideQuestion
             | ChatOperationId::GetChatCodingAgentOptions
+            | ChatOperationId::ListGithubLinks
             | ChatOperationId::ListChats
             | ChatOperationId::GetChat
             | ChatOperationId::ListChatQuestions
@@ -632,6 +637,26 @@ pub(crate) async fn invoke(
                 commit_authority,
             )
             .await
+        }
+        ChatOperationId::ListGithubLinks => {
+            let input = serde_json::from_value(args)?;
+            if member.is_some() { crate::agent_access::confirm_memberships(s).await; }
+            s.store.read_snapshot(move |db| {
+                authorize.authorize(db)?;
+                Ok(serde_json::to_value(chats::github::list(db, &input, reader.as_deref(), member.as_deref())?)?)
+            }).await
+        }
+        ChatOperationId::UpdateGithubLinks => {
+            let input = serde_json::from_value(args)?;
+            commit_authority.recheck().await?;
+            let links = s.store.transaction(move |db| {
+                commit_authority.authorize(db)?;
+                chats::github::update(db, &input, reader.as_deref(), member.as_deref(), &origin)
+            }).await?;
+            s.worker.notify();
+            s.plugins.github_changed.notify_one();
+            s.plugins.conditions_changed.notify_one();
+            Ok(serde_json::to_value(links)?)
         }
         ChatOperationId::UpdateChatFollowup => {
             let input = serde_json::from_value(args)?;

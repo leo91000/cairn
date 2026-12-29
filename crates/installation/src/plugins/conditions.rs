@@ -382,16 +382,17 @@ impl ObservationSource {
 }
 
 pub async fn observe(s: &Service, run: &Value, condition: &WaitCondition) -> Result<Observed> {
-    observe_with(s, run, condition, None)
+    observe_with(s, run, condition, None, None)
         .await
         .map(|(observed, _)| observed)
 }
 
-async fn observe_with(
+pub(crate) async fn observe_with(
     s: &Service,
     run: &Value,
     condition: &WaitCondition,
     owner: Option<Arc<crate::waits::Owner>>,
+    link: Option<crate::chats::github::Probe>,
 ) -> Result<(Observed, crate::capabilities::plugin_packages::Authority)> {
     let caller = run.clone();
     let source = crate::waits::condition_wire(condition);
@@ -431,7 +432,9 @@ async fn observe_with(
         .condition_of_type(kind)
         .ok_or_else(|| Error::conflict("The plugin no longer provides this wait condition."))?;
     let input = serde_json::to_value(input)?;
-    let snapshot = if let Some(owner) = owner {
+    let snapshot = if let Some(probe) = link {
+        super::grant_authorization::Snapshot::for_github_link(s, run, &package, probe).await?
+    } else if let Some(owner) = owner {
         super::grant_authorization::Snapshot::for_wait(s, run, &package, owner).await?
     } else {
         super::grant_authorization::Snapshot::for_run(s, run, &package).await?
@@ -631,7 +634,7 @@ fn watched(owner: &crate::waits::Owner, run: &Value, time: i64) -> Vec<Slot> {
         .collect()
 }
 
-pub(super) fn github_repository(origin: &str) -> Option<String> {
+pub(crate) fn github_repository(origin: &str) -> Option<String> {
     let path = if origin.contains("://") {
         let url = url::Url::parse(origin).ok()?;
         if url.host_str() != Some("github.com")
@@ -675,6 +678,9 @@ fn github_hint(condition: &Value, name: &str, payload: &Value) -> bool {
                 && payload["workflow_run"]["id"].as_u64().is_some()
                 && payload["workflow_run"]["id"] == condition["runId"]
         }
+        Some("github_follow") => same_sha || payload["number"] == condition["number"]
+            || payload["issue"]["number"] == condition["number"]
+            || payload["pull_request"]["number"] == condition["number"],
         Some("github_pr_checks") if name == "pull_request" => {
             payload["number"].as_u64().is_some() && payload["number"] == condition["prNumber"]
         }
@@ -693,7 +699,7 @@ pub(super) fn github_webhook(
 ) -> Result<bool> {
     if !matches!(
         name,
-        "workflow_run" | "pull_request" | "check_run" | "check_suite" | "status"
+        "workflow_run" | "pull_request" | "check_run" | "check_suite" | "status" | "pull_request_review" | "issues" | "issue_comment"
     ) {
         return Ok(false);
     }
@@ -764,6 +770,9 @@ pub async fn poll_once(s: &Service) -> Result<()> {
                 let Some(run) = db.run(owner.run_id())? else {
                     continue;
                 };
+                if !owner.github_authorized(db, &run)? {
+                    continue;
+                }
                 let owner = Arc::new(owner);
                 let run = Arc::new(run);
                 for slot in watched(&owner, &run, now()) {
@@ -810,7 +819,7 @@ pub async fn poll_once(s: &Service) -> Result<()> {
             let (first, run, slot) = &group[0];
             let condition = condition_of(first.wakeup.as_ref().unwrap(), *slot).unwrap();
             let observer = text(run, "chatId").to_owned();
-            let observed = observe_with(s, run, condition, Some(first.clone())).await;
+            let observed = observe_with(s, run, condition, Some(first.clone()), None).await;
             // A grouped plugin result and its winning snapshot are one write.
             // Coalesced observations may cover multiple runs, so acquire their
             // receipt locks in the same order across concurrent observers.

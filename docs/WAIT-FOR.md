@@ -10,7 +10,7 @@ Cairn provides the time conditions `delay` and `at`, plus `job_finished` and
 `task_finished`;
 plugins granted to the agent add their own,
 of type `<plugin>_<name>` (see [plugin conditions](PLUGINS.md#conditions)).
-The bundled GitHub plugin adds two:
+The bundled GitHub plugin adds three.
 
 - `delay`: resume after 1 to 86,400 seconds.
 - `at`: resume at an RFC 3339 date with an explicit timezone (`Z` or offset), at
@@ -37,6 +37,7 @@ The bundled GitHub plugin adds two:
   project, a run ID, and the full commit SHA finishes. The result includes its
   conclusion and attempt number. The GitHub account granted to the agent is used;
   its token stays inside the installation.
+- `github_follow` observes selected changes to a pull request or issue. See [following linked GitHub items](#following-linked-github-items).
 - `github_pr_checks`: a PR's required checks are observed on its exact head.
   Classic branch protections and active branch rulesets provide the requirements,
   including checks that have not yet posted a result. A failure or cancellation
@@ -162,6 +163,52 @@ reports unavailability and asks for direct verification of the PR.
 A `failure`, `cancelled`, or `timed_out` conclusion is also a useful result: it
 wakes the agent so it can diagnose the problem. Waiting only for success would
 hide failures until the timeout expires.
+
+## Following linked GitHub items
+
+On web and Android, open GitHub in the conversation. Choose an authorized
+project, a pull request or issue, and its number. Open the repository link
+to inspect GitHub directly. The GitHub view in the Feed also looks up
+conversations by repository and number. Both [management tools](MCP.md)
+expose the same operations. A registered `github_pr_checks` or `github_follow`
+condition also links the item when the agent has follow access. Removing
+an inferred link suppresses future inference until it is explicitly added
+again. Text in messages, reviews and tool output never creates links.
+
+Linking or refreshing requests an asynchronous snapshot. An unknown state
+or unavailable source is never evidence of success. Links show the last
+observation time. Choose one or both kinds of follow-up.
+
+- Personal reminders appear in your GitHub inbox. They follow the current
+  head, collect selected changes by category until acknowledged, and keep
+  other accounts' reminders and read marks separate. The installation checks
+  subscribed items about once a minute, with up to 16 due items per pass and
+  four simultaneous reads. A confirmed PR closure or merge stops reminders.
+  Issue subscriptions can continue through closure to detect reopening.
+- An agent wait is for an explicit mission on the last successful turn.
+  The conversation must be idle and have no existing wait. Its saved session,
+  queue, Stop, pause, deadline and permission checks follow the ordinary
+  continuation contract. The first matching observation can contain several
+  results. A different head ends the original wait as `superseded`. PR closure
+  or merge also ends the wait, even when unselected. A personal reminder
+  does not start or replace a wait.
+
+Issues support `comments`, `closed` and `reopened`. Pull requests support
+`comments`, `reviews`, `failures`, `success`, `conflicts`, `merged`, `closed`,
+`approval_required` and `queue`. The [plugin](PLUGINS.md#github) describes
+the observation windows and checks. To use `wait_for` directly, first send
+`{"type":"github_follow","projectId":"22222222-2222-4222-8222-222222222222","kind":"pull","number":7}`
+as the condition. Copy the returned `pluginResult.baseline` and `headSha`
+into the condition and add the selected `events` for the next call.
+
+The integration makes read-only GitHub requests. It never posts a comment,
+opens a PR or merges. After any uncertain external write, reconcile against
+the repository before retrying. Check for an existing PR by repository and
+head branch, or a comment by author and its stable operation marker. If
+uncertain, stop and report that ambiguity. Re-read the exact head, approvals,
+checks and repository policy before any authorized merge. Use a head-pinned
+merge operation and stop if the commit changed. Local checks required by
+the repository still apply even when GitHub has no required checks.
 
 ## Waiting for multiple results
 
@@ -290,7 +337,7 @@ policy for durable wakeups.
 | GitHub workflow finished | Resume to analyze a pass, failure logs, or cancellation | Available, with project, run ID, and exact commit |
 | Required checks of a PR | Resume when the commit's required checks pass or on a first failure | Available; requirements from classic protections and active rulesets, missing checks included |
 | New commit on a PR | Abandon a stale wait and check the new commit | Available for `github_pr_checks`, with an explicit `superseded` result |
-| Human GitHub review | Resume after a review decision on the expected commit | Define required reviewers and handle stale or dismissed approvals |
+| Human GitHub review | Resume after a review decision on the expected commit | Use `github_follow` for current-head opinions and revoked decisions. Confirm merge eligibility separately |
 | Independent agent review | Resume after the review ends and read findings | Add a durable subagent completion source and its access delegation; native collaboration tools are not Cairn runs |
 | Multiple dependencies | Wait for an entire group or the first useful response | Available with `mode: all` / `any`, multiple external conditions; failures count as results |
 | Task chain | Build, verify, then publish in separate executions | Simple dependencies are available; cycles are rejected, with no length cap |

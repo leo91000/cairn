@@ -219,6 +219,7 @@ pub(crate) fn delete(db: &Db<'_>, id: &str, confirmed: bool) -> Result<(Value, V
     db.revoke_mcp_run(id)?;
     remove_pending_notifications(db, id, id)?;
     crate::chats::followups::clear(db, id)?;
+    crate::chats::github::clear(db, id)?;
     chat.lifecycle = Lifecycle::Deleted;
     chat.paused = true;
     db.audit("chat.deleted", &json!({ "id": id }))?;

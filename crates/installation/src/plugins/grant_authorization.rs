@@ -34,6 +34,7 @@ pub(crate) struct Snapshot {
     requester: Vec<(String, String)>,
     bearer: Option<(String, bool)>,
     run_id: Option<(String, Value)>,
+    github_link: Option<crate::chats::github::Probe>,
     wait_owner: Option<Arc<crate::waits::Owner>>,
     environment_observation: Option<crate::worker::held::Observation>,
     package: Arc<Package>,
@@ -105,6 +106,7 @@ impl Snapshot {
                     bearer,
                     run_id: None,
                     wait_owner: None,
+                    github_link: None,
                     environment_observation: None,
                     package,
                 })
@@ -129,6 +131,17 @@ impl Snapshot {
             text(run, "chatId").into(),
             crate::waits::execution_id(run).clone(),
         ));
+        Ok(snapshot)
+    }
+
+    pub(crate) async fn for_github_link(
+        s: &Service,
+        run: &Value,
+        package: &Package,
+        probe: crate::chats::github::Probe,
+    ) -> Result<Self> {
+        let mut snapshot = Self::for_run(s, run, package).await?;
+        snapshot.github_link = Some(probe);
         Ok(snapshot)
     }
 
@@ -230,12 +243,15 @@ impl Snapshot {
             {
                 return Err(denied());
             }
-            if let Some(expected) = &self.wait_owner {
+            if let Some(probe) = &self.github_link {
+                probe.authorize(db, &run)?;
+            } else if let Some(expected) = &self.wait_owner {
                 let current = required(expected.reload(db)?, "Wait no longer exists")?;
                 if current.run_id() != run_id
                     || current.wakeup.as_ref().map(|wait| &wait.id)
                         != expected.wakeup.as_ref().map(|wait| &wait.id)
                     || !current.resumable(&run)
+                    || !current.github_authorized(db, &run)?
                 {
                     return Err(denied());
                 }
