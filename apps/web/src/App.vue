@@ -35,12 +35,14 @@ import {
 import {
   clearStoredWorkspacePath,
   consumeWorkspaceReturnPath,
+  installationHost,
   isWorkspaceKeyboardReturn,
   rememberWorkingDraft,
   rememberWorkspacePath,
   storedWorkspacePath,
   workspaceKeyboardDestination,
   workspaceKeyboardReturnParam,
+  workspaceLatestParam,
   workspaceReturnParam,
 } from './beacon-location'
 import { useChatList } from './chat-list'
@@ -133,7 +135,9 @@ useAgentPortraits()
 const router = useRouter()
 const route = useRoute()
 const ConversationOrganizer = defineAsyncComponent(() => import('./components/ConversationOrganizer.vue'))
-const joiningLatest = ref('')
+// The hosted shell mounts on a new document. Consume the intent before Chats
+// restores a paused reading position, then remove the flag with the other handoffs.
+const joiningLatest = ref(installationHost && route.path.startsWith('/chats/') && route.query[workspaceLatestParam] === '1' ? route.path : '')
 const organizer = shallowRef<{ query: string, projectId?: string }>()
 const paletteOpen = ref(false)
 
@@ -354,11 +358,12 @@ if (returnedSection)
 void router.isReady().then(async () => {
   const hasWorkspaceReturn = workspaceReturnParam in route.query
   const keyboardReturn = route.query[workspaceKeyboardReturnParam]
-  if (hasWorkspaceReturn || phoneSettingsFocusParam in route.query || workspaceKeyboardReturnParam in route.query) {
+  if (hasWorkspaceReturn || phoneSettingsFocusParam in route.query || workspaceKeyboardReturnParam in route.query || workspaceLatestParam in route.query) {
     const query = { ...route.query }
     delete query[workspaceReturnParam]
     delete query[phoneSettingsFocusParam]
     delete query[workspaceKeyboardReturnParam]
+    delete query[workspaceLatestParam]
     await router.replace({ path: route.path, query, hash: route.hash })
     if (hasWorkspaceReturn && !workspacePathPersisted)
       rememberWorkspacePath(workspacePath.value, state.accountId, state.installationId)
@@ -509,7 +514,7 @@ async function handOffNavigation(
 
 async function navigateWorkspace(to: string, keyboard: boolean, opener?: HTMLElement | null) {
   const destination = router.resolve(to)
-  const target = workspaceNavigationTarget(destination, keyboard)
+  const target = workspaceNavigationTarget(destination, keyboard, destination.path === joiningLatest.value)
   if (await handOffNavigation(() => router.push(target), keyboard, opener) && keyboard && route.fullPath === destination.fullPath)
     focusDestination(route.path)
 }

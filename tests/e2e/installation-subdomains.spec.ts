@@ -22,7 +22,8 @@ import {
 } from './account-draft-journey'
 import { beaconRelayFixture, executeBeaconSql } from './beacon-relay-fixture'
 import { enableChatPlan } from './chat-plan-setup'
-import { useRelayForHttpMocks } from './fixtures'
+import { expectFollowing, useRelayForHttpMocks } from './fixtures'
+import { savedHistory } from './history-cache'
 import { openSettings, sectionLink, signOutFromMenu } from './navigation'
 import { relayProtocolVersion } from './relay-protocol'
 import { addVirtualAuthenticator } from './virtual-authenticator'
@@ -44,6 +45,7 @@ const scenarios = [
   ['concurrent-drafts', 'Back to Cairn recovers the first quota-limited draft after ten more Account visits'],
   ['account-shortcuts', 'keyboard shortcuts from central Account focus the destination and preserve a quota-limited draft'],
   ['account-palette', 'keyboard palette conversations from central Account focus the composer and keep the typed text private'],
+  ['account-join', 'joining the latest reply from central Account overrides a paused hosted conversation once'],
   ['provisional-session', 'subdomain Account returns a member\'s provisional Plan draft (session)'],
   ['provisional-quota', 'subdomain Account returns a member\'s provisional Plan draft (quota)'],
 ] as const satisfies readonly [string, string][]
@@ -432,6 +434,50 @@ async function runInstallationSubdomainJourney(
       await page.reload()
       await expect(composer).toHaveValue('Newer slug Plan draft')
       await expect(planToggle).toHaveAttribute('aria-pressed', 'true')
+      return
+    }
+
+    if (scenario === 'account-join') {
+      const chat = await installationRequest('/api/chats', 'POST', {})
+      const phrase = 'A private migration note'
+      fixture.seed.chatRun(chat.id, 'Deployment')
+      fixture.seed.store.seedEvents(chat.id, Array.from({ length: 60 }, (_, index) => {
+        const text = index === 0 ? phrase : `Later reply ${index}`
+        return { type: 'item.completed', text, payload: { item: { id: `reply-${index}`, type: 'agent_message', text } } }
+      }))
+
+      const destination = `${hostedOrigin}/chats/${chat.slug}`
+      await page.goto(destination)
+      const scroller = page.getByRole('region', { name: 'Activity output' })
+      const last = page.locator('.activity-message').filter({ hasText: 'Later reply 59' })
+      await expect(last).toBeInViewport()
+      await scroller.evaluate(element => element.scrollTop = 300)
+      await expect.poll(async () => (await savedHistory(page, chat.id))?.follow).toBe(false)
+
+      paletteRequests = []
+      await page.goto(`${origin}/installations/${installation.slug}/settings/account`)
+      await expect(page.getByRole('button', { name: 'Back to installation', exact: true })).toBeEnabled()
+      await page.keyboard.press('Control+k')
+      const palette = page.getByRole('dialog', { name: 'Search and commands', exact: true })
+      await palette.getByRole('combobox', { name: 'Search', exact: true }).fill(phrase)
+      await palette.getByRole('button', { name: /Search messages and plans/ }).click()
+      await page.getByTestId('search-hit').click()
+      const reader = page.getByRole('dialog', { name: 'Read passage', exact: true })
+      await reader.getByRole('button', { name: 'Join latest' }).click()
+      await expect(page).toHaveURL(destination)
+      await expect(last).toBeInViewport()
+      await expectFollowing(page)
+
+      // Reload after pausing again. The arrival flag must have been consumed.
+      await scroller.evaluate(element => element.scrollTop = 500)
+      await expect.poll(async () => (await savedHistory(page, chat.id))?.top).toBe(500)
+      await page.reload()
+      await expect(page.getByRole('button', { name: 'Latest messages', exact: true })).toBeVisible()
+      for (const { url, referrer } of paletteRequests) {
+        expect(decodeURIComponent(url).replaceAll('+', ' ')).not.toContain(phrase)
+        expect(decodeURIComponent(referrer).replaceAll('+', ' ')).not.toContain(phrase)
+      }
+
       return
     }
 
