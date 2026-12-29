@@ -354,7 +354,8 @@ test('a durable condition wait follows a dependency across restart and queue pau
     await expect.poll(async () => (await workspace.api(`/api/chats/${dependency.id}`)).execution?.status, { timeout: 15000 }).toBe('succeeded')
     expect((await workspace.api(`/api/chats/${chat.id}`)).execution.status).toBe('succeeded')
     await page.getByRole('button', { name: 'Resume', exact: true }).click()
-    await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.summary).toContain('Cairn resumed this conversation')
+    // Resume starts a new worker turn. Its summary appears only after the turn finishes.
+    await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.summary, { timeout: 30000 }).toContain('Cairn resumed this conversation')
     const resumed = await workspace.api(`/api/chats/${chat.id}`)
     expect(resumed.execution.sessionId).toBe(detail.execution.sessionId)
     expect(resumed.wakeup).toBeNull()
