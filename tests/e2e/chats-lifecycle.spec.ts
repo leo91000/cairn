@@ -1,4 +1,6 @@
 import type { Page, Route } from '@playwright/test'
+import type { GithubLink } from '../../packages/contracts/generated/typescript/GithubLink'
+import type { UpdateGithubLinksInput } from '../../packages/contracts/generated/typescript/UpdateGithubLinksInput'
 import { randomUUID } from 'node:crypto'
 import { renderedBorderContrast, renderedTextContrast } from '../fixtures/text-contrast'
 import { fillBrowserStorage, fillSessionStorage } from './account-draft-journey'
@@ -2162,4 +2164,160 @@ test('a scheduled message starts a turn after its deadline despite intervening c
   expect(detail.messages.map(message => message.text)).toEqual(['Start here.', text])
   expect(detail.messages[1].createdAt).toBeGreaterThanOrEqual(at)
   expect((await workspace.api(path)).followups ?? []).toHaveLength(0)
+})
+
+isolatedWorkspaceTest('GitHub links distinguish repositories and separate personal reminders from agent waits', async ({ page, workspace }) => {
+  isolatedWorkspaceTest.setTimeout(60000)
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  await sendMessageAndWaitForSuccess(workspace, chat.id, 'Follow the project')
+  await useRelayForHttpMocks(page)
+  await signIn(page, `/chats/${chat.id}`)
+  const open = async () => (await openChatDetails(page)).action('GitHub links').click()
+  const modal = page.getByRole('dialog', { name: 'GitHub links' })
+  // The actual fixture has no GitHub account or granted remote project.
+  await open()
+  await expect(modal).toContainText('No GitHub project is available')
+  await modal.getByRole('button', { name: 'Close dialog' }).click()
+
+  // Exercise remote observations through the generated HTTP clients without an external account.
+  const projects = ['team/web', 'team/mobile'].map(repository => ({ projectId: randomUUID(), repository }))
+  let sha = 'a'.repeat(40)
+  const links: GithubLink[] = []
+  const actions: UpdateGithubLinksInput[] = []
+  await page.route(/\/github-links(?:\?.*)?$/, async (route) => {
+    const request = route.request()
+    if (request.method() === 'GET') {
+      const query = new URL(request.url()).searchParams
+      const filtered = query.has('repository')
+        ? links.filter(item => item.repository === query.get('repository') && item.number === Number(query.get('number')))
+        : query.get('alertsOnly') === 'true'
+          ? links.filter(item => item.alerts.length)
+          : links.filter(item => item.chatId === query.get('chatId'))
+      return route.fulfill({ json: { projects, links: filtered } })
+    }
+
+    const input: UpdateGithubLinksInput = request.postDataJSON()
+    const {
+      action,
+      chatId,
+      projectId,
+      number,
+      kind,
+    } = input
+    actions.push(input)
+    const index = links.findIndex(item => item.projectId === projectId && item.number === number && item.kind === kind)
+    if (action === 'link') {
+      links.push({
+        chatId,
+        projectId,
+        kind,
+        number,
+        repository: projects.find(project => project.projectId === projectId)!.repository,
+        status: 'open',
+        alerts: [],
+        events: [],
+        blocking: [],
+        unavailable: false,
+        observedAt: Date.now(),
+        ...(kind === 'pull'
+          ? {
+              headSha: sha,
+              review: 'unknown',
+              mergeable: 'conflicting',
+              checks: 'unknown',
+              blocking: ['conflicting'],
+            }
+          : {}),
+      })
+    }
+    else if (action === 'remind') {
+      links[index].events = input.events!
+      links[index].alerts = ['conflicts']
+    }
+    else if (action === 'refresh') {
+      links[index].unavailable = true
+    }
+    else if (action === 'unlink') {
+      links.splice(index, 1)
+    }
+    else if (action === 'ack') {
+      links[index].alerts = []
+    }
+    else if (action === 'wait' && input.headSha !== sha) {
+      return route.fulfill({ status: 409, json: { error: 'Commit changed' } })
+    }
+
+    return route.fulfill({ json: { links, projects } })
+  })
+
+  await open()
+  for (const [index, kind, number] of [[0, 'pull', 42], [1, 'issue', 42], [1, 'pull', 11], [0, 'issue', 10], [0, 'pull', 9]] as const) {
+    await modal.getByRole('combobox', { name: 'Repository' }).selectOption(projects[index].projectId)
+    await modal.getByRole('combobox', { name: 'Type' }).selectOption(kind)
+    await modal.getByRole('spinbutton', { name: 'Number' }).fill(String(number))
+    await modal.getByRole('button', { name: 'Link', exact: true }).click()
+    await expect(modal.getByRole('article', { name: `${projects[index].repository} #${number}` })).toBeVisible()
+  }
+
+  await page.reload()
+  await open()
+  await expect(modal.getByRole('article')).toHaveCount(5)
+  const pull = modal.getByRole('article', { name: 'team/web #42' })
+  const issue = modal.getByRole('article', { name: 'team/mobile #42' })
+  await expect(pull.getByRole('link')).toHaveAttribute('href', 'https://github.com/team/web/pull/42')
+  await expect(issue.getByRole('link')).toHaveAttribute('href', 'https://github.com/team/mobile/issues/42')
+  await expect(pull).toContainText('Review · unknown')
+  await pull.getByRole('button', { name: 'Remind me' }).click()
+  await expect(pull.getByRole('button', { name: 'Save reminders' })).toBeDisabled()
+  await pull.getByRole('checkbox', { name: 'Human comments' }).check()
+  await pull.getByRole('checkbox', { name: /Merge conflict/ }).check()
+  await pull.getByRole('button', { name: 'Save reminders' }).click()
+  await expect(pull.getByRole('button', { name: 'Dismiss reminders' })).toBeVisible()
+  expect(actions.at(-1)).toMatchObject({ action: 'remind', chatId: chat.id, events: expect.arrayContaining(['comments', 'conflicts']) })
+  await page.screenshot({ path: isolatedWorkspaceTest.info().outputPath('github-links.png'), animations: 'disabled' })
+  await page.setViewportSize({ width: 360, height: 720 })
+  await issue.getByRole('button', { name: 'Remind me' }).click()
+  await expect(issue.getByRole('checkbox')).toHaveCount(3)
+  await issue.getByRole('button', { name: 'Cancel' }).click()
+  await issue.getByRole('button', { name: 'Refresh' }).click()
+  await expect(issue).toContainText('Unavailable')
+  await expect(issue.getByRole('button', { name: 'Resume agent' })).toBeDisabled()
+  await issue.getByRole('button', { name: 'Unlink' }).click()
+  await issue.getByRole('button', { name: 'Remove link' }).click()
+  await expect(issue).toHaveCount(0)
+  await pull.getByRole('button', { name: 'Resume agent' }).click()
+  sha = 'b'.repeat(40)
+  links[0].headSha = sha
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+  await expect(pull.getByRole('alert')).toContainText('The PR changed')
+  await expect(pull.getByRole('button', { name: 'Schedule agent' })).toBeDisabled()
+  await pull.getByRole('button', { name: 'Cancel' }).click()
+  await pull.getByRole('button', { name: 'Resume agent' }).click()
+  await pull.getByRole('spinbutton', { name: /Deadline/ }).fill('900')
+  await page.screenshot({ path: isolatedWorkspaceTest.info().outputPath('github-agent-wait.png'), animations: 'disabled' })
+  await pull.getByRole('button', { name: 'Schedule agent' }).click()
+  await expect(modal).toBeHidden()
+  expect(actions.at(-1)).toMatchObject({
+    action: 'wait',
+    chatId: chat.id,
+    timeoutSeconds: 900,
+    headSha: sha,
+    projectId: projects[0].projectId,
+    number: 42,
+    events: expect.arrayContaining(['conflicts']),
+  })
+
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.getByRole('button', { name: 'GitHub reminders and search' }).click()
+  const inbox = page.getByRole('dialog', { name: 'GitHub reminders and search' })
+  await expect(inbox.getByRole('article')).toHaveCount(1)
+  await inbox.getByRole('button', { name: 'Dismiss' }).click()
+  await expect(inbox).toContainText('No reminders.')
+  expect(actions.at(-1)?.action).toBe('ack')
+  await inbox.getByRole('searchbox').fill('team/web#42')
+  await inbox.getByRole('button', { name: 'Find' }).click()
+  await expect(inbox.getByRole('article')).toHaveCount(1)
+  await expect(inbox.locator('a[href*="/chats/"]')).toHaveAttribute('href', workspacePath(`/chats/${chat.slug}`))
+  await inbox.locator('a[href*="/chats/"]').click()
+  await expect(inbox).toBeHidden()
 })

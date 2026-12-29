@@ -7,6 +7,7 @@ import type {
 } from '../../../packages/contracts/chats'
 import type { ChatWaitResume } from '../../../packages/contracts/generated/typescript/ChatWaitResume'
 import type { ActivityWait } from './activity'
+import { githubItemUrl } from './github-follow'
 import { continuesGoal } from './goal'
 import { timeLeft } from './time'
 
@@ -92,11 +93,18 @@ export function githubWaitLinks(condition: WaitCondition | undefined, details: s
     return []
   const type = source?.conditionType ?? result?.type
   const workflow = type === 'github_workflow'
-  if (!workflow && type !== 'github_pr_checks')
+  if (!workflow && type !== 'github_pr_checks' && type !== 'github_follow')
     return []
   const repository = plugin?.repository ?? details.find(detail => detail.includes('/'))
   if (typeof repository !== 'string' || !/^[\w.-]{1,100}\/[\w.-]{1,100}$/.test(repository) || repository.split('/').some(part => part === '.' || part === '..'))
     return []
+
+  if (type === 'github_follow') {
+    const kind = source?.input.kind ?? plugin?.kind
+    const number = source?.input.number ?? plugin?.number
+    const url = githubItemUrl(repository, kind, number)
+    return url ? [{ repository, label: `${kind === 'issue' ? 'Issue' : 'PR'} #${number}`, url }] : []
+  }
 
   const links: WaitLink[] = []
   const base = `https://github.com/${repository}`

@@ -77,6 +77,7 @@ import { useFilPreview } from '../use-fil-preview'
 import { readAhead, warmHistory } from '../use-live-run'
 import { workspaceActionsKey } from '../workspace-actions'
 import AgentAvatar from './AgentAvatar.vue'
+import GithubInbox from './GithubInbox.vue'
 import HarnessMark from './HarnessMark.vue'
 import Icon from './Icon.vue'
 import InstallationHeader from './InstallationHeader.vue'
@@ -948,6 +949,7 @@ onBeforeUnmount(() => {
             </button>
           </template>
         </MenuButton>
+        <GithubInbox :key="`${state.installationId}:${state.accountId}:${state.usableAgents?.join(',')}`" />
       </div>
       <div
         id="fil-search"

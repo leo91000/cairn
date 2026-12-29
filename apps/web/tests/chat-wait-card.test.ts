@@ -334,3 +334,32 @@ it('never pairs a failed member with another workflow’s link', async () => {
   expect(card).not.toContain('actions/runs/')
   expect(waitMembers(group)[1]?.links?.[0]?.url).toBe('https://github.com/fixture/repo/actions/runs/222')
 })
+
+it('links followed GitHub issues and PRs without treating them as workflows', async () => {
+  const condition = {
+    type: 'plugin' as const,
+    conditionType: 'github_follow',
+    pluginId: 'github',
+    input: { number: 13, kind: 'issue' },
+  }
+  const github = {
+    ...wakeup,
+    condition,
+    wakeAt: Date.now() + 60000,
+    display: { title: 'Following Issue #13', short: 'Issue #13', details: ['org/repo'] },
+  }
+  const html = await render({ wakeup: github }, { wakeup: github, paused: false })
+  expect(html).toContain('GitHub activity')
+  expect(html).toContain('https://github.com/org/repo/issues/13')
+  expect(githubWaitLinks(undefined, [], {
+    type: 'github_follow',
+    state: 'completed',
+    pluginResult: {
+      pluginId: 'github',
+      repository: 'org/repo',
+      kind: 'pull',
+      number: 13,
+    },
+  })).toEqual([{ repository: 'org/repo', label: 'PR #13', url: 'https://github.com/org/repo/pull/13' }])
+  expect(githubWaitLinks(condition, ['org/repo'], { state: 'unavailable' })).toEqual([])
+})

@@ -95,6 +95,7 @@ import AgentAvatar from '../components/AgentAvatar.vue'
 import AssistantPicker from '../components/AssistantPicker.vue'
 import AttachMenu from '../components/AttachMenu.vue'
 import ChatFollowups from '../components/ChatFollowups.vue'
+import ChatGithubLinks from '../components/ChatGithubLinks.vue'
 import ChatQuestions from '../components/ChatQuestions.vue'
 import ChatSideQuestions from '../components/ChatSideQuestions.vue'
 import ChatSwitcher from '../components/ChatSwitcher.vue'
@@ -142,6 +143,7 @@ import {
   ChevronDown,
   ChevronUp,
   Clock,
+  GitBranch,
   GitFork,
   Hourglass,
   Info,
@@ -328,6 +330,7 @@ const history = ref(false)
 const deletingConversation = ref<ChatDetail>()
 const deletionOpener = ref<HTMLElement>()
 const showLive = ref(false)
+const githubOpen = ref(false)
 const sharing = ref(false)
 // The message a fork was asked from; null forks the whole conversation.
 const forking = ref<{ from: number | null }>()
@@ -1799,6 +1802,17 @@ const conversationActions = computed(() => {
     })
   }
 
+  if (chat?.execution && !inactive.value && !readOnly.value) {
+    actions.push({
+      id: 'github',
+      label: 'GitHub links',
+      hint: 'Follow pull requests and issues',
+      icon: GitBranch,
+      dialog: true,
+      run: () => { githubOpen.value = true },
+    })
+  }
+
   if (chat?.execution && !inactive.value) {
     actions.push({
       id: 'technical-details',
@@ -2229,6 +2243,7 @@ function loadConversation(id: string | undefined, previousId: string | undefined
   side.closeSubagent()
   resetConversationTools()
   showLive.value = false
+  githubOpen.value = false
   sharing.value = false
   forking.value = undefined
   renaming.value = false
@@ -2303,6 +2318,13 @@ function key(event: KeyboardEvent) {
     :chat="deletingConversation"
     @close="closeDeletion"
     @deleted="() => { deletingConversation = undefined; newConversation('', { focus: false }) }"
+  />
+  <ChatGithubLinks
+    v-if="githubOpen && detail && !inactive && !readOnly"
+    :key="`${state.installationId}:${state.accountId}:${detail.id}`"
+    :chat="detail"
+    :can-wait="detail.execution?.status === 'succeeded' && !detail.environmentExpired && !detail.wakeup && !pending.length && !detail.pendingQuestions && !detail.paused"
+    @close="githubOpen = false"
   />
   <LiveSessions
     v-if="showLive && detail"
