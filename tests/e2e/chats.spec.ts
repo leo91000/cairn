@@ -718,7 +718,9 @@ test('cancelling automatic recovery pauses the conversation and preserves its wo
     id: randomUUID(),
     text: 'fixture:agent-failures:[{"code":"server_overloaded","message":"Please try again"}]',
   })
-  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.retry?.attempt).toBe(1)
+  // The provider must receive and reject the message before the worker schedules recovery.
+  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution, { timeout: 15000 })
+    .toMatchObject({ status: 'queued', retry: { attempt: 1 } })
   const waiting = (await workspace.api(`/api/chats/${chat.id}`)).execution
   workspace.service.store.updateRun(chat.id, { retry: { ...waiting.retry, nextAttemptAt: Date.now() + 60_000 } })
   await signIn(page, `/chats/${chat.id}`)
@@ -1207,6 +1209,10 @@ test('starts project chats, steers, edits the queue and preserves a compact mobi
   await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toHaveValue('Consider the mobile experience too')
   await page.getByRole('textbox', { name: 'Message', exact: true }).fill('finish now')
   await page.getByRole('button', { name: 'Send now' }).click()
+
+  // The steer finishes the active turn. The edited message needs a new turn before Codex can acknowledge it.
+  const editedMessage = page.locator('.activity-message').filter({ hasText: editedText })
+  await expect(editedMessage.getByTestId('message-delivered')).toBeVisible({ timeout: 15000 })
   await expect.poll(pendingMessages).toEqual([])
   await expectChatReady(page)
 
@@ -1214,7 +1220,7 @@ test('starts project chats, steers, edits the queue and preserves a compact mobi
   const { messages } = workspace.service.chats.detail(chatId)
   expect(messages.find(message => message.text === editedText)).toMatchObject({ mode: 'queue', status: 'delivered' })
   expect(messages.filter(message => message.status !== 'delivered')).toHaveLength(0)
-  await expect(page.locator('.activity-message').filter({ hasText: editedText }).last()).toBeVisible()
+  await expect(editedMessage.last()).toBeVisible()
   await page.goto(workspacePath('/agents'))
   await page.locator('li[data-agent-card]').filter({ has: page.getByRole('heading', { name: 'Release engineer', exact: true }) }).getByRole('link', { name: /New task/ }).click()
   await expectTarget(page, 'Agent', 'Release engineer')
