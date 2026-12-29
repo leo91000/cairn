@@ -150,6 +150,15 @@ class QuestionReplyReceiver : BroadcastReceiver() {
                 ?.trim()
                 .orEmpty()
         if (option == null && text.isEmpty()) return
+        if (build.cairn.app.data.sensitiveText.containsMatchIn(text)) {
+            showReply(
+                context,
+                address,
+                question,
+                "Secret détecté. Réponse non envoyée. Ouvrez Cairn.",
+            )
+            return
+        }
 
         val data =
             try {

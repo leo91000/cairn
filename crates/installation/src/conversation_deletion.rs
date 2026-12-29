@@ -420,6 +420,13 @@ async fn files(s: &Service, chat: &Value) -> Result<()> {
 
 /// Deletes every record of a conversation and its run.
 fn forget(db: &Db<'_>, cid: &str, run: &str) -> Result<()> {
+    for prefix in ["secret-request", "secret-use", "secret-used"] {
+        let key = format!("{prefix}:{cid}:");
+        db.0.execute(
+            "DELETE FROM kv WHERE key>=?1 AND key<?2",
+            rusqlite::params![key, format!("{key}\u{10ffff}")],
+        )?;
+    }
     let [side_questions, open_side_questions, used_side_questions] =
         crate::chats::side_question_prefixes(cid);
     for prefix in [side_questions, open_side_questions] {

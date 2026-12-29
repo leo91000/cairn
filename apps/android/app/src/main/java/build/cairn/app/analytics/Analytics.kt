@@ -259,6 +259,25 @@ class PostHogClient(
 
     internal fun comparisonChosen() = track("model_comparison_chosen")
 
+    // Secret workflows emit only counts, closed actions and verification outcomes.
+    internal fun secretDetected(count: Int) = track("secret_detected", mapOf("count" to count))
+
+    internal fun secretReviewed(action: String) {
+        if (action in setOf("hide", "include", "remove"))
+            track("secret_reviewed", mapOf("action" to action))
+    }
+
+    internal fun secretRequestDecided(action: String) {
+        if (action in setOf("approve", "deny", "revoke"))
+            track("secret_request_decided", mapOf("action" to action))
+    }
+
+    internal fun secretReferenceChecked(success: Boolean) =
+        track("secret_reference_checked", mapOf("success" to success))
+
+    internal fun secretReferenceSaved(updated: Boolean) =
+        track("secret_reference_saved", mapOf("updated" to updated))
+
     // Correlation lives only in this client. Neither ID goes into the event.
     internal fun turnSent(chatId: String, messageId: String) {
         synchronized(lock) {

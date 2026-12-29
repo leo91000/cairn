@@ -706,6 +706,10 @@ pub struct ResumeChatWaitInput {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatMessageInput {
+    /// One reviewed false positive in the apps. Unavailable through management tools.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub allow_sensitive_text: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub plan_approval: Option<PlanApproval>,
@@ -893,6 +897,10 @@ pub struct EditChatMessageInput {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EditChatMessage {
+    /// One reviewed false positive in the apps. Unavailable through management tools.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub allow_sensitive_text: bool,
     #[serde(default)]
     #[schemars(length(max = 50000))]
     pub text: String,
