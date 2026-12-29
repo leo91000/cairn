@@ -1,0 +1,259 @@
+"""Run with python3 -I crates/installation/src/review/test_capture.py."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+import uuid
+
+
+SCRIPT = Path(__file__).with_name("capture.py").read_text()
+
+
+class Capture(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        home = Path(directory.name)
+        self.env = {
+            "PATH": "/usr/bin:/bin",
+            "HOME": str(home),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_EDITOR": "/bin/true",
+        }
+        self.repo = home / "repo"
+        self.repo.mkdir()
+        self.git("init", "-b", "main")
+        self.git("config", "user.name", "Reviewer")
+        self.git("config", "user.email", "review@example.test")
+        self.write("a.txt", "a\nb\nc\n")
+        self.write("b.txt", "before\n")
+        self.write(".gitignore", "*.ignored\n")
+        self.root = self.commit("Root")
+        self.key = uuid.uuid4().hex
+
+    def git(self, *args, status=0):
+        result = subprocess.run(
+            ["/usr/bin/git", *args], env=self.env, cwd=self.repo, capture_output=True,
+        )
+        self.assertEqual(status, result.returncode, result.stderr)
+        return result.stdout.strip().decode()
+
+    def write(self, name, value):
+        target = self.repo / name
+        target.parent.mkdir(exist_ok=True, parents=True)
+        target.write_bytes(value if isinstance(value, bytes) else value.encode())
+
+    def commit(self, title):
+        self.git("add", "-A")
+        self.git("commit", "-m", title)
+        return self.git("rev-parse", "HEAD")
+
+    def capture(self, *args, status=0):
+        result = subprocess.run(
+            ["/usr/bin/python3", "-I", "-c", SCRIPT, args[0], self.key, *args[1:]],
+            cwd=self.repo, env=self.env, capture_output=True, timeout=16,
+        )
+        self.assertEqual(status, result.returncode, result.stderr)
+        self.assertEqual(b"", result.stderr)
+        self.assertLessEqual(len(result.stdout), 1024 * 1024)
+        return result.stdout.strip().decode()
+
+    def before(self):
+        self.digest = self.capture("before")
+        self.assertRegex(self.digest, r"^[0-9a-f]{64}$")
+
+    def after(self, phase="after"):
+        return json.loads(self.capture(phase, self.digest, "main"))
+
+    @staticmethod
+    def comparison(view, kind):
+        return next(v for v in view["comparisons"] if v["kind"] == kind)
+
+    def test_net_from_dirty_start_survives_two_commits_and_interruption(self):
+        self.git("update-ref", "refs/remotes/origin/main", self.root)
+        self.write("a.txt", "a\ndirty before\nc\n")
+        self.git("add", "a.txt")
+        self.write("local.txt", "present\n")
+        self.before()
+
+        self.write("a.txt", "a\nfirst edit\nc\n")
+        interrupted = self.after("progress")
+        self.assertEqual("first edit", interrupted["files"][0]["lines"][2]["text"])
+        self.commit("First")
+        self.write("a.txt", "a\nfinal edit\nc\n")
+        self.write("b.txt", "new\n")
+        head = self.commit("Second")
+        index = (self.repo / ".git/index").read_bytes()
+        view = self.after()
+        self.assertEqual(index, (self.repo / ".git/index").read_bytes())
+        self.assertEqual(self.root, view["base"])
+        self.assertEqual(head, view["head"])
+        self.assertEqual(["a.txt", "b.txt"], [f["path"] for f in view["files"]])
+        self.assertEqual([
+            {"oldLine": 1, "newLine": 1, "text": "a"},
+            {"oldLine": 2, "text": "dirty before"},
+            {"newLine": 2, "text": "final edit"},
+            {"oldLine": 3, "newLine": 3, "text": "c"},
+        ], view["files"][0]["lines"])
+        self.assertFalse(self.comparison(view, "local")["files"])
+        self.assertEqual(3, len(self.comparison(view, "branch")["files"]))
+        self.assertEqual(self.git("rev-parse", "HEAD^"), self.comparison(view, "commit")["base"])
+        self.assertIsNone(self.after()["base"])
+
+    def test_rename_delete_binary_untracked_fingerprint_and_limits(self):
+        self.before()
+        (self.repo / "a.txt").rename(self.repo / "c.txt")
+        (self.repo / "b.txt").unlink()
+        self.write("d.bin", b"\0" * 600000)
+        self.write("e.txt", "line\n" * 80000)
+        self.write("f.txt", "f\n")
+        self.write("g.txt", "x" * 600000)
+        first = self.after("progress")
+        self.write("f.txt", "changed\n")
+        view = self.after()
+        deleted, moved, binary, large, changed, huge = view["files"]
+        self.assertEqual(("a.txt", "c.txt", "renamed"), (
+            moved["oldPath"], moved["path"], moved["kind"]))
+        self.assertEqual("deleted", deleted["kind"])
+        self.assertEqual(1, deleted["removed"])
+        self.assertTrue(binary["binary"])
+        self.assertFalse(binary["lines"])
+        self.assertEqual(80000, large["added"])
+        self.assertTrue(large["truncated"])
+        self.assertTrue(huge["truncated"])
+        self.assertTrue(view["warnings"])
+        self.assertNotEqual(first["files"][4]["fingerprint"], changed["fingerprint"])
+        self.assertEqual(first["files"][3]["fingerprint"], large["fingerprint"])
+
+    def test_ignored_replacement_and_overlong_name_are_omitted(self):
+        self.before()
+        self.git("rm", "--cached", "a.txt")
+        self.write(".gitignore", "*.ignored\na.txt\n")
+        self.write("a.txt", "private replacement\n")
+        self.write(("x" * 200) + "/" + ("y" * 60), "unsupported name\n")
+        view = self.after()
+        self.assertIn("256 bytes", str(view["warnings"]))
+        self.assertNotIn("private replacement", str(view))
+        self.assertNotIn("unsupported name", str(view))
+        self.assertEqual("deleted", view["files"][1]["kind"])
+
+    def test_merge_and_rebase_exclude_imports_but_keep_mixed_resolutions(self):
+        self.git("checkout", "-b", "topic")
+        self.write("a.txt", "topic\n")
+        base = self.commit("Topic")
+        self.git("checkout", "main")
+        self.write("a.txt", "theirs\n")
+        for i in range(60):
+            self.write(f"upstream/{i}.txt", "incoming\n")
+        self.commit("Imported work")
+        self.git("checkout", "topic")
+        self.before()
+        self.git("rebase", "main", status=1)
+        unresolved = self.after("progress")
+        self.assertEqual("conflict", unresolved["files"][0]["kind"])
+        self.assertIn("unresolved", str(unresolved["warnings"]))
+        self.write("a.txt", "resolution\n")
+        self.git("add", "a.txt")
+        self.git("rebase", "--continue")
+        rebased = self.after()
+        self.assertEqual(base, rebased["base"])
+        self.assertEqual(["a.txt"], [f["path"] for f in rebased["files"]])
+        self.assertIn("Mixed", str(rebased["warnings"]))
+        self.assertIn("resolution", str(rebased["files"]))
+
+        self.git("checkout", "-b", "merge-topic", base)
+        self.before()
+        self.git("merge", "main", status=1)
+        self.write("a.txt", "another resolution\n")
+        self.commit("Merge resolution")
+        self.write("upstream/2.txt", "edit after import\n")
+        merged = self.after()
+        self.assertEqual(["a.txt", "upstream/2.txt"], [f["path"] for f in merged["files"]])
+        self.assertEqual("incoming", merged["files"][1]["lines"][0]["text"])
+        self.assertIn("Mixed", str(merged["warnings"]))
+
+    def test_shallow_missing_parent_and_no_remote(self):
+        self.write("a.txt", "second\n")
+        self.commit("Second")
+        self.git("clone", "--depth=1", self.repo.as_uri(), "../shallow")
+        self.repo = self.repo.parent / "shallow"
+        self.git("remote", "remove", "origin")
+        self.before()
+        self.write("a.txt", "third\n")
+        view = self.after()
+        self.assertEqual(1, len(view["files"]))
+        for kind in ("branch", "commit"):
+            comparison = self.comparison(view, kind)
+            self.assertIsNone(comparison["base"])
+            self.assertEqual([], comparison["files"])
+            self.assertIn("shallow", str(comparison["warnings"]))
+
+    def test_ignores_private_paths_and_never_executes_repository_filters(self):
+        self.write(".gitattributes", "*.txt filter=custom diff=custom\n")
+        self.commit("Attributes")
+        for side in ("filter.custom.clean", "diff.custom.textconv", "core.fsmonitor"):
+            self.git("config", side, "touch ran")
+        self.before()
+        self.write("a.txt", "changed\n")
+        for path in (".env", ".ssh/private", "key.pem", "private.ignored", ".env.local"):
+            self.write(path, "never reveal\n")
+        self.write(".env.example", "safe example\n")
+        (self.repo / "link").symlink_to(self.repo / ".env")
+        os.link(self.repo / ".env.local", self.repo / "untracked")
+        view = self.after()
+        self.assertFalse((self.repo / "ran").exists())
+        self.assertNotIn("never reveal", str(view))
+        self.assertIn("safe example", str(view))
+        self.assertIn("changed", str(view))
+
+    def test_invalid_baseline_cannot_substitute_workload_content(self):
+        self.before()
+        snapshot = self.repo.parent / ".cairn-review" / (self.key + ".snapshot")
+        data = snapshot.read_bytes()
+        snapshot.write_bytes(data + b" ")
+        self.write("a.txt", "local\n")
+        view = self.after()
+        self.assertIsNone(view["base"])
+        self.assertEqual([], view["files"])
+        self.assertIn("unverifiable", str(view["warnings"]))
+        self.assertEqual(1, len(self.comparison(view, "local")["files"]))
+        snapshot.unlink()
+        snapshot.symlink_to(self.repo / "a.txt")
+        self.capture("before", status=1)
+        self.assertIsNone(self.after()["base"])
+        self.assertEqual("local\n", (self.repo / "a.txt").read_text())
+
+    def test_opened_project_and_separate_worktree(self):
+        self.git("worktree", "add", "-b", "other", "../other")
+        self.repo = self.repo.parent / "other"
+        self.write("b.txt", "after opening\n")
+        self.commit("Work")
+        self.digest = "opened"
+        view = self.after()
+        self.assertEqual(self.root, view["base"])
+        self.assertEqual("b.txt", view["files"][0]["path"])
+        self.before()
+        self.write("a.txt", "another change\n")
+        self.assertEqual("a.txt", self.after()["files"][0]["path"])
+
+    def test_file_list_cap_and_stale_state_cleanup(self):
+        self.before()
+        snapshot = self.repo.parent / ".cairn-review" / (self.key + ".snapshot")
+        os.utime(snapshot, (0, 0))
+        self.key = uuid.uuid4().hex
+        self.before()
+        self.assertFalse(snapshot.exists())
+        for i in range(450):
+            self.write(f"new/{i}.txt", f"line {i}\n")
+        view = self.after()
+        self.assertEqual(400, len(view["files"]))
+        self.assertIn("truncated", str(view["warnings"]))
+        self.assertTrue(all(f["added"] == 1 for f in view["files"]))
+
+
+if __name__ == "__main__":
+    unittest.main()

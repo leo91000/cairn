@@ -1,0 +1,631 @@
+"""Read one checkout as the admitted workload. No mutable Git operations or fetches."""
+import base64
+import collections
+import contextlib
+import hashlib
+import json
+import os
+import re
+import resource
+import signal
+import stat
+import subprocess
+import sys
+import threading
+import time
+
+
+MIB = 1024 * 1024
+MAX_BLOB = MIB // 2
+MAX_STATE = 16 * MIB
+MAX_PATHS = 25000
+DIR = os.O_DIRECTORY | os.O_NOFOLLOW
+READ = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+OID = re.compile(r"(?:[a-f0-9]{40}|[a-f0-9]{64})")
+GIT_ENV = {
+    "PATH": "/usr/bin:/bin",
+    "LC_ALL": "C",
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_CONFIG_GLOBAL": "/dev/null",
+    "GIT_OPTIONAL_LOCKS": "0",
+    "GIT_NO_REPLACE_OBJECTS": "1",
+    "GIT_GRAFT_FILE": "/dev/null",
+    "GIT_NO_LAZY_FETCH": "1",
+    "GIT_ALLOW_PROTOCOL": "",
+    "GIT_TERMINAL_PROMPT": "0",
+}
+# Match the delegation exclusions and omit common local credential files.
+PRIVATE = set("""
+.git .codex .claude .agents .config .ssh .gnupg .aws .cache .local node_modules
+.git-credentials .netrc .npmrc .pypirc .env .gitconfig .opencode .gemini .antigravity
+.kube .docker .gcloud .secrets .password-store .cairn-review .authinfo .pgpass
+id_rsa id_dsa id_ed25519 id_ecdsa credentials credentials.json secrets.json .yarnrc
+""".split())
+TEMPLATES = {".env.example", ".env.sample", ".env.template"}
+
+
+class Unavailable(Exception):
+    pass
+
+
+class TimedOut(Exception):
+    pass
+
+
+def encode(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
+
+
+def git(*args, limit=4 * MIB, cwd=None, descriptors=(), status=(0,)):
+    command = ["/usr/bin/git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"]
+    if cwd is None:
+        command.extend(["--git-dir=.git", "--work-tree=."])
+    with subprocess.Popen(
+        [*command, *args], env=GIT_ENV, cwd=cwd, pass_fds=descriptors,
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    ) as process:
+        try:
+            data = process.stdout.read(limit + 1)
+            if len(data) > limit and args[0] == "cat-file" and b"\0" in data:
+                # Only a binary marker is needed for oversized Git objects.
+                return b"\0"
+            if len(data) > limit or process.wait() not in status:
+                raise Unavailable
+            return data
+        finally:
+            if process.poll() is None:
+                process.kill()
+
+
+def resolve(ref):
+    try:
+        value = git("rev-parse", "--verify", "--end-of-options", ref + "^{commit}").strip().decode()
+        if OID.fullmatch(value):
+            return value
+    except Unavailable:
+        pass
+    return None
+
+
+def path_name(raw, warnings):
+    try:
+        path = raw.decode()
+    except UnicodeError:
+        warnings.add("Some filenames are not valid UTF-8 and were omitted.")
+        return None
+    if len(raw) > 256 or "\\" in path or not path.isprintable():
+        warnings.add("Some unsupported filenames or paths over 256 bytes were omitted.")
+        return None
+    for part in path.lower().split("/"):
+        if part in ("", ".", "..") or part in PRIVATE:
+            return None
+        if part.startswith(".env.") and part not in TEMPLATES:
+            return None
+        if part.endswith((".pem", ".key", ".p12", ".pfx", ".jks", ".keystore")):
+            return None
+    return path
+
+
+def tree(commit, warnings):
+    if not commit or not OID.fullmatch(commit):
+        raise Unavailable
+    result = {}
+    for entry in git("ls-tree", "-r", "-z", commit, "--").split(b"\0"):
+        if not entry:
+            continue
+        header, raw = entry.split(b"\t", 1)
+        mode, kind, oid = header.decode().split()
+        path = path_name(raw, warnings)
+        if path and kind == "blob" and OID.fullmatch(oid):
+            result[path] = [mode, oid]
+        if len(result) > MAX_PATHS:
+            raise Unavailable
+    return result
+
+
+@contextlib.contextmanager
+def directory(root, components):
+    fd = os.open(root, DIR)
+    try:
+        for part in components:
+            nested = os.open(part, DIR, dir_fd=fd)
+            os.close(fd)
+            fd = nested
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def read_file(path, remaining):
+    parts = path.split("/")
+    with directory(".", parts[:-1]) as parent:
+        info = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
+        if stat.S_ISLNK(info.st_mode):
+            return "120000", os.readlink(os.fsencode(parts[-1]), dir_fd=parent)
+        if stat.S_ISDIR(info.st_mode):
+            return None, None
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or info.st_size > min(16 * MIB, remaining)):
+            raise Unavailable
+
+        with os.fdopen(os.open(parts[-1], READ, dir_fd=parent), "rb") as source:
+            if os.fstat(source.fileno()) != info:
+                raise Unavailable
+            data = source.read(info.st_size + 1)
+            end = os.fstat(source.fileno())
+            if (len(data) != info.st_size or end.st_mtime_ns != info.st_mtime_ns
+                    or end.st_ctime_ns != info.st_ctime_ns):
+                raise Unavailable
+        return ("100755" if info.st_mode & stat.S_IXUSR else "100644"), data
+
+
+def worktree(head, committed, warnings):
+    # Avoid git status and git add. Either can run arbitrary clean filters.
+    listing = ["ls-files", "-t", "-z", "--cached", "--others", "--exclude-standard"]
+    index = git(*listing)
+    paths = set()
+    ignored = set()
+    for entry in index.split(b"\0"):
+        if not entry:
+            continue
+        path = path_name(entry[2:], warnings)
+        if path:
+            if entry.startswith(b"S "):
+                ignored.add(path)
+            else:
+                paths.add(path)
+        if len(paths) + len(ignored) > MAX_PATHS:
+            raise Unavailable
+
+    dirty = {}
+    contents = {}
+    remaining = 256 * MIB
+    saved = 0
+    for path in sorted(committed.keys() | paths):
+        if path in ignored:
+            continue
+        if path not in paths:
+            # A staged deletion may leave a private ignored replacement.
+            dirty[path] = None
+            continue
+        try:
+            mode, data = read_file(path, remaining)
+        except (FileNotFoundError, NotADirectoryError):
+            mode, data = None, None
+        except (OSError, Unavailable):
+            ignored.add(path)
+            continue
+
+        blob = None
+        if data is not None:
+            remaining -= len(data)
+            digest = hashlib.sha1() if len(head) == 40 else hashlib.sha256()
+            digest.update(f"blob {len(data)}\0".encode())
+            digest.update(data)
+            oid = digest.hexdigest()
+            blob = [mode, oid]
+            if committed.get(path) != blob and mode != "120000" and oid not in contents:
+                if b"\0" in data:
+                    contents[oid] = None
+                elif len(data) <= MAX_BLOB and saved + len(data) <= 8 * MIB:
+                    contents[oid] = base64.b64encode(data).decode()
+                    saved += len(data)
+        if committed.get(path) != blob:
+            dirty[path] = blob
+
+    conflicts = set()
+    for entry in git("ls-files", "-u", "-z").split(b"\0"):
+        if entry and (path := path_name(entry.split(b"\t", 1)[1], warnings)):
+            conflicts.add(path)
+    if git(*listing) != index or resolve("HEAD") != head:
+        raise Unavailable
+    return dict(head=head, dirty=dirty, contents=contents, skipped=sorted(ignored),
+                conflicts=sorted(conflicts), warnings=sorted(warnings))
+
+
+def overlay(committed, snapshot):
+    result = committed.copy()
+    for path, blob in snapshot["dirty"].items():
+        if blob:
+            result[path] = blob
+        else:
+            result.pop(path, None)
+    return result
+
+
+def before(root, key):
+    head = resolve("HEAD")
+    warnings = set()
+    data = encode(worktree(head, tree(head, warnings), warnings))
+    if len(data) > MAX_STATE:
+        raise Unavailable
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    with os.fdopen(os.open(key, flags, 0o600, dir_fd=root), "wb") as target:
+        target.write(data)
+    print(hashlib.sha256(data).hexdigest())
+
+
+def load(root, key, digest, consume):
+    with os.fdopen(os.open(key, READ, dir_fd=root), "rb") as source:
+        info = os.fstat(source.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > MAX_STATE:
+            raise Unavailable
+        data = source.read(MAX_STATE + 1)
+        if hashlib.sha256(data).hexdigest() != digest:
+            raise Unavailable
+    if consume:
+        os.unlink(key, dir_fd=root)
+    return json.loads(data)
+
+
+def feed(fd, data):
+    with contextlib.suppress(BrokenPipeError):
+        with os.fdopen(fd, "wb") as writer:
+            writer.write(data)
+
+
+def patch(old, new):
+    if not old or not new:
+        yield b"@@ -1 +1 @@"
+        marker = b"-" if old else b"+"
+        for line in (old or new).removesuffix(b"\n").split(b"\n"):
+            yield marker + line
+        return
+
+    # Anonymous pipes keep the patch independent of worktree attributes, local
+    # diff drivers, the index and any files the workload can substitute by name.
+    with contextlib.ExitStack() as stack:
+        inputs = []
+        for data in (old, new):
+            read, write = os.pipe()
+            stack.callback(os.close, read)
+            inputs.append(read)
+            threading.Thread(target=feed, args=(write, data), daemon=True).start()
+        data = git("diff", "--no-index", "--no-ext-diff", "--no-textconv", "--",
+                   *(f"/dev/fd/{fd}" for fd in inputs),
+                   cwd="/", descriptors=tuple(inputs), status=(0, 1))
+    yield from data.split(b"\n")
+
+
+def blob_bytes(blob, contents):
+    if not blob:
+        return b""
+    mode, oid = blob
+    if mode not in ("100644", "100755") or not OID.fullmatch(oid):
+        raise Unavailable
+    if oid in contents:
+        return b"\0" if contents[oid] is None else base64.b64decode(contents[oid])
+    return git("cat-file", "blob", oid, limit=MAX_BLOB)
+
+
+def fill(file, old, new, contents, budget):
+    left, right = blob_bytes(old, contents), blob_bytes(new, contents)
+    try:
+        for data in (left, right):
+            if b"\0" in data:
+                file["binary"] = True
+                return
+            data.decode()
+    except UnicodeError:
+        file["binary"] = True
+        return
+    if left == right:
+        return
+
+    old_line = new_line = None
+    for raw in patch(left, right):
+        if raw.startswith(b"@@ "):
+            old_line, new_line = map(int, re.match(rb"@@ -(\d+)(?:,\d+)? \+(\d+)", raw).groups())
+            continue
+        if old_line is None or raw[:1] not in (b"+", b"-", b" "):
+            continue
+        line = {}
+        if raw[:1] != b"+":
+            line["oldLine"] = old_line
+            old_line += 1
+        else:
+            file["added"] += 1
+        if raw[:1] != b"-":
+            line["newLine"] = new_line
+            new_line += 1
+        else:
+            file["removed"] += 1
+        if not file["truncated"]:
+            line["text"] = raw[1:].decode()
+            budget -= len(encode(line)) + 1
+            if budget >= 0 and len(raw) <= 8192:
+                file["lines"].append(line)
+            else:
+                file["truncated"] = True
+
+
+def changes(old, new, hidden, conflicts):
+    # Infer a rename only from a unique identical object. Ambiguous movements
+    # remain separate additions and deletions.
+    changed = sorted(path for path in (old.keys() | new.keys() | conflicts) - hidden
+                     if old.get(path) != new.get(path) or path in conflicts)
+    deleted = collections.defaultdict(list)
+    added = collections.defaultdict(list)
+    for path in changed:
+        if path not in conflicts:
+            if path not in new:
+                deleted[old[path][1]].append(path)
+            if path not in old:
+                added[new[path][1]].append(path)
+    renamed = {names[0]: deleted[oid][0] for oid, names in added.items()
+               if len(names) == 1 and len(deleted[oid]) == 1}
+    sources = set(renamed.values())
+    for path in changed:
+        if path in sources:
+            continue
+        previous = renamed.get(path, path)
+        left, right = old.get(previous), new.get(path)
+        if path in conflicts:
+            kind = "conflict"
+        elif path in renamed:
+            kind = "renamed"
+        elif not left:
+            kind = "added"
+        elif not right:
+            kind = "deleted"
+        else:
+            kind = "modified"
+        fingerprint = hashlib.sha256(encode([kind, previous, path, left, right])).hexdigest()
+        file = dict(path=path, kind=kind, added=0, removed=0, binary=False,
+                    truncated=False, fingerprint=fingerprint, lines=[])
+        if path in renamed:
+            file["oldPath"] = previous
+        yield file, left, right
+
+
+def render(view, old, new, contents, budget, deadline, hidden=frozenset(), conflicts=frozenset()):
+    pending = []
+    reserved = budget // 4
+    for file, left, right in changes(old, new, hidden, conflicts):
+        size = len(encode(file)) + 24
+        if budget - size < reserved or len(pending) >= 400:
+            view["warnings"].append("File list truncated at the review size limit.")
+            break
+        budget -= size
+        pending.append((file, left, right))
+        view["files"].append(file)
+
+    for file, left, right in pending:
+        size = len(encode(file))
+        try:
+            if budget <= 0 or time.monotonic() >= deadline:
+                raise Unavailable
+            fill(file, left, right, contents, min(budget, 128 * 1024))
+        except (Unavailable, OSError):
+            file["truncated"] = True
+        budget -= len(encode(file)) - size
+    if any(f["truncated"] for f in view["files"]):
+        view["warnings"].append("Some patches are truncated or unavailable. Counts may be incomplete.")
+
+
+def merge_base(first, second):
+    bases = git("merge-base", "--all", first, second).decode().splitlines()
+    if len(bases) != 1 or not OID.fullmatch(bases[0]):
+        raise Unavailable
+    return bases[0]
+
+
+def history():
+    # Reflog subjects can contain credentials. Only inspect operation prefixes
+    # here, never return or store the subjects.
+    records = git("reflog", "show", "-n", "128", "--format=%H%x09%gs", "HEAD", "--")
+    for record in records.splitlines():
+        sha, _, subject = record.partition(b"\t")
+        if OID.fullmatch(sha.decode()):
+            yield sha.decode(), subject
+
+
+def import_tip(base, head):
+    for sha, action in history():
+        if sha == base:
+            break
+        if action.startswith(b"rebase (start):"):
+            return sha
+        if action.startswith((b"pull ", b"merge ")) and action.endswith(b": Fast-forward"):
+            return sha
+
+    # A first-parent walk can prove a single merge was made over this branch.
+    # Multiple merges, rewrites and missing parents require a visible warning.
+    merges = []
+    for line in git("rev-list", "--parents", "--first-parent", "-n", "128", head, "--").splitlines():
+        commit, *parents = line.decode().split()
+        if commit == base:
+            if len(merges) > 1:
+                raise Unavailable
+            return merges[0] if merges else None
+        merges.extend(parents[1:])
+    raise Unavailable
+
+
+def exclude_imports(view, initial, committed, start, conflicts, warnings):
+    if view["head"] == start["head"]:
+        return
+    try:
+        tip = import_tip(start["head"], view["head"])
+        if not tip:
+            return
+        if merge_base(view["head"], tip) != tip:
+            raise Unavailable
+        common = tree(merge_base(start["head"], tip), warnings)
+        incoming = tree(tip, warnings)
+    except Unavailable:
+        view["warnings"].append("History changed or is incomplete. Some changes may be imports.")
+        return
+
+    mixed = False
+    excluded = False
+    for path in common.keys() | incoming.keys():
+        if common.get(path) == incoming.get(path):
+            continue
+        if (path in start["dirty"] or path in conflicts or initial.get(path) != common.get(path)
+                or committed.get(path) != incoming.get(path)):
+            mixed = True
+            continue
+        # The imported object is identical in HEAD. Compare any subsequent
+        # uncommitted edits against it, not against the pre-import object.
+        if path in incoming:
+            initial[path] = incoming[path]
+        else:
+            initial.pop(path, None)
+        excluded = True
+    if excluded:
+        view["warnings"].append("Unchanged upstream imports excluded.")
+    if mixed:
+        view["warnings"].append("Mixed edits and conflict resolutions may include upstream lines.")
+
+
+def result(head, base=None):
+    return dict(head=head, base=base, files=[], warnings=[])
+
+
+def branch_base(head, branch):
+    if not branch:
+        branch = "HEAD"
+    ref = "refs/remotes/origin/" + branch
+    git("check-ref-format", ref)
+    target = resolve(ref)
+    if not target:
+        raise Unavailable
+    return merge_base(head, target)
+
+
+def revision(head, committed, branch, deadline, kind, warnings):
+    view = result(head)
+    view["kind"] = kind
+    omissions = warnings.copy()
+    try:
+        base = branch_base(head, branch) if kind == "branch" else resolve(head + "^1")
+        parent = tree(base, omissions)
+        view["base"] = base
+        render(view, parent, committed, {}, 150 * 1024, deadline)
+    except Unavailable:
+        if kind == "branch":
+            view["warnings"].append("Origin branch or unique merge base unavailable locally. Check shallow history.")
+        else:
+            view["warnings"].append("First parent unavailable locally. This may be a root or a shallow checkout.")
+    view["warnings"].extend(sorted(omissions))
+    return view
+
+
+def after(root, key, digest, consume, branch, deadline):
+    head = resolve("HEAD")
+    warnings = set()
+    committed = tree(head, warnings)
+    current = worktree(head, committed, warnings.copy())
+    final = overlay(committed, current)
+    conflicts = set(current["conflicts"])
+    skipped = set(current["skipped"])
+    local = result(head, head)
+    local["kind"] = "local"
+    if skipped:
+        local["warnings"].append("Some sparse, unreadable or oversized paths were omitted.")
+    if conflicts:
+        local["warnings"].append("The index contains unresolved conflicts.")
+
+    view = result(head)
+    view["warnings"].extend(local["warnings"])
+    local["warnings"].extend(current["warnings"])
+    omissions = set(current["warnings"])
+    try:
+        if digest == "opened":
+            log = list(history())
+            base = log[-1][0] if log else head
+            start = dict(head=base, dirty={}, contents={}, skipped=[], conflicts=[])
+            view["warnings"].append("Opened during this turn. Compared against the initial checkout commit.")
+        else:
+            start = load(root, key, digest, consume)
+        omissions.update(start.get("warnings", []))
+        initial = overlay(tree(start["head"], omissions), start)
+        view["base"] = start["head"]
+        if start["skipped"]:
+            view["warnings"].append("Some paths could not be read at turn start.")
+        if start["conflicts"]:
+            view["warnings"].append("The turn began with unresolved conflicts.")
+        exclude_imports(view, initial, committed, start, conflicts, omissions)
+        render(view, initial, final, start["contents"] | current["contents"], 550 * 1024,
+               deadline, skipped | set(start["skipped"]), conflicts)
+    except (OSError, Unavailable):
+        view["warnings"].append("Turn baseline missing or unverifiable. No turn comparison is available.")
+
+    view["warnings"].extend(sorted(omissions))
+    render(local, committed, final, current["contents"], 150 * 1024, deadline, skipped, conflicts)
+    view["comparisons"] = [local, revision(head, committed, branch, deadline, "branch", warnings),
+                           revision(head, committed, branch, deadline, "commit", warnings)]
+    if resolve("HEAD") != head:
+        raise Unavailable
+    return view
+
+
+def expire(root, current):
+    cutoff = time.time() - 86400
+    with os.scandir(root) as entries:
+        for index, entry in enumerate(entries):
+            if index >= 1024:
+                break
+            if entry.name != current and re.fullmatch(r"[a-f0-9-]{32,36}\.snapshot", entry.name):
+                with contextlib.suppress(OSError):
+                    info = entry.stat(follow_symlinks=False)
+                    if stat.S_ISREG(info.st_mode) and info.st_mtime < cutoff:
+                        os.unlink(entry.name, dir_fd=root)
+
+
+def main():
+    phase, key, *options = sys.argv[1:]
+    if phase not in ("before", "after", "progress") or not re.fullmatch(r"[a-f0-9-]{32,36}", key):
+        raise Unavailable
+    deadline = time.monotonic() + 8
+    key += ".snapshot"
+    git_info = os.stat(".git", follow_symlinks=False)
+    if not (stat.S_ISDIR(git_info.st_mode) or stat.S_ISREG(git_info.st_mode)):
+        raise Unavailable
+    home = os.environ.get("HOME", "")
+    if not os.path.isabs(home) or os.path.commonpath([os.path.realpath(home), os.getcwd()]) == os.getcwd():
+        raise Unavailable
+    with directory("/", home.split("/")[1:]) as parent:
+        with contextlib.suppress(FileExistsError):
+            os.mkdir(".cairn-review", mode=0o700, dir_fd=parent)
+        root = os.open(".cairn-review", DIR, dir_fd=parent)
+    try:
+        info = os.fstat(root)
+        if info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise Unavailable
+        if phase == "before":
+            expire(root, key)
+            before(root, key)
+            return
+        digest = options[0] if options else ""
+        branch = options[1] if len(options) > 1 else ""
+        data = encode(after(root, key, digest, phase == "after", branch, deadline))
+        if len(data) >= MIB:
+            raise Unavailable
+        sys.stdout.buffer.write(data + b"\n")
+    finally:
+        os.close(root)
+
+
+def timeout(*_):
+    raise TimedOut
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGALRM, timeout)
+    signal.alarm(12)
+    soft, hard = resource.getrlimit(resource.RLIMIT_AS)
+    if soft == resource.RLIM_INFINITY or soft > 512 * MIB:
+        resource.setrlimit(resource.RLIMIT_AS, (512 * MIB, hard))
+    try:
+        main()
+    except (Unavailable, TimedOut, OSError, UnicodeError, ValueError, MemoryError):
+        if sys.argv[1:2] not in (["after"], ["progress"]):
+            sys.exit(1)
+        unavailable = result(None)
+        unavailable["comparisons"] = []
+        unavailable["warnings"].append(
+            "Review unavailable. Check the checkout, local Git objects and capture limits."
+        )
+        print(json.dumps(unavailable))
