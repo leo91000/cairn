@@ -2,6 +2,59 @@
 
 The composer lets you choose **Codex**, **Claude Code**, **OpenCode** or **Antigravity** per message. Changing coding agents preserves the same chat and files, and starts a fresh native session with the visible conversation context. Queued messages retain their coding agent; the current turn finishes before a switch. A conversation that moved to its agent's [fallback model](AGENT-ACCOUNTS.md#fallback-model) says why above the composer, with a button that sends the next message to the first model. Messages already queued for that model follow the conversation to the fallback; those that name another one keep it, and a plan keeps the first model when the fallback cannot plan. See [Claude Code](CLAUDE-CODE.md) for context limits and recovery behavior.
 
+## Review code changes
+
+Open **Review changes** in the conversation menu. Select a repository and turn.
+The turn view compares files as the agent found them with the files at the end,
+including edits it committed. Other views show changes left outside HEAD, the
+branch since its merge base with the configured origin branch, or the last
+commit against its first parent. All four are snapshots from the selected turn.
+Pushing the same commit does not change file fingerprints.
+
+Choose a path to load its patch in pages. Mark files read independently on
+each Cairn account. A changed patch opens unread. Select either line number
+to save a private comment. The drafts for a repository and comparison follow
+you across revisions. Cairn moves a comment only when its excerpt matches a
+single visible line on that side in the same file. Review outdated comments
+and replace or remove them before sending. **Send review** queues the batch
+as one ordinary message with quoted excerpts and exact coordinates. Like any
+message it can appear on a shared conversation link. The review and unsent
+drafts are never included on the link.
+
+**Generate review guide** builds a local checklist for the latest verified
+revision, prioritizing unread files, conflict resolution, removals, migrations
+and changes to error handling. It runs without a model or network access.
+After a new revision arrives, generate another checklist.
+
+### Capture and limits
+
+Capture runs with the working copy's permissions in non-Plan turns. It requires
+Git and Python 3.9 or later at the standard Linux paths. No fetch, checkout,
+reset or index write is performed. Ignored untracked files and common private
+paths are excluded. Review text passes through the agent output redactor.
+Workload reports describe observed changes, including concurrent edits. They
+cannot prove who wrote a line. Exact unique renames are detected by content.
+Recognizable unchanged imports are excluded after a merge or rebase. Mixed
+edits and incomplete history carry warnings. Missing parents and remote refs
+leave their comparisons unavailable. Deepen the private clone in a subsequent
+turn when authorized.
+
+A provisional sample runs every 30 seconds. On a hard stop, the latest sample
+may be the only available evidence. A stop before the first sample can leave
+no capture. Failed and interrupted adapters attempt a final capture. The
+installation keeps the newest 128 comparisons per conversation, including
+the other Git views. Review access follows the active conversation, agent
+permissions and project configuration. A deleted or replaced project cannot
+be used to read its earlier comparisons.
+
+Each checkout is bounded to 25,000 paths, 256 MiB of working file reads,
+16 MiB per working file and 8 MiB of saved dirty text. The turn baseline is
+private to the workload home and checked by digest. Each report fits in
+1 MiB. A view lists up to 400 files. A file patch is limited to 128 KiB and
+text blobs to 512 KiB. Truncation, unavailable objects and binary files are
+identified. A draft batch accepts up to 32 annotations and 32 KiB of stored
+draft data. Each comment can contain up to 2,000 characters.
+
 ## Fork a conversation
 
 Hover over a message or focus its actions with the keyboard. **Copy message**

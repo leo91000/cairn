@@ -1,0 +1,265 @@
+use super::*;
+use crate::{native::policy::Origin, store::Store};
+
+fn fixture(db: &Db<'_>) -> Result<cairn_contracts::Project> {
+    let agent = id();
+    db.save_agent(&crate::agent_fixture::profile(json!({
+        "id": agent,
+        "access": { "projects": null }
+    }))?)?;
+    db.save_conversation_boundary(&json!({
+        "id": "chat",
+        "agentId": agent,
+        "title": "Review"
+    }))?;
+    db.save_project(
+        &serde_json::from_value(json!({
+            "id": id(),
+            "name": "Fixture",
+            "path": "/checkout",
+            "origin": "",
+            "createdAt": 1,
+            "revision": id(),
+        }))?,
+        None,
+    )
+}
+
+fn change(path: &str, identity: &str, lines: Value) -> Change {
+    serde_json::from_value(json!({
+        "path": path,
+        "lines": lines,
+        "fingerprint": identity.repeat(64),
+        "kind": "modified",
+        "added": 1,
+        "removed": 1,
+        "binary": false,
+        "truncated": false,
+    }))
+    .unwrap()
+}
+
+fn snapshot(db: &Db<'_>, project: &cairn_contracts::Project, files: Vec<Change>) -> Result<String> {
+    let view = Comparison {
+        kind: "turn".into(),
+        base: Some("a".repeat(40)),
+        head: Some("b".repeat(40)),
+        warnings: vec![],
+        files,
+    };
+    validate(&view)?;
+    save(db, "chat", &id(), project, "completed", view)?;
+    Ok(revisions(db, "chat")?.remove(0).revision.revision)
+}
+
+fn request(action: &str, revision: &str, input: Value) -> Value {
+    let mut args = json!({
+        "chatId": "chat",
+        "revision": revision,
+        "action": action,
+    });
+    crate::store::merge(&mut args, &input);
+    args
+}
+
+fn write(db: &Db<'_>, action: &str, revision: &str, input: Value) -> Result<Value> {
+    update(
+        db,
+        &request(action, revision, input),
+        "a",
+        &Origin::Human("a".into()),
+    )
+}
+
+fn draft(path: &str, side: &str, line: u32) -> Value {
+    json!({
+        "path": path,
+        "line": line,
+        "side": side,
+        "comment": format!("Check {path} {side}"),
+        "id": id(),
+    })
+}
+
+#[tokio::test]
+async fn batches_are_personal_atomic_and_idempotent() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(root.path()).unwrap();
+    store
+        .transaction(|db| {
+            let project = fixture(db)?;
+            let revision = snapshot(
+                db,
+                &project,
+                vec![
+                    change(
+                        "a",
+                        "1",
+                        json!([
+                            {"oldLine": 7, "text": "old value"},
+                            {"newLine": 10, "text": "new value"},
+                        ]),
+                    ),
+                    change("b", "2", json!([{"newLine": 1, "text": "another"}])),
+                ],
+            )?;
+            let first = draft("a", "old", 7);
+            let one = write(db, "draft", &revision, first.clone())?;
+            assert_eq!(one, write(db, "draft", &revision, first)?);
+            assert!(write(db, "draft", &revision, draft("a", "new", 7)).is_err());
+            write(db, "draft", &revision, draft("a", "new", 10))?;
+            let all = write(db, "draft", &revision, draft("b", "new", 1))?;
+            let read_mark = write(db, "mark", &revision, json!({"path": "b", "read": true}))?;
+            assert_eq!(read_mark["files"][1]["read"], true);
+            for account in [Some("b"), None] {
+                let other = read(db, &request("open", &revision, json!({})), account)?;
+                assert_eq!(other["drafts"], json!([]));
+                assert_eq!(other["files"][1]["read"], false);
+            }
+            assert!(write(db, "send", &revision, json!({"version": one["version"]})).is_err());
+            for _ in 0..2 {
+                let sent = write(db, "send", &revision, json!({"version": all["version"]}))?;
+                assert_eq!(sent["drafts"], json!([]));
+            }
+            let messages = db.conversation_messages("chat")?;
+            assert_eq!(messages.len(), 1);
+            let (_, body) = messages[0].text.split_once("\n\n").unwrap();
+            let body: Value = serde_json::from_str(body)?;
+            assert_eq!(body["annotations"].as_array().unwrap().len(), 3);
+            assert_eq!(body["annotations"][0]["excerpt"], "old value");
+            assert_eq!(body["annotations"][1]["line"], 10);
+            assert_eq!(body["annotations"][2]["path"], "b");
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn only_unique_anchors_move_and_only_changed_files_reopen() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(root.path()).unwrap();
+    store
+        .transaction(|db| {
+            let project = fixture(db)?;
+            let unchanged = || change("b", "2", json!([{"newLine": 1, "text": "kept"}]));
+            let first = snapshot(
+                db,
+                &project,
+                vec![
+                    change(
+                        "a",
+                        "1",
+                        json!([
+                            {"newLine": 1, "text": "move"},
+                            {"newLine": 2, "text": "gone"},
+                            {"newLine": 3, "text": "duplicate"},
+                        ]),
+                    ),
+                    unchanged(),
+                ],
+            )?;
+            for path in ["a", "b"] {
+                write(db, "mark", &first, json!({"path": path, "read": true}))?;
+            }
+            for n in 1..=3 {
+                write(db, "draft", &first, draft("a", "new", n))?;
+            }
+            let next = snapshot(
+                db,
+                &project,
+                vec![
+                    change(
+                        "a",
+                        "3",
+                        json!([
+                            {"newLine": 1, "text": "duplicate"},
+                            {"newLine": 2, "text": "duplicate"},
+                            {"newLine": 5, "text": "move"},
+                        ]),
+                    ),
+                    unchanged(),
+                ],
+            )?;
+            let current = read(db, &request("open", &next, json!({})), Some("a"))?;
+            assert_eq!(current["files"][0]["read"], false);
+            assert_eq!(current["files"][1]["read"], true);
+            assert_eq!(current["drafts"][0]["line"], 5);
+            assert_eq!(current["drafts"][0]["moved"], true);
+            assert_eq!(current["drafts"][1]["stale"], true);
+            assert_eq!(current["drafts"][1]["excerpt"], "gone");
+            assert_eq!(current["drafts"][2]["stale"], true);
+            assert!(write(db, "send", &next, json!({"version": current["version"]})).is_err());
+            assert!(read(db, &request("guide", &first, json!({})), None).is_err());
+            let guide = read(db, &request("guide", &next, json!({})), None)?;
+            assert_eq!(guide["revision"]["revision"], next);
+            assert!(text(&guide, "guide").contains("a:1"));
+            let mut agent = db
+                .agent_snapshot(&db.conversation("chat")?.unwrap().agent_id)?
+                .unwrap();
+            agent["access"]["projects"] = json!([]);
+            db.save_agent(&serde_json::from_value(agent)?)?;
+            assert!(revisions(db, "chat")?.is_empty());
+            assert!(read(db, &request("open", &next, json!({})), Some("a")).is_err());
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn opening_metadata_never_loads_patch_bodies_and_pages_have_exact_offsets() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(root.path()).unwrap();
+    store
+        .transaction(|db| {
+            let project = fixture(db)?;
+            let lines: Vec<_> = (1..=401)
+                .map(|n| json!({"newLine": n, "text": "large patch body"}))
+                .collect();
+            let revision = snapshot(db, &project, vec![change("a", "1", json!(lines))])?;
+            let metadata = read(db, &request("open", &revision, json!({})), None)?;
+            assert!(!metadata.to_string().contains("large patch body"));
+            let mut cursor = 0;
+            loop {
+                let page = read(
+                    db,
+                    &request("file", &revision, json!({"path": "a", "offset": cursor})),
+                    None,
+                )?;
+                assert_eq!(page["lines"][0]["newLine"], cursor + 1);
+                cursor += page["lines"].as_array().unwrap().len();
+                if page["nextOffset"].is_null() {
+                    break;
+                }
+                assert_eq!(page["nextOffset"], cursor);
+            }
+            assert_eq!(cursor, 401);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[test]
+fn upgrade_from_schema_52_preserves_conversations() {
+    let root = tempfile::tempdir().unwrap();
+    drop(Store::open(root.path()).unwrap());
+    let file = root.path().join("manager.db");
+    let connection = rusqlite::Connection::open(&file).unwrap();
+    fixture(&Db(&connection)).unwrap();
+    connection
+        .execute_batch(
+            "DROP TABLE review_files; DROP TABLE review_batches; DROP TABLE review_marks;
+         DROP TABLE review_revisions; PRAGMA user_version=52;",
+        )
+        .unwrap();
+    drop(connection);
+    drop(Store::open(root.path()).unwrap());
+    let connection = rusqlite::Connection::open(file).unwrap();
+    assert!(connection.table_exists(None, "review_revisions").unwrap());
+    assert_eq!(
+        Db(&connection).conversation("chat").unwrap().unwrap().title,
+        "Review"
+    );
+}

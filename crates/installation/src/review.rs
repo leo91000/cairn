@@ -378,3 +378,6 @@ pub(crate) fn update(
     selection.edit(db, chat, args, account, origin)?;
     selection.open(db, chat, Some(account))
 }
+
+#[cfg(test)]
+mod tests;

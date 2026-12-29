@@ -1441,3 +1441,35 @@ async fn both_read_tools_export_only_the_selected_reply_table() {
         );
     }
 }
+
+#[tokio::test]
+async fn review_lists_and_personal_authority_are_consistent_on_both_management_tools() {
+    let root = TempDir::new().unwrap();
+    let (s, client, target) = main_client_with_target(&root).await;
+    let chat_id = text(&target, "chatId");
+    let list = json!({ "chatId": chat_id, "action": "list" });
+    let public = public_call(&s, &["read"], "read_chat_review", list.clone()).await;
+    let installed = client.call("read_chat_review", list).await;
+    assert_eq!(result(&public), &json!({ "revisions": [] }));
+    assert_eq!(result(&installed), result(&public));
+
+    let mutation = json!({
+        "action": "mark",
+        "chatId": chat_id,
+        "revision": cairn_installation::config::id(),
+        "path": "main.rs",
+        "read": true,
+    });
+    let denied = public_call(&s, &["read"], "read_chat_review", mutation.clone()).await;
+    assert_eq!(denied["result"]["isError"], true, "{denied}");
+    let denied = public_call(&s, &["read"], "update_chat_review", mutation.clone()).await;
+    assert_eq!(denied["result"]["isError"], true, "{denied}");
+    let denied = client.call("update_chat_review", mutation).await;
+    assert_eq!(denied["result"]["isError"], true, "{denied}");
+    assert!(
+        denied
+            .to_string()
+            .contains("no personal account delegation"),
+        "{denied}"
+    );
+}

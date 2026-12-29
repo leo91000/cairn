@@ -437,6 +437,23 @@ The call returns immediately with `questionId`; answers arrive later as a user
 message. The private workspace grant is checked transactionally, independently
 of installation-management access. Native question tools are not used.
 
+[Code review](chats.md#review-code-changes) uses the same operations on the
+public MCP and `cairn_installation`. All take `chatId`. Use `read_chat_review`
+(read) with action `list` to discover revisions, then `open` with `revision`
+to get the paths, draft version and whether this revision is current. Use
+`file` with `revision`, `path` and optional zero-based `offset`, continuing
+from `nextOffset`. Line numbers within a file are one-based. Use `guide`
+with `revision` to request the current checklist.
+
+With a personal grant, `update_chat_review` (manage) accepts `revision` and
+action `mark` with `path` and boolean `read`, `draft` with a stable UUID `id`,
+`path`, `side` (`old` or `new`), `line` and `comment`, or `remove` with the
+draft `id`. To queue the complete batch use `send_chat_review` (run), action
+`send`, `revision` and the most recent `version`. Keep that version on retry.
+Installation executions receive no personal drafts or read state and cannot
+change or submit another person's review. The apps send the same actions to
+`POST /api/chats/{chatId}/review`.
+
 `ask_chat_side_question` asks the running agent a [side question](chats.md#side-questions)
 about the conversation, optionally quoting a passage (`question.quote`) of one of
 its replies (`question.itemId`, the agent message's item ID). Without a quote, a
