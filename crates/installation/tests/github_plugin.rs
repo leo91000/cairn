@@ -439,7 +439,8 @@ async fn granted_agents_see_github_conditions_and_others_do_not() {
             json!("at"),
             json!("job_finished"),
             json!("github_workflow"),
-            json!("github_pr_checks")
+            json!("github_pr_checks"),
+            json!("github_follow")
         ]
     );
     connections::remove(&f.s, "github", &instance)

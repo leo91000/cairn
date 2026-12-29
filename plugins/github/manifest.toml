@@ -1,6 +1,6 @@
 id = "github"
 name = "GitHub"
-version = "1.3.0"
+version = "1.4.0"
 description = "Agents clone, push and open pull requests as your account; import repositories and skills, wait for CI, and let rules react to repository activity."
 apiVersion = 2
 capabilities = [
@@ -16,7 +16,7 @@ hosts = [
 instanceForm = true
 instanceView = true
 instanceTest = true
-instructions = "GitHub: this run is signed in to GitHub for git over HTTPS and the gh CLI; never ask for, print or store a GitHub token. Push branches and open pull requests with git and gh as usual. To wait for CI, use cairn_workspace.wait_for with github_workflow (project, workflow run ID and full commit SHA) or github_pr_checks (project, PR number and full head SHA) rather than polling."
+instructions = "GitHub: this run is signed in to GitHub for git over HTTPS and the gh CLI; never ask for, print or store a GitHub token. Push branches and open pull requests with git and gh as usual. To wait for CI, use cairn_workspace.wait_for with github_workflow (project, workflow run ID and full commit SHA) or github_pr_checks (project, PR number and full head SHA) rather than polling. Use github_follow for selected review, comment, check, conflict or lifecycle events. Read the current snapshot before waiting. A result never authorizes a merge."
 secretPatterns = [
   "\\bgh[pousr]_[A-Za-z0-9_]{15,}\\b",
   "\\bgithub_pat_[A-Za-z0-9_]{15,}\\b",
@@ -158,6 +158,42 @@ maximum = 2147483647
 [conditions.inputSchema.properties.headSha]
 type = "string"
 pattern = "^[a-fA-F0-9]{40}$"
+
+[[conditions]]
+name = "follow"
+project = true
+description = "Read a project pull request or issue by kind and number. Omit events for a snapshot. To wait, include its baseline, selected events and the full headSha for a pull request. Events cover new human comments, current-head reviews, required check failures/cancellations or success, conflict/rebase, merge, closure, issue reopening, required approval or leaving the merge queue. A moved head returns superseded. A closed or merged PR ends the wait. Verify the current SHA, permissions and remote state before acting."
+
+[conditions.inputSchema]
+type = "object"
+required = ["kind", "number"]
+
+[conditions.inputSchema.properties.kind]
+type = "string"
+enum = ["pull", "issue"]
+
+[conditions.inputSchema.properties.number]
+type = "integer"
+minimum = 1
+maximum = 2147483647
+
+[conditions.inputSchema.properties.headSha]
+type = "string"
+pattern = "^[a-fA-F0-9]{40}$"
+
+[conditions.inputSchema.properties.events]
+type = "array"
+uniqueItems = true
+minItems = 1
+maxItems = 10
+
+[conditions.inputSchema.properties.events.items]
+type = "string"
+enum = ["comments", "reviews", "failures", "success", "conflicts", "merged", "closed", "reopened", "approval_required", "queue"]
+
+[conditions.inputSchema.properties.baseline]
+type = "object"
+description = "Use the baseline object returned by the snapshot of this item."
 
 [[tools]]
 name = "github_pull_request"
