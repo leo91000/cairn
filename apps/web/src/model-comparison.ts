@@ -47,7 +47,7 @@ export function testPlan(commands: string) {
   const tests = commands.split('\n').map(line => line.trim()).filter(Boolean)
   const error = tests.length > 8
     ? 'Enter up to eight commands.'
-    : tests.some(test => test.length > 500) ? 'Each command can have up to 500 characters.' : ''
+    : tests.some(test => Array.from(test).length > 500) ? 'Each command can have up to 500 characters.' : ''
   return { tests, error }
 }
 

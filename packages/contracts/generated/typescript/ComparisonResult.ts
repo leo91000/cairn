@@ -6,6 +6,7 @@ export interface ComparisonResult {
   requested: ComparisonCandidate
   observedProvider?: string
   observedModel?: string
+  observedSelection?: string
   observedSpeed?: string
   state: string
   error?: string

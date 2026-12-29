@@ -158,7 +158,7 @@ onBeforeUnmount(() => {
 
 function differentModel(item: ComparisonResult) {
   return (item.observedProvider && item.observedProvider !== item.requested.provider)
-    || (item.observedModel && item.observedModel !== item.requested.model)
+    || (item.observedSelection && item.observedSelection !== item.requested.model)
 }
 </script>
 
@@ -250,6 +250,7 @@ function differentModel(item: ComparisonResult) {
                 </dt>
                 <dd>
                   {{ [item.observedProvider, item.observedModel].filter(Boolean).join(' · ') || 'Unknown' }}
+                  <span v-if="item.observedSelection && item.observedSelection !== item.observedModel" class="block">Selection · {{ item.observedSelection }}</span>
                   <span v-if="item.observedProvider === 'codex'" class="block">
                     Speed · {{ item.observedSpeed || 'Unknown' }}
                     <strong v-if="item.observedSpeed === 'standard' && item.requested.speed && item.requested.speed !== 'standard'" class="text-warning">Fallback to Standard</strong>

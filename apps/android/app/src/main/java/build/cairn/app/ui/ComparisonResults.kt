@@ -221,11 +221,14 @@ internal fun ComparisonSummary(
                 ?: "Moteur inconnu"
         val changed =
             item.observedProvider?.let { it != item.requested.provider } == true ||
-                item.observedModel?.let { it != item.requested.model } == true
+                item.observedSelection?.let { it != item.requested.model } == true
         Text(
             "Observé · $observed · ${item.observedModel ?: "Modèle inconnu"}",
             color = if (changed) signal.warning else MaterialTheme.colorScheme.onSurface,
         )
+        if (item.observedSelection != null && item.observedSelection != item.observedModel)
+            Text("Sélection · ${item.observedSelection}", style = style.bodyMedium)
+        if (changed) Text("Différent de la demande", color = signal.warning)
         if (item.observedProvider == "codex" || item.requested.provider == "codex") {
             val speed =
                 when (item.observedSpeed) {

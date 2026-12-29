@@ -53,6 +53,8 @@ it('preserves order in the common plan and bounds every non-empty command', () =
   expect(testPlan('a\n'.repeat(9)).error).toBeTruthy()
   expect(testPlan('a'.repeat(501)).error).toBeTruthy()
   expect(testPlan('a'.repeat(500)).error).toBe('')
+  expect(testPlan(`${'a'.repeat(499)}🎯`).error).toBe('')
+  expect(testPlan(`${'a'.repeat(500)}🎯`).error).toBeTruthy()
 })
 
 it('keeps failure, invalid report, absent report and pending questions distinct', () => {

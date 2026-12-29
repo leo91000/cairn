@@ -87,6 +87,7 @@ pub(crate) async fn stage_model(s: &Service, run: &Value, plan: &Value) -> Resul
         &plan["model"]
     };
     let staged = json!({
+        "attempt": id(),
         "messageId": run["chatExecution"]["messageId"],
         "provider": run["snapshot"]["agent"]["provider"],
         "requested": run["snapshot"]["agent"]["model"],
@@ -105,12 +106,23 @@ pub(crate) async fn stage_model(s: &Service, run: &Value, plan: &Value) -> Resul
 
 // An engine switch can reuse a delivered message ID. Remember only engines
 // that actually acknowledged input, independently of the next prepared run.
-pub(crate) fn delivered(db: &Db<'_>, chat: &str) -> Result<()> {
+pub(crate) fn delivered(db: &Db<'_>, chat: &str, message: &str) -> Result<()> {
     if let Some(mut trial) = db.kv(&trial_key(chat))?
         && let Some(run) = db.run(chat)?
+        && run["chatExecution"]["messageId"] == message
     {
         let agent = &run["snapshot"]["agent"];
+        // Historical and steering acknowledgements do not accept this turn.
+        // Repeating this attempt's start acknowledgement must preserve its speed notice.
+        if trial["delivery"] == message
+            && trial["provider"] == agent["provider"]
+            && trial["acceptedAttempt"] == trial["launch"]["attempt"]
+        {
+            return Ok(());
+        }
+        trial["acceptedAttempt"] = trial["launch"]["attempt"].clone();
         trial["provider"] = agent["provider"].clone();
+        trial["selection"] = agent["model"].clone();
         trial["delivery"] = run["chatExecution"]["messageId"].clone();
         trial["speed"] = if agent["provider"] == "codex"
             && crate::models::service_tier(text(agent, "speed"))
@@ -510,6 +522,7 @@ fn result(
         requested: record.input.candidates[index].clone(),
         observed_provider: None,
         observed_model: None,
+        observed_selection: None,
         observed_speed: None,
         human_input: None,
         state: "deleted".into(),
@@ -571,6 +584,10 @@ fn result(
     }
     let run = run.unwrap_or(Value::Null);
     out.observed_provider = trial["provider"].as_str().map(str::to_owned);
+    out.observed_selection = trial["selection"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     out.observed_model = trial["model"]
         .as_str()
         .filter(|s| !s.is_empty())

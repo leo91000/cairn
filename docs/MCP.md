@@ -276,7 +276,8 @@ and quota can change after the preview.
    inspect activity or answer questions. Missing, invalid and blocked reports
    are distinct from execution failures. A deleted child no longer exposes
    its report. Cairn records the engine and resolved launch model at the
-   last input acknowledgement, including the route behind an OpenCode
+   last input acknowledgement. Compare `observedSelection` to the requested
+   model ID. `observedModel` includes the route behind an OpenCode
    automatic selection and the Antigravity model slug for the resolved
    reasoning level. It cannot attest to internal routing at a provider.
    Codex `observedSpeed` identifies Standard, an unconfirmed request or

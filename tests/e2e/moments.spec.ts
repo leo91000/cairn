@@ -505,11 +505,29 @@ test.describe('Model comparison', () => {
 
   test('a running comparison reopens with separate stop controls and clears results on revocation', async ({ page }) => {
     const { results, revoke } = await simulate(page)
-    Object.assign(results.candidates[0], { state: 'question', canChoose: false })
-    Object.assign(results.candidates[1], { state: 'running', canRetry: false, error: undefined })
+    Object.assign(results.candidates[0], {
+      state: 'question',
+      canChoose: false,
+      requested: { provider: 'antigravity', model: 'neon', reasoning: 'high' },
+      observedProvider: 'antigravity',
+      observedSelection: 'neon',
+      observedModel: 'neon-high',
+    })
+    Object.assign(results.candidates[1], {
+      state: 'running',
+      canRetry: false,
+      error: undefined,
+      requested: { provider: 'opencode', model: 'auto/demo' },
+      observedProvider: 'opencode',
+      observedSelection: 'auto/demo',
+      observedModel: 'example/demo',
+    })
     await page.goto(`${comparisonUrl()}#/chats/parent`)
     const view = page.getByRole('region', { name: 'Model comparison' })
     await expect(view).toContainText('Needs an answer')
+    await expect(view).toContainText('Selection · neon')
+    await expect(view).toContainText('Selection · auto/demo')
+    await expect(view).not.toContainText('Different from request')
     await view.getByRole('button', { name: 'Stop B', exact: true }).click()
     await expect(view).toContainText('Stopped')
     await expect(view.getByRole('button', { name: 'Stop A' })).toBeVisible()

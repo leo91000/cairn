@@ -40,6 +40,7 @@ abstract class ComparisonCases {
             requested = ComparisonCandidate("alpha", "codex"),
             observedProvider = "codex",
             observedModel = "alpha2",
+            observedSelection = "alpha2",
             observedSpeed = "standard",
             humanInput = true,
             state = "complete",
@@ -59,6 +60,7 @@ abstract class ComparisonCases {
             requested = ComparisonCandidate("beta", "claude"),
             observedProvider = "claude",
             observedModel = "beta",
+            observedSelection = "beta",
             observedSpeed = null,
             humanInput = false,
             state = "failed",
@@ -260,6 +262,7 @@ abstract class ComparisonCases {
                 assertEquals(comparison.task, launches.first().task)
                 compose.onNodeWithText("Dispositif de test modifié").assertExists()
                 compose.onNodeWithText("Intervention humaine").assertExists()
+                compose.onNodeWithText("Différent de la demande").assertExists()
                 compose.onNodeWithText("Vitesse Codex · Standard (repli possible)").assertExists()
                 compose.onNodeWithText("Fichiers propres à A").assertDoesNotExist()
                 compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
@@ -363,8 +366,23 @@ abstract class ComparisonCases {
 
     @Test
     fun afterSelectionOnlyTheOtherTrialCanBeStopped() {
-        val running = second.copy(state = "running", canRetry = false)
-        val data = comparison.copy(selectedId = LEFT, candidates = listOf(first, running))
+        val resolved =
+            first.copy(
+                requested = ComparisonCandidate("neon", "antigravity"),
+                observedProvider = "antigravity",
+                observedSelection = "neon",
+                observedModel = "neon-high",
+            )
+        val running =
+            second.copy(
+                state = "running",
+                canRetry = false,
+                requested = ComparisonCandidate("auto/demo", "opencode"),
+                observedProvider = "opencode",
+                observedSelection = "auto/demo",
+                observedModel = "example/demo",
+            )
+        val data = comparison.copy(selectedId = LEFT, candidates = listOf(resolved, running))
         val action = AtomicReference<Pair<String, String?>>()
         compose.setContent {
             CairnTheme {
@@ -373,6 +391,9 @@ abstract class ComparisonCases {
                 }
             }
         }
+        compose.onNodeWithText("Sélection · neon").assertExists()
+        compose.onNodeWithText("Sélection · auto/demo").assertExists()
+        compose.onNodeWithText("Différent de la demande").assertDoesNotExist()
         compose.onNodeWithText("Tout arrêter").assertDoesNotExist()
         compose.onNodeWithText("Arrêter A").assertDoesNotExist()
         compose.onNodeWithText("Arrêter B").performScrollTo().performClick()

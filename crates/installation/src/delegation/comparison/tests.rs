@@ -814,6 +814,11 @@ async fn acknowledged_model_uses_the_actual_route_for_automatic_and_pinned_selec
         finish(&f.s, chat, RunStatus::Succeeded, "").await;
     }
     let acknowledged = read(&f.s, parent).await;
+    assert_eq!(
+        acknowledged["candidates"][0]["observedSelection"],
+        "auto/model"
+    );
+    assert_eq!(acknowledged["candidates"][1]["observedSelection"], model);
     for index in 0..2 {
         assert_eq!(
             acknowledged["candidates"][index]["observedProvider"],
@@ -892,6 +897,7 @@ async fn antigravity_observations_distinguish_resolved_effort_variants() {
         finish(&f.s, chat, RunStatus::Succeeded, "").await;
     }
     let acknowledged = read(&f.s, parent).await;
+    assert_eq!(acknowledged["candidates"][0]["observedSelection"], model);
     assert_eq!(
         acknowledged["candidates"][0]["observedModel"],
         "gemini-4-neon-high"
@@ -1123,4 +1129,113 @@ async fn additional_messages_distinguish_automated_input_from_a_person() {
     assert_eq!(result["candidates"][0]["intervened"], true);
     assert!(result["candidates"][0]["humanInput"].is_null());
     assert_eq!(result["candidates"][1]["humanInput"], true);
+}
+
+#[tokio::test]
+async fn historical_steering_and_duplicate_acknowledgements_preserve_observations() {
+    let f = Fixture::new("local").await;
+    let mut args = request(&f).await;
+    args["candidates"][0]["speed"] = "priority".into();
+    let started = call(&f.s, "start_model_comparison", args).await.unwrap();
+    let [a, _] = candidates(&started);
+    let parent = &started["chatId"];
+    f.s.chat_tick(&HashSet::new()).await.unwrap();
+    let run = f.s.store.run(&a).await.unwrap();
+    let original = text(&run["chatExecution"], "messageId").to_owned();
+    stage_model(&f.s, &run, &json!({"model":"gpt-5.4"}))
+        .await
+        .unwrap();
+    finish(&f.s, &a, RunStatus::Succeeded, "").await;
+
+    let chat = a.clone();
+    let message = original.clone();
+    f.s.store
+        .transaction(move |db| {
+            record_speed(
+                db,
+                &chat,
+                &json!({"messageId":message}),
+                &json!({"outcome":"standard"}),
+            )?;
+            delivered(db, &chat, &id())?;
+            delivered(db, &chat, &message)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        read(&f.s, parent).await["candidates"][0]["observedSpeed"],
+        "standard"
+    );
+
+    f.s.chat_send(
+        &a,
+        json!({
+            "id": id(),
+            "text": "New turn",
+            "provider": "codex",
+            "model": "gpt-5.5",
+        }),
+    )
+    .await
+    .unwrap();
+    f.s.chat_tick(&HashSet::new()).await.unwrap();
+    let next = f.s.store.run(&a).await.unwrap();
+    assert_ne!(next["chatExecution"]["messageId"], original);
+    stage_model(&f.s, &next, &json!({"model":"gpt-5.5"}))
+        .await
+        .unwrap();
+    f.s.chat_acknowledge(&a, &original).await.unwrap();
+    let before = read(&f.s, parent).await;
+    assert_eq!(before["candidates"][0]["observedModel"], "gpt-5.4");
+    assert_eq!(before["candidates"][0]["observedSpeed"], "standard");
+    finish(&f.s, &a, RunStatus::Succeeded, "").await;
+    assert_eq!(
+        read(&f.s, parent).await["candidates"][0]["observedModel"],
+        "gpt-5.5"
+    );
+}
+
+#[tokio::test]
+async fn restarted_manager_admits_the_same_pair_sequentially_in_one_slot() {
+    let f = Fixture::new("local").await;
+    let input = request(&f).await;
+    let pair = call(&f.s, "start_model_comparison", input.clone())
+        .await
+        .unwrap();
+    let [a, b] = candidates(&pair);
+    f.s.shutdown.cancel();
+    let manager = Box::pin(Service::new(f.s.config.clone())).await.unwrap();
+    let replayed = call(&manager, "start_model_comparison", input)
+        .await
+        .unwrap();
+    assert_eq!(pair, replayed);
+    manager.chat_tick(&HashSet::new()).await.unwrap();
+
+    let (left, right) = (a.clone(), b.clone());
+    manager
+        .store
+        .read(move |db| {
+            assert!(tree::can_launch(db, &left, &HashSet::new())?);
+            assert!(!tree::can_launch(db, &right, &HashSet::from([left]))?);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let reply = report().to_string();
+    finish(&manager, &a, RunStatus::Succeeded, &reply).await;
+    let right = b.clone();
+    manager
+        .store
+        .read(move |db| {
+            assert!(tree::can_launch(db, &right, &HashSet::new())?);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    finish(&manager, &b, RunStatus::Succeeded, &reply).await;
+    let completed = read(&manager, &pair["chatId"]).await;
+    for index in 0..2 {
+        assert_eq!(completed["candidates"][index]["state"], "complete");
+    }
+    manager.shutdown.cancel();
 }

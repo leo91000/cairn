@@ -98,6 +98,9 @@ pub struct ComparisonResult {
     pub observed_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
+    pub observed_selection: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub observed_speed: Option<String>,
     pub state: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

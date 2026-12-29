@@ -60,7 +60,7 @@ function availability(choice: ComparisonChoice) {
 }
 
 const problem = computed(() => {
-  if (props.task.length > 40000)
+  if (Array.from(props.task).length > 40000)
     return 'Shorten the message to 40,000 characters.'
   if (candidates.value.some(item => !item.model))
     return 'Select a model for each candidate.'

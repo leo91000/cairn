@@ -3256,6 +3256,12 @@
             "null"
           ]
         },
+        "observedSelection": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "observedSpeed": {
           "type": [
             "string",
