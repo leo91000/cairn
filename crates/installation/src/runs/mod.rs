@@ -583,6 +583,7 @@ impl Db<'_> {
                     db.write_run_state(&state, state.provider, None)?;
                     let waiting = |state: &ExecutionState| {
                         matches!(state.status, RunStatus::Queued | RunStatus::Running)
+                            && state.account_required.is_none()
                             && state
                                 .account_wait_reason
                                 .as_deref()
@@ -614,6 +615,12 @@ impl Db<'_> {
                 });
                 if let Some(boundary) = boundary {
                     db.write_run_boundary(chat_id, &boundary)?;
+                }
+                if state.status == RunStatus::Succeeded
+                    && (previous_state.status != state.status
+                        || previous_state.finished_at != state.finished_at)
+                {
+                    db.wake_blocked_snoozes(chat_id)?;
                 }
                 if state.status != previous_state.status
                     || state.recovery_pending != previous_state.recovery_pending
@@ -739,8 +746,9 @@ impl Db<'_> {
                  ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             )?.execute(values)?;
             if matches!(state.status, RunStatus::Failed | RunStatus::Interrupted)
-                || initial_boundary
-                    .is_some_and(|boundary| boundary["outcome"]["status"] == "blocked")
+                || (state.status == RunStatus::Succeeded
+                    && initial_boundary
+                        .is_some_and(|boundary| boundary["outcome"]["status"] == "blocked"))
             {
                 self.wake_snoozes(&state.chat_id, cairn_contracts::SnoozeTrigger::Attention)?;
             }
@@ -793,9 +801,6 @@ impl Db<'_> {
             .all(|(key, value)| boundary.get(key) == Some(value))
         {
             return Ok(());
-        }
-        if patch["outcome"]["status"] == "blocked" && boundary["outcome"] != patch["outcome"] {
-            self.wake_snoozes(chat_id, cairn_contracts::SnoozeTrigger::Attention)?;
         }
         crate::store::merge(&mut boundary, patch);
         self.0.execute(

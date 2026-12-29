@@ -1272,9 +1272,20 @@ function observeTurn() {
 }
 
 watch([detail, live.synced, catchingUp, selectedChatId], observeTurn)
+// Join latest overrides any saved scroll position, even on a different conversation.
+// Resume automatic reads only after its synchronized feed has followed the end.
+const joining = computed(() => workspaceActions?.joiningLatest.value === route.path)
+watch([joining, live.synced, catchingUp, activity, () => detail.value?.id], async ([requested, synced, catching, feed, id]) => {
+  if (!workspaceActions || !requested || !synced || catching || !id || id !== selectedChatId.value)
+    return
+  await feed?.followLatest()
+  if (joining.value && selectedChatId.value === id)
+    workspaceActions.joiningLatest.value = ''
+}, { flush: 'post', immediate: true })
+
 // The open conversation's finished turns are read while the page is visible.
 useReadWhileOpen(() => {
-  if (workspaceActions?.organizing.value)
+  if (workspaceActions?.organizing.value || joining.value)
     return null
   const chat = detail.value
   const readAt = chat?.readAt ?? chat?.execution?.finishedAt
@@ -1406,7 +1417,6 @@ const edgeSwipe = drawerSwipe((direction) => {
   && !openedSubagent.value && !document.querySelector('dialog:modal, :popover-open'))
 
 defineExpose({
-  followLatest: () => activity.value?.followLatest(),
   newConversation,
   focusNewComposer,
   /** Who would receive words that start a new conversation from here. */
@@ -2637,7 +2647,7 @@ function key(event: KeyboardEvent) {
             ref="activity"
             :key="streamPath"
             :cache-key="streamPath"
-            :position="live.position"
+            :position="joining ? undefined : live.position"
             :synced="live.synced.value"
             :deliverables="deliverables"
             :outcome="detail?.execution?.status === 'succeeded' ? detail.execution.outcome : null"

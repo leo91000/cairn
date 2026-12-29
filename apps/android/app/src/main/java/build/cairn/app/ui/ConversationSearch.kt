@@ -20,6 +20,9 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.CairnApi
 import build.cairn.app.data.CairnViewModel
@@ -310,6 +313,8 @@ private fun PassageDialog(
     var passage by remember(anchor) { mutableStateOf<Passage?>(null) }
     var failed by remember(anchor) { mutableStateOf(false) }
     var stale by remember(anchor) { mutableStateOf(false) }
+    var revision by remember(anchor) { mutableStateOf<String?>(null) }
+    var newActivity by remember(anchor) { mutableStateOf(false) }
     val observed = remember(anchor) { chat }
     LaunchedEffect(anchor, chat != null) {
         if (chat == null) {
@@ -318,6 +323,7 @@ private fun PassageDialog(
         }
         try {
             val response = api.searchChats(request.copy(open = anchor))
+            revision = response.latestRevision
             passage = response.hits.singleOrNull { it.anchor == anchor }
             stale = response.stale || passage == null
             if (!stale)
@@ -330,6 +336,24 @@ private fun PassageDialog(
             failed = true
         }
     }
+    val owner = LocalLifecycleOwner.current
+    val running = chat?.status == "running" || chat?.status == "queued"
+    LaunchedEffect(owner, anchor, running, passage) {
+        if (!running || passage == null || stale) return@LaunchedEffect
+        owner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (!newActivity) {
+                delay(6000)
+                try {
+                    val check = api.searchChats(request.copy(open = anchor))
+                    newActivity = check.stale || check.latestRevision != revision
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
+                    // The next check can recover without displacing the reader.
+                }
+            }
+        }
+    }
+
     Dialog(
         onDismissRequest = { select(null) },
         properties = DialogProperties(usePlatformDefaultWidth = false),
@@ -402,10 +426,11 @@ private fun PassageDialog(
                                 }
                             }
                             val updated =
-                                observed != null &&
-                                    (chat.revision != observed.revision ||
-                                        chat.updatedAt != observed.updatedAt ||
-                                        chat.lastActivityAt != observed.lastActivityAt)
+                                newActivity ||
+                                    observed != null &&
+                                        (chat.revision != observed.revision ||
+                                            chat.updatedAt != observed.updatedAt ||
+                                            chat.lastActivityAt != observed.lastActivityAt)
                             Button(
                                 onClick = { openChat(chat.id) },
                                 modifier = Modifier.fillMaxWidth(),

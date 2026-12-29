@@ -310,7 +310,19 @@ pub(crate) fn search(
     let chats = eligible(db, &input, members.as_ref(), cursor.ceiling)?;
     if let Some(anchor) = input.open {
         let hit = open(db, &chats, &query, &anchor, input.source)?;
+        // Observe the live tail and the selected historical revision in the
+        // same snapshot. A poll never opens or acknowledges the live chat.
+        let latest_revision = if hit.is_some() {
+            let revision: i64 = db.0.prepare_cached(
+                "SELECT COALESCE(max(revision),0) FROM timeline_entries
+                 WHERE chat_id=? AND kind='agentMessage' AND json_extract(content,'$.echo') IS NOT 1",
+            )?.query_row([anchor.chat_id.0], |row| row.get(0))?;
+            Some(revision.to_string())
+        } else {
+            None
+        };
         return Ok(SearchChatsOutput {
+            latest_revision,
             stale: hit.is_none(),
             hits: hit.into_iter().collect(),
             next_cursor: None,
@@ -320,6 +332,7 @@ pub(crate) fn search(
         return Ok(SearchChatsOutput {
             hits: Vec::new(),
             next_cursor: None,
+            latest_revision: None,
             stale: true,
         });
     }
@@ -333,6 +346,7 @@ pub(crate) fn search(
     Ok(SearchChatsOutput {
         hits: page.hits,
         next_cursor,
+        latest_revision: None,
         stale: false,
     })
 }

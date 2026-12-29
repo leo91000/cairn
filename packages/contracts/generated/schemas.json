@@ -22325,6 +22325,13 @@
           },
           "type": "array"
         },
+        "latestRevision": {
+          "description": "Latest assistant timeline revision during an open, for a stable reader following live work.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "nextCursor": {
           "type": [
             "string",

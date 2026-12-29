@@ -39,6 +39,21 @@ impl Db<'_> {
         Ok(())
     }
 
+    /// A block reported mid-turn can still be resolved before completion.
+    /// Inspect its final value only when a reminder is actually waiting.
+    pub(crate) fn wake_blocked_snoozes(&self, chat_id: &str) -> Result<()> {
+        self.0
+            .prepare_cached(
+                "UPDATE account_snoozes SET snoozed_until=max(finished_at+1,?2)
+             WHERE chat_id=?1 AND wake_on='attention' AND snoozed_until>?2
+               AND EXISTS (SELECT 1 FROM conversation_executions e
+                           WHERE e.chat_id=account_snoozes.chat_id
+                             AND json_extract(e.boundary,'$.outcome.status')='blocked')",
+            )?
+            .execute(params![chat_id, crate::config::now()])?;
+        Ok(())
+    }
+
     pub fn read_start(&self, account: &str) -> Result<Option<i64>> {
         Ok(self
             .0

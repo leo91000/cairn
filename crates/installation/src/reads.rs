@@ -163,8 +163,8 @@ impl Reads {
             if let Some(snooze) = matching_snooze
                 && snooze.until > at
             {
-                // The row must acknowledge the exact observation that was snoozed,
-                // including a reminder that was snoozed again.
+                // A conditional reminder can outlive ordinary activity. Expose the
+                // latest observation for a deliberate acknowledgement or reschedule.
                 let observed = snooze_activity_at(chat)
                     .unwrap_or_default()
                     .max(snooze.finished_at);
@@ -382,6 +382,7 @@ pub(crate) async fn snooze(
                 if trigger == Some(SnoozeTrigger::Quota)
                     && !run.as_ref().is_some_and(|run| {
                         matches!(text(run, "status"), "queued" | "running")
+                            && run["accountRequired"].is_null()
                             && crate::chats::coding_agent::waiting_for_quota(text(
                                 run,
                                 "accountWaitReason",

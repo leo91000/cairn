@@ -153,10 +153,11 @@ fun SearchScreen(
     newChat: (String) -> Unit,
     openAgent: (String) -> Unit,
     open: (String) -> Unit,
+    joinLatest: (String) -> Unit = openChat,
 ) {
     if (state.signingOut || !state.session.authenticated) return
     key(state.session.account?.id, vm.api.cacheScope) {
-        SearchContent(vm, state, back, openChat, newChat, openAgent, open)
+        SearchContent(vm, state, back, openChat, newChat, openAgent, open, joinLatest)
     }
 }
 
@@ -169,6 +170,7 @@ private fun SearchContent(
     newChat: (String) -> Unit,
     openAgent: (String) -> Unit,
     open: (String) -> Unit,
+    joinLatest: (String) -> Unit,
 ) {
     val live = rememberFilConversations(vm, state)
     val chats = live.state?.chats.orEmpty().filter { it.lifecycle == "active" }
@@ -216,7 +218,7 @@ private fun SearchContent(
         if (showConversations && query.isNotBlank()) filters.request(query.trim()) else null
     val results =
         key(groups.list.find { it.id == filters.group }?.chatIds) {
-            rememberResults(vm.api, request, byId, openChat, vm)
+            rememberResults(vm.api, request, byId, joinLatest, vm)
         }
     val topAgent = hits.firstOrNull { it.kind == SearchKind.AGENT }
     Column(Modifier.fillMaxSize()) {
@@ -331,7 +333,7 @@ private fun SearchContent(
             }
         }
         LazyColumn(
-            Modifier.weight(1f).imePadding(),
+            Modifier.weight(1f).imePadding().testTag("search-results"),
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 24.dp),
         ) {
             if (showConversations)

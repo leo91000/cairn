@@ -958,7 +958,7 @@ onBeforeUnmount(() => {
           @click="workspaceActions?.organize(filter, shownProject?.id)"
         >
           <Icon :name="FolderSearch" :size="15" />
-          Organize
+          {{ searching ? 'Find messages' : 'Organize' }}
         </button>
       </div>
       <div

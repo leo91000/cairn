@@ -133,6 +133,7 @@ useAgentPortraits()
 const router = useRouter()
 const route = useRoute()
 const ConversationOrganizer = defineAsyncComponent(() => import('./components/ConversationOrganizer.vue'))
+const joiningLatest = ref('')
 const organizer = shallowRef<{ query: string, projectId?: string }>()
 const paletteOpen = ref(false)
 
@@ -143,6 +144,7 @@ function organize(query: string, projectId?: string) {
 
 // Discard searches and personal selections even if the shell survives a change of identity.
 watch(() => [state.accountId, state.installationId, state.authenticated, state.signingOut], () => {
+  joiningLatest.value = ''
   organizer.value = undefined
   paletteOpen.value = false
 }, { flush: 'sync' })
@@ -191,10 +193,11 @@ const mainScroller = ref<HTMLElement>()
 const sidebarCollapsed = ref(false)
 
 async function joinConversation(to: string) {
-  if (route.path === to)
-    await conversationView.value?.followLatest()
-  else
+  joiningLatest.value = to
+  if (route.path !== to)
     await navigateWorkspace(to, true)
+  if (route.path !== to)
+    joiningLatest.value = ''
   organizer.value = undefined
 }
 
@@ -210,6 +213,7 @@ let connectionOpener: HTMLButtonElement | undefined
 provide(workspaceActionsKey, {
   search: () => { paletteOpen.value = true },
   organizing: computed(() => !!organizer.value),
+  joiningLatest,
   organize,
   sidebarCollapsed,
   connectionOpen,
@@ -823,9 +827,11 @@ watch(() => route.fullPath, () => {
   if (!palette.value?.kept)
     paletteOpen.value = false
 })
-watch(() => route.path, () => {
+watch(() => route.path, (path) => {
   connectionOpen.value = false
   organizer.value = undefined
+  if (path !== joiningLatest.value)
+    joiningLatest.value = ''
 })
 
 // Global shortcuts: ⌘K anywhere; single keys only outside fields and dialogs. G starts a chord.

@@ -69,6 +69,10 @@ pub struct SearchHit {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SearchChatsOutput {
     pub hits: Vec<SearchHit>,
+    /// Latest assistant timeline revision during an open, for a stable reader following live work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub latest_revision: Option<String>,
     pub next_cursor: Option<String>,
     pub stale: bool,
 }

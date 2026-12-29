@@ -36,14 +36,13 @@ pub(crate) fn members(db: &Db<'_>, account: &str, group: &str) -> Result<HashSet
 }
 
 fn list(db: &Db<'_>, account: &str) -> Result<OrganizeChatsOutput> {
-    let groups = db.0.prepare_cached(
+    let mut groups = db.0.prepare_cached(
         "SELECT id,name FROM conversation_groups WHERE account_id=? ORDER BY name COLLATE NOCASE,id",
     )?.query_map([account], |row| Ok(ConversationGroup {
         id: row.get(0)?,
         name: row.get(1)?,
         chat_ids: vec![],
     }))?.collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut groups = groups;
     let mut statement = db.0.prepare_cached(
         "SELECT chat_id FROM conversation_group_members m JOIN conversations c ON c.id=m.chat_id
          WHERE account_id=? AND group_id=? AND c.lifecycle='active' ORDER BY chat_id",

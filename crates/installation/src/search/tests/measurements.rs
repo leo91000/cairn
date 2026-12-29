@@ -19,8 +19,8 @@ fn summary(mut samples: Vec<f64>, cpu: f64) -> serde_json::Value {
     samples.sort_by(f64::total_cmp);
     json!({
         "samples": samples.len(),
-        "p50ms": samples[samples.len()/2],
-        "p95ms": samples[samples.len()*95/100],
+        "p50ms": samples[samples.len() / 2],
+        "p95ms": samples[samples.len() * 95 / 100],
         "cpuMsPerSample": cpu / samples.len() as f64,
     })
 }
@@ -46,14 +46,17 @@ async fn measure(index: bool) -> Result<()> {
                 db.save_conversation_boundary(&json!({
                     "id": chat, "createdAt": i, "title": "Conversation",
                 }))?;
-                db.event(&chat, &EventKind::ItemCompleted, "", Some(&json!({
-                "item": { "id": "plan", "type": "proposed_plan", "text": "Migration target" }
-            })))?;
+                let proposal = json!({
+                    "item": { "id": "plan", "type": "proposed_plan", "text": "Migration target" }
+                });
+                let activity = json!({
+                    "item": { "type": "command_execution", "aggregated_output": "x".repeat(8192) }
+                });
+                db.event(&chat, &EventKind::ItemCompleted, "", Some(&proposal))?;
+
                 for turn in 0..32 {
                     db.event(&chat, &EventKind::ChatUser, "Explain the migration", None)?;
-                    db.event(&chat, &EventKind::ItemCompleted, "", Some(&json!({
-                    "item": { "type": "command_execution", "aggregated_output": "x".repeat(8192) }
-                })))?;
+                    db.event(&chat, &EventKind::ItemCompleted, "", Some(&activity))?;
                     reply(
                         db,
                         &chat,

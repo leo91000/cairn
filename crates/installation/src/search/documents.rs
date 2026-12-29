@@ -48,16 +48,24 @@ fn message(db: &Db<'_>, chat: &str, id: &str) -> Result<Option<Document>> {
         return Ok(None);
     };
     let (source, text) = match entry.content {
+        TimelineContent::AgentMessage { echo: true, .. } => return Ok(None),
         TimelineContent::AgentMessage { text, .. } => (SearchSource::Agent, readable(&text, true)),
         TimelineContent::UserMessage {
             text, message_id, ..
         } => {
             // Never count even the redacted placeholder. Older history (e.g.
             // forks) can outlive a delivery row, so guard both representations.
-            if text == "Answered a private question." || (message_id.is_some()
-                && db.0.prepare_cached(
-                    "SELECT 1 FROM question_answer_deliveries WHERE message_id=? AND private=1"
-                )?.exists([message_id])?) {
+            if text == "Answered a private question." {
+                return Ok(None);
+            }
+            if let Some(message) = message_id
+                && db
+                    .0
+                    .prepare_cached(
+                        "SELECT 1 FROM question_answer_deliveries WHERE message_id=? AND private=1",
+                    )?
+                    .exists([message])?
+            {
                 return Ok(None);
             }
             (SearchSource::User, readable(&text, false))

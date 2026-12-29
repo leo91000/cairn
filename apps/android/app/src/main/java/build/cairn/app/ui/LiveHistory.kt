@@ -292,6 +292,9 @@ internal class TimelineKeys {
         sourceIds[event.id] ?: listOf(event.id)
 }
 
+/** Joining a live conversation from a search match bypasses its old reading position once. */
+internal val LocalJoinLatest = compositionLocalOf { false }
+
 /** Restore once the feed exists; background resumes retain the existing list state. */
 @Composable
 internal fun rememberHistoryPosition(
@@ -309,9 +312,10 @@ internal fun rememberHistoryPosition(
     val followLatest by rememberUpdatedState(live.followLatest)
     val api = vm.api
     val key = remember(path, api) { vm.historyCache.key(api.cacheScope, api.csrf, path) }
+    val joinLatest = LocalJoinLatest.current
     LaunchedEffect(path, live.catchingUp) {
         if (!ready && !live.catchingUp) {
-            val saved = live.position
+            val saved = live.position.takeUnless { joinLatest }
             if (saved != null) {
                 setFollow(saved.follow)
                 if (!saved.follow && live.events.isNotEmpty()) {

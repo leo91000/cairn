@@ -7,6 +7,8 @@ import kotlinx.serialization.Serializable
 @Serializable
 data class SearchChatsOutput(
     val hits: List<SearchHit>,
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val latestRevision: String? = null,
     val nextCursor: String?,
     val stale: Boolean,
 ) {

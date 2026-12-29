@@ -47,7 +47,9 @@ async fn opens_exact_historical_occurrence_without_reading_or_accepting_replacem
             reply(db, ID, &format!("other-{index}"), "Later message")?;
         }
 
-        let hits = search(db, input(prompt), Some("reader"))?.hits;
+        let page = search(db, input(prompt), Some("reader"))?;
+        assert!(page.latest_revision.is_none());
+        let hits = page.hits;
         assert_eq!(hits.len(), 2);
         let anchor = hits[1].anchor.clone();
         assert_eq!(anchor.occurrence, 1);
@@ -60,6 +62,12 @@ async fn opens_exact_historical_occurrence_without_reading_or_accepting_replacem
         assert!(!opened.stale);
         assert_eq!(opened.hits[0].matched, "migration sans interruption");
         assert!(opened.hits[0].before.starts_with("Migration sans interruption"));
+        assert_eq!(opened.latest_revision.as_deref(), Some("501"));
+        reply(db, ID, "other-499", "One more line")?;
+        let polled = search(db, read.clone(), Some("reader"))?;
+        assert_eq!(polled.latest_revision.as_deref(), Some("502"));
+        assert_eq!(polled.hits, opened.hits);
+
         assert!(db.read_marks("reader")?.is_empty());
         assert_eq!(db.read_start("reader")?, None);
 
@@ -111,16 +119,19 @@ async fn excludes_private_answers_placeholders_and_tool_activity_even_on_direct_
 async fn proposals_are_top_level_completed_and_current_within_their_turn() {
     fixture(|db| {
         let plan = |text: &str, parent: Option<&str>| {
-            db.event(ID, &EventKind::ItemCompleted, "", Some(&json!({
-            "item": { "id": "p", "type": "proposed_plan", "text": text, "parent_id": parent }
-        })))
+            let payload = json!({
+                "item": { "id": "p", "type": "proposed_plan", "text": text, "parent_id": parent }
+            });
+            db.event(ID, &EventKind::ItemCompleted, "", Some(&payload))
         };
         plan("Plan A", None)?;
         let mut request = input("plan");
         request.source = Some(SearchSource::Plan);
         let anchor = search(db, request.clone(), None)?.hits.remove(0).anchor;
         request.open = Some(anchor);
-        assert!(!search(db, request.clone(), None)?.stale);
+        let opened = search(db, request.clone(), None)?;
+        assert!(!opened.stale);
+        assert_eq!(opened.latest_revision.as_deref(), Some("0"));
         plan("Plan B", None)?;
         assert!(search(db, request.clone(), None)?.stale);
         db.event(ID, &EventKind::TurnStarted, "", None)?;
@@ -151,6 +162,16 @@ async fn filters_and_open_revalidate_membership_and_active_lifecycle() {
             [ID],
         )?;
         assert_eq!(search(db, input("work"), None)?.hits.len(), 3);
+        for filters in [
+            json!({ "query": "work", "projectId": OTHER }),
+            json!({ "query": "work", "agentId": ID }),
+        ] {
+            assert!(
+                search(db, serde_json::from_value(filters)?, None)?
+                    .hits
+                    .is_empty()
+            );
+        }
 
         let mut request: SearchChatsInput = serde_json::from_value(json!({
             "query": "work", "groupId": "g", "agentId": OTHER, "projectId": ID, "source": "user",
@@ -172,7 +193,9 @@ async fn filters_and_open_revalidate_membership_and_active_lifecycle() {
         db.0.execute("DELETE FROM conversation_group_members", [])?;
         assert!(search(db, request.clone(), Some("reader"))?.stale);
         request.group_id = None;
-        assert!(!search(db, request.clone(), None)?.stale);
+        let opened = search(db, request.clone(), None)?;
+        assert!(!opened.stale);
+        assert_eq!(opened.latest_revision.as_deref(), Some("0"));
         db.0.execute(
             "UPDATE conversations SET lifecycle='deleted' WHERE id=?",
             [ID],
@@ -215,6 +238,11 @@ async fn pages_diversify_delegation_families_and_resume_inside_a_message() {
             assert!(!page.stale);
         }
         assert_eq!(seen.len(), 160);
+
+        // A cursor never confers access to a conversation that disappeared.
+        db.remove_conversation(ID)?;
+        let stale = search(db, request.clone(), None)?;
+        assert!(stale.stale && stale.hits.is_empty());
         request.cursor = Some("invalid".into());
         assert_eq!(search(db, request, None).unwrap_err().status, 400);
         Ok(())

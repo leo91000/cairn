@@ -28,6 +28,7 @@ export function activateNewConversation(
 export const workspaceActionsKey: InjectionKey<{
   search: () => void
   organizing: Readonly<Ref<boolean>>
+  joiningLatest: Ref<string>
   organize: (query: string, projectId?: string) => void
   sidebarCollapsed: Ref<boolean>
   connectionOpen: Readonly<Ref<boolean>>

@@ -36,6 +36,7 @@ abstract class ConversationSearchCases {
         )
     private var chats by mutableStateOf(listOf(first, second))
     private var account by mutableStateOf("owner")
+    @Volatile private var revision = "1"
     private val calls = CopyOnWriteArrayList<Pair<String, String>>()
     private val opened = mutableListOf<String>()
 
@@ -50,7 +51,7 @@ abstract class ConversationSearchCases {
                 body.contains("\"occurrence\":1") -> listOf(hit(1))
                 else -> listOf(hit(0))
             }
-        return """{"hits":[${hits.joinToString(",")}],"nextCursor":null,"stale":false}"""
+        return """{"hits":[${hits.joinToString(",")}],"nextCursor":null,"latestRevision":"$revision","stale":false}"""
     }
 
     private fun journey(check: () -> Unit) {
@@ -133,14 +134,17 @@ abstract class ConversationSearchCases {
 
     @Test
     fun openingAnOldOccurrenceKeepsNewActivityUnreadAndRemovesDeletedPassages() = journey {
+        compose.runOnIdle { chats = listOf(first.copy(status = "running"), second) }
         compose.onNodeWithTag("search-field").performTextInput("migration")
-        waitFor(hasTestTag("passage-1"))
+        waitFor(hasTestTag("passage-0"))
+        compose.onNodeWithTag("search-results").performScrollToNode(hasTestTag("passage-1"))
         compose.onNodeWithTag("passage-1").performScrollTo().performClick()
         waitFor(hasTestTag("passage-reader"))
         compose.onNodeWithTag("passage-reader").assertTextContains("Étape 1", substring = true)
         compose.onNodeWithText("Précédent").performClick()
         waitFor(hasTestTag("passage-reader") and hasText("Étape 0", substring = true))
-        compose.runOnIdle { chats = listOf(first.copy(updatedAt = 200), second) }
+        revision = "2"
+        compose.mainClock.advanceTimeBy(6100)
         waitFor(hasText("Nouvelle activité", substring = true))
         captureReader()
         compose.runOnIdle { chats = listOf(second) }
