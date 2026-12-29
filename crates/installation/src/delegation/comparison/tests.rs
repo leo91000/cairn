@@ -213,6 +213,14 @@ async fn partial_preparation_failure_retries_one_child_stop_fences_the_tree() {
     f.s.chat_tick(&HashSet::new()).await.unwrap();
     assert!(f.s.store.run(&a).await.is_err());
     assert!(f.s.store.run(&b).await.is_err());
+    // Directly resuming a child must expose its stop control again.
+    f.s.store
+        .transaction(move |db| chats::pause_in(db, &b, false))
+        .await
+        .unwrap();
+    let resumed = read(&f.s, parent).await;
+    assert_eq!(resumed["stopped"], false);
+    assert_eq!(resumed["candidates"][1]["state"], "queued");
 }
 
 fn report() -> Value {
@@ -597,4 +605,70 @@ async fn preview_rejects_equivalent_standard_speeds_and_speed_on_other_engines()
             400
         );
     }
+}
+
+#[tokio::test]
+async fn trial_controls_do_not_survive_selection_as_automatic_input() {
+    let f = Fixture::new("local").await;
+    let started = launch(&f).await;
+    let [a, b] = candidates(&started);
+    let at = now() + 172_800_000;
+    f.s.store
+        .transaction(move |db| {
+            for child in [a, b] {
+                let request = serde_json::from_value(json!({
+                    "chatId": child,
+                    "id": id(),
+                    "action": "schedule",
+                    "at": at,
+                    "text": "Send a follow-up",
+                }))?;
+                assert_eq!(
+                    chats::followups::update(db, request, &Origin::Human("owner".into()))
+                        .unwrap_err()
+                        .status,
+                    409
+                );
+                assert!(!chats::followups::has_scheduled(db, &child)?);
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_switch_is_an_intervention_but_not_proof_of_delivery() {
+    let f = Fixture::new("local").await;
+    let started = launch(&f).await;
+    let [a, b] = candidates(&started);
+    let parent = &started["chatId"];
+    f.s.chat_tick(&HashSet::new()).await.unwrap();
+    finish(&f.s, &a, RunStatus::Failed, "").await;
+    finish(&f.s, &b, RunStatus::Cancelled, "").await;
+    let switched = a.clone();
+    f.s.store
+        .transaction(move |db| {
+            record_selection(db, &switched)?;
+            let mut run = db.run(&switched)?.unwrap();
+            run["snapshot"]["agent"]["model"] = "gpt-5.5".into();
+            db.change_run(
+                &switched,
+                RunChanges::snapshot(serde_json::from_value(run["snapshot"].clone())?),
+            )?;
+            db.change_run(
+                &b,
+                RunChanges {
+                    error: Some(Some("Run stopped.".into())),
+                    ..Default::default()
+                },
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let result = read(&f.s, parent).await;
+    assert_eq!(result["candidates"][0]["intervened"], true);
+    assert_eq!(result["candidates"][0]["observedModel"], "gpt-5.4");
+    assert_eq!(result["candidates"][1]["state"], "stopped");
 }

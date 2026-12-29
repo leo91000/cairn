@@ -352,6 +352,7 @@ impl Service {
                     current_expires_at: None,
                 };
                 db.save_engine_switch(&pending)?;
+                crate::delegation::comparison::record_selection(db, id)?;
                 // The requester chose the instructions this conversation will follow.
                 // Retain that entry with acceptance, before recovery can retry or crash.
                 crate::conversation_writers::record_entry(db, id, &writer)?;

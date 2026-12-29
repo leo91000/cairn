@@ -275,7 +275,8 @@ and quota can change after the preview.
    inspect activity or answer questions. Missing, invalid and blocked reports
    are distinct from execution failures. A deleted child no longer exposes
    its report. The execution snapshot identifies the engine and model used
-   by Cairn, which can differ from the request after a switch. It cannot
+   by Cairn at the last input acknowledgement, which can differ from the
+   request after a switch. It cannot
    attest to internal routing at a provider. The optional token count is the
    latest cumulative Codex thread total. It excludes other sessions and
    providers. Missing counts and monetary cost are unknown.
@@ -287,6 +288,8 @@ and quota can change after the preview.
    the parent. Send subsequent messages to the chosen child to continue
    with its history, checkout and normal agent permissions. The other
    candidate remains independent. Stop it individually if it is still busy.
+   Schedule follow-ups or start an automatic goal only after choosing the
+   conversation. Neither is available on an unselected trial.
    Normal environment expiration rules apply.
 
 The parent spends no model turn. Both children use the same immutable
@@ -295,7 +298,8 @@ uncommitted edits are excluded. The initial detached checkouts have no
 remote, including after selection. Each counts toward the delegated
 snapshot limits (128 MiB compressed per snapshot, 128 snapshots and 2 GiB
 per installation). A trial has no Cairn installation, browser, plugin,
-additional project or delegation tools. Cairn neither publishes the changes
+additional project or delegation tools. Trial preparation skips live skill
+discovery. Committed files are available in the private checkout. Cairn neither publishes the changes
 nor runs test commands on the installation server.
 
 Use trusted repositories and local commands only. Each candidate executes

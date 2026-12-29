@@ -1186,6 +1186,11 @@ pub(crate) fn send_with_delivery(
         crate::chat_plan_settings::require_enabled(db)?;
     }
     if goal {
+        if crate::delegation::comparison::trial(db, chat_id)? {
+            return Err(Error::conflict(
+                "Choose this candidate before starting an automatic goal.",
+            ));
+        }
         // The running turn answers another request: the goal starts with its own.
         values.mode = MessageMode::Queue;
     } else if delivery != Delivery::AsRequested {
@@ -1404,10 +1409,7 @@ pub(crate) fn edit_as(
 ) -> Result<Value> {
     let mut chat = conversation(db, chat_id)?;
     if values.is_some() {
-        if db
-            .kv(&crate::delegation::comparison::trial_key(chat_id))?
-            .as_ref()
-            .and_then(Value::as_str)
+        if crate::delegation::comparison::initial_message(db, chat_id)?.as_deref()
             == Some(message_id)
         {
             return Err(Error::conflict(
@@ -1675,9 +1677,7 @@ pub(crate) fn pause_in(db: &Db<'_>, id: &str, paused: bool) -> Result<Value> {
     }
     if !paused {
         db.delete(&held_answers_key(id))?;
-        if crate::delegation::comparison::trial(db, id)? {
-            db.delete(&crate::delegation::comparison::stopped_key(id))?;
-        }
+        crate::delegation::comparison::mark_stop(db, id, false)?;
     }
     chat.paused = paused;
     chat.updated_at = now();

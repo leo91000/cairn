@@ -706,11 +706,28 @@ impl Service {
         } else {
             None
         };
-        let Some(selection) = self
-            .agent_skills_in_scope(&agent, chat["projectId"].as_str(), true, tick, previous)
+        // A comparison is based solely on a captured commit. Live skill discovery
+        // can create directories in the registered source, read private edits or
+        // fetch another branch tip between the two independent admissions.
+        let comparing = self
+            .store
+            .kv(&crate::delegation::comparison::trial_key(text(&chat, "id")))
             .await?
-        else {
-            return Ok(None);
+            .is_some();
+        let selection = if comparing {
+            SkillSelection {
+                items: Vec::new(),
+                empty_repositories: Vec::new(),
+                proofs: Vec::new(),
+            }
+        } else {
+            let Some(selection) = self
+                .agent_skills_in_scope(&agent, chat["projectId"].as_str(), true, tick, previous)
+                .await?
+            else {
+                return Ok(None);
+            };
+            selection
         };
         let mut available = selection
             .items

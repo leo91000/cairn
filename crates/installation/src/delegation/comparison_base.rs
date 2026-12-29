@@ -405,7 +405,13 @@ pub(super) mod tests {
             let source = fixture.root.path().join("source");
             let remote = fixture.root.path().join("remote");
             let revision = fixture.preview().await;
+            let root = source.join(".agents");
+            assert!(!root.exists());
             let [left, right] = fixture.start(&revision).await;
+            assert!(
+                !root.exists(),
+                "trial preparation must leave the registered source alone"
+            );
 
             let first = fixture.checkout(&left, &revision).await;
             assert_eq!(fs::read_to_string(first.join("file")).unwrap(), original);

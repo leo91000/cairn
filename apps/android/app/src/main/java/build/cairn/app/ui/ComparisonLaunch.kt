@@ -50,8 +50,7 @@ internal data class ComparisonChoice(
         val defaults = defaults(agent, catalog)
         val entry = selectedModel(catalog, model, defaults.model, provider)
         val name = model.ifBlank { defaults.model.ifBlank { entry?.model.orEmpty() } }
-        if (name.isBlank() || name.codePointCount(0, name.length) > 120 || !catalog.connected)
-            return null
+        if (name.isBlank() || name.codePointCount(0, name.length) > 120) return null
         return ComparisonCandidate(
             provider = provider,
             model = name,
@@ -81,7 +80,8 @@ private fun CandidatePicker(
     val defaults = choice.defaults(agent, state.modelCatalog(provider))
     val availability =
         when {
-            catalog == null || catalog.stale -> "disponibilité inconnue"
+            catalog == null || catalog.stale || catalog.error.isNotBlank() ->
+                "disponibilité inconnue"
             !catalog.connected -> "compte déconnecté"
             else -> "compte connecté"
         }
@@ -101,7 +101,6 @@ private fun CandidatePicker(
         changeProvider = { change(ComparisonChoice(it)) },
         changeSpeed = { change(choice.copy(speed = it)) },
         catalogs = state.modelCatalogs,
-        requireConnection = true,
         refresh = { vm.refreshModels(provider) },
         refreshCatalog = { vm.refreshModels(it, availabilityOnly = true) },
         searchCatalog = { vm.refreshModels(it) },
@@ -288,7 +287,7 @@ private fun ComparisonSetup(
     val tests = commands.lines().map(String::trim).filter(String::isNotEmpty)
     val issue =
         when {
-            candidates.size != 2 -> "Sélectionnez deux modèles avec un compte connecté."
+            candidates.size != 2 -> "Sélectionnez un modèle pour chaque candidat."
             candidates.first() == candidates.last() ->
                 "Les deux configurations doivent être différentes."
             tests.size !in 1..8 || tests.any { it.codePointCount(0, it.length) > 500 } ->

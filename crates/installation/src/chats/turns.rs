@@ -7,6 +7,10 @@ pub(super) fn acknowledge(db: &Db<'_>, chat_id: &str, message_id: &str) -> Resul
     let Some(mut message) = find_message(db, chat_id, message_id)? else {
         return Ok(());
     };
+    if chat.lifecycle == ConversationLifecycle::Active && message.status != MessageStatus::Cancelled
+    {
+        crate::delegation::comparison::delivered(db, chat_id)?;
+    }
     let settled =
         message.status == MessageStatus::Delivered || message.status == MessageStatus::Cancelled;
     if settled || chat.lifecycle != cairn_contracts::ConversationLifecycle::Active {
@@ -411,7 +415,7 @@ pub(super) fn unsent(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<Unsent> 
     let mut unsent = Unsent::default();
     // Generated trial prompts stay with their delegated checkout on admission
     // failure. Returning one as a draft would make retry lose the common plan.
-    let trial_message = db.kv(&crate::delegation::comparison::trial_key(chat_id))?;
+    let trial_message = crate::delegation::comparison::initial_message(db, chat_id)?;
     let checkpoint = RunCheckpoint::load_in(db, text(run, "chatId"))?;
     let replay_refused = checkpoint
         .as_ref()
@@ -464,7 +468,7 @@ pub(super) fn unsent(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<Unsent> 
         }
         let author = if message.question_id.is_some()
             || (uncertain && !replay_refused)
-            || trial_message.as_ref().and_then(Value::as_str) == Some(message.id.as_str())
+            || trial_message.as_deref() == Some(message.id.as_str())
         {
             None
         } else {

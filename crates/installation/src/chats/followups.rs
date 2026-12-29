@@ -95,9 +95,11 @@ pub(crate) fn update(
     let chat_id = input.chat_id.to_string();
     let mut chat = conversation(db, &chat_id)?;
     require_live(&chat)?;
-    if crate::delegation::comparison::is_parent(db, &chat_id)? {
+    if crate::delegation::comparison::is_parent(db, &chat_id)?
+        || crate::delegation::comparison::trial(db, &chat_id)?
+    {
         return Err(Error::conflict(
-            "Schedule follow-ups in a comparison candidate.",
+            "Choose a candidate before scheduling follow-ups in its conversation.",
         ));
     }
 

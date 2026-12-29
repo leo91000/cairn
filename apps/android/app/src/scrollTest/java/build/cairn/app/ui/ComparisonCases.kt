@@ -81,7 +81,9 @@ abstract class ComparisonCases {
     @Test
     fun lostLaunchResponseReusesThePinnedRequestAndChoiceOpensTheWorkingCopy() {
         val agent =
-            mainAgentFixture("Agent").let { it.copy(access = it.access.copy(delegation = true)) }
+            mainAgentFixture("Agent").let {
+                it.copy(model = "alpha", access = it.access.copy(delegation = true))
+            }
         val project =
             Project(
                 id = PROJECT,
@@ -121,8 +123,8 @@ abstract class ComparisonCases {
                                 "/projects" ->
                                     wireJson.encodeToString(ListProjectsOutput(listOf(project)))
                                 "/chats/$PARENT" -> wireJson.encodeToString(parent)
-                                "/codex/models" ->
-                                    """{"connected":true,"models":[{"model":"alpha","isDefault":true}]}"""
+                                // A disconnected catalog cannot invalidate a configured model.
+                                "/codex/models" -> """{"connected":false}"""
                                 "/claude/models" ->
                                     """{"connected":true,"models":[{"model":"beta","isDefault":true}]}"""
                                 "/opencode/models",
@@ -222,6 +224,7 @@ abstract class ComparisonCases {
                 await(hasTestTag("compare-models"))
                 compose.onNodeWithTag("compare-models").performClick()
                 await(hasTestTag("comparison-tests"))
+                compose.onNodeWithText("Candidat A · compte déconnecté").assertExists()
                 compose
                     .onNodeWithTag("comparison-tests")
                     .performScrollTo()

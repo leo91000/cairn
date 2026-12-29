@@ -323,13 +323,7 @@ pub(crate) fn stop_chat_in(
     crate::chats::hold_queued_answers(db, id)?;
     crate::chats::goals::pause(db, id)?;
     let chat = crate::chats::pause_in(db, id, true)?;
-    if crate::delegation::comparison::trial(db, id)? {
-        db.set(
-            &crate::delegation::comparison::stopped_key(id),
-            &Value::Bool(true),
-            None,
-        )?;
-    }
+    crate::delegation::comparison::mark_stop(db, id, true)?;
     let chat_id = text(&chat, "id");
     stop_turn_in(db, chat_id, executing.contains(chat_id))?;
     required(db.conversation_boundary(id)?, "Chat not found")
@@ -778,6 +772,7 @@ pub(crate) fn requeue(
             ));
         }
         crate::resume_selection::validate_preserved_model(&run, selection)?;
+        crate::delegation::comparison::record_selection(db, id)?;
         let mut snapshot: ConversationSnapshot = serde_json::from_value(run["snapshot"].clone())?;
         if !selection.preserve_model {
             snapshot.agent.settings.model.clone_from(&selection.model);

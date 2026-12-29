@@ -42,8 +42,40 @@ pub(crate) fn trial_key(id: &str) -> String {
     format!("comparison-trial:{id}")
 }
 
-pub(crate) fn stopped_key(id: &str) -> String {
-    format!("comparison-stopped:{id}")
+pub(crate) fn initial_message(db: &Db<'_>, chat: &str) -> Result<Option<String>> {
+    Ok(db
+        .kv(&trial_key(chat))?
+        .and_then(|trial| trial["messageId"].as_str().map(str::to_owned)))
+}
+
+pub(crate) fn mark_stop(db: &Db<'_>, chat: &str, stopped: bool) -> Result<()> {
+    if let Some(mut trial) = db.kv(&trial_key(chat))? {
+        trial["stopped"] = stopped.into();
+        db.set(&trial_key(chat), &trial, None)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn record_selection(db: &Db<'_>, chat: &str) -> Result<()> {
+    if let Some(mut trial) = db.kv(&trial_key(chat))? {
+        trial["intervened"] = true.into();
+        db.set(&trial_key(chat), &trial, None)?;
+    }
+    Ok(())
+}
+
+// An engine switch can reuse a delivered message ID. Remember only engines
+// that actually acknowledged input, independently of the next prepared run.
+pub(crate) fn delivered(db: &Db<'_>, chat: &str) -> Result<()> {
+    if let Some(mut trial) = db.kv(&trial_key(chat))?
+        && let Some(run) = db.run(chat)?
+    {
+        let agent = &run["snapshot"]["agent"];
+        trial["provider"] = agent["provider"].clone();
+        trial["model"] = agent["model"].clone();
+        db.set(&trial_key(chat), &trial, None)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn is_parent(db: &Db<'_>, id: &str) -> Result<bool> {
@@ -195,7 +227,11 @@ fn create(
             (input.max_concurrent_tasks.into(), true),
         )?;
         let initial = message(candidate, &task)?;
-        db.set(&trial_key(child_id), &initial["id"], None)?;
+        db.set(
+            &trial_key(child_id),
+            &json!({"messageId": initial["id"]}),
+            None,
+        )?;
         chats::send(db, child_id, initial, None, origin)?;
         let mut child = required(db.conversation(child_id)?, "Candidate not found")?;
         child.title = format!(
@@ -347,7 +383,8 @@ fn result(
         )?)?);
     }
     out.queue_paused = chat.paused.then_some(true);
-    let stopped = chat.paused && db.kv(&stopped_key(id))?.is_some();
+    let trial = db.kv(&trial_key(id))?.unwrap_or(Value::Null);
+    let stopped = chat.paused && trial["stopped"] == true;
     let pending = db.has_pending_messages(id)?;
     let run = db.run(id)?;
     let status = chats::conversation_status(db, &chat, run.as_ref())?;
@@ -360,28 +397,18 @@ fn result(
         || working(db, &chat)?;
     let questions = db.pending_question_summary(id)?.0;
     let messages = db.conversation_messages(id)?;
-    let initial = db.kv(&trial_key(id))?;
-    out.intervened = messages.len() != 1
-        || messages
-            .first()
-            .is_none_or(|m| initial.as_ref().and_then(Value::as_str) != Some(m.id.as_str()));
+    out.intervened = trial["intervened"] == true
+        || messages.len() != 1
+        || messages.first().is_none_or(|m| trial["messageId"] != m.id);
     let run = run.unwrap_or(Value::Null);
-    // A prepared snapshot alone does not establish that the engine received
-    // this turn. Provider-internal routing remains opaque.
-    if messages.iter().any(|message| {
-        message.status == chats::MessageStatus::Delivered
-            && run["chatExecution"]["messageId"] == message.id
-    }) {
-        let agent = &run["snapshot"]["agent"];
-        out.observed_provider = agent["provider"].as_str().map(str::to_owned);
-        out.observed_model = agent["model"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        out.tokens = run["usage"]["threadTokens"]
-            .as_i64()
-            .filter(|tokens| *tokens > 0 && out.observed_provider.as_deref() == Some("codex"));
-    }
+    out.observed_provider = trial["provider"].as_str().map(str::to_owned);
+    out.observed_model = trial["model"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    out.tokens = run["usage"]["threadTokens"]
+        .as_i64()
+        .filter(|tokens| *tokens > 0 && out.observed_provider.as_deref() == Some("codex"));
     out.duration_ms = run["finishedAt"]
         .as_i64()
         .zip(
@@ -393,10 +420,11 @@ fn result(
     out.error = error.map(|s| s.chars().take(2000).collect());
     let reply = text(&run, "summary").trim();
     let state = match status.as_str() {
+        _ if stopped && !running && (questions > 0 || pending) => "stopped",
+        "cancelled" if !running => "stopped",
         _ if questions > 0 => "question",
         "running" | "waiting" if running => status.as_str(),
         _ if running => "queued",
-        _ if stopped && pending => "stopped",
         "failed" | "interrupted" => "failed",
         _ if out.error.is_some() => "failed",
         _ if chat.paused && pending => "paused",
@@ -443,6 +471,12 @@ fn view(db: &Db<'_>, id: &str) -> Result<ModelComparison> {
     let candidates = (0..2)
         .map(|i| result(db, &parent, &record, i))
         .collect::<Result<Vec<_>>>()?;
+    let active = candidates.iter().any(|trial| {
+        matches!(
+            trial.state.as_str(),
+            "queued" | "running" | "waiting" | "question"
+        )
+    });
     Ok(ModelComparison {
         chat_id: parent.id,
         task: record.input.task,
@@ -451,7 +485,7 @@ fn view(db: &Db<'_>, id: &str) -> Result<ModelComparison> {
         revision: record.input.revision,
         max_concurrent_tasks: record.input.max_concurrent_tasks,
         selected_id: record.chosen,
-        stopped: parent.paused,
+        stopped: parent.paused && !active,
         candidates,
     })
 }
@@ -678,7 +712,6 @@ async fn update(
                     record.chosen = Some(id.clone());
                     db.set(&key(&root), &serde_json::to_value(record)?, None)?;
                     db.delete(&trial_key(&id))?;
-                    db.delete(&stopped_key(&id))?;
                     db.audit(
                         "comparison.chosen",
                         &json!({ "chatId": root, "candidateId": id }),

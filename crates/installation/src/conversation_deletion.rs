@@ -481,7 +481,6 @@ fn forget(db: &Db<'_>, cid: &str, run: &str) -> Result<()> {
         crate::delegation::comparison::key(cid),
         crate::delegation::comparison::trial_key(cid),
         crate::delegation::comparison::result_key(cid),
-        crate::delegation::comparison::stopped_key(cid),
         crate::chats::held_answers_key(cid),
     ]
     .into_iter()

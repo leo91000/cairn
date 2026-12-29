@@ -173,7 +173,6 @@ pub(crate) fn delete(db: &Db<'_>, id: &str, confirmed: bool) -> Result<(Value, V
                     db.questions(&child.id)?,
                 )?;
                 db.delete(&crate::delegation::comparison::trial_key(&child.id))?;
-                db.delete(&crate::delegation::comparison::stopped_key(&child.id))?;
             }
             db.delete(&crate::delegation::comparison::result_key(&child.id))?;
             child.requested_by = None;
