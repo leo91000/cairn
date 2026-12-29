@@ -482,13 +482,23 @@ pub(crate) async fn observe_with(
         .condition_of_type(kind)
         .ok_or_else(|| Error::conflict("The plugin no longer provides this wait condition."))?;
     let input = serde_json::to_value(input)?;
-    let snapshot = if let Some(probe) = link {
+    let mut snapshot = if let Some(probe) = link {
         super::grant_authorization::Snapshot::for_github_link(s, run, &package, probe).await?
     } else if let Some(owner) = owner {
         super::grant_authorization::Snapshot::for_wait(s, run, &package, owner).await?
     } else {
         super::grant_authorization::Snapshot::for_run(s, run, &package).await?
     };
+    // The first observation has no durable owner yet. Bind the exact
+    // repository before the plugin can make any of its HTTP requests.
+    if plugin == "github"
+        && let Some(target) = &project
+    {
+        snapshot.github_origin = Some((
+            text(target, "id").to_owned(),
+            crate::auth::hex_digest(text(target, "origin")),
+        ));
+    }
     let scope = super::grant_authorization::contribution_scope(
         s,
         snapshot,

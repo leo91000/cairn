@@ -1261,8 +1261,7 @@ async fn a_snapshot_in_an_all_group_keeps_its_observed_head_until_dispatch() {
     assert!(members[1]["result"].is_object());
 }
 
-#[tokio::test]
-async fn takeover_does_not_restore_old_approval_when_a_paused_group_resumes() {
+async fn paused_group_after_approval_withdrawal() -> (Fixture, Value) {
     let f = Fixture::new().await;
     let first = f.target().await;
     let mut node = pr_checks::follow_pr();
@@ -1291,6 +1290,38 @@ async fn takeover_does_not_restore_old_approval_when_a_paused_group_resumes() {
     f.github.state(&json!({"pr":node}));
     change(&f, "alice", item(&f, "refresh")).await;
     poll_once(&f.s).await.unwrap();
+    (f, first)
+}
+
+#[tokio::test]
+async fn retired_group_does_not_restore_a_withdrawn_approval_in_chat_details() {
+    let (f, first) = paused_group_after_approval_withdrawal().await;
+    f.s.store
+        .change_run(
+            &f.run,
+            cairn_installation::runs::RunChanges {
+                session_id: Some(None),
+                workspace: Some(None),
+                boundary: Some(json!({ "environmentExpired": true })),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let detail = f.tick().await;
+    assert_eq!(detail["waitResume"]["state"], "environment_lost");
+    let wakeup = &detail["wakeup"];
+    let result = &wakeup["observation"]["members"];
+    assert_eq!(result[1]["result"]["chatId"], first["chatId"]);
+    assert_eq!(wakeup["members"][0]["observation"], result[0]["result"]);
+    let displayed = wakeup.to_string();
+    assert!(displayed.contains("invalidated"), "{displayed}");
+    assert!(!displayed.contains("approved"), "{displayed}");
+}
+
+#[tokio::test]
+async fn takeover_does_not_restore_old_approval_when_a_paused_group_resumes() {
+    let (f, first) = paused_group_after_approval_withdrawal().await;
     f.s.chat_pause(&f.chat, false).await.unwrap();
     f.tick().await;
     let resumed = f.resumed_observation().await;
@@ -2198,4 +2229,45 @@ async fn retrying_an_unavailable_link_keeps_one_pending_read_without_stale_evide
     let restored = list(&f.s, "alice", &query).await;
     assert_eq!(restored["links"][0]["headSha"], SHA);
     assert!(restored["links"][0]["observedAt"].is_number());
+}
+
+#[tokio::test]
+async fn replacing_the_origin_during_initial_follow_prevents_subsequent_reads() {
+    let f = Fixture::new().await;
+    let started = f.root.path().join("metadata-started");
+    let released = f.root.path().join("metadata-released");
+    f.github.state(&json!({
+        "pr": pr_checks::follow_pr(),
+        "gate": { "started": started, "released": released, "path": "graphql" },
+    }));
+    let service = f.s.clone();
+    let token = f.token.clone();
+    let request = json!({
+        "conditions": [{
+            "type": "github_follow",
+            "kind": "pull",
+            "number": 7,
+            "projectId": f.project,
+        }],
+        "reason": "Read the authorized repository",
+        "timeoutSeconds": 420,
+    });
+    let pending = tokio::spawn(async move { wait_for::schedule(&service, &token, &request).await });
+    common::eventually(
+        Duration::from_secs(10),
+        Duration::from_millis(10),
+        || async { started.exists().then_some(()) },
+    )
+    .await;
+    let initial_calls = f.calls().len();
+    let mut project = f.s.get_project(&f.project).await.unwrap();
+    project.origin = "https://github.com/another/repository.git".into();
+    f.s.store
+        .transaction(move |db| db.save_project(&project, Some(&project.revision)))
+        .await
+        .unwrap();
+    std::fs::write(&released, b"").unwrap();
+    assert!(pending.await.unwrap().is_err());
+    assert_eq!(f.calls().len(), initial_calls);
+    assert!(f.s.chat_detail(&f.chat).await.unwrap()["wakeup"].is_null());
 }

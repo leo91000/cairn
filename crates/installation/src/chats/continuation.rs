@@ -231,7 +231,10 @@ fn authorized_retired_outcomes(db: &Db<'_>, chat_id: &str, run: &Value, wakeup: 
                 None
             }
         });
-    if let Some(observation) = observation {
+    if let Some(mut observation) = observation {
+        // Keep the accepted dependency results, but respect GitHub evidence
+        // withdrawn while the explicit resume was paused.
+        super::github::revise_frozen(wakeup, &mut observation);
         if let Some(members) = &mut wakeup.members {
             for (index, member) in members.iter_mut().enumerate() {
                 member.observation = observation

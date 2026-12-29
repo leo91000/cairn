@@ -34,6 +34,7 @@ pub(crate) struct Snapshot {
     requester: Vec<(String, String)>,
     bearer: Option<(String, bool)>,
     run_id: Option<(String, Value)>,
+    pub(super) github_origin: Option<(String, String)>,
     github_link: Option<crate::chats::github::Probe>,
     wait_owner: Option<Arc<crate::waits::Owner>>,
     environment_observation: Option<crate::worker::held::Observation>,
@@ -106,6 +107,7 @@ impl Snapshot {
                     bearer,
                     run_id: None,
                     wait_owner: None,
+                    github_origin: None,
                     github_link: None,
                     environment_observation: None,
                     package,
@@ -247,6 +249,14 @@ impl Snapshot {
                 || (!run["cancelRequestedAt"].is_null() && !stopped_link)
             {
                 return Err(denied());
+            }
+            if let Some((id, origin)) = &self.github_origin {
+                let current = required(db.project(id)?, "Project no longer exists.")?;
+                if crate::auth::hex_digest(&current.origin) != *origin {
+                    return Err(Error::conflict(
+                        "Project origin changed. Register a new wait.",
+                    ));
+                }
             }
             if let Some(probe) = &self.github_link {
                 probe.authorize(db, &run)?;
