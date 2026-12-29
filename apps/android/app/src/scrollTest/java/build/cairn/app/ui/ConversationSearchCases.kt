@@ -12,6 +12,8 @@ import androidx.test.core.app.ApplicationProvider
 import build.cairn.app.data.*
 import build.cairn.contracts.SnoozeTrigger
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.flow.first
 import okhttp3.mockwebserver.*
@@ -44,6 +46,8 @@ abstract class ConversationSearchCases {
     private var account by mutableStateOf("owner")
     @Volatile private var revision = "1"
     @Volatile private var groupIds = listOf(first.id)
+    @Volatile private var groupTwoIds = emptyList<String>()
+    @Volatile private var membershipGate: CountDownLatch? = null
     @Volatile private var replyChanged = false
     @Volatile private var groupDeleted = false
     @Volatile private var groupCount = 1
@@ -74,7 +78,11 @@ abstract class ConversationSearchCases {
         if (groupDeleted) return """{"groups":[]}"""
         val main =
             """{"id":"launch","name":"Launch","chatIds":${wireJson.encodeToString(groupIds)}}"""
-        val others = (2..groupCount).map { """{"id":"g$it","name":"Group $it","chatIds":[]}""" }
+        val others =
+            (2..groupCount).map {
+                val ids = if (it == 2) groupTwoIds else emptyList()
+                """{"id":"g$it","name":"Group $it","chatIds":${wireJson.encodeToString(ids)}}"""
+            }
         return """{"groups":[${(listOf(main) + others).joinToString(",")}]}"""
     }
 
@@ -93,6 +101,8 @@ abstract class ConversationSearchCases {
                                 .setBody("""{"error":"Changed"}""")
                         if (path.endsWith("/chats/organize") && failNextListing.getAndSet(false))
                             return MockResponse().setResponseCode(503)
+                        if (path.endsWith("/chats/organize") && payload.contains("\"chatIds\""))
+                            membershipGate?.let { check(it.await(30, TimeUnit.SECONDS)) }
                         if (
                             path.endsWith("/chats/organize") &&
                                 payload.contains("\"kind\":\"delete\"")
@@ -415,7 +425,58 @@ abstract class ConversationSearchCases {
         compose.waitUntil(10_000) {
             calls.any { it.first.endsWith("/chats/organize") && it.second.contains(second.id) }
         }
+        waitFor(hasText("Tout sélectionner"))
+        compose.onNodeWithText("Tous les groupes").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithContentDescription("Sélectionner Second").assertIsOff()
     }
+
+    @Test
+    fun lateMembershipEditsKeepANewerSearchReaderAndQueueSelection() =
+        journey(initialGroups = 2) {
+            val add = CountDownLatch(1)
+            membershipGate = add
+            try {
+                compose.onNodeWithText("Sélectionner la première").performScrollTo().performClick()
+                waitFor(hasText("Ajouter au groupe"))
+                compose.onNodeWithText("Ajouter au groupe").performScrollTo().performClick()
+                compose.onNodeWithText("Group 2").performClick()
+                compose.waitUntil(10_000) { calls.any { it.second.contains("\"kind\":\"add\"") } }
+                openFirstGroupMatch()
+                waitFor(hasTestTag("passage-reader"))
+
+                // The response also includes a concurrent addition to Launch. Its fresh scan
+                // tells us the client has applied the response while the reader is open.
+                calls.clear()
+                groupTwoIds = listOf(first.id)
+                groupIds = listOf(first.id, second.id)
+            } finally {
+                add.countDown()
+            }
+            compose.waitUntil(30_000) {
+                calls.any { it.first.endsWith("/chats/search") && !it.second.contains("open") }
+            }
+            compose.onNodeWithTag("passage-reader").assertTextContains("Étape 0", substring = true)
+            compose.onNodeWithText("Retour aux résultats").performClick()
+            compose.onNodeWithTag("search-field").performTextClearance()
+            compose.onNodeWithText("Launch").performScrollTo().assertIsDisplayed()
+
+            val remove = CountDownLatch(1)
+            membershipGate = remove
+            try {
+                compose.onNodeWithText("Sélectionner la première").performScrollTo().performClick()
+                compose.onNodeWithText("Retirer du groupe").performScrollTo().performClick()
+                compose.waitUntil(10_000) {
+                    calls.any { it.second.contains("\"kind\":\"remove\"") }
+                }
+                compose.onNodeWithText("Suivante").performScrollTo().performClick()
+                groupIds = listOf(second.id)
+            } finally {
+                remove.countDown()
+            }
+            waitFor(hasText("Retirer du groupe") and isEnabled())
+            compose.onNodeWithContentDescription("Sélectionner ${first.title}").assertDoesNotExist()
+            compose.onNodeWithContentDescription("Sélectionner Second").assertIsOn()
+        }
 
     @Test
     fun restoringARescheduledReminderKeepsItsSelectionOnConflict() = journey {

@@ -113,7 +113,6 @@ internal fun ConversationQueue(
     chats: List<Chat>,
     groups: ConversationGroups,
     filters: ConversationFilters,
-    chooseGroup: (String?) -> Unit,
     openChat: (String) -> Unit,
 ) {
     var section by remember { mutableStateOf(QueueSection.ALL) }
@@ -165,6 +164,14 @@ internal fun ConversationQueue(
                 val index = current.keys.indexOfFirst { it == next?.key }
                 if (index >= 0) list.scrollToItem(index)
             }
+        }
+    }
+
+    fun changeMembership(change: OrganizationAction) {
+        val submitted = selected
+        groups.submit(change) {
+            // The screen can outlive this queue, and the same rows can be selected again.
+            if (selected === submitted) selected = emptyMap()
         }
     }
 
@@ -349,18 +356,13 @@ internal fun ConversationQueue(
                         groups.list.map { it.id to it.name },
                     ) { id ->
                         if (id != null)
-                            groups.submit(OrganizationAction.E(groupId = id, chatIds = ids)) {
-                                selected = emptyMap()
-                                chooseGroup(id)
-                            }
+                            changeMembership(OrganizationAction.E(groupId = id, chatIds = ids))
                     }
                 filters.group?.let { id ->
                     TextButton(
                         enabled = !busy && !groups.pending,
                         onClick = {
-                            groups.submit(OrganizationAction.F(groupId = id, chatIds = ids)) {
-                                selected = emptyMap()
-                            }
+                            changeMembership(OrganizationAction.F(groupId = id, chatIds = ids))
                         },
                     ) {
                         Text("Retirer du groupe")

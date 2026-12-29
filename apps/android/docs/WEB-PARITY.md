@@ -956,9 +956,11 @@ Only an explicit read or joining the latest conversation acknowledges activity.
 With an empty query, use the same screen to organize conversations across
 projects. Both clients support creating, renaming and deleting personal groups,
 changing multiple memberships, filtering the queue by attention, unread or
-snoozed state, and ordering it by priority, date or title. Android uses native
-selection controls and the date and time pickers. After a successful action on a single conversation,
-the next row is selected. A snooze can end at new activity, when human
+snoozed state, and ordering it by priority, date or title. Membership edits keep
+the current filters. On Android, a pending edit also leaves a newer selection
+or an open passage intact. Android uses native selection controls and the date
+and time pickers. After marking a single conversation read, snoozing it or
+lifting its snooze, the next row is selected. A snooze can end at new activity, when human
 attention is needed, or when an existing quota wait ends. A deadline still
 applies in every case. Deleting a group keeps its conversations.
 

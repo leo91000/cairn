@@ -364,7 +364,6 @@ private fun SearchContent(
                 filtered,
                 groups,
                 filters,
-                { filters = filters.copy(group = it) },
                 openChat,
             )
             return@Column
