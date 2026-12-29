@@ -98,7 +98,7 @@ async fn batches_are_personal_atomic_and_idempotent() {
                         "1",
                         json!([
                             {"oldLine": 7, "text": "old $deploy `value`"},
-                            {"newLine": 10, "text": "new value"},
+                            {"newLine": 10, "text": "let token = caller.clone();"},
                         ]),
                     ),
                     change("b", "2", json!([{"newLine": 1, "text": "another"}])),
@@ -116,6 +116,7 @@ async fn batches_are_personal_atomic_and_idempotent() {
             assert!(write(db, "draft", &revision, draft("a", "new", 7)).is_err());
             write(db, "draft", &revision, draft("a", "new", 10))?;
             let all = write(db, "draft", &revision, draft("b", "new", 1))?;
+            assert_eq!(all["drafts"][1]["excerpt"], "let token = caller.clone();");
             let read_mark = write(db, "mark", &revision, json!({"path": "b", "read": true}))?;
             assert_eq!(read_mark["files"][1]["read"], true);
             for account in [Some("b"), None] {
@@ -144,6 +145,9 @@ async fn batches_are_personal_atomic_and_idempotent() {
             assert_eq!(body["annotations"].as_array().unwrap().len(), 3);
             assert_eq!(body["annotations"][0]["excerpt"], "old $deploy `value`");
             assert_eq!(body["annotations"][1]["line"], 10);
+            assert_eq!(body["annotations"][1]["side"], "new");
+            assert_eq!(body["annotations"][1]["excerpt"], "[redacted]");
+            assert!(!messages[0].text.contains("caller.clone"));
             assert_eq!(body["annotations"][2]["path"], "b");
             let mut cancelled = messages.into_iter().next().unwrap();
             cancelled.status = cairn_contracts::MessageStatus::Cancelled;

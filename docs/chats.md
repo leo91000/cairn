@@ -24,7 +24,9 @@ you across revisions. Cairn moves a comment only when its excerpt matches exactl
 one line on that side of both complete files and the new match is visible
 in the patch. Excerpts with redaction markers stay outdated when the file
 changes. Review outdated comments and replace or remove them before sending. **Send review** queues the batch
-as one ordinary message with quoted excerpts and exact coordinates. Like any
+as one ordinary message with quoted excerpts and exact coordinates. Source
+lines flagged by the sensitive text detector are replaced with `[redacted]`
+in the sent message. The private anchor remains available for relocation. Like any
 message it can appear on a shared conversation link. The review and unsent
 drafts are never included on the link.
 

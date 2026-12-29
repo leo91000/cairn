@@ -23,6 +23,16 @@ fn quote(value: &Value) -> Result<String> {
         .replace('`', r"\u0060"))
 }
 
+// A source line can look like a credential assignment. Keep the private
+// anchor intact and exclude the flagged text from the shared message.
+fn outbound_text(value: &str) -> &str {
+    if chats::sensitive_text::check(value).is_err() {
+        "[redacted]"
+    } else {
+        value
+    }
+}
+
 impl Selection {
     fn batch(&self, db: &Db<'_>, chat: &str, account: &str) -> Result<Batch> {
         let row =
@@ -144,6 +154,7 @@ impl Selection {
             return Err(Error::bad("Write a comment of up to 2,000 characters."));
         }
         chats::sensitive_text::check(comment)?;
+        chats::sensitive_text::check(path)?;
         let lines = self.lines(db, path)?;
         let target = lines
             .iter()
@@ -174,12 +185,12 @@ impl Selection {
                 "path": item["path"],
                 "side": item["side"],
                 "line": item["line"],
-                "excerpt": item["excerpt"],
+                "excerpt": outbound_text(text(&item, "excerpt")),
                 "comment": item["comment"],
             }));
         }
         let review = json!({
-            "project": self.revision.project_name,
+            "project": outbound_text(&self.revision.project_name),
             "projectId": self.revision.project_id,
             "turnId": self.revision.turn_id,
             "revision": self.revision.revision,
