@@ -242,11 +242,24 @@ private constructor(
             agentProposed = agentProposed && page != null,
         )
 
+    /** A rotation snapshot taken during creation can be older than the retained writer. */
+    private fun resumeCreation(held: ChatDraft?) {
+        if (
+            createdId == null &&
+                submissionId.isNotBlank() &&
+                held != null &&
+                held.submissionId == submissionId &&
+                held.target == ConversationTarget(agent, project)
+        )
+            createdId = held.created
+    }
+
     fun persist(vm: CairnViewModel, key: String, scope: String, page: String?) {
         val previous = vm.chatDrafts[key]
         val writer = previous?.page
         val replaced = page != null && writer != null && writer != page
         if (replaced || !vm.canSaveChatDraft(key, scope)) return
+        if (page != null) resumeCreation(previous)
         val next = draft(page)
         // The last draft written comes last, so its place picks it up again.
         if (previous?.text != next.text || previous.target != next.target) vm.chatDrafts.remove(key)
@@ -377,29 +390,17 @@ private constructor(
         require(!plan || context.planAvailable) {
             "Le mode Plan nécessite Codex, Claude Code ou Antigravity. Désactivez Plan pour une demande ordinaire."
         }
-        // The first network suspension (including chat creation) can outlive this page.
-        // Freeze all images in the submission before a rotation can snapshot the draft.
-        val submittedImages =
-            attachments.filter { it.editableImage }.map { it.attachment.id }.toSet()
-        if (submittedImages.isNotEmpty()) {
-            fun lock(items: List<DraftAttachment>) = items.map {
-                if (it.attachment.id in submittedImages) it.copy(uploadAttempted = true) else it
-            }
-
-            attachments = lock(attachments)
-            vm.draftProgress(context.draftKey, context.open()) {
-                it.copy(attachments = lock(it.attachments))
-            }
+        // A restored page must know the retry identity even if creation or the first
+        // attachment PUT is still waiting for its reply. Draft keys survive both operations.
+        if (context.chatId == null) resumeCreation(vm.chatDrafts[context.draftKey])
+        attachments = attachments.map {
+            if (it.editableImage) it.copy(uploadAttempted = true) else it
         }
-
         sendingProvider = context.provider
         val direct =
             editing == null &&
                 !context.held &&
                 (mode == "steer" || (!context.responding && !context.queued))
-        val chatId = context.chatId ?: createdId ?: create(vm, context, plan)
-        upload(vm, chatId)
-        val provider = sendingProvider
         // Keep inheritance live; only explicit choices override the next turn.
         val chosen =
             EditChatMessage(
@@ -407,7 +408,7 @@ private constructor(
                     if (planApproval != null) "Implémente le plan que tu as proposé."
                     else objective ?: text.trim(),
                 mode = mode,
-                provider = provider,
+                provider = context.provider,
                 model = model,
                 reasoning = reasoning,
                 plan = plan,
@@ -418,32 +419,44 @@ private constructor(
         // one joins.
         fun keyOf(message: EditChatMessage): String {
             val asked = wireJson.encodeToJsonElement(message.copy(mode = "queue", provider = ""))
-            return "$chatId/${editing.orEmpty()}/$asked/$planApproval/${objective != null}"
+            return "${context.draftKey}/${editing.orEmpty()}/$asked/$planApproval/${objective != null}"
         }
         val key = keyOf(chosen)
         // Another coding agent makes another message. A first try left it to the server when the
         // agent was not read, as this one may: without a choice, it is the same message.
         val repeats =
-            submissionProvider == provider ||
-                (codingAgent.isEmpty() && (submissionProvider.isEmpty() || provider.isEmpty()))
+            submissionProvider == context.provider ||
+                (codingAgent.isEmpty() &&
+                    (submissionProvider.isEmpty() || context.provider.isEmpty()))
         if (key != submissionKey || !repeats) {
             submissionKey = key
             submissionMovedKey = keyOf(chosen.copy(model = "", reasoning = "", speed = ""))
-            submissionProvider = provider
+            submissionProvider = context.provider
             submissionModel = model
             submissionId = UUID.randomUUID().toString()
         }
-        val content = chosen.copy(provider = submissionProvider)
-        if (context.chatId == null)
-            vm.draftProgress(context.draftKey, context.open()) {
-                it.copy(
-                    submissionKey = submissionKey,
-                    submissionProvider = submissionProvider,
-                    submissionModel = submissionModel,
-                    submissionMovedKey = submissionMovedKey,
-                    submissionId = submissionId,
-                )
-            }
+        vm.draftProgress(context.draftKey, context.open()) {
+            it.copy(
+                attachments = attachments,
+                submissionKey = submissionKey,
+                submissionProvider = submissionProvider,
+                submissionModel = submissionModel,
+                submissionMovedKey = submissionMovedKey,
+                submissionId = submissionId,
+            )
+        }
+
+        val chatId = context.chatId ?: createdId ?: create(vm, context, plan)
+        upload(vm, chatId)
+        // The conversation can move to a fallback while the files are in flight.
+        val provider = sendingProvider
+        val content =
+            chosen.copy(
+                provider = submissionProvider,
+                model = model,
+                reasoning = reasoning,
+                speed = speed,
+            )
         val edited = editing
         if (edited == null)
             outgoing =

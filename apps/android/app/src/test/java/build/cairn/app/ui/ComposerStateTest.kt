@@ -11,6 +11,7 @@ import build.cairn.app.initializeSynchronousWorkManager
 import build.cairn.contracts.ChatFallback
 import build.cairn.contracts.PlanApproval
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -538,7 +539,7 @@ class ComposerStateTest {
         composer.sendAndWait(context(null))
 
         assertEquals(1, calls.count { it.first == "PUT" })
-        assertTrue(composer.submissionId.isEmpty())
+        assertTrue(composer.submissionId.isNotBlank())
         val saver = ComposerState.saver(null)
         val saved = with(saver) { SaverScope { true }.save(composer) }
         val rotated = checkNotNull(saver.restore(checkNotNull(saved)))
@@ -557,6 +558,79 @@ class ComposerStateTest {
             calls.filter { it.first == "PUT" }.map { it.second.substringAfterLast('/') },
         )
         assertEquals(1, sentIds().size)
+    }
+
+    @Test
+    fun `rotation during an existing conversation upload preserves both retry identifiers`() =
+        rotateBeforeLostResponse(context(CREATED), pauseCreation = false)
+
+    @Test
+    fun `rotation during a first message upload preserves both retry identifiers`() =
+        rotateBeforeLostResponse(context(null), pauseCreation = false)
+
+    @Test
+    fun `a snapshot taken during creation picks up the retained conversation before retry`() =
+        rotateBeforeLostResponse(context(null), pauseCreation = true)
+
+    private fun rotateBeforeLostResponse(context: SendContext, pauseCreation: Boolean) {
+        val image =
+            staged("image")
+                .copy(
+                    attachment = file("image").copy(kind = "image", mediaType = "image/png"),
+                    visualRole = VisualRole.Capture,
+                )
+        val original = composer(files = listOf(image))
+        val pending = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        answer = { method, path ->
+            if (if (pauseCreation) method == "POST" && path == "/chats" else method == "PUT") {
+                pending.countDown()
+                check(resume.await(20, TimeUnit.SECONDS))
+            }
+            if (method == "POST" && path.endsWith("/messages"))
+                MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST)
+            else null
+        }
+        val page = PAGE.takeIf { context.chatId == null }
+        original.persist(vm, context.draftKey, vm.draftScope, page)
+        original.send(vm, context, "queue", false)
+        val saver = ComposerState.saver(null)
+        val saved =
+            try {
+                until { pending.count == 0L }
+                open = false
+                assertTrue(original.submissionId.isNotBlank())
+                assertEquals(
+                    original.submissionId,
+                    vm.chatDrafts.getValue(context.draftKey).submissionId,
+                )
+                with(saver) { SaverScope { true }.save(original) }
+            } finally {
+                resume.countDown()
+            }
+        until { !vm.state.value.busy }
+        assertTrue(sentIds().isNotEmpty())
+        val restored = checkNotNull(saver.restore(checkNotNull(saved)))
+        assertEquals(sentIds().first(), restored.submissionId)
+        assertTrue(restored.attachments.single().uploadAttempted)
+        answer = { _, _ -> null }
+        open = true
+        restored.sendAndWait(context)
+        assertEquals(1, sent)
+        assertEquals(if (context.chatId == null) 1 else 0, posts("/chats").size)
+        assertTrue(sentIds().size >= 2)
+        assertEquals(1, sentIds().distinct().size)
+        assertTrue(
+            calls
+                .filter { it.first == "PUT" }
+                .all { it.second == "/chats/$CREATED/attachments/image" }
+        )
+        for (post in posts("/chats/$CREATED/messages")) {
+            assertEquals(
+                "image",
+                post.getValue("attachmentIds").jsonArray.single().jsonPrimitive.content,
+            )
+        }
     }
 
     @Test

@@ -11,7 +11,7 @@ There is no automatic change of destination. The microphone stops when the
 conversation closes. The original, editable suggestion and insertion point
 stay with its draft. Vocabulary is local to the account, installation and
 project. Android seals it with a device key. The lexicon is optional, with
-up to 64 distinct literal aliases.
+up to 64 distinct literal aliases. Queued message edits do not offer dictation.
 
 Both clients can mark a region, pick a historical element when Live provides
 its bounds, mask pixels, crop, zoom, undo and add a comment. A browser Live
@@ -23,6 +23,12 @@ use the displayed bitmap's coordinates. The exported PNG contains only the
 flattened pixels. Review and editing are local. Only the normal composer
 send action uploads attachments and text. A device's microphone, original
 images and unsent drafts are never exposed to installation tools.
+
+On Android each flattened image receives a generated name, retained when
+editing again. Captions reference that name and the comparison role. Once
+an upload has been attempted, its source is no longer editable. Android
+reserves the message and attachment identifiers before the first network
+request so rotating during creation or upload keeps the same retry identity.
 
 VoiceComposerTest and VisualDraftTest use synthetic input. ImagePasteCases
 exercises the native UI on both Robolectric and Android instrumentation.
