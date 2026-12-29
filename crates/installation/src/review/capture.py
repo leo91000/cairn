@@ -731,7 +731,9 @@ def commit_parents(commit):
     return [line for line in header.splitlines() if line.startswith(b"parent ")]
 
 
-BranchHistory = collections.namedtuple("BranchHistory", "checkout imports rebases", defaults=(frozenset(),))
+BranchHistory = collections.namedtuple(
+    "BranchHistory", "checkout imports rebases overlaps", defaults=(frozenset(), frozenset()),
+)
 
 
 def rebased_tip(action, target, result):
@@ -750,7 +752,7 @@ def rebased_tip(action, target, result):
     return previous.pop()
 
 
-def unfinished_rebase_tip(target, replay):
+def unpaired_rebase(target, previous, replay, parents, head):
     # During a conflict the branch ref has not moved yet. Use Git's saved
     # original tip only when the operation's destination matches as well.
     for state in ("rebase-merge/", "rebase-apply/"):
@@ -758,25 +760,39 @@ def unfinished_rebase_tip(target, replay):
             original = resolve(state + "orig-head")
             if not original:
                 raise Unavailable
-            return original
+            return original, head
 
     # A detached rebase has no branch update or finish record. ORIG_HEAD
-    # may be overwritten by later operations, so limit it to a terminal
-    # sequence of replay steps with HEAD still detached.
-    if (not replay or any(not action.startswith(b"rebase (") for _, action in replay)
-            or git("symbolic-ref", "-q", "HEAD", status=(0, 1))):
+    # can survive ordinary commits. Verify the entire linear suffix, using
+    # the last pick (or just the target for a fast-forward) as the result.
+    if git("symbolic-ref", "-q", "HEAD", status=(0, 1)):
         raise Unavailable
     original = resolve("ORIG_HEAD")
     if not original:
         raise Unavailable
-    return original
+    cursor = result = target
+    committed = False
+    for sha, action in reversed(replay):
+        if parents.get(sha) != [cursor]:
+            raise Unavailable
+        if action.startswith(b"commit: "):
+            committed = True
+        elif not committed and re.match(rb"^(?:rebase|pull(?: .+?)?) \((?:pick|continue|reword)\):", action):
+            result = sha
+        else:
+            raise Unavailable
+        cursor = sha
+    if cursor != head or (original != previous and
+                          (previous != target or result == target or original == target)):
+        raise Unavailable
+    return original, result
 
 
-def integrated_imports(paths, topic, incoming, result, rebase=False):
+def integrated_imports(paths, topic, incoming, result, rebase=False, octopus=False):
     operation = topic, incoming, result
     current = paths[topic]
     other = paths.get(incoming)
-    if other and merge_base(topic, incoming) == topic:
+    if other and not octopus and merge_base(topic, incoming) == topic:
         # A fast-forward or --no-ff wrapper of a branch that already
         # contains the destination has no new imports of its own.
         return other
@@ -786,7 +802,7 @@ def integrated_imports(paths, topic, incoming, result, rebase=False):
     if not other or other.checkout == incoming:
         # Visiting the incoming tip earlier did not merge it. Compare the
         # two sides against the result of this actual integration.
-        return BranchHistory(current.checkout, current.imports | {operation: ()}, rebases)
+        return current._replace(imports=current.imports | {operation: ()}, rebases=rebases)
 
     # An actual three-way merge can resolve conflicts. Only carry imports
     # from the other branch through cleanly merged paths. Each operation
@@ -800,7 +816,8 @@ def integrated_imports(paths, topic, incoming, result, rebase=False):
             combined.setdefault((common, other.checkout, other.checkout), (operation,))
     for change, guards in other.imports.items():
         combined.setdefault(change, guards + (operation,))
-    return BranchHistory(current.checkout, combined, rebases | other.rebases)
+    return BranchHistory(current.checkout, combined, rebases | other.rebases,
+                         current.overlaps | other.overlaps)
 
 
 def linked_histories(start, events, tips, deadline):
@@ -877,6 +894,53 @@ RESET = b"reset: moving to "
 REPOSITION = (b"checkout: ", b"rebase: checkout ", b"branch: Reset to ", RESET)
 
 
+def changed_entries(data, warnings):
+    entries = data.split(b"\0")
+    for header, raw in zip(entries[::2], entries[1::2]):
+        path = path_name(raw, warnings)
+        if not path:
+            continue
+        old_mode, new_mode, old_id, new_id, _ = header[1:].decode().split()
+        old = [old_mode, old_id] if old_mode != "000000" else None
+        new = [new_mode, new_id] if new_mode != "000000" else None
+        yield path, old, new
+
+
+def octopus_imports(paths, previous, sources, result, linked, action, warnings, deadline):
+    # Git omits the original HEAD from a fast-forwardable octopus. Require
+    # both the merge event and evidence that a parent contains that HEAD.
+    if len(sources) > 16 or not action.startswith((b"merge ", b"pull", b"commit (merge):")):
+        raise Unavailable
+    connected = previous in sources
+    combined = paths.copy()
+    touched = {}
+    overlaps = set()
+    remaining = 4 * MIB
+    for tip in sources:
+        if tip == previous:
+            continue
+        if time.monotonic() >= deadline:
+            raise Unavailable
+        common = merge_base(previous, tip)
+        connected |= common == previous
+        data = git("diff-tree", "-r", "-z", "--raw", "--no-commit-id", "--no-renames",
+                   "--no-abbrev", "--no-ext-diff", "--no-textconv", common, tip, "--", limit=remaining)
+        remaining -= len(data)
+        for path, _, entry in changed_entries(data, warnings):
+            if touched.setdefault(path, entry) != entry:
+                # The final tree alone cannot attribute a choice between
+                # competing parents. Keep the whole path for review.
+                overlaps.add(path)
+        branch = linked_history(linked, tip, action)
+        if branch:
+            combined.setdefault(tip, branch)
+        combined[previous] = integrated_imports(combined, previous, tip, result, octopus=True)
+    if not connected:
+        raise Unavailable
+    branch = combined[previous]
+    return branch._replace(overlaps=branch.overlaps | overlaps)
+
+
 def import_parents(start, head, log, pending, events, deadline, final, warnings):
     # Walk forward, retaining the imports that led to each visited tip.
     # A checkout can leave a branch and later return to it via either a
@@ -892,7 +956,7 @@ def import_parents(start, head, log, pending, events, deadline, final, warnings)
         parents[sha] = sources
     tips = {sha for sha, action in log[:-1] if action.startswith(REPOSITION)
             or action.endswith(b": Fast-forward") or b" (start): checkout " in action}
-    tips.update(sources[1] for sources in parents.values() if len(sources) == 2)
+    tips.update(tip for sources in parents.values() if 2 <= len(sources) <= 16 for tip in sources)
     if pending:
         tips.add(pending)
     linked = linked_histories(start, events, tips, deadline)
@@ -967,7 +1031,12 @@ def import_parents(start, head, log, pending, events, deadline, final, warnings)
         if sha in paths:
             continue
         sources = parents.get(sha)
-        if not sources or sources[0] != previous or len(sources) > 2:
+        if not sources:
+            raise Unavailable
+        if len(sources) > 2 or (len(sources) == 2 and sources[0] != previous):
+            paths[sha] = octopus_imports(paths, previous, sources, sha, linked, action, warnings, deadline)
+            continue
+        if sources[0] != previous:
             raise Unavailable
         if len(sources) == 1:
             paths[sha] = paths[previous]
@@ -983,9 +1052,9 @@ def import_parents(start, head, log, pending, events, deadline, final, warnings)
         begin, target = rebasing
         if merge_base(head, target) != target:
             raise Unavailable
-        topic = unfinished_rebase_tip(target, log[:begin])
+        topic, result = unpaired_rebase(target, log[begin + 1][0], log[:begin], parents, head)
         paths.setdefault(topic, BranchHistory(topic, {}))
-        paths[head] = integrated_imports(paths, topic, target, head, rebase=True)
+        paths[head] = integrated_imports(paths, topic, target, result, rebase=True)
     if head not in paths:
         raise Unavailable
     if pending:
@@ -1201,14 +1270,7 @@ def replay_conflicts(topic, target, warnings, deadline):
         data = git("diff-tree", "-r", "-z", "--raw", "--no-commit-id", "--no-renames",
                    "--no-abbrev", "--no-ext-diff", "--no-textconv", commit, "--", limit=remaining)
         remaining -= len(data)
-        entries = data.split(b"\0")
-        for header, raw in zip(entries[::2], entries[1::2]):
-            path = path_name(raw, warnings)
-            if not path:
-                continue
-            old_mode, new_mode, old_id, new_id, _ = header[1:].decode().split()
-            old = [old_mode, old_id] if old_mode != "000000" else None
-            new = [new_mode, new_id] if new_mode != "000000" else None
+        for path, old, new in changed_entries(data, warnings):
             edits[path].append((old, new))
 
     # Single edits are already checked by apply_import. For repeated edits,
@@ -1275,7 +1337,10 @@ def exclude_imports(view, initial, final, start, conflicts, warnings, contents, 
         branch = import_parents(start, view["head"], log[:boundary + 1], pending, shared,
                                 deadline, final, warnings)
         operations = branch.imports
-        if not operations and branch.checkout == start["head"]:
+        if branch.overlaps:
+            conflicts.update(branch.overlaps)
+            mixed = True
+        if not operations and not mixed and branch.checkout == start["head"]:
             return
         local, verified = turn_commits(start, log, boundary, shared)
         for topic, target in sorted(branch.rebases):
@@ -1396,6 +1461,9 @@ def apply_import(initial, common, incoming, topic, merged, conflicts, contents, 
         before, ours, actual = initial.get(path), topic.get(path), merged.get(path)
         if path in conflicts or path in uncertain:
             mixed = True
+            continue
+        # Two parents can share the same import from an earlier fork.
+        if ours == ancestor and before == actual == theirs:
             continue
 
         try:

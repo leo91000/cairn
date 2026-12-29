@@ -675,6 +675,107 @@ class Capture(unittest.TestCase):
         self.assertEqual([], view["files"])
         self.assertEqual(["Unchanged upstream imports excluded."], view["warnings"])
 
+    def prepare_detached_rebase(self, replay):
+        self.write("upstream.txt", "incoming\n")
+        self.commit("Upstream")
+        self.git("switch", "--detach", "main^")
+        if replay:
+            self.write("a.txt", "pre-existing topic work\n")
+            self.commit("Topic changes")
+        self.before()
+        self.git("rebase", "main")
+
+    def test_detached_fast_forward_rebase_keeps_only_subsequent_work(self):
+        self.prepare_detached_rebase(replay=False)
+        self.write("b.txt", "local\n")
+        view = self.after("progress")
+        self.assertEqual(["b.txt"], [f["path"] for f in view["files"]])
+        self.assertEqual(["Unchanged upstream imports excluded."], view["warnings"])
+        self.commit("Local work")
+        self.assertEqual(view["files"], self.after()["files"])
+
+    def test_detached_rebase_uses_replayed_tip_before_later_commits(self):
+        self.prepare_detached_rebase(replay=True)
+        self.write("b.txt", "local\n")
+        self.commit("First ordinary commit")
+        progress = self.after("progress")
+        self.assertEqual(["b.txt"], [f["path"] for f in progress["files"]])
+        self.assertEqual(["Unchanged upstream imports excluded."], progress["warnings"])
+        self.write("upstream.txt", "follow-up\n")
+        self.commit("Edit imported file")
+        view = self.after()
+        self.assertEqual(["b.txt", "upstream.txt"], [f["path"] for f in view["files"]])
+        self.assertEqual(["incoming", "follow-up"], [line["text"] for line in view["files"][1]["lines"]])
+        self.assertEqual(progress["warnings"], view["warnings"])
+
+    def test_detached_rebase_without_original_tip_reports_incomplete_history(self):
+        self.prepare_detached_rebase(replay=True)
+        self.git("update-ref", "-d", "ORIG_HEAD")
+        self.write("b.txt", "local\n")
+        self.commit("Follow-up commit")
+        view = self.after()
+        self.assertEqual(["b.txt", "upstream.txt"], [f["path"] for f in view["files"]])
+        self.assertIn("incomplete", str(view["warnings"]))
+        self.assertNotIn("imports excluded", str(view["warnings"]))
+
+    def prepare_octopus(self, names, shared=False, overlap=False):
+        base = self.root
+        if shared:
+            self.git("switch", "-c", "foundation")
+            self.write("shared.txt", "common change\n")
+            base = self.commit("Shared branch point")
+        for name in names:
+            self.git("switch", "-c", name, base)
+            self.write(name + ".txt", name + "\n")
+            if overlap:
+                self.write("a.txt", "one\nb\nc\n" if name == "one" else "a\nb\ntwo\n")
+            self.commit("Pre-existing " + name)
+        self.git("switch", "main")
+        self.before()
+
+    def test_octopus_omitting_original_head_excludes_both_imports(self):
+        self.prepare_octopus(["one", "two"])
+        self.git("merge", "--no-edit", "one", "two")
+        self.assertNotIn(self.root, self.git("rev-list", "--parents", "-1", "HEAD").split()[1:])
+        self.write("b.txt", "new work\n")
+        view = self.after()
+        self.assertEqual(["b.txt"], [f["path"] for f in view["files"]])
+        self.assertEqual(["Unchanged upstream imports excluded."], view["warnings"])
+
+    def test_octopus_with_shared_history_preserves_edits_before_and_after_merge(self):
+        self.prepare_octopus(["one", "two", "three"], shared=True)
+        self.write("main.txt", "local contribution\n")
+        self.commit("Main changes")
+        self.git("merge", "--no-edit", "one", "two", "three")
+        self.write("two.txt", "follow-up\n")
+        self.commit("Edit imported file")
+        view = self.after()
+        self.assertEqual(["main.txt", "two.txt"], [f["path"] for f in view["files"]])
+        self.assertEqual(["two", "follow-up"], [line["text"] for line in view["files"][1]["lines"]])
+        self.assertEqual(["Unchanged upstream imports excluded."], view["warnings"])
+
+    def test_octopus_preserves_new_work_on_an_incoming_branch(self):
+        self.prepare_octopus(["one", "two"])
+        self.git("switch", "one")
+        self.write("one.txt", "local change\n")
+        self.commit("Update incoming branch")
+        self.git("switch", "main")
+        self.git("merge", "--no-edit", "one", "two")
+        view = self.after()
+        self.assertEqual(["one.txt"], [f["path"] for f in view["files"]])
+        self.assertEqual(["one", "local change"], [line["text"] for line in view["files"][0]["lines"]])
+        self.assertEqual(["Unchanged upstream imports excluded."], view["warnings"])
+
+    def test_octopus_competing_paths_keep_manual_choice_and_warn(self):
+        self.prepare_octopus(["one", "two"], overlap=True)
+        self.git("merge", "--no-commit", "one", "two")
+        self.git("checkout", "one", "--", "a.txt")
+        self.commit("Keep only the first branch's changes on a.txt")
+        view = self.after()
+        self.assertEqual(["a.txt"], [f["path"] for f in view["files"]])
+        self.assertIn("Mixed", str(view["warnings"]))
+        self.assertIn("imports excluded", str(view["warnings"]))
+
     def test_up_to_date_implicit_rebase_selects_existing_topic(self):
         self.prepare_divergent_topic()
         self.git("switch", "main")
