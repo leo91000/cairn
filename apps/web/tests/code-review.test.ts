@@ -1,3 +1,4 @@
+import type { TimelineEntry } from '../../../packages/contracts/live'
 import type { Review, ReviewFile, Revision } from '../src/code-review'
 import {
   afterEach,
@@ -6,7 +7,7 @@ import {
   it,
   vi,
 } from 'vitest'
-import { groupReviewFiles, reviewSession } from '../src/code-review'
+import { groupReviewFiles, reviewSession, reviewTitles } from '../src/code-review'
 
 const revision: Revision = {
   revision: 'one',
@@ -58,6 +59,75 @@ const draft = {
 describe('conversation code review', () => {
   afterEach(() => {
     vi.useRealTimers()
+  })
+
+  it('looks up delivered prompts by message identity in this conversation only', () => {
+    const card: TimelineEntry = {
+      id: 'card',
+      chatId: 'current',
+      position: 1,
+      revision: 1,
+      source: 1,
+      turn: 1,
+      attempt: 0,
+      createdAt: 1,
+      updatedAt: 1,
+      content: {
+        kind: 'userMessage',
+        text: ' Review this patch ',
+        messageId: 'turn',
+        sentAt: 1,
+        attachments: [],
+      },
+    }
+    const titles = reviewTitles({ id: 'current', messages: [] }, [{ ...card, chatId: 'other' }])
+    expect(titles.size).toBe(0)
+    expect([...reviewTitles({ id: 'current', messages: [] }, [card])]).toEqual([['turn', 'Review this patch']])
+  })
+
+  it('keeps the original selection across transient focus failures and blocks writes until reverified', async () => {
+    const selected = { ...review, drafts: [draft] }
+    const newer = { ...revision, revision: 'newer' }
+    const request = vi.fn()
+      .mockResolvedValueOnce(selected)
+      .mockResolvedValueOnce({ lines: [{ oldLine: 42, text: draft.excerpt }] })
+      .mockRejectedValueOnce(new Error('Offline'))
+      .mockResolvedValueOnce({ revisions: [newer, revision] })
+      .mockRejectedValueOnce(Object.assign(new Error('Busy'), { status: 503 }))
+      .mockResolvedValueOnce({ revisions: [newer, revision] })
+      .mockResolvedValueOnce({ ...selected, latest: false })
+      .mockResolvedValueOnce({ ...selected, latest: false })
+    const session = reviewSession(request)
+    await session.refresh('one')
+    const add = () => session.write({ action: 'draft', ...draft })
+    for (const reason of ['Offline', 'Busy']) {
+      await session.refresh()
+      expect(session.error.value).toBe(reason)
+      expect(session.needsRefresh.value).toBe(true)
+      expect(session.review.value).toBe(selected)
+      expect(session.page.value?.lines[0]?.text).toBe(draft.excerpt)
+      expect(await session.write({ action: 'send', version: selected.version })).toBe(false)
+      expect(await add()).toBe(false)
+      expect(await session.generateGuide()).toBe(false)
+    }
+
+    await session.refresh()
+    expect(session.needsRefresh.value).toBe(false)
+    expect(session.canSend.value).toBe(false)
+    expect(await add()).toBe(true)
+    expect(request.mock.lastCall![0]).toMatchObject({ action: 'draft', revision: 'one', id: draft.id })
+  })
+
+  it('forgets the editor selection on an explicit refusal during refresh', async () => {
+    const request = vi.fn()
+      .mockResolvedValueOnce({ ...review, files: [], drafts: [draft] })
+      .mockRejectedValueOnce(Object.assign(new Error('Revoked'), { status: 403 }))
+    const session = reviewSession(request)
+    await session.refresh('one')
+    await session.refresh()
+    expect(session.review.value).toBeUndefined()
+    expect(session.canWrite.value).toBe(false)
+    expect(session.revisions.value).toEqual([])
   })
 
   it('groups files by directory and filters by old and new names', () => {

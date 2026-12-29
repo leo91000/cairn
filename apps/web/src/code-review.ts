@@ -1,4 +1,7 @@
+import type { Chat } from '../../../packages/contracts/chats'
+import type { TimelineEntry } from '../../../packages/contracts/live'
 import { computed, ref, shallowRef } from 'vue'
+import { questionAnswerText } from './question-answer'
 
 export interface Revision {
   revision: string
@@ -67,6 +70,18 @@ type Request = { action: 'list' }
   }
   | (Write & { revision: string })
 
+// Delivered messages can leave the queue. Use the already loaded timeline
+// cards for their labels without fetching history to populate the selector.
+export function reviewTitles(chat: Pick<Chat, 'id' | 'messages'>, timeline: readonly TimelineEntry[]) {
+  const titles = new Map(chat.messages.map(message => [message.id, questionAnswerText(message.text, message.questionId).trim().slice(0, 60)]))
+  for (const { chatId, content } of timeline) {
+    if (chatId === chat.id && content.kind === 'userMessage' && content.messageId && !titles.get(content.messageId))
+      titles.set(content.messageId, questionAnswerText(content.text, content.questionId).trim().slice(0, 60))
+  }
+
+  return titles
+}
+
 export function groupReviewFiles(files: ReviewFile[], filter: string) {
   const groups = new Map<string, ReviewFile[]>()
   const query = filter.trim().toLowerCase()
@@ -104,11 +119,13 @@ export function reviewSession(request: <T>(body: Request, signal: AbortSignal) =
   const reading = ref(false)
   const writing = ref(false)
   const guiding = ref(false)
+  const needsRefresh = ref(false)
   const busy = computed(() => loading.value || writing.value)
+  const canWrite = computed(() => !!review.value && !busy.value && !needsRefresh.value)
   const provisional = computed(() => review.value?.revision.status === 'partial')
-  const current = computed(() => !!(review.value?.latest && !provisional.value
+  const current = computed(() => !!(review.value?.latest && !needsRefresh.value && !provisional.value
     && review.value.revision.base && review.value.revision.head))
-  const canSend = computed(() => !busy.value && current.value && !!review.value?.drafts.length
+  const canSend = computed(() => canWrite.value && current.value && !!review.value?.drafts.length
     && !review.value.drafts.some(draft => draft.stale))
   let disposed = false
   let mutation = new AbortController()
@@ -131,6 +148,7 @@ export function reviewSession(request: <T>(body: Request, signal: AbortSignal) =
     page.value = undefined
     path.value = ''
     review.value = undefined
+    needsRefresh.value = false
     invalidateGuide()
   }
 
@@ -221,7 +239,11 @@ export function reviewSession(request: <T>(body: Request, signal: AbortSignal) =
 
         revisions.value = list.revisions
         selected = list.revisions.find(item => item.revision === previous)?.revision
-          ?? initialRevision(list.revisions)?.revision
+        if (!selected) {
+          // A successful catalogue may remove the current project's grant.
+          clearSelection()
+          selected = initialRevision(list.revisions)?.revision
+        }
       }
 
       if (!selected) {
@@ -232,16 +254,19 @@ export function reviewSession(request: <T>(body: Request, signal: AbortSignal) =
       const result = await request<Review>({ action: 'open', revision: selected }, signal)
       if (signal.aborted)
         return
-      if (selected !== previous)
-        clearSelection()
+      if (result.revision.revision !== selected)
+        throw new Error('Review revision changed. Refresh to try again.')
 
+      needsRefresh.value = false
       review.value = result
       if (!file.value && result.files.length)
         void showFile(result.files.find(item => !item.read) ?? result.files[0]!)
     }
     catch (e) {
       if (!signal.aborted) {
-        clearSelection()
+        // A transient failure must leave the user's editor, retry identity
+        // and original anchor together. Access errors still clear everything.
+        needsRefresh.value = !!review.value
         fail(e)
       }
     }
@@ -253,7 +278,7 @@ export function reviewSession(request: <T>(body: Request, signal: AbortSignal) =
 
   async function write(body: Write) {
     const revision = review.value?.revision.revision
-    if (busy.value || !revision || disposed)
+    if (!canWrite.value || !revision || disposed)
       return false
     if ((body.action === 'send' && !canSend.value) || (body.action === 'draft' && provisional.value))
       return false
@@ -372,6 +397,9 @@ export function reviewSession(request: <T>(body: Request, signal: AbortSignal) =
     offsets,
     error,
     loading,
+    writing,
+    needsRefresh,
+    canWrite,
     busy,
     reading,
     guiding,

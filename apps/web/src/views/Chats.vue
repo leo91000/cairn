@@ -2336,6 +2336,7 @@ function key(event: KeyboardEvent) {
     v-if="reviewing && detail && !readOnly && !inactive"
     :key="JSON.stringify([state.installationId, state.accountId, detail.id])"
     :chat="detail"
+    :timeline="timeline"
     @close="reviewing = false"
   />
   <ConversationFork

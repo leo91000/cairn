@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import type { Chat } from '../../../../packages/contracts/chats'
+import type { TimelineEntry } from '../../../../packages/contracts/live'
 import type {
   Annotation,
   ReviewFile,
@@ -15,7 +16,7 @@ import {
 } from 'vue'
 import { analytics } from '../analytics'
 import { api } from '../api'
-import { groupReviewFiles, reviewSession } from '../code-review'
+import { groupReviewFiles, reviewSession, reviewTitles } from '../code-review'
 import {
   Check,
   FileCode,
@@ -27,7 +28,7 @@ import Icon from './Icon.vue'
 import Modal from './Modal.vue'
 import UiButton from './UiButton.vue'
 
-const props = defineProps<{ chat: Chat }>()
+const props = defineProps<{ chat: Chat, timeline: TimelineEntry[] }>()
 const emit = defineEmits<{ close: [] }>()
 const url = `/chats/${encodeURIComponent(props.chat.id)}/review`
 const {
@@ -39,6 +40,9 @@ const {
   offsets,
   error,
   loading,
+  writing,
+  needsRefresh,
+  canWrite,
   busy,
   reading,
   guiding,
@@ -57,7 +61,7 @@ const selected = computed(() => review.value?.revision)
 const projects = computed(() => new Map(revisions.value.map(item => [item.projectId, item.projectName])))
 const comparisons = computed(() => revisions.value.filter(item => item.projectId === selected.value?.projectId))
 const latest = computed(() => comparisons.value.find(item => item.kind === selected.value?.kind))
-const titles = computed(() => new Map(props.chat.messages.map(message => [message.id, message.text.trim().slice(0, 60)])))
+const titles = computed(() => reviewTitles(props.chat, props.timeline))
 const kinds = {
   turn: 'Turn',
   local: 'Uncommitted',
@@ -224,6 +228,9 @@ watch([
       <p v-if="error && !annotation" role="alert" class="shrink-0 bg-danger-surface px-5 py-3 text-danger">
         {{ error }}
       </p>
+      <p v-if="needsRefresh && !annotation" class="shrink-0 bg-warning-surface px-5 py-2 text-warning">
+        Refresh this review before saving changes or sending comments.
+      </p>
       <template v-if="review && selected">
         <div class="max-h-32 shrink-0 overflow-auto border-b border-line px-5 py-2 text-xs text-muted phone:px-3">
           <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
@@ -319,7 +326,7 @@ watch([
                       {{ file.kind }} <span v-if="file.truncated" class="text-warning">· Truncated diff</span>
                     </p>
                   </div>
-                  <UiButton size="small" :disabled="busy" @click="write({ action: 'mark', path: file.path, read: !file.read })">
+                  <UiButton size="small" :disabled="!canWrite" @click="write({ action: 'mark', path: file.path, read: !file.read })">
                     {{ file.read ? 'Mark unread' : 'Mark read' }}
                   </UiButton>
                 </div>
@@ -400,7 +407,7 @@ watch([
                     </div>
                     <button
                       :class="iconButton"
-                      :disabled="busy"
+                      :disabled="!canWrite"
                       :aria-label="`Remove draft on ${draft.path} ${draft.side} line ${draft.line}`"
                       @click="write({ action: 'remove', id: draft.id })"
                     >
@@ -445,7 +452,7 @@ watch([
         <textarea
           ref="field"
           v-model="annotation.comment"
-          :disabled="busy"
+          :disabled="writing"
           rows="4"
           required
           @input="updateCommentId"
@@ -454,11 +461,20 @@ watch([
       <p v-if="error" role="alert" class="text-sm text-danger">
         {{ error }}
       </p>
+      <div v-if="needsRefresh" class="flex flex-wrap items-center justify-between gap-2 text-sm text-warning">
+        <span>Refresh to verify the original revision before saving.</span>
+        <UiButton size="small" :disabled="busy" @click="refresh()">
+          Refresh review
+        </UiButton>
+      </div>
+      <p v-else-if="!review?.latest" class="text-sm text-warning">
+        A newer revision is available. This comment will be saved on the original revision.
+      </p>
       <div class="flex justify-end gap-2">
         <UiButton @click="annotation = undefined">
           Cancel
         </UiButton>
-        <UiButton type="submit" variant="primary" :disabled="busy || !annotation.comment.trim()">
+        <UiButton type="submit" variant="primary" :disabled="!canWrite || !annotation.comment.trim()">
           Save draft
         </UiButton>
       </div>
