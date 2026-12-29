@@ -47,6 +47,10 @@ internal class CodeReviewState(
     var guide by mutableStateOf<String?>(null)
         private set
 
+    private var guiding by mutableStateOf(false)
+    val watchingGuide: Boolean
+        get() = guiding || guide != null
+
     var busy by mutableStateOf(false)
         private set
 
@@ -67,6 +71,7 @@ internal class CodeReviewState(
     }
 
     private fun resetRevision() {
+        epoch++
         resetFile()
         detail = null
         filter = ""
@@ -97,17 +102,22 @@ internal class CodeReviewState(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                if (e is ApiException && e.status in setOf(401, 403, 404)) {
-                    revisions = emptyList()
-                    resetRevision()
-                    if (e.status == 401) report(e)
-                }
-                guide = null
-                error = (e as? ApiException)?.message ?: "Revue inaccessible. Réessayez."
+                failed(e)
             } finally {
                 busy = false
             }
         }
+    }
+
+    private fun failed(e: Exception) {
+        epoch++
+        if (e is ApiException && e.status in setOf(401, 403, 404)) {
+            revisions = emptyList()
+            resetRevision()
+            if (e.status == 401) report(e)
+        }
+        guide = null
+        error = (e as? ApiException)?.message ?: "Revue inaccessible. Réessayez."
     }
 
     private fun runAction(block: suspend () -> Unit) {
@@ -138,13 +148,47 @@ internal class CodeReviewState(
 
     fun open(revision: ReviewRevision) = runAction { load(revision.revision) }
 
+    /** A provisional capture can supersede this guide without changing the chat stream. */
+    suspend fun checkGuide(): Boolean {
+        val selected = detail?.revision ?: return false
+        val started = epoch
+        val snapshot =
+            try {
+                api.review<ReviewList>(chatId, "list").revisions
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (started == epoch) failed(e)
+                return false
+            }
+        currentCoroutineContext().ensureActive()
+        if (started != epoch) return false
+        val latest = snapshot.firstOrNull {
+            it.projectId == selected.projectId && it.kind == selected.kind
+        }
+        if (latest?.revision == selected.revision) return true
+
+        epoch++
+        guide = null
+        revisions = snapshot
+        if (snapshot.none { it.revision == selected.revision }) resetRevision()
+        else detail = detail?.copy(latest = false)
+        return false
+    }
+
     fun showGuide() = runAction {
         val revision = detail?.takeIf { it.current }?.revision?.revision ?: return@runAction
-        val started = epoch
-        val response = api.review<ReviewGuide>(chatId, "guide", revision)
-        if (started == epoch && response.revision.revision == revision) {
-            guide = response.guide
-            Analytics.reviewGuided()
+        val started = ++epoch
+        guide = null
+        guiding = true
+        try {
+            val response = api.review<ReviewGuide>(chatId, "guide", revision)
+            if (started == epoch && response.revision.revision == revision && checkGuide()) {
+                guide = response.guide
+                Analytics.reviewGuided()
+            }
+        } finally {
+            guiding = false
         }
     }
 
@@ -167,6 +211,7 @@ internal class CodeReviewState(
                 put("path", file)
                 put("offset", offset)
             }
+        if (detail?.revision?.revision != revision) return@runAction
         check(page.nextOffset == null || page.nextOffset > offset)
         lines = lines + page.lines
         nextOffset = page.nextOffset
@@ -176,7 +221,8 @@ internal class CodeReviewState(
         val revision = detail?.revision?.revision ?: return@runAction
         val response = api.review<ReviewDetail>(chatId, action, revision, fields)
         check(response.revision.revision == revision)
-        detail = response
+        if (detail?.revision?.revision != revision) return@runAction
+        detail = if (detail?.latest == false) response.copy(latest = false) else response
         sent = action == "send"
         if (action == "mark" || !response.current) guide = null
         if (action == "draft") anchor = null

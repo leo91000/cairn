@@ -14,13 +14,15 @@ On both clients, readers mark files as read, annotate either side by line
 number, inspect moved and stale anchors, remove drafts and send a single
 batch to the agent. A stale draft or superseded revision prevents sending.
 Requesting a guide requires the current revision. Conversation updates clear
-the guide and refresh the review. The apps emit the same opt-out-aware events
+the guide and refresh the review. Both clients check the newest comparison
+before displaying the guide and every five seconds while it is active, including
+provisional captures that do not change the conversation stream. The apps emit the same opt-out-aware events
 without source text or identifiers. The corresponding MCP operations are
 `read_chat_review`, `update_chat_review` and `send_chat_review`.
 
 `CodeReviewTest` and `CodeReviewDeviceTest` share native interaction and
 HTTP assertions for page loading, personal read state, both sides, batch
-delivery, guide invalidation and stale drafts.
+delivery and retries, guide invalidation and stale drafts.
 
 ## Bot feedback (2026-12-27)
 

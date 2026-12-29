@@ -97,15 +97,30 @@ abstract class CodeReviewCases {
                 )
             val marked = detail.copy(files = listOf(file.copy(read = true), detail.files.last()))
             val one = marked.copy(drafts = listOf(old))
-            val two = marked.copy(drafts = listOf(old, added), version = "two")
+            val next =
+                old.copy(
+                    id = "next",
+                    line = 9,
+                    side = "new",
+                    comment = "Second page",
+                    excerpt = "next",
+                )
+            val two = marked.copy(drafts = listOf(old, next))
+            val three = marked.copy(drafts = listOf(old, next, added), version = "three")
             server.reply(ReviewList(listOf(revision)))
             server.reply(detail)
             server.reply(marked)
             server.reply(ReviewPage(listOf(ReviewDiffLine(oldLine = 8, text = "alpha")), 1))
             server.reply(ReviewPage(listOf(ReviewDiffLine(newLine = 9, text = "next"))))
             server.reply(one)
-            server.reply(ReviewPage(listOf(ReviewDiffLine(newLine = 20, text = "beta"))))
             server.reply(two)
+            server.reply(ReviewPage(listOf(ReviewDiffLine(newLine = 20, text = "beta"))))
+            server.reply(three)
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(503)
+                    .setBody("""{"error":"Installation connection lost"}""")
+            )
             server.reply(marked)
             server.mount()
 
@@ -117,14 +132,18 @@ abstract class CodeReviewCases {
             await("+ next")
             annotate("Avant, ligne 8", old.comment)
             await("Annotations (1)")
+            annotate("Après, ligne 9", next.comment)
+            await("Annotations (2)")
             compose.onNodeWithContentDescription("Retour").performClick()
             click("b.txt")
             await("+ beta")
             annotate("Après, ligne 20", added.comment)
-            click("Annotations (2)")
+            click("Annotations (3)")
             compose.onNodeWithText(old.comment).assertExists()
             compose.onNodeWithText(added.comment).assertExists()
-            click("Envoyer à l’agent (2)")
+            click("Envoyer à l’agent (3)")
+            await("Installation connection lost")
+            click("Envoyer à l’agent (3)")
             await("Annotations envoyées.")
 
             val requests =
@@ -135,11 +154,23 @@ abstract class CodeReviewCases {
                     Json.parseToJsonElement(request.body.readUtf8()).jsonObject
                 }
             assertEquals(
-                listOf("list", "open", "mark", "file", "file", "draft", "file", "draft", "send"),
+                listOf(
+                    "list",
+                    "open",
+                    "mark",
+                    "file",
+                    "file",
+                    "draft",
+                    "draft",
+                    "file",
+                    "draft",
+                    "send",
+                    "send",
+                ),
                 requests.map { it.getValue("action").jsonPrimitive.content },
             )
             assertEquals(JsonPrimitive(1), requests[4]["offset"])
-            listOf(old, added)
+            listOf(old, next, added)
                 .zip(requests.filter { it["action"] == JsonPrimitive("draft") })
                 .forEach { (expected, saved) ->
                     assertEquals(JsonPrimitive(expected.path), saved["path"])
@@ -147,7 +178,8 @@ abstract class CodeReviewCases {
                     assertEquals(JsonPrimitive(expected.side), saved["side"])
                     assertEquals(JsonPrimitive(expected.comment), saved["comment"])
                 }
-            assertEquals(JsonPrimitive("two"), requests.last()["version"])
+            assertEquals(JsonPrimitive("three"), requests.last()["version"])
+            assertEquals(requests[requests.lastIndex - 1], requests.last())
         }
     }
 
@@ -160,6 +192,7 @@ abstract class CodeReviewCases {
             server.reply(ReviewList(listOf(revision)))
             server.reply(detail)
             server.reply(ReviewGuide(revision, "Guide A"))
+            server.reply(ReviewList(listOf(revision)))
             server.reply(ReviewList(listOf(newer, revision)))
             server.reply(detail.copy(latest = false, drafts = listOf(stale)))
             server.reply(detail.copy(latest = false))
@@ -200,6 +233,40 @@ abstract class CodeReviewCases {
             await("Access revoked.")
             compose.onNodeWithText("Check me").assertDoesNotExist()
             compose.onNodeWithText("Atlas · Tour").assertDoesNotExist()
+        }
+    }
+
+    @Test
+    fun newerCaptureBeforeGuideDeliveryIsNeverPresented() {
+        MockWebServer().use { server ->
+            val newer = revision.copy(revision = "rev-b", status = "partial")
+            server.reply(ReviewList(listOf(revision)))
+            server.reply(detail)
+            server.reply(ReviewGuide(revision, "Guide A"))
+            server.reply(ReviewList(listOf(newer, revision)))
+            server.mount()
+            click("Guide de revue")
+            await("Révision antérieure. Revenez à la liste pour ouvrir la dernière version.")
+            compose.onNodeWithText("Guide A").assertDoesNotExist()
+        }
+    }
+
+    @Test
+    fun provisionalCaptureWithoutChatUpdateInvalidatesVisibleGuide() {
+        MockWebServer().use { server ->
+            val newer = revision.copy(revision = "rev-b", status = "partial")
+            server.reply(ReviewList(listOf(revision)))
+            server.reply(detail)
+            server.reply(ReviewGuide(revision, "Guide A"))
+            server.reply(ReviewList(listOf(revision)))
+            server.reply(ReviewList(listOf(newer, revision)))
+            server.mount()
+            click("Guide de revue")
+            await("Guide A")
+            compose.mainClock.advanceTimeBy(5100)
+            await("Révision antérieure. Revenez à la liste pour ouvrir la dernière version.")
+            compose.onNodeWithText("Guide A").assertDoesNotExist()
+            assertEquals(5, server.requestCount)
         }
     }
 }

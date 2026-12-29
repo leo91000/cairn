@@ -29,6 +29,7 @@ import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.*
 import java.time.Instant
 import java.util.UUID
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 @Composable
@@ -52,6 +53,13 @@ internal fun CodeReviewScreen(
             chat.finishedAt,
         ) {
             if (resumed) state.refresh()
+        }
+
+        LaunchedEffect(resumed, state.watchingGuide) {
+            while (resumed && state.watchingGuide) {
+                delay(5000)
+                state.checkGuide()
+            }
         }
 
         Dialog(
