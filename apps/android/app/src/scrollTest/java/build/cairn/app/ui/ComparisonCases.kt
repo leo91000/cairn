@@ -79,10 +79,10 @@ abstract class ComparisonCases {
     private val comparison =
         ModelComparison(
             chatId = PARENT,
-            task = "Réparer le tri",
+            task = "Réparer le tri ⟦masqué 1⟧",
             revision = base,
             branch = "main",
-            tests = listOf("test-a", "test-b"),
+            tests = listOf("test-a [secret retiré]", "test-b"),
             maxConcurrentTasks = 1,
             stopped = false,
             candidates = listOf(first, second),
@@ -267,15 +267,30 @@ abstract class ComparisonCases {
 
                 fun prepareLaunch() {
                     await(hasSetTextAction() and isEnabled())
-                    compose.onNode(hasSetTextAction()).performTextInput(comparison.task)
+                    compose
+                        .onNode(hasSetTextAction())
+                        .performTextInput("Réparer le tri ghp_0123456789abcdefghij")
+                    compose.onNodeWithTag("secret-review").performClick()
+                    compose
+                        .onNodeWithText("Ce n’est pas un secret · Inclure")
+                        .performScrollTo()
+                        .performClick()
+                    compose.onNodeWithText("Fermer").performClick()
                     await(hasTestTag("compare-models"))
                     compose.onNodeWithTag("compare-models").performClick()
                     await(hasTestTag("comparison-tests"))
+                    compose.onNode(hasText(comparison.task) and !hasSetTextAction()).assertExists()
+                    compose
+                        .onNodeWithText("restent masqués pour les deux modèles", substring = true)
+                        .assertExists()
                     compose.onNodeWithText("Candidat A · compte déconnecté").assertExists()
                     compose
                         .onNodeWithTag("comparison-tests")
                         .performScrollTo()
-                        .performTextInput("test-a\ntest-b")
+                        .performTextInput("test-a Bearer SyntheticFixture000\ntest-b")
+                    compose
+                        .onNodeWithTag("comparison-tests")
+                        .assertTextContains(comparison.tests.joinToString("\n"))
                     await(hasTestTag("comparison-preview") and isEnabled())
                     compose.onNodeWithTag("comparison-preview").performScrollTo().performClick()
                     await(hasTestTag("comparison-start") and isEnabled())
@@ -386,6 +401,28 @@ abstract class ComparisonCases {
                 compose.runOnIdle { store.clear() }
             }
         }
+    }
+
+    @Test
+    fun restoredLaunchCannotRetainOrResendUnprotectedText() {
+        val safe =
+            StartModelComparisonInput(
+                agentId = LEFT,
+                projectId = PROJECT,
+                candidates = comparison.candidates.map { it.requested },
+                revision = base,
+                requestId = PARENT,
+                task = comparison.task,
+                tests = comparison.tests,
+                maxConcurrentTasks = 1,
+            )
+        val sensitive = "ghp_0123456789abcdefghij"
+        fun restored(request: StartModelComparisonInput) =
+            ComposerState(ChatDraft(text = request.task, comparison = request)).draft("page")
+
+        assertEquals(safe, restored(safe).comparison)
+        assertNull(restored(safe.copy(task = sensitive)).comparison)
+        assertNull(restored(safe.copy(tests = listOf("test-a $sensitive"))).comparison)
     }
 
     @Test

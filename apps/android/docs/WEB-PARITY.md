@@ -19,6 +19,11 @@ or local logout. Re-entering the same task and settings at the same revision
 reuses the launch ID. Reopening the comparison restores pending retry IDs.
 Only a digest of the launch input is saved alongside the scoped ID.
 
+Both clients keep hidden passages masked in both trials, even when the user has
+reviewed them for inclusion in an ordinary message. Common test inputs use
+the same protection as other secondary inputs. Canceling the preview leaves
+the ordinary draft and its review intact.
+
 ## Private browser requests and draft protection (2026-12-29)
 
 Both clients replace likely credentials with numbered markers before storing a

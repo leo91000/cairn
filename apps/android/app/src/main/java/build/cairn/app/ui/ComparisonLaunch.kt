@@ -7,6 +7,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
@@ -119,6 +120,9 @@ internal fun ComparisonCandidate.description() =
     listOfNotNull(providerLabel(provider), model, reasoning?.let(::effortLabel), speed)
         .joinToString(" · ")
 
+internal fun StartModelComparisonInput.safeComparisonText() =
+    !sensitiveText.containsMatchIn(task) && tests.none { sensitiveText.containsMatchIn(it) }
+
 @Composable
 internal fun CompareModels(
     vm: CairnViewModel,
@@ -146,9 +150,12 @@ internal fun CompareModels(
     }
     if (!sheet) return
 
+    // Review consent covers an ordinary send only. Both trials receive the visible markers.
     val task = composer.text.trim()
     val problem =
         when {
+            !composer.ready || sensitiveText.containsMatchIn(task) ->
+                "Retirez les passages sensibles avant de comparer les modèles."
             composer.planning || goalCommand(task) != null ->
                 "Utilisez une consigne simple, sans plan ni objectif."
             composer.attachments.isNotEmpty() || composer.rejected.isNotEmpty() ->
@@ -184,13 +191,19 @@ internal fun CompareModels(
                 return@Column
             }
             Text(task, style = MaterialTheme.typography.bodyMedium)
+            if (hiddenMarker.containsMatchIn(task))
+                Text(
+                    "Les passages masqués restent masqués pour les deux modèles, même si vous avez choisi de les inclure dans un message.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
             val previous =
                 composer.comparison?.takeIf {
                     it.task == task && it.agentId == agent.id && it.projectId == project.id
                 }
-            var preview by remember {
-                mutableStateOf<Pair<ComparisonBase, StartModelComparisonInput>?>(null)
-            }
+            var preview by
+                remember(task, agent.id, project.id) {
+                    mutableStateOf<Pair<ComparisonBase, StartModelComparisonInput>?>(null)
+                }
             val launch = previous ?: preview?.second
             val holder = rememberSaveableStateHolder()
             if (launch == null) {
@@ -228,6 +241,9 @@ internal fun CompareModels(
                     onClick = {
                         vm.perform {
                             sendingDraft(draftKey) {
+                                require(launch.safeComparisonText()) {
+                                    "Retirez les passages sensibles de la consigne et des tests."
+                                }
                                 val target = api
                                 val parent =
                                     comparisonReceipts.launch(vm.state.value, launch) { request ->
@@ -306,7 +322,16 @@ private fun ComparisonSetup(
             }
             ?.provider ?: provider
     var second by rememberForm(ComparisonChoice(other))
-    var commands by rememberSaveable { mutableStateOf("") }
+    var commands by
+        rememberSaveable(
+            stateSaver =
+                Saver<String, String>(
+                    save = { protectedComment(it) },
+                    restore = { protectedComment(it) },
+                )
+        ) {
+            mutableStateOf("")
+        }
     var parallel by rememberSaveable { mutableStateOf(false) }
     val candidates =
         listOf(first, second).mapNotNull { it.resolve(agent, state.modelCatalog(it.provider)) }
@@ -318,13 +343,16 @@ private fun ComparisonSetup(
                 "Les deux configurations doivent être différentes."
             tests.size !in 1..8 || tests.any { it.codePointCount(0, it.length) > 500 } ->
                 "Indiquez de 1 à 8 commandes de 500 caractères maximum."
+            tests.any { sensitiveText.containsMatchIn(it) } ->
+                "Retirez les passages sensibles des tests."
             else -> null
         }
     CandidatePicker(vm, state, agent, "Candidat A", first) { first = it }
     CandidatePicker(vm, state, agent, "Candidat B", second) { second = it }
+    val (input, change) = protectedEditor(commands) { commands = it }
     OutlinedTextField(
-        value = commands,
-        onValueChange = { commands = it },
+        value = input,
+        onValueChange = change,
         label = { Text("Tests communs") },
         supportingText = { Text("Une commande locale par ligne") },
         enabled = !state.busy,

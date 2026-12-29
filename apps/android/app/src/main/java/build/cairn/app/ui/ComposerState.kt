@@ -101,7 +101,7 @@ private constructor(
 
     /** The conversation created for a first message that has yet to reach it. */
     var createdId by mutableStateOf(draft.created)
-    var comparison by mutableStateOf(draft.comparison)
+    var comparison by mutableStateOf(draft.comparison?.takeIf { it.safeComparisonText() })
 
     var provider by mutableStateOf(draft.provider)
     var model by mutableStateOf(draft.model)
