@@ -407,8 +407,12 @@ def before(root, key, previous):
         refs = git("for-each-ref", "--count=1024", "--format=%(objectname)",
                    "refs/heads", "refs/remotes").decode().splitlines()
         known = {sha for sha in refs if OID.fullmatch(sha)}
-        known.update(sha for sha, _ in history("--all", 512))
+        events = list(history("--all", 512))
+        known.update(sha for sha, _ in events)
         snapshot["known"] = sorted(known)
+        # A rebase that drops every pick can finish at an already known
+        # upstream tip. Distinguish that from a rebase before the turn.
+        snapshot["rebased"] = sorted({sha for sha, action in events if REBASE_FINISH.fullmatch(action)})
     data = encode(snapshot)
     if len(data) > MAX_STATE:
         raise Unavailable
@@ -673,14 +677,22 @@ def merge_base(first, second):
     return bases[0]
 
 
-def history(ref="HEAD", limit=128):
+REBASE_FINISH = re.compile(rb"(?:rebase|pull(?: .+?)?) \(finish\): (refs/heads/\S+) onto ([a-f0-9]+)")
+
+
+def history(ref="HEAD", limit=128, selectors=False):
     # Reflog subjects can contain credentials. Only inspect operation prefixes
     # here, never return or store the subjects.
-    records = git("reflog", "show", "-n", str(limit), "--format=%H%x09%gs", ref, "--")
+    fmt = "--format=%H%x09%gD%x09%gs" if selectors else "--format=%H%x09%gs"
+    records = git("reflog", "show", "-n", str(limit), fmt, ref, "--")
     for record in records.splitlines():
         sha, _, subject = record.partition(b"\t")
         if OID.fullmatch(sha.decode()):
-            yield sha.decode(), subject
+            if selectors:
+                selector, _, subject = subject.partition(b"\t")
+                yield sha.decode(), subject, selector
+            else:
+                yield sha.decode(), subject
 
 
 def opened_seed(digest, branch):
@@ -791,21 +803,95 @@ def integrated_imports(paths, topic, incoming, result, rebase=False):
     return BranchHistory(current.checkout, combined, rebases | other.rebases)
 
 
-def import_parents(base, head, log):
+def linked_histories(start, events, tips, deadline):
+    # A linked checkout has its own HEAD. Its branch reflog survives removal
+    # of the worktree and records both the previous tip and the exact result.
+    # Use only the shared, bounded reflog sample. Never open another checkout.
+    branches = collections.defaultdict(dict)
+    for sha, action, selector in events:
+        match = re.fullmatch(rb"(refs/heads/\S+)@\{(\d{1,3})\}", selector)
+        if match:
+            branches[match[1]][int(match[2])] = sha, action
+    prior = set(start.get("rebased", start.get("known", ())))
+    relevant = {}
+    for ref, entries in branches.items():
+        if (any(sha in tips for sha, _ in entries.values())
+                and any(sha not in prior and REBASE_FINISH.fullmatch(action)
+                        for sha, action in entries.values())):
+            relevant[ref] = entries
+    if not relevant:
+        return {}
+
+    # Verify all ordinary follow-up commits with a single bounded lookup.
+    commits = {sha for entries in relevant.values() for sha, _ in entries.values()}
+    records = git("rev-list", "--parents", "--no-walk=unsorted", *sorted(commits), "--")
+    parents = {}
+    for line in records.decode().splitlines():
+        sha, *sources = line.split()
+        parents[sha] = sources
+
+    histories = collections.defaultdict(dict)
+    checks = 128
+    for ref, entries in relevant.items():
+        branch = None
+        for index in sorted(entries, reverse=True):
+            sha, action = entries[index]
+            if index + 1 not in entries:
+                branch = None
+                continue
+            previous = entries[index + 1][0]
+            finish = REBASE_FINISH.fullmatch(action)
+            if finish and finish[1] == ref and sha not in prior:
+                target = finish[2].decode()
+                if not checks or time.monotonic() >= deadline or not OID.fullmatch(target):
+                    raise Unavailable
+                checks -= 1
+                if merge_base(sha, target) != target:
+                    raise Unavailable
+                original = branch or BranchHistory(previous, {})
+                branch = integrated_imports({previous: original}, previous, target, sha, rebase=True)
+            elif parents.get(sha) != [previous]:
+                branch = None
+            if branch and sha in tips:
+                histories[sha][ref] = branch
+    return histories
+
+
+def linked_history(histories, sha, action):
+    candidates = histories.get(sha, {})
+    for ref, branch in candidates.items():
+        # A dropped replay can end at exactly the remote tip. A merge of
+        # that remote ref alone must not inherit the linked resolution.
+        name = ref.removeprefix(b"refs/heads/")
+        if (action.startswith((b"merge " + name + b":", b"merge " + ref + b":"))
+                or action.endswith((b" (start): checkout " + name, b" (start): checkout " + ref))):
+            return branch
+    if len(candidates) == 1:
+        branch = next(iter(candidates.values()))
+        if all(target != sha for _, target in branch.rebases):
+            return branch
+    return None
+
+
+def import_parents(start, head, log, pending, events, deadline):
     # Walk forward, retaining the imports that led to each visited tip.
     # A checkout can leave a branch and later return to it via either a
     # fast-forward or a merge. Neither operation invalidates the history
     # of the branch being integrated, including a rebase that rewrote it.
+    base = start["head"]
     paths = {base: BranchHistory(base, {})}
     parents = {}
-    pending = resolve("MERGE_HEAD")
-    if head == base and not pending:
-        return paths[base]
     commits = sorted({sha for sha, _ in log})
     records = git("rev-list", "--parents", "--no-walk=unsorted", *commits, "--")
     for record in records.decode().splitlines():
         sha, *sources = record.split()
         parents[sha] = sources
+    tips = {sha for sha, action in log[:-1] if action.startswith((b"checkout: ", b"rebase: checkout "))
+            or action.endswith(b": Fast-forward") or b" (start): checkout " in action}
+    tips.update(sources[1] for sources in parents.values() if len(sources) == 2)
+    if pending:
+        tips.add(pending)
+    linked = linked_histories(start, events, tips, deadline)
 
     rebasing = None
     for index in reversed(range(len(log) - 1)):
@@ -815,6 +901,9 @@ def import_parents(base, head, log):
         if step and step[1] == b"start":
             if rebasing:
                 raise Unavailable
+            branch = linked_history(linked, sha, action)
+            if branch:
+                paths.setdefault(sha, branch)
             rebasing = index, sha
             continue
         if rebasing:
@@ -839,13 +928,14 @@ def import_parents(base, head, log):
         if action.startswith((b"checkout: ", b"rebase: checkout ")):
             # A checkout selects a different starting tree. Its origin
             # still needs verification before it can replace the baseline.
-            paths.setdefault(sha, BranchHistory(sha, {}))
+            paths.setdefault(sha, linked_history(linked, sha, action) or BranchHistory(sha, {}))
             continue
         if re.fullmatch(rb"(?:pull|merge)(?: .*)?: Fast-forward", action):
             if merge_base(previous, sha) != previous:
                 raise Unavailable
             if sha not in paths:
-                paths[sha] = integrated_imports(paths, previous, sha, sha)
+                paths[sha] = (linked_history(linked, sha, action)
+                              or integrated_imports(paths, previous, sha, sha))
             continue
         if action.startswith(b"commit (amend):"):
             if commit_parents(sha) != commit_parents(previous):
@@ -861,7 +951,11 @@ def import_parents(base, head, log):
             paths[sha] = paths[previous]
             continue
 
-        paths[sha] = integrated_imports(paths, previous, sources[1], sha)
+        incoming = sources[1]
+        branch = linked_history(linked, incoming, action)
+        if branch:
+            paths.setdefault(incoming, branch)
+        paths[sha] = integrated_imports(paths, previous, incoming, sha)
 
     if rebasing:
         begin, target = rebasing
@@ -873,6 +967,9 @@ def import_parents(base, head, log):
     if head not in paths:
         raise Unavailable
     if pending:
+        branch = linked_history(linked, pending, b"")
+        if branch:
+            paths.setdefault(pending, branch)
         return integrated_imports(paths, head, pending, None)
     return paths[head]
 
@@ -899,7 +996,7 @@ def turn_boundary(start, log):
     return matches[0]
 
 
-def turn_commits(start, log, boundary):
+def turn_commits(start, log, boundary, shared):
     # --all includes linked-worktree HEADs and local branches. A branch
     # reflog can outlive its worktree, but deleting both removes that evidence.
     known = set(start.get("known", [])) | {start["head"]}
@@ -915,7 +1012,7 @@ def turn_commits(start, log, boundary):
             tips = git("config", "--local", "--no-includes", "--get",
                        "cairn.reviewInitialTips").decode("ascii", "replace").splitlines()
             initial.update(tip for tip in tips[:1024] if OID.fullmatch(tip))
-    events = log[:boundary] + list(history("--all", 512))
+    events = log[:boundary] + [(sha, action) for sha, action, _ in shared]
     local = {sha for sha, action in events
              if action.startswith((b"commit:", b"commit (", b"cherry-pick:", b"revert:"))
              or re.match(rb"^(?:pull|merge)(?: .*)?: Merge made by ", action)
@@ -1126,11 +1223,15 @@ def exclude_imports(view, initial, final, start, conflicts, warnings, contents, 
     try:
         log = list(history())
         boundary = turn_boundary(start, log)
-        branch = import_parents(start["head"], view["head"], log[:boundary + 1])
+        pending = resolve("MERGE_HEAD")
+        if view["head"] == start["head"] and not pending:
+            return
+        shared = list(history("--all", 512, selectors=True))
+        branch = import_parents(start, view["head"], log[:boundary + 1], pending, shared, deadline)
         operations = branch.imports
         if not operations and branch.checkout == start["head"]:
             return
-        local, verified = turn_commits(start, log, boundary)
+        local, verified = turn_commits(start, log, boundary, shared)
         for topic, target in sorted(branch.rebases):
             conflicts.update(replay_conflicts(topic, target, warnings, deadline))
         if branch.checkout != start["head"]:

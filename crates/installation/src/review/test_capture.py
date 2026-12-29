@@ -1171,6 +1171,128 @@ class Capture(unittest.TestCase):
         self.assertEqual([], view["files"])
         self.assertIn("imports excluded", str(view["warnings"]))
 
+    def prepare_linked_rebase(self):
+        self.prepare_pull()
+        self.commit_in_worktree()
+        self.before()
+        self.git("fetch", "origin")
+
+    def linked_edit(self, path, text):
+        self.write("../linked/" + path, text + "\n")
+        self.git("-C", "../linked", "commit", "-am", "Work during the turn")
+
+    def check_linked_rebase(self, path, old, new, strategy="--ff-only"):
+        self.git("merge", strategy, "--no-edit", "linked-topic")
+        view = self.after()
+        self.assertEqual([path], [f["path"] for f in view["files"]])
+        self.assertEqual([old, new], [line["text"] for line in view["files"][0]["lines"]])
+        self.assertEqual(["Unchanged upstream imports excluded."], view["warnings"])
+
+    def test_linked_rebase_excludes_unchanged_replay(self):
+        self.prepare_linked_rebase()
+        self.git("-C", "../linked", "rebase", "origin/main")
+        self.git("merge", "--ff-only", "linked-topic")
+        view = self.after()
+        self.assertEqual([], view["files"])
+        self.assertEqual(["Unchanged upstream imports excluded."], view["warnings"])
+
+    def test_linked_rebase_keeps_commit_before_replay(self):
+        self.prepare_linked_rebase()
+        self.linked_edit("b.txt", "before rebase")
+        self.git("-C", "../linked", "rebase", "origin/main")
+        self.check_linked_rebase("b.txt", "before", "before rebase")
+
+    def test_linked_rebase_keeps_commit_after_replay(self):
+        self.prepare_linked_rebase()
+        self.git("-C", "../linked", "rebase", "origin/main")
+        self.linked_edit("b.txt", "after rebase")
+        self.check_linked_rebase("b.txt", "before", "after rebase")
+
+    def test_primary_rebase_onto_rebased_linked_branch_keeps_new_work(self):
+        self.prepare_linked_rebase()
+        self.git("-C", "../linked", "rebase", "origin/main")
+        self.linked_edit("b.txt", "after rebase")
+        self.git("rebase", "linked-topic")
+        view = self.after()
+        self.assertEqual(["b.txt"], [f["path"] for f in view["files"]])
+        self.assertEqual(["Unchanged upstream imports excluded."], view["warnings"])
+
+    def test_linked_rebase_of_branch_created_during_turn_keeps_first_edit(self):
+        self.prepare_pull()
+        self.before()
+        self.commit_in_worktree()
+        self.git("fetch", "origin")
+        self.git("-C", "../linked", "rebase", "origin/main")
+        self.git("merge", "--ff-only", "linked-topic")
+        view = self.after()
+        self.assertEqual(["a.txt"], [f["path"] for f in view["files"]])
+        self.assertEqual("worktree edit", view["files"][0]["lines"][-1]["text"])
+        self.assertEqual(["Unchanged upstream imports excluded."], view["warnings"])
+
+    def test_linked_rebase_uses_original_lines_for_same_file_followup(self):
+        self.prepare_linked_rebase()
+        self.git("-C", "../linked", "rebase", "origin/main")
+        self.linked_edit("a.txt", "after rebase")
+        self.check_linked_rebase("a.txt", "worktree edit", "after rebase")
+
+    def test_removed_linked_worktree_keeps_branch_evidence_before_and_after_rebase(self):
+        self.prepare_linked_rebase()
+        self.linked_edit("a.txt", "before rebase")
+        self.git("-C", "../linked", "rebase", "origin/main")
+        self.linked_edit("a.txt", "after rebase")
+        self.git("worktree", "remove", "../linked")
+        self.check_linked_rebase("a.txt", "worktree edit", "after rebase", "--no-ff")
+
+    def test_removed_linked_worktree_and_branch_keep_unverified_replayed_commits(self):
+        self.prepare_linked_rebase()
+        self.linked_edit("a.txt", "before rebase")
+        self.git("-C", "../linked", "rebase", "origin/main")
+        self.linked_edit("b.txt", "after rebase")
+        self.git("merge", "--ff-only", "linked-topic")
+        self.git("worktree", "remove", "../linked")
+        self.git("branch", "-d", "linked-topic")
+        view = self.after()
+        self.assertEqual(["a.txt", "b.txt"], [f["path"] for f in view["files"]])
+        self.assertEqual(["before rebase", "after rebase"], [f["lines"][-1]["text"] for f in view["files"]])
+        self.assertIn("origin could not be verified", str(view["warnings"]))
+
+    def resolve_linked_rebase(self):
+        self.prepare_pull()
+        self.commit_in_worktree()
+        self.write("../repo/a.txt", "upstream\n")
+        self.git("-C", "../repo", "commit", "-am", "Competing edit")
+        self.git("fetch", "origin")
+        self.before()
+        self.git("-C", "../linked", "rebase", "origin/main", status=1)
+        self.git("-C", "../linked", "checkout", "--ours", "a.txt")
+        self.git("-C", "../linked", "add", "a.txt")
+        self.git("-C", "../linked", "rebase", "--continue")
+        self.assertEqual(self.git("rev-parse", "origin/main"), self.git("rev-parse", "linked-topic"))
+
+    def test_linked_rebase_preserves_resolution_even_when_pick_disappears(self):
+        self.resolve_linked_rebase()
+        self.git("merge", "--ff-only", "linked-topic")
+        view = self.after()
+        self.assertEqual(["a.txt"], [f["path"] for f in view["files"]])
+        self.assertEqual(["worktree edit", "upstream"], [line["text"] for line in view["files"][0]["lines"]])
+        self.assertIn("Mixed", str(view["warnings"]))
+
+    def test_merging_remote_tip_does_not_inherit_separate_worktree_resolution(self):
+        self.resolve_linked_rebase()
+        self.git("merge", "--ff-only", "origin/main")
+        view = self.after()
+        self.assertEqual([], view["files"])
+        self.assertEqual(["Unchanged upstream imports excluded."], view["warnings"])
+
+    def test_linked_rebase_before_turn_is_not_replayed_as_new_resolution(self):
+        self.resolve_linked_rebase()
+        self.key = uuid.uuid4().hex
+        self.before()
+        self.git("merge", "--ff-only", "linked-topic")
+        view = self.after()
+        self.assertEqual([], view["files"])
+        self.assertEqual(["Unchanged upstream imports excluded."], view["warnings"])
+
     def test_preexisting_local_branch_is_not_current_turn_work(self):
         self.git("checkout", "-b", "topic")
         self.write("a.txt", "earlier work\n")
