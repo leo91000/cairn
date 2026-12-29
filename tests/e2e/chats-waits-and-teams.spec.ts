@@ -26,9 +26,9 @@ function scheduledWakeup(messageId: string, reason: string) {
   }
 }
 
-async function sendAndWaitForHttpSuccess(workspace: Workspace, chatId: string, text: string) {
+async function sendAndWaitForHttpSuccess(workspace: Workspace, chatId: string, text: string, timeout = 15000) {
   await workspace.api(`/api/chats/${chatId}/messages`, 'POST', { id: randomUUID(), text })
-  await expect.poll(async () => (await workspace.api(`/api/chats/${chatId}`)).execution?.status, { timeout: 15000 }).toBe('succeeded')
+  await expect.poll(async () => (await workspace.api(`/api/chats/${chatId}`)).execution?.status, { timeout }).toBe('succeeded')
 }
 
 async function captureLayouts(target: Locator, prefix: string) {
@@ -434,8 +434,10 @@ test('a large grouped wait pages through every condition and resumes once all ar
 })
 
 test('verbose tool calls keep their action steps with abbreviated details', async ({ page, workspace }) => {
+  // The worker processes 60 command results of 100 kB each before the UI can open the finished turn.
+  test.setTimeout(60000)
   const chat = await workspace.api('/api/chats', 'POST', {})
-  await sendAndWaitForHttpSuccess(workspace, chat.id, 'fixture:verbose-tools')
+  await sendAndWaitForHttpSuccess(workspace, chat.id, 'fixture:verbose-tools', 30000)
   await signIn(page, `/chats/${chat.id}`)
   await expect(page.getByText('Ready for the next step.', { exact: false }).last()).toBeVisible()
   const actions = page.getByTestId('agent-actions').filter({ hasText: /ran \d+ commands?/i })
