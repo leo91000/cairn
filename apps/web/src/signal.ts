@@ -47,6 +47,7 @@ export interface FilItem {
   pendingQuestions?: number
   /** Latest observed activity that a snooze is allowed to cover. */
   snoozeAt?: number
+  quotaWait?: boolean
   /** The opening of the agent's final message, for finished work not read yet. */
   preview?: string
   chatId: string
@@ -144,6 +145,7 @@ export function filOf(
       chatId: chat.id,
       readAt: readTimestamp,
       snoozeAt: Math.max(readTimestamp, chat.lastActivityAt ?? 0),
+      ...(isQuotaWait(chat) ? { quotaWait: true } : {}),
       unread,
       requester,
       originRule: chat.originRule ?? undefined,
@@ -152,7 +154,7 @@ export function filOf(
       waiting.push({
         ...base,
         kind: 'snoozed',
-        subtitle: 'Snoozed',
+        subtitle: chat.snoozeTrigger === 'quota' ? 'Until quota returns' : chat.snoozeTrigger === 'attention' ? 'Until you’re needed' : 'Snoozed',
         wakeAt: snoozedUntil,
       })
     }

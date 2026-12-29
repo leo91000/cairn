@@ -1,0 +1,155 @@
+import type { SearchChatsInput } from '../../../packages/contracts/generated/typescript/SearchChatsInput'
+import type { SearchHit } from '../../../packages/contracts/generated/typescript/SearchHit'
+import type { FilItem } from '../src/signal'
+import {
+  afterEach,
+  beforeEach,
+  expect,
+  it,
+  vi,
+} from 'vitest'
+import { effectScope, nextTick, shallowRef } from 'vue'
+import {
+  conversationQueue,
+  filteredConversations,
+  matchingTitles,
+  sameObservation,
+} from '../src/conversation-organizer'
+import { useConversationSearch } from '../src/conversation-search'
+
+const mocks = vi.hoisted(() => ({ api: vi.fn(), track: vi.fn() }))
+vi.mock('../src/api', () => ({ api: mocks.api }))
+vi.mock('../src/analytics', () => ({ analytics: { track: mocks.track } }))
+
+function item(chatId: string, attrs: Partial<FilItem> = {}): FilItem {
+  return {
+    key: `chat:${chatId}`,
+    title: chatId,
+    subtitle: '',
+    agent: 'Writer',
+    agentKey: 'writer',
+    kind: 'recent',
+    project: null,
+    chatId,
+    at: 1,
+    to: `/chats/${chatId}`,
+    ...attrs,
+  }
+}
+
+it('matches quoted phrases, folds whitespace and preserves accents in local titles', () => {
+  const title = item('one', { title: 'Café: Migration\n sans   interruption' })
+  const other = item('two', { title: 'Migration and Café' })
+  expect(matchingTitles([title, other], '"migration SANS" CAFÉ')).toEqual([title])
+  expect(matchingTitles([title, other], 'CAFE')).toEqual([])
+  expect(matchingTitles([title, other], '"   "')).toEqual([])
+  expect(matchingTitles([title, other], 'Café migration')).toEqual([title, other])
+})
+
+it('intersects group membership with project, agent and the visible list', () => {
+  const a = item('a', { projectId: 'team' })
+  const b = item('b', { projectId: 'team', agentKey: 'custom' })
+  const c = item('c', { projectId: 'other' })
+  const group = { id: 'release', name: 'Release', chatIds: ['a', 'c', 'deleted'] }
+  expect(filteredConversations([a, b, c], '', '', group)).toEqual([a, c])
+  expect(filteredConversations([a, b, c], 'team', 'writer', group)).toEqual([a])
+  expect(filteredConversations([a, b, c], 'team', 'custom', group)).toEqual([])
+})
+
+it('keeps queue order stable until refreshed, while respecting eligibility and observed reads', () => {
+  const older = item('old', { at: 3, unread: true, readAt: 3 })
+  const newer = item('new', { at: 8, unread: true, readAt: 8 })
+  const question = item('help', { kind: 'question' })
+  const snooze = item('reminder', { kind: 'snoozed', wakeAt: 100 })
+  const rows = [older, newer, question, snooze]
+  expect(conversationQueue(rows, 'all', 'priority', [])).toEqual([question, newer, older, snooze])
+  expect(conversationQueue(rows, 'unread', 'newest', ['old'])).toEqual([older, newer])
+  expect(conversationQueue(rows, 'unread', 'newest', [])).toEqual([newer, older])
+  expect(conversationQueue(rows, 'needs', 'oldest', [])).toEqual([question])
+  expect(conversationQueue(rows, 'snoozed', 'title', [])).toEqual([snooze])
+  expect(sameObservation(older, { ...older, readAt: 4 })).toBe(false)
+  expect(sameObservation(snooze, { ...snooze, wakeAt: 101 })).toBe(false)
+  expect(sameObservation(older, undefined)).toBe(false)
+})
+
+function hit(occurrence: number): SearchHit {
+  return {
+    anchor: { chatId: 'chat', source: 'agent', entryId: 'entry', revision: 'v1', occurrence },
+    title: 'Private title',
+    before: 'Before',
+    matched: 'Sensitive phrase',
+    after: 'After',
+    updatedAt: 1,
+  }
+}
+
+const page = (hits: SearchHit[], nextCursor: string | null = null) => ({ hits, nextCursor, stale: false })
+
+function start() {
+  const scope = effectScope()
+  const input = shallowRef<SearchChatsInput>({ query: 'Sensitive phrase', projectId: 'project' })
+  const items = shallowRef([item('chat')])
+  const search = scope.run(() => useConversationSearch(input, items))!
+  return { scope, search, input, items }
+}
+
+beforeEach(() => {
+  vi.resetAllMocks()
+  vi.useFakeTimers()
+})
+afterEach(() => vi.useRealTimers())
+
+it('continues past empty pages and revalidates the precise anchor without reporting private text', async () => {
+  mocks.api.mockResolvedValueOnce(page([], 'cursor')).mockResolvedValueOnce(page([hit(0), hit(1)]))
+    .mockResolvedValueOnce(page([hit(1)]))
+  const { search, scope } = start()
+  await vi.advanceTimersByTimeAsync(300)
+  expect(search.hits.value).toHaveLength(2)
+  expect(JSON.parse(mocks.api.mock.calls[1][1].body).cursor).toBe('cursor')
+  await search.load(hit(1).anchor)
+  expect(search.passage.value).toEqual(hit(1))
+  expect(search.index.value).toBe(1)
+  expect(JSON.parse(mocks.api.mock.calls[2][1].body)).toEqual({ query: 'Sensitive phrase', projectId: 'project', open: hit(1).anchor })
+  expect(mocks.track.mock.calls).toEqual([
+    ['conversation_search_completed', { result_count: 2, filtered: true }],
+    ['conversation_passage_opened', { source: 'agent' }],
+  ])
+  scope.stop()
+})
+
+it('rejects a stale occurrence and can return directly to the remaining results', async () => {
+  mocks.api.mockResolvedValueOnce(page([hit(0), hit(1)])).mockResolvedValueOnce({ ...page([]), stale: true })
+  const { search, scope } = start()
+  await vi.advanceTimersByTimeAsync(300)
+  await search.load(hit(0).anchor)
+  expect(search.error.value).toMatch(/changed/)
+  expect(search.passage.value).toBeUndefined()
+  search.back()
+  expect(search.hits.value).toEqual([hit(1)])
+  scope.stop()
+})
+
+it('cannot restore a deleted passage or publish a stale response after a scope change', async () => {
+  const pending = Promise.withResolvers<unknown>()
+  mocks.api.mockResolvedValueOnce(page([hit(0)])).mockReturnValueOnce(pending.promise)
+  const { search, scope, items } = start()
+  await vi.advanceTimersByTimeAsync(300)
+  const opening = search.load(hit(0).anchor)
+  items.value = []
+  await nextTick()
+  pending.resolve(page([hit(0)]))
+  await opening
+  expect(search.passage.value).toBeUndefined()
+  expect(search.hits.value).toEqual([])
+  expect(search.error.value).toMatch(/no longer available/)
+  scope.stop()
+
+  const old = Promise.withResolvers<unknown>()
+  mocks.api.mockReturnValueOnce(old.promise)
+  const active = start()
+  await vi.advanceTimersByTimeAsync(300)
+  active.scope.stop()
+  old.resolve(page([hit(0)]))
+  await nextTick()
+  expect(active.search.hits.value).toEqual([])
+})

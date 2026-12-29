@@ -1,10 +1,12 @@
 <script setup lang="ts">
 import type { LocationQueryRaw, NavigationFailure } from 'vue-router'
+import type { SnoozeTrigger } from '../../../packages/contracts/generated/typescript/SnoozeTrigger'
 import type { IconName } from './icons'
 import type { FilConversationOrigin } from './navigation-focus'
 import type Chats from './views/Chats.vue'
 import {
   computed,
+  defineAsyncComponent,
   inject,
   nextTick,
   onBeforeUnmount,
@@ -130,7 +132,20 @@ const emit = defineEmits<{ newComposer: [] }>()
 useAgentPortraits()
 const router = useRouter()
 const route = useRoute()
+const ConversationOrganizer = defineAsyncComponent(() => import('./components/ConversationOrganizer.vue'))
+const organizer = shallowRef<{ query: string, projectId?: string }>()
 const paletteOpen = ref(false)
+
+function organize(query: string, projectId?: string) {
+  closePalette()
+  organizer.value = { query, projectId }
+}
+
+// Discard searches and personal selections even if the shell survives a change of identity.
+watch(() => [state.accountId, state.installationId, state.authenticated, state.signingOut], () => {
+  organizer.value = undefined
+  paletteOpen.value = false
+}, { flush: 'sync' })
 const palette = ref<InstanceType<typeof CommandPalette>>()
 watch(paletteOpen, (open) => {
   if (open)
@@ -175,6 +190,14 @@ const mainLandmark = ref<HTMLElement>()
 const mainScroller = ref<HTMLElement>()
 const sidebarCollapsed = ref(false)
 
+async function joinConversation(to: string) {
+  if (route.path === to)
+    await conversationView.value?.followLatest()
+  else
+    await navigateWorkspace(to, true)
+  organizer.value = undefined
+}
+
 // Only conversations have a control for reopening the desktop sidebar.
 watch(() => route.path.startsWith('/chats'), (inChat) => {
   if (!inChat)
@@ -186,6 +209,8 @@ const connectionOpen = ref(false)
 let connectionOpener: HTMLButtonElement | undefined
 provide(workspaceActionsKey, {
   search: () => { paletteOpen.value = true },
+  organizing: computed(() => !!organizer.value),
+  organize,
   sidebarCollapsed,
   connectionOpen,
   openConnection: (opener) => {
@@ -800,6 +825,7 @@ watch(() => route.fullPath, () => {
 })
 watch(() => route.path, () => {
   connectionOpen.value = false
+  organizer.value = undefined
 })
 
 // Global shortcuts: ⌘K anywhere; single keys only outside fields and dialogs. G starts a chord.
@@ -878,12 +904,14 @@ function openShortcuts() {
   shortcutsOpen.value = true
 }
 
+const snoozeTrigger = ref<SnoozeTrigger | ''>('')
 const snoozeNow = ref(Date.now())
 const lastSnoozeKey = ref<string | null>(null)
 const snoozeDeadline = computed(() => scheduledTimestamp(filSnoozeDate.value, Intl.DateTimeFormat().resolvedOptions().timeZone))
 watch(filSnoozing, (item) => {
   if (!item)
     return
+  snoozeTrigger.value = ''
   lastSnoozeKey.value = item.key
   snoozeNow.value = Date.now()
   const timer = window.setInterval(() => {
@@ -920,7 +948,7 @@ function submitSnooze() {
     return
   filSnoozing.value = null
   filSnoozeDate.value = ''
-  void snoozeConversation(item.chatId, item.snoozeAt ?? item.at, deadline)
+  void snoozeConversation(item.chatId, item.snoozeAt ?? item.at, deadline, snoozeTrigger.value || undefined)
 }
 </script>
 
@@ -1250,9 +1278,18 @@ function submitSnooze() {
     :sending="route.path === '/' && conversationView?.sendingFirst"
     @close="closePalette"
     @shortcuts="openShortcuts"
+    @organize="organize"
     @navigate="navigateWorkspace"
     @create="openNewConversation"
     @create-for-agent="(agent, keyboard, opener) => openNewConversation('', keyboard, opener, { agent })"
+  />
+  <ConversationOrganizer
+    v-if="organizer"
+    :key="JSON.stringify(organizer)"
+    :initial="organizer"
+    :fil="fil"
+    @close="organizer = undefined"
+    @join="joinConversation"
   />
   <ShortcutSheet v-if="shortcutsOpen" @close="shortcutsOpen = false" />
   <ConnectionSheet v-if="connectionOpen" :return-focus="connectionReturnFocus" @close="closeConnection" />
@@ -1263,7 +1300,15 @@ function submitSnooze() {
     @close="filSnoozing = null"
   >
     <form class="grid gap-4 p-5" @submit.prevent="submitSnooze">
+      <label>Bring back on
+        <select v-model="snoozeTrigger">
+          <option value="">New activity</option>
+          <option value="attention">Next request for attention</option>
+          <option v-if="filSnoozing.quotaWait" value="quota">Quota recovery</option>
+        </select>
+      </label>
       <label>Until<input v-model="filSnoozeDate" type="datetime-local" required></label>
+      <small class="text-muted">Returns by this time even if nothing changes, up to 30 days from now.</small>
       <UiButton type="submit" variant="primary" :disabled="snoozeDeadline === null || snoozeDeadline <= snoozeNow">
         Snooze
       </UiButton>

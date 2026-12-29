@@ -36,14 +36,14 @@ function mark(item: ReadObservation): ReadMark {
 /** Marks finished work as read for the signed-in account, on every device. */
 export async function markRead(items: ReadObservation[]) {
   if (!state.authenticated || state.signingOut)
-    return
+    return false
   const unread = items.filter(item => item.snoozedUntil !== undefined || !(localReads[item.key] >= item.at))
   if (!unread.length)
-    return
+    return true
   const current = generation
   for (let offset = 0; offset < unread.length; offset += 200) {
     if (current !== generation)
-      return
+      return false
     const batch = unread.slice(offset, offset + 200)
     const previous = batch.map(item => [item.key, localReads[item.key]] as const)
     for (const item of batch)
@@ -53,7 +53,7 @@ export async function markRead(items: ReadObservation[]) {
     }
     catch (error) {
       if (current !== generation)
-        return
+        return false
       for (const [index, [key, at]] of previous.entries()) {
         if (localReads[key] !== batch[index].at)
           continue
@@ -64,9 +64,11 @@ export async function markRead(items: ReadObservation[]) {
       }
 
       notify((error as Error).message)
-      return
+      return false
     }
   }
+
+  return current === generation
 }
 
 /**

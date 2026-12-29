@@ -1274,6 +1274,8 @@ function observeTurn() {
 watch([detail, live.synced, catchingUp, selectedChatId], observeTurn)
 // The open conversation's finished turns are read while the page is visible.
 useReadWhileOpen(() => {
+  if (workspaceActions?.organizing.value)
+    return null
   const chat = detail.value
   const readAt = chat?.readAt ?? chat?.execution?.finishedAt
   if (!chat || !live.synced.value || catchingUp.value || chat.id !== selectedChatId.value || !readAt)
@@ -1404,6 +1406,7 @@ const edgeSwipe = drawerSwipe((direction) => {
   && !openedSubagent.value && !document.querySelector('dialog:modal, :popover-open'))
 
 defineExpose({
+  followLatest: () => activity.value?.followLatest(),
   newConversation,
   focusNewComposer,
   /** Who would receive words that start a new conversation from here. */

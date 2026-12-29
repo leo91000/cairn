@@ -59,6 +59,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   close: []
   shortcuts: []
+  organize: [query: string]
   navigate: [to: string, keyboard: boolean, opener: HTMLElement | null]
   create: [text: string, keyboard: boolean, opener: HTMLElement | null]
   createForAgent: [agentId: string, keyboard: boolean, opener: HTMLElement | null]
@@ -558,6 +559,13 @@ function cancel() {
           </button>
         </template>
       </div>
+      <button
+        type="button"
+        class="flex shrink-0 items-center gap-2 border-t border-line px-5 py-3 text-left text-sm font-semibold text-accent hover:bg-soft"
+        @click="emit('organize', query)"
+      >
+        <Icon :name="Search" :size="16" />Search messages and plans · Organize groups
+      </button>
       <footer class="flex shrink-0 items-center gap-5 border-t border-line bg-canvas px-5 py-2.5 text-xs text-muted phone:hidden">
         <span class="flex items-center gap-1.5"><kbd class="keycap">↑</kbd><kbd class="keycap">↓</kbd> Move</span>
         <span class="flex items-center gap-1.5"><kbd class="keycap">{{ modifier }}</kbd><kbd class="keycap">↵</kbd> Give as a task</span>

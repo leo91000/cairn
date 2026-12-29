@@ -1,0 +1,180 @@
+import type { Ref } from 'vue'
+import type { SearchAnchor } from '../../../packages/contracts/generated/typescript/SearchAnchor'
+import type { SearchChatsInput } from '../../../packages/contracts/generated/typescript/SearchChatsInput'
+import type { SearchHit } from '../../../packages/contracts/generated/typescript/SearchHit'
+import type { FilItem } from './signal'
+import {
+  computed,
+  onScopeDispose,
+  ref,
+  shallowRef,
+  watch,
+} from 'vue'
+import { searchChats } from '../../../packages/contracts/generated/searchChats'
+import { analytics } from './analytics'
+import { api } from './api'
+import { anchorKey } from './conversation-organizer'
+
+const changed = 'This passage changed or is no longer available. Return to the results or search again.'
+
+/**
+ * Results live only as long as this account's dialog. Every passage is read afresh by
+ * revision and occurrence. The live Fil can withdraw access even during a request.
+ */
+export function useConversationSearch(input: Ref<SearchChatsInput>, items: Ref<FilItem[]>) {
+  const byId = computed(() => new Map(items.value.map(item => [item.chatId, item])))
+  const hits = shallowRef<SearchHit[]>([])
+  const nextCursor = ref<string | null>(null)
+  const busy = ref(false)
+  const error = ref('')
+  const selected = shallowRef<SearchAnchor>()
+  const passage = shallowRef<SearchHit>()
+  const current = computed(() => selected.value && byId.value.get(selected.value.chatId))
+  const index = computed(() => selected.value ? hits.value.findIndex(hit => anchorKey(hit.anchor) === anchorKey(selected.value!)) : -1)
+  let request: AbortController | undefined
+
+  function cancel() {
+    request?.abort()
+    request = undefined
+    busy.value = false
+  }
+
+  onScopeDispose(cancel)
+
+  function back() {
+    cancel()
+    error.value = ''
+    selected.value = undefined
+    passage.value = undefined
+  }
+
+  function reset() {
+    back()
+    hits.value = []
+    nextCursor.value = null
+  }
+
+  watch(byId, (visible) => {
+    hits.value = hits.value.filter(hit => visible.has(hit.anchor.chatId))
+    if (selected.value && !current.value) {
+      cancel()
+      passage.value = undefined
+      error.value = changed
+    }
+  })
+
+  async function load(open?: SearchAnchor) {
+    cancel()
+    const controller = new AbortController()
+    request = controller
+    const { signal } = controller
+    busy.value = true
+    error.value = ''
+    if (open) {
+      selected.value = open
+      passage.value = undefined
+    }
+
+    try {
+      const criteria = input.value
+      const first = !nextCursor.value
+      const start = hits.value.length
+      // Sparse searches may need multiple bounded reads. Leave longer scans under user control.
+      for (let page = 0; page < 5; page++) {
+        const response = await searchChats((path, options) => api(path, { ...options, signal }), {
+          ...criteria,
+          cursor: open ? undefined : nextCursor.value ?? undefined,
+          open,
+        })
+        if (signal.aborted)
+          return
+        if (response.stale) {
+          error.value = open ? changed : 'These results changed. Search again to see the latest matches.'
+          if (open)
+            hits.value = hits.value.filter(hit => anchorKey(hit.anchor) !== anchorKey(open))
+          else
+            nextCursor.value = null
+          return
+        }
+
+        if (open) {
+          if (!current.value || response.hits.length !== 1 || anchorKey(response.hits[0].anchor) !== anchorKey(open)) {
+            error.value = changed
+            return
+          }
+
+          passage.value = response.hits[0]
+          analytics.track('conversation_passage_opened', { source: open.source })
+          return
+        }
+
+        const known = new Set(hits.value.map(hit => anchorKey(hit.anchor)))
+        const added = response.hits.filter(({ anchor }) => byId.value.has(anchor.chatId) && !known.has(anchorKey(anchor)))
+        hits.value = [...hits.value, ...added]
+        nextCursor.value = response.nextCursor
+        if (!nextCursor.value || hits.value.length - start >= 20)
+          break
+      }
+
+      if (first) {
+        analytics.track('conversation_search_completed', {
+          result_count: hits.value.length,
+          filtered: !!(criteria.projectId || criteria.groupId || criteria.agentId || criteria.source || criteria.chatId),
+        })
+      }
+    }
+    catch {
+      if (!signal.aborted)
+        error.value = 'Could not load these results. Check your connection and try again.'
+    }
+    finally {
+      if (!signal.aborted)
+        busy.value = false
+    }
+  }
+
+  function refresh() {
+    reset()
+    if (input.value.query)
+      void load()
+  }
+
+  watch(input, (criteria, _, cleanup) => {
+    reset()
+    if (!criteria.query)
+      return
+    if ([...criteria.query].length > 200) {
+      error.value = 'Use up to 200 characters.'
+      return
+    }
+
+    busy.value = true
+    const timer = setTimeout(() => void load(), 300)
+    cleanup(() => clearTimeout(timer))
+  }, { immediate: true })
+
+  async function next() {
+    if (index.value + 1 >= hits.value.length && nextCursor.value)
+      await load()
+    if (!selected.value || index.value < 0 || error.value)
+      return
+    const hit = hits.value[index.value + 1]
+    if (hit)
+      await load(hit.anchor)
+  }
+
+  return {
+    hits,
+    nextCursor,
+    selected,
+    passage,
+    current,
+    index,
+    error,
+    busy,
+    load,
+    refresh,
+    back,
+    next,
+  }
+}

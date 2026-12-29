@@ -53,6 +53,7 @@ import {
   Clock,
   CornerDownRight,
   FolderGit2,
+  FolderSearch,
   ListFilter,
   MoreHorizontal,
   Search,
@@ -894,12 +895,12 @@ onBeforeUnmount(() => {
         </div>
       </div>
       <div
-        v-if="state.projects.length"
         ref="projectBar"
-        class="mt-1.5 flex"
+        class="mt-1.5 flex items-center gap-1"
         :class="{ 'pl-2.5': embedded }"
       >
         <MenuButton
+          v-if="state.projects.length"
           ref="projectMenu"
           :label="`Show a project: ${shownProject?.name ?? 'All projects'}`"
           menu-label="Show a project"
@@ -948,6 +949,17 @@ onBeforeUnmount(() => {
             </button>
           </template>
         </MenuButton>
+        <button
+          type="button"
+          class="flex h-7 shrink-0 items-center gap-1 rounded-full px-2 text-xs font-medium text-accent hover:bg-soft phone:h-9"
+          aria-label="Search and organize conversations"
+          title="Search messages, manage groups and work through the Fil"
+          data-responsive-nav="fil-organize"
+          @click="workspaceActions?.organize(filter, shownProject?.id)"
+        >
+          <Icon :name="FolderSearch" :size="15" />
+          Organize
+        </button>
       </div>
       <div
         id="fil-search"
