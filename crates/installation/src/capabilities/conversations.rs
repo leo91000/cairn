@@ -166,9 +166,7 @@ impl ChatOperation {
                 let mut proof =
                     super::plugin_packages::Authority::public_scoped(Some(digest), self.scope);
                 if self.mutates_comparison() {
-                    proof = proof
-                        .also_require_public_scope("run")
-                        .also_require_public_scope("read");
+                    proof = proof.also_require_public_scopes(&["run", "read"]);
                 }
                 Some(crate::authorization::Authorization::live(s, proof))
             }
