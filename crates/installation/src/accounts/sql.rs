@@ -230,6 +230,16 @@ impl Db<'_> {
     }
 
     pub fn save_coding_account(&self, a: &Account) -> Result<()> {
+        // The instance name identifies the account in both ACP model pickers.
+        // Apply the same rule to creation and rename inside the writer transaction.
+        if a.provider == Provider::Acp
+            && self.0.prepare_cached(
+                "SELECT 1 FROM coding_agent_accounts WHERE provider='acp' AND name=? COLLATE NOCASE AND id<>?",
+            )?.exists(params![a.name, a.id])?
+        {
+            return Err(crate::error::Error::conflict("Choose a distinct name for each ACP instance."));
+        }
+
         // A managed turn can record exhaustion while a refresh
         // holds an account snapshot across provider I/O. The refresh still
         // saves current usage, but can only replace the exhaustion it observed.

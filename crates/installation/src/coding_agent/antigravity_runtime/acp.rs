@@ -1227,6 +1227,9 @@ impl Session {
                 }
                 if let (Some(guard), Ok(report)) = (&self.catalog, &result) {
                     guard.check(report)?;
+                    // Keep the pending response so the interrupted-answer path
+                    // withholds incomplete secrets at an output boundary.
+                    generic_runtime::check_stop(report)?;
                 }
                 let (status, error, acknowledged) = match &result {
                     Ok(result) => prompt_stop(result)?,

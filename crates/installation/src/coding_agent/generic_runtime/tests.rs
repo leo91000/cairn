@@ -340,6 +340,9 @@ for line in sys.stdin:
         elif prompt.endswith("switch"):
             update("saved", sessionUpdate="current_model_update", currentModelId="small")
             result = {"stopReason":"end_turn"}
+        elif prompt.endswith(("refusal", "max_tokens", "max_turn_requests", "cancelled")):
+            text(" tail: " + os.environ["ACP_SECRET"][:-1])
+            result = {"stopReason":prompt.split()[-1]}
         elif prompt.endswith("truncated"):
             text(" tail: " + os.environ["ACP_SECRET"][:-1])
             break
@@ -526,6 +529,37 @@ for line in sys.stdin:
         fixture.plan["execution"]["recovery"] = true.into();
         assert!(fixture.execute(false).await.0.is_err());
         assert_eq!(fixture.calls().matches("session/prompt").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_provider_stop_redacts_the_unfinished_answer_and_reports_the_reason() {
+        for (reason, diagnostic) in [
+            ("max_tokens", "output limit"),
+            ("max_turn_requests", "turn request limit"),
+            ("refusal", "refused"),
+            ("cancelled", "cancelled"),
+        ] {
+            let mut fixture = Fixture::new().await;
+            fixture.plan["execution"]["text"] = format!("test {reason}").into();
+            let (result, events) = fixture.execute(false).await;
+            assert!(result.unwrap_err().message.contains(diagnostic));
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e["error"]["requiresFreshInput"] == true)
+            );
+            assert!(
+                events
+                    .iter()
+                    .any(|e| text(&e["item"], "text").trim_end() == "partial tail:")
+            );
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| e.to_string().contains("private-instance"))
+            );
+            assert_eq!(fixture.calls().matches("session/prompt").count(), 1);
+        }
     }
 
     #[tokio::test]

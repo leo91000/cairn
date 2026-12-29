@@ -618,6 +618,11 @@ pub(crate) fn select_agent(
     if provider != Provider::Codex.as_str() {
         set_speed(agent, "");
     }
+    if provider == Provider::Acp.as_str()
+        && let Some(agent) = agent.as_object_mut()
+    {
+        agent.remove("fallback");
+    }
     agent["provider"] = provider.into();
     Ok(())
 }

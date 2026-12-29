@@ -608,13 +608,29 @@ pub(super) fn tool_activity(update: &Value) -> Value {
     activity
 }
 
+pub(super) fn check_stop(report: &Value) -> Result<()> {
+    let reason = match report["stopReason"].as_str() {
+        Some("end_turn") => return Ok(()),
+        Some("max_tokens") => "The ACP agent reached its output limit.",
+        Some("max_turn_requests") => "The ACP agent reached its turn request limit.",
+        Some("refusal") => "The ACP agent refused the request.",
+        Some("cancelled") => "The ACP agent cancelled this turn.",
+        _ => return Err(Error::bad_gateway("Unknown ACP stop reason.")),
+    };
+    Err(Error::coded(
+        502,
+        "acp_stopped",
+        format!("{reason} Send a new message to continue."),
+    ))
+}
+
 pub(super) async fn interrupted<T>(
     events: &mpsc::Sender<Value>,
     error: Option<&Error>,
 ) -> Result<T> {
     let code = "acp_unconfirmed";
     let message = if let Some(error) =
-        error.filter(|e| e.code.as_deref() == Some("acp_model_changed"))
+        error.filter(|e| matches!(e.code.as_deref(), Some("acp_model_changed" | "acp_stopped")))
     {
         error.message.as_str()
     } else if error.is_some_and(|e| e.code.as_deref() == Some("acp_auth")) {

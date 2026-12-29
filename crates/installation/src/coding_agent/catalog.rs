@@ -665,6 +665,31 @@ mod tests {
                 .unwrap();
             instances.push(account.id);
         }
+        let duplicate = s
+            .accounts
+            .connect_api_key(
+                &s,
+                Provider::Acp,
+                "One",
+                &profile.id,
+                "synthetic-third",
+                None,
+            )
+            .await;
+        assert!(duplicate.err().unwrap().message.contains("distinct name"));
+        let rename = s
+            .accounts
+            .update(
+                &s,
+                &instances[1],
+                &cairn_contracts::AccountSettings {
+                    name: "one".into(),
+                    enabled: true,
+                    max_concurrent_runs: 1,
+                },
+            )
+            .await;
+        assert!(rename.err().unwrap().message.contains("distinct name"));
         let adapter = Provider::Acp.adapter();
         let catalog = adapter.model_catalog(&s).await.unwrap();
         assert_eq!(catalog["models"].as_array().unwrap().len(), 4);
