@@ -749,6 +749,34 @@ isolatedWorkspaceTest('personal groups filter the queue and bulk actions respect
   await expect.poll(() => unreadOf(workspace, failedChat.id)).toBe(true)
 })
 
+isolatedWorkspaceTest('a new group draft survives membership changes and removal of the filtered group elsewhere', async ({ page, workspace }) => {
+  await seed(workspace)
+  const path = '/api/chats/organize'
+  const { groups: [group] } = await workspace.api(path, 'POST', { action: { kind: 'create', name: 'Release' } })
+  await authenticateWorkspace(page, '/')
+  await page.getByRole('button', { name: 'Search and organize conversations', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: 'Search and organize', exact: true })
+  const filter = dialog.getByLabel('Filter by group', { exact: true })
+  await expect(filter.locator('option')).toHaveCount(2)
+  await dialog.getByRole('button', { name: 'New group' }).click()
+  const draft = dialog.getByLabel('Group name')
+  await draft.fill('Next launch')
+  await dialog.getByRole('checkbox', { name: /Weekly release notes/ }).check()
+  await dialog.getByLabel('Selected action', { exact: true }).selectOption('add')
+  await dialog.getByRole('button', { name: 'Apply', exact: true }).click()
+  await expect(dialog.getByText('Updated 1 conversation.')).toBeVisible()
+  await expect(draft).toHaveValue('Next launch')
+  await filter.selectOption({ label: 'Release' })
+  await workspace.api(path, 'POST', { action: { kind: 'delete', groupId: group.id } })
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+  await expect(dialog.getByText(/This group no longer exists/)).toBeVisible()
+  await expect(draft).toHaveValue('Next launch')
+  await filter.selectOption('')
+  await dialog.getByRole('button', { name: 'Create group' }).click()
+  await expect(draft).toBeHidden()
+  await expect(filter.locator('option')).toHaveText(['All groups', 'Next launch'])
+})
+
 isolatedWorkspaceTest('a withdrawn group stops pending reminders and releases the queue', async ({ page, workspace }) => {
   const { notes, failedChat } = await seed(workspace)
   const path = '/api/chats/organize'

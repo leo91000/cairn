@@ -59,6 +59,12 @@ function edit(kind: typeof editing.value) {
   name.value = kind === 'rename' ? group.value?.name ?? '' : ''
 }
 
+function resetGroupSelection(message = '') {
+  if (editing.value !== 'create')
+    edit(undefined)
+  error.value = message
+}
+
 async function changeGroup(action: OrganizationAction) {
   if (saving.value || (action.kind === 'list' && request))
     return false
@@ -77,14 +83,14 @@ async function changeGroup(action: OrganizationAction) {
     groups.value = result.groups
     if (!listing) {
       analytics.track('conversation_group_changed', { action: action.kind })
-      editing.value = undefined
+      if (editing.value === action.kind)
+        edit(undefined)
       if (action.kind === 'delete')
         groupId.value = ''
     }
-    else if (groupId.value && !group.value) {
-      editing.value = undefined
-      error.value = 'This group no longer exists. Choose another group.'
-    }
+
+    if (groupId.value && !group.value)
+      resetGroupSelection('This group no longer exists. Choose another group.')
 
     return true
   }
@@ -173,7 +179,7 @@ onBeforeUnmount(() => {
           v-model="groupId"
           aria-label="Filter by group"
           :disabled="busy"
-          @change="edit(undefined); error = ''"
+          @change="resetGroupSelection()"
         >
           <option value="">
             All groups
@@ -205,7 +211,7 @@ onBeforeUnmount(() => {
           </option>
         </select>
         <UiButton
-          v-else
+          v-else-if="!editing"
           size="small"
           :disabled="busy"
           @click="edit('create')"
