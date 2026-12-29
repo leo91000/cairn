@@ -43,6 +43,7 @@ const {
   reading,
   guiding,
   canSend,
+  provisional,
   current,
   refresh,
   showFile,
@@ -104,7 +105,7 @@ function choose(item: ReviewFile) {
 
 function annotate(side: Annotation['side'], row: ReviewLine) {
   const line = side === 'old' ? row.oldLine : row.newLine
-  if (line && file.value && selected.value) {
+  if (!provisional.value && line && file.value && selected.value) {
     annotation.value = {
       revision: selected.value.revision,
       id: crypto.randomUUID(),
@@ -232,7 +233,7 @@ watch([
             </code>
             <span class="tabular-nums">{{ readCount }}/{{ review.files.length }} read</span>
             <template v-if="!review.latest">
-              <strong class="text-warning">{{ selected.status === 'partial' ? 'Capture in progress' : 'Earlier revision' }}</strong>
+              <strong class="text-warning">{{ provisional ? 'Capture in progress' : 'Earlier revision' }}</strong>
               <button
                 v-if="latest && latest.revision !== selected.revision"
                 class="font-semibold text-accent underline"
@@ -337,7 +338,7 @@ watch([
                   </p>
                   <template v-else>
                     <p class="sticky left-0 mb-2 px-4 text-xs text-muted">
-                      Choose an old or new line number to add a draft.
+                      {{ provisional ? 'This preview can still change. Wait until the turn ends to add comments.' : 'Choose an old or new line number to add a draft.' }}
                     </p>
                     <div class="min-w-max font-mono text-xs">
                       <template v-for="(row, index) in page.lines" :key="index">
@@ -356,7 +357,7 @@ watch([
                             :key="side"
                             :aria-label="row[`${side}Line`] ? `Comment on ${side} line ${row[`${side}Line`]}` : undefined"
                             :aria-hidden="!row[`${side}Line`]"
-                            :disabled="busy || !row[`${side}Line`]"
+                            :disabled="busy || provisional || !row[`${side}Line`]"
                             class="w-15 shrink-0 border-r border-line text-center select-none enabled:hover:bg-primary enabled:hover:text-on-primary focus-visible:-outline-offset-2"
                             @click="annotate(side, row)"
                           >

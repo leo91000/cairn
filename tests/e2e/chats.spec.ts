@@ -1297,8 +1297,27 @@ test('reviews a Git turn on desktop and sends all saved comments together on mob
     await expect(editor).toBeHidden()
   }
 
+  // Hold the real patch in its provisional UI state independently of the
+  // worker's sampling timer. All file reads and mutations hit the installation.
+  const endpoint = `/api/chats/${chat.id}/review`
+  await page.route(`**${endpoint}`, async (route) => {
+    if (route.request().postDataJSON().action !== 'open')
+      return route.continue()
+    const response = await route.fetch()
+    expect(response.ok()).toBe(true)
+    const detail = await response.json()
+    detail.revision.status = 'partial'
+    detail.latest = false
+    return route.fulfill({ response, json: detail })
+  })
   await open()
   await review.getByRole('button', { name: 'palette.ts', exact: true }).click()
+  await expect(review).toContainText('Wait until the turn ends to add comments.')
+  for (const side of ['old', 'new'])
+    await expect(review.getByRole('button', { name: `Comment on ${side} line 1` })).toBeDisabled()
+  await page.unroute(`**${endpoint}`)
+  await review.getByRole('button', { name: 'Refresh review' }).click()
+  await expect(review).toContainText('Choose an old or new line number')
   await expect(review.getByRole('region', { name: 'File diff' })).toContainText('export const tone = \'blue\'')
   await review.getByRole('button', { name: 'Mark read' }).click()
   await expect(review).toContainText('1/2 read')
@@ -1325,7 +1344,6 @@ test('reviews a Git turn on desktop and sends all saved comments together on mob
   // Drop only the response, after the real queue transaction has committed.
   // Live reconciliation may clear the drafts first. Replay the exact original
   // request, as another connection retrying the same batch would do.
-  const endpoint = `/api/chats/${chat.id}/review`
   const lost = page.waitForEvent('requestfailed', request => request.url().endsWith(endpoint) && request.postDataJSON().action === 'send')
   await page.route(`**${endpoint}`, async (route) => {
     if (route.request().postDataJSON().action !== 'send')

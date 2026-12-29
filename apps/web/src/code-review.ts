@@ -105,7 +105,8 @@ export function reviewSession(request: <T>(body: Request, signal: AbortSignal) =
   const writing = ref(false)
   const guiding = ref(false)
   const busy = computed(() => loading.value || writing.value)
-  const current = computed(() => !!(review.value?.latest && review.value.revision.status !== 'partial'
+  const provisional = computed(() => review.value?.revision.status === 'partial')
+  const current = computed(() => !!(review.value?.latest && !provisional.value
     && review.value.revision.base && review.value.revision.head))
   const canSend = computed(() => !busy.value && current.value && !!review.value?.drafts.length
     && !review.value.drafts.some(draft => draft.stale))
@@ -252,7 +253,9 @@ export function reviewSession(request: <T>(body: Request, signal: AbortSignal) =
 
   async function write(body: Write) {
     const revision = review.value?.revision.revision
-    if (busy.value || !revision || disposed || (body.action === 'send' && !canSend.value))
+    if (busy.value || !revision || disposed)
+      return false
+    if ((body.action === 'send' && !canSend.value) || (body.action === 'draft' && provisional.value))
       return false
 
     mutation = new AbortController()
@@ -373,6 +376,7 @@ export function reviewSession(request: <T>(body: Request, signal: AbortSignal) =
     reading,
     guiding,
     canSend,
+    provisional,
     current,
     refresh,
     showFile,

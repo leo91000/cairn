@@ -235,6 +235,27 @@ describe('conversation code review', () => {
     expect(session.review.value?.revision.revision).toBe('one')
   })
 
+  it('allows reading a provisional comparison but only accepts comments on a stable patch', async () => {
+    const preview = { ...review, latest: false, revision: { ...revision, revision: 'partial', status: 'partial' } }
+    const request = vi.fn()
+      .mockResolvedValueOnce(preview)
+      .mockResolvedValueOnce({ lines: [{ oldLine: 42, text: 'item' }] })
+      .mockResolvedValueOnce(review)
+      .mockResolvedValueOnce({ lines: [{ oldLine: 42, text: 'item' }] })
+      .mockResolvedValueOnce({ ...review, drafts: [draft] })
+    const session = reviewSession(request)
+    const add = () => session.write({ action: 'draft', ...draft })
+    await session.refresh('partial')
+    expect(session.provisional.value).toBe(true)
+    expect(session.page.value?.lines[0]?.text).toBe('item')
+    expect(await add()).toBe(false)
+    expect(request).toHaveBeenCalledTimes(2)
+    await session.refresh('one')
+    expect(session.provisional.value).toBe(false)
+    expect(await add()).toBe(true)
+    expect(request.mock.lastCall![0]).toMatchObject({ action: 'draft', revision: 'one' })
+  })
+
   it('chooses a changed project from the latest turn and refuses unverified comparisons', async () => {
     const changed = {
       ...revision,
