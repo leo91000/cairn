@@ -682,6 +682,25 @@ class Capture(unittest.TestCase):
         self.assertEqual((1, 1), (files[0]["added"], files[0]["removed"]))
         self.assertEqual("before\r", files[1]["lines"][-1]["text"])
 
+    def test_aborted_rebase_does_not_hide_a_successful_retry(self):
+        self.write("a.txt", "incoming\n")
+        self.write("upstream.txt", "already upstream\n")
+        self.commit("Upstream")
+        self.git("checkout", "-b", "topic", self.root)
+        self.before()
+        self.write("a.txt", "local\n")
+        self.commit("Topic")
+        self.git("rebase", "main", status=1)
+        self.git("rebase", "--abort")
+        self.git("rebase", "main", status=1)
+        self.write("a.txt", "resolution\n")
+        self.git("add", "a.txt")
+        self.git("rebase", "--continue")
+        view = self.after()
+        self.assertEqual(["a.txt"], [f["path"] for f in view["files"]])
+        self.assertIn("resolution", str(view["files"]))
+        self.assertNotIn("incomplete", str(view["warnings"]))
+
     def test_merge_and_rebase_exclude_imports_but_keep_mixed_resolutions(self):
         self.git("checkout", "-b", "topic")
         self.write("a.txt", "topic\n")

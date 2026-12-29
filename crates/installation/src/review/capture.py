@@ -639,8 +639,18 @@ def import_parents(base, head, log):
         return operations
 
     cursor = head
-    rebased = None
+    rebased = aborted = None
     for index, (sha, action) in enumerate(log):
+        # Pull inherits its own reflog action even when it invokes rebase.
+        step = re.match(rb"^(?:rebase|pull(?: .+?)?) \(([a-z]+)\):", action)
+        # Replayed commits between start and abort were discarded. Skip
+        # only a complete pair that restored the original topic tip.
+        if aborted:
+            if step and step[1] == b"start":
+                if index + 1 == len(log) or log[index + 1][0] != aborted:
+                    raise Unavailable
+                aborted = None
+            continue
         if sha == base:
             break
         # An amend replaces a commit instead of descending from it. Bridge
@@ -654,8 +664,9 @@ def import_parents(base, head, log):
             operations.extend(graph_merges(sha, cursor))
             cursor = previous
             continue
-        # Pull inherits its own reflog action even when it invokes rebase.
-        step = re.match(rb"^(?:rebase|pull(?: .+?)?) \(([a-z]+)\):", action)
+        if step and step[1] == b"abort":
+            aborted = sha
+            continue
         if step and step[1] == b"finish":
             if rebased:
                 raise Unavailable

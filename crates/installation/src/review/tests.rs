@@ -183,6 +183,22 @@ async fn read_marks_follow_complete_patches_but_drafts_verify_whole_files() {
             assert_eq!(current["files"][2]["read"], false);
             assert_eq!(current["drafts"][0]["stale"], true);
 
+            // The same shifted patch is now beyond the preview budget.
+            let mut limited = files("2", false, 1);
+            limited[0].file.truncated = true;
+            limited[0].lines.clear();
+            let preview = snapshot(db, &project, limited)?;
+            let is_read = |revision: &str| -> Result<bool> {
+                let current = read(db, &request("open", revision, json!({})), Some("a"))?;
+                Ok(current["files"][0]["read"] == true)
+            };
+            assert!(is_read(&preview)?);
+            write(db, "mark", &preview, json!({"path": "a", "read": false}))?;
+            assert!(!is_read(&next)?);
+            assert!(!is_read(&first)?);
+            write(db, "mark", &first, json!({"path": "a", "read": true}))?;
+            assert!(is_read(&preview)?);
+
             let mut split = files("3", false, 1);
             split[0].lines[1].line.new_line = Some(41);
             let changed = snapshot(db, &project, split)?;

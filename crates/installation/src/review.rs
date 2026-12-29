@@ -246,13 +246,8 @@ fn save(
         count: view.files.len() as u32,
     };
     let provisional = status == "partial";
-    if metadata.base.is_some() && metadata.head.is_some() {
-        db.0.execute(
-            "DELETE FROM review_revisions WHERE chat=? AND project=? AND kind=?
-             AND json_extract(metadata,'$.turnId')=? AND json_extract(metadata,'$.status')='partial'",
-            params![chat, project_id, metadata.kind, turn],
-        )?;
-    } else {
+    let verified = metadata.base.is_some() && metadata.head.is_some();
+    if !verified {
         db.0.execute(
             "DELETE FROM review_revisions WHERE chat=? AND project=? AND kind=?
              AND json_extract(metadata,'$.turnId')=? AND json_extract(metadata,'$.status')='partial'
@@ -342,6 +337,14 @@ fn save(
             }
             format!("{:x}", digest.finalize())
         };
+        let patch = link_read_patch(
+            db,
+            chat,
+            &project_id,
+            &change.file.path,
+            &fingerprint,
+            patch,
+        )?;
         insert.execute(params![
             metadata.revision,
             change.file.path,
@@ -351,7 +354,58 @@ fn save(
             serde_json::to_string(&change.lines)?,
         ])?;
     }
+    // A provisional view may be the only complete preview of these
+    // blobs. Link read identities before retiring that view.
+    if verified {
+        db.0.execute(
+            "DELETE FROM review_revisions WHERE chat=? AND project=? AND kind=?
+             AND json_extract(metadata,'$.turnId')=? AND json_extract(metadata,'$.status')='partial'
+             AND revision<>?",
+            params![chat, project_id, metadata.kind, turn, metadata.revision],
+        )?;
+    }
     Ok(())
+}
+
+/// Keep the same read identity for every preview of a blob pair. A complete
+/// patch can arrive before or after a truncated view. Drafts continue to use
+/// the exact blobs and coordinates stored in each immutable comparison.
+fn link_read_patch(
+    db: &Db<'_>,
+    chat: &str,
+    project: &str,
+    path: &str,
+    fingerprint: &str,
+    patch: String,
+) -> Result<String> {
+    let mut query = db.0.prepare_cached(
+        "SELECT f.revision, f.patch FROM review_revisions r
+         JOIN review_files f USING(revision)
+         WHERE r.chat=? AND r.project=? AND f.path=? AND f.fingerprint=? AND f.patch<>?",
+    )?;
+    let matches = query
+        .query_map(params![chat, project, path, fingerprint, patch], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if patch == fingerprint {
+        return Ok(matches.into_iter().next().map_or(patch, |(_, known)| known));
+    }
+
+    for (revision, prior) in matches {
+        if prior == fingerprint {
+            db.0.execute(
+                "UPDATE review_files SET patch=? WHERE revision=? AND path=?",
+                params![patch, revision, path],
+            )?;
+        }
+    }
+    db.0.prepare_cached(
+        "UPDATE review_marks SET patch=?1
+         WHERE chat=?2 AND project=?3 AND fingerprint=?4 AND patch=?4",
+    )?
+    .execute(params![patch, chat, project, fingerprint])?;
+    Ok(patch)
 }
 
 /// A hard stop can preclude the adapter's last frame. Preserve its last
