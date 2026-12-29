@@ -2208,13 +2208,26 @@ async fn live_sessions_require_the_owner_or_management_authority_on_both_tools()
         "reference": "expired",
         "marks": mark["event"]["marks"]
     });
-    let http = common::send(&app, request(&owner, &misplaced)).await;
-    assert_eq!(http.status(), StatusCode::BAD_REQUEST);
-    let public = public_call(&s, &["manage"], name, misplaced.clone()).await;
-    let internal = client.call(name, misplaced).await;
-    for response in [public, internal] {
-        assert_eq!(response["result"]["isError"], true);
-        assert!(response["result"]["structuredContent"]["jpeg"].is_null());
+    let mixed = json!({
+        "action": "input",
+        "chatId": chat,
+        "id": mark["id"],
+        "event": {
+            "action": "viewport",
+            "size": "phone",
+            "reference": "expired",
+            "marks": mark["event"]["marks"]
+        }
+    });
+    for invalid in [misplaced, mixed] {
+        let http = common::send(&app, request(&owner, &invalid)).await;
+        assert_eq!(http.status(), StatusCode::BAD_REQUEST);
+        let public = public_call(&s, &["manage"], name, invalid.clone()).await;
+        let internal = client.call(name, invalid).await;
+        for response in [public, internal] {
+            assert_eq!(response["result"]["isError"], true);
+            assert!(response["result"]["structuredContent"]["jpeg"].is_null());
+        }
     }
 
     let public = public_call(&s, &["manage"], name, mark.clone()).await;

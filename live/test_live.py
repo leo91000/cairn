@@ -674,6 +674,18 @@ class Live(unittest.IsolatedAsyncioTestCase):
             <script>Element.prototype.getBoundingClientRect = () => ({})</script>
         """)
         await self.call("input", 400, event={"action": "viewport", "size": "invalid"})
+        viewport = {"action": "viewport", "size": "phone"}
+        original_size = page.viewport_size
+        mask = {"action": "redact", "x": 0, "y": 0, "width": 1, "height": 1}
+        await self.call("frame", 400, reference="expired", marks=[mask])
+        for reserved in (
+            {"reference": "expired"},
+            {"marks": [mask]},
+            {"reference": "expired", "marks": [mask]},
+        ):
+            await self.call("input", 400, event={**viewport, **reserved})
+        self.assertEqual(page.viewport_size, original_size)
+        self.assertFalse(self.session.captures)
         first = await self.call("input", event={"action": "viewport", "size": "phone"})
         self.assertEqual(set(first), {"reference", "jpeg", "elements"})
         self.assertEqual(len(first["elements"]), 2)

@@ -187,9 +187,12 @@ pub(crate) fn tool() -> Value {
                         "lat": { "type": "number", "minimum": -90, "maximum": 90 },
                         "lon": { "type": "number", "minimum": -180, "maximum": 180 }
                     },
-                    "anyOf": [
-                        { "required": ["action"] },
-                        { "required": ["reference", "marks"] }
+                    "oneOf": [
+                        {
+                            "required": ["action"],
+                            "not": { "anyOf": [{ "required": ["reference"] }, { "required": ["marks"] }] }
+                        },
+                        { "required": ["reference", "marks"], "not": { "required": ["action"] } }
                     ]
                 }
             }

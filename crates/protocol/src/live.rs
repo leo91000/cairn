@@ -41,8 +41,23 @@ pub enum Operation {
     },
     Input {
         id: SessionId,
+        #[serde(deserialize_with = "input_event")]
         event: Map<String, Value>,
     },
+}
+
+// Input can return a fresh screen. Never forward a request for historical
+// annotations as input, even to a relay that predates annotation support.
+fn input_event<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Map<String, Value>, D::Error> {
+    let event = Map::<String, Value>::deserialize(deserializer)?;
+    if event.contains_key("reference") || event.contains_key("marks") {
+        return Err(serde::de::Error::custom(
+            "Annotations require a frame request",
+        ));
+    }
+    Ok(event)
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -98,6 +113,21 @@ mod tests {
                 serde_json::from_value::<Request>(invalid.clone()).is_err(),
                 "{invalid}"
             );
+        }
+    }
+
+    #[test]
+    fn input_cannot_consume_a_historical_annotation() {
+        for field in ["reference", "marks"] {
+            let mut input = json!({
+                "action": "input",
+                "id": "a".repeat(32),
+                "event": { "action": "viewport", "size": "phone" }
+            });
+            input["event"][field] = Value::Null;
+            assert!(serde_json::from_value::<Operation>(input.clone()).is_err());
+            input["chatId"] = json!("chat");
+            assert!(serde_json::from_value::<Request>(input).is_err());
         }
     }
 
