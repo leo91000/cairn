@@ -167,11 +167,12 @@ abstract class ComparisonCases {
                                     }
                                     val retried =
                                         second.copy(
-                                            state = "complete",
+                                            state = "blocked",
                                             error = null,
                                             report = "Résultat B",
+                                            changedTests = false,
                                             tests = listOf("skipped", "passed"),
-                                            files = listOf("second.kt", "common.kt"),
+                                            files = listOf("common.kt"),
                                             added = 5,
                                             removed = 2,
                                             canRetry = false,
@@ -201,6 +202,7 @@ abstract class ComparisonCases {
             val vm = noOpVaultViewModel()
             val store = ViewModelStore().apply { put("comparison", vm) }
             var policy by mutableStateOf(agent.access)
+            var timeout by mutableIntStateOf(15)
             var mounted by mutableStateOf(true)
             var connected by mutableStateOf(false)
             compose.setContent {
@@ -218,7 +220,10 @@ abstract class ComparisonCases {
                                 ChatScreen(
                                     vm,
                                     state.copy(
-                                        agents = state.agents.map { it.copy(access = policy) }
+                                        agents =
+                                            state.agents.map {
+                                                it.copy(access = policy, timeoutMinutes = timeout)
+                                            }
                                     ),
                                     chatId,
                                     initialProject = PROJECT,
@@ -250,6 +255,9 @@ abstract class ComparisonCases {
                 compose.onNodeWithTag("comparison-preview").performScrollTo().performClick()
                 await(hasTestTag("comparison-start") and isEnabled())
                 compose.onNodeWithText("main · $base").assertExists()
+                compose.onNodeWithText("Une tâche à la fois · 15 min par tâche").assertExists()
+                compose.runOnIdle { timeout = 0 }
+                compose.onNodeWithText("Une tâche à la fois · Sans limite de temps").assertExists()
                 compose.onNodeWithTag("comparison-start").performScrollTo().performClick()
                 await(hasText("Réessayer la même demande") and isEnabled())
                 compose.onNodeWithTag("comparison-start").performScrollTo().performClick()
@@ -260,10 +268,16 @@ abstract class ComparisonCases {
                 assertEquals(listOf("alpha", "beta"), launches.first().candidates.map { it.model })
                 assertEquals(comparison.tests, launches.first().tests)
                 assertEquals(comparison.task, launches.first().task)
+                compose.onNodeWithText("Le choix est définitif.", substring = true).assertExists()
                 compose.onNodeWithText("Dispositif de test modifié").assertExists()
+                compose
+                    .onNodeWithText("Modifications du dispositif de test inconnues")
+                    .assertExists()
+                compose.onNodeWithText("Modifications de fichiers inconnues").assertExists()
+                compose.onNodeWithText("Aucune intervention enregistrée").assertExists()
                 compose.onNodeWithText("Intervention humaine").assertExists()
                 compose.onNodeWithText("Différent de la demande").assertExists()
-                compose.onNodeWithText("Vitesse Codex · Standard (repli possible)").assertExists()
+                compose.onNodeWithText("Vitesse Codex · Standard").assertExists()
                 compose.onNodeWithText("Fichiers propres à A").assertDoesNotExist()
                 compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
                 compose.onNodeWithContentDescription("Fermer le panneau").assertExists()
@@ -295,7 +309,16 @@ abstract class ComparisonCases {
                 compose.onNodeWithText("Relancer B").performScrollTo().performClick()
                 await(hasText("Fichiers communs"))
                 assertNotEquals(actions[1]["requestId"], actions[2]["requestId"])
+                compose.onNodeWithText("B · Bloqué").assertExists()
+                compose.onNodeWithText("Résultat B").assertExists()
+                compose.onNodeWithText("Dispositif de test inchangé").assertExists()
+                compose
+                    .onNodeWithText("Modifications du dispositif de test inconnues")
+                    .assertDoesNotExist()
+                compose.onNodeWithText("1 fichier · +5 / −2").assertExists()
                 compose.onNodeWithText("common.kt").assertExists()
+                compose.onNodeWithText("Fichiers propres à B").assertExists()
+                compose.onNodeWithText("Aucun").assertExists()
                 compose.onNodeWithText("A · Réussi     B · Non exécuté").assertExists()
                 assertEquals("retry", actions.first().getValue("action").jsonPrimitive.content)
                 assertEquals(RIGHT, actions.first().getValue("candidateId").jsonPrimitive.content)
@@ -318,14 +341,17 @@ abstract class ComparisonCases {
 
     @Test
     fun readOnlyMembersCanStopEitherScopeButCannotSelect() {
+        val fallback = first.copy(requested = first.requested.copy(speed = "fast"))
         val running = second.copy(state = "question", canRetry = false)
-        val data = comparison.copy(candidates = listOf(first, running))
+        val data = comparison.copy(candidates = listOf(fallback, running))
         compose.setContent {
             CairnTheme {
                 Page { ComparisonSummary(data, true, true, {}, { _, _ -> fail() }) }
             }
         }
         compose.onNodeWithText("Tout arrêter").assertIsEnabled()
+        compose.onNodeWithText("Vitesse Codex · Repli sur Standard").assertExists()
+        compose.onNodeWithText("Pour relancer une tâche", substring = true).assertExists()
         compose.onNodeWithText("Arrêter B").assertIsEnabled()
         compose.onNodeWithTag("comparison-choose-A").assertIsNotEnabled()
         compose.onNodeWithText("B · Question en attente").assertExists()

@@ -4,10 +4,11 @@
 
 Both clients start two delegated tasks from one text draft, one Git project and
 an agent allowed to delegate. They preview the same revision, model settings,
-test plan and concurrency limit. Android uses its native model picker in a
+test plan, per-task time limit and concurrency limit. Android uses its native model picker in a
 bottom sheet and stacks the candidate reports below a shared test summary.
 The parent conversation reopens the comparison. Both clients show partial
-failures, skipped tests, changes to the test setup, requested and observed
+failures, partial results from blocked trials, skipped tests, changed,
+unchanged or unknown test setup, requested and observed
 models, human intervention and unavailable metrics. Test and file results are
 reported by the candidates. Readers can inspect either conversation, and
 authorized users can stop one or both tasks, retry an eligible candidate or

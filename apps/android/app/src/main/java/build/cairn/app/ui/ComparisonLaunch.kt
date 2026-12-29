@@ -210,9 +210,12 @@ internal fun CompareModels(
                 }
                 Text("Tests communs", style = MaterialTheme.typography.titleSmall)
                 launch.tests.forEach { Text(it) }
-                Text(comparisonBudget(launch.maxConcurrentTasks))
+                val timeLimit =
+                    if (agent.timeoutMinutes > 0) "${agent.timeoutMinutes} min par tâche"
+                    else "Sans limite de temps"
+                Text("${comparisonBudget(launch.maxConcurrentTasks)} · $timeLimit")
                 Text(
-                    "Deux tâches consomment les quotas des comptes. Chaque modèle travaille sur sa copie privée. Demandez uniquement des tests locaux. Les modèles déclarent leurs propres résultats."
+                    "Les deux tâches utilisent vos quotas et des copies séparées de la même révision. Aucune fusion automatique. Demandez uniquement des tests locaux. Chaque modèle déclare ses résultats."
                 )
                 state.error?.let { ErrorNotice(it, vm::clearMessage) }
                 Button(

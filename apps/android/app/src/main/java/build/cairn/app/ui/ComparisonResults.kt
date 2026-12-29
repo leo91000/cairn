@@ -176,9 +176,20 @@ internal fun ComparisonSummary(
     else if (current.selectedId == null && current.candidates.any { it.activeTrial() }) {
         OutlinedButton(onClick = { act("stop", null) }, enabled = enabled) { Text("Tout arrêter") }
     }
+    if (readOnly) {
+        Text(
+            "Pour relancer une tâche ou choisir une solution, vous devez avoir accès à l’agent, à la délégation et au projet.",
+            style = style.bodySmall,
+        )
+    } else if (current.selectedId == null && current.candidates.any { it.canChoose }) {
+        Text(
+            "Le choix est définitif. Vous continuerez dans la conversation et l’espace de travail du modèle choisi. L’autre solution restera séparée.",
+            style = style.bodySmall,
+        )
+    }
     Text("Tests communs", style = style.titleMedium)
     Text(
-        "Tests et modifications déclarés par les modèles. Coûts monétaires inconnus.",
+        "Les modèles déclarent les tests et les modifications. Vérifiez les résultats dans leurs conversations. Coûts monétaires inconnus.",
         style = style.bodySmall,
     )
     current.tests.forEachIndexed { index, command ->
@@ -196,10 +207,11 @@ internal fun ComparisonSummary(
     }
     // A missing report cannot establish that the other candidate alone changed a file.
     val comparable = current.candidates.all { it.added != null && it.removed != null }
+    val showGroups = comparable && current.candidates.any { it.files.isNotEmpty() }
     val shared = if (comparable) a.files.intersect(b.files.toSet()) else emptySet()
-    if (shared.isNotEmpty()) {
+    if (showGroups) {
         Text("Fichiers communs", style = style.titleSmall)
-        Text(shared.joinToString("\n"), style = style.bodyMedium)
+        Text(shared.joinToString("\n").ifEmpty { "Aucun" }, style = style.bodyMedium)
     }
 
     current.candidates.forEachIndexed { index, item ->
@@ -230,14 +242,22 @@ internal fun ComparisonSummary(
             Text("Sélection · ${item.observedSelection}", style = style.bodyMedium)
         if (changed) Text("Différent de la demande", color = signal.warning)
         if (item.observedProvider == "codex" || item.requested.provider == "codex") {
+            val fallback =
+                item.observedSpeed == STANDARD_SPEED &&
+                    !item.requested.speed.isNullOrBlank() &&
+                    item.requested.speed != STANDARD_SPEED
             val speed =
                 when (item.observedSpeed) {
                     null -> "Inconnue"
-                    "standard" -> "Standard (repli possible)"
+                    STANDARD_SPEED -> if (fallback) "Repli sur Standard" else "Standard"
                     "unconfirmed" -> "Non confirmée, exécution en mode Standard possible"
                     else -> "${item.observedSpeed} demandé, sans garantie du fournisseur"
                 }
-            Text("Vitesse Codex · $speed", style = style.bodyMedium)
+            Text(
+                "Vitesse Codex · $speed",
+                style = style.bodyMedium,
+                color = if (fallback) signal.warning else MaterialTheme.colorScheme.onSurface,
+            )
         }
         val duration =
             item.durationMs?.let { "${it / 60_000} min ${it / 1000 % 60} s" } ?: "Durée inconnue"
@@ -246,21 +266,28 @@ internal fun ComparisonSummary(
         if (item.humanInput == true) Text("Intervention humaine", color = signal.warning)
         else if (item.intervened)
             Text("Saisie supplémentaire ou changement de modèle", color = signal.warning)
-        if (item.changedTests == true) Text("Dispositif de test modifié", color = signal.warning)
+        else Text("Aucune intervention enregistrée")
+        when (item.changedTests) {
+            true -> Text("Dispositif de test modifié", color = signal.warning)
+            false -> Text("Dispositif de test inchangé")
+            null -> Text("Modifications du dispositif de test inconnues")
+        }
         item.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         if (item.added != null && item.removed != null) {
+            val count = item.files.size
+            val files = if (count > 1) "$count fichiers" else "$count fichier"
             Text(
-                "${item.files.size} fichier(s) · +${item.added} / −${item.removed}",
+                "$files · +${item.added} / −${item.removed}",
                 style = style.titleSmall,
             )
-        }
+        } else Text("Modifications de fichiers inconnues")
         val unique = item.files.filterNot(shared::contains)
-        if (unique.isNotEmpty()) {
+        if (showGroups || unique.isNotEmpty()) {
             Text(
                 if (comparable) "Fichiers propres à $letter" else "Fichiers déclarés par $letter",
                 style = style.titleSmall,
             )
-            Text(unique.joinToString("\n"), style = style.bodyMedium)
+            Text(unique.joinToString("\n").ifEmpty { "Aucun" }, style = style.bodyMedium)
         }
         item.report?.let { report ->
             var expand by rememberSaveable(item.chatId) { mutableStateOf(false) }
