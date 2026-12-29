@@ -933,7 +933,7 @@ With an empty query, use the same screen to organize conversations across
 projects. Both clients support creating, renaming and deleting personal groups,
 changing multiple memberships, filtering the queue by attention, unread or
 snoozed state, and ordering it by priority, date or title. Android uses native
-selection controls and the date and time pickers. After a successful batch,
+selection controls and the date and time pickers. After a successful action on a single conversation,
 the next row is selected. A snooze can end at new activity, when human
 attention is needed, or when an existing quota wait ends. A deadline still
 applies in every case. Deleting a group keeps its conversations.

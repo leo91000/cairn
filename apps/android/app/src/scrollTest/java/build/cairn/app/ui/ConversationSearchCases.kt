@@ -163,10 +163,15 @@ abstract class ConversationSearchCases {
         compose.onNodeWithText("Marquer comme lues").performScrollTo().performClick()
         assertFalse(calls.any { it.first.endsWith("/reads") })
         compose.runOnIdle { chats = listOf(first.copy(readAt = 210), second) }
+        waitFor(hasText("L’activité a changé.", substring = true))
+        compose.onNodeWithText("Confirmer").assertDoesNotExist()
+        assertFalse(calls.any { it.first.endsWith("/reads") })
+        compose.onNodeWithText("Sélectionner la première").performScrollTo().performClick()
+        compose.onNodeWithText("Marquer comme lues").performScrollTo().performClick()
         compose.onNodeWithText("Confirmer").performClick()
         waitFor(hasContentDescription("Sélectionner Second") and isOn())
         assertTrue(
-            calls.single { it.first.endsWith("/reads") }.second.contains("\"finishedAt\":110")
+            calls.single { it.first.endsWith("/reads") }.second.contains("\"finishedAt\":210")
         )
         waitFor(hasText("Ajouter au groupe"))
         compose.onNodeWithText("Ajouter au groupe").performScrollTo().performClick()
@@ -188,5 +193,8 @@ abstract class ConversationSearchCases {
         assertTrue(payload.contains("\"finishedAt\":110"))
         assertTrue(payload.contains("\"trigger\":\"attention\""))
         assertTrue(payload.contains("\"until\":"))
+        // The server returned a different deadline. Do not select the next conversation.
+        waitFor(hasText("L’activité a changé.", substring = true))
+        compose.onNodeWithContentDescription("Sélectionner Second").assertIsOff()
     }
 }

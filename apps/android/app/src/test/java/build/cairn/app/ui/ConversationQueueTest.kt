@@ -1,6 +1,8 @@
 package build.cairn.app.ui
 
 import build.cairn.app.data.Chat
+import build.cairn.app.data.LiveSnapshot
+import build.cairn.app.data.ReadingPosition
 import build.cairn.app.data.Workspace
 import build.cairn.contracts.ConversationGroup
 import org.junit.Assert.*
@@ -81,6 +83,25 @@ class ConversationQueueTest {
         assertEquals(listOf(first.id), find("\"révision sans\""))
         assertEquals(emptyList<String>(), find("revision"))
         assertEquals(listOf(first.id, second.id), find("sans révision"))
+    }
+
+    @Test
+    fun aChangedTurnOrSnoozeInvalidatesTheSelection() {
+        val selected = buildFeed(all, now = 50).unread.single()
+        assertTrue(selected.sameObservation(selected.copy(title = "Name")))
+        assertFalse(selected.sameObservation(selected.copy(readAt = 25)))
+        assertFalse(selected.sameObservation(selected.copy(snoozeAt = 25)))
+        assertFalse(selected.sameObservation(selected.copy(unread = false)))
+        assertFalse(selected.sameObservation(selected.copy(wakeAt = 25)))
+        assertFalse(selected.sameObservation(null))
+    }
+
+    @Test
+    fun joiningLatestOverridesAPausedReadingPositionOnlyForThisOpening() {
+        val paused = ReadingPosition(index = 4, offset = 33, follow = false, firstEvent = 22)
+        val snapshot = LiveSnapshot(position = paused)
+        assertTrue(snapshot.openingPosition(joinLatest = true)?.follow == true)
+        assertEquals(paused, snapshot.openingPosition(joinLatest = false))
     }
 
     @Test

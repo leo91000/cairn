@@ -611,14 +611,18 @@ internal constructor(
     }
 
     fun snooze(chatId: String, finishedAt: Long, until: Long, trigger: SnoozeTrigger? = null) =
-        updateSnooze(chatId) {
+        updateSnooze(chatId, until) {
             if (trigger == null) ConversationSnoozeAction.A(finishedAt, until)
             else ConversationSnoozeAction.C(finishedAt, trigger, until)
         }
 
     fun restoreSnooze(chatId: String) = updateSnooze(chatId) { ConversationSnoozeAction.B() }
 
-    private fun updateSnooze(chatId: String, action: () -> ConversationSnoozeAction) {
+    private fun updateSnooze(
+        chatId: String,
+        deadline: Long? = null,
+        action: () -> ConversationSnoozeAction,
+    ) {
         val target = connection ?: return
         val generation = readsGeneration
         viewModelScope.launch {
@@ -630,7 +634,7 @@ internal constructor(
                 if (change is ConversationSnoozeAction.B) {
                     localReads.remove("chat:$chatId")
                     Analytics.track("conversation_unsnoozed")
-                } else if (saved.snoozedUntil == null) {
+                } else if (saved.snoozedUntil != deadline) {
                     notify("La conversation a changé. Reportez sa dernière activité.")
                 } else {
                     Analytics.track("conversation_snoozed")

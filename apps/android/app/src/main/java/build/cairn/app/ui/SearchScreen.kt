@@ -33,7 +33,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import build.cairn.app.data.*
-import build.cairn.contracts.SearchSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
@@ -209,9 +208,7 @@ private fun SearchContent(
     val showConversations = scope == null || scope == SearchKind.CHAT.name
     val shown = hits.filter {
         (scope == null || it.kind.name == scope) &&
-            (it.kind != SearchKind.CHAT ||
-                filters.source == null ||
-                filters.source == SearchSource.title) &&
+            (it.kind != SearchKind.CHAT || filters.source == null) &&
             (it.kind == SearchKind.CHAT || filters == ConversationFilters())
     }
     val request =

@@ -68,6 +68,16 @@ internal fun Chat.awaitingQuota() =
         accountRequired ?: execution?.accountRequired,
     )
 
+/** Never let a live refresh substitute a different turn for a selection or confirmation. */
+internal fun FeedItem.sameObservation(current: FeedItem?): Boolean =
+    current != null &&
+        key == current.key &&
+        kind == current.kind &&
+        readAt == current.readAt &&
+        snoozeAt == current.snoozeAt &&
+        wakeAt == current.wakeAt &&
+        unread == current.unread
+
 internal fun List<FeedItem>.nextAfter(selected: Set<String>): FeedItem? =
     getOrNull(indexOfLast { it.key in selected } + 1)
 
@@ -108,23 +118,33 @@ internal fun ConversationQueue(
     val list = rememberLazyListState()
     val scope = rememberCoroutineScope()
     val api = vm.api
-    var selected by remember(section, sort, filters, refresh) { mutableStateOf(setOf<String>()) }
+    var selected by
+        remember(section, sort, filters, refresh) { mutableStateOf(mapOf<String, FeedItem>()) }
     var busy by remember { mutableStateOf(false) }
     var failure by remember { mutableStateOf<String?>(null) }
     var operation by remember { mutableStateOf<QueueOperation?>(null) }
     var targets by remember { mutableStateOf<List<FeedItem>>(emptyList()) }
-    val checked = rows.filter { it.key in selected }
+    val current by rememberUpdatedState(remember(rows) { rows.associateBy { it.key } })
+    val checked = selected.values.filter { it.sameObservation(current[it.key]) }
     val checkedKeys = checked.map { it.key }.toSet()
-    val current by rememberUpdatedState(rows)
+    val changed = "L’activité a changé. Vérifiez la sélection restante."
     LaunchedEffect(section, sort, filters, refresh) { list.scrollToItem(0) }
-    LaunchedEffect(checkedKeys) { selected = checkedKeys }
+    LaunchedEffect(checkedKeys, selected, busy) {
+        if (!busy && checked.size != selected.size) {
+            selected = checked.associateBy { it.key }
+            operation = null
+            failure = changed
+        }
+    }
 
     fun advance(keys: Set<String>) {
         val next = rows.nextAfter(keys)
-        selected = setOfNotNull(next?.key)
-        if (next != null) {
+        selected =
+            if (next != null && next.sameObservation(current[next.key])) mapOf(next.key to next)
+            else emptyMap()
+        if (selected.isNotEmpty()) {
             scope.launch {
-                val index = current.indexOfFirst { it.key == next.key }
+                val index = current.keys.indexOfFirst { it == next?.key }
                 if (index >= 0) list.scrollToItem(index)
             }
         }
@@ -132,13 +152,21 @@ internal fun ConversationQueue(
 
     fun process(action: QueueOperation, until: Long = 0, trigger: SnoozeTrigger? = null) {
         operation = null
+        val batch = targets
+        if (batch.any { !it.sameObservation(current[it.key]) }) {
+            failure = changed
+            return
+        }
         busy = true
         failure = null
-        val batch = targets
         scope.launch {
             val processed = mutableSetOf<String>()
             try {
                 if (action == QueueOperation.READ) {
+                    if (batch.any { !it.sameObservation(current[it.key]) }) {
+                        failure = changed
+                        return@launch
+                    }
                     val marks = batch.map {
                         ReadMark(
                             target = ReadTarget.A(chatId = checkNotNull(it.chatId)),
@@ -154,6 +182,7 @@ internal fun ConversationQueue(
                     }
                 } else {
                     for (item in batch) {
+                        if (!item.sameObservation(current[item.key])) break
                         val change =
                             when {
                                 action == QueueOperation.RESTORE -> ConversationSnoozeAction.B()
@@ -175,12 +204,12 @@ internal fun ConversationQueue(
                             )
                         if (vm.api !== api) return@launch
                         if (action == QueueOperation.RESTORE) vm.localReads.remove(item.key)
-                        else if (response.snoozedUntil == null) continue
+                        else if (response.snoozedUntil != until) continue
                         processed += item.key
                     }
                 }
-                if (processed.size == batch.size) advance(processed)
-                else failure = "Une activité a changé. Vérifiez la sélection restante."
+                if (processed.size != batch.size) failure = changed
+                else if (batch.size == 1) advance(processed)
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
                 failure =
@@ -245,7 +274,7 @@ internal fun ConversationQueue(
             if (checked.isEmpty()) {
                 TextButton(
                     enabled = !busy && rows.isNotEmpty(),
-                    onClick = { selected = rows.take(200).map { it.key }.toSet() },
+                    onClick = { selected = rows.take(200).associateBy { it.key } },
                 ) {
                     Text(
                         if (rows.size > 200) "Sélectionner les 200 premières"
@@ -262,7 +291,7 @@ internal fun ConversationQueue(
                     Text("Actualiser")
                 }
             } else {
-                TextButton(enabled = !busy, onClick = { selected = emptySet() }) {
+                TextButton(enabled = !busy, onClick = { selected = emptyMap() }) {
                     Text("Désélectionner (${checked.size})")
                 }
                 QueueOperation.entries.forEach { action ->
@@ -292,7 +321,7 @@ internal fun ConversationQueue(
                     ) { id ->
                         if (id != null)
                             groups.submit(OrganizationAction.E(groupId = id, chatIds = ids)) {
-                                selected = emptySet()
+                                selected = emptyMap()
                                 chooseGroup(id)
                             }
                     }
@@ -301,7 +330,7 @@ internal fun ConversationQueue(
                         enabled = !busy && !groups.pending,
                         onClick = {
                             groups.submit(OrganizationAction.F(groupId = id, chatIds = ids)) {
-                                selected = emptySet()
+                                selected = emptyMap()
                             }
                         },
                     ) {
@@ -310,7 +339,13 @@ internal fun ConversationQueue(
                 }
             }
         }
-        if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+        if (busy)
+            AlertDialog(
+                onDismissRequest = {},
+                title = { Text("Mise à jour de la sélection…") },
+                text = { LinearProgressIndicator(Modifier.fillMaxWidth()) },
+                confirmButton = {},
+            )
         failure?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         if (groups.error)
             TextButton(onClick = { groups.submit() }) { Text("Groupes indisponibles · Réessayer") }
@@ -324,7 +359,7 @@ internal fun ConversationQueue(
                     Checkbox(
                         checked = chosen,
                         onCheckedChange = {
-                            selected = if (it) selected + row.key else selected - row.key
+                            selected = if (it) selected + (row.key to row) else selected - row.key
                         },
                         enabled = !busy && (chosen || selected.size < 200),
                         modifier =
