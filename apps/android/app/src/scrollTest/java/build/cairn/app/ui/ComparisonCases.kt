@@ -120,10 +120,13 @@ abstract class ComparisonCases {
                                     wireJson.encodeToString(ListAgentsOutput(listOf(agent)))
                                 "/projects" ->
                                     wireJson.encodeToString(ListProjectsOutput(listOf(project)))
+                                "/chats/$PARENT" -> wireJson.encodeToString(parent)
                                 "/codex/models" ->
                                     """{"connected":true,"models":[{"model":"alpha","isDefault":true}]}"""
                                 "/claude/models" ->
                                     """{"connected":true,"models":[{"model":"beta","isDefault":true}]}"""
+                                "/opencode/models",
+                                "/antigravity/models" -> """{"connected":false}"""
                                 "/chats/comparison/preview" ->
                                     """{"branch":"main","revision":"$base"}"""
                                 "/chats/comparison" -> {
@@ -168,7 +171,7 @@ abstract class ComparisonCases {
                                     return stateBatchResponse(LiveState(chat = parent))
                                 "/chats/stream" ->
                                     return stateBatchResponse(LiveState(chats = emptyList()))
-                                else -> emptyCollectionBody(path)
+                                else -> emptyCollectionBody(request.requestUrl?.encodedPath)
                             }
                         return MockResponse()
                             .setHeader("Content-Type", "application/json")
@@ -178,6 +181,7 @@ abstract class ComparisonCases {
             server.start()
             val vm = noOpVaultViewModel()
             val store = ViewModelStore().apply { put("comparison", vm) }
+            var policy by mutableStateOf(agent.access)
             var mounted by mutableStateOf(true)
             var connected by mutableStateOf(false)
             compose.setContent {
@@ -194,7 +198,9 @@ abstract class ComparisonCases {
                             Box(Modifier.safeDrawingPadding()) {
                                 ChatScreen(
                                     vm,
-                                    state,
+                                    state.copy(
+                                        agents = state.agents.map { it.copy(access = policy) }
+                                    ),
                                     chatId,
                                     initialProject = PROJECT,
                                     openChat = {
@@ -237,7 +243,28 @@ abstract class ComparisonCases {
                 compose.onNodeWithText("Dispositif de test modifié").assertExists()
                 compose.onNodeWithText("Intervention humaine").assertExists()
                 compose.onNodeWithText("Fichiers propres à A").assertDoesNotExist()
-                compose.onNodeWithText("Relancer B").performScrollTo().performClick()
+                compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
+                compose.onNodeWithContentDescription("Fermer le panneau").assertExists()
+                compose.onNodeWithText("Partager").assertDoesNotExist()
+                compose.onNodeWithText("Sessions Live").assertDoesNotExist()
+                compose.onNodeWithText("Forker").assertDoesNotExist()
+                compose.onNodeWithContentDescription("Fermer le panneau").performClick()
+
+                for (restricted in
+                    listOf(
+                        agent.access.copy(delegation = false),
+                        agent.access.copy(projects = emptyList()),
+                    )) {
+                    compose.runOnIdle { policy = restricted }
+                    compose.onNodeWithText("Relancer B").assertIsNotEnabled()
+                    compose.onNodeWithTag("comparison-choose-A").assertIsNotEnabled()
+                }
+                compose.runOnIdle { policy = agent.access }
+                compose
+                    .onNodeWithText("Relancer B")
+                    .assertIsEnabled()
+                    .performScrollTo()
+                    .performClick()
                 await(hasText("Fichiers communs"))
                 compose.onNodeWithText("common.kt").assertExists()
                 compose.onNodeWithText("A · Réussi     B · Non exécuté").assertExists()

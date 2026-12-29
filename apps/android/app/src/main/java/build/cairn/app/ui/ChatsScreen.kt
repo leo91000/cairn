@@ -443,7 +443,10 @@ internal fun ChatPage(
         }
 
     val canFork =
-        chat != null && chat.lifecycle == "active" && canUseAgent(state.usableAgents, chat.agentId)
+        chat != null &&
+            chat.isComparison != true &&
+            chat.lifecycle == "active" &&
+            canUseAgent(state.usableAgents, chat.agentId)
 
     LaunchedEffect(readOnly) {
         if (readOnly) compacting = false
@@ -1154,6 +1157,9 @@ internal fun ChatPage(
             ) {
                 val panelProjectId = if (id == null) composer.project else chat?.projectId
                 val panelProject = state.projects.find { it.id == panelProjectId }
+                val comparisonAgent = selectedAgent?.takeIf {
+                    it.access.delegation && panelProject != null && allows(it, panelProject.id)
+                }
                 val headerProject = chat?.projectName ?: panelProject?.name
                 val conversationTitle =
                     chat?.title
@@ -1455,7 +1461,7 @@ internal fun ChatPage(
                         val alive = chat?.lifecycle == "active"
                         SignalTiles(
                             buildList {
-                                if (alive && state.isOwner)
+                                if (alive && state.isOwner && chat?.isComparison != true)
                                     addTile("Partager", CairnIcons.Upload) {
                                         leavePanel { sharing = true }
                                     }
@@ -1594,7 +1600,7 @@ internal fun ChatPage(
                         ) {
                             leavePanel { connection = true }
                         }
-                        if (alive && state.isOwner) {
+                        if (alive && state.isOwner && chat?.isComparison != true) {
                             RowDivider()
                             SignalRow(
                                 "Sessions Live",
@@ -1650,7 +1656,7 @@ internal fun ChatPage(
                         vm,
                         state,
                         chat.id,
-                        readOnly,
+                        readOnly || comparisonAgent == null,
                         openCandidate,
                         Modifier.weight(1f)
                             .widthIn(max = 840.dp)
@@ -2435,7 +2441,8 @@ internal fun ChatPage(
                                 if (
                                     id == null &&
                                         !noAgent &&
-                                        selectedAgent?.access?.delegation == true &&
+                                        comparisonAgent != null &&
+                                        comparisonAgent.access.sandbox != "read-only" &&
                                         panelProject != null &&
                                         composer.createdId == null &&
                                         composer.text.isNotBlank()
@@ -2443,7 +2450,7 @@ internal fun ChatPage(
                                     CompareModels(
                                         vm,
                                         state,
-                                        selectedAgent,
+                                        comparisonAgent,
                                         panelProject,
                                         composer,
                                         chosenProvider,
