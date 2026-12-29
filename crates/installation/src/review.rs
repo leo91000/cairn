@@ -98,6 +98,44 @@ fn validate(view: &Comparison) -> Result<()> {
     Ok(())
 }
 
+fn comparisons(mut payload: Value) -> Result<Vec<Comparison>> {
+    let mut views =
+        serde_json::from_value::<Option<Vec<Comparison>>>(payload["comparisons"].take())?
+            .unwrap_or_default();
+    if views.len() > 3
+        || views
+            .iter()
+            .any(|v| !matches!(v.kind.as_str(), "branch" | "commit" | "local"))
+    {
+        return Err(invalid());
+    }
+    let mut net: Comparison = serde_json::from_value(payload)?;
+    net.kind = "turn".into();
+    // A missing comparison supersedes the last successful one too. Otherwise
+    // a failed checkout could still offer an older guide as current.
+    for kind in ["local", "branch", "commit"] {
+        if !views.iter().any(|v| v.kind == kind) {
+            views.push(Comparison {
+                kind: kind.into(),
+                base: None,
+                head: None,
+                files: vec![],
+                warnings: vec!["This comparison could not be verified during capture.".into()],
+            });
+        }
+    }
+    if views.len() != 3 {
+        return Err(invalid());
+    }
+    views.reverse();
+    views.push(net);
+    for view in &views {
+        validate(view)?;
+    }
+
+    Ok(views)
+}
+
 pub(crate) async fn record(
     s: &Service,
     chat: &str,
@@ -113,24 +151,7 @@ pub(crate) async fn record(
         return Err(invalid());
     }
     let status = status.to_owned();
-    let mut payload = run_output::payload(&frame["capture"], secrets);
-    let mut views =
-        serde_json::from_value::<Option<Vec<Comparison>>>(payload["comparisons"].take())?
-            .unwrap_or_default();
-    if views.len() > 3
-        || views
-            .iter()
-            .any(|v| !matches!(v.kind.as_str(), "branch" | "commit" | "local"))
-    {
-        return Err(invalid());
-    }
-    let mut net: Comparison = serde_json::from_value(payload)?;
-    net.kind = "turn".into();
-    views.reverse();
-    views.push(net);
-    for view in &views {
-        validate(view)?;
-    }
+    let views = comparisons(run_output::payload(&frame["capture"], secrets))?;
 
     s.store
         .transaction(move |db| {
@@ -191,13 +212,40 @@ fn save(
         warnings: view.warnings,
         count: view.files.len() as u32,
     };
-    // A provisional capture survives a hard stop, but never competes with
-    // the final state for the same turn.
-    db.0.execute(
-        "DELETE FROM review_revisions WHERE chat=? AND project=? AND kind=?
-         AND json_extract(metadata,'$.turnId')=? AND json_extract(metadata,'$.status')='partial'",
-        params![chat, project_id, metadata.kind, turn],
-    )?;
+    let provisional = status == "partial";
+    if metadata.base.is_some() && metadata.head.is_some() {
+        db.0.execute(
+            "DELETE FROM review_revisions WHERE chat=? AND project=? AND kind=?
+             AND json_extract(metadata,'$.turnId')=? AND json_extract(metadata,'$.status')='partial'",
+            params![chat, project_id, metadata.kind, turn],
+        )?;
+    } else {
+        db.0.execute(
+            "DELETE FROM review_revisions WHERE chat=? AND project=? AND kind=?
+             AND json_extract(metadata,'$.turnId')=? AND json_extract(metadata,'$.status')='partial'
+             AND (json_extract(metadata,'$.base') IS NULL OR json_extract(metadata,'$.head') IS NULL)",
+            params![chat, project_id, metadata.kind, turn],
+        )?;
+        if provisional && db.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM review_revisions WHERE chat=? AND project=? AND kind=?
+             AND json_extract(metadata,'$.turnId')=? AND json_extract(metadata,'$.status')='partial')",
+            params![chat, project_id, metadata.kind, turn], |row| row.get::<_, bool>(0),
+        )? {
+            return Ok(());
+        }
+        let retained = db.0.execute(
+            "UPDATE review_revisions SET metadata=json_set(metadata,
+                 '$.status',?5,'$.warnings[#]','Final comparison unavailable. Showing an earlier sample.')
+             WHERE chat=?1 AND project=?2 AND kind=?3 AND json_extract(metadata,'$.turnId')=?4
+             AND json_extract(metadata,'$.status')='partial' AND json_extract(metadata,'$.base') IS NOT NULL",
+            params![chat, project_id, metadata.kind, turn, status],
+        )?;
+        if retained > 0 {
+            return Ok(());
+        }
+    }
+    let mut saved = serde_json::to_value(&metadata)?;
+    saved["provisional"] = provisional.into();
     db.0.execute(
         "INSERT INTO review_revisions VALUES(?,?,?,?,?,?)",
         params![
@@ -206,7 +254,7 @@ fn save(
             project_id,
             project.revision,
             metadata.kind,
-            serde_json::to_string(&metadata)?
+            serde_json::to_string(&saved)?
         ],
     )?;
     let mut insert =
@@ -214,7 +262,7 @@ fn save(
     for change in view.files {
         let mut hash = Sha256::new();
         hash.update(change.fingerprint);
-        hash.update(serde_json::to_vec(&change.file)?);
+        hash.update(change.file.path.as_bytes());
         let fingerprint = format!("{:x}", hash.finalize());
         insert.execute(params![
             metadata.revision,
@@ -224,6 +272,23 @@ fn save(
             serde_json::to_string(&change.lines)?,
         ])?;
     }
+    Ok(())
+}
+
+/// A hard stop can preclude the adapter's last frame. Preserve its last
+/// useful sample, but never allow that sample to authorize sending or a guide.
+pub(crate) fn settle(db: &Db<'_>, chat: &str, status: cairn_contracts::RunStatus) -> Result<()> {
+    let outcome = if status == cairn_contracts::RunStatus::Succeeded {
+        "completed"
+    } else {
+        status.as_str()
+    };
+    db.0.execute(
+        "UPDATE review_revisions SET metadata=json_set(metadata,
+             '$.status',?2,'$.warnings[#]','Final comparison unavailable. Showing an earlier sample.')
+         WHERE chat=?1 AND json_extract(metadata,'$.status')='partial'",
+        params![chat, outcome],
+    )?;
     Ok(())
 }
 
@@ -255,7 +320,8 @@ fn revisions(db: &Db<'_>, chat: &str) -> Result<Vec<Selection>> {
     )?;
     let scope = policy(&agent);
     let mut query = db.0.prepare_cached(
-        "SELECT r.metadata, r.project_revision FROM review_revisions r
+        "SELECT r.metadata, r.project_revision, json_extract(r.metadata,'$.provisional')
+         FROM review_revisions r
          JOIN projects p ON p.id=r.project AND p.revision=r.project_revision
          WHERE r.chat=? ORDER BY r.rowid DESC",
     )?;
@@ -265,7 +331,8 @@ fn revisions(db: &Db<'_>, chat: &str) -> Result<Vec<Selection>> {
     while let Some(row) = rows.next()? {
         let revision: ReviewRevision = serde_json::from_str(&row.get::<_, String>(0)?)?;
         if allowed(&scope["projects"], &revision.project_id) {
-            let latest = seen.insert((revision.project_id.clone(), revision.kind.clone()));
+            let newest = seen.insert((revision.project_id.clone(), revision.kind.clone()));
+            let latest = newest && !row.get::<_, bool>(2)?;
             result.push(Selection {
                 revision,
                 project_revision: row.get(1)?,

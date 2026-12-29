@@ -39,7 +39,9 @@ edits and incomplete history carry warnings. Missing parents and remote refs
 leave their comparisons unavailable. Deepen the private clone in a subsequent
 turn when authorized.
 
-A provisional sample runs every 30 seconds. On a hard stop, the latest sample
+Cairn checks for changes every 30 seconds. Unchanged samples are skipped.
+The combined transport budget per turn allows 2 MiB of provisional data and
+4 MiB of final comparisons. On a hard stop, the latest available sample
 may be the only available evidence. A stop before the first sample can leave
 no capture. Failed and interrupted adapters attempt a final capture. The
 installation keeps the newest 128 comparisons per conversation, including

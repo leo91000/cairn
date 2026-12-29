@@ -541,9 +541,10 @@ pub(super) async fn record(
         if raw.len() <= 1_100_000
             && let Ok(event) = serde_json::from_str::<Value>(raw)
         {
-            let status = if checkpoint
-                .read(super::checkpoint::RunCheckpoint::provider_failed)
-                .await
+            let status = if event["status"] != "partial"
+                && checkpoint
+                    .read(super::checkpoint::RunCheckpoint::provider_failed)
+                    .await
             {
                 "failed"
             } else {

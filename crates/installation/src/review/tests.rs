@@ -96,7 +96,7 @@ async fn batches_are_personal_atomic_and_idempotent() {
                         "a",
                         "1",
                         json!([
-                            {"oldLine": 7, "text": "old value"},
+                            {"oldLine": 7, "text": "old $deploy `value`"},
                             {"newLine": 10, "text": "new value"},
                         ]),
                     ),
@@ -123,10 +123,11 @@ async fn batches_are_personal_atomic_and_idempotent() {
             }
             let messages = db.conversation_messages("chat")?;
             assert_eq!(messages.len(), 1);
+            assert!(crate::skills::mentions(&messages[0].text, &["deploy"]).is_empty());
             let (_, body) = messages[0].text.split_once("\n\n").unwrap();
             let body: Value = serde_json::from_str(body)?;
             assert_eq!(body["annotations"].as_array().unwrap().len(), 3);
-            assert_eq!(body["annotations"][0]["excerpt"], "old value");
+            assert_eq!(body["annotations"][0]["excerpt"], "old $deploy `value`");
             assert_eq!(body["annotations"][1]["line"], 10);
             assert_eq!(body["annotations"][2]["path"], "b");
             Ok(())
@@ -178,7 +179,12 @@ async fn only_unique_anchors_move_and_only_changed_files_reopen() {
                             {"newLine": 5, "text": "move"},
                         ]),
                     ),
-                    unchanged(),
+                    {
+                        let mut b = unchanged();
+                        b.file.truncated = true;
+                        b.file.added = 0;
+                        b
+                    },
                 ],
             )?;
             let current = read(db, &request("open", &next, json!({})), Some("a"))?;
@@ -262,4 +268,67 @@ fn upgrade_from_schema_52_preserves_conversations() {
         Db(&connection).conversation("chat").unwrap().unwrap().title,
         "Review"
     );
+}
+
+#[tokio::test]
+async fn missed_and_failed_final_captures_preserve_evidence_without_authorizing_guides() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(root.path()).unwrap();
+    store
+        .transaction(|db| {
+            let project = fixture(db)?;
+            let unavailable = || comparisons(json!({"files": [], "warnings": ["No checkout"]}));
+            let sample = || Comparison {
+                kind: "local".into(),
+                base: Some("a".repeat(40)),
+                head: Some("a".repeat(40)),
+                files: vec![change(
+                    "src/lib.rs",
+                    "1",
+                    json!([{"newLine": 1, "text": "kept"}]),
+                )],
+                warnings: vec![],
+            };
+            save(db, "chat", "one", &project, "completed", sample())?;
+            let original = revisions(db, "chat")?.remove(0);
+            original.require_current()?;
+            for view in unavailable()? {
+                save(db, "chat", "two", &project, "failed", view)?;
+            }
+            let entries = revisions(db, "chat")?;
+            assert_eq!(entries.len(), 5);
+            assert!(entries.iter().all(|item| item.require_current().is_err()));
+            for turn in ["three", "four"] {
+                save(db, "chat", turn, &project, "partial", sample())?;
+                if turn == "three" {
+                    settle(db, "chat", cairn_contracts::RunStatus::Interrupted)?;
+                } else {
+                    for status in ["partial", "failed"] {
+                        for view in unavailable()? {
+                            save(db, "chat", turn, &project, status, view)?;
+                        }
+                    }
+                }
+                let entries = revisions(db, "chat")?;
+                let mut matching = entries
+                    .iter()
+                    .filter(|s| s.revision.turn_id == turn && s.revision.kind == "local");
+                let item = matching.next().unwrap();
+                assert!(matching.next().is_none());
+                assert!(item.require_current().is_err());
+                assert_eq!(
+                    item.revision.status,
+                    if turn == "three" {
+                        "interrupted"
+                    } else {
+                        "failed"
+                    }
+                );
+                assert!(!item.revision.warnings.is_empty());
+                assert_eq!(item.lines(db, "src/lib.rs")?[0].text, "kept");
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
 }

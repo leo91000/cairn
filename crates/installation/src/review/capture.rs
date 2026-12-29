@@ -2,6 +2,7 @@
 //! No manager-side Git invocation or filesystem access to a workload path.
 use crate::{config::id, project_workspaces, validation::text};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{path::Path, process::Stdio, time::Duration};
 use tokio::{process::Command, sync::mpsc};
 
@@ -73,7 +74,31 @@ impl Checkout {
     }
 }
 
+// These frames share the guest's output transport with ordinary agent events.
+// Reserve the final allowance separately, even on very long running turns.
+const SAMPLE_BUDGET: usize = 2 * 1024 * 1024;
+const FINAL_BUDGET: usize = 4 * 1024 * 1024;
+
+#[derive(Default)]
+struct Samples {
+    sent: usize,
+    last: std::collections::HashMap<String, [u8; 32]>,
+}
+
+impl Samples {
+    fn admit(&mut self, project: &str, bytes: &[u8]) -> bool {
+        let hash: [u8; 32] = Sha256::digest(bytes).into();
+        if self.last.get(project) == Some(&hash) || self.sent + bytes.len() + 1 > SAMPLE_BUDGET {
+            return false;
+        }
+        self.sent += bytes.len() + 1;
+        self.last.insert(project.to_owned(), hash);
+        true
+    }
+}
+
 pub struct Capture {
+    samples: Samples,
     turn: String,
     checkouts: Vec<Checkout>,
 }
@@ -103,13 +128,19 @@ impl Capture {
             checkouts.push(checkout);
         }
         Self {
+            samples: Samples::default(),
             turn: text(&plan["execution"], "messageId").to_owned(),
             checkouts,
         }
     }
 
-    pub async fn publish(&self, tx: &mpsc::Sender<Value>, status: &str) {
+    pub async fn publish(&mut self, tx: &mpsc::Sender<Value>, status: &str) {
+        let mut remaining = FINAL_BUDGET;
+        let provisional = status == "partial";
         for checkout in &self.checkouts {
+            if provisional && self.samples.sent >= SAMPLE_BUDGET {
+                break;
+            }
             let opened = checkout.digest == "opened";
             if opened && !checkout.present().await {
                 continue;
@@ -127,7 +158,7 @@ impl Capture {
                     "warnings": ["Capture unavailable. A local Git checkout and Python 3 are required."],
                 }));
             // The marker also identifies a torn private frame at the manager.
-            let frame = json!({
+            let mut frame = json!({
                 "@review": true,
                 "projectId": checkout.project["projectId"],
                 "turnId": self.turn,
@@ -135,9 +166,44 @@ impl Capture {
                 "status": status,
                 "capture": capture,
             });
+            let bytes = frame.to_string();
+            if provisional {
+                if frame["capture"]["base"].is_null()
+                    || !self
+                        .samples
+                        .admit(text(&frame, "projectId"), bytes.as_bytes())
+                {
+                    continue;
+                }
+            } else if bytes.len() + 1 > remaining {
+                frame["capture"] = json!({
+                    "files": [],
+                    "warnings": ["Combined review output limit reached for this turn."],
+                });
+            } else {
+                remaining -= bytes.len() + 1;
+            }
             if tx.send(frame).await.is_err() {
                 break;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unchanged_or_over_budget_samples_do_not_consume_guest_output() {
+        let mut samples = Samples::default();
+        let data = vec![0; 811_193];
+        assert!(samples.admit("a", &data));
+        for _ in 0..200 {
+            assert!(!samples.admit("a", &data));
+        }
+        assert!(samples.admit("b", &data));
+        assert!(!samples.admit("c", &data));
+        assert_eq!(samples.sent, 2 * (data.len() + 1));
     }
 }

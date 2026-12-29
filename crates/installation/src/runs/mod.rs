@@ -605,6 +605,9 @@ impl Db<'_> {
                 {
                     crate::waits::mark_dependency_changed(db, chat_id)?;
                 }
+                if previous_state.status.is_active() && !state.status.is_active() {
+                    crate::review::settle(db, chat_id, state.status)?;
+                }
                 let failed = matches!(state.status, RunStatus::Failed | RunStatus::Interrupted);
                 let ended = if previous_state.status.is_active() {
                     failed || state.status == RunStatus::Succeeded
