@@ -182,6 +182,7 @@ internal fun rememberNewDraft(
             val page =
                 if (held?.page == null || held.page == saved) saved
                 else UUID.randomUUID().toString()
+            if (held?.page != null && held.page != page) vm.discardComposerTools(key)
             vm.chatDrafts[key] = (held ?: ChatDraft()).copy(page = page)
             page
         }

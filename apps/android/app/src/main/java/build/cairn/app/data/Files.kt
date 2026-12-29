@@ -205,7 +205,7 @@ class Files(private val context: Context) {
         val written = mutableListOf<File>()
         try {
             return withContext(Dispatchers.IO) {
-                var total = current.sumOf { it.attachment.size }
+                var total = current.sumOf { it.attachment.size.toLong() }
                 frames.mapIndexed { index, frame ->
                     val id = UUID.randomUUID().toString()
                     val file = File(root, "$id-upload")

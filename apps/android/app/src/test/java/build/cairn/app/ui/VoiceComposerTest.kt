@@ -27,6 +27,11 @@ class VoiceComposerTest {
             "N’envoie pas l’agent ACP à Cairn, ni au kerneau.",
             correctFrench("N’envoie pas L'agent A CÉ PÉ à kerne, ni au kerneau.", lexicon),
         )
+        assertEquals("AB A bc", correctFrench("a b a bc", "a=A\na b=AB"))
+        assertFalse(validLexicon("Cairn=Cairn\ncairn=autre"))
+        assertFalse(validLexicon("a=b=c"))
+        assertFalse(validLexicon((1..65).joinToString("\n") { "$it=$it" }))
+        assertEquals("ACP", correctFrench("a ce\u0301 pe\u0301", lexicon))
         assertEquals("ACP + C++", correctFrench("a cé pé + c++", "$lexicon\nc++=C++"))
     }
 
@@ -52,7 +57,7 @@ class VoiceComposerTest {
         assertEquals("Cairn", voice.reviewed)
         assertEquals("\$skill vers |collé", composerA.text)
         composerA.insertTranscript(voice)
-        assertEquals("\$skill vers Cairn|collé", composerA.text)
+        assertEquals("\$skill vers Cairn |collé", composerA.text)
         assertEquals("B", composerB.text)
     }
 

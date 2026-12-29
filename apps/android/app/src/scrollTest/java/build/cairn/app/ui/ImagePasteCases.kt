@@ -35,6 +35,24 @@ abstract class ImagePasteCases {
 
     @Test fun reviewedVisualsSendFlattenedPixelsOnly() = conversation(false, visual = true)
 
+    @Test
+    fun aPrivateQuestionStopsTheMicrophoneAndLeavesReviewInTheComposer() {
+        val voice = VoiceDraft("project", null, null, "draft", 5)
+        var questions by mutableStateOf(emptyList<String>())
+        var stops = 0
+        voice.stopLocal = { stops++ }
+        compose.setContent { StopVoiceWhenCovered(voice, questions, covered = false) }
+        compose.runOnIdle {
+            assertEquals(VoicePhase.Listening, voice.phase)
+            questions = listOf("private")
+        }
+        compose.runOnIdle {
+            assertEquals(1, stops)
+            assertEquals(VoicePhase.Transcribing, voice.phase)
+            assertEquals(5, voice.position)
+        }
+    }
+
     private fun conversation(unconfirmed: Boolean, visual: Boolean = false) {
         MockWebServer().use { server ->
             val app = ApplicationProvider.getApplicationContext<Application>()
@@ -183,7 +201,17 @@ abstract class ImagePasteCases {
                     vm.openCapture(chat.id, vm.draftScope, null, VisualFrame(source))
                 }
                 compose.onNodeWithText("Masquer").performClick()
-                compose.onNodeWithTag("visual-canvas").performScrollTo().performTouchInput {
+                val canvas = compose.onNodeWithTag("visual-canvas").performScrollTo()
+                canvas.performTouchInput {
+                    down(androidx.compose.ui.geometry.Offset(1f, 1f))
+                    moveTo(center)
+                }
+                compose.onNodeWithTag("visual-attach").assertIsNotEnabled()
+                compose.onNodeWithText("Épingler pour comparer").assertIsNotEnabled()
+                canvas.performTouchInput { cancel() }
+                compose.onNodeWithTag("visual-attach").assertIsEnabled()
+                compose.onNodeWithText("Défaire").assertIsNotEnabled()
+                canvas.performTouchInput {
                     swipe(
                         androidx.compose.ui.geometry.Offset(width * 0.25f, height * 0.25f),
                         androidx.compose.ui.geometry.Offset(width * 0.75f, height * 0.75f),

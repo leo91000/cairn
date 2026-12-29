@@ -18,6 +18,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import build.cairn.app.analytics.Analytics
 import build.cairn.app.system.DeviceCipher
+import java.text.Normalizer
 import java.util.Base64
 import java.util.Locale
 import java.util.UUID
@@ -59,7 +60,7 @@ internal suspend fun CairnApi.transcribe(
     try {
         return send<DictationReply>(
                 "POST",
-                "/chats/${segment(chatId)}/dictation",
+                path,
                 buildJsonObject {
                     put("chatId", chatId)
                     put("action", "transcribe")
@@ -113,32 +114,43 @@ internal class ProjectLexicon(private val context: Context, scope: String, proje
         }
 }
 
-private fun String.alias() = replace('’', '\'').lowercase(Locale.FRANCE)
+private fun String.alias() =
+    Normalizer.normalize(this, Normalizer.Form.NFC).replace('’', '\'').lowercase(Locale.FRANCE)
 
-internal fun validLexicon(lexicon: String): Boolean {
-    val lines = lexicon.lineSequence().filter { it.isNotBlank() }.toList()
-    return lines.size <= 64 &&
-        lines.all {
-            it.substringBefore('=').trim().length in 1..80 &&
-                it.substringAfter('=', "").trim().length in 1..80
-        }
-}
-
-internal fun correctFrench(original: String, lexicon: String): String {
-    if (!validLexicon(lexicon)) return original
-    val aliases = linkedMapOf<String, String>()
+private fun aliases(lexicon: String): Map<String, String>? {
+    val result = linkedMapOf<String, String>()
     for (line in lexicon.lineSequence()) {
+        if (line.isBlank()) continue
         val key = line.substringBefore('=').trim().alias()
         val value = line.substringAfter('=', "").trim()
-        if (key.isNotEmpty() && value.isNotEmpty()) aliases.putIfAbsent(key, value)
+        if (
+            key.length !in 1..80 ||
+                value.length !in 1..80 ||
+                '=' in value ||
+                key in result ||
+                result.size == 64
+        )
+            return null
+        result[key] = value
     }
+    return result
+}
+
+internal fun validLexicon(lexicon: String) = aliases(lexicon) != null
+
+internal fun correctFrench(original: String, lexicon: String): String {
+    val aliases = aliases(lexicon) ?: return original
     if (aliases.isEmpty()) return original
     val choices =
-        aliases.keys.joinToString("|") { key ->
-            key.split('\'').joinToString("['’]") { Regex.escape(it) }
-        }
+        aliases.keys
+            .sortedByDescending { it.length }
+            .joinToString("|") { key ->
+                key.split('\'').joinToString("['’]") { Regex.escape(it) }
+            }
     val word = """[\p{L}\p{M}\p{N}_]"""
-    return Regex("(?<!$word)(?:$choices)(?!$word)", RegexOption.IGNORE_CASE).replace(original) {
+    return Regex("(?<!$word)(?:$choices)(?!$word)", RegexOption.IGNORE_CASE).replace(
+        Normalizer.normalize(original, Normalizer.Form.NFC)
+    ) {
         aliases[it.value.alias()] ?: it.value
     }
 }
@@ -279,7 +291,8 @@ internal class Dictations(
                     }
                 check(allowed() && !result.isNullOrBlank() && result.length <= 50000)
                 draft.original = result
-                draft.reviewed = correctFrench(result, lexicon)
+                draft.reviewed =
+                    correctFrench(result, lexicon).takeIf { it.length <= 50000 } ?: result
                 draft.phase = VoicePhase.Review
                 Analytics.track("dictation_completed", source)
             } catch (e: CancellationException) {

@@ -349,6 +349,7 @@ internal fun ChatPage(
     val visualPicker =
         key(draftKey, draftScope) { rememberVisualPicker(vm, draftKey, draftScope, composer) }
     val visual = vm.visualDraft?.takeIf { it.draftKey == draftKey && vm.draftScope == draftScope }
+    val reviewing = vm.dictations[draftKey] != null || visual != null
     fun persistDraft() = composer.persist(vm, draftKey, draftScope, draftPage)
     SideEffect {
         if (id != null && chatDeletionConfirmed(chat, live)) vm.discardDeletedChatDraft(id)
@@ -816,6 +817,21 @@ internal fun ChatPage(
         if (changesRunningAgent || steerBlocked) "queue"
         else pending.find { it.id == composer.editing }?.mode ?: "queue"
     val questions = chat?.questions.orEmpty().filter { it.status == "pending" }
+    vm.dictations[draftKey]?.let { voice ->
+        StopVoiceWhenCovered(
+            voice,
+            questions.map { it.id },
+            asking != null ||
+                side.open ||
+                panelOpen ||
+                attaching ||
+                choosing ||
+                showLive ||
+                visual?.current != null ||
+                !shown,
+        )
+    }
+
     fun clearDraft() {
         vm.dictations.cancel(draftKey)
         if (visual != null) vm.visualDraft = null
@@ -835,7 +851,13 @@ internal fun ChatPage(
         plan: Boolean = planRequested,
         planApproval: PlanApproval? = null,
     ) {
-        if (readOnly || noAgent) return
+        if (
+            readOnly ||
+                noAgent ||
+                vm.dictations[draftKey] != null ||
+                vm.visualDraft?.draftKey == draftKey
+        )
+            return
         // Editing a queued message keeps what it is: only a new message sets or changes the goal.
         val command =
             if (planApproval != null || composer.editing != null) null
@@ -873,7 +895,7 @@ internal fun ChatPage(
         composer.send(vm, context, mode, plan, planApproval, objective)
     }
     fun edit(message: ChatMessage) {
-        if (!composer.isEmpty || vm.dictations[draftKey] != null || visual != null) {
+        if (!composer.isEmpty || reviewing) {
             vm.report(
                 IllegalStateException(
                     "Envoyez ou effacez votre brouillon avant de modifier la file d’attente."
@@ -940,7 +962,8 @@ internal fun ChatPage(
     // the agent's usual permissions.
     fun implementPlan(entry: TimelineEntry) {
         if (
-            !composer.isEmpty ||
+            reviewing ||
+                !composer.isEmpty ||
                 composer.editing != null ||
                 active ||
                 pending.isNotEmpty() ||
@@ -1015,7 +1038,8 @@ internal fun ChatPage(
     )
     val agentName = chat?.agentName?.ifBlank { null } ?: selectedAgent?.name ?: "Agent"
     val canFoldComposer =
-        chat != null &&
+        !reviewing &&
+            chat != null &&
             timeline.isNotEmpty() &&
             !readOnly &&
             composer.editing == null &&
@@ -1949,7 +1973,8 @@ internal fun ChatPage(
                                                             ({ implementPlan(it) })
                                                         else null,
                                                     canImplement =
-                                                        !readOnly &&
+                                                        !reviewing &&
+                                                            !readOnly &&
                                                             !state.busy &&
                                                             !active &&
                                                             pending.isEmpty() &&
@@ -2330,6 +2355,7 @@ internal fun ChatPage(
                         }
                         // Questions the conversation opens with are already there.
                         QuestionBanner(questions, readOnly, isLive()) {
+                            vm.dictations[draftKey]?.stop()
                             asking = it
                         }
                         if (noAgent)
@@ -2490,11 +2516,27 @@ internal fun ChatPage(
                                         composer.rejected,
                                         composer.uploadProgress,
                                         composer.uploadErrors,
-                                        remove = { composer.removeAttachment(vm.files, it) },
+                                        remove = { key ->
+                                            if (
+                                                visual?.originals?.any {
+                                                    it.attachment.id == key
+                                                } == true
+                                            )
+                                                vm.visualDraft = null
+                                            composer.removeAttachment(vm.files, key)
+                                        },
                                         dismiss = { key ->
                                             composer.rejected =
                                                 composer.rejected.filter { it.id != key }
                                         },
+                                    )
+                                if (composer.attachments.isNotEmpty())
+                                    DraftImageAction(
+                                        vm,
+                                        draftKey,
+                                        draftScope,
+                                        composer,
+                                        composerEnabled,
                                     )
                                 if (composer.editing != null)
                                     Row {
@@ -2663,14 +2705,17 @@ internal fun ChatPage(
                                         ActionIcon(
                                             "Joindre",
                                             CairnIcons.Plus,
-                                            composerEnabled && composer.attachments.size < 8,
+                                            composerEnabled,
                                         ) {
                                             attaching = true
                                         }
                                         if (attaching)
                                             AttachSheet(
                                                 remaining = 8 - composer.attachments.size,
-                                                dictate = { dictating = true },
+                                                dictate = {
+                                                    beginWriting()
+                                                    dictating = true
+                                                },
                                                 annotate = visualPicker,
                                                 attach = { uris, staged ->
                                                     composer.attach(vm, uris, staged = staged)
@@ -2766,12 +2811,14 @@ internal fun ChatPage(
                                                 "Programmer un message",
                                                 CairnIcons.Calendar,
                                                 size = 40.dp,
-                                                enabled = !state.busy && live.error == null,
+                                                enabled =
+                                                    !reviewing && !state.busy && live.error == null,
                                             ) {
                                                 followupEditor = FollowupEditor(composer.text)
                                             }
                                         val canSend =
-                                            !planBlocked &&
+                                            !reviewing &&
+                                                !planBlocked &&
                                                 composerEnabled &&
                                                 composer.rejected.isEmpty() &&
                                                 composer.uploadProgress.isEmpty() &&

@@ -1,5 +1,32 @@
 # Android 0.6.0 / web parity
 
+## French dictation and visual context
+
+The + menu offers French dictation and an image editor. Dictation uses the
+Android on-device recognizer on Android 12 or later and requires a French
+language pack. Web requires browser support for local speech recognition.
+In an existing conversation an owner can instead select a transcription node.
+Both clients ask again after recording, before any sound leaves the device.
+There is no automatic change of destination. The microphone stops when the
+conversation closes. The original, editable suggestion and insertion point
+stay with its draft. Vocabulary is local to the account, installation and
+project. Android seals it with a device key. The lexicon is optional, with
+up to 64 distinct literal aliases.
+
+Both clients can mark a region, pick a historical element when Live provides
+its bounds, mask pixels, crop, zoom, undo and add a comment. A browser Live
+session can be resized explicitly for phone, tablet or desktop capture.
+Android offers an image picker and a comparison pin before attaching. Web
+compares two images already staged in the draft. Android decodes large images
+with sampling above four megapixels to bound peak bitmap memory. All edits
+use the displayed bitmap's coordinates. The exported PNG contains only the
+flattened pixels. Review and editing are local. Only the normal composer
+send action uploads attachments and text. A device's microphone, original
+images and unsent drafts are never exposed to installation tools.
+
+VoiceComposerTest and VisualDraftTest use synthetic input. ImagePasteCases
+exercises the native UI on both Robolectric and Android instrumentation.
+
 ## Bot feedback (2026-12-27)
 
 Web and Android render the Discord feedback switch from the same package.

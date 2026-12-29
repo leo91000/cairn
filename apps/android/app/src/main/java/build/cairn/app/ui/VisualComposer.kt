@@ -33,6 +33,7 @@ import androidx.compose.ui.window.DialogProperties
 import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.*
 import java.io.ByteArrayOutputStream
+import java.io.File
 import kotlinx.coroutines.*
 
 internal fun decodeFrame(
@@ -120,6 +121,78 @@ internal fun rememberVisualPicker(
     }
 }
 
+/** Exclude uploaded and uncertain files. Only an explicit replacement retires an original. */
+@Composable
+internal fun DraftImageAction(
+    vm: CairnViewModel,
+    draftKey: String,
+    scope: String,
+    composer: ComposerState,
+    enabled: Boolean,
+) {
+    val images =
+        composer.attachments.filter {
+            it.localPath != null &&
+                it.attachment.kind == "image" &&
+                it.attachment.chatId.isEmpty() &&
+                it.attachment.id !in composer.uploadErrors &&
+                it !in vm.visualDraft?.originals.orEmpty()
+        }
+    if (images.isEmpty() || composer.submissionId.isNotBlank()) return
+    var choose by remember { mutableStateOf(false) }
+    val jobs = rememberCoroutineScope()
+    val edit = composer.editing
+    fun open(image: DraftAttachment) {
+        choose = false
+        jobs.launch {
+            try {
+                val frame =
+                    withContext(Dispatchers.IO) {
+                        val file = File(checkNotNull(image.localPath))
+                        require(file.length() == image.attachment.size.toLong())
+                        decodeFrame(file.readBytes()).copy(replacing = image)
+                    }
+                if (
+                    !vm.state.value.busy &&
+                        composer.editing == edit &&
+                        image in composer.attachments
+                )
+                    vm.openCapture(draftKey, scope, edit, frame)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                vm.notify("Impossible d’ouvrir cette image.")
+            }
+        }
+    }
+
+    TextButton(
+        { if (images.size == 1) open(images.single()) else choose = true },
+        enabled = enabled,
+    ) {
+        Text(
+            if (vm.visualDraft?.pinned != null) "Comparer avec une pièce jointe"
+            else "Annoter une pièce jointe"
+        )
+    }
+    if (choose)
+        AlertDialog(
+            onDismissRequest = { choose = false },
+            title = { Text("Choisir une image") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    images.forEach { image ->
+                        TextButton({ open(image) }, enabled = enabled) {
+                            val index = composer.attachments.indexOf(image) + 1
+                            Text("$index · ${image.attachment.name}")
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton({ choose = false }) { Text("Annuler") } },
+        )
+}
+
 @Composable
 internal fun VisualComposer(
     vm: CairnViewModel,
@@ -130,6 +203,7 @@ internal fun VisualComposer(
 ) {
     val frame = draft.current
     val before = draft.pinned
+    val originals = draft.originals
     if (frame == null) {
         if (before != null)
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -144,14 +218,18 @@ internal fun VisualComposer(
     val jobs = rememberCoroutineScope()
     var busy by remember { mutableStateOf(false) }
     var failure by remember { mutableStateOf("") }
+    var dragging by remember(frame.source) { mutableStateOf(false) }
 
     fun attach() {
-        if (busy) return
+        if (busy || dragging || vm.visualDraft !== draft) return
         busy = true
         jobs.launch {
             val initial = composer.attachments
             try {
-                val staged = vm.files.stageVisuals(initial, draft.frames)
+                require(
+                    initial.containsAll(originals) && originals.distinct().size == originals.size
+                )
+                val staged = vm.files.stageVisuals(initial - originals.toSet(), draft.frames)
                 val note = draft.caption()
                 if (
                     composer.attachments != initial ||
@@ -167,7 +245,24 @@ internal fun VisualComposer(
                     failure = "Brouillon modifié ou trop long. Vérifiez le message."
                     return@launch
                 }
-                composer.attachments = initial + staged
+                val changed = draft.frames.zip(staged)
+                composer.attachments =
+                    initial.map { entry ->
+                        changed.find { it.first.replacing == entry }?.second ?: entry
+                    } + changed.filter { it.first.replacing == null }.map { it.second }
+                vm.files.discard(originals)
+                draft.frames
+                    .filter { it.marks.isNotEmpty() }
+                    .forEach { image ->
+                        Analytics.track(
+                            "annotation_added",
+                            mapOf(
+                                "source" to if (image.reference != null) "live" else "image",
+                                "count" to image.marks.size,
+                                "redacted" to image.marks.any { it.tool == VisualTool.Redact },
+                            ),
+                        )
+                    }
                 if (note.isNotBlank())
                     composer.field.edit {
                         if (length != 0) append("\n")
@@ -202,6 +297,7 @@ internal fun VisualComposer(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     if (before != null) {
+                        Text("Vérifiez aussi le thème et la révision des captures.")
                         Text("Avant · ${before.dimensions}")
                         FramePreview(before, Modifier.fillMaxWidth())
                         if (before.comment.isNotBlank()) Text(before.comment)
@@ -217,7 +313,7 @@ internal fun VisualComposer(
                         Text("Image figée · ${frame.dimensions}")
                     }
                     if (!busy) {
-                        FrameEditor(frame) { next ->
+                        FrameEditor(frame, { dragging = it }) { next ->
                             if (!busy && vm.visualDraft === draft)
                                 vm.visualDraft = draft.copy(current = next)
                         }
@@ -225,9 +321,19 @@ internal fun VisualComposer(
                     Text(
                         "Seule la copie PNG aplatie sera jointe. Les commentaires seront ajoutés au texte du brouillon."
                     )
+                    if (originals.isNotEmpty())
+                        Text(
+                            "Les images sélectionnées seront remplacées dans le brouillon. Annuler conserve les originaux."
+                        )
                     if (failure.isNotBlank()) Text(failure, color = MaterialTheme.colorScheme.error)
                     if (before == null)
-                        OutlinedButton({ vm.visualDraft = draft.pin() }, enabled = !busy) {
+                        OutlinedButton(
+                            {
+                                if (!dragging && vm.visualDraft === draft)
+                                    vm.visualDraft = draft.pin()
+                            },
+                            enabled = !busy && !dragging,
+                        ) {
                             Text("Épingler pour comparer")
                         }
                 }
@@ -240,10 +346,13 @@ internal fun VisualComposer(
                     }
                     Button(
                         ::attach,
-                        enabled = !busy && enabled,
+                        enabled = !busy && enabled && !dragging,
                         modifier = Modifier.testTag("visual-attach"),
                     ) {
-                        Text(if (before == null) "Joindre au brouillon" else "Joindre les deux")
+                        Text(
+                            if (originals.isNotEmpty()) "Remplacer et joindre"
+                            else if (before == null) "Joindre au brouillon" else "Joindre les deux"
+                        )
                     }
                 }
             }
@@ -252,7 +361,11 @@ internal fun VisualComposer(
 }
 
 @Composable
-private fun FrameEditor(frame: VisualFrame, change: (VisualFrame) -> Unit) {
+private fun FrameEditor(
+    frame: VisualFrame,
+    dragging: (Boolean) -> Unit,
+    change: (VisualFrame) -> Unit,
+) {
     var tool by rememberSaveable { mutableStateOf(VisualTool.Outline) }
     var zoom by rememberSaveable { mutableFloatStateOf(1f) }
     var pending by remember { mutableStateOf<VisualMark?>(null) }
@@ -260,9 +373,8 @@ private fun FrameEditor(frame: VisualFrame, change: (VisualFrame) -> Unit) {
     val add by
         rememberUpdatedState<(VisualMark?) -> Unit> { mark ->
             missed = mark == null
-            if (mark != null && frame.marks.size < 100) {
+            if (mark != null && frame.marks.size < 32) {
                 change(frame.copy(marks = frame.marks + mark))
-                Analytics.track("annotation_added", mapOf("tool" to mark.tool.name.lowercase()))
             }
         }
     Row(
@@ -294,7 +406,7 @@ private fun FrameEditor(frame: VisualFrame, change: (VisualFrame) -> Unit) {
     }
     Text(
         when {
-            frame.marks.size >= 100 -> "Limite de 100 annotations atteinte."
+            frame.marks.size >= 32 -> "Limite de 32 annotations atteinte."
             missed -> "Aucun élément ici. Encadrez la zone à la main."
             tool == VisualTool.Element -> "Touchez un élément de cette capture historique."
             tool == VisualTool.Pan -> "Faites glisser l’image agrandie."
@@ -325,31 +437,38 @@ private fun FrameEditor(frame: VisualFrame, change: (VisualFrame) -> Unit) {
                         awaitEachGesture {
                             val first = awaitFirstDown()
                             first.consume()
-                            val x1 = first.position.x / size.width
-                            val y1 = first.position.y / size.height
-                            while (true) {
-                                val point =
-                                    awaitPointerEvent().changes.firstOrNull { it.id == first.id }
-                                        ?: break
-                                if (point.isConsumed) break
-                                point.consume()
-                                val x2 = (point.position.x / size.width).coerceIn(0f, 1f)
-                                val y2 = (point.position.y / size.height).coerceIn(0f, 1f)
-                                val mark =
-                                    VisualMark(
-                                        tool,
-                                        minOf(x1, x2),
-                                        minOf(y1, y2),
-                                        maxOf(x1, x2),
-                                        maxOf(y1, y2),
-                                    )
-                                pending = mark
-                                if (!point.pressed) {
-                                    if (mark.left < mark.right && mark.top < mark.bottom) add(mark)
-                                    break
+                            dragging(true)
+                            try {
+                                val x1 = first.position.x / size.width
+                                val y1 = first.position.y / size.height
+                                while (true) {
+                                    val point =
+                                        awaitPointerEvent().changes.firstOrNull {
+                                            it.id == first.id
+                                        } ?: break
+                                    if (point.isConsumed) break
+                                    point.consume()
+                                    val x2 = (point.position.x / size.width).coerceIn(0f, 1f)
+                                    val y2 = (point.position.y / size.height).coerceIn(0f, 1f)
+                                    val mark =
+                                        VisualMark(
+                                            tool,
+                                            minOf(x1, x2),
+                                            minOf(y1, y2),
+                                            maxOf(x1, x2),
+                                            maxOf(y1, y2),
+                                        )
+                                    pending = mark
+                                    if (!point.pressed) {
+                                        if (mark.left < mark.right && mark.top < mark.bottom)
+                                            add(mark)
+                                        break
+                                    }
                                 }
+                            } finally {
+                                pending = null
+                                dragging(false)
                             }
-                            pending = null
                         }
                 }
             }
@@ -365,7 +484,7 @@ private fun FrameEditor(frame: VisualFrame, change: (VisualFrame) -> Unit) {
     }
     OutlinedTextField(
         frame.comment,
-        { if (it.length <= 2048) change(frame.copy(comment = it)) },
+        { if (it.length <= 2000) change(frame.copy(comment = it)) },
         label = { Text("Commentaire pour le brouillon") },
         modifier = Modifier.fillMaxWidth().testTag("visual-comment"),
     )

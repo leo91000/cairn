@@ -200,10 +200,14 @@ internal constructor(
     // Retained pages may still try to save on disposal after deletion.
     private val deletedChatDrafts = mutableSetOf<String>()
 
+    internal fun discardComposerTools(key: String) {
+        dictations.cancel(key)
+        if (visualDraft?.draftKey == key) visualDraft = null
+    }
+
     fun discardDeletedChatDraft(chatId: String) {
         deletedChatDrafts.add(chatId)
-        dictations.cancel(chatId)
-        if (visualDraft?.draftKey == chatId) visualDraft = null
+        discardComposerTools(chatId)
         chatDrafts.remove(chatId)?.let { files.discard(it.attachments) }
     }
 
@@ -253,6 +257,7 @@ internal constructor(
 
     /** Forgets the message just sent, whether or not its page is still open. */
     fun draftSent(key: String, text: String, open: Boolean) {
+        discardComposerTools(key)
         val held = chatDrafts[key]?.takeIf { it.text.trim() == text } ?: return
         chatDrafts[key] =
             held.copy(

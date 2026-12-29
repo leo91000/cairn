@@ -11,12 +11,24 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.unit.dp
 import build.cairn.app.data.*
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+
+/** The private answer field can appear while this composer stays mounted. */
+@Composable
+internal fun StopVoiceWhenCovered(voice: VoiceDraft, questions: List<String>, covered: Boolean) {
+    val existing = remember(voice) { questions.toSet() }
+    val newQuestion = questions.any { it !in existing }
+    LaunchedEffect(voice, covered, newQuestion) {
+        if (covered || newQuestion) voice.stop()
+    }
+}
 
 @Composable
 internal fun VoiceComposer(
@@ -49,7 +61,15 @@ internal fun VoiceComposer(
         }
 
     if (voice != null) {
-        SideEffect { voice.follow(composer.text) }
+        val currentText = composer.text
+        SideEffect { voice.follow(currentText) }
+        val window = LocalWindowInfo.current
+        LaunchedEffect(voice) {
+            // The chooser releases focus as it closes. Stop at the next modal or app switch.
+            snapshotFlow { window.isWindowFocused }.first { it }
+            snapshotFlow { window.isWindowFocused }.first { !it }
+            voice.stop()
+        }
         DisposableEffect(voice) {
             // Leaving the page ends capture. Review still belongs to the original draft.
             onDispose { voice.stop() }
@@ -101,6 +121,7 @@ internal fun VoiceComposer(
             permission.launch(Manifest.permission.RECORD_AUDIO)
             return
         }
+        if (vm.state.value.busy || draftKey in vm.sendingDrafts) return
         if (!enabled || !loaded || !valid || !vm.canSaveChatDraft(draftKey, draftScope)) return
         val api = if (node == null) null else vm.api
         val draft =
@@ -167,9 +188,9 @@ internal fun VoiceComposer(
                         TextButton({ voice.reviewed = correctFrench(voice.original, vocabulary) }) {
                             Text("Réappliquer le lexique à l’original")
                         }
-                        if (composer.text.length + voice.reviewed.length > 50000)
+                        if (composer.text.length + composer.speechText(voice).length > 50000)
                             Text(
-                                "Le message dépasse 50 000 caractères.",
+                                "Raccourcissez la dictée pour garder la place des espaces.",
                                 color = MaterialTheme.colorScheme.error,
                             )
                     }
@@ -244,26 +265,37 @@ internal fun VoiceComposer(
                         placeholder = { Text("a cé pé=ACP\nkerne=Cairn") },
                         supportingText = {
                             Text(
-                                "64 lignes expression=terme, 1 à 80 caractères par côté. Conservé sur cet appareil."
+                                "64 lignes distinctes expression=terme, 1 à 80 caractères par côté. Conservé sur cet appareil."
                             )
                         },
                         modifier = Modifier.testTag("voice-lexicon"),
                     )
-                    if (
-                        !projectName.isNullOrBlank() &&
-                            !projectName.contains('=') &&
-                            !projectName.contains('\n')
-                    ) {
-                        TextButton({
-                            val suggestion = "${projectName.lowercase()}=$projectName"
-                            vocabulary =
-                                listOf(vocabulary, suggestion)
-                                    .filter { it.isNotBlank() }
-                                    .joinToString("\n")
-                                    .take(10400)
-                        }) {
-                            Text("Suggérer le nom du projet")
-                        }
+                    val suggestions =
+                        (listOfNotNull(projectName) + LocalSkillNames.current)
+                            .distinct()
+                            .filter {
+                                it.length in 1..80 &&
+                                    !it.contains('=') &&
+                                    !it.contains('\n') &&
+                                    !it.contains('\r')
+                            }
+                            .take(12)
+                    var suggest by remember(lexicon) { mutableStateOf(false) }
+                    if (suggestions.isNotEmpty()) {
+                        TextButton({ suggest = !suggest }) { Text("Suggérer des termes du projet") }
+                        if (suggest)
+                            suggestions.forEach { term ->
+                                val proposed =
+                                    listOf(vocabulary, "${term.lowercase()}=$term")
+                                        .filter { it.isNotBlank() }
+                                        .joinToString("\n")
+                                TextButton(
+                                    { vocabulary = proposed },
+                                    enabled = loaded && validLexicon(proposed),
+                                ) {
+                                    Text(term)
+                                }
+                            }
                     }
                     TextButton(
                         {
@@ -302,7 +334,7 @@ internal fun VoiceComposer(
                     enabled =
                         enabled &&
                             voice.reviewed.isNotBlank() &&
-                            voice.reviewed.length + composer.text.length <= 50000,
+                            composer.speechText(voice).length + composer.text.length <= 50000,
                 ) {
                     Text("Insérer dans le brouillon")
                 }
@@ -314,10 +346,23 @@ internal fun VoiceComposer(
     )
 }
 
+private fun ComposerState.speechText(voice: VoiceDraft): String {
+    val speech = voice.reviewed.trim()
+    if (speech.isEmpty()) return ""
+    val before = text.getOrNull(voice.position - 1)
+    val after = text.getOrNull(voice.position)
+    val start =
+        before != null && !before.isWhitespace() && before !in "'’([{" && speech.first() !in ".,…)]"
+    val end = after != null && !after.isWhitespace() && after !in ".,…)]}" && speech.last() !in "'’"
+    return (if (start) " " else "") + speech + (if (end) " " else "")
+}
+
 internal fun ComposerState.insertTranscript(voice: VoiceDraft) {
     voice.follow(text)
+    val inserted = speechText(voice)
+    if (text.length + inserted.length > 50000) return
     field.edit {
-        replace(voice.position, voice.position, voice.reviewed)
-        selection = TextRange(voice.position + voice.reviewed.length)
+        replace(voice.position, voice.position, inserted)
+        selection = TextRange(voice.position + inserted.length)
     }
 }

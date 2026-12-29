@@ -62,6 +62,7 @@ internal data class VisualFrame(
     val marks: List<VisualMark> = emptyList(),
     val comment: String = "",
     val reference: String? = null,
+    val replacing: DraftAttachment? = null,
 ) {
     val width
         get() = source.width
@@ -127,6 +128,9 @@ internal data class VisualDraft(
 ) {
     val frames
         get() = listOfNotNull(pinned, current)
+
+    val originals
+        get() = frames.mapNotNull { it.replacing }
 
     fun pin() = copy(pinned = requireNotNull(current), current = null)
 
