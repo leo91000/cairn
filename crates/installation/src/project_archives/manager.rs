@@ -383,6 +383,18 @@ pub(crate) enum Offer {
     Deferred,
 }
 
+impl Offer {
+    pub(crate) fn for_node(self, large_archives: bool, defer: bool) -> Self {
+        if let Self::Archives(archives) = &self
+            && !large_archives
+            && archives.iter().map(|archive| archive.bytes).sum::<u64>() > LEGACY_ARCHIVE_BYTES
+        {
+            return if defer { Self::Deferred } else { Self::Files };
+        }
+        self
+    }
+}
+
 pub(crate) async fn run_archives(
     s: &Service,
     run: &Value,
@@ -493,10 +505,11 @@ pub(crate) async fn offer(
     // A complete advertised set must fit the disposable cache. Otherwise keep
     // the established file-transfer path rather than repeatedly evicting a
     // sibling archive before the node has received it.
-    if archives.is_empty()
-        || archives.iter().map(|archive| archive.bytes).sum::<u64>() > MAX_ARCHIVE_BYTES
-    {
+    if archives.is_empty() {
         return Ok(Offer::Files);
+    }
+    if archives.iter().map(|archive| archive.bytes).sum::<u64>() > MAX_ARCHIVE_BYTES {
+        return Ok(if defer { Offer::Deferred } else { Offer::Files });
     }
     Ok(Offer::Archives(archives))
 }
@@ -589,19 +602,20 @@ pub(crate) async fn serve_cached(
     s: &Service,
     node: &str,
     project_id: &str,
-    hash: &str,
+    body: &Value,
 ) -> Result<Response> {
     let descriptor = catalog(s, node)
         .await?
         .into_iter()
         .map(|offer| offer.archive)
-        .find(|a| a.project_id == project_id && a.hash == hash)
+        .find(|a| a.project_id == project_id && a.hash == body["hash"])
         .ok_or_else(|| Error::forbidden("Project archive is not authorized on this node."))?;
     let _guard = lock().lock().await;
     let file = cached(&s.config.data_dir, &descriptor)
         .await?
         .ok_or_else(|| Error::not_found("Project archive was evicted."))?;
-    response(file, None).await
+    drop(_guard);
+    requested_bytes(file, body).await
 }
 
 pub(crate) async fn serve_run(
@@ -645,7 +659,17 @@ pub(crate) async fn serve_run(
     if descriptor.hash != body["hash"] {
         return Err(Error::conflict("Project archive identity changed."));
     }
-    response(file, body["offset"].as_u64()).await
+    requested_bytes(file, body).await
+}
+
+async fn requested_bytes(file: std::fs::File, body: &Value) -> Result<Response> {
+    let offset = body["offset"].as_u64();
+    if offset.is_none()
+        && let Some(hashes) = body["blocksV1"].as_array()
+    {
+        return delta::response(file, hashes);
+    }
+    response(file, offset).await
 }
 
 #[derive(Default)]

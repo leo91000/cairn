@@ -299,3 +299,22 @@ async fn measure_project_archive_transfer() {
         json!({"logicalBytes": 24*1024*1024, "legacyEncodedBytes": frames.len(), "archiveEncodedBytes": file.as_file().metadata().unwrap().len(), "legacyEncodeMs": legacy_encode.as_secs_f64()*1000.0, "archiveEncodeMs": archive_encode.as_secs_f64()*1000.0, "hostLoad": std::fs::read_to_string("/proc/loadavg").unwrap(), "workload": "4096 x 4KiB text + 8MiB seeded random (42); local page cache; no network"})
     );
 }
+
+#[test]
+fn accepts_large_archives_but_bounds_their_encoded_length() {
+    let mut archive = descriptor(b"");
+    archive.bytes = (2_u64 << 30) + 1;
+    archive.validate().unwrap();
+    archive.bytes = 4_u64 << 30;
+    assert!(archive.validate().is_err());
+}
+
+#[test]
+fn earlier_nodes_keep_their_combined_limit() {
+    let mut entry = descriptor(b"");
+    entry.bytes = LEGACY_ARCHIVE_BYTES / 2 + 1;
+    let offer = || Offer::Archives(vec![entry.clone(), entry.clone()]);
+    assert!(matches!(offer().for_node(false, false), Offer::Files));
+    assert!(matches!(offer().for_node(false, true), Offer::Deferred));
+    assert!(matches!(offer().for_node(true, false), Offer::Archives(_)));
+}

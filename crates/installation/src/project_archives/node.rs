@@ -9,6 +9,8 @@ use crate::{
     native::disk::{Preparation, StagingSample},
     nodes::workspace::{await_preparation, check_preparing},
 };
+use delta::{Basis, Transfer};
+#[cfg(test)]
 use futures_util::StreamExt;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
@@ -47,7 +49,7 @@ impl Purpose {
         match self {
             Self::Start => {
                 let inventory = Inventory::for_start(root, &[archive]).await?;
-                let budget = inventory.budget(usable);
+                let budget = inventory.budget_for(usable, archive.bytes);
                 let target = archive.path(root);
                 inventory
                     .admit_foreground(&target, archive.bytes, budget)
@@ -55,7 +57,7 @@ impl Purpose {
             }
             Self::Preload => {
                 let inventory = Inventory::for_preload(root, archive).await?;
-                let budget = inventory.budget(usable);
+                let budget = inventory.budget_for(usable, archive.bytes);
                 let budget = retention::after_pressure(&crate::native::state_dir(), budget);
                 inventory.admit_background(archive.bytes, budget).await
             }
@@ -65,7 +67,10 @@ impl Purpose {
 
 /// Before transferring anything, whether a preload could be published.
 fn preload_fits(inventory: &Inventory, archive: &Archive, usable: Usable) -> bool {
-    let budget = retention::after_pressure(&crate::native::state_dir(), inventory.budget(usable));
+    let budget = retention::after_pressure(
+        &crate::native::state_dir(),
+        inventory.budget_for(usable, archive.bytes),
+    );
     inventory.background_fits(archive.bytes, budget)
 }
 
@@ -162,7 +167,8 @@ async fn download_admitted(
         tokio::fs::File::from_std(temporary.reopen()?),
         descriptor,
         Received::default(),
-        response,
+        Transfer::new(response, None)?,
+        None,
         stop,
         &mut |bytes| admit(temporary.path(), bytes),
     )
@@ -186,25 +192,44 @@ async fn receive(
     mut output: tokio::fs::File,
     descriptor: &Archive,
     before: Received,
-    response: reqwest::Response,
+    mut stream: Transfer,
+    session: Option<&crate::nodes::executor::Session>,
     stop: &CancellationToken,
     admit: &mut (impl FnMut(u64) -> Result<()> + Send),
 ) -> Result<()> {
     let received = async {
-        let mut stream = response.bytes_stream();
         let Received {
             mut bytes,
             mut hash,
         } = before;
-        while let Some(chunk) = await_preparation(stop, async {
-            tokio::time::timeout(std::time::Duration::from_secs(30), stream.next())
-                .await
-                .map_err(|_| Error::timeout("Project archive download stalled."))
-        })
-        .await?
-        {
-            let chunk =
-                chunk.map_err(|_| Error::unavailable("Project archive download interrupted."))?;
+        loop {
+            let next = await_preparation(stop, async {
+                tokio::time::timeout(std::time::Duration::from_secs(30), stream.next())
+                    .await
+                    .map_err(|_| Error::timeout("Project archive download stalled."))?
+            })
+            .await;
+            if stream.lost_basis
+                && let Some(session) = session
+            {
+                // Eviction can race a COPY. Continue once from the same
+                // authorized ZIP, keeping the prefix and its running hash.
+                drop(stream);
+                check_preparing(stop)?;
+                let response = fetch_archive(session, descriptor, bytes, None, stop).await?;
+                if bytes != 0
+                    && response
+                        .headers()
+                        .get(ARCHIVE_OFFSET)
+                        .and_then(|value| value.to_str().ok()?.parse::<u64>().ok())
+                        != Some(bytes)
+                {
+                    return Err(Error::bad("Project archive offset changed."));
+                }
+                stream = Transfer::new(response, None)?;
+                continue;
+            }
+            let Some(chunk) = next? else { break };
             bytes = bytes.saturating_add(chunk.len() as u64);
             if bytes > descriptor.bytes {
                 return Err(Error::too_large("Project archive length changed."));
@@ -379,11 +404,48 @@ struct StagePins {
 
 impl StagePins {
     fn link(&mut self, data: &Path, archive: &Archive) -> Result<()> {
+        self.link_from(&archive.path(data), archive)?;
+        delta::remember(data, archive);
+        Ok(())
+    }
+
+    fn link_from(&mut self, source: &Path, archive: &Archive) -> Result<()> {
         let target = pin(&self.directory, archive);
-        std::fs::hard_link(archive.path(data), &target)?;
+        std::fs::hard_link(source, &target)?;
         self.created.push(target);
         Ok(())
     }
+}
+
+/// Under the publication gates, after physical capacity and the complete
+/// staged ZIP have been verified. A run pin alone needs no cache allowance.
+async fn publish_staged(
+    data: &Path,
+    source: &Path,
+    group: &[&Archive],
+    usable: Usable,
+    pins: &mut StagePins,
+    stop: &CancellationToken,
+) -> Result<()> {
+    let descriptor = group[0];
+    let inventory = Inventory::for_start(data, group).await?;
+    let budget = inventory.budget_for(usable, descriptor.bytes);
+    if budget.fits_start(descriptor.bytes) {
+        let target = descriptor.path(data);
+        inventory
+            .admit_foreground(&target, descriptor.bytes, budget)
+            .await?;
+        check_preparing(stop)?;
+        std::fs::hard_link(source, target)?;
+        for archive in group {
+            pins.link(data, archive)?;
+        }
+        return Ok(());
+    }
+    for archive in group {
+        pins.link_from(source, archive)?;
+    }
+    Ok(())
 }
 
 impl Drop for StagePins {
@@ -447,6 +509,7 @@ async fn fetch_archive(
     session: &crate::nodes::executor::Session,
     descriptor: &Archive,
     offset: u64,
+    basis: Option<&Basis>,
     stop: &CancellationToken,
 ) -> Result<reqwest::Response> {
     let mut selection = serde_json::json!({
@@ -455,6 +518,8 @@ async fn fetch_archive(
     });
     if offset > 0 {
         selection["offset"] = offset.into();
+    } else if let Some(basis) = basis {
+        basis.offer(&mut selection);
     }
     await_preparation(
         stop,
@@ -473,7 +538,12 @@ async fn receive_staged(
     admission: &mut crate::native::ingress::Admission,
 ) -> Result<()> {
     let hash = partial::hash(file, kept, stop).await?;
-    let response = fetch_archive(session, descriptor, kept, stop).await?;
+    let basis = if kept == 0 {
+        Basis::find(&crate::nodes::node_data_dir(), descriptor, stop).await
+    } else {
+        None
+    };
+    let response = fetch_archive(session, descriptor, kept, basis.as_ref(), stop).await?;
     let resumed = response
         .headers()
         .get(ARCHIVE_OFFSET)
@@ -498,11 +568,20 @@ async fn receive_staged(
     // Bytes that are written again already have their blocks.
     let mut repeated = kept - before.bytes;
     let output = partial::open(file, before.bytes)?;
-    let received = receive(output, descriptor, before, response, stop, &mut |bytes| {
-        let new = bytes.saturating_sub(repeated);
-        repeated = repeated.saturating_sub(bytes);
-        admission.admit_archive(new)
-    })
+    let transfer = Transfer::new(response, basis)?;
+    let received = receive(
+        output,
+        descriptor,
+        before,
+        transfer,
+        Some(session),
+        stop,
+        &mut |bytes| {
+            let new = bytes.saturating_sub(repeated);
+            repeated = repeated.saturating_sub(bytes);
+            admission.admit_archive(new)
+        },
+    )
     .await;
     if received.as_ref().is_err_and(partial::is_damage) {
         partial::empty(file)?;
@@ -729,16 +808,15 @@ async fn stage_files(
             reservation.publishing_links()?;
             for descriptor in &downloads {
                 check_preparing(stop)?;
-                Purpose::Start
-                    .admit(&data, descriptor, sample.usable())
-                    .await?;
-                check_preparing(stop)?;
-                // Never overwrite another publisher. The source stays in the
-                // receipt until all pins and the cache barrier have settled.
-                std::fs::hard_link(staging.join(&descriptor.hash), descriptor.path(&data))?;
-                for archive in &by_hash[&descriptor.hash] {
-                    pins.link(&data, archive)?;
-                }
+                publish_staged(
+                    &data,
+                    &staging.join(&descriptor.hash),
+                    &by_hash[&descriptor.hash],
+                    sample.usable(),
+                    &mut pins,
+                    stop,
+                )
+                .await?;
             }
             Ok::<_, Error>((storage, cache))
         }
@@ -751,6 +829,7 @@ async fn stage_files(
             }
         };
         crate::platform::fs::sync_directory_async(data.join("project-archives")).await?;
+        crate::platform::fs::sync_directory_async(&pins.directory).await?;
         drop(reservation);
     } else {
         drop(staging);
@@ -761,7 +840,7 @@ async fn stage_files(
         }
         partial::discard(&data, &downloads)?;
         for descriptor in downloads {
-            let response = fetch_archive(session, descriptor, 0, stop).await?;
+            let response = fetch_archive(session, descriptor, 0, None, stop).await?;
             download(
                 &data,
                 descriptor,
@@ -983,7 +1062,7 @@ async fn prefetch_into(
             check_preload(&root, descriptor, sample.usable()).await?;
             let response = await_preparation(
                 &transfer,
-                fetch_cached(&client, &master, &token, descriptor),
+                fetch_cached(&client, &master, &token, descriptor, None),
             )
             .await?;
             let _background_write = if crate::native::enabled() {
@@ -1027,13 +1106,18 @@ async fn fetch_cached(
     master: &url::Url,
     token: &str,
     descriptor: &Archive,
+    basis: Option<&Basis>,
 ) -> Result<reqwest::Response> {
+    let mut selection = serde_json::json!({ "hash": descriptor.hash });
+    if let Some(basis) = basis {
+        basis.offer(&mut selection);
+    }
     let path = format!("internal/node-workspace/cache/{}", descriptor.project_id);
     client
         .post(master.join(&path).map_err(Error::internal)?)
         .timeout(std::time::Duration::from_secs(300))
         .bearer_auth(token)
-        .json(&serde_json::json!({ "hash": descriptor.hash }))
+        .json(&selection)
         .send()
         .await
         .map_err(|_| Error::unavailable("Project archive preload interrupted."))
@@ -1202,9 +1286,16 @@ impl Prefetch<'_> {
         {
             let transfer = stop.child_token();
             let fetch = async {
+                let basis = Basis::find(self.root, descriptor, &transfer).await;
                 let response = await_preparation(
                     &transfer,
-                    fetch_cached(self.client, self.master, self.token, descriptor),
+                    fetch_cached(
+                        self.client,
+                        self.master,
+                        self.token,
+                        descriptor,
+                        basis.as_ref(),
+                    ),
                 )
                 .await?;
                 if !response.status().is_success() {
@@ -1215,7 +1306,8 @@ impl Prefetch<'_> {
                     file,
                     descriptor,
                     before,
-                    response,
+                    Transfer::new(response, basis)?,
+                    None,
                     &transfer,
                     &mut |bytes| admission.admit_archive(bytes),
                 )

@@ -1269,3 +1269,165 @@ async fn node_archive_retention_child() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn starts_reuse_blocks_and_verify_the_complete_zip_before_publication() {
+    run_child("delta_child", &staging_tempdir(), CHILD_WATCHDOG);
+}
+
+#[tokio::test]
+#[ignore = "isolated native archive stage child"]
+async fn delta_child() -> Result<()> {
+    let (data, state) = native_node()?;
+    fs::create_dir(data.join("runs"))?;
+    fs::write(
+        state.join("native-active-allowances-only"),
+        crate::nodes::component_runtime(),
+    )?;
+    let _available = staging_controller(&state, 512 * disk::MIB)?;
+    let directory = data.join("project-archives");
+    fs::create_dir(&directory)?;
+    let mut bytes = vec![0; 16 * 1024 * 1024];
+    let old = Archive {
+        hash: blake3::hash(&bytes).to_string(),
+        bytes: bytes.len() as u64,
+        ..partrest_archive()
+    };
+    let initial = Bytes::copy_from_slice(&bytes);
+    let initial_manager = Router::new().route(
+        "/internal/node-workspace/{attempt}/archive",
+        post(move || async move { initial }),
+    );
+    let initial_session = Session {
+        client: reqwest::Client::new(),
+        master: serve_manager(initial_manager).await?,
+        token: "fixture".into(),
+        attempt: crate::config::id(),
+    };
+    stage(
+        &initial_session,
+        &data.join("runs").join(crate::config::id()),
+        std::slice::from_ref(&old),
+        None,
+        false,
+        &CancellationToken::new(),
+    )
+    .await?;
+    assert!(old.path(&data).is_file());
+    assert!(Catalog::load(&directory).is_none());
+
+    bytes[0] = 1;
+    let new = Archive {
+        hash: blake3::hash(&bytes).to_string(),
+        revision: "c".repeat(40),
+        ..old.clone()
+    };
+    let source = data.join("source");
+    fs::write(&source, &bytes)?;
+    let previous = old.path(&data);
+    let expected = new.hash.clone();
+    let requests = Arc::new(AtomicU64::new(0));
+    let calls = requests.clone();
+    let manager = Router::new().route(
+        "/internal/node-workspace/{attempt}/archive",
+        post(move |axum::Json(selection): axum::Json<Value>| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            let reply = if let Some(hashes) = selection["blocksV1"].as_array() {
+                assert_eq!(hashes.len(), 2);
+                // The second start loses the backing archive after offering it.
+                if selection["hash"] == expected {
+                    fs::remove_file(&previous).unwrap();
+                }
+                delta::response(fs::File::open(&source).unwrap(), hashes).unwrap()
+            } else {
+                assert_eq!(selection["offset"], 8 * disk::MIB);
+                let suffix = fs::read(&source).unwrap().split_off(8 * disk::MIB as usize);
+                ([(ARCHIVE_OFFSET, "8388608")], suffix).into_response()
+            };
+            async move { reply }
+        }),
+    );
+    let master = serve_manager(manager).await?;
+    let stop = CancellationToken::new();
+    for correct in [false, true] {
+        let session = Session {
+            client: reqwest::Client::new(),
+            master: master.clone(),
+            token: "fixture".into(),
+            attempt: crate::config::id(),
+        };
+        let root = data.join("runs").join(crate::config::id());
+        let mut wanted = new.clone();
+        if !correct {
+            wanted.hash = "f".repeat(64);
+        }
+        let result = stage(
+            &session,
+            &root,
+            std::slice::from_ref(&wanted),
+            None,
+            true,
+            &stop,
+        )
+        .await;
+        if correct {
+            result?;
+            assert_eq!(requests.load(Ordering::Relaxed), 3);
+            assert!(fs::read(wanted.path(&data))? == bytes);
+        } else {
+            assert_eq!(
+                result.unwrap_err().message,
+                "Project archive checksum mismatch."
+            );
+            assert!(!wanted.path(&data).exists());
+            assert!(parts(&data).is_empty());
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn large_verified_zip_can_be_pinned_without_retaining_a_cache_copy() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let data = root.path();
+    let mut pins = StagePins {
+        directory: data.join("pins"),
+        created: Vec::new(),
+    };
+    fs::create_dir(&pins.directory)?;
+    let source = data.join("staged");
+    let archive = Archive {
+        bytes: 2560 * disk::MIB,
+        ..partrest_archive()
+    };
+    let previous = Archive {
+        hash: "c".repeat(64),
+        bytes: 4,
+        ..archive.clone()
+    };
+    fs::create_dir(data.join("project-archives"))?;
+    fs::write(previous.path(data), b"base")?;
+    delta::remember(data, &previous);
+    fs::File::create(&source)?.set_len(archive.bytes)?;
+    publish_staged(
+        data,
+        &source,
+        &[&archive],
+        Usable::of_node(50 * 1024 * disk::MIB),
+        &mut pins,
+        &CancellationToken::new(),
+    )
+    .await?;
+    fs::remove_file(source)?;
+    assert!(!archive.path(data).exists());
+    assert!(
+        Basis::find(data, &archive, &CancellationToken::new())
+            .await
+            .is_some()
+    );
+    let path = pin(&pins.directory, &archive);
+    assert_eq!(path.metadata()?.len(), archive.bytes);
+    drop(pins);
+    assert!(!path.exists());
+    Ok(())
+}

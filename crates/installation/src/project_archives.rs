@@ -2,6 +2,7 @@
 //! files are cached; homes, credentials and conversation changes remain private.
 mod archive;
 mod catalog;
+mod delta;
 mod incremental;
 mod manager;
 mod node;
@@ -34,7 +35,9 @@ use std::{
 
 /// Largest archive, and largest set of archives offered to one run. The space for
 /// all cached archives is `retention::Budget`.
-pub(crate) const MAX_ARCHIVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+pub(crate) const MAX_ARCHIVE_BYTES: u64 = u32::MAX as u64;
+pub(crate) const LEGACY_ARCHIVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+pub(crate) const LARGE_ARCHIVES: &str = "largeArchives";
 const LOGICAL_BYTES: u64 = 32 * 1024 * 1024 * 1024;
 /// Where a response starts in the archive, when a node asked to continue a transfer.
 const ARCHIVE_OFFSET: &str = "x-cairn-archive-offset";
@@ -284,7 +287,7 @@ pub(crate) const ADAPTIVE_CACHE: &str = "adaptiveCache";
 /// Earlier nodes keep 2 GiB and evict the oldest archive for each preload, current
 /// or not. Offered more, they would download it all again on every request.
 pub(crate) fn limit_to_fixed_cache(offers: &mut Vec<CatalogueEntry>) {
-    let mut room = MAX_ARCHIVE_BYTES;
+    let mut room = LEGACY_ARCHIVE_BYTES;
     offers.retain(|offer| {
         let fits = offer.archive.bytes <= room;
         if fits {

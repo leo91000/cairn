@@ -100,3 +100,29 @@ an archive or pausing the node also causes it.
   a rule for when the quotas do not fit.
 - **Letting background work evict the least recently used archive.** Two current
   archives that do not fit together would replace each other every minute.
+
+## Revision on 2026-12-29 — Large project transfers
+
+A project growing past 2 GiB fell back to a full file transfer on every fresh
+conversation. Several such starts took longer than the 280 second preparation
+deadline. The per-archive and combined per-run ceiling is now 4 GiB minus one
+byte, within the original ZIP offset range. Placement reserves the higher peak.
+The 32 GiB logical bound, disk policy, cache floor, ceiling and small-project
+share stay unchanged. A disk close to its floor may still require a file transfer.
+
+Nodes advertise `largeArchives` on catalogue and plan requests. Older nodes
+continue to see the 2 GiB limit. For a reserved download of at least 16 MiB,
+the node can offer the BLAKE3 hashes of blocks from one earlier cached ZIP
+of this project. A content marker sets boundaries between 2 and 8 MiB apart
+except for the final block. This lets paths move inside the ZIP without
+invalidating all following blocks. The request fits the existing 150,000 byte
+limit. The manager sends either literal bytes or an index into that offer,
+only after checking the caller's access to the requested archive.
+
+The node reconstructs the ZIP under the same staging reservation and checks
+its full length and digest before publication. If the previous ZIP disappears during a start, the
+node asks once for plain bytes starting at the reconstructed prefix. An interrupted foreground transfer continues by
+offset on its next start. Older managers ignore the hashes and send a full ZIP.
+Serialized downloads retain the original protocol to avoid indexing gigabytes
+while holding the storage lock. The new path trades two local scans and a
+complete local write for sending only unmatched blocks over the network.

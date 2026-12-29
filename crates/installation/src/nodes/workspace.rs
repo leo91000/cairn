@@ -485,6 +485,7 @@ fn authorize_attempt(db: &Db<'_>, run_id: &str, node: &str, attempt: &str) -> Re
 
 #[derive(Clone, Copy, Default)]
 struct PlanRequest {
+    large_archives: bool,
     credentials_only: bool,
     /// The node can learn later whether it needs project archives at all.
     defer_archives: bool,
@@ -493,6 +494,7 @@ struct PlanRequest {
 impl PlanRequest {
     fn read(body: &Value) -> Self {
         Self {
+            large_archives: body[crate::project_archives::LARGE_ARCHIVES] == true,
             credentials_only: body["credentialsOnly"] == true,
             defer_archives: body["deferArchives"] == true,
         }
@@ -528,7 +530,8 @@ async fn describe_plan(
         observation.archives("pending");
         let phases = &mut observation.phases;
         let defer = request.defer_archives;
-        match crate::project_archives::offer(s, &run, &root, &plan, defer, phases).await? {
+        let offer = crate::project_archives::offer(s, &run, &root, &plan, defer, phases).await?;
+        match offer.for_node(request.large_archives, defer) {
             Offer::Archives(archives) => {
                 observation.archives("offered");
                 descriptor["projectArchives"] = serde_json::to_value(archives)?;
@@ -685,13 +688,7 @@ pub async fn handle(State(app): State<App>, request: Request) -> Result<Response
         return Err(Error::method_not_allowed("Method not allowed."));
     }
     if *attempt == "cache" {
-        return crate::project_archives::serve_cached(
-            s,
-            &node,
-            operation,
-            text(&input.body, "hash"),
-        )
-        .await;
+        return crate::project_archives::serve_cached(s, &node, operation, &input.body).await;
     }
     let AuthorizedWorkspace { run, plan } = authorize(s, &node, attempt).await?;
     let root = s.config.data_dir.join("runs").join(text(&run, "chatId"));
@@ -2587,7 +2584,8 @@ mod seed_tests {
         assert!(bound.requires_archives);
         assert_eq!(bound.required_staging_bytes, 2 * gib);
         assert_eq!(bound.workload(false).payload_bytes, 31 * gib);
-        assert!(bound.staging_bytes < 5 * gib);
+        let archive_limit = crate::project_archives::MAX_ARCHIVE_BYTES;
+        assert!((2 * gib + archive_limit..3 * gib + archive_limit).contains(&bound.staging_bytes));
         attachment.set_len(33 * gib).unwrap();
         assert!(prepared_seed_bound(root.path(), &project, 1).is_err());
     }
