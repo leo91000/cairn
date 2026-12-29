@@ -233,6 +233,7 @@ def worktree(head, committed, warnings):
     executable = set()
     gitlinks = {}
     paths = set()
+    untracked = set()
     ignored = set()
     indexed = {}
     conflicts = collections.defaultdict(list)
@@ -258,6 +259,8 @@ def worktree(head, committed, warnings):
                     conflicts[path].append(metadata.decode())
                 elif OID.fullmatch(oid):
                     indexed[path] = oid
+            else:
+                untracked.add(path)
             if entry.startswith(b"S "):
                 ignored.add(path)
             else:
@@ -317,7 +320,26 @@ def worktree(head, committed, warnings):
     if git(*listing) != index or resolve("HEAD") != head:
         raise Unavailable
     return dict(head=head, dirty=dirty, contents=contents, skipped=sorted(ignored),
-                conflicts=conflicts, warnings=sorted(warnings))
+                conflicts=conflicts, warnings=sorted(warnings), untracked=sorted(untracked))
+
+
+def hidden_untracked(start, committed, final):
+    # The final Git listing omits newly ignored files. Check only whether
+    # a former untracked path still exists, without reading its contents
+    # or following symlinks. Keep real deletions and tracked index removals.
+    hidden = set()
+    for path in set(start.get("untracked", ())) - committed.keys() - final.keys():
+        parts = path.split("/")
+        try:
+            with directory(".", parts[:-1]) as parent:
+                info = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
+                if not stat.S_ISDIR(info.st_mode):
+                    hidden.add(path)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:
+            hidden.add(path)
+    return hidden
 
 
 def overlay(committed, snapshot):
@@ -1163,8 +1185,11 @@ def after(root, key, digest, branch, deadline):
             if path not in prior or initial.get(path) != final.get(path)
             or (isinstance(prior, dict) and prior[path] != current["conflicts"][path])
         }
+        hidden = hidden_untracked(start, committed, final)
+        if hidden:
+            view["warnings"].append("Some previously untracked paths are now ignored or inaccessible.")
         render(view, initial, final, contents, 550 * 1024,
-               deadline, skipped | set(start["skipped"]), changed_conflicts)
+               deadline, skipped | set(start["skipped"]) | hidden, changed_conflicts)
     except (OSError, Unavailable):
         view["warnings"].append("Turn baseline missing or unverifiable. No turn comparison is available.")
 

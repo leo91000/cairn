@@ -252,6 +252,35 @@ class Capture(unittest.TestCase):
         self.git("config", "user.name", "Reviewer")
         self.git("config", "user.email", "review@example.test")
 
+    def test_pull_ignoring_present_untracked_paths_preserves_actual_deletions(self):
+        self.prepare_pull()
+        self.write("local.txt", "old private body\n")
+        self.write("nested/old.txt", "nested private body\n")
+        self.write("gone.txt", "real deletion\n")
+        self.write("../repo/.gitignore", "*.ignored\nlocal.txt\nnested/\ngone.txt\n")
+        self.git("-C", "../repo", "commit", "-am", "Ignore local files")
+        self.before()
+        (self.repo / "gone.txt").unlink()
+        self.git("pull")
+        self.write("nested/old.txt", "new private body\n")
+        view = self.after()
+        self.assertEqual([("gone.txt", "deleted")],
+                         [(f["path"], f["kind"]) for f in view["files"]])
+        self.assertNotIn("private body", str(view))
+        self.assertIn("now ignored", str(view["warnings"]))
+
+    def test_ignoring_previously_staged_file_does_not_hide_index_removal(self):
+        self.write("staged.txt", "reviewable\n")
+        self.git("add", "staged.txt")
+        self.before()
+        self.git("rm", "--cached", "staged.txt")
+        self.write(".gitignore", "*.ignored\nstaged.txt\n")
+        self.write("staged.txt", "private replacement\n")
+        view = self.after()
+        self.assertEqual(("staged.txt", "deleted"),
+                         (view["files"][-1]["path"], view["files"][-1]["kind"]))
+        self.assertNotIn("private replacement", str(view))
+
     def test_plain_pull_fast_forward_excludes_untouched_upstream_file(self):
         self.prepare_pull()
         self.before()
