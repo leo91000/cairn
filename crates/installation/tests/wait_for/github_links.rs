@@ -1925,3 +1925,49 @@ async fn supersession_from_a_hidden_link_withdraws_success_on_a_visible_alias() 
         json!([])
     );
 }
+
+#[tokio::test]
+async fn a_hidden_issue_read_fences_a_visible_alias_first_response() {
+    let f = Fixture::new().await;
+    let alias = add_project(&f, "git@github.com:fixture/repo.git").await;
+    let mut issue = pr_checks::follow_issue();
+    f.github.state(&json!({"issue":issue}));
+    let read = json!({"type":"github_follow","kind":"issue","number":7,"projectId":f.project});
+    f.schedule(read.clone()).await;
+    let mut change_issue = item(&f, "unlink");
+    change_issue["kind"] = "issue".into();
+    change(&f, "alice", change_issue.clone()).await;
+    change_issue["projectId"] = alias.clone().into();
+    change_issue["action"] = "link".into();
+    change(&f, "alice", change_issue).await;
+
+    let started = f.root.path().join("issue-started");
+    let released = f.root.path().join("issue-released");
+    f.github.state(&json!({
+        "issue":issue,
+        "gate":{"started":started,"released":released,"path":"graphql"},
+    }));
+    let service = f.s.clone();
+    let pending = tokio::spawn(async move { poll_once(&service).await });
+    common::eventually(
+        Duration::from_secs(10),
+        Duration::from_millis(10),
+        || async { started.exists().then_some(()) },
+    )
+    .await;
+    issue["state"] = "CLOSED".into();
+    f.github.state(&json!({"issue":issue}));
+    let closed = f.schedule(read).await;
+    std::fs::write(&released, b"").unwrap();
+    pending.await.unwrap().unwrap();
+    assert_eq!(closed["observation"]["pluginResult"]["status"], "closed");
+
+    let query = format!("chatId={}", f.chat);
+    let links = list(&f.s, "alice", &query).await;
+    assert_eq!(links["links"].as_array().unwrap().len(), 1);
+    assert_eq!(links["links"][0]["projectId"], alias);
+    assert_eq!(links["links"][0]["status"], "unknown");
+    poll_once(&f.s).await.unwrap();
+    let refreshed = list(&f.s, "alice", &query).await;
+    assert_eq!(refreshed["links"][0]["status"], "closed");
+}

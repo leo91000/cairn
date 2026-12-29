@@ -39,6 +39,10 @@ struct Link {
     grant: String,
     reminders: BTreeMap<String, Reminder>,
     revision: String,
+    // Related reads can invalidate older probes, but never certify this
+    // project's own summary or advance its public observation time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    related_read_at: Option<i64>,
     next: Option<i64>,
     wakeup: Option<String>,
     waiting_member: Option<String>,
@@ -258,6 +262,7 @@ fn create(
         grant: conditions::github_grant(db, run)?,
         reminders: BTreeMap::new(),
         revision: id(),
+        related_read_at: None,
         next: None,
         wakeup: None,
         waiting_member: None,
@@ -757,7 +762,11 @@ pub(crate) fn newer_read(
     Ok(db.keys_as::<Link>(&prefix)?.into_iter().any(|(_, link)| {
         matches_item(&request, &link.item)
             && link.item.repository.eq_ignore_ascii_case(&repo)
-            && link.item.observed_at.is_some_and(|at| at > started_at)
+            && link
+                .item
+                .observed_at
+                .max(link.related_read_at)
+                .is_some_and(|at| at > started_at)
             && link.authorize(db, run).is_ok()
     }))
 }
@@ -793,14 +802,13 @@ fn reconcile_checks(
                 }
                 None => link.item.checks.as_deref() == Some("pending"),
             };
-        if !unchanged {
-            link.item.unavailable = true;
-            if request["projectId"] == link.item.project_id {
-                link.pending.insert(String::new());
-                link.save(db, &key, Some(now()))?;
-            } else {
-                link.save(db, &key, link.next)?;
-            }
+        link.related_read_at = Some(now());
+        link.item.unavailable |= !unchanged;
+        if !unchanged && request["projectId"] == link.item.project_id {
+            link.pending.insert(String::new());
+            link.save(db, &key, Some(now()))?;
+        } else {
+            link.save(db, &key, link.next)?;
         }
     }
     Ok(())
@@ -834,23 +842,24 @@ fn refresh_aliases(
                 .as_ref()
                 .is_none_or(|old| !head.eq_ignore_ascii_case(old))
         } else if let Some(item) = current {
-            item.repository.eq_ignore_ascii_case(&repo)
-                && previous.observed_at.is_some()
-                && (previous.head_sha != item.head_sha
-                    || previous.status != item.status
-                    || previous.checks != item.checks
-                    || previous.review != item.review
-                    || previous.mergeable != item.mergeable
-                    || previous.blocking != item.blocking)
+            if !item.repository.eq_ignore_ascii_case(&repo) {
+                continue;
+            }
+            previous.head_sha != item.head_sha
+                || previous.status != item.status
+                || previous.checks != item.checks
+                || previous.review != item.review
+                || previous.mergeable != item.mergeable
+                || previous.blocking != item.blocking
         } else {
-            false
+            continue;
         };
-        if contradicted {
-            other.item.unavailable = true;
-            // Do not turn another project's read into a request by the
-            // installation. Keep only the alias's preexisting subscriptions.
-            other.save(db, &key, other.next)?;
-        }
+        // Fence in-flight reads even when the visible summary agrees or
+        // does not exist yet. A hidden origin stores no timestamp of its own.
+        // Preserve the alias's original schedule and requesters.
+        other.related_read_at = Some(now());
+        other.item.unavailable |= contradicted;
+        other.save(db, &key, other.next)?;
     }
     Ok(())
 }
