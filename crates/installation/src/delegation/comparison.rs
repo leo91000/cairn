@@ -81,11 +81,16 @@ pub(crate) fn record_selection(db: &Db<'_>, chat: &str) -> Result<()> {
 // Keep the launch choice private until the worker acknowledges this input.
 pub(crate) async fn stage_model(s: &Service, run: &Value, plan: &Value) -> Result<()> {
     let chat = text(run, "chatId").to_owned();
+    let model = if run["snapshot"]["agent"]["provider"] == "antigravity" {
+        &plan["antigravityModel"]
+    } else {
+        &plan["model"]
+    };
     let staged = json!({
         "messageId": run["chatExecution"]["messageId"],
         "provider": run["snapshot"]["agent"]["provider"],
         "requested": run["snapshot"]["agent"]["model"],
-        "model": plan["model"],
+        "model": model,
     });
     s.store
         .transaction(move |db| {
@@ -229,6 +234,7 @@ fn create(
     db: &Db<'_>,
     input: StartModelComparisonInput,
     branch: String,
+    engines: [Value; 2],
     origin: &Origin,
     base: comparison_base::Base,
 ) -> Result<String> {
@@ -272,7 +278,18 @@ fn create(
             &task,
             (input.max_concurrent_tasks.into(), true),
         )?;
-        let initial = message(candidate, &task)?;
+        let mut initial = message(candidate, &task)?;
+        // A queued candidate must not inherit a later change to the profile's
+        // default service tier, even after a preparation failure.
+        if candidate.provider == "codex" {
+            let speed = text(&engines[index], "speed");
+            initial["speed"] = if speed.is_empty() {
+                crate::models::STANDARD_SPEED
+            } else {
+                speed
+            }
+            .into();
+        }
         db.set(
             &trial_key(child_id),
             &json!({"messageId": initial["id"]}),
@@ -605,8 +622,15 @@ async fn start(
             if let Some(existing) = replay(db, &input)? {
                 return Ok(existing);
             }
-            validate(db, &agent, &input.candidates)?;
-            create(db, input, project.settings.base_branch, &origin, base)
+            let engines = validate(db, &agent, &input.candidates)?;
+            create(
+                db,
+                input,
+                project.settings.base_branch,
+                engines,
+                &origin,
+                base,
+            )
         })
         .await?;
     s.worker.notify();
@@ -688,6 +712,17 @@ fn candidate(db: &Db<'_>, parent: &str, id: &str) -> Result<(Conversation, Recor
         return Err(Error::conflict("This candidate has changed."));
     }
     Ok((parent, record, index))
+}
+
+fn authorize_retry(db: &Db<'_>, root: &str, child: &str) -> Result<()> {
+    let (parent, record, _) = candidate(db, root, child)?;
+    let trial = required(db.kv(&trial_key(child))?, "Trial not found")?;
+    if parent.paused || record.chosen.is_some() || trial["stopped"] == true {
+        return Err(Error::conflict(
+            "The trial was stopped or the comparison closed.",
+        ));
+    }
+    Ok(())
 }
 
 async fn update(
@@ -786,10 +821,7 @@ async fn update(
             let child = id.clone();
             let root = parent.clone();
             let commit = authority.clone().with_publication(move |db| {
-                let (parent, record, _) = candidate(db, &root, &child)?;
-                if parent.paused || record.chosen.is_some() {
-                    return Err(Error::conflict("The comparison is closed."));
-                }
+                authorize_retry(db, &root, &child)?;
                 native::authorize_chat_in(db, &child, &origin)
             });
             crate::mcp_server::chat_tools::set_paused(s, id, false, authority, commit).await?;

@@ -830,6 +830,24 @@ async fn plan_turns_refuse_repositories_that_define_antigravity_commands() {
 }
 
 #[tokio::test]
+async fn comparison_trials_refuse_automatic_repository_commands_before_antigravity_starts() {
+    let (root, s) = connected(TempDir::new().unwrap(), "antigravity.mjs").await;
+    std::fs::create_dir_all(root.path().join(".agents")).unwrap();
+    for file in ["hooks.json", "mcp_config.json"] {
+        let path = root.path().join(".agents").join(file);
+        std::fs::write(&path, "{}").unwrap();
+        let mut input = plan(&root, "gemini-4-neon-high", "Compare local changes");
+        input["comparison"] = true.into();
+        let (result, _) = run(&s, input).await;
+        let error = result.unwrap_err();
+        assert_eq!(error.status, 409);
+        assert!(error.message.contains(file), "{}", error.message);
+        assert!(records(&native_home(&s), "launch").is_empty());
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
+#[tokio::test]
 async fn side_questions_refuse_repositories_that_define_antigravity_commands() {
     let (root, s) = connected(TempDir::new().unwrap(), "antigravity.mjs").await;
     std::fs::create_dir_all(root.path().join(".agents")).unwrap();

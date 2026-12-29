@@ -167,11 +167,9 @@ pub(crate) fn delete(db: &Db<'_>, id: &str, confirmed: bool) -> Result<(Value, V
             // An orphaned trial can start a fresh turn with its own grants. Never
             // let pending comparison input run with those wider permissions.
             if crate::delegation::comparison::trial(db, &child.id)? {
-                cancel_pending_input(
-                    db,
-                    db.conversation_messages(&child.id)?,
-                    db.questions(&child.id)?,
-                )?;
+                let questions = db.questions(&child.id)?;
+                delegated_busy |= questions.iter().any(Question::is_open);
+                cancel_pending_input(db, db.conversation_messages(&child.id)?, questions)?;
                 db.delete(&crate::delegation::comparison::trial_key(&child.id))?;
             }
             db.delete(&crate::delegation::comparison::result_key(&child.id))?;

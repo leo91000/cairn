@@ -1935,7 +1935,7 @@ async fn execute(
         receipt.prepared_session = Some(conversation.clone());
         receipt.save(&receipt_path).await?;
     }
-    if mode == Mode::Plan
+    if (mode == Mode::Plan || plan["comparison"] == true)
         && let Some(path) = super::repository_commands(Path::new(text(&plan, "cwd")))
     {
         return Err(super::repository_commands_refusal(&path));

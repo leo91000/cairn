@@ -276,7 +276,8 @@ and quota can change after the preview.
    are distinct from execution failures. A deleted child no longer exposes
    its report. Cairn records the engine and resolved launch model at the
    last input acknowledgement, including the route behind an OpenCode
-   automatic selection. It cannot attest to internal routing at a provider. The optional token count is the
+   automatic selection and the Antigravity model slug for the resolved
+   reasoning level. It cannot attest to internal routing at a provider. The optional token count is the
    latest cumulative Codex thread total. It excludes other sessions and
    providers. Missing counts and monetary cost are unknown.
 4. Call `update_model_comparison` with the parent `chatId`, an `action`
@@ -298,8 +299,10 @@ remote, including after selection. Each counts toward the delegated
 snapshot limits (128 MiB compressed per snapshot, 128 snapshots and 2 GiB
 per installation). A trial has no Cairn installation, browser, plugin,
 additional project or delegation tools. Trial preparation skips live skill
-discovery. Committed files are available in the private checkout. Cairn neither publishes the changes
-nor runs test commands on the installation server.
+discovery. Antigravity trials refuse repositories with automatic command
+hooks or MCP configuration in `.agents/hooks.json` or `.agents/mcp_config.json`.
+Committed files are available in the private checkout. Cairn neither
+publishes the changes nor runs test commands on the installation server.
 
 Use trusted repositories and local commands only. Each candidate executes
 the common plan in its own workspace and reports the test outcomes,

@@ -496,6 +496,49 @@ async fn tools_share_the_same_result_and_recheck_grants() {
 }
 
 #[tokio::test]
+async fn deleting_an_idle_comparison_requires_confirmation_for_an_open_question() {
+    let f = Fixture::new("local").await;
+    let started = launch(&f).await;
+    let parent = text(&started, "chatId").to_owned();
+    let [a, b] = candidates(&started);
+    f.s.chat_tick(&HashSet::new()).await.unwrap();
+    for chat in [&a, &b] {
+        finish(&f.s, chat, RunStatus::Succeeded, "").await;
+    }
+    let trial = a.clone();
+    f.s.store
+        .transaction(move |db| {
+            db.save_question(&serde_json::from_value(json!({
+                "id": id(),
+                "chatId": trial,
+                "runId": trial,
+                "status": "pending",
+                "blocking": true,
+                "fields": [{ "id": "field", "title": "Question" }],
+            }))?)
+        })
+        .await
+        .unwrap();
+
+    let deleting = parent.clone();
+    let failure =
+        f.s.store
+            .transaction(move |db| crate::conversation_lifecycle::delete(db, &deleting, false))
+            .await
+            .unwrap_err();
+    assert_eq!(failure.status, 409);
+    f.s.store
+        .transaction(move |db| {
+            assert_eq!(db.pending_question_summary(&a)?.0, 1);
+            crate::conversation_lifecycle::delete(db, &parent, true)?;
+            assert_eq!(db.pending_question_summary(&a)?.0, 0);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn deleting_parent_releases_trials_without_replaying_generated_input() {
     let f = Fixture::new("local").await;
     let started = launch(&f).await;
@@ -796,5 +839,86 @@ async fn returning_to_codex_without_new_usage_does_not_count_an_earlier_thread()
         let view = read(&f.s, parent).await;
         assert_eq!(view["candidates"][0]["observedProvider"], provider);
         assert!(view["candidates"][0]["tokens"].is_null());
+    }
+}
+
+#[tokio::test]
+async fn antigravity_observations_distinguish_resolved_effort_variants() {
+    let f = Fixture::new("local").await;
+    let started = launch(&f).await;
+    let [a, b] = candidates(&started);
+    let parent = &started["chatId"];
+    f.s.chat_tick(&HashSet::new()).await.unwrap();
+
+    let model = "gemini-4-neon";
+    for (chat, level) in [(&a, "high"), (&b, "xhigh")] {
+        let mut run = f.s.store.run(chat).await.unwrap();
+        run["snapshot"]["agent"]["provider"] = "antigravity".into();
+        run["snapshot"]["agent"]["model"] = model.into();
+        f.s.store
+            .change_run(
+                chat,
+                RunChanges::snapshot(serde_json::from_value(run["snapshot"].clone()).unwrap()),
+            )
+            .await
+            .unwrap();
+        let plan = json!({
+            "model": model,
+            "antigravityModel": format!("{model}-{level}"),
+        });
+        stage_model(&f.s, &run, &plan).await.unwrap();
+        finish(&f.s, chat, RunStatus::Succeeded, "").await;
+    }
+    let acknowledged = read(&f.s, parent).await;
+    assert_eq!(
+        acknowledged["candidates"][0]["observedModel"],
+        "gemini-4-neon-high"
+    );
+    assert_eq!(
+        acknowledged["candidates"][1]["observedModel"],
+        "gemini-4-neon-xhigh"
+    );
+}
+
+#[tokio::test]
+async fn a_direct_child_stop_fences_an_already_admitted_retry() {
+    let f = Fixture::new("local").await;
+    let started = launch(&f).await;
+    let [a, _] = candidates(&started);
+    let root = text(&started, "chatId").to_owned();
+    f.s.store
+        .transaction(move |db| {
+            chats::pause_in(db, &a, true)?;
+            db.set(&format!("chat-error:{a}"), &json!("No capacity"), None)?;
+            assert!(view(db, &root)?.candidates[0].can_retry);
+            authorize_retry(db, &root, &a)?;
+            crate::worker::control::stop_chat_in(db, &a, &HashSet::new())?;
+            assert_eq!(authorize_retry(db, &root, &a).unwrap_err().status, 409);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_default_speed_change_cannot_collapse_two_queued_configurations() {
+    let f = Fixture::new("local").await;
+    let mut args = request(&f).await;
+    args["candidates"][1] = json!({
+        "provider": "codex",
+        "model": "gpt-5.4",
+        "speed": "priority",
+    });
+    let started = call(&f.s, "start_model_comparison", args).await.unwrap();
+    let [a, b] = candidates(&started);
+
+    let mut profile = f.agent.clone();
+    profile["speed"] = "priority".into();
+    profile["revision"] = id().into();
+    f.s.store.put_agent_fixture(profile).await.unwrap();
+    f.s.chat_tick(&HashSet::new()).await.unwrap();
+    for (chat, speed) in [(a, "standard"), (b, "priority")] {
+        let run = f.s.store.run(&chat).await.unwrap();
+        assert_eq!(run["snapshot"]["agent"]["speed"], speed);
     }
 }
