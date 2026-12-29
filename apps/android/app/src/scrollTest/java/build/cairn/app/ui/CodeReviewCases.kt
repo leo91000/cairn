@@ -217,7 +217,10 @@ abstract class CodeReviewCases {
             val partial = revision.copy(status = "partial")
             val moved = ReviewDraft("first", "a.txt", "new", 5, "Check me", "code", false, true)
             server.reply(ReviewList(listOf(partial)))
-            server.reply(detail.copy(revision = partial, drafts = listOf(moved)))
+            server.reply(detail.copy(revision = partial, latest = false, drafts = listOf(moved)))
+            server.reply(
+                ReviewPage(listOf(ReviewDiffLine(oldLine = 4, newLine = 5, text = "code")))
+            )
             server.enqueue(
                 MockResponse().setResponseCode(403).setBody("""{"error":"Access revoked."}""")
             )
@@ -225,6 +228,11 @@ abstract class CodeReviewCases {
 
             await("a.txt")
             compose.onNodeWithText("Guide de revue").assertDoesNotExist()
+            click("a.txt")
+            await("Ce diff peut encore changer. Attendez la fin du tour pour annoter.")
+            compose.onNodeWithContentDescription("Avant, ligne 4").assertIsNotEnabled()
+            compose.onNodeWithContentDescription("Après, ligne 5").assertIsNotEnabled()
+            compose.onNodeWithTag("review-comment").assertDoesNotExist()
             click("Annotations (1)")
             compose.onNodeWithText("Repositionnée").assertExists()
             compose.onNodeWithText("Check me").assertExists()

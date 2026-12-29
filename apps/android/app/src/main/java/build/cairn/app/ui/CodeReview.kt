@@ -324,6 +324,7 @@ private fun ReviewFileInfo(file: ReviewFile) {
 
 @Composable
 private fun ReviewDiff(state: CodeReviewState, file: ReviewFile, detail: ReviewDetail) {
+    val provisional = detail.revision.status == "partial"
     val annotated =
         remember(detail.drafts, file.path) {
             detail.drafts
@@ -342,7 +343,9 @@ private fun ReviewDiff(state: CodeReviewState, file: ReviewFile, detail: ReviewD
             }
             if (state.lines.isNotEmpty())
                 Text(
-                    "Avant / Après · Touchez un numéro pour annoter.",
+                    if (provisional)
+                        "Ce diff peut encore changer. Attendez la fin du tour pour annoter."
+                    else "Avant / Après · Touchez un numéro pour annoter.",
                     style = MaterialTheme.typography.bodySmall,
                 )
             if (state.lines.isEmpty() && state.nextOffset == null && !state.busy)
@@ -364,7 +367,7 @@ private fun ReviewDiff(state: CodeReviewState, file: ReviewFile, detail: ReviewD
                             Modifier.width(52.dp)
                                 .heightIn(min = 48.dp)
                                 .clickable(
-                                    enabled = !state.busy && state.anchor == null,
+                                    enabled = !provisional && !state.busy && state.anchor == null,
                                     role = Role.Button,
                                 ) {
                                     state.anchor = ReviewAnchor(side, number, line.text)

@@ -12,7 +12,9 @@ workbench displays one page at a time.
 
 On both clients, readers mark files as read, annotate either side by line
 number, inspect moved and stale anchors, remove drafts and send a single
-batch to the agent. A stale draft or superseded revision prevents sending.
+batch to the agent. Provisional patches remain readable, but new comments are
+disabled until the turn settles so a replacement cannot erase an unfinished
+comment. A stale draft or superseded revision prevents sending.
 Requesting a guide requires the current revision. Conversation updates clear
 the guide and refresh the review. Both clients check the newest comparison
 before displaying the guide and every five seconds while it is active, including
