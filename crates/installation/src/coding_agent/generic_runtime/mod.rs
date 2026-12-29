@@ -59,10 +59,10 @@ fn validate_turn(plan: &Value) -> Result<()> {
     Ok(())
 }
 
-fn environment(home: &Path) -> Environment {
+async fn environment(guest: &Path, home: &Path) -> Result<Environment> {
     // Use a positive list instead of guessing every possible vendor's auth
     // variables. The private HOME also separates Gemini CLI from agy.
-    let mut env: Environment = std::env::vars()
+    let env: Environment = std::env::vars()
         .filter(|(key, _)| {
             matches!(
                 key.as_str(),
@@ -76,6 +76,9 @@ fn environment(home: &Path) -> Environment {
                     | "CAIRN_MCP_RUN_TOKEN"
                     | "CAIRN_MCP_ORIGIN"
                     | "CAIRN_BUILD_GUARD"
+                    | "CAIRN_TOOLKIT_DIR"
+                    | "PNPM_HOME"
+                    | "JAVA_HOME"
                     | "CAIRN_BUILD_CACHE"
                     | "CARGO_BUILD_JOBS"
                     | "GIT_AUTHOR_NAME"
@@ -86,8 +89,37 @@ fn environment(home: &Path) -> Environment {
             )
         })
         .collect();
-    env.insert("HOME".into(), home.to_string_lossy().into_owned());
-    env
+    let mut env = crate::toolkit::toolchain_environment(guest, env);
+    for (name, path) in [
+        ("HOME", home.to_owned()),
+        ("GH_CONFIG_DIR", guest.join(".config/gh")),
+        ("GIT_CONFIG_GLOBAL", guest.join(".gitconfig")),
+    ] {
+        env.insert(name.into(), path.to_string_lossy().into_owned());
+    }
+
+    // Git's scoped helper expands ~/.config/cairn relative to the engine HOME.
+    // Follow the current guest grant, including revocation, without copying it.
+    #[cfg(unix)]
+    {
+        let directory = home.join(".config");
+        if directory.is_symlink() {
+            return Err(Error::conflict("Invalid ACP configuration directory."));
+        }
+        crate::skills::private_dir(&directory).await?;
+        let link = directory.join("cairn");
+        let target = guest.join(".config/cairn");
+        match tokio::fs::symlink(&target, &link).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                if tokio::fs::read_link(link).await? != target {
+                    return Err(Error::conflict("Invalid ACP Git configuration path."));
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(env)
 }
 
 pub(super) struct Started {
@@ -149,7 +181,7 @@ async fn refresh_vibe_tools(home: &Path) -> Result<()> {
     }
 }
 
-pub(super) async fn launch(home: &Path, plan: &Value) -> Result<(Child, Started)> {
+pub(super) async fn launch(config: &Config, home: &Path, plan: &Value) -> Result<(Child, Started)> {
     let credentials = broker::request(
         &broker::socket(home),
         &broker::Request::default(),
@@ -158,7 +190,7 @@ pub(super) async fn launch(home: &Path, plan: &Value) -> Result<(Child, Started)
     .await?;
     let mut launch = catalog::prepare_launch(plan, home, &credentials).await?;
     let cwd = Path::new(text(plan, "cwd"));
-    let mut env = environment(home);
+    let mut env = environment(&config.home, home).await?;
     env.extend(launch.env.drain());
     match launch.profile.as_str() {
         "gemini" => {
@@ -427,6 +459,17 @@ impl ModelGuard {
     }
 
     pub(super) fn check(&self, report: &Value) -> Result<()> {
+        // Gemini CLI 0.74.1 can turn a failed first stream into end_turn
+        // before recording any model usage. It has not confirmed completion.
+        if self.gemini
+            && report["stopReason"] == "end_turn"
+            && (report["usage"]["totalTokens"].as_u64().unwrap_or_default() == 0
+                || report["_meta"]["quota"]["model_usage"]
+                    .as_array()
+                    .is_none_or(Vec::is_empty))
+        {
+            return Err(Error::bad_gateway("Gemini did not confirm the response."));
+        }
         // A single implicit default permits the engine to name its actual
         // model. Gemini's auto router can also use more than one model.
         if (self.expected == "default" && self.approved.len() == 1)

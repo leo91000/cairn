@@ -2066,7 +2066,7 @@ async fn execute(
         let _files = (!catalog).then(|| CredentialFiles(home.clone()));
         let launching_at = Instant::now();
         let (mut child, launched, started) = if catalog {
-            let (child, started) = generic_runtime::launch(&home, &plan).await?;
+            let (child, started) = generic_runtime::launch(config, &home, &plan).await?;
             (
                 child,
                 Launched {

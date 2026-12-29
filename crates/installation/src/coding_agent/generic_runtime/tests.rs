@@ -297,13 +297,20 @@ mod process {
     // Test the production preparation, broker and subprocess code with no
     // external model traffic. Only the closed fixture understands these prompts.
     const PROGRAM: &str = r#"#!/usr/bin/env python3
-import json, os, sys
+import json, os, subprocess, sys
 from pathlib import Path
 assert sys.argv[1:] == ["literal $HOME"]
 assert os.environ["ACP_TEST"] == "literal"
 assert os.environ["ACP_SECRET"] == "private-instance-key"
 assert "GEMINI_API_KEY" not in os.environ
 assert "CAIRN_ANTIGRAVITY_HOME" not in os.environ
+guest = Path.home().parent
+assert Path.home() == guest / ".acp"
+assert Path(os.environ["CARGO_HOME"]) == guest / ".cargo"
+assert Path(os.environ["RUSTUP_HOME"]) == guest / ".rustup"
+assert Path(os.environ["GH_CONFIG_DIR"]) == guest / ".config/gh"
+assert (Path.home() / ".config/cairn").resolve() == guest / ".config/cairn"
+assert subprocess.check_output(["git", "config", "--global", "--includes", "--get", "user.name"]).strip() == b"ACP fixture"
 def send(**fields):
     print(json.dumps({"jsonrpc": "2.0", **fields}), flush=True)
 def update(session, **fields):
@@ -416,6 +423,17 @@ for line in sys.stdin:
             let broker = broker::serve(&service, &lease).await.unwrap();
             let mut config = service.config.clone();
             config.home = lease.home.parent().unwrap().to_owned();
+            std::fs::create_dir_all(config.home.join(".config/cairn")).unwrap();
+            std::fs::write(
+                config.home.join(".gitconfig"),
+                "[include]\npath = .config/cairn/gitconfig\n",
+            )
+            .unwrap();
+            std::fs::write(
+                config.home.join(".config/cairn/gitconfig"),
+                "[user]\nname = ACP fixture\n",
+            )
+            .unwrap();
             let mut plan = plan();
             plan["model"] = model.into();
             plan["acpProfile"] = profile.id.into();
@@ -692,4 +710,23 @@ fn gemini_model_usage_and_configuration_reports_must_match_an_explicit_choice() 
         guard.expected = "auto".into();
         guard.check(&update).unwrap();
     }
+}
+
+#[test]
+fn gemini_does_not_confirm_a_failed_stream_with_an_empty_usage_report() {
+    let mut report = json!({
+        "stopReason": "end_turn",
+        "usage": {"inputTokens": 0, "outputTokens": 0, "totalTokens": 0},
+        "_meta": {"quota": {"model_usage": []}},
+    });
+    let guard = ModelGuard {
+        approved: vec!["auto".into()],
+        expected: "auto".into(),
+        gemini: true,
+    };
+    assert!(guard.check(&report).is_err());
+    report["usage"] = json!({"inputTokens": 1, "outputTokens": 2, "totalTokens": 3});
+    assert!(guard.check(&report).is_err());
+    report["_meta"]["quota"]["model_usage"] = json!([{"model": "native"}]);
+    guard.check(&report).unwrap();
 }

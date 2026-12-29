@@ -292,6 +292,9 @@ async def turn(profile, argv, home, server, saved):
             prompt=[{"type": "text", "text": "confirm local"}],
         )
         require(result.get("stopReason") == "end_turn", "Unconfirmed turn")
+        if profile == "gemini":
+            require(result["usage"]["totalTokens"] > 0, "Missing Gemini usage")
+            require(result["_meta"]["quota"]["model_usage"], "Missing Gemini model usage")
         require(text == server.answer, "Missing or unexpected stream")
         require(server.discovered, "Missing MCP tools/list with the current grant")
         require(not server.failures, ", ".join(server.failures))
