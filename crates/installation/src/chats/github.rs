@@ -803,8 +803,9 @@ fn refresh_aliases(db: &Db<'_>, run: &Value, current: &Link) -> Result<()> {
             || previous.blocking != item.blocking
         {
             other.item.unavailable = true;
-            other.pending.insert(String::new());
-            other.save(db, &key, Some(now()))?;
+            // Do not turn another project's read into a request by the
+            // installation. Keep only the alias's preexisting subscriptions.
+            other.save(db, &key, other.next)?;
         }
     }
     Ok(())
@@ -1370,15 +1371,36 @@ fn shared_result(
     for event in events.iter().filter_map(Value::as_str) {
         let starting = !previous["watching"]
             .as_array()
-            .is_some_and(|list| list.iter().any(|e| e == event))
-            || (event == "failures" && previous["startFailures"] == true)
-            || (event == "approval_required" && previous["startApproval"] == true);
-        if (starting && initial.contains(&event))
-            || reminder_changed(previous, &baseline, &link.item, event)
-        {
+            .is_some_and(|list| list.iter().any(|e| e == event));
+        // A missing checks result can defer action-required activation,
+        // independently of an already delivered human review requirement.
+        let activate = match event {
+            "failures" | "approval_required" => {
+                let failures = event == "failures";
+                let flag = if failures {
+                    "startFailures"
+                } else {
+                    "startApproval"
+                };
+                let start_check = starting || previous[flag] == true;
+                if start_check && unconfirmed(&link.item, event) {
+                    baseline[flag] = true.into();
+                }
+                if failures {
+                    start_check && initial.contains(&event)
+                } else {
+                    link.item.blocking.iter().any(|name| {
+                        (name == "review_required" && starting)
+                            || (name == "approval_required" && start_check)
+                    })
+                }
+            }
+            _ => starting && initial.contains(&event),
+        };
+        if activate || reminder_changed(previous, &baseline, &link.item, event) {
             triggered.push(event);
         }
-        if !starting || !unconfirmed(&link.item, event) {
+        if event != "conflicts" || !starting || !unconfirmed(&link.item, event) {
             activated.push(event);
         }
     }
@@ -1416,7 +1438,9 @@ fn shared_result(
                 // comment, opinion or queue cursor can predate this delivery.
                 // Re-arm only after that project has confirmed a fresh cursor.
                 target.item.unavailable = true;
-                target.pending.insert(String::new());
+                target
+                    .pending
+                    .insert(target.waiting_member.clone().unwrap_or_default());
                 target.save(db, &key, Some(now()))?;
             }
         }

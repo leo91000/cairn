@@ -1702,3 +1702,94 @@ async fn an_unknown_alias_read_does_not_forget_a_delivered_conflict() {
     assert!(chat["wakeup"]["observation"].is_null());
     assert!(chat["wakeup"]["display"].is_object());
 }
+
+#[tokio::test]
+async fn alias_refresh_never_promotes_a_member_to_installation_authority() {
+    for mission in [false, true] {
+        let f = Fixture::new().await;
+        let alias = add_project(&f, "git@github.com:fixture/repo.git").await;
+        common::relay_fixture::claimed(&f.s).await.unwrap();
+        common::relay_fixture::allow_member(&f.s, "member", MAIN_AGENT_ID).await;
+        let app = cairn_installation::http::router(f.s.clone()).await.unwrap();
+        let write = |input: Value| {
+            common::request("POST", &format!("/api/chats/{}/github-links", f.chat))
+                .extension(InstallationIdentity::trusted(
+                    InstallationRole::Member,
+                    "member",
+                ))
+                .header("content-type", "application/json")
+                .body(Body::from(input.to_string()))
+                .unwrap()
+        };
+        f.finish().await;
+        let mut node = pr_checks::follow_pr();
+        f.github.state(&json!({"pr":node}));
+        for project in [&f.project, &alias] {
+            let mut input = item(&f, "link");
+            input["projectId"] = project.clone().into();
+            assert_eq!(
+                common::send(&app, write(input)).await.status(),
+                StatusCode::OK
+            );
+            poll_once(&f.s).await.unwrap();
+        }
+        if mission {
+            assert_eq!(
+                common::send(&app, write(wait(&f).await)).await.status(),
+                StatusCode::OK
+            );
+        }
+        node["mergeable"] = "CONFLICTING".into();
+        f.github.state(&json!({"pr":node}));
+        let mut refresh = item(&f, "refresh");
+        refresh["projectId"] = alias.into();
+        assert_eq!(
+            common::send(&app, write(refresh)).await.status(),
+            StatusCode::OK
+        );
+        poll_once(&f.s).await.unwrap();
+        let count = f.calls().len();
+        let revoke = common::request(
+            "DELETE",
+            &format!("/api/agents/{MAIN_AGENT_ID}/accounts/member"),
+        )
+        .extension(InstallationIdentity::trusted(
+            InstallationRole::Owner,
+            "fixture-owner",
+        ))
+        .header("content-type", "application/json")
+        .body(Body::from("null"))
+        .unwrap();
+        assert_eq!(common::send(&app, revoke).await.status(), StatusCode::OK);
+        poll_once(&f.s).await.unwrap();
+        assert_eq!(f.tick().await["execution"]["status"], "succeeded");
+        assert_eq!(f.calls().len(), count);
+    }
+}
+
+#[tokio::test]
+async fn unreadable_checks_do_not_rearm_a_delivered_review_requirement() {
+    let f = Fixture::new().await;
+    let mut node = pr_checks::follow_pr();
+    node["reviewDecision"] = "REVIEW_REQUIRED".into();
+    f.github
+        .state(&json!({"pr":node,"rules":[{"type":"workflows"}]}));
+    let mut request =
+        json!({"type":"github_follow","projectId":f.project,"kind":"pull","number":7});
+    let snapshot = f.schedule(request.clone()).await;
+    request["baseline"] = snapshot["observation"]["pluginResult"]["baseline"].clone();
+    request["headSha"] = SHA.into();
+    request["events"] = json!(["approval_required"]);
+    let first = f.schedule(request.clone()).await;
+    let result = &first["observation"]["pluginResult"];
+    assert_eq!(result["triggered"], json!(["approval_required"]));
+    assert_eq!(result["baseline"]["startApproval"], true);
+    request["baseline"] = result["baseline"].clone();
+    assert_eq!(f.schedule(request).await["deferred"], true);
+    f.finish().await;
+    poll_once(&f.s).await.unwrap();
+    conditions::poll_once(&f.s).await.unwrap();
+    let chat = f.s.chat_detail(&f.chat).await.unwrap();
+    assert!(chat["wakeup"]["observation"].is_null());
+    assert!(chat["wakeup"]["display"].is_object());
+}
