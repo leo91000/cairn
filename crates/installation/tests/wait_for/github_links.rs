@@ -2433,8 +2433,10 @@ async fn shared_refresh_remembers_a_reverted_push_before_delivering_comments() {
     change(&f, "alice", item(&f, "refresh")).await;
     poll_once(&f.s).await.unwrap();
     let chat = f.s.chat_detail(&f.chat).await.unwrap();
-    let result = &chat["wakeup"]["observation"]["pluginResult"];
-    assert_eq!(result["state"], "superseded", "{result}");
+    let observation = &chat["wakeup"]["observation"];
+    assert_eq!(observation["state"], "superseded", "{observation}");
+    let result = &observation["pluginResult"];
+    assert_eq!(result["headSha"], SHA);
     assert_eq!(result["currentHeadSha"], other);
     assert_eq!(result["triggered"], json!([]));
     let view = list(&f.s, "alice", &format!("chatId={}", f.chat)).await;
