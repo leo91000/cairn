@@ -471,6 +471,14 @@ async fn for_run_with(
     } else {
         None
     };
+    // A trial starts from the manager's frozen seed. Do not even render a
+    // supplier's secrets (or trigger OAuth refresh) for its workspace.
+    if run.is_some_and(|run| run["snapshot"]["delegation"] == "comparison") {
+        if let Some((authority, _)) = fetch_authority {
+            authority.recheck(s).await?;
+        }
+        return Ok(credentials);
+    }
     for (package, owned) in instances(s).await? {
         let (agent, plugin) = (agent_id.to_owned(), package.manifest.id.clone());
         let supplier = s
@@ -699,11 +707,20 @@ pub(crate) async fn for_refresh(
     agent: &Value,
     project: &Value,
 ) -> Result<(Vec<GitAccess>, Authorization)> {
+    for_project(s, agent, project, Authority::default()).await
+}
+
+pub(crate) async fn for_project(
+    s: &Service,
+    agent: &Value,
+    project: &Value,
+    caller: Authority,
+) -> Result<(Vec<GitAccess>, Authorization)> {
     let agent_id = text(agent, "id").to_owned();
     let agent_revision = text(agent, "revision").to_owned();
     let id = text(project, "id").to_owned();
     let revision = text(project, "revision").to_owned();
-    let authority = Authority::default().with_guard(move |db| {
+    let authority = caller.with_guard(move |db| {
         if db
             .agent(&agent_id)?
             .is_none_or(|current| current.revision != agent_revision)

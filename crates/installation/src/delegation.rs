@@ -2,6 +2,8 @@
 //! another coding agent and model, then reads its result. The delegated conversation is an
 //! ordinary one that remembers its requester; it runs with its own agent's access, which the
 //! requester's agent must cover. See docs/adr/0059-delegated-tasks.md.
+pub(crate) mod comparison;
+pub(crate) mod comparison_base;
 pub(crate) mod snapshot;
 mod source;
 #[cfg(test)]

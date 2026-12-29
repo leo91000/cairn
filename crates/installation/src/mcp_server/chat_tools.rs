@@ -42,6 +42,7 @@ fn summary(chat: &Value) -> Result<Value> {
         "readAt",
         "turnReturned",
         "pendingQuestions",
+        "isComparison",
         "requestedBy",
         "requester",
         "contextUsage",
@@ -397,7 +398,7 @@ fn timeline(db: &Db<'_>, args: &Value) -> Result<Value> {
 }
 
 /// Pauses or resumes the conversation, replaying a stopped or failed turn when needed.
-async fn set_paused(
+pub(crate) async fn set_paused(
     s: &Arc<Service>,
     chat_id: String,
     paused: bool,
@@ -464,7 +465,9 @@ pub(crate) async fn invoke(
         || (operation == ChatOperationId::UpdateChatGoal && args["action"] == "resume");
     if origin.known() {
         match operation {
-            ChatOperationId::CreateChat => {
+            ChatOperationId::CreateChat
+            | ChatOperationId::StartModelComparison
+            | ChatOperationId::PreviewModelComparison => {
                 crate::native::policy::refresh_agent(s, text(&args, "agentId")).await?;
             }
             ChatOperationId::ForkChat
@@ -499,7 +502,10 @@ pub(crate) async fn invoke(
     });
     let authorize = if let Some(account) = member_account {
         match operation {
-            ChatOperationId::CreateChat => {
+            ChatOperationId::UpdateModelComparison if args["action"] == "stop" => authorize,
+            ChatOperationId::CreateChat
+            | ChatOperationId::StartModelComparison
+            | ChatOperationId::PreviewModelComparison => {
                 let agent = args["agentId"]
                     .as_str()
                     .unwrap_or(crate::config::MAIN_AGENT_ID)
@@ -514,7 +520,8 @@ pub(crate) async fn invoke(
                     crate::agent_access::authorize_member_chat_agent_in(db, &account, &chat_id)
                 })
             }
-            ChatOperationId::UpdateChatFollowup
+            ChatOperationId::UpdateModelComparison
+            | ChatOperationId::UpdateChatFollowup
             | ChatOperationId::SendChatMessage
             | ChatOperationId::ResolveChatDelivery
             | ChatOperationId::AskChatSideQuestion
@@ -561,6 +568,7 @@ pub(crate) async fn invoke(
             | ChatOperationId::SetChatShare
             | ChatOperationId::RevokeChatShare
             | ChatOperationId::UploadChatAttachment
+            | ChatOperationId::GetModelComparison
             | ChatOperationId::GetConversationRetention
             | ChatOperationId::SetConversationRetention => authorize,
         }
@@ -579,6 +587,13 @@ pub(crate) async fn invoke(
             })
     };
     match operation {
+        ChatOperationId::StartModelComparison
+        | ChatOperationId::PreviewModelComparison
+        | ChatOperationId::GetModelComparison
+        | ChatOperationId::UpdateModelComparison => {
+            crate::delegation::comparison::invoke(s, operation, args, commit_authority, origin)
+                .await
+        }
         ChatOperationId::GetChatCodingAgentOptions => {
             chats::coding_agent::options_live(s, text(&args, "chatId"), authorize).await
         }

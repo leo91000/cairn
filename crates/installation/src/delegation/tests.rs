@@ -663,3 +663,74 @@ async fn shallow_capture_keeps_local_history_and_only_reachable_boundaries_offli
         git(&child, &["fsck", "--strict"]);
     }
 }
+
+#[tokio::test]
+async fn comparison_trial_withholds_live_plugin_tools_commands_and_run_credentials() {
+    use crate::{
+        config::MAIN_AGENT_ID,
+        plugin_grant_fixture::Fixture,
+        plugins::{agents, run_credentials},
+        runs::RunChanges,
+    };
+    use serde_json::json;
+    use std::sync::atomic::Ordering;
+
+    let fixture = Fixture::new().await;
+    let s = &fixture.s;
+    let current = fixture.api("GET", json!({})).await.unwrap();
+    fixture
+        .api(
+            "PUT",
+            json!({
+                "agentId": MAIN_AGENT_ID,
+                "revision": current["revision"],
+                "grants": [{
+                    "instanceId": fixture.instance,
+                    "access": { "type": "full" },
+                }],
+                "runCredentialInstances": [fixture.instance],
+            }),
+        )
+        .await
+        .unwrap();
+    let mut run = s.store.run(&fixture.run).await.unwrap();
+    let credentials = run_credentials::for_execution(s, &run, &[]).await.unwrap();
+    assert!(!credentials.files.is_empty());
+    assert!(!agents::tools(s, &fixture.bearer).await.unwrap().is_empty());
+
+    super::comparison::restrict(&mut run);
+    s.store
+        .change_run(
+            &fixture.run,
+            RunChanges::snapshot(serde_json::from_value(run["snapshot"].clone()).unwrap()),
+        )
+        .await
+        .unwrap();
+    let trial = s.store.run(&fixture.run).await.unwrap();
+    let credentials = run_credentials::for_execution(s, &trial, &[])
+        .await
+        .unwrap();
+    assert_eq!(credentials, run_credentials::RunCredentials::default());
+    assert!(agents::tools(s, &fixture.bearer).await.unwrap().is_empty());
+    assert_eq!(
+        agents::command(s, &fixture.bearer, &json!({ "help": true }))
+            .await
+            .unwrap_err()
+            .status,
+        403
+    );
+    let attempts = fixture.posts.load(Ordering::SeqCst);
+    let blocked = agents::call_tool(
+        s,
+        &fixture.bearer,
+        "grant_probe_post",
+        &json!({
+            "channel": "support",
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(blocked.status, 403);
+    assert_eq!(fixture.posts.load(Ordering::SeqCst), attempts);
+    s.shutdown.cancel();
+}

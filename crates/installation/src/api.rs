@@ -508,6 +508,24 @@ async fn chat_routes(s: &Arc<Service>, input: &Input, route: Route<'_>) -> Resul
             )
             .await?
         }
+        ("POST", ["chats", "comparison", "preview"]) => {
+            chat_command(s, input, "preview_model_comparison", input.body.clone()).await?
+        }
+        ("POST", ["chats", "comparison"]) => {
+            chat_command(s, input, "start_model_comparison", input.body.clone()).await?
+        }
+        ("GET", ["chats", id, "comparison"]) => {
+            chat_command(s, input, "get_model_comparison", json!({ "chatId": id })).await?
+        }
+        ("POST", ["chats", id, "comparison"]) => {
+            chat_command(
+                s,
+                input,
+                "update_model_comparison",
+                guarded_resume_input(&input.body, id)?,
+            )
+            .await?
+        }
         ("POST", ["chats"]) => chat_command(s, input, "create_chat", input.body.clone()).await?,
         ("PUT", ["chats", id]) => {
             let mut args = input.body.clone();

@@ -478,6 +478,8 @@ fn forget(db: &Db<'_>, cid: &str, run: &str) -> Result<()> {
         format!("chat-error:{cid}"),
         crate::delegation::snapshot::key(cid),
         crate::delegation::tree::key(cid),
+        crate::delegation::comparison::key(cid),
+        crate::delegation::comparison::trial_key(cid),
         crate::chats::held_answers_key(cid),
     ]
     .into_iter()

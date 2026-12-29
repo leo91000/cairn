@@ -342,17 +342,22 @@ fn gate(
         .split('/')
         .collect::<Vec<_>>();
     match (method, parts.as_slice()) {
-        ("POST", ["chats"]) => require_agent(
-            db,
-            identity,
-            body["agentId"]
-                .as_str()
-                .unwrap_or(crate::config::MAIN_AGENT_ID),
-        ),
+        ("POST", ["chats"] | ["chats", "comparison"] | ["chats", "comparison", "preview"]) => {
+            require_agent(
+                db,
+                identity,
+                body["agentId"]
+                    .as_str()
+                    .unwrap_or(crate::config::MAIN_AGENT_ID),
+            )
+        }
         // Deleting or forking a conversation needs its own agent, even for a delegated task.
         ("DELETE", ["chats", id]) | ("POST", ["chats", id, "fork"]) => {
             let chat = required(db.conversation(id)?, "Chat not found")?;
             require_agent(db, identity, &chat.agent_id)
+        }
+        ("POST", ["chats", id, "comparison"]) if body["action"] != "stop" => {
+            require_chat(db, identity, id)
         }
         ("POST", ["chats", id, "side-questions" | "followups"])
         | ("POST", ["chats", id, "messages"])

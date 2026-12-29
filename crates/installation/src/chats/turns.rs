@@ -925,6 +925,9 @@ pub(super) fn launch_turn(
     if !same_run {
         return Ok(());
     }
+    if crate::delegation::comparison::trial(db, chat_id)? {
+        crate::delegation::comparison::restrict(&mut snapshot);
+    }
     let waking = message["wakeup"].is_object();
     if !waking
         && let Some(run) = &current
