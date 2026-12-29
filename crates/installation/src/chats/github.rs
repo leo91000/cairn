@@ -45,6 +45,8 @@ struct Link {
     // A one-shot shared read has its own requesters. An empty string
     // represents an owner or the installation, never a member account.
     pending: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    refreshing: bool,
     // Independent of the latest summary and any person's reminder cursor.
     reported: BTreeMap<String, BTreeSet<String>>,
 }
@@ -107,6 +109,7 @@ impl Link {
         self.unschedule(db, key)?;
         self.revision = id();
         self.next = next;
+        self.refreshing &= !self.pending.is_empty() && next.is_some();
         if let Some(at) = next {
             db.set_as(&format!("{DUE}{at:015}:{key}"), &key, None)?;
         }
@@ -133,6 +136,13 @@ impl Link {
             item.alerts.retain(|name| name != "success");
         }
         if item.unavailable {
+            // Both clients use an undated unknown item while waiting for
+            // the first usable observation. A manual retry has that same
+            // shape until it completes. Never expose a stale head.
+            item.observed_at = None;
+            if available && self.refreshing {
+                item.unavailable = false;
+            }
             item.status = "unknown".into();
             item.head_sha = None;
             item.review = None;
@@ -262,6 +272,7 @@ fn create(
         wakeup: None,
         waiting_member: None,
         pending: BTreeSet::from([member.unwrap_or_default().to_owned()]),
+        refreshing: false,
         reported: BTreeMap::new(),
     }
     .save(db, &key, Some(now()))
@@ -1126,6 +1137,7 @@ pub(crate) fn update(
         action => {
             let mut link = required(db.kv_as::<Link>(&key)?, "GitHub link not found.")?;
             let mut next = link.next;
+            let mut changed = true;
             if action == "ack" {
                 if let Some(person) = link.reminders.get_mut(account()?) {
                     person.alerts.clear();
@@ -1143,7 +1155,10 @@ pub(crate) fn update(
                 link.authorize(db, &run)?;
                 match action {
                     "refresh" => {
-                        link.pending.insert(member.unwrap_or_default().to_owned());
+                        // Retrying the same command must not fence an active read.
+                        let requester = member.unwrap_or_default().to_owned();
+                        changed = link.pending.insert(requester) || !link.refreshing;
+                        link.refreshing = true;
                         next = Some(now());
                     }
                     "wait" => {
@@ -1178,7 +1193,9 @@ pub(crate) fn update(
                     _ => return Err(Error::bad("Unknown GitHub link action.")),
                 }
             }
-            link.save(db, &key, next)?;
+            if changed {
+                link.save(db, &key, next)?;
+            }
         }
     }
     list(
@@ -1330,6 +1347,7 @@ fn publish(link: &mut Link, snapshot: Snapshot, source: ObservationSource) {
     item.review = snapshot.review;
     item.checks = snapshot.checks;
     item.blocking = snapshot.blocking;
+    link.refreshing = false;
     item.observed_at = Some(now());
     item.unavailable = false;
     let previous = std::mem::replace(&mut link.baseline, snapshot.baseline);
@@ -1914,6 +1932,7 @@ async fn refresh(s: &Service, probe: Probe, request: Value, run: Value) -> Resul
                 link.item.unavailable = true;
                 return link.save(db, &probe.key, Some(now() + 10_000));
             }
+            link.refreshing = false;
             let observed = result.ok().and_then(|(observation, authority)| {
                 authority.authorize(db).ok()?;
                 let source = observation.source?;

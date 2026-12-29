@@ -2148,3 +2148,45 @@ async fn a_second_failed_check_replaces_its_prior_pass_before_the_single_resume(
     let chat = f.s.chat_detail(&f.chat).await.unwrap();
     assert!(chat["wakeup"]["observation"].is_null());
 }
+
+#[tokio::test]
+async fn retrying_an_unavailable_link_keeps_one_pending_read_without_stale_evidence() {
+    let f = Fixture::new().await;
+    conflict(&f).await;
+    let query = format!("chatId={}", f.chat);
+    f.github.state(&json!({"error":true}));
+    change(&f, "alice", item(&f, "refresh")).await;
+    poll_once(&f.s).await.unwrap();
+    let failed = list(&f.s, "alice", &query).await;
+    assert_eq!(failed["links"][0]["unavailable"], true);
+    assert!(failed["links"][0]["observedAt"].is_null());
+
+    let started = f.root.path().join("retry-started");
+    let released = f.root.path().join("retry-released");
+    f.github.state(&json!({
+        "pr":pr_checks::follow_pr(),
+        "gate":{"started":started,"released":released,"path":"graphql"},
+    }));
+    let retry = change(&f, "alice", item(&f, "refresh")).await;
+    let pending = &retry["links"][0];
+    assert_eq!(pending["unavailable"], false);
+    assert_eq!(pending["status"], "unknown");
+    assert!(pending["observedAt"].is_null());
+    assert!(pending["headSha"].is_null());
+    assert_eq!(pending["blocking"], json!([]));
+    let service = f.s.clone();
+    let poll = tokio::spawn(async move { poll_once(&service).await });
+    common::eventually(
+        Duration::from_secs(10),
+        Duration::from_millis(10),
+        || async { started.exists().then_some(()) },
+    )
+    .await;
+    let duplicate = change(&f, "alice", item(&f, "refresh")).await;
+    std::fs::write(&released, b"").unwrap();
+    poll.await.unwrap().unwrap();
+    assert_eq!(duplicate, retry);
+    let restored = list(&f.s, "alice", &query).await;
+    assert_eq!(restored["links"][0]["headSha"], SHA);
+    assert!(restored["links"][0]["observedAt"].is_number());
+}

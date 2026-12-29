@@ -118,3 +118,22 @@ it('refreshes only the personal inbox on dismissal without changing read marks',
   expect(inbox.result.value?.links).toEqual([])
   expect(vi.mocked(api).mock.calls.map(([url]) => url)).toEqual(['/github-links?alertsOnly=true', '/chats/chat/github-links', '/github-links?alertsOnly=true'])
 })
+
+it('keeps a retry pending after an outage until the next successful read', async () => {
+  const unknown = { ...link, observedAt: undefined, status: 'unknown' }
+  const pending = { ...data, links: [unknown] }
+  vi.mocked(api)
+    .mockResolvedValueOnce({ ...data, links: [{ ...unknown, unavailable: true }] })
+    .mockResolvedValueOnce(pending)
+    .mockResolvedValueOnce(pending)
+    .mockResolvedValueOnce(data)
+  const panel = scope.run(() => useGithubLinks({ chatId: target.chatId }))!
+  await vi.advanceTimersByTimeAsync(0)
+  expect(panel.result.value?.links[0].unavailable).toBe(true)
+  expect(await panel.change({ ...target, action: 'refresh' })).toBe(true)
+  await vi.advanceTimersByTimeAsync(3000)
+  expect(panel.refreshing.value.has(githubKey(target))).toBe(true)
+  await vi.advanceTimersByTimeAsync(3000)
+  expect(panel.refreshing.value.size).toBe(0)
+  expect(panel.result.value?.links[0].observedAt).toBe(1)
+})

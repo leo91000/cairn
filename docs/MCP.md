@@ -360,6 +360,11 @@ Both management interfaces accept `update_github_links`. Supply `chatId`,
 | `ack` | Clear this account's pending alerts on the link. |
 | `wait` | Schedule one continuation on an idle successful conversation. Pass `expectedRevision` from the reviewed `get_chat` response, `events`, `timeoutSeconds` (1–86400) and, for a pull request, the full `headSha` from the last read. |
 
+After a failed read, a manual retry returns an unknown item with no
+`observedAt` and `unavailable: false` while the read is pending. Repeating
+the request from the same account leaves the active read in place. A failed
+attempt returns to `unavailable: true` without exposing a stale head.
+
 Personal actions require an account. Public MCP uses the authorizing account.
 Installation executions see no private alerts or subscriptions and cannot
 change them. A reminder never marks a conversation read or adds a message.
