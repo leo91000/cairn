@@ -1353,6 +1353,7 @@ fn withdraw(db: &Db<'_>, chat_id: &str, message: &Message) -> Result<Value> {
     db.delete(&format!("message-approval:{}", message.id))?;
     crate::admission_priority::forget_plugin_person(db, &message.id)?;
     goals::withdraw(db, chat_id, &message.id)?;
+    crate::delegation::comparison::withdrawn(db, chat_id, &message.id)?;
     db.0.execute(
         "DELETE FROM chat_messages WHERE chat_id=? AND id=?",
         rusqlite::params![chat_id, &message.id],

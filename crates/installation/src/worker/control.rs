@@ -300,6 +300,9 @@ pub(crate) fn stop_descendants_in(
             || db.has_pending_messages(&child)?
             || crate::chats::followups::has_scheduled(db, &child)?
             || pending_continuation(db, &child)?
+            // A trial can finish its provider turn while still awaiting input.
+            || (crate::delegation::comparison::trial(db, &child)?
+                && db.pending_question_summary(&child)?.0 > 0)
             // Held by a question, a goal would start turns again once it closes.
             || crate::chats::goals::is_active(db, &child)?
         {

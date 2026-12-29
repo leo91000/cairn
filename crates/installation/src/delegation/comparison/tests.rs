@@ -338,6 +338,15 @@ async fn missing_report_failed_execution_pending_question_and_deleted_candidate(
     assert_eq!(result["candidates"][0]["state"], "question");
     assert_eq!(result["candidates"][1]["state"], "deleted");
     assert!(result["candidates"][1]["report"].is_null());
+    let stopped = call(
+        &f.s,
+        "update_model_comparison",
+        json!({ "chatId": parent, "action": "stop" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(stopped["stopped"], true);
+    assert_eq!(stopped["candidates"][0]["state"], "stopped");
 }
 
 #[tokio::test]
@@ -671,4 +680,28 @@ async fn a_switch_is_an_intervention_but_not_proof_of_delivery() {
     assert_eq!(result["candidates"][0]["intervened"], true);
     assert_eq!(result["candidates"][0]["observedModel"], "gpt-5.4");
     assert_eq!(result["candidates"][1]["state"], "stopped");
+}
+
+#[tokio::test]
+async fn withdrawing_a_trial_does_not_transfer_its_identity_to_a_replacement() {
+    let f = Fixture::new("local").await;
+    let started = launch(&f).await;
+    let [a, _] = candidates(&started);
+    let chat = a.clone();
+    let original =
+        f.s.store
+            .transaction(move |db| {
+                let message = initial_message(db, &chat)?.unwrap();
+                chats::pause_in(db, &chat, true)?;
+                chats::edit_as(db, &chat, &message, None, &Origin::Human("owner".into()))?;
+                assert!(initial_message(db, &chat)?.is_none());
+                Ok(message)
+            })
+            .await
+            .unwrap();
+    f.s.chat_send(&a, json!({"id":original, "text":"Replacement"}))
+        .await
+        .unwrap();
+    let result = read(&f.s, &started["chatId"]).await;
+    assert_eq!(result["candidates"][0]["intervened"], true);
 }

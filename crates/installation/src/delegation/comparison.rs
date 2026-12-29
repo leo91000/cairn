@@ -56,6 +56,19 @@ pub(crate) fn mark_stop(db: &Db<'_>, chat: &str, stopped: bool) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn withdrawn(db: &Db<'_>, chat: &str, message: &str) -> Result<()> {
+    if let Some(mut trial) = db.kv(&trial_key(chat))?
+        && trial["messageId"] == message
+    {
+        // A fresh user message may reuse a withdrawn UUID. It must not inherit
+        // the generated task's retry and editing semantics.
+        trial["messageId"] = Value::Null;
+        trial["intervened"] = true.into();
+        db.set(&trial_key(chat), &trial, None)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn record_selection(db: &Db<'_>, chat: &str) -> Result<()> {
     if let Some(mut trial) = db.kv(&trial_key(chat))? {
         trial["intervened"] = true.into();
