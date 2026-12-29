@@ -1,8 +1,8 @@
 package build.cairn.app.ui
 
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
@@ -108,7 +108,7 @@ internal fun GroupManager(
         onDismissRequest = close,
         title = { Text("Mes groupes") },
         text = {
-            Column {
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
                 Text("Regroupez vos conversations par objectif, même si leurs projets diffèrent.")
                 if (groups.error)
                     TextButton(onClick = { groups.submit() }) {
@@ -118,36 +118,35 @@ internal fun GroupManager(
                     SearchField("Filtrer mes groupes", query, Modifier.testTag("group-filter")) {
                         query = it
                     }
-                LazyColumn(Modifier.weight(1f, fill = false)) {
-                    items(
-                        groups.list.filter { it.name.contains(query, ignoreCase = true) },
-                        key = { it.id },
-                    ) { group ->
-                        TextButton(onClick = { choose(group.id) }) {
-                            Text("${group.name} (${group.chatIds.count { it in members }})")
-                        }
-                        Row {
-                            TextButton(
-                                onClick = {
-                                    selected = group
-                                    name = group.name
-                                    editing = true
-                                }
-                            ) {
-                                Text("Renommer")
+                groups.list
+                    .filter { it.name.contains(query, ignoreCase = true) }
+                    .forEach { group ->
+                        key(group.id) {
+                            TextButton(onClick = { choose(group.id) }) {
+                                Text("${group.name} (${group.chatIds.count { it in members }})")
                             }
-                            TextButton(
-                                onClick = {
-                                    selected = group
-                                    deleting = true
+                            Row {
+                                TextButton(
+                                    onClick = {
+                                        selected = group
+                                        name = group.name
+                                        editing = true
+                                    }
+                                ) {
+                                    Text("Renommer")
                                 }
-                            ) {
-                                Text("Supprimer")
+                                TextButton(
+                                    onClick = {
+                                        selected = group
+                                        deleting = true
+                                    }
+                                ) {
+                                    Text("Supprimer")
+                                }
                             }
+                            HorizontalDivider()
                         }
-                        HorizontalDivider()
                     }
-                }
             }
         },
         confirmButton = {
