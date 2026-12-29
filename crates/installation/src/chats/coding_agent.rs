@@ -32,6 +32,11 @@ pub(crate) fn progress(
         .transpose()
 }
 
+pub(crate) fn waiting_for_quota(reason: &str) -> bool {
+    reason.starts_with("Usage exhausted.")
+        || reason.starts_with("Waiting for a ") && reason.contains(" account with available usage.")
+}
+
 pub(crate) fn provider_blocked(db: &Db<'_>, run: &Value) -> Result<bool> {
     // A turn whose message went back to its author is over: the next message picks the agent.
     if run["environmentExpired"] == true || super::turn_returned(db, text(run, "chatId"))? {
@@ -47,9 +52,7 @@ pub(crate) fn provider_blocked(db: &Db<'_>, run: &Value) -> Result<bool> {
     }
     let reason = text(run, "accountWaitReason");
     if matches!(text(run, "status"), "queued" | "running") {
-        return Ok(reason.starts_with("Usage exhausted.")
-            || reason.starts_with("Waiting for a ")
-                && reason.contains(" account with available usage."));
+        return Ok(waiting_for_quota(reason));
     }
     if run["status"] != "failed" {
         return Ok(false);

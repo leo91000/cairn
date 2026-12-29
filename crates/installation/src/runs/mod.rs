@@ -581,6 +581,22 @@ impl Db<'_> {
                         )?;
                     }
                     db.write_run_state(&state, state.provider, None)?;
+                    let waiting = |state: &ExecutionState| {
+                        matches!(state.status, RunStatus::Queued | RunStatus::Running)
+                            && state
+                                .account_wait_reason
+                                .as_deref()
+                                .is_some_and(crate::chats::coding_agent::waiting_for_quota)
+                    };
+                    if waiting(&previous_state) && !waiting(&state) {
+                        db.wake_snoozes(chat_id, cairn_contracts::SnoozeTrigger::Quota)?;
+                    }
+                    if matches!(state.status, RunStatus::Failed | RunStatus::Interrupted)
+                        && (previous_state.status != state.status
+                            || previous_state.finished_at != state.finished_at)
+                    {
+                        db.wake_snoozes(chat_id, cairn_contracts::SnoozeTrigger::Attention)?;
+                    }
                 }
                 let boundary = if state.status == RunStatus::Queued
                     && previous_state.status != RunStatus::Queued
@@ -722,6 +738,12 @@ impl Db<'_> {
                     retry_started_at,retry_deadline_at,retry_cause,requested_by,boundary
                  ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             )?.execute(values)?;
+            if matches!(state.status, RunStatus::Failed | RunStatus::Interrupted)
+                || initial_boundary
+                    .is_some_and(|boundary| boundary["outcome"]["status"] == "blocked")
+            {
+                self.wake_snoozes(&state.chat_id, cairn_contracts::SnoozeTrigger::Attention)?;
+            }
         } else {
             // The chat ID stays at ?1. Only admission writes the final boundary parameter.
             self.0.prepare_cached(
@@ -771,6 +793,9 @@ impl Db<'_> {
             .all(|(key, value)| boundary.get(key) == Some(value))
         {
             return Ok(());
+        }
+        if patch["outcome"]["status"] == "blocked" && boundary["outcome"] != patch["outcome"] {
+            self.wake_snoozes(chat_id, cairn_contracts::SnoozeTrigger::Attention)?;
         }
         crate::store::merge(&mut boundary, patch);
         self.0.execute(

@@ -386,6 +386,7 @@ fn conversation_view_with_run(
             .filter(|value| !value.is_null())
             .cloned(),
         snoozed_until: None,
+        snooze_trigger: None,
         provider,
         compaction,
         coding_agent_switch,
@@ -1698,6 +1699,7 @@ fn preparation_failed(db: &Db<'_>, prepared: &Conversation, error: Error) -> Res
         })?,
         None,
     )?;
+    db.wake_snoozes(id, cairn_contracts::SnoozeTrigger::Attention)?;
     pause_in(db, id, true)?;
     crate::notifications::turn_ended(db, id)
 }

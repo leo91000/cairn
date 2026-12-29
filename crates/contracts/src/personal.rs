@@ -66,6 +66,15 @@ pub enum ConversationSnoozeAction {
         until: i64,
     },
     Restore,
+    Wait {
+        #[schemars(range(min = 1, max = 9007199254740991_i64))]
+        #[ts(type = "number")]
+        finished_at: i64,
+        #[schemars(range(min = 1, max = 9007199254740991_i64))]
+        #[ts(type = "number")]
+        until: i64,
+        trigger: SnoozeTrigger,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]

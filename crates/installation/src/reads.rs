@@ -17,7 +17,7 @@ use crate::{
 };
 use cairn_contracts::{
     ConversationSnoozeAction, MarkReadInput, MarkReadOutput, ReadTarget,
-    SetConversationSnoozeInput, SetConversationSnoozeOutput,
+    SetConversationSnoozeInput, SetConversationSnoozeOutput, SnoozeTrigger,
 };
 use rusqlite::OptionalExtension;
 use serde_json::Value;
@@ -153,7 +153,9 @@ impl Reads {
 
             let activity_at = activity_at(chat);
             let matching_snooze = self.snoozes.get(&id).copied().filter(|snooze| {
-                snooze_activity_at(chat).is_some_and(|observed| observed <= snooze.finished_at)
+                snooze.trigger.is_some()
+                    || snooze_activity_at(chat)
+                        .is_some_and(|observed| observed <= snooze.finished_at)
             });
             chat["snoozedUntil"] =
                 matching_snooze.map_or(Value::Null, |snooze| snooze.until.into());
@@ -163,7 +165,13 @@ impl Reads {
             {
                 // The row must acknowledge the exact observation that was snoozed,
                 // including a reminder that was snoozed again.
-                chat["readAt"] = snooze.finished_at.into();
+                let observed = snooze_activity_at(chat)
+                    .unwrap_or_default()
+                    .max(snooze.finished_at);
+                chat["readAt"] = observed.into();
+                if let Some(trigger) = snooze.trigger {
+                    chat["snoozeTrigger"] = serde_json::to_value(trigger)?;
+                }
                 chat["unread"] = false.into();
                 continue;
             }
@@ -334,9 +342,16 @@ pub(crate) async fn snooze(
     input: SetConversationSnoozeInput,
 ) -> Result<SetConversationSnoozeOutput> {
     let at = now();
+    let trigger = match &input.action {
+        ConversationSnoozeAction::Wait { trigger, .. } => Some(*trigger),
+        _ => None,
+    };
     let snooze = match input.action {
         ConversationSnoozeAction::Restore => None,
-        ConversationSnoozeAction::Snooze { finished_at, until } => {
+        ConversationSnoozeAction::Snooze { finished_at, until }
+        | ConversationSnoozeAction::Wait {
+            finished_at, until, ..
+        } => {
             if finished_at <= 0 || finished_at > at {
                 return Err(Error::bad(
                     "Include the observed activity time of the conversation you snooze.",
@@ -345,7 +360,11 @@ pub(crate) async fn snooze(
             if until <= at || until > at + MAX_SNOOZE_MS {
                 return Err(Error::bad("Snooze a conversation for up to 30 days."));
             }
-            Some(StoredSnooze { finished_at, until })
+            Some(StoredSnooze {
+                finished_at,
+                until,
+                trigger,
+            })
         }
     };
     let account = account.to_owned();
@@ -356,9 +375,24 @@ pub(crate) async fn snooze(
             db.start_reading(&account, at)?;
             if let Some(snooze) = snooze {
                 let conversation = crate::chats::conversation(db, &chat)?;
-                let finished_at = db
-                    .conversation_run(&conversation.id)?
-                    .and_then(|run| run["finishedAt"].as_i64());
+                if conversation.lifecycle != cairn_contracts::ConversationLifecycle::Active {
+                    return Err(Error::not_found("Conversation not found."));
+                }
+                let run = db.conversation_run(&conversation.id)?;
+                if trigger == Some(SnoozeTrigger::Quota)
+                    && !run.as_ref().is_some_and(|run| {
+                        matches!(text(run, "status"), "queued" | "running")
+                            && crate::chats::coding_agent::waiting_for_quota(text(
+                                run,
+                                "accountWaitReason",
+                            ))
+                    })
+                {
+                    return Err(Error::conflict(
+                        "This conversation is no longer waiting for quota.",
+                    ));
+                }
+                let finished_at = run.and_then(|run| run["finishedAt"].as_i64());
                 let question_at = db.latest_question_at(&chat)?;
                 let failure_at =
                     crate::chats::preparation_failure(db, &conversation)?.map(|failure| failure.at);

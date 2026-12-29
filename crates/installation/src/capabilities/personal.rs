@@ -10,10 +10,12 @@ use serde_json::Value;
 
 crate::capabilities::operations! {
     PersonalOperation, PersonalOperationId, PERSONAL_OPERATIONS, personal_operation;
+    OrganizeChats = "organize_chats", "manage", OrganizeChatsInput => OrganizeChatsOutput,
+        "List or edit the authorizing account's personal conversation groups across projects. Create or rename with a name of 1 to 80 characters. Add or remove 1 to 200 active chats per call. Deleting a group keeps its conversations. Up to 100 groups and 4000 memberships. Executions have no account delegation and are refused.";
     MarkRead = "mark_read", "manage", MarkReadInput => MarkReadOutput,
         "Acknowledge conversation questions, finished turns (including errors), or blocked outcomes for the Cairn account that authorized this connection. Pass the conversation readAt or finishedAt; later work stays unread. Reading does not answer a question or change execution status. Executions have no account delegation and are refused.";
     SnoozeChat = "snooze_chat", "manage", SetConversationSnoozeInput => SetConversationSnoozeOutput,
-        "Snooze any conversation until a later time (up to 30 days) or restore it early, for the Cairn account that authorized this connection. For a new snooze, pass the later of lastActivityAt and readAt (falling back to the conversation finishedAt, then updatedAt) as finishedAt. Newer activity cancels the snooze. Executions have no account delegation and are refused.";
+        "Snooze any conversation until a later time (up to 30 days) or restore it early, for the Cairn account that authorized this connection. For a new snooze, pass the later of lastActivityAt and readAt (falling back to the conversation finishedAt, then updatedAt) as finishedAt. Newer activity cancels a timed snooze. Use wait to return on the next question, failure or blocked outcome (attention), or when a current account quota wait ends (quota). Both use until as a fallback deadline. Executions have no account delegation and are refused.";
 }
 
 /// The verified account whose personal state a request changes. A public grant
@@ -29,7 +31,7 @@ pub(crate) async fn reader(s: &Service, context: ResumeContext, scope: &str) -> 
         ResumeContext::Installation(bearer) => {
             crate::installation_mcp::authorize(s, &bearer).await?;
             Err(Error::forbidden(
-                "Read marks and snoozed conversations belong to a Cairn account; this execution has no delegation from one. Ask the person to do it in the Cairn apps or through their own MCP connection.",
+                "Read marks, groups and snoozed conversations belong to a Cairn account; this execution has no delegation from one. Ask the person to do it in the Cairn apps or through their own MCP connection.",
             ))
         }
     }
@@ -50,8 +52,8 @@ impl PersonalOperation {
     fn annotations(&self) -> Value {
         serde_json::json!({
             "readOnlyHint": false,
-            "destructiveHint": false,
-            "idempotentHint": true,
+            "destructiveHint": self.id == PersonalOperationId::OrganizeChats,
+            "idempotentHint": self.id != PersonalOperationId::OrganizeChats,
             "openWorldHint": false,
         })
     }
@@ -64,6 +66,9 @@ impl PersonalOperation {
     ) -> Result<Value> {
         let account = reader(s, context, "manage").await?;
         match self.id {
+            PersonalOperationId::OrganizeChats => Ok(serde_json::to_value(
+                crate::organizer::organize(s, account, decode(input)?).await?,
+            )?),
             PersonalOperationId::MarkRead => Ok(serde_json::to_value(
                 crate::reads::mark(s, &account, decode(input)?).await?,
             )?),

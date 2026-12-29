@@ -405,6 +405,10 @@ pub use delegated_tasks::*;
 #[cfg(test)]
 mod a8_contract_tests;
 
+mod organization;
+
+pub use organization::*;
+
 mod personal;
 
 pub use personal::*;
