@@ -59,11 +59,11 @@ fn validate_turn(plan: &Value) -> Result<()> {
     Ok(())
 }
 
-async fn environment(
+fn environment(
     guest: &Path,
     home: &Path,
     inherited: impl Iterator<Item = (String, String)>,
-) -> Result<Environment> {
+) -> Environment {
     // Use a positive list instead of guessing every possible vendor's auth
     // variables. The private HOME also separates Gemini CLI from agy.
     let inherited: Environment = inherited
@@ -105,28 +105,30 @@ async fn environment(
         env.insert(name.into(), path.to_string_lossy().into_owned());
     }
 
+    env
+}
+
+#[cfg(unix)]
+async fn link_guest_git(guest: &Path, home: &Path) -> Result<()> {
     // Git's scoped helper expands ~/.config/cairn relative to the engine HOME.
     // Follow the current guest grant, including revocation, without copying it.
-    #[cfg(unix)]
-    {
-        let directory = home.join(".config");
-        if directory.is_symlink() {
-            return Err(Error::conflict("Invalid ACP configuration directory."));
-        }
-        crate::skills::private_dir(&directory).await?;
-        let link = directory.join("cairn");
-        let target = guest.join(".config/cairn");
-        match tokio::fs::symlink(&target, &link).await {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                if tokio::fs::read_link(link).await? != target {
-                    return Err(Error::conflict("Invalid ACP Git configuration path."));
-                }
-            }
-            Err(error) => return Err(error.into()),
-        }
+    let directory = home.join(".config");
+    if directory.is_symlink() {
+        return Err(Error::conflict("Invalid ACP configuration directory."));
     }
-    Ok(env)
+    crate::skills::private_dir(&directory).await?;
+    let link = directory.join("cairn");
+    let target = guest.join(".config/cairn");
+    match tokio::fs::symlink(&target, &link).await {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            if tokio::fs::read_link(link).await? != target {
+                return Err(Error::conflict("Invalid ACP Git configuration path."));
+            }
+        }
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
 }
 
 pub(super) struct Started {
@@ -197,7 +199,9 @@ pub(super) async fn launch(config: &Config, home: &Path, plan: &Value) -> Result
     .await?;
     let mut launch = catalog::prepare_launch(plan, home, &credentials).await?;
     let cwd = Path::new(text(plan, "cwd"));
-    let mut env = environment(&config.home, home, std::env::vars()).await?;
+    #[cfg(unix)]
+    link_guest_git(&config.home, home).await?;
+    let mut env = environment(&config.home, home, std::env::vars());
     env.extend(launch.env.drain());
     match launch.profile.as_str() {
         "gemini" => {
@@ -269,6 +273,19 @@ pub(super) async fn launch(config: &Config, home: &Path, plan: &Value) -> Result
     Ok((child, Started { launch, secrets }))
 }
 
+pub(super) fn secret_prefix(output: &str, secrets: &[String]) -> Option<usize> {
+    secrets
+        .iter()
+        .filter_map(|secret| {
+            let start = output.ceil_char_boundary(output.len().saturating_sub(secret.len()));
+            output[start..].char_indices().find_map(|(offset, _)| {
+                let position = start + offset;
+                secret.starts_with(&output[position..]).then_some(position)
+            })
+        })
+        .min()
+}
+
 /// ACP text arrives as deltas. Only publish cumulative text after removing
 /// complete credentials and holding back any unfinished credential prefix.
 /// The next snapshot either confirms the secret or releases the ordinary text.
@@ -279,20 +296,8 @@ pub(super) fn redact(content: &str, secrets: &[String], preview: bool) -> String
             output = output.replace(secret, "[redacted]");
         }
     }
-    if preview {
-        let boundary = secrets
-            .iter()
-            .filter_map(|secret| {
-                let start = output.ceil_char_boundary(output.len().saturating_sub(secret.len()));
-                output[start..].char_indices().find_map(|(offset, _)| {
-                    let position = start + offset;
-                    secret.starts_with(&output[position..]).then_some(position)
-                })
-            })
-            .min();
-        if let Some(boundary) = boundary {
-            output.truncate(boundary);
-        }
+    if preview && let Some(boundary) = secret_prefix(&output, secrets) {
+        output.truncate(boundary);
     }
     crate::run_output::redact(&output, &[])
 }

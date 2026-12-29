@@ -2010,6 +2010,51 @@ async fn acp_owner_approval_and_instance_selection_across_transports() {
     let instance = saved["account"]["id"].as_str().unwrap();
     let (_, models) = account_http(&app, &owner, "GET", "/api/acp/models", Value::Null).await;
     assert_eq!(models["models"][0]["model"], format!("{instance}/approved"));
+    for status in ["running", "succeeded"] {
+        let chat = cairn_installation::config::id();
+        let mut run = json!({
+            "chatId": chat,
+            "status": status,
+            "snapshot": {"agent": {
+                "id": MAIN_AGENT_ID,
+                "provider": "acp",
+                "model": models["models"][0]["model"],
+                "access": {"backend": "firecracker", "sandbox": "yolo"},
+            }},
+        });
+        add_conversation_run_fixture(&s.store, &mut run).await;
+        let question = "a".repeat(64);
+        s.question_receive(
+            &chat,
+            json!({
+                "id": question,
+                "blocking": status == "succeeded",
+                "fields": [{"id": "scope", "title": "Which scope?"}],
+            }),
+        )
+        .await
+        .unwrap();
+        let answer = cairn_installation::config::id();
+        s.question_answer(
+            &chat,
+            &question,
+            json!({
+                "id": answer,
+                "answers": {"scope": {"comment": "Continue"}},
+            }),
+        )
+        .await
+        .unwrap();
+        let message = s
+            .store
+            .read(move |db| db.conversation_message(&chat, &answer))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(message.mode, cairn_contracts::MessageMode::Queue);
+        assert_eq!(message.question_id.as_deref(), Some(question.as_str()));
+    }
+
     for rpc in McpEndpoint::both(&app, &public, client.token()) {
         let (_, catalog) = rpc.call("list_models", json!({"provider":"acp"})).await;
         assert_eq!(result(&catalog), &models);

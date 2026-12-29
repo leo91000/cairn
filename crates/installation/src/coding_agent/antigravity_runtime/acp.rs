@@ -183,6 +183,7 @@ fn compact_stop_tool(step: &mut Value) {
 pub(super) struct Session {
     client: Client<ChildStdin>,
     catalog: Option<generic_runtime::ModelGuard>,
+    catalog_secrets: Vec<String>,
     pub id: String,
     pub compact_available: bool,
     pending: Option<Prompt>,
@@ -483,6 +484,7 @@ impl Session {
         Ok(Self {
             client,
             catalog: Some(generic_runtime::ModelGuard::new(&launch.launch)),
+            catalog_secrets: launch.secrets.clone(),
             id,
             compact_available: false,
             pending: None,
@@ -636,6 +638,7 @@ impl Session {
         Ok(Self {
             client,
             catalog: None,
+            catalog_secrets: Vec::new(),
             id,
             compact_available: compact_available == Some(true),
             pending: None,
@@ -1175,7 +1178,19 @@ impl Session {
                                 tool.bytes = 0;
                             }
                         }
-                        let closed_answer = new_tool.then(|| prompt.close_answer()).flatten();
+                        // A tool can interrupt text in the middle of a credential.
+                        // Keep this item open until the next chunk resolves its suffix.
+                        let closed_answer = if new_tool
+                            && generic_runtime::secret_prefix(
+                                prompt.answer.trim_end(),
+                                &self.catalog_secrets,
+                            )
+                            .is_none()
+                        {
+                            prompt.close_answer()
+                        } else {
+                            None
+                        };
                         return Ok(released
                             .into_iter()
                             .chain(closed_answer)

@@ -350,6 +350,13 @@ for line in sys.stdin:
         elif prompt.endswith(("refusal", "max_tokens", "max_turn_requests", "cancelled")):
             text(" tail: " + os.environ["ACP_SECRET"][:-1])
             result = {"stopReason":prompt.split()[-1]}
+        elif prompt.endswith(("split-tool", "split-disconnect")):
+            text(" before: " + os.environ["ACP_SECRET"][:10])
+            update("saved", sessionUpdate="tool_call", toolCallId="id", kind="edit", status="in_progress")
+            if prompt.endswith("split-disconnect"):
+                break
+            text(os.environ["ACP_SECRET"][10:] + " after")
+            result = {"stopReason":"end_turn"}
         elif prompt.endswith("truncated"):
             text(" tail: " + os.environ["ACP_SECRET"][:-1])
             break
@@ -581,6 +588,25 @@ for line in sys.stdin:
     }
 
     #[tokio::test]
+    async fn secrets_remain_private_across_tool_boundaries_and_disconnection() {
+        for (message, expected) in [
+            ("split-tool", "partial before: [redacted] after"),
+            ("split-disconnect", "partial before:"),
+        ] {
+            let mut fixture = Fixture::new().await;
+            fixture.plan["execution"]["text"] = message.into();
+            let (result, events) = fixture.execute(false).await;
+            assert_eq!(result.is_ok(), message == "split-tool");
+            assert!(
+                events
+                    .iter()
+                    .any(|e| text(&e["item"], "text").trim_end() == expected)
+            );
+            assert!(!events.iter().any(|e| e.to_string().contains("stance-key")));
+        }
+    }
+
+    #[tokio::test]
     async fn interrupted_answer_never_releases_an_unfinished_secret() {
         let mut fixture = Fixture::new().await;
         fixture.plan["execution"]["text"] = "truncated".into();
@@ -731,9 +757,8 @@ fn gemini_does_not_confirm_a_failed_stream_with_an_empty_usage_report() {
     guard.check(&report).unwrap();
 }
 
-#[cfg(unix)]
-#[tokio::test]
-async fn keeps_the_managed_cache_launcher_ahead_of_toolchain_shims() {
+#[test]
+fn keeps_the_managed_cache_launcher_ahead_of_toolchain_shims() {
     let guest = tempfile::tempdir().unwrap();
     let home = guest.path().join(".acp");
     let path = "/usr/local/lib/cairn-mbx/bin:/home/node/.cargo/bin:/usr/bin";
@@ -743,9 +768,7 @@ async fn keeps_the_managed_cache_launcher_ahead_of_toolchain_shims() {
         ("CARGO_BUILD_JOBS".into(), "4".into()),
         ("GEMINI_API_KEY".into(), "unrelated".into()),
     ]);
-    let env = environment(guest.path(), &home, inherited.into_iter())
-        .await
-        .unwrap();
+    let env = environment(guest.path(), &home, inherited.into_iter());
     assert_eq!(env["PATH"], path);
     assert_eq!(env["CAIRN_BUILD_CACHE"], "fixture");
     assert_eq!(env["CARGO_BUILD_JOBS"], "4");
