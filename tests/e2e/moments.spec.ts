@@ -264,3 +264,233 @@ test('reduced motion shows and hides every moment at once', async ({ page }) => 
   await expect(page.locator(banner)).toHaveCount(0)
   await expect(page.getByTestId('recovery-notice')).toHaveCount(0)
 })
+
+test.describe('Model comparison', () => {
+  const comparisonUrl = useViteFixture('model-comparison.html', 'apps/web/public')
+
+  async function simulate(page: Page) {
+    const revision = 'ab47c07d894e0c3f56a83a4cb6a0197e41c34acd'
+    const task = 'Keep search filters when returning to the list.'
+    const commands = ['pnpm test', 'pnpm check']
+    const starts: string[] = []
+    const models = ['quick', 'deep'].map((model, index) => ({
+      model,
+      displayName: index ? 'Deep thinker' : 'Quick coder',
+      isDefault: !index,
+      defaultReasoningEffort: index ? 'high' : 'medium',
+      routes: [],
+      supportedReasoningEfforts: [],
+    }))
+    let revoked = false
+    let moved = true
+    const results = {
+      chatId: 'parent',
+      task,
+      revision,
+      branch: 'main',
+      tests: commands,
+      maxConcurrentTasks: 1,
+      stopped: false,
+      selectedId: '',
+      candidates: models.map((model, index) => ({
+        chatId: model.model,
+        requested: { provider: 'codex', model: model.model, reasoning: model.defaultReasoningEffort },
+        state: index ? 'failed' : 'complete',
+        canRetry: !!index,
+        canChoose: !index,
+        intervened: !!index,
+        files: index ? [] : ['src/search.ts'],
+        added: index ? undefined : 28,
+        removed: index ? undefined : 4,
+        durationMs: index ? undefined : 51420,
+        report: index ? undefined : 'Restored filters from the previous search.',
+        error: index ? 'Unable to start' : undefined,
+        tests: index ? [] : ['passed', 'skipped'],
+      })),
+    }
+    await page.route('**/api/**', async (route) => {
+      const request = route.request()
+      const path = new URL(request.url()).pathname
+      if (path.endsWith('/models') || path.endsWith('/model-availability'))
+        return route.fulfill({ json: { connected: path.includes('/codex/'), checkedAt: Date.now(), models } })
+      if (path.endsWith('/stream')) {
+        const id = path.split('/').at(-2)!
+        const chat = {
+          id,
+          title: id === 'parent' ? 'Search filters' : 'Quick coder',
+          agentId: '00000000-0000-4000-8000-000000000001',
+          projectId: 'project',
+          isComparison: id === 'parent',
+          messages: [],
+          questions: [],
+          sideQuestions: [],
+          lifecycle: 'active',
+        }
+        const batch = {
+          state: { chat, chats: [chat] },
+          events: [],
+          reset: true,
+          more: false,
+          history: 'test',
+        }
+        return route.fulfill({ contentType: 'text/event-stream', body: `event: batch\nid: 1\ndata: ${JSON.stringify(batch)}\n\n` })
+      }
+
+      if (path.endsWith('/comparison/preview')) {
+        expect(request.postDataJSON().candidates.map((item: { model: string }) => item.model)).toEqual(['quick', 'deep'])
+        return route.fulfill({ json: { revision, branch: 'main' } })
+      }
+
+      if (path === '/api/chats/comparison') {
+        const input = request.postDataJSON()
+        expect(input).toMatchObject({
+          task,
+          revision,
+          tests: commands,
+          maxConcurrentTasks: 1,
+        })
+        if (moved) {
+          moved = false
+          return route.fulfill({ status: 409, json: { error: 'Preview again' } })
+        }
+
+        starts.push(input.requestId)
+        if (starts.length === 1)
+          return route.abort()
+        return route.fulfill({ json: results })
+      }
+
+      if (path === '/api/chats/parent/comparison') {
+        if (revoked)
+          return route.fulfill({ status: 403, json: { error: 'No access' } })
+        if (request.method() === 'POST') {
+          const input = request.postDataJSON()
+          if (input.action === 'stop') {
+            if (input.candidateId) {
+              expect(input.candidateId).toBe('deep')
+              results.candidates[1].state = 'stopped'
+            }
+            else {
+              results.stopped = true
+            }
+          }
+          else if (input.action === 'retry') {
+            expect(input.candidateId).toBe('deep')
+            Object.assign(results.candidates[1], {
+              state: 'complete',
+              canRetry: false,
+              canChoose: true,
+              error: undefined,
+              changedTests: true,
+              added: 15,
+              removed: 1,
+              files: ['src/search.ts', 'tests/search.ts'],
+              observedProvider: 'claude',
+              observedModel: 'standard',
+              tests: ['passed', 'failed'],
+            })
+          }
+          else {
+            expect(input).toMatchObject({ action: 'choose', candidateId: 'quick' })
+            results.selectedId = input.candidateId
+            for (const item of results.candidates)
+              item.canChoose = false
+          }
+        }
+
+        return route.fulfill({ json: results })
+      }
+
+      await route.fulfill({ json: [] })
+    })
+
+    return {
+      task,
+      commands,
+      revision,
+      starts,
+      results,
+      revoke() {
+        revoked = true
+      },
+    }
+  }
+
+  test('one draft previews a pinned model comparison, retries the same launch and continues a candidate', async ({ page }) => {
+    const {
+      task,
+      commands,
+      revision,
+      starts,
+    } = await simulate(page)
+    await page.goto(`${comparisonUrl()}#/chats?project=project`)
+    const compare = page.getByRole('button', { name: 'Compare models' })
+    await expect(compare).toBeDisabled()
+    await page.getByRole('textbox', { name: 'Message', exact: true }).fill(task)
+    await compare.click()
+    const dialog = page.getByRole('dialog', { name: 'Compare models' })
+    await dialog.getByRole('group', { name: 'Candidate B' }).getByRole('button').click()
+    const picker = page.getByRole('dialog', { name: 'Agent & model' })
+    await picker.getByText('Deep thinker', { exact: true }).click()
+    await picker.getByRole('button', { name: 'Close', exact: true }).click()
+    await dialog.getByLabel('Common tests').fill(commands.join('\n'))
+    await dialog.getByLabel('Execution limit').selectOption('1')
+    await dialog.getByRole('button', { name: 'Check revision' }).click()
+    await expect(dialog).toContainText(revision)
+    const start = dialog.getByRole('button', { name: 'Start comparison' })
+    await page.screenshot({ path: test.info().outputPath('comparison-launch.png'), animations: 'disabled' })
+    await start.click()
+    await expect(dialog.getByRole('alert')).toContainText('Preview again')
+    await dialog.getByRole('button', { name: 'Check revision' }).click()
+    await start.click()
+    await expect(dialog.getByRole('alert')).toBeVisible()
+    await start.click()
+    const view = page.getByRole('region', { name: 'Model comparison' })
+    await expect(view).toContainText('Execution failed')
+    expect(starts).toHaveLength(2)
+    expect(starts[0]).toBeTruthy()
+    expect(starts[1]).toBe(starts[0])
+    await view.getByRole('button', { name: 'Retry B' }).click()
+    await expect(view).toContainText('Different from request')
+    await expect(view).toContainText('Changes reported')
+    await expect(view).toContainText('B only')
+    await expect(view).toContainText('skipped')
+    for (const width of [1280, 390]) {
+      await page.setViewportSize({ width, height: 900 })
+      await expect.poll(() => view.evaluate(element => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(1)
+      await page.screenshot({ path: test.info().outputPath(`comparison-${width}.png`), animations: 'disabled' })
+    }
+
+    await view.evaluate((element) => {
+      element.scrollTop = 100
+    })
+    await view.getByRole('region', { name: 'Candidate B' }).getByRole('link', { name: 'Open conversation' }).click()
+    await expect(page).toHaveURL(/#\/chats\/deep$/)
+    await page.goBack()
+    await expect.poll(() => view.evaluate(element => element.scrollTop)).toBe(100)
+    await view.getByRole('button', { name: 'Continue with A' }).click()
+    await expect(page).toHaveURL(/#\/chats\/quick$/)
+    await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toBeVisible()
+    await page.goBack()
+    await expect(view).toContainText('Chosen')
+    await expect(view.getByRole('button', { name: 'Continue with A' })).toHaveCount(0)
+  })
+
+  test('a running comparison reopens with separate stop controls and clears results on revocation', async ({ page }) => {
+    const { results, revoke } = await simulate(page)
+    Object.assign(results.candidates[0], { state: 'question', canChoose: false })
+    Object.assign(results.candidates[1], { state: 'running', canRetry: false, error: undefined })
+    await page.goto(`${comparisonUrl()}#/chats/parent`)
+    const view = page.getByRole('region', { name: 'Model comparison' })
+    await expect(view).toContainText('Needs an answer')
+    await view.getByRole('button', { name: 'Stop B', exact: true }).click()
+    await expect(view).toContainText('Stopped')
+    await expect(view.getByRole('button', { name: 'Stop A' })).toBeVisible()
+    await view.getByRole('button', { name: 'Stop both' }).click()
+    await expect(view).toContainText('Comparison stopped')
+    revoke()
+    await view.getByRole('button', { name: 'Refresh' }).click()
+    await expect(view.getByRole('alert')).toContainText('No access')
+    await expect(view.getByRole('region', { name: 'Candidate A' })).toHaveCount(0)
+  })
+})

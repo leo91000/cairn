@@ -96,6 +96,8 @@ export type AnalyticsEventName
     | 'artifact_opened'
     | 'artifact_visibility_changed'
     | 'model_picker_opened'
+    | 'model_comparison_started'
+    | 'model_comparison_chosen'
     | 'agent_created'
     | 'agent_updated'
     | 'agent_deleted'

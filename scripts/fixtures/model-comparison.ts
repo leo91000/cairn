@@ -1,0 +1,38 @@
+import { createApp, ref } from 'vue'
+import { createRouter, createWebHashHistory, RouterView } from 'vue-router'
+import { state } from '../../apps/web/src/api'
+import { phoneLayoutKey } from '../../apps/web/src/settings-paths'
+import Chats from '../../apps/web/src/views/Chats.vue'
+import { MAIN_AGENT_ID } from '../../packages/contracts/constants'
+import '@fontsource-variable/dm-sans'
+import '@fontsource-variable/manrope'
+import '../../apps/web/src/styles/index.css'
+
+state.authenticated = true
+state.agents.push({
+  id: MAIN_AGENT_ID,
+  name: 'Engineer',
+  provider: 'codex',
+  model: 'quick',
+  reasoning: '',
+  speed: '',
+  timeoutMinutes: 45,
+  access: {
+    delegation: true,
+    projects: null,
+    skills: null,
+    nodes: null,
+  },
+} as typeof state.agents[number])
+state.projects.push({ id: 'project', name: 'Archive', baseBranch: 'main' } as typeof state.projects[number])
+
+const router = createRouter({
+  history: createWebHashHistory(),
+  routes: [{ path: '/chats/:id?', component: Chats }],
+})
+const layout = matchMedia('(max-width: 640px)')
+const phone = ref(layout.matches)
+layout.addEventListener('change', () => {
+  phone.value = layout.matches
+})
+createApp(RouterView).provide(phoneLayoutKey, phone).use(router).mount('#app')
