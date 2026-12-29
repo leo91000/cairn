@@ -10,6 +10,7 @@ import {
 import {
   groupReviewFiles,
   reviewFileDetails,
+  reviewProjects,
   reviewSession,
   reviewTitles,
 } from '../src/code-review'
@@ -62,6 +63,12 @@ const draft = {
 } as const
 
 describe('conversation code review', () => {
+  it('distinguishes repositories with the same name and collapses their repeated turns', () => {
+    const second = { ...revision, projectId: 'services' }
+    expect([...reviewProjects([revision, second, revision]).values()]).toEqual(['Website · frontend', 'Website · services'])
+    expect([...reviewProjects([revision, revision]).values()]).toEqual(['Website'])
+  })
+
   afterEach(() => {
     vi.useRealTimers()
   })

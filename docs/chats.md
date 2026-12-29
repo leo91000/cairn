@@ -41,6 +41,8 @@ reset or index write is performed. Ignored untracked files and common private
 paths are excluded. Review text passes through the agent output redactor.
 Workload reports describe observed changes, including concurrent edits. They
 cannot prove who wrote a line. Exact unique renames are detected by content.
+Submodule updates show the superproject's recorded commit pointers.
+Changes inside nested checkouts are outside the comparison.
 Recognizable unchanged imports are excluded after a merge or rebase. Mixed
 edits and incomplete history carry warnings. Missing parents and remote refs
 leave their comparisons unavailable. Deepen the private clone in a subsequent

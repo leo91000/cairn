@@ -111,6 +111,20 @@ export function reviewFileDetails({
   return details.join(' · ')
 }
 
+export function reviewProjects(revisions: readonly Revision[]) {
+  const projects = new Map(revisions.map(item => [item.projectId, item.projectName]))
+  const counts = new Map<string, number>()
+  for (const name of projects.values())
+    counts.set(name, (counts.get(name) ?? 0) + 1)
+
+  for (const [id, name] of projects) {
+    if (counts.get(name)! > 1)
+      projects.set(id, `${name} · ${id.slice(0, 8)}`)
+  }
+
+  return projects
+}
+
 export function groupReviewFiles(files: ReviewFile[], filter: string) {
   const groups = new Map<string, ReviewFile[]>()
   const query = filter.trim().toLowerCase()

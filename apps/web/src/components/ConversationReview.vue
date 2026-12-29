@@ -19,6 +19,7 @@ import { api } from '../api'
 import {
   groupReviewFiles,
   reviewFileDetails,
+  reviewProjects,
   reviewSession,
   reviewTitles,
 } from '../code-review'
@@ -63,7 +64,7 @@ const {
 } = reviewSession((body, signal) => api(url, { method: 'POST', body: JSON.stringify(body), signal }))
 
 const selected = computed(() => review.value?.revision)
-const projects = computed(() => new Map(revisions.value.map(item => [item.projectId, item.projectName])))
+const projects = computed(() => reviewProjects(revisions.value))
 const comparisons = computed(() => revisions.value.filter(item => item.projectId === selected.value?.projectId))
 const latest = computed(() => comparisons.value.find(item => item.kind === selected.value?.kind))
 const titles = computed(() => reviewTitles(props.chat, props.timeline))

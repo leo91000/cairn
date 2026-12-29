@@ -107,6 +107,9 @@ def path_name(raw, warnings):
     return path
 
 
+GITLINK_WARNING = "Submodules show recorded Git pointers only. Nested checkouts are not inspected."
+
+
 def tree(commit, warnings):
     if not commit or not OID.fullmatch(commit):
         raise Unavailable
@@ -117,8 +120,10 @@ def tree(commit, warnings):
         header, raw = entry.split(b"\t", 1)
         mode, kind, oid = header.decode().split()
         path = path_name(raw, warnings)
-        if path and kind == "blob" and OID.fullmatch(oid):
+        if path and kind in ("blob", "commit") and OID.fullmatch(oid):
             result[path] = [mode, oid]
+            if mode == "160000":
+                warnings.add(GITLINK_WARNING)
         if len(result) > MAX_PATHS:
             raise Unavailable
     return result
@@ -226,6 +231,7 @@ def worktree(head, committed, warnings):
     filemode = git("config", "--type=bool", "--get", "core.filemode", status=(0, 1))
     trust_filemode = filemode.strip() != b"false"
     executable = set()
+    gitlinks = {}
     paths = set()
     ignored = set()
     indexed = {}
@@ -242,6 +248,10 @@ def worktree(head, committed, warnings):
         if path:
             if metadata:
                 mode, oid, stage = metadata.decode().split()
+                if mode == "160000":
+                    warnings.add(GITLINK_WARNING)
+                    if stage in ("0", "2") and OID.fullmatch(oid):
+                        gitlinks[path] = [mode, oid]
                 if not trust_filemode and mode == "100755" and stage in ("0", "2"):
                     executable.add(path)
                 if stage != "0":
@@ -265,6 +275,12 @@ def worktree(head, committed, warnings):
         if path not in paths:
             # A staged deletion may leave a private ignored replacement.
             dirty[path] = None
+            continue
+        # A gitlink belongs to the superproject's index. Its target object
+        # can live exclusively in a different repository.
+        if path in gitlinks:
+            if gitlinks[path] != committed.get(path):
+                dirty[path] = gitlinks[path]
             continue
         try:
             mode, data = read_file(path, remaining)
@@ -393,6 +409,8 @@ def blob_bytes(blob, contents):
     if not blob:
         return b""
     mode, oid = blob
+    if mode == "160000" and OID.fullmatch(oid):
+        return f"Subproject commit {oid}\n".encode()
     if mode not in ("100644", "100755") or not OID.fullmatch(oid):
         raise Unavailable
     if oid in contents:

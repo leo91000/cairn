@@ -73,6 +73,27 @@ class Capture(unittest.TestCase):
     def comparison(view, kind):
         return next(v for v in view["comparisons"] if v["kind"] == kind)
 
+    def test_gitlinks_compare_staged_and_committed_pointers_without_reading_nested_files(self):
+        old, new = "1" * 40, "2" * 40
+        self.git("update-index", "--add", "--cacheinfo", f"160000,{old},component")
+        self.git("commit", "-m", "Record submodule")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        self.write("component/inside.txt", "nested worktree")
+        self.before()
+        self.git("update-index", "--cacheinfo", f"160000,{new},component")
+        staged = self.after("progress")
+        self.git("commit", "-m", "Upgrade submodule")
+        committed = self.after()
+        for view in (staged, self.comparison(staged, "local"), committed,
+                     self.comparison(committed, "branch"), self.comparison(committed, "commit")):
+            self.assertEqual(["component"], [f["path"] for f in view["files"]])
+            change = view["files"][0]
+            self.assertEqual("160000", change["newMode"])
+            self.assertEqual([f"Subproject commit {old}", f"Subproject commit {new}"],
+                             [line["text"] for line in change["lines"]])
+            self.assertTrue(any("Submodules" in w for w in view["warnings"]))
+        self.assertEqual([], self.comparison(committed, "local")["files"])
+
     def test_net_from_dirty_start_survives_two_commits_and_interruption(self):
         self.git("update-ref", "refs/remotes/origin/main", self.root)
         self.write("a.txt", "a\ndirty before\nc\n")
