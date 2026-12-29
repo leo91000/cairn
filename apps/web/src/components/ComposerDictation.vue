@@ -372,7 +372,7 @@ function reset() {
     discard(current.value)
 }
 
-defineExpose({ open, active, reset })
+defineExpose({ open, active, reset, hasSessions: () => sessions.size > 0 })
 </script>
 
 <template>

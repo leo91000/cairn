@@ -1497,6 +1497,7 @@ const edgeSwipe = drawerSwipe((direction) => {
   && !openedSubagent.value && !document.querySelector('dialog:modal, :popover-open'))
 
 defineExpose({
+  hasDictations: () => !!dictation.value?.hasSessions(),
   newConversation,
   focusNewComposer,
   /** Who would receive words that start a new conversation from here. */

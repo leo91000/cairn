@@ -680,7 +680,9 @@ const filPage = computed(() => route.path === '/')
 // A window narrowed to a phone over home keeps its hidden composer, with its files and choices.
 const composerKept = ref(false)
 watch([filPage, phone], ([home, narrow], [previousHome, previousNarrow]) => {
-  composerKept.value = home && narrow && (composerKept.value || (previousHome && !previousNarrow))
+  // The phone Fil is also the route between two conversations. Leave any
+  // pending reviews mounted, hidden, and scoped to their original draft.
+  composerKept.value = home && narrow && (composerKept.value || (previousHome && !previousNarrow) || !!conversationView.value?.hasDictations?.())
 }, { flush: 'sync' })
 const filWorkspace = computed(() => filPage.value || route.path.startsWith('/chats'))
 watch(() => route.path, async () => {
