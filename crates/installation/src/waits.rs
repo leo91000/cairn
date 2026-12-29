@@ -771,6 +771,9 @@ pub async fn schedule(s: &Service, bearer: &str, raw: &Value) -> Result<Value> {
         .store
         .transaction(move |db| {
             let (run, owner) = registering(db, &token, &prepared)?;
+            if let Some(WaitCondition::Group { conditions, .. }) = &prepared.condition {
+                crate::chats::github::distinct_targets(db, &run, conditions)?;
+            }
             let revision = input_revision(db, &run, &owner.conversation)?;
             let existing = if same_request(owner.wakeup.as_ref(), &run, &prepared) {
                 let mut wakeup = owner.wakeup.unwrap();

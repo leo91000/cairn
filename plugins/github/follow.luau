@@ -350,6 +350,12 @@ local function observe(input: any, name: string, instance: string?, readChecks: 
     end
 
     if input.baseline then
+        -- These watermarks are derived exclusively from GitHub. Cairn can
+        -- advance a shared link independently of the caller's private cursor.
+        result.observedComments = comments(item.comments, nil)
+        if pull then
+            result.observedReviewComments = comments(item.reviews, nil)
+        end
         for _, event in EVENTS do
             if changes[event] and (not watch or table.find(input.events, event)) then
                 table.insert(result.triggered, event)

@@ -943,6 +943,13 @@ async fn an_initial_workspace_read_cannot_overwrite_a_newer_refresh() {
 async fn subscriptions_begin_at_each_persons_last_observed_event() {
     let f = Fixture::new().await;
     conflict(&f).await;
+    let mut input = json!({
+        "type":"github_follow","projectId":f.project,"kind":"pull","number":7
+    });
+    let snapshot = f.schedule(input.clone()).await;
+    input["baseline"] = snapshot["observation"]["pluginResult"]["baseline"].clone();
+    input["events"] = json!(["comments"]);
+    input["headSha"] = SHA.into();
     let mut remind = item(&f, "remind");
     remind["events"] = json!(["comments"]);
     change(&f, "alice", remind.clone()).await;
@@ -951,10 +958,11 @@ async fn subscriptions_begin_at_each_persons_last_observed_event() {
         "id":"a","createdAt":"2026-03-01T00:00:00Z","author":{"__typename":"User"},
     }]);
     f.github.state(&json!({"pr":node}));
-    f.schedule(json!({
-        "type":"github_follow","projectId":f.project,"kind":"pull","number":7
-    }))
-    .await;
+    let observed = f.schedule(input).await;
+    assert_eq!(
+        observed["observation"]["pluginResult"]["triggered"],
+        json!(["comments"])
+    );
     change(&f, "bob", remind).await;
     poll_once(&f.s).await.unwrap();
     assert_eq!(
@@ -1005,4 +1013,86 @@ async fn each_person_waits_for_confirmed_blockers_when_enabling_reminders() {
         list(&f.s, "alice", "alertsOnly=true").await["links"],
         json!([])
     );
+}
+
+#[tokio::test]
+async fn separate_observers_cannot_settle_one_group_on_contradictory_heads() {
+    let f = Fixture::new().await;
+    f.github.state(&json!({"pr":pr_checks::follow_pr()}));
+    let mut input = json!({
+        "type":"github_follow","projectId":f.project,"kind":"pull","number":7
+    });
+    let snapshot = f.schedule(input.clone()).await;
+    input["baseline"] = snapshot["observation"]["pluginResult"]["baseline"].clone();
+    input["events"] = json!(["comments"]);
+    input["headSha"] = SHA.into();
+    let mut reviews = input.clone();
+    reviews["events"] = json!(["reviews"]);
+    let calls = f.calls().len();
+    assert_eq!(f.group("all", vec![input, reviews]).await.unwrap_err(), 400);
+    assert_eq!(f.calls().len(), calls);
+}
+
+#[tokio::test]
+async fn both_management_tools_can_link_find_and_schedule_only_the_verified_head() {
+    for path in ["/mcp", "/mcp-installation"] {
+        let f = Fixture::new().await;
+        f.finish().await;
+        let public = common::relay_fixture::grant(&f.s, &["read", "run"]).await;
+        let token = if path == "/mcp" {
+            public
+        } else {
+            common::bearer_for_agent(&f.s, MAIN_AGENT_ID, "Manage linked items").await
+        };
+        let app = common::relay_fixture::router(f.s.clone()).await.unwrap();
+        let mut node = pr_checks::follow_pr();
+        node["mergeable"] = "CONFLICTING".into();
+        f.github.state(&json!({"pr":node}));
+        let linked =
+            common::mcp_tool(&app, path, &token, "update_github_links", item(&f, "link")).await;
+        assert_eq!(
+            linked["result"]["structuredContent"]["result"]["links"][0]["number"], 7,
+            "{path} {linked}"
+        );
+        poll_once(&f.s).await.unwrap();
+        let lookup = common::mcp_tool(
+            &app,
+            path,
+            &token,
+            "list_github_links",
+            json!({
+                "repository":"FIXTURE/repo","number":7
+            }),
+        )
+        .await;
+        let found = &lookup["result"]["structuredContent"]["result"]["links"][0];
+        assert_eq!(found["chatId"], f.chat);
+        assert_eq!(found["headSha"], SHA);
+        let mut request = wait(&f).await;
+        request["headSha"] = "b".repeat(40).into();
+        let denied = common::mcp_tool(&app, path, &token, "update_github_links", request).await;
+        assert_eq!(denied["result"]["isError"], true);
+        let result =
+            common::mcp_tool(&app, path, &token, "update_github_links", wait(&f).await).await;
+        assert_ne!(result["result"]["isError"], true, "{path} {result}");
+        conditions::poll_once(&f.s).await.unwrap();
+        let ready = f.s.chat_detail(&f.chat).await.unwrap();
+        assert_eq!(
+            ready["wakeup"]["observation"]["pluginResult"]["triggered"],
+            json!(["conflicts"])
+        );
+        let unlinked = common::mcp_tool(
+            &app,
+            path,
+            &token,
+            "update_github_links",
+            item(&f, "unlink"),
+        )
+        .await;
+        assert_eq!(
+            unlinked["result"]["structuredContent"]["result"]["links"],
+            json!([])
+        );
+        assert!(f.s.chat_detail(&f.chat).await.unwrap()["wakeup"].is_null());
+    }
 }

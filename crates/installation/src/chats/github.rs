@@ -530,6 +530,22 @@ fn followed(condition: &WaitCondition) -> bool {
         if plugin_id == "github" && condition_type == "github_follow")
 }
 
+/// A group observes each GitHub item once. Otherwise separate observations
+/// could settle different event selections against contradictory PR heads.
+pub(crate) fn distinct_targets(db: &Db<'_>, run: &Value, group: &[WaitCondition]) -> Result<()> {
+    let mut targets = BTreeSet::new();
+    for member in group.iter().filter(|member| followed(member)) {
+        let request = waits::condition_wire(member);
+        let name = repository(db, run, &request)?.to_ascii_lowercase();
+        if !targets.insert((name, request["number"].as_i64())) {
+            return Err(Error::bad(
+                "Use one github_follow condition per repository and number. Combine selected events in its events array.",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn cursor_key(wakeup: &str, condition: &WaitCondition) -> Result<String> {
     let digest = crate::auth::hex_digest(&serde_json::to_string(condition)?);
     Ok(format!("github-cursor:{wakeup}:{digest}"))
@@ -639,9 +655,7 @@ pub(crate) fn observe_wait(
             link.pending.remove("");
         }
         if caller_cursor {
-            // The plugin can preserve caller-supplied values across unknown
-            // readings. Update the display, then refresh with our own cursor.
-            snapshot.baseline = link.baseline.clone();
+            snapshot.reconcile_cursor(&link.baseline);
         }
         if watching && link.personal_baseline.is_none() {
             link.personal_baseline = Some(link.baseline.clone());
@@ -939,6 +953,59 @@ struct Snapshot {
     blocking: Vec<String>,
     baseline: Value,
     triggered: Vec<String>,
+    observed_comments: Option<Value>,
+    observed_review_comments: Option<Value>,
+}
+
+impl Snapshot {
+    /// A workspace baseline may contain arbitrary cursors. Use GitHub's raw
+    /// timestamps and retain only our own high water marks across deletions.
+    fn reconcile_cursor(&mut self, previous: &Value) {
+        for (field, current) in [
+            ("comments", self.observed_comments.take()),
+            ("reviewComments", self.observed_review_comments.take()),
+        ] {
+            let Some(mut current) = current else { continue };
+            let prior = &previous[field];
+            let before = text(prior, "at");
+            let after = text(&current, "at");
+            if before > after {
+                current = prior.clone();
+            } else if before == after
+                && let Some(ids) = current["ids"].as_array_mut()
+            {
+                for id in prior["ids"].as_array().into_iter().flatten() {
+                    if !ids.contains(id) {
+                        ids.push(id.clone());
+                    }
+                }
+            }
+            self.baseline[field] = current;
+        }
+        let same_head = self.head_sha.as_deref() == previous["headSha"].as_str();
+        let inherited = |field: &str| {
+            if same_head {
+                previous[field].clone()
+            } else {
+                Value::Null
+            }
+        };
+        if self.checks.as_deref() == Some("unknown") {
+            self.baseline["checks"] = inherited("checks");
+            self.baseline["failures"] = inherited("failures");
+        }
+        if self.mergeable.as_deref() == Some("unknown")
+            && !self.blocking.iter().any(|b| b == "behind")
+        {
+            self.baseline["mergeable"] = inherited("mergeable");
+        }
+        let fields = self
+            .baseline
+            .as_object_mut()
+            .expect("checked GitHub baseline");
+        fields.remove("startFailures");
+        fields.remove("startApproval");
+    }
 }
 
 fn blocker_ids(baseline: &Value, event: &str) -> BTreeSet<String> {

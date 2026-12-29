@@ -199,7 +199,9 @@ Issues support `comments`, `closed` and `reopened`. Pull requests support
 the observation windows and checks. To use `wait_for` directly, first send
 `{"type":"github_follow","projectId":"22222222-2222-4222-8222-222222222222","kind":"pull","number":7}`
 as the condition. Copy the returned `pluginResult.baseline` and `headSha`
-into the condition and add the selected `events` for the next call.
+into the condition and add the selected `events` for the next call. Within
+a group, combine events for the same repository and number in one
+`github_follow` condition so a single read determines the current head.
 
 The integration makes read-only GitHub requests. It never posts a comment,
 opens a PR or merges. After any uncertain external write, reconcile against
