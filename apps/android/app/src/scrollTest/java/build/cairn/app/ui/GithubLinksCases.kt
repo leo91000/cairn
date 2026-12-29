@@ -23,6 +23,7 @@ abstract class GithubLinksCases {
 
     private val chatId = "2a8c541e-da31-5626-abc9-62a7fb054a7b"
     private val projectId = "ee01d0bc-fec6-443a-b926-9574e3f78e62"
+    private val secondProjectId = "fd4e0f9f-325a-4f2c-9d98-64e79f9d3182"
     private val chat =
         Chat(
             id = chatId,
@@ -37,7 +38,9 @@ abstract class GithubLinksCases {
         server: MockWebServer,
         initial: Boolean = true,
         unavailable: Boolean = false,
+        sameOrigin: Boolean = false,
     ): CairnApi {
+        val otherRepository = if (sameOrigin) "org/one" else "org/two"
         val linked = AtomicBoolean(initial)
         val alerted = AtomicBoolean(initial)
         val reminder = AtomicBoolean(false)
@@ -64,7 +67,7 @@ abstract class GithubLinksCases {
                     val pull =
                         """{"chatId":"$chatId","projectId":"$projectId","repository":"org/one","number":42,"kind":"pull","status":"open","observedAt":$at,"unavailable":$unavailable,"headSha":"$head","mergeable":"conflicting","review":"changes_requested","checks":"failure","blocking":["Tests"],"events":$events,"alerts":$alerts}"""
                     val issue =
-                        """{"chatId":"$chatId","projectId":"fd4e0f9f-325a-4f2c-9d98-64e79f9d3182","repository":"org/two","number":42,"kind":"issue","status":"closed","observedAt":12345,"unavailable":false,"blocking":[],"events":[],"alerts":[]}"""
+                        """{"chatId":"$chatId","projectId":"$secondProjectId","repository":"$otherRepository","number":42,"kind":"issue","status":"closed","observedAt":12345,"unavailable":false,"blocking":[],"events":[],"alerts":[]}"""
                     val url = request.requestUrl!!
                     val links =
                         when {
@@ -76,7 +79,7 @@ abstract class GithubLinksCases {
                         }
                     return MockResponse()
                         .setBody(
-                            """{"links":[$links],"projects":[{"projectId":"$projectId","repository":"org/one"},{"projectId":"fd4e0f9f-325a-4f2c-9d98-64e79f9d3182","repository":"org/two"}]}"""
+                            """{"links":[$links],"projects":[{"projectId":"$projectId","repository":"org/one"},{"projectId":"$secondProjectId","repository":"$otherRepository"}]}"""
                         )
                 }
             }
@@ -147,6 +150,26 @@ abstract class GithubLinksCases {
             assertEquals(JsonPrimitive(sha), writes[2]["headSha"])
             assertEquals(JsonPrimitive(3600), writes[2]["timeoutSeconds"])
             assertEquals(writes[1]["events"], writes[2]["events"])
+        }
+    }
+
+    @Test
+    fun twoProjectsSharingOneRepositoryKeepSeparateLinkIdentities() {
+        MockWebServer().use { server ->
+            val api = fixture(server, sameOrigin = true)
+            compose.setContent {
+                CairnTheme { ConversationGithubLinks(api, chat, true) {} }
+            }
+            waitFor("Lier")
+            compose.onNodeWithTag("github-number").performTextInput("42")
+            compose.onNodeWithText("Lier").assertIsNotEnabled()
+            click("org/one · ee01d0bc")
+            waitFor("org/one · fd4e0f9f")
+            compose.onNodeWithText("org/one · fd4e0f9f").performClick()
+            compose.onNodeWithTag("github-number").performTextInput("42")
+            click("Lier")
+            compose.waitUntil(10000) { requests.any { it.method == "POST" } }
+            assertEquals(JsonPrimitive(secondProjectId), posts().single()["projectId"])
         }
     }
 

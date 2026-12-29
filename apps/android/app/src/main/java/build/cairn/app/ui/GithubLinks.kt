@@ -326,6 +326,12 @@ internal fun ConversationGithubLinks(
                 HorizontalDivider()
                 val refreshing = link.key() in list.refreshing
                 ItemSummary(link, refreshing)
+                if (data.projects.shareOrigin(link.repository)) {
+                    Text(
+                        "Projet · ${link.projectId.take(8)}",
+                        style = MaterialTheme.typography.labelMedium,
+                    )
+                }
                 val active = !list.busy && !refreshing
                 val current = editor?.takeIf { it.item == link.key() }
                 var removing by remember { mutableStateOf(false) }
@@ -403,28 +409,35 @@ internal fun ConversationGithubLinks(
     }
 }
 
+private fun List<GithubProject>.shareOrigin(repository: String) =
+    count { it.repository.equals(repository, ignoreCase = true) } > 1
+
 @Composable
 private fun AddGithubLink(projects: List<GithubProject>, chat: Chat, list: GithubList) {
     var projectId by remember { mutableStateOf(chat.projectId) }
     val project = projects.find { it.projectId == projectId } ?: projects.first()
+    fun label(value: GithubProject) =
+        if (projects.shareOrigin(value.repository))
+            "${value.repository} · ${value.projectId.take(8)}"
+        else value.repository
     var menu by remember { mutableStateOf(false) }
     var kind by remember { mutableStateOf("pull") }
     var number by remember(project.projectId, kind) { mutableStateOf("") }
     val id = number.toIntOrNull()?.takeIf { it > 0 }
     val duplicate =
         list.data?.links.orEmpty().any {
-            it.repository.equals(project.repository, ignoreCase = true) && it.number == id
+            it.projectId == project.projectId && it.number == id
         }
     val scope = rememberCoroutineScope()
     Box {
         OutlinedButton(onClick = { menu = true }, enabled = !list.busy) {
-            Text(project.repository, Modifier.weight(1f, fill = false))
+            Text(label(project), Modifier.weight(1f, fill = false))
             Icon(CairnIcons.Down, "Choisir un dépôt")
         }
         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
             projects.forEach {
                 DropdownMenuItem(
-                    text = { Text(it.repository) },
+                    text = { Text(label(it)) },
                     onClick = {
                         projectId = it.projectId
                         menu = false
