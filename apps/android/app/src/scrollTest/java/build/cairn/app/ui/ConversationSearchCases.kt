@@ -288,7 +288,7 @@ abstract class ConversationSearchCases {
         }
 
     @Test
-    fun savingAGroupLocksTheEditorAndAFailureKeepsTheDraftForRetry() = journey {
+    open fun savingAGroupLocksTheEditorAndAFailureKeepsTheDraftForRetry() = journey {
         compose.onNodeWithText("Mes groupes").performScrollTo().performClick()
         waitFor(hasText("Renommer"))
         compose.onNodeWithText("Renommer").performScrollTo().performClick()
