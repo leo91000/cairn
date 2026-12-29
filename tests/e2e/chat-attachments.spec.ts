@@ -379,4 +379,12 @@ test('pasted secrets are replaced before the first draft write and need explicit
   await queue.click()
   await expect.poll(() => workspace.service.store.chatMessages(chat.id)).toHaveLength(1)
   expect((await workspace.api(`/api/chats/${chat.id}`)).messages[0].text).toBe(redacted)
+
+  await expect(composer).toHaveValue('')
+  await composer.fill('password="" then follow-up')
+  await composer.evaluate((field: HTMLTextAreaElement) => field.setSelectionRange(10, 10))
+  expect(await paste(fixture)).toBe(true)
+  expect(await paste(fixture)).toBe(true)
+  await expect(composer).toHaveValue(/^⟦hidden \d+⟧⟦hidden \d+⟧ then follow-up$/)
+  await expect(page.locator('html')).not.toHaveAttribute('data-unsafe-draft', 'true')
 })

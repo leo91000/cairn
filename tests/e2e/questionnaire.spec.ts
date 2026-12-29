@@ -533,6 +533,13 @@ test('recognized secrets stay out of ordinary answer drafts and submissions', as
     clipboardData.setData('text/plain', text)
     field.dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true }))
   }, text)
+  await answer.fill('password="" then follow-up')
+  await answer.evaluate((field: HTMLTextAreaElement) => field.setSelectionRange(10, 10))
+  await paste('sk-proj-0123456789abcdefghij')
+  await paste('sk-proj-0123456789abcdefghij')
+  await expect(answer).toHaveValue('⟦hidden⟧⟦hidden⟧ then follow-up')
+
+  await answer.fill('before ⟦hidden⟧ after')
   await paste('sk-proj-0123456789abcdefghij')
   await expect(answer).toHaveValue('before ⟦hidden⟧ after⟦hidden⟧')
   await answer.press('End')

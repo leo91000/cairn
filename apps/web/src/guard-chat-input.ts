@@ -8,25 +8,26 @@ export function guardChatInput(event: Event) {
   if (!(field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement))
     return
   const pasting = event.type === 'paste'
+  const caret = { offset: field.selectionStart ?? field.value.length }
   if (pasting) {
     const text = (event as ClipboardEvent).clipboardData?.getData('text/plain')
     if (!text || field.disabled || field.readOnly)
       return
     const before = field.value.slice(0, field.selectionStart!)
     const after = field.value.slice(field.selectionEnd!)
-    const next = redactPaste(before, text, after)
+    caret.offset = before.length + text.length
+    const next = redactPaste(before, text, after, undefined, false, caret)
     if (next === before + text + after)
       return
     event.preventDefault()
     field.value = next
-    const caret = next.endsWith(after) ? next.length - after.length : next.length
-    field.setSelectionRange(caret, caret)
   }
 
-  const safe = redactSecrets(field.value)
+  const safe = redactSecrets(field.value, undefined, caret)
   if (!pasting && safe === field.value)
     return
   field.value = safe
+  field.setSelectionRange(caret.offset, caret.offset)
   if (pasting)
     field.dispatchEvent(new Event('input', { bubbles: true }))
   notify('Possible secret removed. Never send passwords in chat. Ask the agent to request a private 1Password fill.')

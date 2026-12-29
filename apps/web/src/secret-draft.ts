@@ -1,3 +1,4 @@
+import type { Caret } from './sensitive-text'
 import { computed, ref } from 'vue'
 import { hiddenMarkers as markers, redactPaste, redactSecrets } from './sensitive-text'
 
@@ -30,7 +31,7 @@ export function secretDraft(detected: (count: number) => void) {
     return marker
   }
 
-  function edit(text: string, inserted?: Map<string, string>) {
+  function edit(text: string, inserted?: Map<string, string>, caret?: Caret) {
     const reserved = new Set(text.match(markers))
     let count = 0
     const next = redactSecrets(text, (value) => {
@@ -39,7 +40,7 @@ export function secretDraft(detected: (count: number) => void) {
       // Keep that paste in the single outer detection, never resolve old markers.
       const original = inserted ? value.replace(markers, marker => inserted.get(marker) ?? marker) : value
       return capture(original, reserved)
-    })
+    }, caret)
     // An edited or duplicated marker can no longer identify one place to send.
     const unique = new Set<string>()
     for (const marker of next.match(markers) ?? []) {
@@ -78,7 +79,7 @@ export function secretDraft(detected: (count: number) => void) {
       edit(safe.value.replaceAll(marker, ''))
   }
 
-  function insert(before: string, text: string, after: string) {
+  function insert(before: string, text: string, after: string, caret?: Caret) {
     const reserved = new Set((before + text + after).match(markers))
     const inserted = new Map<string, string>()
 
@@ -88,11 +89,11 @@ export function secretDraft(detected: (count: number) => void) {
       return marker
     }
 
-    const next = redactPaste(before, text, after, replace, hideNext.value)
+    const next = redactPaste(before, text, after, replace, hideNext.value, caret)
     if (!inserted.size)
       return false
     hideNext.value = false
-    edit(next, inserted)
+    edit(next, inserted, caret)
     return true
   }
 
@@ -111,14 +112,14 @@ export function secretDraft(detected: (count: number) => void) {
 
     const before = field.value.slice(0, field.selectionStart)
     const after = field.value.slice(field.selectionEnd)
-    if (!insert(before, text, after))
+    const caret = { offset: before.length + text.length }
+    if (!insert(before, text, after, caret))
       return
 
     // Intercept the whole paste before native maxlength truncation or undo history.
     event.preventDefault()
     field.value = safe.value
-    const caret = safe.value.endsWith(after) ? safe.value.length - after.length : safe.value.length
-    field.setSelectionRange(caret, caret)
+    field.setSelectionRange(caret.offset, caret.offset)
   }
 
   function prepare(text: string, confirm: (count: number) => boolean) {

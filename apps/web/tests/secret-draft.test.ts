@@ -239,3 +239,16 @@ for (const manual of [false, true]) {
     expect(privacy.prepare(privacy.draft.value, () => true)?.text).toBe(`${before}${text}${after} next`)
   })
 }
+
+it.each([false, true])('keeps the caret before the rest of the draft across both masking passes, manual = %s', (manual) => {
+  const privacy = secretDraft(vi.fn())
+  privacy.hideNext.value = manual
+  const text = manual ? 'small' : token
+  const before = 'password="'
+  const caret = { offset: before.length + text.length }
+  privacy.insert(before, text, '" then follow-up', caret)
+  expect(privacy.draft.value.slice(caret.offset)).toBe(' then follow-up')
+  const first = privacy.draft.value.slice(0, caret.offset)
+  privacy.insert(first, key, privacy.draft.value.slice(caret.offset))
+  expect(privacy.draft.value).toMatch(/^⟦hidden \d+⟧⟦hidden \d+⟧ then follow-up$/)
+})

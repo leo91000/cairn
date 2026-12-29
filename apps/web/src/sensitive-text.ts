@@ -29,22 +29,31 @@ function ranges(text: string, offset = 0): Range[] {
   return result
 }
 
-function redactRanges(text: string, matches: Range[], replace: (value: string) => string) {
+export interface Caret {
+  offset: number
+}
+
+function redactRanges(text: string, matches: Range[], replace: (value: string) => string, caret?: Caret) {
+  const offset = caret?.offset
   let result = ''
   let cursor = 0
   for (const { start, end } of matches) {
     result += text.slice(cursor, start) + replace(text.slice(start, end))
+    // A replacement spanning the caret leaves it just after the marker.
+    // Later ranges still use offsets in the original text.
+    if (caret && offset !== undefined && start < offset)
+      caret.offset = result.length + Math.max(0, offset - end)
     cursor = end
   }
 
   return result + text.slice(cursor)
 }
 
-export function redactSecrets(text: string, replace: (value: string) => string = () => '⟦hidden⟧') {
-  if (!text.includes('⟦hidden '))
+export function redactSecrets(text: string, replace: (value: string) => string = () => '⟦hidden⟧', caret?: Caret) {
+  if (!caret && !text.includes('⟦hidden '))
     return text.replace(detector, replace)
 
-  return redactRanges(text, ranges(text), replace)
+  return redactRanges(text, ranges(text), replace, caret)
 }
 
 export function redactPaste(
@@ -53,6 +62,7 @@ export function redactPaste(
   after: string,
   replace: (value: string) => string = () => '⟦hidden⟧',
   manual = false,
+  caret?: Caret,
 ) {
   const text = before + insertion + after
   const end = before.length + insertion.length
@@ -85,5 +95,5 @@ export function redactPaste(
       merged.push(range)
   }
 
-  return redactRanges(text, merged, replace)
+  return redactRanges(text, merged, replace, caret)
 }
