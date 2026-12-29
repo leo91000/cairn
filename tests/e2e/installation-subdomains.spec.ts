@@ -77,8 +77,12 @@ function simulateFullSessionStorage(options: {
   }
 }
 
+// Profile renders while sign-in methods still disable navigation. Keyboard input does not wait for enablement.
+async function expectAccountShortcutsReady(page: Page) {
+  await expect(page.getByRole('button', { name: 'Search workspace', exact: true })).toBeEnabled()
+}
+
 async function returnFromAccountWithKeyboard(back: Locator) {
-  // Profile renders while sign-in methods still disable navigation. press() does not wait for enablement.
   await expect(back).toBeEnabled()
   await back.press('Enter')
 }
@@ -446,6 +450,7 @@ async function runInstallationSubdomainJourney(
       for (const text of ['', phrase]) {
         await page.goto(accountUrl)
         await expect(page.getByRole('region', { name: 'Profile', exact: true })).toBeVisible()
+        await expectAccountShortcutsReady(page)
         await page.keyboard.press('Control+k')
         await expect(search).toBeFocused()
         if (text)
@@ -579,6 +584,7 @@ async function runInstallationSubdomainJourney(
       ] as const
       for (const [key, path, focus] of destinations) {
         const draftId = await openAccountWithDraft(text, workspace)
+        await expectAccountShortcutsReady(page)
         const arrival = page.waitForRequest(request => request.isNavigationRequest() && request.url().startsWith(`${hostedOrigin}${path}?`))
         await page.keyboard.press('g')
         await page.keyboard.press(key)
@@ -598,6 +604,7 @@ async function runInstallationSubdomainJourney(
       ] as const
       for (const [link, path, focus] of settingsDestinations) {
         const draftId = await openAccountWithDraft(text, workspace)
+        await expect(link).toBeEnabled()
         await link.focus()
         const arrival = page.waitForRequest(request => request.isNavigationRequest() && request.url().startsWith(`${hostedOrigin}${path}?`))
         await page.keyboard.press('Enter')
@@ -1022,6 +1029,7 @@ async function runInstallationSubdomainJourney(
     const accountUrl = `${origin}/installations/${installation.slug}/settings/account`
     await page.goto(accountUrl)
     await expect(page.getByRole('region', { name: 'Profile', exact: true })).toBeVisible()
+    await expectAccountShortcutsReady(page)
     await page.keyboard.press('Control+k')
     await expect(page.getByRole('combobox', { name: 'Search', exact: true })).toBeFocused()
     await page.keyboard.press('Enter')
