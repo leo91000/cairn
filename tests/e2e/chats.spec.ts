@@ -1,4 +1,5 @@
 import type { Page } from '@playwright/test'
+import type { ChatDetail } from '../../packages/contracts/chats'
 import type { Workspace } from './fixtures'
 import type { ResumeDiagnosticRecord } from './resume-diagnostic'
 import { Buffer } from 'node:buffer'
@@ -1156,6 +1157,10 @@ test('starts project chats, steers, edits the queue and preserves a compact mobi
   await page.getByRole('textbox', { name: 'Message', exact: true }).fill('Review our component architecture. fixture:chat-hang')
   await page.getByRole('button', { name: 'Send', exact: true }).click()
   await expect(page).toHaveURL(/\/chats\/[a-z]+-[a-z]+-[a-f0-9]{8}$/)
+  // Observe this conversation through the running manager while the worker
+  // writes the queue. Opening a second Store here races those writes.
+  const slug = new URL(page.url()).pathname.split('/').at(-1)!
+  const detail = (): Promise<ChatDetail> => workspace.api(`/api/chats/${slug}`)
   // The header stays quiet while the agent works: the avatar's ring says it.
   await page.getByRole('button', { name: 'Conversation panel', exact: true }).click()
   await expect(page.getByTestId('conversation-panel').locator('.avatar-orbit')).toHaveCount(1)
@@ -1171,7 +1176,7 @@ test('starts project chats, steers, edits the queue and preserves a compact mobi
   await page.getByRole('button', { name: 'Save', exact: true }).click()
   // Saving an edit while the agent works keeps the message queued for the next turn.
   await expect(page.getByTestId('queued-message')).toContainText('Add a regression test for keyboard navigation')
-  await expect.poll(() => workspace.service.chats.detail(workspace.service.store.list('chats')[0].id).messages.find(message => message.text === 'Add a regression test for keyboard navigation')?.mode).toBe('queue')
+  await expect.poll(async () => (await detail()).messages.find(message => message.text === 'Add a regression test for keyboard navigation')?.mode).toBe('queue')
   await page.getByRole('textbox', { name: 'Message', exact: true }).fill('Focus on accessibility first.')
   await page.getByRole('button', { name: 'Send now' }).click()
   await expect(page.locator('.activity-message').filter({ hasText: 'Focus on accessibility first.' }).first()).toBeVisible()
@@ -1201,7 +1206,7 @@ test('starts project chats, steers, edits the queue and preserves a compact mobi
   await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toHaveValue('Consider the mobile experience too')
   await page.getByRole('textbox', { name: 'Message', exact: true }).fill('finish now')
   await page.getByRole('button', { name: 'Send now' }).click()
-  await expect.poll(() => workspace.service.chats.detail(workspace.service.store.list('chats')[0].id).messages.filter(message => message.status !== 'delivered').length).toBe(0)
+  await expect.poll(async () => (await detail()).messages.filter(message => message.status !== 'delivered').length).toBe(0)
   await expectChatReady(page)
   await expect(page.locator('.activity-message').filter({ hasText: 'Add a regression test for keyboard navigation' }).last()).toBeVisible()
   await page.goto(workspacePath('/agents'))

@@ -1273,7 +1273,7 @@ async fn preferred_steering_requires_an_open_provider_for_the_current_attempt() 
                 progress.observe(&json!({ "type": "turn.started" }), now());
                 progress.store_in(db, id)?;
             }
-            assert!(ready()?, "{provider:?}");
+            assert_eq!(ready()?, provider != Provider::Acp, "{provider:?}");
             saved.runner_id = Some(Some("replacement".into()));
             saved.store_in(db, id)?;
             assert!(!ready()?);
