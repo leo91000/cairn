@@ -12,6 +12,8 @@ conversation closes. The original, editable suggestion and insertion point
 stay with its draft. Vocabulary is local to the account, installation and
 project. Android seals it with a device key. The lexicon is optional, with
 up to 64 distinct literal aliases. Queued message edits do not offer dictation.
+Both clients protect transcript and image comment pastes and check for secrets
+before and after vocabulary corrections.
 
 Detected credentials cannot be saved as vocabulary, whether in an alias, its
 replacement or the complete entry. Android removes likely secrets from the

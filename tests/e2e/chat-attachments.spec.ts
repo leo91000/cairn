@@ -1,4 +1,4 @@
-import type { Page } from '@playwright/test'
+import type { Locator, Page } from '@playwright/test'
 import { Buffer } from 'node:buffer'
 import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
@@ -381,10 +381,26 @@ test('project vocabulary can be saved and cleared without any recognizer or micr
   expect(actions).toEqual(['status', 'status', 'status'])
 })
 
-test('voice and image comments share secret review and the lexicon refuses secrets', async ({ page, workspace }) => {
+test('voice and image comments protect pasted fragments and the lexicon refuses secrets', async ({ page, workspace }) => {
   const chat = await workspace.api('/api/chats', 'POST', {})
   await workspace.api(`/api/chats/${chat.id}/pause`, 'POST', { paused: true })
-  const fixture = 'sk-proj-0123456789abcdefghij'
+  const fixture = 'sk-0123456789abcdefghij'
+
+  async function pasteDetected(field: Locator, prefix: string) {
+    // The token is detectable on the clipboard, but loses its word boundary after X.
+    await field.fill(prefix)
+    const prevented = await field.evaluate((input: HTMLTextAreaElement, value) => {
+      input.setSelectionRange(input.value.length, input.value.length)
+      const clipboardData = new DataTransfer()
+      clipboardData.setData('text/plain', value)
+      const event = new Event('paste', { bubbles: true, cancelable: true })
+      Object.defineProperty(event, 'clipboardData', { value: clipboardData })
+      return !input.dispatchEvent(event)
+    }, fixture)
+    expect(prevented).toBe(true)
+    await expect(field).toHaveValue(`${prefix}⟦hidden⟧`)
+  }
+
   await page.addInitScript((fixture) => {
     const save = Storage.prototype.setItem
     Storage.prototype.setItem = function (key, value) {
@@ -400,7 +416,7 @@ test('voice and image comments share secret review and the lexicon refuses secre
   const dialog = await openDictation(page)
   await dialog.getByText(/Vocabulary ·/).click()
   const vocabulary = dialog.getByLabel('Project vocabulary')
-  await vocabulary.fill(`carne=${fixture}`)
+  await pasteDetected(vocabulary, 'carne=X')
   await dialog.getByRole('button', { name: 'Save vocabulary' }).click()
   await expect(dialog.getByRole('alert')).toContainText('Remove possible secrets')
   await vocabulary.fill('')
@@ -408,10 +424,10 @@ test('voice and image comments share secret review and the lexicon refuses secre
   await page.getByRole('button', { name: 'Stop dictation' }).click()
   await page.evaluate(() => window.dispatchEvent(new Event('deliver-transcript')))
   await page.getByRole('button', { name: 'Review', exact: true }).click()
-  await dialog.getByLabel('Reviewed transcript').fill(`Check ${fixture}`)
+  await pasteDetected(dialog.getByLabel('Reviewed transcript'), 'Check X')
   await dialog.getByRole('button', { name: 'Insert into draft' }).click()
   const composer = page.getByRole('textbox', { name: 'Message', exact: true })
-  await expect(composer).toHaveValue('Check ⟦hidden 1⟧')
+  await expect(composer).toHaveValue('Check X⟦hidden⟧')
 
   await page.getByLabel('Attach files', { exact: true }).setInputFiles({
     name: 'draft.png',
@@ -420,11 +436,20 @@ test('voice and image comments share secret review and the lexicon refuses secre
   })
   await page.getByRole('button', { name: 'Annotate draft.png' }).click()
   const editor = page.getByRole('dialog', { name: 'Annotate image' })
-  await editor.getByLabel('Draft comment').fill(`Compare ${fixture}`)
+  await pasteDetected(editor.getByLabel('Draft comment'), 'Compare X')
   await editor.getByRole('button', { name: 'Replace in draft' }).click()
-  const safe = 'Check ⟦hidden 1⟧\n\nannotated-1.png — Compare ⟦hidden 2⟧'
+  await page.getByLabel('Attach files', { exact: true }).setInputFiles({
+    name: 'other.png',
+    mimeType: 'image/png',
+    buffer: Buffer.from(await syntheticImage(page, 'image/png'), 'base64'),
+  })
+  await page.getByRole('button', { name: 'Compare images' }).click()
+  const modal = page.getByRole('dialog', { name: 'Compare draft images' })
+  await pasteDetected(modal.getByLabel('Before comment'), 'Before X')
+  await modal.getByRole('button', { name: 'Close dialog' }).click()
+  const safe = 'Check X⟦hidden⟧\n\nannotated-1.png — Compare X⟦hidden⟧'
   await expect(composer).toHaveValue(safe)
-  await expect(page.getByRole('checkbox', { name: /Not a secret/ })).toHaveCount(2)
+  await expect(page.getByRole('checkbox', { name: /Not a secret/ })).toHaveCount(0)
   await queue.click()
   await expect.poll(() => workspace.service.store.chatMessages(chat.id).map(message => message.text)).toEqual([safe])
   await expect(page.locator('html')).not.toHaveAttribute('data-unsafe-draft', 'true')

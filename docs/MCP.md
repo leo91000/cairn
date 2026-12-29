@@ -815,7 +815,9 @@ person's consent for this audio and node, call with `action: "transcribe"`,
 16 kHz (30 seconds maximum, subject to client limits). Optional `vocabulary`
 maps up to 64 literal aliases to replacements. The installation checks aliases,
 replacements and assignments for recognized secrets before decoding the clip.
-The response includes original
+If the original transcript or the suggested correction triggers the secret
+detector, the installation declines the request without returning either text.
+A successful response includes original
 `text` and, with vocabulary, a separate `suggestion`. Review edits before using
 normal messaging tools. For cancellation use `{chatId, action: "cancel", requestId}`
 with the same authority. Reuse of that request ID is refused for a minute.

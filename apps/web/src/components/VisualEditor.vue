@@ -7,6 +7,7 @@ import {
   ref,
 } from 'vue'
 import { analytics } from '../analytics'
+import { guardChatInput } from '../guard-chat-input'
 import {
   dragArea,
   flatten,
@@ -203,6 +204,8 @@ async function apply() {
           maxlength="2000"
           class="w-full rounded-xl border border-line p-2"
           :disabled="busy"
+          @paste.capture="guardChatInput"
+          @input.capture="guardChatInput"
         />
       </label>
       <p class="text-xs text-muted">

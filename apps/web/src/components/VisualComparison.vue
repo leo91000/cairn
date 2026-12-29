@@ -9,6 +9,7 @@ import {
   watch,
 } from 'vue'
 import { analytics } from '../analytics'
+import { guardChatInput } from '../guard-chat-input'
 import { imageOrdinal } from '../visual-context'
 import Modal from './Modal.vue'
 import UiButton from './UiButton.vue'
@@ -140,6 +141,8 @@ onMounted(() => analytics.track('visual_comparison_opened'))
             maxlength="2000"
             placeholder="Comment"
             class="w-full rounded-xl border border-line p-2"
+            @paste.capture="guardChatInput"
+            @input.capture="guardChatInput"
           />
         </section>
       </div>

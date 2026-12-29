@@ -44,7 +44,7 @@ export function correctFrench(original: string, vocabulary: string) {
     if (!line.trim())
       continue
     const [alias, term, ...extra] = line.split('=').map(part => part.trim())
-    if ([line, alias, term].some(value => value && redactSecrets(value) !== value))
+    if (line.includes('⟦hidden') || [line, alias, term].some(value => value && redactSecrets(value) !== value))
       throw new Error('Remove possible secrets before saving the vocabulary.')
     const key = folded(alias)
     if (!key || !term || extra.length || entries.has(key) || key.length > 80 || term.length > 80 || entries.size >= 64)
@@ -52,12 +52,13 @@ export function correctFrench(original: string, vocabulary: string) {
     entries.set(key, term)
   }
 
-  if (!entries.size)
-    return original
+  const safe = redactSecrets(original)
+  if (!entries.size || safe.includes('⟦hidden'))
+    return safe
   const aliases = [...entries.keys()].sort((a, b) => b.length - a.length).map(alias => alias.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replaceAll('\'', '[\'’]'))
   const boundary = '[\\p{L}\\p{M}\\p{N}_]'
   const pattern = new RegExp(`(?<!${boundary})(?:${aliases.join('|')})(?!${boundary})`, 'giu')
-  return original.normalize().replace(pattern, match => entries.get(folded(match)) ?? match)
+  return redactSecrets(safe.normalize().replace(pattern, match => entries.get(folded(match)) ?? match))
 }
 
 interface Recognizer {

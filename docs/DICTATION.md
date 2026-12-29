@@ -78,9 +78,10 @@ edits. To remove the vocabulary, clear the field and save. Use only public terms
 never credentials. Both apps refuse to save a vocabulary containing a recognized
 secret. They check each full line and each side of the assignment. A vocabulary
 does not become a recognition prompt. The apps suggest whole-word
-corrections after recognition and preserve the original. The node receives no
-vocabulary. Dictated text and image comments go through the composer's secret checks before
-they enter a saved draft. These checks do not scan pixels. Cover sensitive areas
+corrections after recognition. Local review removes recognized secrets from
+the original and the suggestion. The installation refuses a node transcript
+containing a detected secret. The node receives no vocabulary. Transcript edits
+and image comments are checked on paste and before entering a saved draft. These checks do not scan pixels. Cover sensitive areas
 yourself before attaching an image.
 For the programmatic workflow see [MCP](MCP.md#french-dictation).
 

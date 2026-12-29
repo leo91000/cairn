@@ -18,9 +18,15 @@ afterEach(() => vi.unstubAllGlobals())
 
 it('refuses recognized secrets anywhere in a vocabulary entry', () => {
   const token = 'sk-proj-0123456789abcdefghij'
-  for (const entry of [`test=${token}`, `${token}=test`, 'password=synthetic-fixture']) {
+  for (const entry of [`test=${token}`, `${token}=test`, 'password=synthetic-fixture', 'carne=X⟦hidden⟧']) {
     expect(() => correctFrench('', entry)).toThrow('Remove possible secrets')
   }
+})
+
+it('protects the raw transcript and any new detection created by the vocabulary', () => {
+  expect(correctFrench('Bearer FictitiousValue123==', 'bearer=porteur')).toBe('⟦hidden⟧')
+  expect(correctFrench('porteur FictitiousValue123==', 'porteur=Bearer')).toBe('⟦hidden⟧')
+  expect(correctFrench('⟦hidden⟧', 'hidden=visible')).toBe('⟦hidden⟧')
 })
 
 it('corrects names and French apostrophes in one literal pass, without changing unrelated words', () => {

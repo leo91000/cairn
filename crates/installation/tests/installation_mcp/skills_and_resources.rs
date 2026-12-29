@@ -2412,6 +2412,50 @@ async fn dictation_requires_a_destination_and_separate_consent_across_transports
     let (internal, ()) = tokio::join!(client.call(name, input.clone()), recognize());
     assert_eq!(result(&internal), &expected);
 
+    for (raw, terms) in [
+        (
+            "Bearer FictitiousValue123==",
+            json!({ "bearer": "porteur" }),
+        ),
+        (
+            "porteur FictitiousValue123==",
+            json!({ "porteur": "Bearer" }),
+        ),
+    ] {
+        let risky = || {
+            let mut request = input.clone();
+            request["requestId"] = json!(cairn_installation::config::id());
+            request["vocabulary"] = terms.clone();
+            request
+        };
+        let recognize_secret = || async {
+            let mut reply = answer(decode().await);
+            reply["data"] = json!(STANDARD.encode(raw));
+            s.node_transport.reply(&id, reply).await.unwrap();
+        };
+        let (http, ()) = tokio::join!(
+            common::send(&app, request(&owner, &risky())),
+            recognize_secret()
+        );
+        assert_eq!(http.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            !common::read_json(http)
+                .await
+                .to_string()
+                .contains("FictitiousValue123")
+        );
+
+        let (public, ()) = tokio::join!(
+            public_call(&s, &["manage"], name, risky()),
+            recognize_secret()
+        );
+        let (internal, ()) = tokio::join!(client.call(name, risky()), recognize_secret());
+        for response in [public, internal] {
+            assert_eq!(response["result"]["isError"], true);
+            assert!(!response.to_string().contains("FictitiousValue123"));
+        }
+    }
+
     input["requestId"] = json!(cairn_installation::config::id());
     let cancel = json!({
         "action": "cancel", "chatId": chat, "requestId": input["requestId"]

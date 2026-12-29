@@ -19,7 +19,9 @@ import {
   moveInsertion,
 } from '../dictation'
 import { clear, useDictations } from '../dictation-sessions'
+import { guardChatInput } from '../guard-chat-input'
 import { recordForNode } from '../record-dictation'
+import { redactSecrets } from '../sensitive-text'
 import Modal from './Modal.vue'
 import UiButton from './UiButton.vue'
 
@@ -123,7 +125,7 @@ function open(at: number, destination: DraftTarget) {
 
   let vocabulary = ''
   try {
-    vocabulary = localStorage.getItem(props.projectKey) ?? ''
+    vocabulary = redactSecrets(localStorage.getItem(props.projectKey) ?? '')
   }
   catch {}
 
@@ -188,7 +190,7 @@ function review(session: Session, text: string) {
   if (!text.trim())
     return fail(session, 'No speech detected. Try again.')
   clear(session)
-  session.original = text.trim()
+  session.original = redactSecrets(text.trim())
   session.text = correctFrench(session.original, session.vocabulary)
   session.phase = 'review'
   analytics.track('dictation_completed', { destination: session.node ? 'node' : 'local' })
@@ -421,6 +423,8 @@ defineExpose({
               spellcheck="false"
               rows="4"
               class="w-full rounded-xl border border-line p-3"
+              @paste.capture="guardChatInput"
+              @input.capture="guardChatInput"
             />
           </label>
           <UiButton @click="current.text = current.original">
@@ -441,6 +445,8 @@ defineExpose({
               maxlength="10500"
               aria-label="Project vocabulary"
               class="w-full rounded-xl border border-line p-3 text-ink"
+              @paste.capture="guardChatInput"
+              @input.capture="guardChatInput"
             />
           </label>
           <details v-if="suggestions.length" class="my-2">

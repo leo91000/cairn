@@ -340,9 +340,12 @@ pub(crate) async fn manage(s: &Service, context: ResumeContext, body: Value) -> 
                 () = tokio::time::sleep(Duration::from_secs(25)) => return Err(unavailable()),
                 result = transcribe(s, &auth, &chat, &id, pcm) => result?,
             };
+            crate::chats::sensitive_text::check(&text)?;
             let mut response = json!({ "text": text });
             if !terms.is_empty() {
-                response["suggestion"] = suggest(&text, &terms)?.into();
+                let suggestion = suggest(&text, &terms)?;
+                crate::chats::sensitive_text::check(&suggestion)?;
+                response["suggestion"] = suggestion.into();
             }
             Ok(response)
         }
