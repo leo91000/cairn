@@ -375,6 +375,60 @@ class Capture(unittest.TestCase):
     def test_rebase_onto_branch_created_during_turn(self):
         self.check_integrated_local_branch("rebase")
 
+    def commit_in_worktree(self, detached=False):
+        original = self.repo
+        if detached:
+            self.git("worktree", "add", "--detach", "../linked", "HEAD")
+        else:
+            self.git("worktree", "add", "-b", "linked-topic", "../linked")
+        self.repo = original.parent / "linked"
+        self.write("a.txt", "worktree edit\n")
+        commit = self.commit("Local worktree commit")
+        self.repo = original
+        return commit
+
+    def assert_linked_edit(self):
+        view = self.after()
+        self.assertEqual(["a.txt"], [f["path"] for f in view["files"]])
+        self.assertEqual("worktree edit", view["files"][0]["lines"][-1]["text"])
+        self.assertNotIn("imports excluded", str(view["warnings"]))
+        return view
+
+    def test_linked_worktree_fast_forward_is_local(self):
+        self.before()
+        self.commit_in_worktree()
+        self.git("merge", "--ff-only", "linked-topic")
+        self.assertFalse(self.assert_linked_edit()["warnings"])
+
+    def test_removed_worktree_branch_preserves_local_commit(self):
+        self.before()
+        self.commit_in_worktree()
+        self.git("worktree", "remove", "../linked")
+        self.git("merge", "--no-ff", "--no-edit", "linked-topic")
+        self.assertFalse(self.assert_linked_edit()["warnings"])
+
+    def test_deleted_worktree_and_branch_keep_unverified_change(self):
+        self.before()
+        self.commit_in_worktree()
+        self.git("merge", "--ff-only", "linked-topic")
+        self.git("worktree", "remove", "../linked")
+        self.git("branch", "-d", "linked-topic")
+        self.assertTrue(self.assert_linked_edit()["warnings"])
+
+    def test_detached_linked_worktree_rebase_preserves_local_commit(self):
+        self.before()
+        commit = self.commit_in_worktree(detached=True)
+        self.git("rebase", commit)
+        self.assert_linked_edit()
+
+    def test_preexisting_linked_branch_is_not_current_turn_work(self):
+        self.commit_in_worktree()
+        self.before()
+        self.git("merge", "--ff-only", "linked-topic")
+        view = self.after()
+        self.assertEqual([], view["files"])
+        self.assertIn("imports excluded", str(view["warnings"]))
+
     def test_preexisting_local_branch_is_not_current_turn_work(self):
         self.git("checkout", "-b", "topic")
         self.write("a.txt", "earlier work\n")

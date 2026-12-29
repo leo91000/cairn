@@ -247,6 +247,15 @@ def before(root, key, previous):
     snapshot["reflog"] = []
     with contextlib.suppress(Unavailable):
         snapshot["reflog"] = [sha for sha, _ in history()]
+    # Record reachable tips before branches or linked worktrees can disappear.
+    # An incomplete sample can retain extra changes, never prove an import.
+    snapshot["known"] = []
+    with contextlib.suppress(Unavailable):
+        refs = git("for-each-ref", "--count=1024", "--format=%(objectname)",
+                   "refs/heads", "refs/remotes").decode().splitlines()
+        known = {sha for sha in refs if OID.fullmatch(sha)}
+        known.update(sha for sha, _ in history("--all", 512))
+        snapshot["known"] = sorted(known)
     data = encode(snapshot)
     if len(data) > MAX_STATE:
         raise Unavailable
@@ -446,10 +455,10 @@ def merge_base(first, second):
     return bases[0]
 
 
-def history():
+def history(ref="HEAD", limit=128):
     # Reflog subjects can contain credentials. Only inspect operation prefixes
     # here, never return or store the subjects.
-    records = git("reflog", "show", "-n", "128", "--format=%H%x09%gs", "HEAD", "--")
+    records = git("reflog", "show", "-n", str(limit), "--format=%H%x09%gs", ref, "--")
     for record in records.splitlines():
         sha, _, subject = record.partition(b"\t")
         if OID.fullmatch(sha.decode()):
@@ -587,16 +596,23 @@ def turn_commits(start, log):
         if len(matches) != 1:
             raise Unavailable
         boundary = matches[0]
-    return {sha for sha, action in log[:boundary]
-            if action.startswith((b"commit:", b"commit (", b"cherry-pick:", b"revert:"))
-            or re.match(rb"^(?:rebase|pull(?: .+?)?) \((?:pick|squash|fixup|reword)\):", action)}
+    # --all includes linked-worktree HEADs and local branches. A branch
+    # reflog can outlive its worktree, but deleting both removes that evidence.
+    known = set(start.get("known", [])) | {start["head"]}
+    events = log[:boundary] + list(history("--all", 512))
+    local = {sha for sha, action in events
+             if action.startswith((b"commit:", b"commit (", b"cherry-pick:", b"revert:"))
+             or re.match(rb"^(?:rebase|pull(?: .+?)?) \((?:pick|squash|fixup|reword)\):", action)}
+    # Remote-tracking refs can also advance via a local push. Only a fetch
+    # or pull records a new externally sourced tip.
+    fetched = {sha for sha, action in history("--remotes", 512)
+               if re.match(rb"^(?:fetch|pull)(?: |:)", action)}
+    return local - known, known | fetched
 
 
-def incoming_prefix(topic, tip, local):
+def incoming_prefix(topic, tip, local, verified):
     # A branch merged into this checkout is not necessarily external. Stop
     # before the first local commit, even if the agent already pushed it.
-    if not local:
-        return tip
     records = git("rev-list", "--parents", "--max-count=8193", tip, "^" + topic, "--")
     parents = {}
     for line in records.decode().splitlines():
@@ -604,16 +620,21 @@ def incoming_prefix(topic, tip, local):
         parents[commit] = sources
     if len(parents) > 8192:
         raise Unavailable
-    authored = local & parents.keys()
-    while tip in authored:
-        authored.remove(tip)
+    # Absence from the active reflogs is not evidence that a commit came
+    # from upstream. Retain anything outside the verified histories too.
+    unverified = set(git("rev-list", "--ignore-missing", "--max-count=8193", tip,
+                         "--not", topic, *sorted(verified), "--").decode().splitlines())
+    uncertain = bool(unverified - local)
+    retained = unverified | (local & parents.keys())
+    while tip in retained:
+        retained.remove(tip)
         if len(parents[tip]) != 1:
             raise Unavailable
         tip = parents[tip][0]
-    if authored:
+    if retained:
         # Interleaved imports and edits need evidence beyond a simple prefix.
         raise Unavailable
-    return tip
+    return tip, uncertain
 
 
 def merge_text(topic, common, incoming, contents):
@@ -641,7 +662,7 @@ def merge_text(topic, common, incoming, contents):
 
 
 def exclude_imports(view, initial, final, start, conflicts, warnings, contents, deadline):
-    mixed = excluded = False
+    mixed = excluded = unverified = False
     remaining = 8 * MIB
     conflicts = conflicts | set(start["conflicts"])
     try:
@@ -649,12 +670,13 @@ def exclude_imports(view, initial, final, start, conflicts, warnings, contents, 
         operations = list(import_parents(start["head"], view["head"], log))
         if not operations:
             return
-        local = turn_commits(start, log)
+        local, verified = turn_commits(start, log)
         for topic_head, tip, integrated in operations:
             if time.monotonic() >= deadline:
                 raise Unavailable
             base = merge_base(topic_head, tip)
-            prefix = incoming_prefix(topic_head, tip, local)
+            prefix, unknown = incoming_prefix(topic_head, tip, local, verified)
+            unverified |= unknown
             if prefix == base:
                 continue
             common = tree(base, warnings)
@@ -683,6 +705,8 @@ def exclude_imports(view, initial, final, start, conflicts, warnings, contents, 
             excluded |= removed
     except Unavailable:
         view["warnings"].append("Import history is incomplete. Some changes may be imports.")
+    if unverified:
+        view["warnings"].append("Kept changes from incoming commits whose origin could not be verified.")
     if excluded:
         view["warnings"].append("Unchanged upstream imports excluded.")
     if mixed:
