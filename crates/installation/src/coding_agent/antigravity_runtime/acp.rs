@@ -331,6 +331,8 @@ struct Prompt {
     id: u64,
     answer: String,
     answer_step: Option<i64>,
+    /// Byte offsets of tool calls that may have interrupted a credential.
+    pending_boundaries: Vec<usize>,
     answer_bytes: usize,
     closed_answer: bool,
     last_answer: String,
@@ -410,6 +412,69 @@ impl Prompt {
             self.cancelled_answers.push((step, text));
         }
         Some(answer_step(step, "DONE", ""))
+    }
+
+    fn tool_boundary(&mut self, secrets: &[String]) -> Option<Value> {
+        if self.pending_boundaries.is_empty()
+            && generic_runtime::secret_prefix(self.answer.trim_end(), secrets).is_none()
+        {
+            return self.close_answer();
+        }
+        if self.pending_boundaries.last() != Some(&self.answer.len()) {
+            self.pending_boundaries.push(self.answer.len());
+        }
+        None
+    }
+
+    /// Only join replies across a tool when a credential actually crosses it.
+    /// Until the suffix is unambiguous, leave the original preview unchanged.
+    fn resolve_boundaries(
+        &mut self,
+        secrets: &[String],
+        next_step: &mut i64,
+        finished: bool,
+    ) -> Vec<Event> {
+        let Some(&first) = self.pending_boundaries.first() else {
+            return Vec::new();
+        };
+        let mut separate = Vec::new();
+        for &boundary in &self.pending_boundaries {
+            let (before, after) = self.answer.split_at(boundary);
+            let mut pending = false;
+            let joined = secrets.iter().any(|secret| {
+                let start = before.ceil_char_boundary(before.len().saturating_sub(secret.len()));
+                before[start..].char_indices().any(|(offset, _)| {
+                    let Some(rest) = secret.strip_prefix(&before[start + offset..]) else {
+                        return false;
+                    };
+                    pending |= rest.starts_with(after);
+                    !rest.is_empty() && after.starts_with(rest)
+                })
+            });
+            if !joined {
+                if pending && !finished {
+                    return Vec::new();
+                }
+                separate.push(boundary - first);
+            }
+        }
+        self.pending_boundaries.clear();
+        let tail = self.answer.split_off(first);
+        let mut events = Vec::new();
+        let mut offset = 0;
+        for end in separate {
+            events.extend(
+                self.append_answer(&tail[offset..end], next_step)
+                    .map(Event::Step),
+            );
+            events.extend(self.close_answer().map(Event::Step));
+            offset = end;
+        }
+        events.extend(
+            self.append_answer(&tail[offset..], next_step)
+                .map(Event::Step),
+        );
+        events
     }
 
     fn final_response(&self) -> &str {
@@ -785,6 +850,7 @@ impl Session {
             id,
             answer: String::new(),
             answer_step: None,
+            pending_boundaries: Vec::new(),
             answer_bytes: 0,
             closed_answer: false,
             last_answer: String::new(),
@@ -1019,6 +1085,19 @@ impl Session {
                                 "Antigravity response exceeded the supported limit.",
                             ));
                         }
+                        if let Some(&boundary) = prompt.pending_boundaries.first() {
+                            if reset {
+                                prompt.answer_bytes += prompt.answer.len() - boundary;
+                                prompt.answer.truncate(boundary);
+                                prompt.pending_boundaries.truncate(1);
+                            }
+                            prompt.answer.push_str(delta);
+                            return Ok(prompt.resolve_boundaries(
+                                &self.catalog_secrets,
+                                &mut self.next_step,
+                                false,
+                            ));
+                        }
                         // Gemini marks the first replacement chunk after a
                         // native retry. Replace the active answer in both the
                         // stream and the durable response, keeping its item ID.
@@ -1184,19 +1263,9 @@ impl Session {
                                 tool.bytes = 0;
                             }
                         }
-                        // A tool can interrupt text in the middle of a credential.
-                        // Keep this item open until the next chunk resolves its suffix.
-                        let closed_answer = if new_tool
-                            && generic_runtime::secret_prefix(
-                                prompt.answer.trim_end(),
-                                &self.catalog_secrets,
-                            )
-                            .is_none()
-                        {
-                            prompt.close_answer()
-                        } else {
-                            None
-                        };
+                        let closed_answer = new_tool
+                            .then(|| prompt.tool_boundary(&self.catalog_secrets))
+                            .flatten();
                         return Ok(released
                             .into_iter()
                             .chain(closed_answer)
@@ -1269,7 +1338,8 @@ impl Session {
                     Duration::from_secs(1)
                 };
                 let (delta, refusal) = self.flush_deferred_text(&mut prompt, wait, completed).await;
-                let mut events = Vec::new();
+                let mut events =
+                    prompt.resolve_boundaries(&self.catalog_secrets, &mut self.next_step, true);
                 if !delta.is_empty() {
                     prompt.answer.push_str(&delta);
                     let step = *prompt.answer_step.get_or_insert_with(|| {

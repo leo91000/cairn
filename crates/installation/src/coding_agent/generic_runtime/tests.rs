@@ -358,12 +358,21 @@ for line in sys.stdin:
         elif prompt.endswith(("refusal", "max_tokens", "max_turn_requests", "cancelled")):
             text(" tail: " + os.environ["ACP_SECRET"][:-1])
             result = {"stopReason":prompt.split()[-1]}
+        elif prompt.endswith("ordinary-boundary"):
+            text(" checking files")
+            update("saved", sessionUpdate="tool_call", toolCallId="id", kind="edit", status="in_progress")
+            update("saved", sessionUpdate="tool_call_update", toolCallId="id", status="completed")
+            text("y")
+            text("our answer")
+            result = {"stopReason":"end_turn"}
         elif prompt.endswith(("split-tool", "split-disconnect")):
             text(" before: " + os.environ["ACP_SECRET"][:10])
             update("saved", sessionUpdate="tool_call", toolCallId="id", kind="edit", status="in_progress")
             if prompt.endswith("split-disconnect"):
                 break
-            text(os.environ["ACP_SECRET"][10:] + " after")
+            text(os.environ["ACP_SECRET"][10:12])
+            update("saved", sessionUpdate="tool_call", toolCallId="id2", kind="edit", status="in_progress")
+            text(os.environ["ACP_SECRET"][12:] + " after")
             result = {"stopReason":"end_turn"}
         elif prompt.endswith("truncated"):
             text(" tail: " + os.environ["ACP_SECRET"][:-1])
@@ -637,6 +646,46 @@ for line in sys.stdin:
             );
             assert_eq!(fixture.calls().matches("session/prompt").count(), 1);
         }
+    }
+
+    #[tokio::test]
+    async fn a_possible_secret_across_a_tool_keeps_distinct_replies_and_replays_only_the_last() {
+        let mut fixture = Fixture::new().await;
+        fixture.plan["execution"]["text"] = "ordinary-boundary".into();
+        let (result, events) = fixture.execute(false).await;
+        result.unwrap();
+        let completed = events
+            .iter()
+            .filter(|e| e["type"] == "item.completed")
+            .map(|e| &e["item"])
+            .collect::<Vec<_>>();
+        let commentary = completed
+            .iter()
+            .find(|e| e["text"] == "partial checking files")
+            .unwrap();
+        let answer = completed.last().unwrap();
+        assert_eq!(answer["text"], "your answer");
+        assert_ne!(commentary["id"], answer["id"]);
+        assert!(completed.iter().any(|e| e["tool"] == "Edit"));
+        assert_eq!(
+            std::fs::read_to_string(fixture.root.path().join("result")).unwrap(),
+            "your answer"
+        );
+
+        fixture.plan["execution"]["recovery"] = true.into();
+        let (result, replay) = fixture.execute(false).await;
+        result.unwrap();
+        assert!(
+            replay
+                .iter()
+                .any(|e| e["item"]["id"] == answer["id"] && e["item"]["text"] == "your answer")
+        );
+        assert!(
+            !replay
+                .iter()
+                .any(|e| e.to_string().contains("checking files"))
+        );
+        assert_eq!(fixture.calls().matches("session/prompt").count(), 1);
     }
 
     #[tokio::test]
