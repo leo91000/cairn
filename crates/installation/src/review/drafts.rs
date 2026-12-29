@@ -6,6 +6,7 @@ struct Batch {
     version: String,
     sent: Option<String>,
     drafts: Vec<Value>,
+    retired: Vec<String>,
 }
 
 fn coordinate(side: &str) -> Result<fn(&ReviewLine) -> Option<u32>> {
@@ -26,7 +27,7 @@ impl Selection {
     fn batch(&self, db: &Db<'_>, chat: &str, account: &str) -> Result<Batch> {
         let row =
             db.0.query_row(
-                "SELECT version,sent,drafts FROM review_batches
+                "SELECT version,sent,drafts,retired FROM review_batches
              WHERE chat=? AND project=? AND project_revision=? AND kind=? AND account=?",
                 params![
                     chat,
@@ -35,14 +36,22 @@ impl Selection {
                     self.revision.kind,
                     account
                 ],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?)),
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                },
             )
             .optional()?;
         match row {
-            Some((version, sent, drafts)) => Ok(Batch {
+            Some((version, sent, drafts, retired)) => Ok(Batch {
                 version,
                 sent,
                 drafts: serde_json::from_str(&drafts)?,
+                retired: serde_json::from_str(&retired)?,
             }),
             None => Ok(Batch::default()),
         }
@@ -203,7 +212,14 @@ impl Selection {
     ) -> Result<()> {
         let project = &self.revision.project_id;
         if args["action"] == "mark" {
-            let fingerprint = self.fingerprint(db, text(args, "path"))?;
+            let fingerprint: String =
+                db.0.query_row(
+                    "SELECT patch FROM review_files WHERE revision=? AND path=?",
+                    params![self.revision.revision, text(args, "path")],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .ok_or_else(|| Error::not_found("File not found in this revision."))?;
             let sql = match args["read"].as_bool() {
                 Some(true) => "INSERT OR IGNORE INTO review_marks VALUES(?,?,?,?)",
                 Some(false) => {
@@ -236,10 +252,17 @@ impl Selection {
                 }
                 self.send(db, chat, &batch, origin)?;
                 batch.sent = Some(batch.version);
-                batch.drafts.clear();
+                for draft in batch.drafts.drain(..) {
+                    batch.retired.push(text(&draft, "id").to_owned());
+                }
             }
             "draft" => {
                 crate::validation::uuid(text(args, "id"))?;
+                if batch.retired.iter().any(|id| id == text(args, "id")) {
+                    return Err(Error::conflict(
+                        "This comment has already been sent or removed.",
+                    ));
+                }
                 let draft = self.draft(db, args)?;
                 if let Some(prior) = batch.drafts.iter().find(|d| args["id"] == d["id"]) {
                     if draft == *prior {
@@ -261,13 +284,29 @@ impl Selection {
                 if batch.drafts.len() == count {
                     return Ok(());
                 }
+                batch.retired.push(text(args, "id").to_owned());
             }
             _ => return Err(invalid()),
         }
+        // An acknowledgement may be lost before a second client sends or
+        // removes the comment. Remember identifiers only, never retired text.
+        let excess = batch.retired.len().saturating_sub(1024);
+        batch.retired.drain(..excess);
         db.0.execute(
-            "INSERT INTO review_batches VALUES(?,?,?,?,?,?,?,?)
-             ON CONFLICT DO UPDATE SET version=excluded.version, sent=excluded.sent, drafts=excluded.drafts",
-            params![chat, project, self.project_revision, self.revision.kind, account, id(), batch.sent, serde_json::to_string(&batch.drafts)?],
+            "INSERT INTO review_batches VALUES(?,?,?,?,?,?,?,?,?)
+             ON CONFLICT DO UPDATE SET version=excluded.version, sent=excluded.sent,
+                 drafts=excluded.drafts, retired=excluded.retired",
+            params![
+                chat,
+                project,
+                self.project_revision,
+                self.revision.kind,
+                account,
+                id(),
+                batch.sent,
+                serde_json::to_string(&batch.drafts)?,
+                serde_json::to_string(&batch.retired)?,
+            ],
         )?;
         Ok(())
     }

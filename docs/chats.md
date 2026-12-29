@@ -65,7 +65,9 @@ Each report fits in
 1 MiB. A view lists up to 400 files. A file patch is limited to 128 KiB and
 text blobs to 512 KiB. Truncation, unavailable objects and binary files are
 identified. A draft batch accepts up to 32 annotations and 32 KiB of stored
-draft data. Each comment can contain up to 2,000 characters.
+draft data. Each comment can contain up to 2,000 characters. To reject delayed
+retries, Cairn remembers the last 1,024 sent or removed comment IDs per
+reader, conversation, repository revision and comparison type.
 
 ## Fork a conversation
 

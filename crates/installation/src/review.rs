@@ -286,17 +286,40 @@ fn save(
         ],
     )?;
     let mut insert =
-        db.0.prepare_cached("INSERT INTO review_files VALUES(?,?,?,?,?)")?;
+        db.0.prepare_cached("INSERT INTO review_files VALUES(?,?,?,?,?,?)")?;
     for change in view.files {
         let mut hash = Sha256::new();
         hash.update(change.fingerprint);
         hash.update(change.file.path.as_bytes());
         let fingerprint = format!("{:x}", hash.finalize());
+        // The entire before/after pair authenticates a draft anchor. A
+        // read mark follows the visible text patch, even when upstream
+        // edits elsewhere in either blob change the anchor fingerprint.
+        let file = serde_json::to_string(&change.file)?;
+        let patch = if change.file.binary
+            || change.file.truncated
+            || change.file.kind == "conflict"
+            || change.lines.is_empty()
+            || change
+                .lines
+                .iter()
+                .any(|line| line.text.contains("[redacted]"))
+        {
+            fingerprint.clone()
+        } else {
+            let mut digest = Sha256::new();
+            digest.update(file.as_bytes());
+            for line in &change.lines {
+                digest.update(serde_json::to_vec(&line.line)?);
+            }
+            format!("{:x}", digest.finalize())
+        };
         insert.execute(params![
             metadata.revision,
             change.file.path,
             fingerprint,
-            serde_json::to_string(&change.file)?,
+            patch,
+            file,
             serde_json::to_string(&change.lines)?,
         ])?;
     }
@@ -338,7 +361,7 @@ fn prune(db: &Db<'_>, chat: &str) -> Result<()> {
         [chat],
     )?;
     db.0.execute("DELETE FROM review_marks WHERE chat=?1 AND fingerprint NOT IN
-        (SELECT f.fingerprint FROM review_files f JOIN review_revisions r USING(revision) WHERE r.chat=?1)", [chat])?;
+        (SELECT f.patch FROM review_files f JOIN review_revisions r USING(revision) WHERE r.chat=?1)", [chat])?;
     Ok(())
 }
 
@@ -404,7 +427,7 @@ impl Selection {
     fn files(&self, db: &Db<'_>, chat: &str, account: Option<&str>) -> Result<Vec<ReviewFile>> {
         let mut query = db.0.prepare_cached(
             "SELECT f.metadata, m.account IS NOT NULL FROM review_files f
-             LEFT JOIN review_marks m ON m.chat=? AND m.project=? AND m.account=? AND m.fingerprint=f.fingerprint
+             LEFT JOIN review_marks m ON m.chat=? AND m.project=? AND m.account=? AND m.fingerprint=f.patch
              WHERE f.revision=? ORDER BY f.path"
         )?;
         let mut rows = query.query(params![

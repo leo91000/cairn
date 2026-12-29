@@ -106,7 +106,7 @@ async fn batches_are_personal_atomic_and_idempotent() {
             )?;
             let first = draft("a", "old", 7);
             let one = write(db, "draft", &revision, first.clone())?;
-            assert_eq!(one, write(db, "draft", &revision, first)?);
+            assert_eq!(one, write(db, "draft", &revision, first.clone())?);
             assert!(write(db, "draft", &revision, draft("a", "new", 7)).is_err());
             write(db, "draft", &revision, draft("a", "new", 10))?;
             let all = write(db, "draft", &revision, draft("b", "new", 1))?;
@@ -122,6 +122,14 @@ async fn batches_are_personal_atomic_and_idempotent() {
                 let sent = write(db, "send", &revision, json!({"version": all["version"]}))?;
                 assert_eq!(sent["drafts"], json!([]));
             }
+            // The first save response was lost. A second client sent the batch.
+            assert!(write(db, "draft", &revision, first).is_err());
+            let removed = draft("b", "new", 1);
+            write(db, "draft", &revision, removed.clone())?;
+            write(db, "remove", &revision, json!({"id": removed["id"]}))?;
+            assert!(write(db, "draft", &revision, removed).is_err());
+            let after = read(db, &request("open", &revision, json!({})), Some("a"))?;
+            assert_eq!(after["drafts"], json!([]));
             let messages = db.conversation_messages("chat")?;
             assert_eq!(messages.len(), 1);
             assert!(crate::skills::mentions(&messages[0].text, &["deploy"]).is_empty());
@@ -136,6 +144,41 @@ async fn batches_are_personal_atomic_and_idempotent() {
             db.save_message(&cancelled)?;
             assert!(write(db, "send", &revision, json!({"version": all["version"]})).is_err());
             assert_eq!(db.conversation_messages("chat")?.len(), 1);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn read_marks_follow_complete_patches_but_drafts_verify_whole_files() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(root.path()).unwrap();
+    store
+        .transaction(|db| {
+            let project = fixture(db)?;
+            // An upstream edit outside the hunk changes both blob IDs and
+            // introduces a second occurrence of the line under review.
+            let files = |identity: &str, unique: bool| {
+                let lines = json!([{"newLine": 20, "text": "line", "newUnique": unique}]);
+                let mut binary = change("b", identity, json!([]));
+                binary.file.binary = true;
+                let mut truncated = change("c", identity, lines.clone());
+                truncated.file.truncated = true;
+                vec![change("a", identity, lines), binary, truncated]
+            };
+            let first = snapshot(db, &project, files("1", true))?;
+            for path in ["a", "b", "c"] {
+                write(db, "mark", &first, json!({"path": path, "read": true}))?;
+            }
+            write(db, "draft", &first, draft("a", "new", 20))?;
+            let next = snapshot(db, &project, files("2", false))?;
+            prune(db, "chat")?;
+            let current = read(db, &request("open", &next, json!({})), Some("a"))?;
+            assert_eq!(current["files"][0]["read"], true);
+            assert_eq!(current["files"][1]["read"], false);
+            assert_eq!(current["files"][2]["read"], false);
+            assert_eq!(current["drafts"][0]["stale"], true);
             Ok(())
         })
         .await

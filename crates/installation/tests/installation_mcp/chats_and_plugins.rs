@@ -1527,7 +1527,7 @@ async fn captured_review(s: &Service, chat: &str) -> String {
             });
             let lines = json!([{ "newLine": 1, "text": "fn main() {}" }]);
             db.0.execute(
-                "INSERT INTO review_files VALUES(?,'main.rs',?,?,?)",
+                "INSERT INTO review_files VALUES(?1,'main.rs',?2,?2,?3,?4)",
                 params![
                     revision,
                     "a".repeat(64),

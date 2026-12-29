@@ -13,6 +13,7 @@ CREATE TABLE review_files (
     revision TEXT NOT NULL REFERENCES review_revisions(revision) ON DELETE CASCADE,
     path TEXT NOT NULL,
     fingerprint TEXT NOT NULL,
+    patch TEXT NOT NULL,
     metadata TEXT NOT NULL CHECK(json_valid(metadata)),
     lines TEXT NOT NULL CHECK(json_valid(lines)),
     PRIMARY KEY (revision, path)
@@ -35,6 +36,7 @@ CREATE TABLE review_batches (
     version TEXT NOT NULL,
     sent TEXT,
     drafts TEXT NOT NULL CHECK(json_valid(drafts)),
+    retired TEXT NOT NULL CHECK(json_valid(retired)),
     PRIMARY KEY (chat, project, project_revision, kind, account)
 ) WITHOUT ROWID;
 
