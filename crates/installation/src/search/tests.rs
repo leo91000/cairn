@@ -116,6 +116,36 @@ async fn excludes_private_answers_placeholders_and_tool_activity_even_on_direct_
 }
 
 #[tokio::test]
+async fn a_visible_plan_advances_activity_without_moving_an_older_passage() {
+    fixture(|db| {
+        reply(db, ID, "old", "Historical passage")?;
+        let mut read = input("passage");
+        read.open = Some(search(db, read.clone(), None)?.hits.remove(0).anchor);
+        let opened = search(db, read.clone(), None)?;
+        assert_eq!(opened.latest_revision.as_deref(), Some("1"));
+
+        for (text, parent) in [("Child", Some("child")), ("", None), ("Proposal", None)] {
+            let payload = json!({
+                "item": { "id": "p", "type": "proposed_plan", "text": text, "parent_id": parent }
+            });
+            db.event(ID, &EventKind::ItemCompleted, "", Some(&payload))?;
+            let polled = search(db, read.clone(), None)?;
+            assert!(!polled.stale);
+            assert_eq!(polled.hits, opened.hits);
+            let expected = if text == "Proposal" { "4" } else { "1" };
+            assert_eq!(polled.latest_revision.as_deref(), Some(expected));
+        }
+        reply(db, ID, "new", "Continuing work")?;
+        assert_eq!(
+            search(db, read, None)?.latest_revision.as_deref(),
+            Some("5")
+        );
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn proposals_are_top_level_completed_and_current_within_their_turn() {
     fixture(|db| {
         let plan = |text: &str, parent: Option<&str>| {
@@ -131,7 +161,7 @@ async fn proposals_are_top_level_completed_and_current_within_their_turn() {
         request.open = Some(anchor);
         let opened = search(db, request.clone(), None)?;
         assert!(!opened.stale);
-        assert_eq!(opened.latest_revision.as_deref(), Some("0"));
+        assert_eq!(opened.latest_revision.as_deref(), Some("1"));
         plan("Plan B", None)?;
         assert!(search(db, request.clone(), None)?.stale);
         db.event(ID, &EventKind::TurnStarted, "", None)?;

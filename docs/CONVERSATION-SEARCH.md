@@ -60,7 +60,8 @@ personal state. No account ID is accepted in a request body.
   the same criteria and `cursor` set to `nextCursor`, even after an empty
   page. Set `open` to an anchor instead of sending a cursor to retrieve one
   passage. Restart on `stale`. The open response also carries the latest
-  assistant revision for detecting new activity.
+  assistant revision for detecting new activity, including a completed
+  top-level plan that arrived without a new message.
 - `organize_chats` takes an action of kind `list`, `create`, `rename`,
   `delete`, `add` or `remove`. The result includes the account's groups
   and active conversation IDs. Use those IDs together with `list_chats`

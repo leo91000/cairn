@@ -342,13 +342,24 @@ pub(crate) fn search(
     let chats = eligible(db, &input, members.as_ref(), cursor.ceiling)?;
     if let Some(anchor) = input.open {
         let hit = open(db, &chats, &query, &anchor, input.source)?;
-        // Observe the live tail and the selected historical revision in the
-        // same snapshot. A poll never opens or acknowledges the live chat.
+        // Message revisions and plan positions share the event sequence.
+        // A plan can arrive without a summary update or a new message.
+        // Observe both in the same snapshot as the selected passage.
         let latest_revision = if hit.is_some() {
-            let revision: i64 = db.0.prepare_cached(
-                "SELECT COALESCE(max(revision),0) FROM timeline_entries
-                 WHERE chat_id=? AND kind='agentMessage' AND json_extract(content,'$.echo') IS NOT 1",
-            )?.query_row([anchor.chat_id.0], |row| row.get(0))?;
+            let mut activity = db.0.prepare_cached(
+                "SELECT max(
+                    COALESCE((SELECT max(revision) FROM timeline_entries
+                              WHERE chat_id=?1 AND kind='agentMessage'
+                                AND json_extract(content,'$.echo') IS NOT 1),0),
+                    COALESCE((SELECT max(id) FROM events
+                              WHERE chat_id=?1 AND type='item.completed'
+                                AND json_extract(payload,'$.item.type')='proposed_plan'
+                                AND COALESCE(json_extract(payload,'$.item.parent_id'),'')=''
+                                AND json_type(payload,'$.item.text')='text'
+                                AND json_extract(payload,'$.item.text')!=''),0)
+                 )",
+            )?;
+            let revision: i64 = activity.query_row([anchor.chat_id.0], |row| row.get(0))?;
             Some(revision.to_string())
         } else {
             None
