@@ -315,6 +315,11 @@ function pluginInstance(id: string) {
 const grantedInstances = computed(() => grants.value.grants.map(item => pluginInstance(item.instanceId)))
 
 const provider = computed(() => codingAgents[draft.value.provider] ?? codingAgents.codex)
+const acp = computed(() => draft.value.provider === 'acp')
+const acpTargets = computed(() => nodesFor(nodes.value, 'firecracker')
+  .filter(node => (access.value.nodes === null || access.value.nodes.includes(node.id))
+    && node.capabilities.os === 'linux' && node.capabilities.arch === 'x86_64')
+  .map(node => nodeName(node, node.id)))
 const followupModes = [
   { value: 'autonomous', title: 'Autonomous', detail: 'Schedule useful checks automatically. You can edit or cancel them.' },
   { value: 'ask', title: 'Ask first', detail: 'Suggest a time and wait for your confirmation.' },
@@ -329,6 +334,8 @@ const detailHelp = computed(() => {
   return detail.value === 'sandbox' ? sandboxHelp(backend.value) : ''
 })
 const modelHelp = computed(() => {
+  if (acp.value)
+    return 'An ACP model selects one instance from Connections. That instance supplies the engine version and API key. Existing conversations keep their original instance.'
   const account = `Uses the shared ${provider.value.label} account pool from Connections. Choosing a model grants no permission.`
   return isNew.value ? account : `${account}\n\nNative configuration: context, native features and advanced options. Installation defaults apply until personalized.`
 })
@@ -789,6 +796,15 @@ function validate() {
   const fallback = fallbackProblem(draft.value)
   if (fallback)
     errors.model = fallback
+  if (acp.value) {
+    if (!draft.value.model)
+      errors.model = 'Choose an ACP instance and model.'
+    if (backend.value !== 'firecracker')
+      errors.nodes = 'Choose Firecracker VM and grant access to a Linux x86-64 machine for ACP.'
+    if (access.value.sandbox !== 'yolo')
+      errors.sandbox = 'ACP only supports YOLO access in an isolated VM.'
+  }
+
   fieldErrors.value = errors
   return !Object.keys(errors).length
 }
@@ -1616,6 +1632,7 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
               v-model:exclusive-nodes="draft.exclusiveNodes"
               v-model:node-priorities="draft.nodePriorities"
               :nodes="nodes"
+              :firecracker-only="acp"
               :agent-id="agent?.id"
             />
           </template>
@@ -1636,6 +1653,7 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
                   type="radio"
                   class="mt-1 size-4 w-4!"
                   :value="option.value"
+                  :disabled="acp && option.value !== 'yolo'"
                 ><span class="text-sm font-semibold">{{ option.label }}</span>
                 <small class="col-start-2">{{ option.description }}</small>
               </label>
@@ -1739,17 +1757,43 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
                 :default-reasoning="agent?.codingAgentDefaults?.[draft.provider]?.reasoning || ''"
                 :default-speed="agent?.codingAgentDefaults?.[draft.provider]?.speed || ''"
               />
+              <div v-if="acp" class="grid gap-1 text-[13px] text-muted">
+                <p>ACP requires YOLO access in a Linux x86-64 Firecracker VM. The selected engine controls its own tools inside the VM.</p>
+                <p v-if="nodesError">
+                  Machine compatibility unavailable.
+                </p>
+                <p v-else>
+                  Authorized machines reporting this target: {{ acpTargets.join(', ') || 'None confirmed' }}.
+                </p>
+                <button
+                  v-if="backend !== 'firecracker'"
+                  type="button"
+                  class="justify-self-start font-semibold text-accent"
+                  @click="open('nodes')"
+                >
+                  Choose Firecracker VM and machines
+                </button>
+                <button
+                  v-if="access.sandbox !== 'yolo'"
+                  type="button"
+                  class="justify-self-start font-semibold text-accent"
+                  @click="open('sandbox')"
+                >
+                  Review execution mode
+                </button>
+              </div>
               <AgentFallbackChoice
+                v-if="!acp || fallbackOf(draft)"
                 v-model="draft"
                 :saved="saved"
                 :agent="agent ?? undefined"
                 :disabled="busy"
                 :reported="!!fieldErrors.model"
               />
-              <RouterLink v-if="!isNew && !dirty" :to="`/agents/${id}/configuration/${draft.provider}`" class="flex min-h-12 items-center justify-between gap-3 rounded-xl border border-line bg-surface px-4 py-3 text-sm font-semibold hover:bg-soft">
+              <RouterLink v-if="!acp && !isNew && !dirty" :to="`/agents/${id}/configuration/${draft.provider}`" class="flex min-h-12 items-center justify-between gap-3 rounded-xl border border-line bg-surface px-4 py-3 text-sm font-semibold hover:bg-soft">
                 Native configuration <Icon :name="ChevronRight" :size="16" />
               </RouterLink>
-              <UiButton v-else-if="!isNew" disabled>
+              <UiButton v-else-if="!acp && !isNew" disabled>
                 Save the agent to open native configuration
               </UiButton>
             </section>

@@ -1,6 +1,15 @@
 import type { CodingAgentModel } from '../../../packages/contracts/models'
 import { describe, expect, it } from 'vitest'
-import { findCatalogModel, isClaudeDirectDefaultAlias } from '../src/model-selection'
+import { findCatalogModel, isClaudeDirectDefaultAlias, sameAcpInstance } from '../src/model-selection'
+
+it('only offers models on the assigned ACP instance', () => {
+  expect(sameAcpInstance('abc/first', 'abc/second')).toBe(true)
+  expect(sameAcpInstance('abc/first', 'abcd/first')).toBe(false)
+  expect(sameAcpInstance('abc/first', 'other/first')).toBe(false)
+  expect(sameAcpInstance('abc', 'abc/first')).toBe(false)
+  expect(sameAcpInstance('abc/first', 'abc/')).toBe(false)
+  expect(sameAcpInstance('', 'other/first')).toBe(false)
+})
 
 function claudeModel(fields: Partial<CodingAgentModel>): CodingAgentModel {
   return {

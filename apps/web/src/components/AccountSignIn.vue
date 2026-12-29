@@ -50,6 +50,19 @@ const modelProvider = ref(props.account?.modelProvider ?? 'opencode')
 const keyProviders = ref<ApiKeyProvider[]>([])
 const providerError = ref('')
 const loadingProviders = ref(false)
+const acp = computed(() => chosen.value === 'acp')
+const search = ref('')
+const profiles = computed(() => {
+  if (props.account)
+    return keyProviders.value.filter(item => item.id === props.account?.modelProvider)
+  const words = search.value.trim().toLowerCase().split(/\s+/)
+  return keyProviders.value.filter(item => words.every(word => [item.id, item.name].some(value => value.toLowerCase().includes(word))))
+})
+const profile = computed(() => profiles.value.find(item => item.id === modelProvider.value))
+watch(search, () => {
+  if (acp.value && !props.account && !profile.value)
+    modelProvider.value = ''
+})
 // Antigravity offers a Gemini API key, Google Cloud credentials or a Google account sign-in.
 const offersChoice = computed(() => providers[chosen.value].connection === 'choice')
 const choices = computed(() => offersChoice.value
@@ -67,6 +80,8 @@ const usesCredentials = computed(() => offersChoice.value && modelProvider.value
 const signsInWithGoogle = computed(() => chosen.value === 'antigravity' && modelProvider.value === googleAccount)
 const credentialsHelp = 'Service account or authorized-user JSON, with a project and region.\n\nThe credentials are encrypted on your installation and used only for Antigravity runs. Antigravity doesn’t report usage.'
 const keyHelp = computed(() => {
+  if (acp.value)
+    return 'This instance gets its own encrypted key. The selected engine receives it during runs. Only connect engines you trust. Cairn does not reuse Antigravity credentials.'
   const usage = modelProvider.value === 'opencode-go'
     ? 'OpenCode Go usage is checked automatically.'
     : chosen.value === 'antigravity' ? 'Antigravity doesn’t report usage.' : 'Provider usage isn’t reported here.'
@@ -93,6 +108,11 @@ const followed = computed(() => {
 })
 const flow = computed(() => waits(followed.value) ? followed.value : null)
 const busy = computed(() => props.accounts.busy.value)
+const canSubmit = computed(() => {
+  if (busy.value || (acp.value && (!profile.value || !name.value.trim())))
+    return false
+  return !usesKey.value || (!loadingProviders.value && keyProviders.value.length > 0 && keyReady.value)
+})
 const title = computed(() => {
   if (!flow.value) {
     if (!props.account)
@@ -106,9 +126,12 @@ const title = computed(() => {
 })
 // The vendor whose page signs in and shows the authorization code to paste.
 const codeVendor = computed(() => flow.value?.provider === 'antigravity' ? { page: 'Google', name: 'Google' } : { page: 'Anthropic', name: 'Claude' })
-watch(chosen, async (value, _previous, onCleanup) => {
+watch(chosen, async (value, previous, onCleanup) => {
   pendingFile = undefined
   apiKey.value = ''
+  search.value = ''
+  if (value === 'acp' || previous === 'acp')
+    modelProvider.value = props.account?.modelProvider ?? ''
   providerError.value = ''
   keyProviders.value = []
   if (providers[value].connection === 'oauth')
@@ -126,7 +149,7 @@ watch(chosen, async (value, _previous, onCleanup) => {
     if (current) {
       keyProviders.value = values
       const signsIn = providers[value].connection === 'choice' && modelProvider.value === googleAccount
-      if (!signsIn && !values.some(item => item.id === modelProvider.value))
+      if (value !== 'acp' && !signsIn && !values.some(item => item.id === modelProvider.value))
         modelProvider.value = values[0]?.id ?? ''
     }
   }
@@ -190,6 +213,8 @@ async function readCredentials(event: Event) {
 }
 
 async function add() {
+  if (!canSubmit.value)
+    return
   const accountName = name.value.trim() || `${providers[chosen.value].label} account`
   if (usesKey.value) {
     let key = apiKey.value
@@ -294,6 +319,7 @@ async function close() {
             type="button"
             role="radio"
             :aria-checked="chosen === key"
+            :disabled="busy"
             class="flex items-center gap-3 rounded-2xl border px-3 py-3 text-left transition-[border-color,background,box-shadow] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
             :class="chosen === key ? brands[key].chosen : 'border-line hover:bg-hover/40'"
             @click="chosen = key"
@@ -306,12 +332,13 @@ async function close() {
           </button>
         </div>
         <label class="gap-1.5 text-sm text-ink">
-          Name
+          {{ acp ? 'Instance name' : 'Name' }}
           <input
             v-model="name"
             maxlength="100"
             autocomplete="off"
             placeholder="e.g. Work"
+            :required="acp"
             :disabled="busy || !!account"
           >
         </label>
@@ -399,7 +426,49 @@ async function close() {
           <UiAlert v-if="providerError && !offersChoice">
             {{ providerError }}
           </UiAlert>
-          <label v-if="!offersChoice" class="gap-1.5 text-sm text-ink">
+          <fieldset v-if="acp" class="grid min-w-0 gap-2">
+            <legend class="mb-1.5 text-sm font-semibold">
+              ACP catalog
+            </legend>
+            <p class="text-xs text-muted">
+              Linux x86-64 Firecracker VMs only, with YOLO access. Search checks the installation’s catalog without downloading software.
+            </p>
+            <input
+              v-if="!account"
+              v-model="search"
+              type="search"
+              aria-label="Search ACP catalog"
+              placeholder="Search by engine, publisher or version"
+              autocomplete="off"
+              :disabled="busy || loadingProviders"
+              @keydown.enter.prevent
+            >
+            <p v-if="loadingProviders" class="text-xs text-muted" role="status">
+              Loading catalog…
+            </p>
+            <p v-else-if="!providerError && !profiles.length" class="text-xs text-muted" role="status">
+              {{ account ? 'The saved profile is unavailable. Restore the same version to replace its key.' : search.trim() ? 'No matching profiles.' : 'No approved profiles are available.' }}
+            </p>
+            <div v-else class="grid max-h-60 gap-2 overflow-auto">
+              <label
+                v-for="item in profiles"
+                :key="item.id"
+                class="grid! grid-cols-[auto_1fr] items-start gap-2! rounded-xl border p-3 text-xs! text-ink!"
+                :class="profile?.id === item.id ? 'border-accent bg-soft' : 'border-line hover:bg-hover/40'"
+              >
+                <input
+                  v-model="modelProvider"
+                  type="radio"
+                  name="acp-profile"
+                  class="mt-0.5 size-4 w-4!"
+                  :value="item.id"
+                  :disabled="busy || !!account"
+                >
+                <span class="wrap-anywhere">{{ item.name }}</span>
+              </label>
+            </div>
+          </fieldset>
+          <label v-else-if="!offersChoice" class="gap-1.5 text-sm text-ink">
             Model provider
             <select v-model="modelProvider" :disabled="busy || loadingProviders || !!account">
               <option v-for="item in keyProviders" :key="item.id" :value="item.id">{{ item.name }}</option>
@@ -416,12 +485,15 @@ async function close() {
                 maxlength="8192"
                 required
                 placeholder="Paste your model-provider key"
-                :disabled="busy || loadingProviders"
+                :disabled="busy || loadingProviders || (acp && !profile)"
               >
             </label>
             <UiHelp corner about="API key" :text="keyHelp" />
           </div>
-          <p class="text-xs text-muted">
+          <p v-if="acp" class="text-xs text-muted">
+            The selected engine receives this instance’s key during runs. Connect only an engine you trust.
+          </p>
+          <p v-else class="text-xs text-muted">
             Encrypted, for this provider only. Your plan and balance with it still apply.
           </p>
         </template>
@@ -434,8 +506,11 @@ async function close() {
             <UiHelp :about="`signing in with ${providers[chosen].vendor}`" :text="`You sign in on ${providers[chosen].vendor}’s page. Your password stays there.`" />
           </div>
         </template>
-        <UiButton type="submit" variant="primary" :disabled="busy || (usesKey && (loadingProviders || !keyProviders.length || !keyReady))">
-          <template v-if="usesCredentials">
+        <UiButton type="submit" variant="primary" :disabled="!canSubmit">
+          <template v-if="acp && !account">
+            {{ busy ? 'Preparing instance…' : 'Prepare and connect instance' }}
+          </template>
+          <template v-else-if="usesCredentials">
             {{ account ? 'Replace credentials' : 'Save credentials' }}
           </template>
           <template v-else-if="usesKey">

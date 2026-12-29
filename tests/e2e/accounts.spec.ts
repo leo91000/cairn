@@ -19,6 +19,76 @@ async function signIn(page: import('@playwright/test').Page) {
   await authenticateWorkspace(page)
 }
 
+test('ACP preparation needs an explicit catalog choice and changing profile clears its key', async ({ page }) => {
+  await useRelayForHttpMocks(page)
+  const digest = 'a'.repeat(64)
+  let providers = [
+    { id: 'gemini-0.74.1', name: `Google Gemini CLI · gemini-0.74.1 · Apache-2.0 · ZIP from https://example.test/gemini-0.74.1.zip · SHA-256 ${digest} · Linux x86-64 Firecracker · YOLO` },
+    { id: 'vibe-3.2.9', name: `Mistral Vibe · vibe-3.2.9 · Apache-2.0 · ZIP from https://example.test/vibe-3.2.9.zip · SHA-256 ${digest} · Linux x86-64 Firecracker · YOLO` },
+    { id: `local-${digest}`, name: `Local · Example · v1 · Linux x86-64 · SHA-256 ${digest}` },
+  ]
+  const account = {
+    id: 'e7fe8bd2-52fc-4ed1-bf96-ef58d79bd908',
+    name: 'Review',
+    provider: 'acp',
+    modelProvider: 'vibe-3.2.9',
+    modelProviderName: providers[1].name,
+    enabled: true,
+    state: 'ready',
+    status: 'ready',
+    activeChatIds: [],
+    maxConcurrentRuns: 1,
+  }
+  const submissions: unknown[] = []
+  await page.route('**/api/accounts/providers/acp', route => route.fulfill({ json: { kind: 'available', providers } }))
+  await page.route('**/api/accounts', (route) => {
+    if (route.request().method() === 'POST') {
+      submissions.push(route.request().postDataJSON())
+      return route.fulfill({ json: { kind: 'connected', account } })
+    }
+
+    return route.fulfill({ json: { accounts: submissions.length ? [account] : [], signIn: null } })
+  })
+  await signIn(page)
+  await page.getByRole('button', { name: 'Add account', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: 'Add an account' })
+  await dialog.getByRole('radio', { name: /^ACP/ }).click()
+  await dialog.getByLabel('Instance name').fill('Review')
+  const search = dialog.getByRole('searchbox', { name: 'Search ACP catalog' })
+  const key = dialog.getByLabel('API key', { exact: true })
+  const connect = dialog.getByRole('button', { name: 'Prepare and connect instance' })
+  await expect(key).toBeDisabled()
+  await expect(connect).toBeDisabled()
+  await dialog.getByRole('radio', { name: /Gemini CLI/ }).check()
+  await expect(dialog.getByText(/Gemini CLI/)).toContainText(digest)
+  expect(await dialog.getByText(/Gemini CLI/).evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true)
+  await key.fill('synthetic-gemini')
+  await search.fill('Mistral 3.2.9')
+  await expect(dialog.getByRole('radio', { name: /Gemini CLI/ })).toHaveCount(0)
+  await expect(key).toHaveValue('')
+  await expect(key).toBeDisabled()
+  await dialog.getByRole('radio', { name: /Vibe/ }).check()
+  await key.fill('synthetic-vibe')
+  expect(submissions).toEqual([])
+  await connect.click()
+  await expect(dialog).toHaveCount(0)
+  expect(submissions).toEqual([{
+    provider: 'acp',
+    name: 'Review',
+    modelProvider: 'vibe-3.2.9',
+    apiKey: 'synthetic-vibe',
+  }])
+
+  // An unavailable saved release must never silently select the first remaining profile.
+  providers = providers.slice(0, 1)
+  await page.getByRole('region', { name: 'ACP accounts' }).getByRole('button', { name: /^Review,/ }).click()
+  await page.getByRole('button', { name: 'Replace API key' }).click()
+  const replacement = page.getByRole('dialog', { name: 'Replace API key' })
+  await expect(replacement).toContainText('The saved profile is unavailable')
+  await expect(replacement.getByLabel('API key', { exact: true })).toBeDisabled()
+  await expect(replacement.getByRole('button', { name: 'Replace API key' })).toBeDisabled()
+})
+
 isolatedWorkspaceTest('paused account quota-window labels meet AA contrast in both themes', async ({ page, workspace }) => {
   await seedCodexAccount(workspace, 'Travel', limits(20, 50), { enabled: false })
   await workspace.api('/api/accounts/refresh', 'POST')

@@ -926,6 +926,16 @@ it('proposes a fallback the agent can run', () => {
   expect(fallbackCandidates({ ...agent, provider: 'claude', access: { ...agent.access, sandbox: 'read-only' } })).toEqual(['codex'])
 })
 
+it('keeps ACP out of both sides of fallback and routes instance errors to model settings', () => {
+  const agent = newAgentDraft()
+  const acp = { ...agent, provider: 'acp' as const, model: 'account/native' }
+  expect(fallbackCandidates(acp)).toEqual([])
+  expect(fallbackProblem({ ...acp, fallback: agent })).toContain('one instance')
+  expect(fallbackProblem({ ...agent, fallback: acp })).toContain('one instance')
+  expect(fallbackProblem(acp)).toBe('')
+  expect(errorSection('Choose an ACP instance.')).toBe('model')
+})
+
 it('saves, removes and merges the fallback model', () => {
   const opus = {
     provider: 'claude',
