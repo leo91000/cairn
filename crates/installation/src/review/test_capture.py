@@ -354,6 +354,69 @@ class Capture(unittest.TestCase):
         self.assertIn("Mixed", str(view["warnings"]))
         self.assertEqual(["a.txt", "copy1.txt", "copy2.txt"], [f["path"] for f in view["files"]])
 
+    def check_integrated_local_branch(self, *operation):
+        self.before()
+        self.git("checkout", "-b", "topic")
+        self.write("a.txt", "local work\n")
+        self.commit("Local work")
+        self.git("checkout", "main")
+        self.git(*operation, "topic")
+        view = self.after()
+        self.assertEqual(["a.txt"], [f["path"] for f in view["files"]])
+        self.assertEqual("local work", view["files"][0]["lines"][-1]["text"])
+        self.assertNotIn("imports excluded", str(view["warnings"]))
+
+    def test_fast_forward_of_branch_created_during_turn(self):
+        self.check_integrated_local_branch("merge", "--ff-only")
+
+    def test_merge_of_branch_created_during_turn(self):
+        self.check_integrated_local_branch("merge", "--no-ff", "--no-edit")
+
+    def test_rebase_onto_branch_created_during_turn(self):
+        self.check_integrated_local_branch("rebase")
+
+    def test_preexisting_local_branch_is_not_current_turn_work(self):
+        self.git("checkout", "-b", "topic")
+        self.write("a.txt", "earlier work\n")
+        self.commit("Earlier work")
+        self.git("checkout", "main")
+        self.before()
+        self.git("merge", "--ff-only", "topic")
+        view = self.after()
+        self.assertEqual([], view["files"])
+        self.assertIn("imports excluded", str(view["warnings"]))
+
+    def test_incoming_branch_excludes_preexisting_prefix_but_keeps_local_suffix(self):
+        self.git("checkout", "-b", "topic")
+        self.write("a.txt", "earlier work\n")
+        self.write("previous.txt", "previous\n")
+        self.commit("Earlier work")
+        self.git("checkout", "main")
+        self.before()
+        self.git("checkout", "topic")
+        self.write("a.txt", "local work\n")
+        self.commit("Local work")
+        self.git("checkout", "main")
+        self.git("merge", "--no-ff", "--no-edit", "topic")
+        view = self.after()
+        self.assertEqual(["a.txt"], [f["path"] for f in view["files"]])
+        self.assertEqual(["earlier work", "local work"],
+                         [line["text"] for line in view["files"][0]["lines"]])
+
+    def test_incoming_branch_excludes_fetched_prefix_after_local_push(self):
+        self.prepare_pull()
+        self.before()
+        self.git("fetch", "origin")
+        self.git("checkout", "-b", "topic", "origin/main")
+        self.write("a.txt", "topic work\n")
+        self.commit("Topic work")
+        self.git("push", "origin", "topic")
+        self.git("checkout", "main")
+        self.git("merge", "--ff-only", "origin/topic")
+        view = self.after()
+        self.assertEqual(["a.txt"], [f["path"] for f in view["files"]])
+        self.assertIn("imports excluded", str(view["warnings"]))
+
     def test_merge_and_rebase_exclude_imports_but_keep_mixed_resolutions(self):
         self.git("checkout", "-b", "topic")
         self.write("a.txt", "topic\n")

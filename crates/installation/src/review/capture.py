@@ -241,7 +241,13 @@ def overlay(committed, snapshot):
 def before(root, key, previous):
     head = resolve("HEAD")
     warnings = set()
-    data = encode(worktree(head, tree(head, warnings), warnings))
+    snapshot = worktree(head, tree(head, warnings), warnings)
+    # Checking out a side branch and returning can visit the same HEAD twice.
+    # Record the bounded sequence of IDs only, never reflog subjects or URLs.
+    snapshot["reflog"] = []
+    with contextlib.suppress(Unavailable):
+        snapshot["reflog"] = [sha for sha, _ in history()]
+    data = encode(snapshot)
     if len(data) > MAX_STATE:
         raise Unavailable
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
@@ -502,7 +508,7 @@ def commit_parents(commit):
     return [line for line in header.splitlines() if line.startswith(b"parent ")]
 
 
-def import_parents(base, head):
+def import_parents(base, head, log):
     # Every transition carries the pre-import topic, incoming tip, and result.
     # Walk back to the turn boundary, then apply the imports oldest first.
     operations = []
@@ -512,7 +518,6 @@ def import_parents(base, head):
     if base == head:
         return operations
 
-    log = list(history())
     cursor = head
     rebased = None
     for index, (sha, action) in enumerate(log):
@@ -561,6 +566,56 @@ def import_parents(base, head):
     return reversed(operations)
 
 
+def turn_commits(start, log):
+    previous = start.get("reflog")
+    current = [sha for sha, _ in log]
+    if previous is None:
+        # Opened mid-turn. Include activity back to the original checkout,
+        # even if the agent later visited that same commit again.
+        if len(current) >= 128 or start["head"] not in current:
+            raise Unavailable
+        boundary = len(current) - 1 - current[::-1].index(start["head"])
+    else:
+        if not previous or previous[0] != start["head"]:
+            raise Unavailable
+        # The original window may no longer fit in the bounded reflog. Require
+        # a unique overlap instead of guessing at a repeated checkout.
+        matches = [i for i in range(len(current))
+                   if (len(current) == 128 or i + len(previous) == len(current))
+                   and len(current) - i >= min(len(previous), 8)
+                   and current[i:] == previous[:len(current) - i]]
+        if len(matches) != 1:
+            raise Unavailable
+        boundary = matches[0]
+    return {sha for sha, action in log[:boundary]
+            if action.startswith((b"commit:", b"commit (", b"cherry-pick:", b"revert:"))
+            or re.match(rb"^(?:rebase|pull(?: .+?)?) \((?:pick|squash|fixup|reword)\):", action)}
+
+
+def incoming_prefix(topic, tip, local):
+    # A branch merged into this checkout is not necessarily external. Stop
+    # before the first local commit, even if the agent already pushed it.
+    if not local:
+        return tip
+    records = git("rev-list", "--parents", "--max-count=8193", tip, "^" + topic, "--")
+    parents = {}
+    for line in records.decode().splitlines():
+        commit, *sources = line.split()
+        parents[commit] = sources
+    if len(parents) > 8192:
+        raise Unavailable
+    authored = local & parents.keys()
+    while tip in authored:
+        authored.remove(tip)
+        if len(parents[tip]) != 1:
+            raise Unavailable
+        tip = parents[tip][0]
+    if authored:
+        # Interleaved imports and edits need evidence beyond a simple prefix.
+        raise Unavailable
+    return tip
+
+
 def merge_text(topic, common, incoming, contents):
     # Reproduce only straightforward textual merges. No checkout attributes,
     # merge drivers or object writes. A conflict exits nonzero, even when a
@@ -590,15 +645,39 @@ def exclude_imports(view, initial, final, start, conflicts, warnings, contents, 
     remaining = 8 * MIB
     conflicts = conflicts | set(start["conflicts"])
     try:
-        for topic_head, tip, integrated in import_parents(start["head"], view["head"]):
+        log = list(history())
+        operations = list(import_parents(start["head"], view["head"], log))
+        if not operations:
+            return
+        local = turn_commits(start, log)
+        for topic_head, tip, integrated in operations:
             if time.monotonic() >= deadline:
                 raise Unavailable
-            common = tree(merge_base(topic_head, tip), warnings)
-            incoming = tree(tip, warnings)
+            base = merge_base(topic_head, tip)
+            prefix = incoming_prefix(topic_head, tip, local)
+            if prefix == base:
+                continue
+            common = tree(base, warnings)
+            incoming = tree(prefix, warnings)
             topic = tree(topic_head, warnings)
             merged = tree(integrated, warnings) if integrated else final
+            blocked = conflicts.copy()
+            if prefix != tip:
+                # Compare to the imported prefix before local edits. Translate
+                # only paths copied verbatim into the integration result.
+                full = tree(tip, warnings)
+                merged = merged.copy()
+                for path in incoming.keys() | full.keys():
+                    if incoming.get(path) == full.get(path):
+                        continue
+                    if topic.get(path) != common.get(path) or merged.get(path) != full.get(path):
+                        blocked.add(path)
+                    elif path in incoming:
+                        merged[path] = incoming[path]
+                    else:
+                        merged.pop(path, None)
             uncertain, removed, remaining = apply_import(
-                initial, common, incoming, topic, merged, conflicts, contents, deadline, remaining,
+                initial, common, incoming, topic, merged, blocked, contents, deadline, remaining,
             )
             mixed |= uncertain
             excluded |= removed
