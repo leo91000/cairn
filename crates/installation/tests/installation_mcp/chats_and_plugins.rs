@@ -1473,3 +1473,145 @@ async fn review_lists_and_personal_authority_are_consistent_on_both_management_t
         "{denied}"
     );
 }
+
+async fn captured_review(s: &Service, chat: &str) -> String {
+    use cairn_installation::config::id;
+    use rusqlite::params;
+
+    let chat = chat.to_owned();
+    s.store
+        .transaction(move |db| {
+            let project = db.save_project(
+                &serde_json::from_value(json!({
+                    "id": id(),
+                    "name": "Checkout",
+                    "path": "/checkout",
+                    "origin": "",
+                    "createdAt": 1,
+                    "revision": id(),
+                }))?,
+                None,
+            )?;
+            let revision = id();
+            let metadata = json!({
+                "revision": revision,
+                "turnId": id(),
+                "projectId": project.id.to_string(),
+                "projectName": project.settings.name,
+                "kind": "turn",
+                "createdAt": "2026-03-04T00:00:00Z",
+                "status": "completed",
+                "provisional": false,
+                "base": "a".repeat(40),
+                "head": "b".repeat(40),
+                "warnings": [],
+                "count": 1,
+            });
+            db.0.execute(
+                "INSERT INTO review_revisions VALUES(?,?,?,?,'turn',?)",
+                params![
+                    revision,
+                    chat,
+                    project.id.to_string(),
+                    project.revision,
+                    metadata.to_string()
+                ],
+            )?;
+            let file = json!({
+                "path": "main.rs",
+                "kind": "added",
+                "binary": false,
+                "truncated": false,
+                "added": 1,
+                "removed": 0,
+            });
+            let lines = json!([{ "newLine": 1, "text": "fn main() {}" }]);
+            db.0.execute(
+                "INSERT INTO review_files VALUES(?,'main.rs',?,?,?)",
+                params![
+                    revision,
+                    "a".repeat(64),
+                    file.to_string(),
+                    lines.to_string()
+                ],
+            )?;
+            Ok(revision)
+        })
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn review_tools_share_patches_but_only_the_reader_can_submit_their_batch_once() {
+    let root = TempDir::new().unwrap();
+    let (s, client, target) = main_client_with_target(&root).await;
+    let chat = text(&target, "chatId");
+    let revision = captured_review(&s, chat).await;
+    let request = |action: &str| json!({ "chatId": chat, "action": action, "revision": revision });
+    for internal in [false, true] {
+        let read = client.caller(internal, &["read"]);
+        let listed = read(
+            "read_chat_review",
+            json!({ "chatId": chat, "action": "list" }),
+        )
+        .await;
+        assert_eq!(result(&listed)["revisions"][0]["revision"], revision);
+
+        let mut file = request("file");
+        file["path"] = "main.rs".into();
+        let patch = read("read_chat_review", file).await;
+        assert_eq!(result(&patch)["lines"][0]["text"], "fn main() {}");
+
+        let guide = read("read_chat_review", request("guide")).await;
+        assert_eq!(result(&guide)["revision"]["revision"], revision);
+        assert!(text(result(&guide), "guide").contains("main.rs:1"));
+    }
+
+    let mut mark = request("mark");
+    mark["path"] = "main.rs".into();
+    mark["read"] = true.into();
+    let marked = public_call(&s, &["manage"], "update_chat_review", mark).await;
+    assert_eq!(result(&marked)["files"][0]["read"], true);
+
+    let mut draft = request("draft");
+    cairn_installation::store::merge(
+        &mut draft,
+        &json!({
+            "id": cairn_installation::config::id(),
+            "path": "main.rs",
+            "side": "new",
+            "line": 1,
+            "comment": "Handle startup errors",
+        }),
+    );
+    let saved = public_call(&s, &["manage"], "update_chat_review", draft).await;
+    let reopened = public_call(&s, &["read"], "read_chat_review", request("open")).await;
+    assert_eq!(result(&reopened), result(&saved));
+    assert_eq!(result(&reopened)["drafts"][0]["excerpt"], "fn main() {}");
+    assert_eq!(result(&reopened)["files"][0]["read"], true);
+
+    let shared = client.call("read_chat_review", request("open")).await;
+    assert_eq!(result(&shared)["drafts"], json!([]));
+    assert_eq!(result(&shared)["files"][0]["read"], false);
+    assert_eq!(result(&shared)["version"], "");
+
+    let mut send = request("send");
+    send["version"] = result(&saved)["version"].clone();
+    let denied = client.call("send_chat_review", send.clone()).await;
+    assert_eq!(denied["result"]["isError"], true, "{denied}");
+    let denied = public_call(&s, &["manage"], "send_chat_review", send.clone()).await;
+    assert_eq!(denied["result"]["isError"], true, "{denied}");
+
+    for _ in 0..2 {
+        let sent = public_call(&s, &["run"], "send_chat_review", send.clone()).await;
+        assert_eq!(result(&sent)["drafts"], json!([]));
+    }
+    let chat = chat.to_owned();
+    let messages = s
+        .store
+        .read(move |db| db.conversation_messages(&chat))
+        .await
+        .unwrap();
+    assert_eq!(messages.len(), 1);
+    assert!(messages[0].text.contains("Handle startup errors"));
+}
