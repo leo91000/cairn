@@ -41,6 +41,7 @@ impl Db<'_> {
 
     /// A block reported mid-turn can still be resolved before completion.
     /// Inspect its final value only when a reminder is actually waiting.
+    /// Successful compaction restores the previous outcome without a new turn.
     pub(crate) fn wake_blocked_snoozes(&self, chat_id: &str) -> Result<()> {
         self.0
             .prepare_cached(
@@ -48,9 +49,14 @@ impl Db<'_> {
              WHERE chat_id=?1 AND wake_on='attention' AND snoozed_until>?2
                AND EXISTS (SELECT 1 FROM conversation_executions e
                            WHERE e.chat_id=account_snoozes.chat_id
+                             AND json_extract(e.boundary,'$.chatExecution.operation') IS NOT ?3
                              AND json_extract(e.boundary,'$.outcome.status')='blocked')",
             )?
-            .execute(params![chat_id, crate::config::now()])?;
+            .execute(params![
+                chat_id,
+                crate::config::now(),
+                crate::chats::COMPACT
+            ])?;
         Ok(())
     }
 

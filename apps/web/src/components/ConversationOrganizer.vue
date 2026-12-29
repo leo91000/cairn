@@ -14,7 +14,7 @@ import {
 import { organizeChats } from '../../../../packages/contracts/generated/organizeChats'
 import { analytics } from '../analytics'
 import { api, state } from '../api'
-import { filteredConversations } from '../conversation-organizer'
+import { filteredConversations, projectChoices } from '../conversation-organizer'
 import { filViews } from '../signal'
 import ConversationMatches from './ConversationMatches.vue'
 import ConversationQueue from './ConversationQueue.vue'
@@ -38,6 +38,7 @@ const processing = ref(false)
 const busy = computed(() => saving.value || processing.value)
 const error = ref('')
 const all = computed(() => filViews(props.fil).all)
+const projects = computed(() => projectChoices(state.projects, all.value))
 const agents = computed(() => new Map(all.value.map(item => [item.agentKey, item.agent])))
 const items = computed(() => groupId.value && !group.value
   ? []
@@ -150,8 +151,8 @@ onBeforeUnmount(() => {
           <option value="">
             All projects
           </option>
-          <option v-for="project in state.projects" :key="project.id" :value="project.id">
-            {{ project.name }}
+          <option v-for="[id, project] in projects" :key="id" :value="id">
+            {{ project }}
           </option>
         </select>
         <select v-model="agentId" aria-label="Filter by agent" :disabled="busy">

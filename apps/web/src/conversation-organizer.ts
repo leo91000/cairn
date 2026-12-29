@@ -6,6 +6,17 @@ import { isUnread } from './signal'
 export type QueueView = 'all' | 'needs' | 'unread' | 'snoozed'
 export type QueueSort = 'priority' | 'newest' | 'oldest' | 'title'
 
+// Completed chats keep their project identity after it leaves the catalog.
+export function projectChoices(projects: { id: string, name: string }[], items: FilItem[]) {
+  const choices = new Map(projects.map(project => [project.id, project.name]))
+  for (const item of items) {
+    if (item.projectId && !choices.has(item.projectId))
+      choices.set(item.projectId, item.project || 'Former project')
+  }
+
+  return choices
+}
+
 export function filteredConversations(items: FilItem[], projectId: string, agentId: string, group?: ConversationGroup) {
   const members = group && new Set(group.chatIds)
   return items.filter(item => (!projectId || item.projectId === projectId)

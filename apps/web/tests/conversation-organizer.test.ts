@@ -13,6 +13,7 @@ import {
   conversationQueue,
   filteredConversations,
   matchingTitles,
+  projectChoices,
   sameObservation,
 } from '../src/conversation-organizer'
 import { useConversationSearch } from '../src/conversation-search'
@@ -54,6 +55,15 @@ it('intersects group membership with project, agent and the visible list', () =>
   expect(filteredConversations([a, b, c], '', '', group)).toEqual([a, c])
   expect(filteredConversations([a, b, c], 'team', 'writer', group)).toEqual([a])
   expect(filteredConversations([a, b, c], 'team', 'custom', group)).toEqual([])
+})
+
+it('offers retained chats from former projects without overriding current names', () => {
+  const previous = item('one', { projectId: 'old', project: 'Deployment' })
+  const current = item('two', { projectId: 'new', project: 'Old name' })
+  const rows = [previous, current, item('other')]
+  const choices = projectChoices([{ id: 'new', name: 'Current' }], rows)
+  expect([...choices]).toEqual([['new', 'Current'], ['old', 'Deployment']])
+  expect(filteredConversations(rows, 'old', '')).toEqual([previous])
 })
 
 it('keeps queue order stable until refreshed, while respecting eligibility and observed reads', () => {

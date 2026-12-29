@@ -2138,3 +2138,61 @@ async fn attention_waits_for_a_pending_question_or_a_final_block() {
         assert_eq!(reminder["unread"], true, "{reminder}");
     }
 }
+
+#[tokio::test]
+async fn successful_compaction_does_not_repeat_a_blocked_turn_for_attention_reminders() {
+    let app = App::new().await;
+    let chat = app.finished_chat().await;
+    let chat_id = text(&chat, "id");
+    let change = async |patch: Value| {
+        app.service
+            .store
+            .change_run_fixture(chat_id, patch)
+            .await
+            .unwrap()
+    };
+    let blocked = json!({ "status": "blocked", "reason": "Needs a decision." });
+    let previous = change(json!({ "outcome": blocked })).await;
+    let until = now() + 60_000;
+    let action = json!({
+        "kind": "wait",
+        "trigger": "attention",
+        "finishedAt": now(),
+        "until": until,
+    });
+    let (status, response) = app.snooze(&app.owner, chat_id, action).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+
+    change(json!({
+        "status": "running",
+        "finishedAt": null,
+        "chatExecution": { "operation": "compact" },
+        "outcome": null,
+    }))
+    .await;
+    change(json!({
+        "status": "succeeded",
+        "finishedAt": previous["finishedAt"],
+        "outcome": blocked,
+    }))
+    .await;
+    let listed = app.get(&app.owner, "/api/chats").await;
+    assert_eq!(find(&listed, "id", chat_id)["snoozedUntil"], until);
+
+    change(json!({
+        "status": "running",
+        "finishedAt": null,
+        "chatExecution": { "operation": null },
+        "outcome": null,
+    }))
+    .await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    change(json!({
+        "status": "succeeded",
+        "finishedAt": now(),
+        "outcome": blocked,
+    }))
+    .await;
+    let listed = app.get(&app.owner, "/api/chats").await;
+    assert_eq!(find(&listed, "id", chat_id)["unread"], true);
+}
