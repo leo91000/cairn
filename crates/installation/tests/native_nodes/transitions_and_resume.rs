@@ -717,7 +717,7 @@ async fn edited_profile_cannot_move_a_pinned_acp_session_to_native() {
                 session_id: Some(Some("saved-acp".into())),
                 placement: Some(Box::new(
                     cairn_installation::nodes::run_placement::PlacementChanges {
-                        node_id: Some(vm["id"].as_str().unwrap().into()),
+                        node_id: Some(vm["id"].as_str().map(str::to_owned)),
                         ..Default::default()
                     },
                 )),
