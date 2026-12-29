@@ -296,6 +296,86 @@ class Capture(unittest.TestCase):
     def test_pull_on_main_then_merge_into_topic(self):
         self.check_pull_on_other_branch("merge", "--no-edit")
 
+    def prepare_divergent_topic(self):
+        self.write("a.txt", "upstream\na\nb\nc\n")
+        self.write("only-main.txt", "main\n")
+        self.commit("Existing main changes")
+        self.git("checkout", "-b", "topic", self.root)
+        self.write("a.txt", "a\nb\ntopic\n")
+        self.write("only-topic.txt", "topic\n")
+        self.commit("Existing topic changes")
+
+    def check_visited_integration(self, *operation):
+        self.prepare_divergent_topic()
+        self.before()
+        self.git("switch", "main")
+        self.git("switch", "topic")
+        self.git(*operation, "main")
+        clean = self.after("progress")
+        self.assertEqual([], clean["files"])
+        self.assertEqual(["Unchanged upstream imports excluded."], clean["warnings"])
+
+        self.write("a.txt", "upstream\na\nb\nturn edit\n")
+        self.commit("Edit after integration")
+        view = self.after()
+        self.assertEqual(["a.txt"], [f["path"] for f in view["files"]])
+        edit = view["files"][0]
+        self.assertEqual((1, 1), (edit["added"], edit["removed"]))
+        self.assertEqual(["topic", "turn edit"], [line["text"] for line in edit["lines"][-2:]])
+        self.assertEqual(clean["warnings"], view["warnings"])
+
+    def test_visit_main_before_clean_merge_and_later_edit(self):
+        self.check_visited_integration("merge", "--no-edit")
+
+    def test_visit_main_before_clean_rebase_and_later_edit(self):
+        self.check_visited_integration("rebase")
+
+    def test_direct_divergent_checkout_preserves_dirty_baseline_and_actual_deletion(self):
+        self.prepare_divergent_topic()
+        self.git("switch", "main")
+        self.write("b.txt", "dirty before switch\n")
+        self.before()
+        self.git("switch", "topic")
+        clean = self.after("progress")
+        self.assertEqual([], clean["files"])
+        self.assertEqual(["Unchanged upstream imports excluded."], clean["warnings"])
+        self.assertEqual(["b.txt"], [f["path"] for f in self.comparison(clean, "local")["files"]])
+
+        self.write("a.txt", "a\nb\nturn edit\n")
+        self.write("b.txt", "new work\n")
+        self.git("rm", "only-topic.txt")
+        view = self.after()
+        self.assertEqual(["a.txt", "b.txt", "only-topic.txt"], [f["path"] for f in view["files"]])
+        self.assertEqual("topic", view["files"][0]["lines"][-2]["text"])
+        self.assertEqual("dirty before switch", view["files"][1]["lines"][0]["text"])
+        self.assertEqual("deleted", view["files"][2]["kind"])
+
+    def test_rebase_onto_starting_branch_after_divergent_checkout(self):
+        self.prepare_divergent_topic()
+        self.git("switch", "main")
+        self.before()
+        self.git("switch", "topic")
+        self.write("local.txt", "local\n")
+        self.commit("Local change")
+        self.git("rebase", "main")
+        view = self.after()
+        self.assertEqual(["local.txt"], [f["path"] for f in view["files"]])
+        self.assertEqual(["Unchanged upstream imports excluded."], view["warnings"])
+
+    def test_visited_branch_conflict_resolution_stays_visible(self):
+        self.prepare_divergent_topic()
+        self.before()
+        self.git("switch", "main")
+        self.git("switch", "topic")
+        self.write("a.txt", "conflict\n")
+        self.commit("Competing edit")
+        self.git("merge", "--no-edit", "main", status=1)
+        self.git("checkout", "--theirs", "a.txt")
+        self.commit("Resolve by accepting incoming changes")
+        view = self.after()
+        self.assertEqual(["a.txt"], [f["path"] for f in view["files"]])
+        self.assertIn("Mixed", str(view["warnings"]))
+
     def check_same_file_import(self, operation, dirty=False):
         self.write("a.txt", "upstream\na\nb\nc\n")
         self.commit("Upstream insert")
@@ -763,6 +843,15 @@ class Capture(unittest.TestCase):
         self.git("worktree", "remove", "../linked")
         self.git("branch", "-d", "linked-topic")
         self.assertTrue(self.assert_linked_edit()["warnings"])
+
+    def test_checkout_of_unverified_commit_preserves_work_and_warns(self):
+        self.before()
+        tip = self.commit_in_worktree()
+        self.git("worktree", "remove", "../linked")
+        self.git("branch", "-D", "linked-topic")
+        self.git("checkout", "-b", "recovered", tip)
+        view = self.assert_linked_edit()
+        self.assertIn("origin could not be verified", str(view["warnings"]))
 
     def test_detached_linked_worktree_rebase_preserves_local_commit(self):
         self.before()

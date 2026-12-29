@@ -612,22 +612,35 @@ def commit_parents(commit):
     return [line for line in header.splitlines() if line.startswith(b"parent ")]
 
 
+BranchHistory = collections.namedtuple("BranchHistory", "checkout imports")
+
+
 def integrated_imports(paths, topic, incoming, result):
     operation = topic, incoming, result
-    if incoming not in paths:
-        return paths[topic] | {operation: ()}
-    if merge_base(topic, incoming) == topic:
+    current = paths[topic]
+    other = paths.get(incoming)
+    if other and merge_base(topic, incoming) == topic:
         # A fast-forward or --no-ff wrapper of a branch that already
         # contains the destination has no new imports of its own.
-        return paths[incoming]
+        return other
+    if not other or other.checkout == incoming:
+        # Visiting the incoming tip earlier did not merge it. Compare the
+        # two sides against the result of this actual integration.
+        return BranchHistory(current.checkout, current.imports | {operation: ()})
 
     # An actual three-way merge can resolve conflicts. Only carry imports
     # from the other branch through cleanly merged paths. Each operation
     # maps to the subsequent integrations that must be checked for conflicts.
-    combined = paths[topic].copy()
-    for change, guards in paths[incoming].items():
+    combined = current.imports.copy()
+    if other.checkout != current.checkout:
+        # Bring across the changes already on the other branch from its
+        # common ancestor. Its missing files are not destination deletions.
+        common = merge_base(topic, other.checkout)
+        if common != other.checkout:
+            combined.setdefault((common, other.checkout, other.checkout), (operation,))
+    for change, guards in other.imports.items():
         combined.setdefault(change, guards + (operation,))
-    return combined
+    return BranchHistory(current.checkout, combined)
 
 
 def import_parents(base, head, log):
@@ -635,11 +648,11 @@ def import_parents(base, head, log):
     # A checkout can leave a branch and later return to it via either a
     # fast-forward or a merge. Neither operation invalidates the history
     # of the branch being integrated, including a rebase that rewrote it.
-    paths = {base: {}}
+    paths = {base: BranchHistory(base, {})}
     parents = {}
     pending = resolve("MERGE_HEAD")
     if head == base and not pending:
-        return {}
+        return paths[base]
     commits = sorted({sha for sha, _ in log})
     records = git("rev-list", "--parents", "--no-walk=unsorted", *commits, "--")
     for record in records.decode().splitlines():
@@ -675,14 +688,15 @@ def import_parents(base, head, log):
             raise Unavailable
 
         if action.startswith(b"checkout: "):
-            # A first visit may bring in pre-existing changes. The incoming
-            # history check below still requires independent proof of origin.
-            paths.setdefault(sha, {(base, sha, sha): ()})
+            # A checkout selects a different starting tree. Its origin
+            # still needs verification before it can replace the baseline.
+            paths.setdefault(sha, BranchHistory(sha, {}))
             continue
         if re.fullmatch(rb"(?:pull|merge)(?: .*)?: Fast-forward", action):
             if merge_base(previous, sha) != previous:
                 raise Unavailable
-            paths.setdefault(sha, paths[previous] | {(previous, sha, sha): ()})
+            if sha not in paths:
+                paths[sha] = integrated_imports(paths, previous, sha, sha)
             continue
         if action.startswith(b"commit (amend):"):
             if commit_parents(sha) != commit_parents(previous):
@@ -762,7 +776,7 @@ def turn_commits(start, log, boundary):
     return local - known, known | fetched | initial
 
 
-def incoming_prefix(topic, tip, local, verified):
+def incoming_prefix(topic, tip, local, verified, checkout=False):
     # A branch merged into this checkout is not necessarily external. Stop
     # before the first local commit, even if the agent already pushed it.
     records = git("rev-list", "--parents", "--max-count=8193", tip, "^" + topic, "--")
@@ -794,7 +808,7 @@ def incoming_prefix(topic, tip, local, verified):
         # A second parent also carries unverified work. It cannot safely
         # be treated as an upstream import.
         raise Unavailable
-    return tip if tip in parents else None, list(reversed(nested)), uncertain
+    return tip if checkout or tip in parents else None, list(reversed(nested)), uncertain
 
 
 def integration_conflicts(common, topic, full, merged, contents, deadline):
@@ -894,10 +908,25 @@ def exclude_imports(view, initial, final, start, conflicts, warnings, contents, 
     try:
         log = list(history())
         boundary = turn_boundary(start, log)
-        operations = import_parents(start["head"], view["head"], log[:boundary + 1])
-        if not operations:
+        branch = import_parents(start["head"], view["head"], log[:boundary + 1])
+        operations = branch.imports
+        if not operations and branch.checkout == start["head"]:
             return
         local, verified = turn_commits(start, log, boundary)
+        if branch.checkout != start["head"]:
+            # Switching to a divergent branch can remove files that existed
+            # only on the previous branch. Compare from the verified starting
+            # tree of the selected branch, carrying over the original dirty
+            # paths. Any local or unverified suffix stays visible.
+            prefix, nested, unverified = incoming_prefix(
+                start["head"], branch.checkout, local, verified, checkout=True,
+            )
+            checkout = overlay(tree(prefix, warnings), start)
+            if checkout != initial:
+                initial.clear()
+                initial.update(checkout)
+                excluded = True
+            operations = dict.fromkeys(nested, ()) | operations
         for (topic_head, tip, integrated), guards in operations.items():
             if time.monotonic() >= deadline:
                 raise Unavailable
