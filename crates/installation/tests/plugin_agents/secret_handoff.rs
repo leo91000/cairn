@@ -623,6 +623,36 @@ async fn both_management_tools_can_validate_and_revoke_but_never_approve() {
             result["result"]["structuredContent"]["result"]["valid"],
             true
         );
+        let mut save = profile.clone();
+        save["action"] = json!("save");
+        save["name"] = json!("Browser login");
+        save["verification"] =
+            result["result"]["structuredContent"]["result"]["verification"].clone();
+        let saved = call(references, save).await;
+        no_values(&saved);
+        assert_ne!(saved["result"]["isError"], true, "{saved}");
+        let query = json!({ "action": "list", "agentId": MAIN_AGENT_ID });
+        let listed = call(references, query.clone()).await;
+        no_values(&listed);
+        let catalog = &listed["result"]["structuredContent"]["result"];
+        assert_eq!(*catalog, b.post(REFERENCES, query).await);
+        let choice = &catalog["profiles"][0];
+        assert_eq!(choice["reference"], FIELD);
+        let deleted = call(
+            references,
+            json!({
+                "action": "delete",
+                "agentId": MAIN_AGENT_ID,
+                "profileId": choice["profileId"],
+                "revision": choice["revision"],
+            }),
+        )
+        .await;
+        no_values(&deleted);
+        assert_ne!(deleted["result"]["isError"], true);
+        let remaining = b.post(REFERENCES, json!({ "action": "list" })).await;
+        assert_eq!(remaining["profiles"], json!([]));
+
         let request = id();
         b.create(&request).await;
         let mut approval = b.approval(&request).await;
