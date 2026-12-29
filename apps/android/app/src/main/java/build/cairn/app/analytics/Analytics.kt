@@ -251,6 +251,12 @@ class PostHogClient(
     }
 
     // Correlation lives only in this client. Neither ID goes into the event.
+    internal fun reviewOpened() = track("code_review_opened")
+
+    internal fun reviewSent() = track("code_review_sent")
+
+    internal fun reviewGuided() = track("code_review_guided")
+
     internal fun turnSent(chatId: String, messageId: String) {
         synchronized(lock) {
             if (!enabled || !isConfigured || messageId.isEmpty() || messageId in turns) return
