@@ -388,8 +388,14 @@ test.describe('Model comparison', () => {
             expect(input.requestId).toMatch(/^[a-f0-9-]{36}$/)
             expect(input.candidateId).toBe('deep')
             retries.push(input.requestId)
-            if (retries.length === 1)
+            if (retries.length === 1) {
+              // The server accepted the retry, but it failed again before the next read.
+              results.candidates[1].error = 'Retry failed again'
               return route.abort()
+            }
+            if (input.requestId === retries[0])
+              return route.fulfill({ json: results })
+
             Object.assign(results.candidates[1], {
               state: 'complete',
               canRetry: false,
@@ -475,10 +481,17 @@ test.describe('Model comparison', () => {
     expect(starts[2]).toBe(starts[1])
     await view.getByRole('button', { name: 'Retry B' }).click()
     await expect(view.getByRole('alert')).toBeVisible()
+    await expect(view).toContainText('Retry failed again')
+    await page.reload()
+    await expect(view).toContainText('Retry failed again')
     await view.getByRole('button', { name: 'Confirm retry for B' }).click()
-    await expect(view).toContainText('Different from request')
+    await expect(view.getByRole('button', { name: 'Retry B' })).toBeEnabled()
     expect(retries).toHaveLength(2)
     expect(retries[1]).toBe(retries[0])
+    await view.getByRole('button', { name: 'Retry B' }).click()
+    await expect(view).toContainText('Different from request')
+    expect(retries).toHaveLength(3)
+    expect(retries[2]).not.toBe(retries[0])
     await expect(view).toContainText('Changes reported')
     await expect(view).toContainText('B only')
     await expect(view.getByRole('rowheader').last()).toHaveText(/printf 'a {2}b'/, { useInnerText: true })

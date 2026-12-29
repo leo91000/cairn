@@ -2572,6 +2572,7 @@ function key(event: KeyboardEvent) {
             v-else-if="detail?.isComparison"
             :key="detail.id"
             :chat-id="detail.id"
+            :scope="workspaceDraftStorageScope(draftScope)"
             :read-only="readOnly || !selectedAgent?.access.delegation || !panelProject || !worksIn(selectedAgent, panelProject.id)"
           />
           <div v-else-if="starting && phone" class="chat-chooser flex min-h-0 flex-1 flex-col overflow-auto px-6 pb-[8vh] pt-8 text-center phone:px-2 phone:py-5">

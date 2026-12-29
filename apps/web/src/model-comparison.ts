@@ -51,8 +51,7 @@ export function testPlan(commands: string) {
   return { tests, error }
 }
 
-// Preserve pending retries and scroll position across navigation to a candidate and back.
-export const comparisonRetryReceipts = new Map<string, string>()
+// Preserve scroll position across navigation to a candidate and back.
 export const comparisonPositions = new Map<string, number>()
 
 export const comparisonStates: Record<string, string> = {
@@ -88,25 +87,62 @@ export function fileChanges(candidates: Pick<ComparisonResult, 'added' | 'remove
   ]
 }
 
-// A lost acknowledgement must survive reopening the dialog or reloading this tab.
+// If tab storage is unavailable, retain pending requests across in-app navigation.
+const memoryReceipts = new Map<string, string>()
+
+function comparisonReceipt(key: string) {
+  function pending() {
+    try {
+      return sessionStorage.getItem(key) || memoryReceipts.get(key)
+    }
+    catch {
+      return memoryReceipts.get(key)
+    }
+  }
+
+  function begin() {
+    const previous = pending()
+    if (previous)
+      return previous
+
+    const requestId = crypto.randomUUID()
+    try {
+      sessionStorage.setItem(key, requestId)
+    }
+    catch {
+      if (memoryReceipts.size >= 64)
+        memoryReceipts.delete(memoryReceipts.keys().next().value!)
+      memoryReceipts.set(key, requestId)
+    }
+    return requestId
+  }
+
+  function clear(requestId?: string) {
+    if (requestId && pending() !== requestId)
+      return
+    memoryReceipts.delete(key)
+    try {
+      sessionStorage.removeItem(key)
+    }
+    catch {}
+  }
+
+  return { pending, begin, clear }
+}
+
+export function comparisonRetryReceipt(scope: string, candidateId: string) {
+  return comparisonReceipt(`cairn-model-comparison-retry:${scope}:${candidateId}`)
+}
+
 // Keep only a digest and a UUID in session storage, never the task or commands.
 export async function comparisonAttempt(input: object, scope: string) {
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(input)))
-  const key = `cairn-model-comparison:${scope}:${Array.from(new Uint8Array(digest)).join('.')}`
-  let requestId: string = crypto.randomUUID()
-  try {
-    requestId = sessionStorage.getItem(key) || requestId
-    sessionStorage.setItem(key, requestId)
-  }
-  catch { /* The dialog still reuses the same request while it is open. */ }
-
+  const receipt = comparisonReceipt(`cairn-model-comparison:${scope}:${Array.from(new Uint8Array(digest)).join('.')}`)
+  const requestId = receipt.begin()
   return {
     requestId,
     confirmed() {
-      try {
-        sessionStorage.removeItem(key)
-      }
-      catch {}
+      receipt.clear(requestId)
     },
   }
 }

@@ -2,6 +2,7 @@ import type { CodingAgentModel } from '../../../packages/contracts/models'
 import { expect, it, vi } from 'vitest'
 import {
   comparisonAttempt,
+  comparisonRetryReceipt,
   comparisonStates,
   fileChanges,
   inheritedChoice,
@@ -73,13 +74,18 @@ it('only identifies exclusive files when both candidates reported a diff', () =>
   ])
 })
 
-it('retains the request ID across an uncertain launch without saving task text', async () => {
+function stubSessionStorage() {
   const storage = new Map<string, string>()
   vi.stubGlobal('sessionStorage', {
     getItem: storage.get.bind(storage),
     setItem: storage.set.bind(storage),
     removeItem: storage.delete.bind(storage),
   })
+  return storage
+}
+
+it('retains the request ID across an uncertain launch without saving task text', async () => {
+  const storage = stubSessionStorage()
   try {
     const input = { task: 'private task', tests: ['private command'], revision: 'abc' }
     const first = await comparisonAttempt(input, 'scope')
@@ -89,6 +95,47 @@ it('retains the request ID across an uncertain launch without saving task text',
     expect((await comparisonAttempt({ ...input, revision: 'def' }, 'scope')).requestId).not.toBe(first.requestId)
     first.confirmed()
     expect((await comparisonAttempt(input, 'scope')).requestId).not.toBe(first.requestId)
+  }
+  finally {
+    vi.unstubAllGlobals()
+  }
+})
+
+it('isolates pending retries by workspace scope and candidate until confirmation', () => {
+  const storage = stubSessionStorage()
+  try {
+    const first = comparisonRetryReceipt('account:installation', 'candidate')
+    const requestId = first.begin()
+    expect([...storage.values()]).toEqual([requestId])
+    expect(comparisonRetryReceipt('other:installation', 'candidate').pending()).toBeUndefined()
+    expect(comparisonRetryReceipt('account:other', 'candidate').pending()).toBeUndefined()
+    expect(comparisonRetryReceipt('account:installation', 'other').pending()).toBeUndefined()
+
+    const reopened = comparisonRetryReceipt('account:installation', 'candidate')
+    expect(reopened.begin()).toBe(requestId)
+    reopened.clear(requestId)
+    expect(storage.size).toBe(0)
+
+    const next = reopened.begin()
+    expect(next).not.toBe(requestId)
+    first.clear(requestId)
+    expect(reopened.pending()).toBe(next)
+    reopened.clear()
+    expect(storage.size).toBe(0)
+  }
+  finally {
+    vi.unstubAllGlobals()
+  }
+})
+
+it('retains a pending retry across navigation when tab storage is unavailable', () => {
+  vi.stubGlobal('sessionStorage', undefined)
+  try {
+    const requestId = comparisonRetryReceipt('scope', 'candidate').begin()
+    const reopened = comparisonRetryReceipt('scope', 'candidate')
+    expect(reopened.begin()).toBe(requestId)
+    reopened.clear()
+    expect(reopened.pending()).toBeUndefined()
   }
   finally {
     vi.unstubAllGlobals()

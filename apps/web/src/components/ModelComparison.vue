@@ -17,11 +17,11 @@ import { api, ApiError, apiOnce } from '../api'
 import { ArrowUpRight, GitBranch, RefreshCw } from '../icons'
 import {
   choiceLabel,
+  comparisonRetryReceipt,
   comparisonStates,
   fileChanges,
   inProgress,
   comparisonPositions as positions,
-  comparisonRetryReceipts as retryReceipts,
 } from '../model-comparison'
 import { duration } from '../time'
 import { chatPath } from '../workspace-links'
@@ -29,7 +29,7 @@ import Icon from './Icon.vue'
 import UiAlert from './UiAlert.vue'
 import UiButton from './UiButton.vue'
 
-const props = defineProps<{ chatId: string, readOnly: boolean }>()
+const props = defineProps<{ chatId: string, scope: string, readOnly: boolean }>()
 
 const router = useRouter()
 const scroll = ref<HTMLElement>()
@@ -47,6 +47,13 @@ const labels = ['A', 'B']
 let timer: ReturnType<typeof setTimeout> | undefined
 let generation = 0
 
+function clearClosedRetries(result: ModelComparison, stopBoth = false) {
+  for (const item of result.candidates) {
+    if (stopBoth || result.stopped || result.selectedId || item.state === 'stopped')
+      comparisonRetryReceipt(props.scope, item.chatId).clear()
+  }
+}
+
 function schedule() {
   clearTimeout(timer)
   if (!document.hidden)
@@ -63,6 +70,7 @@ async function refresh() {
     if (current !== generation)
       return
     const initial = !comparison.value
+    clearClosedRetries(result)
     comparison.value = result
     error.value = ''
     if (initial) {
@@ -96,27 +104,19 @@ async function update(action: 'choose' | 'retry' | 'stop', candidateId?: string)
   updateError.value = ''
   try {
     // A retry can finish and fail again before a lost acknowledgement is recovered.
-    if (action === 'retry' && candidateId && !retryReceipts.has(candidateId)) {
-      if (retryReceipts.size >= 64)
-        retryReceipts.delete(retryReceipts.keys().next().value!)
-      retryReceipts.set(candidateId, crypto.randomUUID())
-    }
-
+    const receipt = candidateId ? comparisonRetryReceipt(props.scope, candidateId) : undefined
+    const requestId = action === 'retry' ? receipt?.begin() : undefined
     const result = await updateModelComparison(api, {
       chatId: props.chatId,
       action,
       candidateId,
-      requestId: action === 'retry' && candidateId ? retryReceipts.get(candidateId) : undefined,
+      requestId,
     })
+    receipt?.clear(requestId)
+    clearClosedRetries(result, action === 'stop' && !candidateId)
     if (current !== generation)
       return
     comparison.value = result
-    if (candidateId)
-      retryReceipts.delete(candidateId)
-    if (result.selectedId || result.stopped) {
-      for (const item of result.candidates)
-        retryReceipts.delete(item.chatId)
-    }
 
     if (action === 'choose' && candidateId && result.selectedId === candidateId) {
       analytics.track('model_comparison_chosen')
@@ -312,7 +312,7 @@ function differentModel(item: ComparisonResult) {
                   :disabled="busy"
                   @click="update('retry', item.chatId)"
                 >
-                  {{ retryReceipts.has(item.chatId) ? 'Confirm retry for' : 'Retry' }} {{ labels[index] }}
+                  {{ comparisonRetryReceipt(scope, item.chatId).pending() ? 'Confirm retry for' : 'Retry' }} {{ labels[index] }}
                 </UiButton>
               </template>
               <UiButton
