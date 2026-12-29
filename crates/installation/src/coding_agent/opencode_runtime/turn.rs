@@ -534,8 +534,14 @@ struct Turn<'a> {
     settling: bool,
 }
 
+enum Delivery {
+    Initial,
+    Resumed,
+    Transcript,
+}
+
 impl Turn<'_> {
-    async fn deliver(&mut self, id: &str, resumed: bool) -> Result<()> {
+    async fn deliver(&mut self, id: &str, delivery: Delivery) -> Result<()> {
         if self.receipt.operational_notices.contains(id) {
             return Ok(());
         }
@@ -543,7 +549,7 @@ impl Turn<'_> {
         if first {
             self.receipt.save(&self.receipt_path).await?;
         }
-        if first || resumed {
+        if first || matches!(delivery, Delivery::Resumed) {
             emit(
                 &self.events,
                 json!({
@@ -552,7 +558,11 @@ impl Turn<'_> {
                 }),
             )
             .await?;
-            if let Some(event) = crate::coding_agent::comparison_accepted(self.plan, id) {
+            // An interrupted manager can discover a completed answer from
+            // the transcript before ever waking the replacement engine.
+            if !matches!(delivery, Delivery::Transcript)
+                && let Some(event) = crate::coding_agent::comparison_accepted(self.plan, id)
+            {
                 emit(&self.events, event).await?;
             }
         }
@@ -809,7 +819,7 @@ impl Turn<'_> {
         let mut seen = HashSet::new();
         for (id, wire) in self.receipt.submissions.clone().into_iter().rev() {
             if seen.insert(id.clone()) && received.contains(&wire) {
-                self.deliver(&id, true).await?;
+                self.deliver(&id, Delivery::Resumed).await?;
             }
         }
         Ok(Recovery::Resumed)
@@ -1104,7 +1114,15 @@ impl Turn<'_> {
                         .resumed_prompt
                         .take_if(|pending| pending == wire)
                         .is_some();
-                    self.deliver(&id.clone(), resumed).await?;
+                    self.deliver(
+                        &id.clone(),
+                        if resumed {
+                            Delivery::Resumed
+                        } else {
+                            Delivery::Initial
+                        },
+                    )
+                    .await?;
                 }
             }
             "session.execution.started" if !self.started => {
@@ -1524,7 +1542,15 @@ impl Turn<'_> {
                     "OpenCode could not confirm the follow-up in the saved history.",
                 ));
             }
-            self.deliver(&id, false).await?;
+            self.deliver(
+                &id,
+                if recovering {
+                    Delivery::Transcript
+                } else {
+                    Delivery::Initial
+                },
+            )
+            .await?;
             if !later.contains(&id) {
                 self.pending.remove(&id);
             }

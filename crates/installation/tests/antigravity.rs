@@ -449,9 +449,11 @@ async fn gemini_keys_stay_private_and_catalogs_group_levels_across_account_kinds
 #[tokio::test]
 async fn a_turn_streams_delivers_replays_its_receipt_and_resumes_the_conversation() {
     let (root, s) = connected(TempDir::new().unwrap(), "antigravity.mjs").await;
-    let input = plan(&root, "gemini-4-neon-high", "Build the status panel");
+    let mut input = plan(&root, "gemini-4-neon-high", "Build the status panel");
+    input["comparison"] = true.into();
     let (result, events) = run(&s, input.clone()).await;
     result.unwrap();
+    assert!(events.iter().any(|e| e["type"] == "comparison.accepted"));
     let conversation = thread(&events);
     assert!(cairn_installation::validation::uuid(&conversation).is_ok());
     assert!(delivered(&events, "initial"));
@@ -549,6 +551,7 @@ async fn a_turn_streams_delivers_replays_its_receipt_and_resumes_the_conversatio
         replayed.push(event);
     }
     assert!(delivered(&replayed, "initial"));
+    assert!(!replayed.iter().any(|e| e["type"] == "comparison.accepted"));
     assert!(
         completed(&replayed, "agent_message")
             .iter()

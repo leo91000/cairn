@@ -330,9 +330,11 @@ async fn native_turn_streams_and_completed_receipt_replays_without_an_engine() {
     let s = service(&root).await;
     connect(&s).await;
     let mut input = plan(&root, "Build the status panel");
+    input["comparison"] = true.into();
     input["opencodeConfig"] = json!({ "fixtureMixedContent": true });
     let (result, events) = run(&s, input.clone()).await;
     result.unwrap();
+    assert!(events.iter().any(|e| e["type"] == "comparison.accepted"));
     assert!(
         events
             .iter()
@@ -371,12 +373,14 @@ async fn native_turn_streams_and_completed_receipt_replays_without_an_engine() {
         opencode_bin: "/nonexistent-opencode".into(),
         ..s.config.clone()
     };
+    input["model"] = "fixture/replacement".into();
     opencode::run(&config, input, tx, CancellationToken::new())
         .await
         .unwrap();
     let mut completed = false;
     let mut answer_completed = false;
     while let Some(event) = rx.recv().await {
+        assert_ne!(event["type"], "comparison.accepted");
         if event["item"]["type"] == "agent_message" {
             assert_eq!(event["item"]["id"], answer_id);
             if event["type"] == "item.completed" {
