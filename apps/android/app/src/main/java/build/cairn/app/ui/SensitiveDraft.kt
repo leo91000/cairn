@@ -18,6 +18,7 @@ import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.hiddenMarker
 import build.cairn.app.data.sensitiveRanges
 import build.cairn.app.data.sensitiveText
+import java.util.UUID
 
 /**
  * Only markers enter the editor (including IME composition, undo and restoration). Values live for
@@ -112,11 +113,31 @@ internal class SensitiveDraft : InputTransformation {
         Analytics.secretReviewed("hide")
     }
 
-    /** Capture only fresh queue text, never an editor restored from saved state. */
-    fun captureQueued(text: String, draft: String = ""): String {
-        val reserved = hiddenMarker.findAll(text).map { it.value }.toMutableSet()
-        hiddenMarker.findAll(draft).forEach { reserved += it.value }
+    fun captureQueued(text: String): String {
+        val reserved = hiddenMarker.findAll(text).map { it.value }.toSet()
         return sensitiveText.replace(text) { capture(it.value, reserved) }
+    }
+
+    /** A failed withdrawal may return the same message again after process restoration. */
+    fun captureReturned(
+        messageId: String,
+        text: String,
+        alreadyRestored: (String) -> Boolean,
+    ): String? {
+        val fresh = mutableMapOf<String, String>()
+        val masked =
+            sensitiveText.replace(text) {
+                // Derive identity from the queue, never from a value. The leading zero separates
+                // these markers from interactive captures, even when two drafts are combined.
+                val id = UUID.nameUUIDFromBytes("$messageId/${fresh.size}".toByteArray())
+                val marker = "⟦masqué 0${id.mostSignificantBits ushr 1}⟧"
+                fresh[marker] = it.value
+                marker
+            }
+        // Never reattach a value to a restored draft whose original has been forgotten.
+        if (alreadyRestored(masked)) return null
+        values.putAll(fresh)
+        return masked
     }
 
     fun clear() {

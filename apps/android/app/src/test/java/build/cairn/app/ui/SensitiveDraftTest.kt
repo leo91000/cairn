@@ -15,6 +15,31 @@ import org.robolectric.annotation.Config
 @Config(sdk = [36])
 class SensitiveDraftTest {
     @Test
+    fun retryingAReturnAfterRestorationNeitherDuplicatesNorRevivesSecrets() {
+        val token = "ghp_0123456789abcdefghij"
+        val first = ChatMessage(id = "first", text = "review $token")
+        val composer = ComposerState(ChatDraft())
+        composer.restore(listOf(first), "codex")
+        val marker = hiddenMarker.find(composer.text)!!.value
+        assertTrue(composer.review.canInclude(marker, composer.text))
+
+        val saver = ComposerState.saver(null)
+        val saved = checkNotNull(with(saver) { SaverScope { true }.save(composer) })
+        val restored = checkNotNull(saver.restore(saved))
+        restored.restore(listOf(first), "codex")
+        assertEquals(composer.text, restored.text)
+        assertFalse(restored.review.canInclude(marker, restored.text))
+
+        val second = first.copy(id = "second")
+        restored.restore(listOf(first, second), "codex")
+        val other = hiddenMarker.find(restored.text)!!.value
+        assertNotEquals(marker, other)
+        assertEquals("review $other\n\nreview $marker", restored.text)
+        assertTrue(restored.review.canInclude(other, restored.text))
+        assertFalse(restored.review.canInclude(marker, restored.text))
+    }
+
+    @Test
     fun returnedQueueCapturesAreIndependentAndExistingDraftKeepsOnlyItsReview() {
         val composer = ComposerState(ChatDraft(text = "draft "))
         val existing = "existing synthetic example"

@@ -25,11 +25,17 @@ internal fun SecretDialog(
 ) {
     Dialog(
         onDismissRequest = close,
-        properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
+        properties =
+            DialogProperties(
+                securePolicy = SecureFlagPolicy.SecureOn,
+                usePlatformDefaultWidth = false,
+                decorFitsSystemWindows = false,
+            ),
     ) {
-        Surface(shape = MaterialTheme.shapes.extraLarge) {
+        Surface(Modifier.fillMaxSize()) {
             Column(
-                Modifier.fillMaxWidth()
+                Modifier.fillMaxSize()
+                    .systemBarsPadding()
                     .imePadding()
                     .verticalScroll(rememberScrollState())
                     .padding(20.dp),

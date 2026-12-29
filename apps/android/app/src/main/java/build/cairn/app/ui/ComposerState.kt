@@ -345,7 +345,7 @@ private constructor(
         // A draft already written keeps its own agent choices; a plan request stays one.
         val empty = text.isBlank() && attachments.isEmpty()
         review.revoke()
-        val restored = restoredComposer(returned, text, goal) { review.captureQueued(it, text) }
+        val restored = restoredComposer(returned, text, goal, review)
         review.reconcile(restored.text)
         field.setTextAndPlaceCursorAtEnd(restored.text)
         val kept = attachments.mapTo(mutableSetOf()) { it.attachment.id }
