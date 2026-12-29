@@ -653,6 +653,21 @@ class Capture(unittest.TestCase):
         self.assertTrue(missing["warnings"])
         self.assertFalse(missing["files"])
 
+    def test_read_identity_follows_repeated_hunk_occurrence_across_line_shifts(self):
+        block = "a\nb\nc\ndisabled\ne\nf\ng\n"
+        original = "first\n" + block + "second\n" + block
+        for offset in ("", "upstream insertion\n"):
+            self.write("config", offset + original)
+            self.commit("Two identical configuration blocks")
+            self.key = uuid.uuid4().hex
+            self.before()
+            for ordinal in (0, 1):
+                blocks = [block, block]
+                blocks[ordinal] = block.replace("disabled", "enabled")
+                self.write("config", offset + "first\n" + blocks[0] + "second\n" + blocks[1])
+                lines = self.after("progress")["files"][0]["lines"]
+                self.assertEqual(ordinal, lines[0].get("oldOccurrence", 0))
+
     def test_uniqueness_uses_entire_corresponding_file(self):
         distant = "".join(f"line {i}\n" for i in range(20))
         self.write("a.txt", "duplicate old\ncontext\n" + distant + "duplicate old\nduplicate new\n")

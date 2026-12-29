@@ -29,6 +29,8 @@ pub(crate) const SCHEMA: &str = include_str!("review/schema.sql");
 struct CapturedLine {
     #[serde(flatten)]
     line: ReviewLine,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    old_occurrence: Option<i32>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     old_unique: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -324,6 +326,7 @@ fn save(
                         .is_some_and(|(n, next)| n != next);
                 digest.update(serde_json::to_vec(&(
                     boundary,
+                    line.old_occurrence.unwrap_or_default(),
                     line.old_line.is_some(),
                     line.new_line.is_some(),
                     &line.text,

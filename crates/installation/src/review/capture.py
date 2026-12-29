@@ -440,6 +440,46 @@ def blob_bytes(blob, contents):
     return git("cat-file", "blob", oid, limit=MAX_BLOB)
 
 
+def hunk_occurrences(left, counts):
+    # Distinguish identical edits to different occurrences in the same
+    # preimage. Count exact whole-line windows, including overlapping ones.
+    # An unrelated insertion before a hunk does not change this ordinal.
+    lines = left.removesuffix(b"\n").split(b"\n")
+    framed = b"\n" + left.removesuffix(b"\n") + b"\n"
+    position = offset = 0
+    budget = 16 * MIB
+    matches = 16384
+
+    def occurrence(first, length):
+        nonlocal position, offset, budget, matches
+        if not length:
+            return 0
+        start = first - 1
+        window = lines[start:start + length]
+        if any(counts[line] == 1 for line in window):
+            return 0
+        while position < start:
+            offset += len(lines[position]) + 1
+            position += 1
+        needle = b"\n" + b"\n".join(window) + b"\n"
+        budget -= offset + len(needle)
+        if budget < 0:
+            # Fall back to the exact line on highly repetitive inputs.
+            return -first
+        ordinal = cursor = 0
+        while True:
+            found = framed.find(needle, cursor, offset + len(needle) - 1)
+            if found < 0:
+                return ordinal
+            matches -= 1
+            if matches < 0:
+                return -first
+            ordinal += 1
+            cursor = found + 1
+
+    return occurrence
+
+
 def fill(file, old, new, contents, budget):
     # Git's no-newline marker describes one side of the file. It is not a
     # numbered line and must never become part of a comment's excerpt.
@@ -471,14 +511,20 @@ def fill(file, old, new, contents, budget):
     # both full sides independently before making an anchor relocatable.
     left_counts = collections.Counter(left.split(b"\n"))
     right_counts = collections.Counter(right.split(b"\n"))
+    occurrence = hunk_occurrences(left, left_counts)
     old_line = new_line = None
     for raw in patch(left, right):
         if raw.startswith(b"@@ "):
-            old_line, new_line = map(int, re.match(rb"@@ -(\d+)(?:,\d+)? \+(\d+)", raw).groups())
+            header = re.match(rb"@@ -(\d+)(?:,(\d+))? \+(\d+)", raw)
+            old_line, new_line = int(header[1]), int(header[3])
+            ordinal = occurrence(old_line, int(header[2] or 1)) if left and right else 0
             continue
         if old_line is None or raw[:1] not in (b"+", b"-", b" "):
             continue
         line = {}
+        if ordinal:
+            line["oldOccurrence"] = ordinal
+            ordinal = 0
         if raw[:1] != b"+":
             line["oldLine"] = old_line
             old_line += 1

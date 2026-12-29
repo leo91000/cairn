@@ -211,6 +211,37 @@ async fn read_marks_follow_complete_patches_but_drafts_verify_whole_files() {
 }
 
 #[tokio::test]
+async fn read_marks_distinguish_repeated_hunks_but_follow_the_same_occurrence() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(root.path()).unwrap();
+    store
+        .transaction(|db| {
+            let project = fixture(db)?;
+            let edit = |identity, line: u32, occurrence: i32| {
+                change(
+                    "config",
+                    identity,
+                    json!([
+                        {"oldLine": line, "text": "disabled", "oldOccurrence": occurrence},
+                        {"newLine": line, "text": "enabled"}
+                    ]),
+                )
+            };
+            let first = snapshot(db, &project, vec![edit("1", 5, 0)])?;
+            write(db, "mark", &first, json!({"path": "config", "read": true}))?;
+            let second = snapshot(db, &project, vec![edit("2", 13, 1)])?;
+            let open = |revision: &str| read(db, &request("open", revision, json!({})), Some("a"));
+            assert_eq!(open(&second)?["files"][0]["read"], false);
+            write(db, "mark", &second, json!({"path": "config", "read": true}))?;
+            let shifted = snapshot(db, &project, vec![edit("3", 14, 1)])?;
+            assert_eq!(open(&shifted)?["files"][0]["read"], true);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn read_marks_survive_preview_limits_but_follow_mode_and_final_newline_changes() {
     let root = tempfile::tempdir().unwrap();
     let store = Store::open(root.path()).unwrap();
