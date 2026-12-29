@@ -1,0 +1,380 @@
+//! Private, bounded Git comparisons. Workload output supplies the patch only.
+//! The manager resolves the account, turn, project and delivery authority itself.
+mod capture;
+mod drafts;
+mod guide;
+
+use crate::{
+    config::id,
+    error::{Error, Result, required},
+    project_workspaces, run_output,
+    service::{Service, allowed, policy},
+    store::Db,
+    validation::text,
+};
+use cairn_contracts::{ConversationLifecycle, ReviewFile, ReviewLine, ReviewRevision};
+pub use capture::Capture;
+pub(crate) use capture::projects;
+use rusqlite::{OptionalExtension, params};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+pub(crate) const SCHEMA: &str = include_str!("review/schema.sql");
+
+#[derive(Deserialize)]
+struct Change {
+    #[serde(flatten)]
+    file: ReviewFile,
+    fingerprint: String,
+    lines: Vec<ReviewLine>,
+}
+
+#[derive(Deserialize)]
+struct Comparison {
+    #[serde(default)]
+    kind: String,
+    head: Option<String>,
+    base: Option<String>,
+    warnings: Vec<String>,
+    files: Vec<Change>,
+}
+
+fn invalid() -> Error {
+    Error::bad("Invalid review snapshot.")
+}
+
+fn valid_path(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= 256
+        && !path.chars().any(char::is_control)
+        && path
+            .split('/')
+            .all(|part| !matches!(part, "" | "." | ".." | ".git"))
+}
+
+fn validate(view: &Comparison) -> Result<()> {
+    for oid in view.base.iter().chain(&view.head) {
+        if !matches!(oid.len(), 40 | 64) || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(invalid());
+        }
+    }
+    if view.files.len() > 400
+        || view.warnings.len() > 16
+        || view.warnings.iter().map(String::len).sum::<usize>() > 2048
+        || (!view.files.is_empty() && (view.head.is_none() || view.base.is_none()))
+    {
+        return Err(invalid());
+    }
+
+    for change in &view.files {
+        let file = &change.file;
+        if !valid_path(&file.path)
+            || file.old_path.as_ref().is_some_and(|p| !valid_path(p))
+            || !matches!(
+                file.kind.as_str(),
+                "modified" | "added" | "deleted" | "renamed" | "conflict"
+            )
+            || change.fingerprint.len() != 64
+            || !change.fingerprint.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(invalid());
+        }
+        let mut previous = [0, 0];
+        for line in &change.lines {
+            if (line.old_line.is_none() && line.new_line.is_none()) || line.text.len() > 8192 {
+                return Err(invalid());
+            }
+            for (last, number) in previous.iter_mut().zip([line.old_line, line.new_line]) {
+                if let Some(number) = number {
+                    if number <= *last {
+                        return Err(invalid());
+                    }
+                    *last = number;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn record(
+    s: &Service,
+    chat: &str,
+    frame: &Value,
+    status: &str,
+    secrets: &[String],
+) -> Result<()> {
+    let chat = chat.to_owned();
+    let turn = text(frame, "turnId").to_owned();
+    let project = text(frame, "projectId").to_owned();
+    let opened = frame["opened"] == true;
+    if turn.is_empty() || !matches!(status, "partial" | "completed" | "failed" | "interrupted") {
+        return Err(invalid());
+    }
+    let status = status.to_owned();
+    let mut payload = run_output::payload(&frame["capture"], secrets);
+    let mut views =
+        serde_json::from_value::<Option<Vec<Comparison>>>(payload["comparisons"].take())?
+            .unwrap_or_default();
+    if views.len() > 3
+        || views
+            .iter()
+            .any(|v| !matches!(v.kind.as_str(), "branch" | "commit" | "local"))
+    {
+        return Err(invalid());
+    }
+    let mut net: Comparison = serde_json::from_value(payload)?;
+    net.kind = "turn".into();
+    views.reverse();
+    views.push(net);
+    for view in &views {
+        validate(view)?;
+    }
+
+    s.store
+        .transaction(move |db| {
+            let run = required(db.run(&chat)?, "Conversation not found.")?;
+            if run["chatExecution"]["messageId"] != turn {
+                return Err(invalid());
+            }
+            let granted = project_workspaces::catalog(&run)
+                .into_iter()
+                .find(|p| p["id"] == project)
+                .ok_or_else(invalid)?;
+            let workspace = run["workspaces"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|entry| entry["projectId"] == project)
+                .ok_or_else(invalid)?;
+            let current = db.project(&project)?.ok_or_else(invalid)?;
+            if !project_workspaces::unchanged(&current, &granted) {
+                return Err(invalid());
+            }
+            for mut view in views {
+                if opened
+                    && view.kind == "turn"
+                    && workspace["revision"].as_str() != view.base.as_deref()
+                {
+                    view.files.clear();
+                    view.base = None;
+                    view.warnings
+                        .push("The initial checkout could not be verified.".into());
+                }
+                save(db, &chat, &turn, &current, &status, view)?;
+            }
+            prune(db, &chat)
+        })
+        .await
+}
+
+fn save(
+    db: &Db<'_>,
+    chat: &str,
+    turn: &str,
+    project: &cairn_contracts::Project,
+    status: &str,
+    view: Comparison,
+) -> Result<()> {
+    let project_id = project.id.to_string();
+    let metadata = ReviewRevision {
+        revision: id(),
+        turn_id: turn.into(),
+        project_id: project_id.clone(),
+        project_name: project.settings.name.clone(),
+        kind: view.kind,
+        created_at: chrono::Utc::now().to_rfc3339(),
+        status: status.into(),
+        base: view.base,
+        head: view.head,
+        warnings: view.warnings,
+        count: view.files.len() as u32,
+    };
+    // A provisional capture survives a hard stop, but never competes with
+    // the final state for the same turn.
+    db.0.execute(
+        "DELETE FROM review_revisions WHERE chat=? AND project=? AND kind=?
+         AND json_extract(metadata,'$.turnId')=? AND json_extract(metadata,'$.status')='partial'",
+        params![chat, project_id, metadata.kind, turn],
+    )?;
+    db.0.execute(
+        "INSERT INTO review_revisions VALUES(?,?,?,?,?,?)",
+        params![
+            metadata.revision,
+            chat,
+            project_id,
+            project.revision,
+            metadata.kind,
+            serde_json::to_string(&metadata)?
+        ],
+    )?;
+    let mut insert =
+        db.0.prepare_cached("INSERT INTO review_files VALUES(?,?,?,?,?)")?;
+    for change in view.files {
+        let mut hash = Sha256::new();
+        hash.update(change.fingerprint);
+        hash.update(serde_json::to_vec(&change.file)?);
+        let fingerprint = format!("{:x}", hash.finalize());
+        insert.execute(params![
+            metadata.revision,
+            change.file.path,
+            fingerprint,
+            serde_json::to_string(&change.file)?,
+            serde_json::to_string(&change.lines)?,
+        ])?;
+    }
+    Ok(())
+}
+
+fn prune(db: &Db<'_>, chat: &str) -> Result<()> {
+    db.0.execute(
+        "DELETE FROM review_revisions WHERE rowid IN
+        (SELECT rowid FROM review_revisions WHERE chat=? ORDER BY rowid DESC LIMIT -1 OFFSET 128)",
+        [chat],
+    )?;
+    db.0.execute("DELETE FROM review_marks WHERE chat=?1 AND fingerprint NOT IN
+        (SELECT f.fingerprint FROM review_files f JOIN review_revisions r USING(revision) WHERE r.chat=?1)", [chat])?;
+    Ok(())
+}
+
+struct Selection {
+    revision: ReviewRevision,
+    project_revision: String,
+    latest: bool,
+}
+
+fn revisions(db: &Db<'_>, chat: &str) -> Result<Vec<Selection>> {
+    let conversation = required(db.conversation(chat)?, "Conversation not found.")?;
+    if conversation.lifecycle != ConversationLifecycle::Active {
+        return Err(Error::conflict("This conversation has been deleted."));
+    }
+    let agent = required(
+        db.agent_snapshot(&conversation.agent_id)?,
+        "Agent not found.",
+    )?;
+    let scope = policy(&agent);
+    let mut query = db.0.prepare_cached(
+        "SELECT r.metadata, r.project_revision FROM review_revisions r
+         JOIN projects p ON p.id=r.project AND p.revision=r.project_revision
+         WHERE r.chat=? ORDER BY r.rowid DESC",
+    )?;
+    let mut rows = query.query([chat])?;
+    let mut seen = std::collections::HashSet::new();
+    let mut result = Vec::new();
+    while let Some(row) = rows.next()? {
+        let revision: ReviewRevision = serde_json::from_str(&row.get::<_, String>(0)?)?;
+        if allowed(&scope["projects"], &revision.project_id) {
+            let latest = seen.insert((revision.project_id.clone(), revision.kind.clone()));
+            result.push(Selection {
+                revision,
+                project_revision: row.get(1)?,
+                latest,
+            });
+        }
+    }
+    Ok(result)
+}
+
+fn select(db: &Db<'_>, args: &Value) -> Result<Selection> {
+    revisions(db, text(args, "chatId"))?
+        .into_iter()
+        .find(|entry| args["revision"] == entry.revision.revision)
+        .ok_or_else(|| Error::not_found("Review unavailable. Refresh the list of revisions."))
+}
+
+impl Selection {
+    fn require_current(&self) -> Result<()> {
+        if !self.latest
+            || self.revision.status == "partial"
+            || self.revision.base.is_none()
+            || self.revision.head.is_none()
+        {
+            return Err(Error::conflict("Choose the latest verified revision."));
+        }
+        Ok(())
+    }
+
+    fn files(&self, db: &Db<'_>, chat: &str, account: Option<&str>) -> Result<Vec<ReviewFile>> {
+        let mut query = db.0.prepare_cached(
+            "SELECT f.metadata, m.account IS NOT NULL FROM review_files f
+             LEFT JOIN review_marks m ON m.chat=? AND m.project=? AND m.account=? AND m.fingerprint=f.fingerprint
+             WHERE f.revision=? ORDER BY f.path"
+        )?;
+        let mut rows = query.query(params![
+            chat,
+            self.revision.project_id,
+            account,
+            self.revision.revision
+        ])?;
+        let mut files = Vec::new();
+        while let Some(row) = rows.next()? {
+            let mut file: ReviewFile = serde_json::from_str(&row.get::<_, String>(0)?)?;
+            file.read = row.get(1)?;
+            files.push(file);
+        }
+        Ok(files)
+    }
+
+    fn lines(&self, db: &Db<'_>, path: &str) -> Result<Vec<ReviewLine>> {
+        let lines =
+            db.0.query_row(
+                "SELECT lines FROM review_files WHERE revision=? AND path=?",
+                params![self.revision.revision, path],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .ok_or_else(|| Error::not_found("File not found in this revision."))?;
+        Ok(serde_json::from_str(&lines)?)
+    }
+}
+
+pub(crate) fn read(db: &Db<'_>, args: &Value, account: Option<&str>) -> Result<Value> {
+    let chat = text(args, "chatId");
+    if args["action"] == "list" {
+        let items = revisions(db, chat)?
+            .into_iter()
+            .map(|item| item.revision)
+            .collect::<Vec<_>>();
+        return Ok(json!({ "revisions": items }));
+    }
+    let selection = select(db, args)?;
+    match text(args, "action") {
+        "open" => selection.open(db, chat, account),
+        "file" => {
+            let lines = selection.lines(db, text(args, "path"))?;
+            let start = args["offset"].as_u64().unwrap_or_default() as usize;
+            if start > lines.len() {
+                return Err(Error::bad("Invalid diff offset."));
+            }
+            let mut end = start;
+            let mut bytes = 0;
+            for line in lines[start..].iter().take(200) {
+                bytes += serde_json::to_vec(line)?.len() + 1;
+                if bytes > 64 * 1024 {
+                    break;
+                }
+                end += 1;
+            }
+            let mut page = json!({ "lines": &lines[start..end] });
+            if end < lines.len() {
+                page["nextOffset"] = end.into();
+            }
+            Ok(page)
+        }
+        "guide" => selection.guide(db, chat, account),
+        _ => Err(invalid()),
+    }
+}
+
+pub(crate) fn update(
+    db: &Db<'_>,
+    args: &Value,
+    account: &str,
+    origin: &crate::native::policy::Origin,
+) -> Result<Value> {
+    let selection = select(db, args)?;
+    let chat = text(args, "chatId");
+    selection.edit(db, chat, args, account, origin)?;
+    selection.open(db, chat, Some(account))
+}

@@ -25,6 +25,12 @@ crate::capabilities::operations! {
         "Answer a pending questionnaire. Supply selected option IDs and a separate comment for every field, with a stable answer message UUID for retries.";
     CancelChatQuestion = "cancel_chat_question", "run", ChatQuestionInput => ChatQuestion,
         "Cancel a pending questionnaire without supplying an answer or granting permission. Management can cancel a question from any turn; workspace withdraw_question remains limited to its own run.";
+    ReadChatReview = "read_chat_review", "read", ChatReviewInput => ChatReviewOutput,
+        "List captured comparisons by turn and project (action list), open a revision (action open), page through one file with revision, path and offset (action file), or generate a local guide on the latest revision (action guide). Only a personal connection sees its drafts and marks.";
+    UpdateChatReview = "update_chat_review", "manage", ChatReviewInput => ChatReviewOutput,
+        "Update the authorizing account's review. Supply revision and action mark (path, read), draft (new UUID id, path, side old/new, line, comment) or remove (draft id). Executions without account delegation are refused.";
+    SendChatReview = "send_chat_review", "run", ChatReviewInput => ChatReviewOutput,
+        "Queue all the authorizing account's annotations together. Supply action send and the exact revision and version returned by open. Stale annotations are refused. Retry with that same version. Executions without account delegation are refused.";
     ListChatSideQuestions = "list_chat_side_questions", "read", GetChatInput => ListChatSideQuestionsOutput,
         "List side questions asked beside a conversation's running reply, oldest first, with their answers, and whether one can be asked now.";
     AskChatSideQuestion = "ask_chat_side_question", "run", AskChatSideQuestionInput => ChatSideQuestion,
@@ -90,6 +96,18 @@ fn normalize<T: serde::de::DeserializeOwned + serde::Serialize>(input: Value) ->
 impl ChatOperation {
     pub(crate) fn mcp_descriptor(&self) -> Value {
         let mut operation = self.descriptor();
+        let actions = match self.id {
+            ChatOperationId::ReadChatReview => Some(json!(["list", "open", "file", "guide"])),
+            ChatOperationId::UpdateChatReview => Some(json!(["mark", "draft", "remove"])),
+            ChatOperationId::SendChatReview => Some(json!(["send"])),
+            _ => None,
+        };
+        if let Some(actions) = actions {
+            operation["inputSchema"]["properties"]["action"] = json!({
+                "type": "string",
+                "enum": actions,
+            });
+        }
         if self.id == ChatOperationId::SendChatMessage {
             // The generated HTTP contract retains its queue default.
             let mode = &mut operation["inputSchema"]["definitions"]["ChatMessageInput"]["properties"]
@@ -141,6 +159,32 @@ impl ChatOperation {
         };
         let mut delivery = Delivery::AsRequested;
         let args = match self.id {
+            ChatOperationId::ReadChatReview
+            | ChatOperationId::UpdateChatReview
+            | ChatOperationId::SendChatReview => {
+                let input: ChatReviewInput = decode(input)?;
+                let expected = match input.action {
+                    ReviewAction::List
+                    | ReviewAction::Open
+                    | ReviewAction::File
+                    | ReviewAction::Guide => ChatOperationId::ReadChatReview,
+                    ReviewAction::Send => ChatOperationId::SendChatReview,
+                    ReviewAction::Mark | ReviewAction::Draft | ReviewAction::Remove => {
+                        ChatOperationId::UpdateChatReview
+                    }
+                };
+                if self.id != expected {
+                    return Err(Error::bad(
+                        "This action requires a different review operation.",
+                    ));
+                }
+                if reader.is_none() && expected != ChatOperationId::ReadChatReview {
+                    return Err(Error::forbidden(
+                        "This execution has no personal account delegation.",
+                    ));
+                }
+                serde_json::to_value(input)?
+            }
             ChatOperationId::ListChatQuestions
             | ChatOperationId::ListChatSideQuestions
             | ChatOperationId::GetChat => {

@@ -535,6 +535,23 @@ pub(super) async fn record(
     if raw.trim().is_empty() {
         return Ok(false);
     }
+    // A disconnected relay can leave half a private review frame. Never send
+    // such fragments to the conversation log or to shared views.
+    if raw.starts_with(r#"{"@review":"#) {
+        if raw.len() <= 1_100_000
+            && let Ok(event) = serde_json::from_str::<Value>(raw)
+        {
+            let status = if checkpoint.read(|state| state.provider_failed()).await {
+                "failed"
+            } else {
+                text(&event, "status")
+            };
+            if let Err(error) = crate::review::record(s, id, &event, status, secrets).await {
+                tracing::warn!(status = error.status, "Could not retain the turn's review");
+            }
+        }
+        return Ok(false);
+    }
     let Ok(event) = serde_json::from_str::<Value>(raw) else {
         checkpoint.mark_progress_incomplete().await?;
         record_raw(s, id, "output", raw, secrets, log_total).await?;

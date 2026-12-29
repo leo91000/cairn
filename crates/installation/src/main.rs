@@ -617,7 +617,7 @@ where
     Ok(())
 }
 
-async fn chat(config: &Config, plan: Value, stop: CancellationToken) -> Result<i32> {
+async fn chat(config: &Config, mut plan: Value, stop: CancellationToken) -> Result<i32> {
     let native = plan["backend"] == "native";
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Value>(32);
     let run_id = cairn_installation::performance::identity(text(&plan, "runId"));
@@ -698,14 +698,24 @@ async fn chat(config: &Config, plan: Value, stop: CancellationToken) -> Result<i
         }
         .instrument(span.clone()),
     );
-    let result = startup
+    let review = cairn_installation::review::Capture::begin(&mut plan).await;
+    let progress = async {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            review.publish(&tx, "partial").await;
+        }
+    };
+    let provider_run = startup
         .observe(
             provider
                 .adapter()
                 .run(config, plan, tx.clone(), stop.clone()),
         )
-        .instrument(span)
-        .await;
+        .instrument(span);
+    let result = tokio::select! {
+        result = provider_run => result,
+        () = progress => unreachable!("progress runs until the provider returns"),
+    };
     drop(startup);
     // A stopped adapter did not fail its turn: the worker reports why it stopped.
     if let Err(error) = &result
@@ -734,6 +744,14 @@ async fn chat(config: &Config, plan: Value, stop: CancellationToken) -> Result<i
         // The output task only stops when stdout is gone; nobody would read the event.
         let _ = tx.send(failure).await;
     }
+    let status = if stop.is_cancelled() {
+        "interrupted"
+    } else if result.is_err() {
+        "failed"
+    } else {
+        "completed"
+    };
+    review.publish(&tx, status).await;
     drop(tx);
     output.await.map_err(Error::internal)??;
     if native
