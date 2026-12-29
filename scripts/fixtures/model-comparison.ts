@@ -15,7 +15,7 @@ state.agents.push({
   provider: 'codex',
   model: 'quick',
   reasoning: '',
-  speed: '',
+  speed: 'priority',
   timeoutMinutes: 45,
   access: {
     delegation: true,

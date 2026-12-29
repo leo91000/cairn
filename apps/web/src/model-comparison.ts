@@ -29,7 +29,9 @@ export function pinChoice(choice: ComparisonChoice, inherited: Omit<ComparisonCh
   const { provider } = choice
   const model = choice.model || inherited.model || models.find(item => item.isDefault && !item.hidden)?.model || ''
   const selected = findCatalogModel(models, provider, model)
-  const reasoning = choice.reasoning || (!choice.model && inherited.reasoning) || selected?.defaultReasoningEffort || ''
+  // Merged catalogs can retain a default that not all accounts offer.
+  const offered = selected?.supportedReasoningEfforts.some(option => option.reasoningEffort === selected.defaultReasoningEffort)
+  const reasoning = choice.reasoning || (!choice.model && inherited.reasoning) || (offered && selected?.defaultReasoningEffort) || ''
   const speed = resumeSelectionSpeed(provider, selected, choice.speed, inherited.speed)
   return {
     provider,

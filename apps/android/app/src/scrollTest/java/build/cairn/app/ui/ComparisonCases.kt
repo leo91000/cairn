@@ -14,6 +14,7 @@ import build.cairn.contracts.ComparisonResult
 import build.cairn.contracts.ListAgentsOutput
 import build.cairn.contracts.ListProjectsOutput
 import build.cairn.contracts.ModelComparison
+import build.cairn.contracts.PreviewModelComparisonInput
 import build.cairn.contracts.StartModelComparisonInput
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
@@ -111,6 +112,7 @@ abstract class ComparisonCases {
                 projectId = project.id,
                 isComparison = true,
             )
+        val previews = CopyOnWriteArrayList<PreviewModelComparisonInput>()
         val launches = CopyOnWriteArrayList<StartModelComparisonInput>()
         val actions = CopyOnWriteArrayList<JsonObject>()
         val opened = AtomicReference<String>()
@@ -135,11 +137,16 @@ abstract class ComparisonCases {
                                 // A disconnected catalog cannot invalidate a configured model.
                                 "/codex/models" -> """{"connected":false}"""
                                 "/claude/models" ->
-                                    """{"connected":true,"models":[{"model":"beta","isDefault":true}]}"""
+                                    """{"connected":true,"models":[{"model":"beta","isDefault":true,"defaultReasoningEffort":"high","supportedReasoningEfforts":[]}]}"""
                                 "/opencode/models",
                                 "/antigravity/models" -> """{"connected":false}"""
-                                "/chats/comparison/preview" ->
+                                "/chats/comparison/preview" -> {
+                                    previews +=
+                                        wireJson.decodeFromString<PreviewModelComparisonInput>(
+                                            request.body.readUtf8()
+                                        )
                                     """{"branch":"main","revision":"$base"}"""
+                                }
                                 "/chats/comparison" -> {
                                     launches +=
                                         wireJson.decodeFromString<StartModelComparisonInput>(
@@ -287,7 +294,14 @@ abstract class ComparisonCases {
                 assertEquals(launches[0], launches[1])
                 assertEquals(launches[0], launches[2])
                 assertEquals(base, launches.first().revision)
-                assertEquals(listOf("alpha", "beta"), launches.first().candidates.map { it.model })
+                val expectedCandidates =
+                    listOf(
+                        ComparisonCandidate("alpha", "codex", speed = "standard"),
+                        ComparisonCandidate("beta", "claude"),
+                    )
+                assertTrue(previews.isNotEmpty())
+                previews.forEach { assertEquals(expectedCandidates, it.candidates) }
+                assertEquals(expectedCandidates, launches.first().candidates)
                 assertEquals(comparison.tests, launches.first().tests)
                 assertEquals(comparison.task, launches.first().task)
                 compose.onNodeWithText("Le choix est définitif.", substring = true).assertExists()

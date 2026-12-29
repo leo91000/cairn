@@ -281,8 +281,13 @@ test.describe('Model comparison', () => {
       isDefault: !index,
       defaultReasoningEffort: index ? 'high' : 'medium',
       routes: [],
-      supportedReasoningEfforts: [],
+      supportedReasoningEfforts: index ? [] : [{ reasoningEffort: 'medium', description: '' }],
+      serviceTiers: index ? [] : [{ id: 'priority', name: 'Fast' }],
     }))
+    const expectedCandidates = [
+      { provider: 'codex', model: 'quick', reasoning: 'medium', speed: 'priority' },
+      { provider: 'codex', model: 'deep', reasoning: '', speed: 'standard' },
+    ]
     let revoked = false
     let moved = true
     const results = {
@@ -299,7 +304,7 @@ test.describe('Model comparison', () => {
         requested: {
           provider: 'codex',
           model: model.model,
-          reasoning: model.defaultReasoningEffort,
+          reasoning: index ? '' : model.defaultReasoningEffort,
           speed: index ? 'standard' : 'priority',
         },
         observedProvider: index ? undefined : 'codex',
@@ -347,7 +352,7 @@ test.describe('Model comparison', () => {
       }
 
       if (path.endsWith('/comparison/preview')) {
-        expect(request.postDataJSON().candidates.map((item: { model: string }) => item.model)).toEqual(['quick', 'deep'])
+        expect(request.postDataJSON().candidates).toEqual(expectedCandidates)
         return route.fulfill({ json: { revision: moved ? revision : nextRevision, branch: 'main' } })
       }
 
@@ -356,6 +361,7 @@ test.describe('Model comparison', () => {
         expect(input).toMatchObject({
           task,
           revision: moved ? revision : nextRevision,
+          candidates: expectedCandidates,
           tests: commands,
           maxConcurrentTasks: 1,
         })

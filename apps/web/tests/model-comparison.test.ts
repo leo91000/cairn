@@ -37,9 +37,12 @@ it('pins the displayed model and settings without inheriting another provider’
   expect(pinChoice({ ...empty, provider: 'codex', model: 'deep' }, codex, [model])).toEqual({
     provider: 'codex',
     model: 'deep',
-    reasoning: 'medium',
+    reasoning: '',
     speed: 'standard',
   })
+  const supported = { ...model, supportedReasoningEfforts: [{ reasoningEffort: 'medium', description: '' }] }
+  expect(pinChoice({ ...empty, provider: 'codex', model: 'deep' }, codex, [supported]).reasoning).toBe('medium')
+  expect(pinChoice({ ...empty, provider: 'codex', model: 'deep', reasoning: 'high' }, codex, [model]).reasoning).toBe('high')
   expect(pinChoice({ ...empty, provider: 'claude' }, inheritedChoice(agent, 'claude'), [])).toEqual({
     provider: 'claude',
     model: 'sonnet',

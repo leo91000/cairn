@@ -55,9 +55,15 @@ internal data class ComparisonChoice(
             provider = provider,
             model = name,
             reasoning =
-                pickerAppliedReasoning(entry, reasoning, defaults.reasoning).ifBlank {
-                    null
-                },
+                reasoning
+                    .ifBlank { defaults.reasoning }
+                    .ifBlank {
+                        // A merged catalog may retain a default outside the common efforts.
+                        entry?.defaultReasoningEffort?.takeIf { level ->
+                            level.isNotBlank() &&
+                                entry.supportedReasoningEfforts.any { it.reasoningEffort == level }
+                        }
+                    },
             speed =
                 resumeSelectionSpeed(provider, entry, speed, defaults.speed).ifBlank {
                     null
