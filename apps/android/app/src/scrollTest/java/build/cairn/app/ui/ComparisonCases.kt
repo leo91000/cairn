@@ -1,0 +1,282 @@
+package build.cairn.app.ui
+
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.test.*
+import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.lifecycle.ViewModelStore
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import build.cairn.app.data.*
+import build.cairn.contracts.ComparisonCandidate
+import build.cairn.contracts.ComparisonResult
+import build.cairn.contracts.ListAgentsOutput
+import build.cairn.contracts.ListProjectsOutput
+import build.cairn.contracts.ModelComparison
+import build.cairn.contracts.StartModelComparisonInput
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.flow.first
+import kotlinx.serialization.json.*
+import okhttp3.mockwebserver.*
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+
+private const val PROJECT = "51000000-0000-4000-8000-000000000001"
+private const val PARENT = "51000000-0000-4000-8000-000000000002"
+private const val LEFT = "51000000-0000-4000-8000-000000000003"
+private const val RIGHT = "51000000-0000-4000-8000-000000000004"
+
+abstract class ComparisonCases {
+    @get:Rule val compose = createComposeRule()
+
+    private val base = "1".repeat(40)
+    private val first =
+        ComparisonResult(
+            chatId = LEFT,
+            requested = ComparisonCandidate("alpha", "codex"),
+            observedProvider = "codex",
+            observedModel = "alpha2",
+            state = "complete",
+            tests = listOf("passed", "failed"),
+            changedTests = true,
+            files = listOf("first.kt", "common.kt"),
+            added = 3,
+            removed = 2,
+            report = "Résultat A",
+            intervened = true,
+            canRetry = false,
+            canChoose = true,
+        )
+    private val second =
+        first.copy(
+            chatId = RIGHT,
+            requested = ComparisonCandidate("beta", "claude"),
+            state = "failed",
+            error = "Exécution interrompue",
+            report = null,
+            intervened = false,
+            changedTests = null,
+            tests = emptyList(),
+            files = emptyList(),
+            added = null,
+            removed = null,
+            canRetry = true,
+            canChoose = false,
+        )
+    private val comparison =
+        ModelComparison(
+            chatId = PARENT,
+            task = "Réparer le tri",
+            revision = base,
+            branch = "main",
+            tests = listOf("test-a", "test-b"),
+            maxConcurrentTasks = 1,
+            stopped = false,
+            candidates = listOf(first, second),
+        )
+
+    @Test
+    fun lostLaunchResponseReusesThePinnedRequestAndChoiceOpensTheWorkingCopy() {
+        val agent =
+            mainAgentFixture("Agent").let { it.copy(access = it.access.copy(delegation = true)) }
+        val project =
+            Project(
+                id = PROJECT,
+                name = "Projet",
+                origin = "",
+                path = "",
+                source = null,
+                createdAt = 0,
+                revision = "",
+            )
+        val parent =
+            Chat(
+                id = PARENT,
+                title = "Comparaison",
+                agentId = agent.id,
+                projectId = project.id,
+                isComparison = true,
+            )
+        val launches = CopyOnWriteArrayList<StartModelComparisonInput>()
+        val actions = CopyOnWriteArrayList<JsonObject>()
+        val opened = AtomicReference<String>()
+        MockWebServer().use { server ->
+            server.dispatcher =
+                object : Dispatcher() {
+                    override fun dispatch(request: RecordedRequest): MockResponse {
+                        val path =
+                            request.requestUrl!!
+                                .encodedPath
+                                .removePrefix("/api/installations/fixture/api")
+                        val body =
+                            when (path) {
+                                "/api/account/session" -> beaconAccountFixture()
+                                "/api/installations" -> beaconInstallationsFixture()
+                                "/overview" -> installationOverviewFixture()
+                                "/agents" ->
+                                    wireJson.encodeToString(ListAgentsOutput(listOf(agent)))
+                                "/projects" ->
+                                    wireJson.encodeToString(ListProjectsOutput(listOf(project)))
+                                "/codex/models" ->
+                                    """{"connected":true,"models":[{"model":"alpha","isDefault":true}]}"""
+                                "/claude/models" ->
+                                    """{"connected":true,"models":[{"model":"beta","isDefault":true}]}"""
+                                "/chats/comparison/preview" ->
+                                    """{"branch":"main","revision":"$base"}"""
+                                "/chats/comparison" -> {
+                                    launches +=
+                                        wireJson.decodeFromString<StartModelComparisonInput>(
+                                            request.body.readUtf8()
+                                        )
+                                    if (launches.size == 1)
+                                        return MockResponse()
+                                            .setResponseCode(503)
+                                            .setBody("""{"error":"Réponse interrompue"}""")
+                                    wireJson.encodeToString(comparison)
+                                }
+                                "/chats/$PARENT/comparison" -> {
+                                    if (request.method == "POST")
+                                        actions +=
+                                            wireJson
+                                                .parseToJsonElement(request.body.readUtf8())
+                                                .jsonObject
+                                    val retried = second.copy(
+                                        state = "complete", error = null, report = "Résultat B",
+                                        tests = listOf("skipped", "passed"),
+                                        files = listOf("second.kt", "common.kt"),
+                                        added = 5, removed = 2,
+                                        canRetry = false, canChoose = true,
+                                    )
+                                    wireJson.encodeToString(
+                                        comparison.copy(
+                                            selectedId = LEFT.takeIf { actions.size == 2 },
+                                            candidates = if (actions.isEmpty()) comparison.candidates else listOf(first, retried),
+                                        )
+                                    )
+                                }
+                                "/chats/$PARENT/stream" ->
+                                    return stateBatchResponse(LiveState(chat = parent))
+                                "/chats/stream" ->
+                                    return stateBatchResponse(LiveState(chats = emptyList()))
+                                else -> emptyCollectionBody(path)
+                            }
+                        return MockResponse()
+                            .setHeader("Content-Type", "application/json")
+                            .setBody(body)
+                    }
+                }
+            server.start()
+            val vm = noOpVaultViewModel()
+            val store = ViewModelStore().apply { put("comparison", vm) }
+            var mounted by mutableStateOf(true)
+            var connected by mutableStateOf(false)
+            compose.setContent {
+                if (mounted) {
+                    val state by vm.state.collectAsStateWithLifecycle()
+                    var chatId by remember { mutableStateOf<String?>(null) }
+                    LaunchedEffect(Unit) {
+                        vm.state.first { it.ready && !it.busy }
+                        vm.connect(server.url("/").toString())
+                        connected = true
+                    }
+                    if (connected)
+                        CairnTheme {
+                            Box(Modifier.safeDrawingPadding()) {
+                                ChatScreen(
+                                    vm,
+                                    state,
+                                    chatId,
+                                    initialProject = PROJECT,
+                                    openChat = {
+                                        if (it == PARENT) chatId = it else opened.set(it)
+                                    },
+                                )
+                            }
+                        }
+                }
+            }
+            try {
+                fun await(matcher: SemanticsMatcher) {
+                    compose.waitUntil(20_000) {
+                        compose.onAllNodes(matcher).fetchSemanticsNodes().isNotEmpty()
+                    }
+                }
+                await(hasSetTextAction() and isEnabled())
+                compose.onNode(hasSetTextAction()).performTextInput(comparison.task)
+                await(hasTestTag("compare-models"))
+                compose.onNodeWithTag("compare-models").performClick()
+                await(hasTestTag("comparison-tests"))
+                compose
+                    .onNodeWithTag("comparison-tests")
+                    .performScrollTo()
+                    .performTextInput("test-a\ntest-b")
+                await(hasTestTag("comparison-preview") and isEnabled())
+                compose.onNodeWithTag("comparison-preview").performScrollTo().performClick()
+                await(hasTestTag("comparison-start") and isEnabled())
+                compose.onNodeWithText("main · $base").assertExists()
+                compose.onNodeWithTag("comparison-start").performScrollTo().performClick()
+                await(hasText("Réessayer la même demande") and isEnabled())
+                compose.onNodeWithTag("comparison-start").performScrollTo().performClick()
+                await(hasTestTag("comparison-choose-A") and isEnabled())
+                assertEquals(2, launches.size)
+                assertEquals(launches[0], launches[1])
+                assertEquals(base, launches.first().revision)
+                assertEquals(listOf("alpha", "beta"), launches.first().candidates.map { it.model })
+                assertEquals(comparison.tests, launches.first().tests)
+                assertEquals(comparison.task, launches.first().task)
+                compose.onNodeWithText("Dispositif de test modifié").assertExists()
+                compose.onNodeWithText("Intervention humaine").assertExists()
+                compose.onNodeWithText("Fichiers propres à A").assertDoesNotExist()
+                compose.onNodeWithText("Relancer B").performScrollTo().performClick()
+                await(hasText("Fichiers communs"))
+                compose.onNodeWithText("common.kt").assertExists()
+                compose.onNodeWithText("A · Réussi     B · Non exécuté").assertExists()
+                assertEquals("retry", actions.first().getValue("action").jsonPrimitive.content)
+                assertEquals(RIGHT, actions.first().getValue("candidateId").jsonPrimitive.content)
+                compose.onNodeWithTag("comparison-choose-A").performScrollTo().performClick()
+                compose.waitUntil(10_000) { opened.get() == LEFT }
+                assertEquals("choose", actions.last().getValue("action").jsonPrimitive.content)
+                assertEquals(LEFT, actions.last().getValue("candidateId").jsonPrimitive.content)
+            } finally {
+                compose.runOnIdle { mounted = false }
+                compose.waitForIdle()
+                if (connected) vm.api.closeStreams()
+                compose.runOnIdle { store.clear() }
+            }
+        }
+    }
+
+    @Test
+    fun readOnlyMembersCanStopEitherScopeButCannotSelect() {
+        val running = second.copy(state = "question", canRetry = false)
+        val data = comparison.copy(candidates = listOf(first, running))
+        compose.setContent {
+            CairnTheme {
+                Page { ComparisonSummary(data, true, true, {}, { _, _ -> fail() }) }
+            }
+        }
+        compose.onNodeWithText("Tout arrêter").assertIsEnabled()
+        compose.onNodeWithText("Arrêter B").assertIsEnabled()
+        compose.onNodeWithTag("comparison-choose-A").assertIsNotEnabled()
+        compose.onNodeWithText("B · Question en attente").assertExists()
+    }
+
+    @Test
+    fun afterSelectionOnlyTheOtherTrialCanBeStopped() {
+        val running = second.copy(state = "running", canRetry = false)
+        val data = comparison.copy(selectedId = LEFT, candidates = listOf(first, running))
+        val action = AtomicReference<Pair<String, String?>>()
+        compose.setContent {
+            CairnTheme {
+                Page { ComparisonSummary(data, true, false, {}, { name, id -> action.set(name to id) }) }
+            }
+        }
+        compose.onNodeWithText("Tout arrêter").assertDoesNotExist()
+        compose.onNodeWithText("Arrêter A").assertDoesNotExist()
+        compose.onNodeWithText("Arrêter B").performScrollTo().performClick()
+        assertEquals("stop" to RIGHT, action.get())
+    }
+}

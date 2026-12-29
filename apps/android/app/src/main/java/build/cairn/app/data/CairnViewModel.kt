@@ -263,6 +263,7 @@ internal constructor(
                 submissionMovedKey = "",
                 page = held.page.takeIf { open }.orEmpty(),
                 created = null,
+                comparison = null,
             )
         if (!open) draftRevision++
     }
@@ -1519,6 +1520,8 @@ data class ChatDraft(
     val page: String? = null,
     /** The conversation already created for this first message, which has yet to reach it. */
     val created: String? = null,
+    /** An unacknowledged comparison launch, including its retry identity and pinned base. */
+    val comparison: build.cairn.contracts.StartModelComparisonInput? = null,
     /** Nobody chose the target's agent: it was only proposed, before the lists loaded. */
     val agentProposed: Boolean = false,
 ) {

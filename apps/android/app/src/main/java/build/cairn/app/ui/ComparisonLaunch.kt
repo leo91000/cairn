@@ -1,0 +1,344 @@
+@file:OptIn(ExperimentalMaterial3Api::class)
+
+package build.cairn.app.ui
+
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.dp
+import build.cairn.app.analytics.Analytics
+import build.cairn.app.data.*
+import build.cairn.contracts.CodingAgentPreferences
+import build.cairn.contracts.ComparisonBase
+import build.cairn.contracts.ComparisonCandidate
+import build.cairn.contracts.PreviewModelComparisonInput
+import build.cairn.contracts.StartModelComparisonInput
+import build.cairn.contracts.previewModelComparison
+import build.cairn.contracts.startModelComparison
+import java.util.UUID
+import kotlinx.serialization.Serializable
+
+@Serializable
+internal data class ComparisonChoice(
+    val provider: String,
+    val model: String = "",
+    val reasoning: String = "",
+    val speed: String = "",
+) {
+    fun defaults(agent: Agent, catalog: ModelCatalog): CodingAgentPreferences {
+        val own = agent.takeIf { it.provider == provider }
+        val preferences = agent.codingAgentDefaults?.get(provider) ?: catalog.nativeDefaults
+        return CodingAgentPreferences(
+            model = own?.model.orEmpty().ifBlank { preferences?.model.orEmpty() },
+            reasoning = if (model.isNotBlank()) "" else own?.reasoning.orEmpty().ifBlank { preferences?.reasoning.orEmpty() },
+            speed = own?.speed.orEmpty().ifBlank { preferences?.speed.orEmpty() },
+        )
+    }
+
+    /** Pin the defaults that the picker actually displays. */
+    fun resolve(agent: Agent, catalog: ModelCatalog): ComparisonCandidate? {
+        val defaults = defaults(agent, catalog)
+        val entry = selectedModel(catalog, model, defaults.model, provider)
+        val name = model.ifBlank { defaults.model.ifBlank { entry?.model.orEmpty() } }
+        if (name.isBlank() || name.codePointCount(0, name.length) > 120 || !catalog.connected) return null
+        return ComparisonCandidate(
+            provider = provider,
+            model = name,
+            reasoning =
+                pickerAppliedReasoning(entry, reasoning, defaults.reasoning).ifBlank {
+                    null
+                },
+            speed =
+                resumeSelectionSpeed(provider, entry, speed, defaults.speed).ifBlank {
+                    null
+                },
+        )
+    }
+}
+
+@Composable
+private fun CandidatePicker(
+    vm: CairnViewModel,
+    state: Workspace,
+    agent: Agent,
+    label: String,
+    choice: ComparisonChoice,
+    change: (ComparisonChoice) -> Unit,
+) {
+    val provider = choice.provider
+    val catalog = state.modelCatalogs[provider]
+    val defaults = choice.defaults(agent, state.modelCatalog(provider))
+    val availability =
+        when {
+            catalog == null || catalog.stale -> "disponibilité inconnue"
+            !catalog.connected -> "compte déconnecté"
+            else -> "compte connecté"
+        }
+    Text("$label · $availability", style = MaterialTheme.typography.titleSmall)
+    ModelPicker(
+        catalog = state.modelCatalog(provider),
+        model = choice.model,
+        reasoning = choice.reasoning,
+        speed = choice.speed,
+        enabled = !state.busy,
+        field = true,
+        inherit = true,
+        defaultModel = defaults.model,
+        defaultReasoning = defaults.reasoning,
+        defaultSpeed = defaults.speed,
+        provider = provider,
+        changeProvider = { change(ComparisonChoice(it)) },
+        changeSpeed = { change(choice.copy(speed = it)) },
+        catalogs = state.modelCatalogs,
+        requireConnection = true,
+        refresh = { vm.refreshModels(provider) },
+        refreshCatalog = { vm.refreshModels(it, availabilityOnly = true) },
+        searchCatalog = { vm.refreshModels(it) },
+    ) { model, reasoning ->
+        change(choice.copy(model = model, reasoning = reasoning))
+    }
+}
+
+internal fun ComparisonCandidate.description() =
+    listOfNotNull(providerLabel(provider), model, reasoning?.let(::effortLabel), speed)
+        .joinToString(" · ")
+
+@Composable
+internal fun CompareModels(
+    vm: CairnViewModel,
+    state: Workspace,
+    agent: Agent,
+    project: Project,
+    composer: ComposerState,
+    provider: String,
+    draftKey: String,
+    open: () -> Boolean,
+    openChat: (String) -> Unit,
+) {
+    var sheet by rememberSaveable(agent.id, project.id) { mutableStateOf(false) }
+    val focus = LocalFocusManager.current
+    TextButton(
+        onClick = {
+            focus.clearFocus()
+            vm.clearMessage()
+            sheet = true
+        },
+        enabled = !state.busy,
+        modifier = Modifier.testTag("compare-models"),
+    ) {
+        Text("Comparer des modèles")
+    }
+    if (!sheet) return
+
+    val task = composer.text.trim()
+    val problem =
+        when {
+            composer.planning || goalCommand(task) != null ->
+                "Utilisez une consigne simple, sans plan ni objectif."
+            composer.attachments.isNotEmpty() || composer.rejected.isNotEmpty() ->
+                "Retirez les pièces jointes pour comparer les modèles."
+            task.isBlank() || task.codePointCount(0, task.length) > 40_000 ->
+                "Écrivez une consigne de 1 à 40 000 caractères."
+            else -> null
+        }
+    val busy by rememberUpdatedState(state.busy)
+    ModalBottomSheet(
+        onDismissRequest = { if (!busy) sheet = false },
+        sheetState =
+            rememberModalBottomSheetState(
+                skipPartiallyExpanded = true,
+                confirmValueChange = { it != SheetValue.Hidden || !busy },
+            ),
+    ) {
+        Column(
+            Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "Comparer des modèles",
+                    Modifier.weight(1f),
+                    style = MaterialTheme.typography.titleLarge,
+                )
+                ActionIcon("Fermer", CairnIcons.Close, enabled = !busy) { sheet = false }
+            }
+            Text("${agent.name} · ${project.name} · ${project.baseBranch}")
+            if (problem != null) {
+                Text(problem, color = MaterialTheme.colorScheme.error)
+                return@Column
+            }
+            Text(task, style = MaterialTheme.typography.bodyMedium)
+            val previous =
+                composer.comparison?.takeIf {
+                    it.task == task && it.agentId == agent.id && it.projectId == project.id
+                }
+            var preview by remember {
+                mutableStateOf<Pair<ComparisonBase, StartModelComparisonInput>?>(null)
+            }
+            val launch = previous ?: preview?.second
+            val holder = rememberSaveableStateHolder()
+            if (launch == null) {
+                holder.SaveableStateProvider("options") {
+                    ComparisonSetup(vm, state, agent, project, composer, provider, task) {
+                        base,
+                        request ->
+                        preview = base to request
+                    }
+                }
+            } else {
+                if (previous != null) {
+                    Text(
+                        "Envoi non confirmé. Réessayez la même demande pour retrouver la comparaison sans doublon."
+                    )
+                }
+                Text(
+                    "${preview?.first?.branch ?: project.baseBranch} · ${launch.revision}",
+                    style = MaterialTheme.typography.labelLarge,
+                )
+                launch.candidates.forEachIndexed { index, candidate ->
+                    Text("${'A' + index} · ${candidate.description()}")
+                }
+                Text("Tests communs", style = MaterialTheme.typography.titleSmall)
+                launch.tests.forEach { Text(it) }
+                Text(comparisonBudget(launch.maxConcurrentTasks))
+                Text(
+                    "Deux tâches consomment les quotas des comptes. Chaque modèle travaille sur sa copie privée. Demandez uniquement des tests locaux. Les modèles déclarent leurs propres résultats."
+                )
+                state.error?.let { ErrorNotice(it, vm::clearMessage) }
+                Button(
+                    onClick = {
+                        vm.perform {
+                            sendingDraft(draftKey) {
+                                composer.comparison = launch
+                                draftProgress(draftKey, open()) { it.copy(comparison = launch) }
+                                val parent = api.startModelComparison(launch)
+                                Analytics.comparisonStarted(
+                                    launch.maxConcurrentTasks,
+                                    launch.tests.size,
+                                )
+                                draftSent(draftKey, launch.task, open())
+                                composer.clear(files)
+                                sheet = false
+                                if (open()) openChat(parent.chatId)
+                                else draftSentTo(draftKey, parent.chatId)
+                            }
+                        }
+                    },
+                    enabled = !busy,
+                    modifier = Modifier.fillMaxWidth().testTag("comparison-start"),
+                ) {
+                    Text(
+                        if (previous == null) "Lancer la comparaison"
+                        else "Réessayer la même demande"
+                    )
+                }
+                TextButton(
+                    onClick = {
+                        vm.clearMessage()
+                        composer.comparison = null
+                        preview = null
+                    },
+                    enabled = !busy,
+                ) {
+                    Text(if (previous == null) "Modifier" else "Préparer une autre comparaison")
+                }
+            }
+        }
+    }
+}
+
+internal fun comparisonBudget(maximum: Int) =
+    if (maximum == 1) "Une tâche à la fois" else "Deux tâches en parallèle au maximum"
+
+@Composable
+private fun ComparisonSetup(
+    vm: CairnViewModel,
+    state: Workspace,
+    agent: Agent,
+    project: Project,
+    composer: ComposerState,
+    provider: String,
+    task: String,
+    ready: (ComparisonBase, StartModelComparisonInput) -> Unit,
+) {
+    var first by rememberForm(
+        ComparisonChoice(provider, composer.model, composer.reasoning, composer.speed)
+    )
+    val other =
+        codingAgents
+            .firstOrNull {
+                it.provider != provider && state.modelCatalogs[it.provider]?.connected == true
+            }
+            ?.provider ?: provider
+    var second by rememberForm(ComparisonChoice(other))
+    var commands by rememberSaveable { mutableStateOf("") }
+    var parallel by rememberSaveable { mutableStateOf(false) }
+    val candidates =
+        listOf(first, second).mapNotNull { it.resolve(agent, state.modelCatalog(it.provider)) }
+    val tests = commands.lines().map(String::trim).filter(String::isNotEmpty)
+    val issue =
+        when {
+            candidates.size != 2 -> "Sélectionnez deux modèles avec un compte connecté."
+            candidates.first() == candidates.last() ->
+                "Les deux configurations doivent être différentes."
+            tests.size !in 1..8 || tests.any { it.codePointCount(0, it.length) > 500 } ->
+                "Indiquez de 1 à 8 commandes de 500 caractères maximum."
+            else -> null
+        }
+    CandidatePicker(vm, state, agent, "Candidat A", first) { first = it }
+    CandidatePicker(vm, state, agent, "Candidat B", second) { second = it }
+    OutlinedTextField(
+        value = commands,
+        onValueChange = { commands = it },
+        label = { Text("Tests communs") },
+        supportingText = { Text("Une commande locale par ligne") },
+        enabled = !state.busy,
+        modifier = Modifier.fillMaxWidth().testTag("comparison-tests"),
+        minLines = 2,
+    )
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text("Autoriser deux tâches en parallèle", Modifier.weight(1f))
+        Switch(checked = parallel, onCheckedChange = { parallel = it }, enabled = !state.busy)
+    }
+    if (issue != null) Text(issue, style = MaterialTheme.typography.bodySmall)
+    state.error?.let { ErrorNotice(it, vm::clearMessage) }
+    Button(
+        enabled = !state.busy && issue == null,
+        modifier = Modifier.fillMaxWidth().testTag("comparison-preview"),
+        onClick = {
+            vm.perform {
+                val base =
+                    api.previewModelComparison(
+                        PreviewModelComparisonInput(
+                            agentId = agent.id,
+                            projectId = project.id,
+                            candidates = candidates,
+                        )
+                    )
+                ready(
+                    base,
+                    StartModelComparisonInput(
+                        agentId = agent.id,
+                        projectId = project.id,
+                        candidates = candidates,
+                        revision = base.revision,
+                        requestId = UUID.randomUUID().toString(),
+                        task = task,
+                        tests = tests,
+                        maxConcurrentTasks = if (parallel) 2 else 1,
+                    ),
+                )
+            }
+        },
+    ) {
+        Text("Vérifier la révision et les modèles")
+    }
+}

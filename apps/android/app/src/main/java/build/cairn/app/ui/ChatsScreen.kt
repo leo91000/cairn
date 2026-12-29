@@ -158,6 +158,7 @@ internal fun ChatPage(
     /** Identifies a new conversation page as the writer of its draft. */
     page: String = "",
     openDraft: (String) -> Unit = {},
+    openCandidate: (String) -> Unit = openChat,
 ) {
     // A new conversation uses the Fil stream until it receives an id. Keep the
     // stream, reading position and activity reader on the same path for this page.
@@ -1468,7 +1469,7 @@ internal fun ChatPage(
                                 // Resuming needs access; reading and stopping do not. After a Stop
                                 // or failure with nothing waiting, the next message resumes the
                                 // conversation, as on the web.
-                                if (chat != null && !(readOnly && chat.paused) && !resumesOnSend)
+                                if (chat != null && chat.isComparison != true && !(readOnly && chat.paused) && !resumesOnSend)
                                     addTile(
                                         if (chat.paused) "Reprendre" else "Pause",
                                         if (chat.paused) CairnIcons.Play else CairnIcons.Pause,
@@ -1639,6 +1640,17 @@ internal fun ChatPage(
                             Text(it, color = MaterialTheme.colorScheme.error)
                         }
                     }
+                } else if (chat?.isComparison == true) {
+                    ComparisonResults(
+                        vm,
+                        state,
+                        chat.id,
+                        readOnly,
+                        openCandidate,
+                        Modifier.weight(1f)
+                            .widthIn(max = 840.dp)
+                            .align(Alignment.CenterHorizontally),
+                    )
                 } else
                     Column(
                         Modifier.weight(1f)
@@ -2415,6 +2427,26 @@ internal fun ChatPage(
                                     ) {
                                         choosingTarget = it.takeIf { choosingTarget != it }
                                     }
+                                if (
+                                    id == null &&
+                                        !noAgent &&
+                                        selectedAgent?.access?.delegation == true &&
+                                        panelProject != null &&
+                                        composer.createdId == null &&
+                                        composer.text.isNotBlank()
+                                ) {
+                                    CompareModels(
+                                        vm,
+                                        state,
+                                        selectedAgent,
+                                        panelProject,
+                                        composer,
+                                        chosenProvider,
+                                        draftKey,
+                                        open::get,
+                                        openChat,
+                                    )
+                                }
                                 if (planBlocked)
                                     Text(
                                         if (planAllowed)

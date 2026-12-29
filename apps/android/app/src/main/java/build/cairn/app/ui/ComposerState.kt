@@ -90,6 +90,7 @@ private constructor(
 
     /** The conversation created for a first message that has yet to reach it. */
     var createdId by mutableStateOf(draft.created)
+    var comparison by mutableStateOf(draft.comparison)
 
     var provider by mutableStateOf(draft.provider)
     var model by mutableStateOf(draft.model)
@@ -239,6 +240,7 @@ private constructor(
             target = ConversationTarget(agent, project).takeIf { page != null },
             page = page,
             created = createdId.takeIf { page != null },
+            comparison = comparison.takeIf { page != null },
             agentProposed = agentProposed && page != null,
         )
 
@@ -282,6 +284,7 @@ private constructor(
     }
 
     fun clear(files: Files) {
+        comparison = null
         files.discard(attachments)
         attachments = emptyList()
         rejected = emptyList()

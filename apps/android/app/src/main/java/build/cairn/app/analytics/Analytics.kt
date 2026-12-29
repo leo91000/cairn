@@ -250,6 +250,15 @@ class PostHogClient(
         enqueueEvent(event, properties, bypassEnabled = false)
     }
 
+    internal fun comparisonStarted(maxConcurrentTasks: Int, testCount: Int) {
+        track(
+            "model_comparison_started",
+            mapOf("max_concurrent_tasks" to maxConcurrentTasks, "test_count" to testCount),
+        )
+    }
+
+    internal fun comparisonChosen() = track("model_comparison_chosen")
+
     // Correlation lives only in this client. Neither ID goes into the event.
     internal fun turnSent(chatId: String, messageId: String) {
         synchronized(lock) {
