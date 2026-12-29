@@ -1,3 +1,4 @@
+import { test as browserTest } from '@playwright/test'
 import {
   expect,
   expectSingleScroll,
@@ -294,3 +295,66 @@ test('private browser fills require a checked reference, consent and one matchin
   ])
   expect(workspace.service.store.chatMessages(chat.id)).toHaveLength(0)
 })
+
+// Exercise the browser bridge against real DOM nodes, with no persistent profile,
+// service account or outbound navigation.
+for (const scenario of ['success', 'duplicate', 'duplicate during read', 'replacement', 'navigation', 'read-only input']) {
+  browserTest(`private fill checks the original input in the browser: ${scenario}`, async ({ page }) => {
+    const moduleUrl = new URL('../../deploy/browser/lib/session.mjs', import.meta.url)
+    const { BrowserSession } = await import(moduleUrl.href)
+    const origin = 'https://example.test'
+    const selector = '#password'
+    const requestId = 'c61fdf57-0b46-48df-a86a-07022ce2fe79'
+    const synthetic = 'synthetic-only-example'
+    const reads: unknown[] = []
+    const input = '<input id="password" type="password">'
+    await page.route('https://example.test/**', route => route.fulfill({
+      contentType: 'text/html',
+      body: scenario === 'duplicate' ? input + input : input,
+    }))
+    await page.goto(`${origin}/login`)
+    const session = new BrowserSession({
+      syncEnabled: false,
+      readApproved: async (target: unknown) => {
+        reads.push(target)
+        if (scenario === 'navigation')
+          await page.goto(`${origin}/another-form`)
+        if (scenario === 'replacement')
+          await page.locator(selector).evaluate(el => el.replaceWith(el.cloneNode(true)))
+        if (scenario === 'duplicate during read')
+          await page.locator(selector).evaluate(el => el.after(el.cloneNode(true)))
+        if (scenario === 'read-only input')
+          await page.locator(selector).evaluate(el => el.setAttribute('readonly', ''))
+        return synthetic
+      },
+    })
+    session.context = page.context()
+    session.activePage = page
+    const action = session.fill({ selector, secret: { requestId }, timeoutMs: 2000 })
+    if (scenario === 'success') {
+      const result = await action
+      expect(result).toEqual({ ok: true, filledFromSecret: true })
+      const field = page.locator(selector)
+      await expect(field).toHaveAttribute('data-cairn-secret', '1')
+      expect(await field.evaluate((el: HTMLInputElement, text: string) => el.value === text, synthetic)).toBe(true)
+      expect(JSON.stringify(await session.snapshot()).includes(synthetic)).toBe(false)
+    }
+    else {
+      const error = await action.catch((cause: Error) => cause.message)
+      expect(typeof error).toBe('string')
+      expect(error.includes(synthetic)).toBe(false)
+      expect(error).toMatch(/unique|target changed|Private fill failed/)
+      expect(await page.locator('input').evaluateAll((fields: HTMLInputElement[]) => fields.every(field => field.value === ''))).toBe(true)
+    }
+
+    expect(reads).toEqual(scenario === 'duplicate'
+      ? []
+      : [{
+          requestId,
+          leaseId: null,
+          pageOrigin: origin,
+          selector,
+        }])
+    await expect(page.locator('[data-cairn-target]')).toHaveCount(0)
+  })
+}

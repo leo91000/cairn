@@ -2024,12 +2024,17 @@ export class BrowserSession {
     })
   }
 
-  async markSecretTarget(page, frame, locator, timeoutMs) {
-    const marker = randomUUID()
-    await locator.evaluate((el, token) => {
-      if (typeof el.setAttribute === 'function')
-        el.setAttribute('data-cairn-target', token)
-    }, marker, { timeout: timeoutMs }).catch(() => {})
+  async guardSecretTarget(page, frame, locator, timeoutMs, { mark }) {
+    // Approved fills hold a node handle. They never need a DOM marker that
+    // could be copied to a replacement field while the provider responds.
+    const marker = mark ? randomUUID() : null
+    if (marker) {
+      await locator.evaluate((el, token) => {
+        if (typeof el.setAttribute === 'function')
+          el.setAttribute('data-cairn-target', token)
+      }, marker, { timeout: timeoutMs }).catch(() => {})
+    }
+
     let frameDocument = null
     if (frame !== page) {
       try {
@@ -2196,7 +2201,7 @@ export class BrowserSession {
     }
 
     const guard = isSecret
-      ? await this.markSecretTarget(page, resolved.frame, locator, timeoutMs)
+      ? await this.guardSecretTarget(page, resolved.frame, locator, timeoutMs, { mark: !secret.requestId })
       : null
 
     try {
@@ -2241,7 +2246,7 @@ export class BrowserSession {
         await this.submitSecret(guard, resolved.locator, timeoutMs)
     }
     finally {
-      if (guard)
+      if (guard?.marker)
         await this.clearTargetMarker(guard)
     }
 
