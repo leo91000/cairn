@@ -229,7 +229,15 @@ private fun SearchContent(
         manage = true
     }
     if (manage)
-        GroupManager(groups, chats.map { it.id }.toSet(), close = { manage = false }) {
+        GroupManager(
+            groups,
+            chats.map { it.id }.toSet(),
+            close = { manage = false },
+            deleted = { id ->
+                // Read the live selection when the server confirms the deletion.
+                if (filters.group == id) filters = filters.copy(group = null)
+            },
+        ) {
             filters = filters.copy(group = it)
             manage = false
         }

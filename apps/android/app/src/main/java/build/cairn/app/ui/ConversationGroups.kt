@@ -100,7 +100,8 @@ internal fun GroupManager(
     groups: ConversationGroups,
     members: Set<String>,
     close: () -> Unit,
-    choose: (String?) -> Unit,
+    deleted: (String) -> Unit,
+    choose: (String) -> Unit,
 ) {
     var editing by remember { mutableStateOf(false) }
     var selected by remember { mutableStateOf<ConversationGroup?>(null) }
@@ -212,6 +213,7 @@ internal fun GroupManager(
             },
             confirmButton = {
                 Button(
+                    modifier = Modifier.testTag("group-edit-confirm"),
                     enabled = !groups.pending && (deleting || name.isNotBlank()),
                     onClick = {
                         val change =
@@ -225,7 +227,10 @@ internal fun GroupManager(
                         groups.submit(change) {
                             cancel()
                             query = ""
-                            if (change is OrganizationAction.D) choose(null)
+                            if (change is OrganizationAction.D) {
+                                deleted(change.groupId)
+                                close()
+                            }
                         }
                     },
                 ) {

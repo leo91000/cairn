@@ -93,6 +93,13 @@ abstract class ConversationSearchCases {
                                 .setBody("""{"error":"Changed"}""")
                         if (path.endsWith("/chats/organize") && failNextListing.getAndSet(false))
                             return MockResponse().setResponseCode(503)
+                        if (
+                            path.endsWith("/chats/organize") &&
+                                payload.contains("\"kind\":\"delete\"")
+                        ) {
+                            if (payload.contains("\"groupId\":\"launch\"")) groupDeleted = true
+                            else if (payload.contains("\"groupId\":\"g2\"")) groupCount = 1
+                        }
                         val body =
                             when {
                                 path.endsWith("/account/session") ->
@@ -232,6 +239,43 @@ abstract class ConversationSearchCases {
             compose.runOnIdle { account = "other" }
             compose.onNodeWithTag("search-field").assert(!hasText("migration", substring = true))
             compose.onNodeWithTag("passage-0").assertDoesNotExist()
+        }
+
+    @Test
+    fun deletingAnotherGroupPreservesTheQueueAndSearchScope() =
+        journey(initialGroups = 2) {
+            fun delete(index: Int, name: String) {
+                compose.onNodeWithText("Mes groupes").performScrollTo().performClick()
+                waitFor(hasText(name, substring = true))
+                compose.onAllNodesWithText("Supprimer")[index].performScrollTo().performClick()
+                waitFor(hasText("Supprimer le groupe ?"))
+                compose.onNodeWithTag("group-edit-confirm").performClick()
+                compose.waitUntil(30_000) {
+                    compose.onAllNodes(isDialog()).fetchSemanticsNodes().isEmpty()
+                }
+            }
+
+            compose.onNodeWithText("Tous les groupes").performScrollTo().performClick()
+            waitFor(hasText("Launch"))
+            compose.onNodeWithText("Launch").performClick()
+            delete(1, "Group 2 (0)")
+            assertEquals(1, groupCount)
+            compose.onNodeWithText("Launch").performScrollTo().assertIsDisplayed()
+            compose.onNodeWithText("Tout sélectionner").performScrollTo().performClick()
+            compose.onNodeWithText("Désélectionner (1)").performScrollTo().performClick()
+            compose.onNodeWithTag("search-field").performTextInput("migration")
+            waitFor(hasTestTag("passage-0"))
+            assertTrue(
+                calls
+                    .last { it.first.endsWith("/chats/search") }
+                    .second
+                    .contains("\"groupId\":\"launch\"")
+            )
+
+            compose.onNodeWithTag("search-field").performTextClearance()
+            delete(0, "Launch (1)")
+            assertTrue(groupDeleted)
+            compose.onNodeWithText("Tous les groupes").performScrollTo().assertIsDisplayed()
         }
 
     @Test
