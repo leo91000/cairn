@@ -233,6 +233,7 @@ db.0.prepare_cached("INSERT INTO plugin_instances(id,plugin_id,name,enabled,revi
     }
 
     pub fn remove_plugin_instance(&self, id: &str) -> Result<()> {
+        crate::secret_handoff::remove_account(self, id)?;
         self.delete(&format!("plugin-unlimited:{id}"))?;
         self.0
             .prepare_cached("DELETE FROM plugin_instances WHERE id=?")?

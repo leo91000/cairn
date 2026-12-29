@@ -143,3 +143,22 @@ The old contract limited each answer to a single non-empty string. Web and
 Android presented single choices and free text as mutually exclusive. The server
 already required an answer for each question in the group before submitting it;
 this last rule is preserved.
+
+## Private requests and accidental pastes
+
+Use a [private browser fill](ONEPASSWORD.md#private-browser-fills) to ask the
+owner for a granted 1Password field. Never request passwords, TOTP seeds or
+recovery codes in a questionnaire or in chat. The private card is separate
+from questions, messages, notifications and shared conversation history.
+An answer, recommendation, agent action, notification or conversation outcome
+cannot approve it. The agent checks status through `secret_request`. The
+card does not send an answer or start another turn.
+
+Both composers replace recognized tokens, bearer credentials, likely secret
+assignments and private keys with markers before draft storage. Recognition
+is heuristic. Use the attachment menu to hide an unrecognized paste. Original
+values are temporary and can be forgotten when leaving the editor. Only
+confirm a false positive if it is safe for the entire conversation and the
+agent to receive and retain the text. Confirmation applies to one send or
+edit. The API also checks incoming text. Management tools cannot override a
+detection. Attachments are outside this text check.

@@ -83,3 +83,60 @@ reported by a connection/read failure without exposing provider output.
 
 References: [Service accounts with the CLI](https://developer.1password.com/docs/service-accounts/use-with-1password-cli),
 [CLI installation](https://developer.1password.com/docs/cli/get-started/).
+
+## Private browser fills
+
+Use this when the owner should choose the field privately. It requires both
+browser access and a live grant for the 1Password account's `read` command.
+A reference never grants access. The existing grant gives the agent independent
+read access to that account, so limit the service account's vaults first.
+Consent controls this one handoff. It cannot revoke an independent CLI grant,
+protect against a compromised execution machine, or recall what a site received.
+
+1. In a working turn, the agent calls `cairn_workspace.secret_request` with
+   `action: "create"`, a fresh UUID `requestId`, the canonical HTTPS origin
+   (for example `https://portal.example`) and a unique top-level input
+   `selector`. Use `#login-password`, `input[id="login-password"]`,
+   `input[name="password"]` or `input[type="password"]`. Omit paths,
+   credentials, query strings and page content. Retry with the same ID and
+   identical destination. A change requires a new request.
+2. The owner opens the conversation on web or Android, checks the agent, site,
+   input and expiry, then denies or selects a reference. Pick the account,
+   vault, item and field, enter an `op://` field reference, or choose a saved
+   profile. Verification reads the field privately and returns a verdict.
+   It consumes provider quota. For TOTP, select the current code with
+   `?attribute=otp`. Fields shorter than three characters cannot be masked
+   reliably and are unavailable here. Only approve a site you trust.
+3. The agent checks `action: "list"`. Only `approved` permits
+   `browser_fill` with the exact `selector` and `secret: { requestId }`.
+   No snapshot ref, child frame, submit, or second source is accepted. The
+   browser checks the page and the same input again after the private read.
+   Submit separately if requested. A failed provider read permits another
+   attempt while approved. Once released to the browser, the approval is spent
+   even if the page changed, typing failed or the response was lost.
+4. Requests expire ten minutes after creation. Before use, the owner can
+   revoke consent and the requesting workspace can withdraw the request
+   (`action: "withdraw"` and `requestId`). Stop after denial, withdrawal,
+   revocation or expiry. Do not retry via chat or a direct read.
+
+The browser uses the same private run channel, grant checks and result masking
+as other secret fills. The destination page receives the value and controls
+its own display. Avoid sharing screenshots or artifacts containing credentials.
+There are at most five open requests per conversation. Cairn retains the last
+30 requests and remembers retired IDs until the conversation is deleted.
+Neither selected fields nor request decisions are appended to chat history.
+
+### Reusable references
+
+On the agent page under **Secrets & plugins**, manage private browser fills
+against saved permissions. Save a name and a verified reference. Each use
+still needs approval. A duplicate starts without a field or consent. Changes
+and removals revoke dependent approvals together, and a stale list must be
+refreshed before editing. Deleting a connection removes its local profiles.
+These operations never edit or delete any item in the external vault.
+
+Management clients with `manage` can use `manage_secret_references` with
+`agentId` to list profiles and eligible accounts, browse metadata, validate a
+reference, save or delete. For replacements and deletions supply the current
+`profileId` and `revision`. Installation agents are restricted to their own
+profiles. Neither management interface can consent or obtain the value.

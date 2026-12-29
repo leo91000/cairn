@@ -234,6 +234,8 @@ impl ProjectOperation {
 
 crate::capabilities::operations! {
     AgentOperation, AgentOperationId, AGENT_OPERATIONS, agent_operation;
+    ManageSecretReferences = "manage_secret_references", "manage", SecretReferenceManagement => SecretReferencesResult,
+        "Manage agent browser reference profiles without values or consent. Installation agents can manage only their own. list returns profiles with dependent request IDs and eligible accounts. browse accountId then vault then item for fields. validate or save with accountId and op:// reference. save requires name. Replace or delete with profileId and current revision, revoking all dependent approvals.";
     GetAgentPluginGrants = "get_agent_plugin_grants", "read" [outside], AgentInput => AgentPluginGrants,
         "Read full and selected per-instance plugin contributions, resource restrictions and explicit run credential suppliers.";
     ReplaceAgentPluginGrants = "replace_agent_plugin_grants", "manage" [outside], ReplaceAgentPluginGrantsInput => AgentPluginGrants,
@@ -345,6 +347,15 @@ impl AgentOperation {
         };
         let (bearer, authorization) = context.management(s, self.scope).await?;
         match self.id {
+            AgentOperationId::ManageSecretReferences => {
+                Box::pin(crate::secret_handoff::references(
+                    s,
+                    input,
+                    bearer,
+                    authorization,
+                ))
+                .await
+            }
             AgentOperationId::SetAgentAvatar => {
                 let input: SetAgentAvatarInput = decode(input)?;
                 Ok(serde_json::to_value(
