@@ -80,6 +80,7 @@ internal class CodeReviewState(
         if (busy) return
         error = null
         when {
+            anchor != null -> anchor = null
             notes -> notes = false
             path != null -> resetFile()
             detail != null -> resetRevision()

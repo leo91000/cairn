@@ -100,7 +100,10 @@ internal fun CodeReviewScreen(
                                 }
                             }
                             HorizontalDivider()
-                            if (state.notes) {
+                            val editor = state.anchor
+                            if (editor != null) {
+                                ReviewEditor(state, editor)
+                            } else if (state.notes) {
                                 Button(
                                     state::send,
                                     Modifier.fillMaxWidth(),
@@ -118,7 +121,6 @@ internal fun CodeReviewScreen(
                                 }
                             }
                         }
-                    state.anchor?.let { ReviewEditor(state, it) }
                 }
             }
         }
@@ -353,7 +355,10 @@ private fun ReviewDiff(state: CodeReviewState, file: ReviewFile, detail: ReviewD
                         Box(
                             Modifier.width(52.dp)
                                 .heightIn(min = 48.dp)
-                                .clickable(enabled = !state.busy, role = Role.Button) {
+                                .clickable(
+                                    enabled = !state.busy && state.anchor == null,
+                                    role = Role.Button,
+                                ) {
                                     state.anchor = ReviewAnchor(side, number, line.text)
                                 }
                                 .semantics { contentDescription = "$label, ligne $number" },
@@ -391,41 +396,33 @@ private fun ReviewEditor(state: CodeReviewState, target: ReviewAnchor) {
     val exceedsLimit = comment.codePointCount(0, comment.length) > 2000
     val id = remember(target, comment.trim()) { UUID.randomUUID() }
     val side = if (target.side == "old") "Avant" else "Après"
-    AlertDialog(
-        onDismissRequest = { if (!state.busy) state.anchor = null },
-        title = { Text("$side · ligne ${target.number}") },
-        text = {
-            Column(Modifier.verticalScroll(rememberScrollState())) {
-                Text(
-                    target.text,
-                    fontFamily = FontFamily.Monospace,
-                    maxLines = 3,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                OutlinedTextField(
-                    comment,
-                    { comment = it },
-                    Modifier.testTag("review-comment"),
-                    enabled = !state.busy,
-                    label = { Text("Commentaire") },
-                    isError = exceedsLimit,
-                )
-                if (exceedsLimit) ReviewWarning("Limitez le commentaire à 2 000 caractères.")
-                state.error?.let { ReviewWarning(it) }
-            }
-        },
-        confirmButton = {
-            TextButton(
+    Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
+        Text(
+            target.text,
+            fontFamily = FontFamily.Monospace,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
+        OutlinedTextField(
+            comment,
+            { comment = it },
+            Modifier.fillMaxWidth().testTag("review-comment"),
+            enabled = !state.busy,
+            maxLines = 4,
+            label = { Text("Commentaire · $side · ligne ${target.number}") },
+            isError = exceedsLimit,
+        )
+        if (exceedsLimit) ReviewWarning("Limitez le commentaire à 2 000 caractères.")
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+            TextButton({ state.anchor = null }, enabled = !state.busy) { Text("Annuler") }
+            Button(
                 { state.add(comment, id) },
                 enabled = !state.busy && comment.isNotBlank() && !exceedsLimit,
             ) {
                 Text("Ajouter")
             }
-        },
-        dismissButton = {
-            TextButton({ state.anchor = null }, enabled = !state.busy) { Text("Annuler") }
-        },
-    )
+        }
+    }
 }
 
 @Composable
