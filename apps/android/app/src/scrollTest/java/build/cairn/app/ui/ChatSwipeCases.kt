@@ -137,9 +137,11 @@ abstract class ChatSwipeCases {
 
     private fun switchTo(name: String) {
         compose.onNodeWithContentDescription("Conversations").performClick()
-        compose
-            .onNode(hasText(name) and hasAnyAncestor(hasTestTag("conversation-list-drawer")))
-            .performClick()
+        // After restoration the selected chat can be ready before the Fil stream fills the drawer.
+        val row =
+            compose.onNode(hasText(name) and hasAnyAncestor(hasTestTag("conversation-list-drawer")))
+        compose.waitUntil(10_000) { row.isDisplayed() }
+        row.performClick()
         waitForChat(name)
     }
 
