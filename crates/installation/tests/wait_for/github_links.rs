@@ -1637,3 +1637,68 @@ async fn advancing_the_base_withdraws_an_unblocked_snapshot_on_the_same_head() {
     assert_eq!(updated["previouslyTriggered"], json!(["success"]));
     assert_eq!(updated["triggered"], json!([]));
 }
+
+#[tokio::test]
+async fn an_alias_comment_requires_a_fresh_cursor_before_rearming() {
+    let f = Fixture::new().await;
+    let alias = add_project(&f, "git@github.com:fixture/repo.git").await;
+    f.finish().await;
+    let mut node = pr_checks::follow_pr();
+    f.github.state(&json!({"pr":node}));
+    change(&f, "alice", item(&f, "link")).await;
+    poll_once(&f.s).await.unwrap();
+    let mut request = wait(&f).await;
+    request["events"] = json!(["comments"]);
+    change(&f, "alice", request).await;
+    node["comments"]["nodes"] = json!([{
+        "id":"a","createdAt":"2026-03-01T00:00:00Z","author":{"__typename":"User"},
+    }]);
+    f.github.state(&json!({"pr":node}));
+    let mut other = item(&f, "link");
+    other["projectId"] = alias.into();
+    change(&f, "alice", other).await;
+    poll_once(&f.s).await.unwrap();
+    assert!(f.tick().await["wakeup"].is_null());
+    assert!(f.resumed_observation().await.contains("comments"));
+    f.finish().await;
+    let mut request = wait(&f).await;
+    request["events"] = json!(["comments"]);
+    let path = format!("/api/chats/{}/github-links", f.chat);
+    assert_eq!(
+        http(&f.s, "alice", &path, Some(request.clone())).await.0,
+        StatusCode::CONFLICT
+    );
+    poll_once(&f.s).await.unwrap();
+    change(&f, "alice", request).await;
+    conditions::poll_once(&f.s).await.unwrap();
+    let chat = f.s.chat_detail(&f.chat).await.unwrap();
+    assert!(chat["wakeup"]["observation"].is_null());
+    assert!(chat["wakeup"]["display"].is_object());
+}
+
+#[tokio::test]
+async fn an_unknown_alias_read_does_not_forget_a_delivered_conflict() {
+    let f = Fixture::new().await;
+    let alias = add_project(&f, "git@github.com:fixture/repo.git").await;
+    f.finish().await;
+    conflict(&f).await;
+    change(&f, "alice", wait(&f).await).await;
+    conditions::poll_once(&f.s).await.unwrap();
+    assert!(f.tick().await["wakeup"].is_null());
+    assert!(f.resumed_observation().await.contains("conflicts"));
+    f.finish().await;
+    change(&f, "alice", wait(&f).await).await;
+    let mut node = pr_checks::follow_pr();
+    node["mergeable"] = "UNKNOWN".into();
+    f.github.state(&json!({"pr":node}));
+    let mut other = item(&f, "link");
+    other["projectId"] = alias.into();
+    change(&f, "alice", other).await;
+    poll_once(&f.s).await.unwrap();
+    node["mergeable"] = "CONFLICTING".into();
+    f.github.state(&json!({"pr":node}));
+    conditions::poll_once(&f.s).await.unwrap();
+    let chat = f.s.chat_detail(&f.chat).await.unwrap();
+    assert!(chat["wakeup"]["observation"].is_null());
+    assert!(chat["wakeup"]["display"].is_object());
+}

@@ -1358,7 +1358,12 @@ fn shared_result(
     {
         return Ok(None);
     }
-    let mut baseline = link.baseline.clone();
+    // The link may be another project with no prior history. Reconcile
+    // raw observations against the mission, including comment deletions
+    // and unknown check or conflict states on the same head.
+    let mut observation: Snapshot = serde_json::from_value(snapshot.clone())?;
+    observation.reconcile_cursor(previous);
+    let mut baseline = observation.baseline;
     let mut activated = Vec::new();
     let mut triggered = Vec::new();
     let initial = initial_events(&link.item);
@@ -1407,7 +1412,12 @@ fn shared_result(
                 && target.wakeup.as_deref() == Some(wakeup)
             {
                 deliver(&mut target);
-                target.save(db, &key, target.next)?;
+                // Even with the same visible summary, the other project's
+                // comment, opinion or queue cursor can predate this delivery.
+                // Re-arm only after that project has confirmed a fresh cursor.
+                target.item.unavailable = true;
+                target.pending.insert(String::new());
+                target.save(db, &key, Some(now()))?;
             }
         }
     }
