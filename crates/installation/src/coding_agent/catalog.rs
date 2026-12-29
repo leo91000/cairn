@@ -542,6 +542,15 @@ async fn verified_launch(plan: &Value, home: &Path, credentials: &Value) -> Resu
     })
 }
 
+/// Shared by scheduling and explicit moves. A move can discard working files
+/// before the scheduler has a chance to reject an incompatible destination.
+pub(crate) fn compatible_node(run: &Value, node: &Value) -> bool {
+    run["snapshot"]["agent"]["provider"] != "acp"
+        || (node["capabilities"]["backend"] == "firecracker"
+            && node["capabilities"]["os"] == "linux"
+            && node["capabilities"]["arch"] == "x86_64")
+}
+
 pub(crate) fn validate_change(agent: &Value, provider: &str, model: &str) -> Result<()> {
     let acp = agent["provider"] == "acp";
     if (!provider.is_empty() && acp != (provider == "acp"))

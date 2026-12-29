@@ -770,7 +770,12 @@ async fn verify_managed_acp(stop: bool) {
         fixture
             .stop_chat(&reqwest::Client::new(), chat, text(&relay, "value"))
             .await;
-        let cancelled = fixture.until_resumable_cancelled(&run).await;
+        let cancelled = fixture
+            .until(&run, |run| run["status"] == "cancelled")
+            .await;
+        // A delivered prompt must never become eligible for one-click replay.
+        assert_eq!(cancelled["resumeAvailable"], false);
+        assert!(text(&cancelled, "error").contains("Send a new message"));
         assert_eq!(cancelled["sessionId"], "fixture-session");
         assert_eq!(
             std::fs::read_to_string(state.root.join("stopped-turn")).unwrap(),

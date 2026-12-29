@@ -682,6 +682,95 @@ async fn installation_can_direct_its_own_native_run_without_widening_authority_o
 }
 
 #[tokio::test]
+async fn edited_profile_cannot_move_a_pinned_acp_session_to_native() {
+    let mut f = Fixture::new().await;
+    let vm = f.vm_node().await;
+    f.node["nativeAccounts"] = json!([TRUSTED, OTHER]);
+    f.service
+        .store
+        .put_node_fixture(f.node.clone())
+        .await
+        .unwrap();
+    f.agent = f
+        .service
+        .agent_fixture(
+            json!({"access": {"backend": "auto", "nodes": [f.node["id"], vm["id"]]}}),
+            f.agent["id"].as_str(),
+        )
+        .await
+        .unwrap();
+    let (_, run) = f.conversation().await;
+    let key = text(&run, "chatId");
+    let mut snapshot = run["snapshot"].clone();
+    snapshot["agent"]["provider"] = "acp".into();
+    snapshot["agent"]["model"] = format!("{}/native", id()).into();
+    snapshot["agent"]["reasoning"] = "".into();
+    snapshot["agent"]["access"]["backend"] = "firecracker".into();
+    snapshot["agent"]["access"]["sandbox"] = "yolo".into();
+    f.service
+        .store
+        .change_run(
+            key,
+            cairn_installation::runs::RunChanges {
+                status: Some(cairn_installation::run_status::RunStatus::Succeeded),
+                snapshot: Some(serde_json::from_value(snapshot).unwrap()),
+                session_id: Some(Some("saved-acp".into())),
+                placement: Some(Box::new(
+                    cairn_installation::nodes::run_placement::PlacementChanges {
+                        node_id: Some(vm["id"].as_str().unwrap().into()),
+                        ..Default::default()
+                    },
+                )),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let runner = id();
+    common::set_checkpoint(
+        &f.service.store,
+        key,
+        json!({
+            "nodeId": vm["id"], "runnerId": runner, "completed": true,
+            "prepared": {"backend": "firecracker", "isolated": true},
+        }),
+    )
+    .await;
+    let path = format!("/api/nodes/placement/{key}");
+    let (status, preview) = f
+        .owner_call("GET", &format!("{path}/backend-migration"), Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["nodes"], json!([]));
+    assert!(text(&preview, "reason").contains("ACP"), "{preview}");
+    for route in ["backend-migration", "move"] {
+        let mut input = json!({"nodeId": f.node["id"], "discardWorkingFiles": true});
+        if route == "backend-migration" {
+            input["backend"] = "native".into();
+            input["confirm"] = true.into();
+        }
+        let (status, refused) = f
+            .owner_call("POST", &format!("{path}/{route}"), input)
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert!(text(&refused, "error").contains("ACP"), "{refused}");
+        let saved = f.service.store.run(key).await.unwrap();
+        assert_ne!(saved["environmentExpired"], true);
+        assert_eq!(saved["sessionId"], "saved-acp");
+        assert_eq!(saved["nodeId"], vm["id"]);
+        let checkpoint = f
+            .service
+            .store
+            .checkpoint_boundary(key)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(checkpoint["runnerId"], runner);
+        assert_eq!(checkpoint["prepared"]["backend"], "firecracker");
+    }
+}
+
+#[tokio::test]
 async fn both_backend_change_routes_require_file_loss_confirmation_and_expire_without_conversion() {
     for destination_backend in ["native", "firecracker"] {
         for direct_move in [false, true] {

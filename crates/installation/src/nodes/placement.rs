@@ -264,11 +264,8 @@ impl<'a> Request<'a> {
         // Windows nodes have no Antigravity engine and cannot protect a
         // read-only workspace.
         let agent = &run["snapshot"]["agent"];
-        if agent["provider"] == "acp"
-            && (local_unconfigured
-                || native
-                || node["capabilities"]["os"] != "linux"
-                || node["capabilities"]["arch"] != "x86_64")
+        if !crate::coding_agent::catalog::compatible_node(run, node)
+            || (agent["provider"] == "acp" && local_unconfigured)
         {
             return false;
         }
