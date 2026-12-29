@@ -683,6 +683,7 @@ isolatedWorkspaceTest('search opens an exact old passage without paging or marki
 isolatedWorkspaceTest('personal groups filter the queue and bulk actions respect the selected conversations', async ({ page, workspace }, testInfo) => {
   test.setTimeout(90000)
   const { notes, failedChat, chat } = await seed(workspace)
+  await useRelayForHttpMocks(page)
   await page.setViewportSize({ width: 390, height: 844 })
   await authenticateWorkspace(page, '/')
   await page.getByRole('button', { name: 'Search and organize conversations', exact: true }).click()
@@ -705,7 +706,26 @@ isolatedWorkspaceTest('personal groups filter the queue and bulk actions respect
   await dialog.getByRole('button', { name: 'Select shown' }).click()
   await action.selectOption('attention')
   await page.screenshot({ path: testInfo.outputPath('search-queue-phone.png'), animations: 'disabled' })
-  await dialog.getByRole('button', { name: 'Apply to 2' }).click()
+
+  // Ordinary dismissal must not abandon the second reminder during a slow first write.
+  const resume = Promise.withResolvers<void>()
+  await page.route('**/api/snoozes', async (route) => {
+    await resume.promise
+    await route.continue()
+  }, { times: 1 })
+  try {
+    const started = page.waitForRequest('**/api/snoozes')
+    await dialog.getByRole('button', { name: 'Apply to 2' }).click()
+    await started
+    await page.keyboard.press('Escape')
+    await expect(dialog).toBeVisible()
+    await dialog.getByRole('button', { name: 'Close dialog' }).click()
+    await expect(dialog).toBeVisible()
+  }
+  finally {
+    resume.resolve()
+  }
+
   await expect(dialog.getByText('Updated 2 conversations.')).toBeVisible()
   await dialog.getByLabel('Queue', { exact: true }).selectOption('snoozed')
   await expect(dialog.getByRole('checkbox')).toHaveCount(2)

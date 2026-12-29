@@ -446,8 +446,9 @@ mod tests {
         let store = crate::store::Store::open(root.path()).unwrap();
         store
             .transaction(|db| {
+                let chat_id = crate::config::id();
                 let mut chat = serde_json::json!({
-                    "id": "run", "lifecycle": "active", "readAt": 3_000
+                    "id": chat_id, "lifecycle": "active", "readAt": 3_000
                 });
                 db.save_conversation_boundary(&chat)?;
                 let snooze = super::StoredSnooze {
@@ -455,7 +456,7 @@ mod tests {
                     until: 2_000,
                     trigger: Some(super::SnoozeTrigger::Attention),
                 };
-                db.set_snooze("reader", "run", Some(snooze))?;
+                db.set_snooze("reader", &chat_id, Some(snooze))?;
                 super::detail_reminder(db, "reader", &mut chat)?;
                 assert_eq!(chat["readAt"], 3_000);
                 chat["readAt"] = 1_500.into();

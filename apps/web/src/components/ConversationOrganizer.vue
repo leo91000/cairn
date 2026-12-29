@@ -132,9 +132,12 @@ onBeforeUnmount(() => {
     title="Search and organize"
     wide
     :initial-focus="() => input"
-    @close="emit('close')"
+    @close="!busy && emit('close')"
   >
     <div class="grid min-w-0 grid-cols-1 gap-3 p-5 phone:px-3">
+      <p v-if="busy" role="status" class="text-sm text-muted">
+        Saving changes. You can close this dialog when they finish.
+      </p>
       <label>Search conversations
         <input
           ref="input"
