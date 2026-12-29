@@ -211,36 +211,41 @@ fn vocabulary(entries: BTreeMap<String, String>) -> Result<BTreeMap<String, Stri
 }
 
 fn suggest(original: &str, terms: &BTreeMap<String, String>) -> Result<String> {
-    let mut alternatives: Vec<_> = terms
+    // Try all whole aliases beginning at this boundary. A longer partial
+    // word must not hide a shorter complete alias (e.g. "a b" in "a bc").
+    let word = |c: char| c.is_alphanumeric() || c == '_' || ('\u{300}'..='\u{36f}').contains(&c);
+    let longest = terms
         .keys()
-        .map(|alias| regex::escape(alias).replace('\'', "['’]"))
-        .collect();
-    alternatives.sort_by_key(|alias| std::cmp::Reverse(alias.len()));
-    let pattern = regex::Regex::new(&format!(r"(?i)(?:{})", alternatives.join("|")))
-        .map_err(|_| Error::bad("Invalid vocabulary."))?;
-    let word = |c: char| c.is_alphanumeric() || c == '_';
+        .map(|alias| alias.chars().count())
+        .max()
+        .unwrap_or_default();
     let mut result = String::new();
     let mut cursor = 0;
-    for found in pattern.find_iter(original) {
-        if original[..found.start()]
-            .chars()
-            .next_back()
-            .is_some_and(word)
-            || original[found.end()..].chars().next().is_some_and(word)
-        {
+    for (start, _) in original.char_indices() {
+        if start < cursor || original[..start].chars().next_back().is_some_and(word) {
             continue;
         }
-        let key = found.as_str().to_lowercase().replace('’', "'");
-        if let Some(value) = terms.get(&key) {
-            result.push_str(&original[cursor..found.start()]);
-            result.push_str(value);
-            cursor = found.end();
+        let mut key = String::new();
+        let mut matched = None;
+        for (index, c) in original[start..].char_indices().take(longest) {
+            let end = start + index + c.len_utf8();
+            key.extend(if c == '’' { '\'' } else { c }.to_lowercase());
+            if !original[end..].chars().next().is_some_and(word)
+                && let Some(value) = terms.get(&key)
+            {
+                matched = Some((end, value));
+            }
         }
-        if result.len() > MAX_TEXT {
-            return Err(Error::bad("Dictation suggestion too large."));
+        if let Some((end, value)) = matched {
+            result.push_str(&original[cursor..start]);
+            result.push_str(value);
+            cursor = end;
         }
     }
     result.push_str(&original[cursor..]);
+    if result.len() > MAX_TEXT {
+        return Err(Error::bad("Dictation suggestion too large."));
+    }
     Ok(result)
 }
 
@@ -358,6 +363,16 @@ mod tests {
             assert!(transcript(invalid).is_err());
         }
         assert_eq!(transcript(" Échec.\n".as_bytes()).unwrap(), "Échec.");
+    }
+
+    #[test]
+    fn longest_whole_alias_wins() {
+        let terms = vocabulary(BTreeMap::from([
+            ("a".into(), "A".into()),
+            ("a b".into(), "AB".into()),
+        ]))
+        .unwrap();
+        assert_eq!(suggest("a b et a bc", &terms).unwrap(), "AB et A bc");
     }
 
     #[test]

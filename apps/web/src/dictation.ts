@@ -40,7 +40,7 @@ export function correctFrench(original: string, vocabulary: string) {
 
   if (!entries.size)
     return original
-  const aliases = [...entries.keys()].map(alias => alias.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replaceAll('\'', '[\'’]'))
+  const aliases = [...entries.keys()].sort((a, b) => b.length - a.length).map(alias => alias.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replaceAll('\'', '[\'’]'))
   const boundary = '[\\p{L}\\p{M}\\p{N}_]'
   const pattern = new RegExp(`(?<!${boundary})(?:${aliases.join('|')})(?!${boundary})`, 'giu')
   return original.normalize().replace(pattern, match => entries.get(folded(match)) ?? match)

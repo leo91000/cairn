@@ -1439,6 +1439,8 @@ function forgetAttempt() {
 function newConversation(text = '', { focus = true } = {}) {
   const generation = replaceComposition()
   const afresh = !chatId.value
+  if (afresh)
+    dictation.value?.reset()
   if (chatId.value)
     saveDraft()
   else if (draft.value || planning.value)
@@ -1509,7 +1511,7 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
   const originalPlan = planning.value
   // Editing a queued message keeps what it is: only a new message sets or changes the goal.
   const command = planApproval || editing.value ? null : goalCommand(originalDraft)
-  if (readOnly.value || noAgent.value || (!planApproval && !canSend.value) || busy.value)
+  if (dictation.value?.active || readOnly.value || noAgent.value || (!planApproval && !canSend.value) || busy.value)
     return
   const problem = command && goalProblem(command, !!detail.value?.goal, originalPlan)
   if (problem) {
@@ -3019,7 +3021,7 @@ function key(event: KeyboardEvent) {
               :suggestions="suggestedTerms"
               :draft="draft"
               :disabled="readOnly || noAgent || !!editing || state.signingOut"
-              :covered="questionPlaced || !targetReady || (home && phone)"
+              :covered="!!questionCard?.open || !!sideQuestions?.open || !targetReady || (home && phone)"
               @insert="insertTranscript"
             />
             <form

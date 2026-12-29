@@ -359,7 +359,12 @@ function insert(session: Session) {
   discard(session)
 }
 
-defineExpose({ open, active })
+function reset() {
+  if (current.value)
+    discard(current.value)
+}
+
+defineExpose({ open, active, reset })
 </script>
 
 <template>
@@ -412,7 +417,10 @@ defineExpose({ open, active })
               Choose a node. You’ll confirm before audio leaves this device.
             </p>
             <UiButton v-for="node in current.nodes" :key="node.id" @click="start(current, node)">
-              Record for {{ node.name }}
+              <span class="grid min-w-0 whitespace-normal">
+                <span class="break-words">Record for {{ node.name }}</span>
+                <span class="break-all font-mono text-xs">{{ node.id }}</span>
+              </span>
             </UiButton>
           </div>
           <p v-else-if="!chatId && state.installationRole === 'owner'" class="text-xs text-muted">
@@ -421,6 +429,9 @@ defineExpose({ open, active })
         </template>
         <div v-else-if="current.phase === 'confirm'" class="grid gap-3">
           <p>Send this recording to {{ current.node?.name }} through your installation for French transcription? It expires on this device after two minutes.</p>
+          <p class="break-all font-mono text-xs">
+            {{ current.node?.id }}
+          </p>
           <UiButton variant="primary" @click="transcribe(current)">
             Send audio to {{ current.node?.name }}
           </UiButton>
@@ -453,7 +464,7 @@ defineExpose({ open, active })
             Vocabulary · {{ projectName || 'All projects' }}
           </summary>
           <label class="mt-3 grid gap-2 text-xs text-muted">
-            One alias=term per line, stored in this browser for this project. The first matching alias wins.
+            One alias=term per line, stored in this browser for this project. The longest matching alias wins.
             <textarea
               v-model="current.vocabulary"
               rows="4"

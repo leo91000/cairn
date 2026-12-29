@@ -1,6 +1,7 @@
 import type { Page } from '@playwright/test'
 import { Buffer } from 'node:buffer'
 import { readFileSync } from 'node:fs'
+import { sendMessageAndWaitForSuccess } from './chat-turn-setup'
 import {
   expect,
   expectChatReady,
@@ -357,6 +358,7 @@ async function mockSpeech(page: Page) {
       }
 
       stop() {
+        document.documentElement.dataset.micClosed = 'true'
         window.addEventListener('deliver-transcript', () => {
           this.onresult({ results: [{ isFinal: true, 0: { transcript: 'carne et a c p' } }] })
           this.onend()
@@ -449,6 +451,38 @@ test('French local dictation follows edits and returns only to the original draf
   expect(requests).not.toContain('transcribe')
 })
 
+test('a fresh conversation retires the previous unsent dictation at the same address', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await mockSpeech(page)
+  await signIn(page, '/chats')
+  const dialog = await openDictation(page)
+  await dialog.getByRole('button', { name: 'Dictate on this device' }).click()
+  await page.getByRole('button', { name: 'Stop dictation' }).click()
+  await page.getByRole('navigation', { name: 'Workspace navigation' }).getByRole('link', { name: 'New conversation', exact: true }).click()
+  await expect(page.getByText('Transcribing…', { exact: true })).toBeHidden()
+  await page.evaluate(() => window.dispatchEvent(new Event('deliver-transcript')))
+  await expect(page.getByText('Review French dictation', { exact: true })).toBeHidden()
+  await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toHaveValue('')
+})
+
+test('the mobile questionnaire stops the microphone and leaves its answer blank', async ({ page, workspace }) => {
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  await sendMessageAndWaitForSuccess(workspace, chat.id, 'fixture:cairn-question')
+  await page.setViewportSize({ width: 390, height: 844 })
+  await mockSpeech(page)
+  await signIn(page, `/chats/${chat.id}`)
+  const dialog = await openDictation(page)
+  await dialog.getByRole('button', { name: 'Dictate on this device' }).click()
+  await expect(page.getByRole('button', { name: 'Stop dictation' })).toBeVisible()
+  await page.getByRole('button', { name: 'Answer', exact: true }).click()
+  await expect(page.locator('html')).toHaveAttribute('data-mic-closed', 'true')
+  await page.evaluate(() => window.dispatchEvent(new Event('deliver-transcript')))
+  await expect(page.getByRole('button', { name: 'Send answer', exact: true })).toBeDisabled()
+  await page.getByRole('button', { name: 'No longer needed', exact: true }).click()
+  await page.getByRole('button', { name: 'Review', exact: true }).click()
+  await expect(dialog.getByLabel('Reviewed transcript')).toHaveValue('carne et a c p')
+})
+
 test('node dictation requires a second confirmation and cancels in-flight audio on permission loss', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   await mockSpeech(page)
@@ -463,18 +497,19 @@ test('node dictation requires a second confirmation and cancels in-flight audio 
       return route.fulfill({ json: { text: 'Late transcript' } }).catch(() => {})
     }
 
-    return route.fulfill({ json: { nodes: [{ id: 'fixture', name: 'Studio' }] } })
+    return route.fulfill({ json: { nodes: [{ id: 'other', name: 'Studio' }, { id: 'fixture', name: 'Studio' }] } })
   })
   try {
     await signIn(page, `/chats/${chat.id}`)
     const message = page.getByRole('textbox', { name: 'Message', exact: true })
     await message.fill('Before')
     const dialog = await openDictation(page)
-    await dialog.getByRole('button', { name: 'Record for Studio' }).click()
+    await dialog.getByRole('button', { name: 'Record for Studio fixture' }).click()
     await page.getByRole('button', { name: 'Stop dictation' }).click()
     await page.getByRole('button', { name: 'Confirm destination' }).click()
     await expect(page.locator('html')).toHaveAttribute('data-mic-closed', 'true')
     expect(records.map(body => body.action)).toEqual(['status'])
+    await expect(dialog.getByText('fixture', { exact: true })).toBeVisible()
     await dialog.getByRole('button', { name: 'Send audio to Studio' }).click()
     await expect.poll(() => records.length).toBe(2)
     expect(records[1]).toMatchObject({

@@ -21,6 +21,7 @@ it('corrects names and French apostrophes in one literal pass, without changing 
     .toBe('l’application n\'a pas démarré. l’application, ACP, Cairn, carnet, C++20.')
   expect(correctFrench('accès ACP, écran, Éric, décarne et carnée', vocabulary))
     .toBe('accès ACP, écran, Éric, décarne et carnée')
+  expect(correctFrench('a b et a bc', 'a=A\na b=AB')).toBe('AB et A bc')
   expect(correctFrench('écran', 'écran=$&')).toBe('$&')
   expect(() => correctFrench('', 'broken')).toThrow()
   expect(() => correctFrench('', 'nom=nom\nNOM=autre')).toThrow()

@@ -272,7 +272,7 @@ function setAside() {
   open.value = false
 }
 
-defineExpose({ setAside })
+defineExpose({ setAside, open })
 
 async function move(direction: number) {
   step.value += direction
