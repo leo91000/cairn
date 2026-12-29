@@ -311,6 +311,20 @@ async function action(t, {
       phaseAt = statSync(marker, { throwIfNoEntry: false })?.mtimeMs
     }
 
+    if (phaseAt === undefined && exit && exitObservedAt < setupDeadline) {
+      // The guard can refuse to start the workload, e.g. when a busy host
+      // exceeds its inventory limit. Report only fixed fields from its proof.
+      const proof = path.join(root, 'proof/latest.json')
+      const { inventoryComplete, inventoryEntries, inventoryLimit } = existsSync(proof) ? JSON.parse(readFileSync(proof, 'utf8')) : {}
+      const details = {
+        ...exit,
+        inventoryComplete,
+        inventoryEntries,
+        inventoryLimit,
+      }
+      assert.fail(`fixture exited before ${phase} after ${exitObservedAt - started} ms: ${JSON.stringify(details)}`)
+    }
+
     assert.ok(phaseAt !== undefined && phaseAt <= setupDeadline, `fixture did not reach ${phase} within ${fixtureSetupMs} ms`)
 
     const exitBound = numericRetirementControl ? numericControlMs : autonomousExitMs
@@ -534,6 +548,13 @@ it('bounds blocked private closure with stopped public readers and delayed real 
   assertBlockedClose(result)
   assert.equal(result.returned.finalPublicationReturned, true)
   assert.equal(result.returned.lifecycleRecord, 'unknown')
+})
+
+it('distinguishes an early inventory refusal from a blocked-close setup timeout', async (t) => {
+  await assert.rejects(
+    action(t, { blockedTraceClose: true, incomplete: true }),
+    /fixture exited before close-go .*"code":125.*"inventoryComplete":false/,
+  )
 })
 
 it('retains a red-capable control: numeric process.exit alone can wait on the blocked local FS pool', async (t) => {
