@@ -66,16 +66,46 @@ class VoiceComposerTest {
     fun aReopenedReviewUsesItsOwnLexiconBeforeConversationDetailsArrive() {
         val vocabularies = mapOf("" to "kerne=Outside", "project" to "kerne=Cairn")
         val voice = VoiceDraft("project", null, null, "", 0)
-        voice.receive("kerne", "")
+        voice.receive("kerne")
         // A fresh chooser must wait. A retained review already knows its destination.
         assertNull(dictationProject("a", null, "", null))
         val pending = checkNotNull(dictationProject("a", null, "", voice))
-        voice.reapply(vocabularies.getValue(pending))
+        voice.vocabulary = vocabularies.getValue(pending)
+        voice.reapply()
         val loaded = Chat(id = "a", projectId = "project")
         assertEquals(pending, dictationProject("a", loaded, "", voice))
         assertEquals("Cairn", voice.reviewed)
         assertEquals("", dictationProject("a", loaded.copy(projectId = null), "", voice))
         assertEquals("project", dictationProject(null, null, "project", null))
+    }
+
+    @Test
+    fun aRecreatedReviewKeepsItsOwnTemporaryVocabularyAndEdits() = runTest {
+        shadowOf(app).grantPermissions(Manifest.permission.RECORD_AUDIO)
+        val dictations = Dictations(app, this, local = { _, _ -> "kerne" })
+        fun begin(key: String, terms: String) {
+            val voice = VoiceDraft("project", null, null, "", 0)
+            dictations.start(key, voice, terms, { true }) { _, _ -> error("Local only") }
+            advanceUntilIdle()
+        }
+        begin("a", "kerne=Cairn")
+        fun reopen(): VoiceDraft = checkNotNull(dictations["a"])
+        reopen().apply {
+            reviewed = original
+            reapply()
+            assertEquals("Cairn", reviewed)
+            vocabulary = "kerne=Cairn Mobile"
+        }
+        begin("b", "kerne=Other")
+        val saved = checkNotNull(dictations["b"]).vocabulary
+        begin("c", saved)
+        assertEquals("Other", checkNotNull(dictations["c"]).reviewed)
+        reopen().apply {
+            reviewed = original
+            reapply()
+            assertEquals("Cairn Mobile", reviewed)
+            assertEquals("kerne", original)
+        }
     }
 
     @Test
@@ -93,10 +123,12 @@ class VoiceComposerTest {
     fun transcriptAndCorrectionsCannotRetainCredentialPatterns() {
         val token = "ghp_0123456789abcdefghij"
         val voice = VoiceDraft("project", null, null, "", 0)
-        voice.receive("kerne $token", lexicon)
+        voice.vocabulary = lexicon
+        voice.receive("kerne $token")
         assertEquals("kerne [secret retiré]", voice.original)
         assertEquals("Cairn [secret retiré]", voice.reviewed)
-        voice.receive("porteur SyntheticFixture000", "porteur=Bearer")
+        voice.vocabulary = "porteur=Bearer"
+        voice.receive("porteur SyntheticFixture000")
         assertEquals("[secret retiré]", voice.reviewed)
         assertEquals("porteur SyntheticFixture000", voice.original)
     }
@@ -110,7 +142,7 @@ class VoiceComposerTest {
         composer.review.include(previous, composer.text)
         assertTrue(composer.review.needsConfirmation(composer.text))
         val voice = VoiceDraft("project", null, null, composer.text, composer.text.length)
-        voice.receive("SyntheticFixture000", "")
+        voice.receive("SyntheticFixture000")
         composer.insertTranscript(voice)
         assertEquals("$previous ⟦masqué 2⟧", composer.text)
         assertFalse(composer.review.needsConfirmation(composer.text))

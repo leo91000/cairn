@@ -65,9 +65,13 @@ internal fun VoiceComposer(
     val context = LocalContext.current.applicationContext
     val jobScope = rememberCoroutineScope()
     val lexicon = remember(project, draftScope) { ProjectLexicon(context, draftScope, project) }
-    var vocabulary by remember(lexicon) { mutableStateOf("") }
-    var notice by remember(lexicon) { mutableStateOf("") }
-    var loaded by remember(lexicon) { mutableStateOf(false) }
+    var chooserVocabulary by remember(lexicon, voice) { mutableStateOf("") }
+    val vocabulary = voice?.vocabulary ?: chooserVocabulary
+    fun updateVocabulary(value: String) {
+        if (voice == null) chooserVocabulary = value else voice.vocabulary = value
+    }
+    var notice by remember(lexicon, voice) { mutableStateOf("") }
+    var loaded by remember(lexicon, voice) { mutableStateOf(voice != null) }
     val valid = validLexicon(vocabulary)
     var nodes by remember(chatId) { mutableStateOf<List<DictationNode>?>(null) }
     var loading by remember { mutableStateOf(false) }
@@ -122,10 +126,10 @@ internal fun VoiceComposer(
         }
     }
     if (!open) return
-    LaunchedEffect(lexicon) {
-        if (loaded) return@LaunchedEffect
+    LaunchedEffect(lexicon, voice) {
+        if (voice != null || loaded) return@LaunchedEffect
         try {
-            vocabulary = lexicon.read()
+            chooserVocabulary = lexicon.read()
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
@@ -210,7 +214,7 @@ internal fun VoiceComposer(
                             Text("Rétablir l’original")
                         }
                         TextButton(
-                            { voice.reapply(vocabulary) },
+                            { voice.reapply() },
                             enabled = loaded && valid,
                         ) {
                             Text("Réappliquer le lexique à l’original")
@@ -285,7 +289,7 @@ internal fun VoiceComposer(
                                     notice =
                                         "Secret possible. Ce texte ne peut pas être ajouté au lexique."
                                 else {
-                                    vocabulary = it
+                                    updateVocabulary(it)
                                     notice = ""
                                 }
                             }
@@ -330,7 +334,7 @@ internal fun VoiceComposer(
                                         .filter { it.isNotBlank() }
                                         .joinToString("\n")
                                 TextButton(
-                                    { vocabulary = proposed },
+                                    { updateVocabulary(proposed) },
                                     enabled = loaded && validLexicon(proposed),
                                 ) {
                                     Text(term)

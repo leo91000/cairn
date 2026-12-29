@@ -209,14 +209,18 @@ internal class VoiceDraft(
 
     var reviewed by mutableStateOf("")
 
-    fun receive(text: String, lexicon: String) {
+    // Local to this review, including unsaved edits. A project preference can change
+    // independently while a different conversation is open.
+    var vocabulary by mutableStateOf("")
+
+    fun receive(text: String) {
         original = protectedComment(text)
-        reapply(lexicon)
+        reapply()
         phase = VoicePhase.Review
     }
 
-    fun reapply(lexicon: String) {
-        val correction = protectedComment(correctFrench(original, lexicon))
+    fun reapply() {
+        val correction = protectedComment(correctFrench(original, vocabulary))
         reviewed = correction.takeIf { it.length <= 50000 } ?: original
     }
 
@@ -272,6 +276,8 @@ internal class Dictations(
         remote: suspend (DictationNode, ByteArray) -> String,
     ) {
         if (key in drafts) return
+        require(validLexicon(lexicon))
+        draft.vocabulary = lexicon
         drafts.values.forEach { it.stop() }
         drafts[key] = draft
         val node = draft.node
@@ -316,7 +322,7 @@ internal class Dictations(
                         }
                     }
                 check(allowed() && !result.isNullOrBlank() && result.length <= 50000)
-                draft.receive(result, lexicon)
+                draft.receive(result)
                 Analytics.track("dictation_completed", source)
             } catch (e: CancellationException) {
                 throw e

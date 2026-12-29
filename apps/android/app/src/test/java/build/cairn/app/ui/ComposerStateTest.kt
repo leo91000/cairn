@@ -616,14 +616,42 @@ class ComposerStateTest {
     fun `a snapshot taken during creation picks up the retained conversation before retry`() =
         rotateBeforeLostResponse(context(null), pauseCreation = true)
 
-    private fun rotateBeforeLostResponse(context: SendContext, pauseCreation: Boolean) {
+    @Test
+    fun `a multiline caption surviving rotation reuses the message after a lost response`() =
+        rotateBeforeLostResponse(context(CREATED), pauseCreation = false, multiline = true)
+
+    @Test
+    fun `a legacy multiline retry key migrates without rescanning JSON escapes`() =
+        rotateBeforeLostResponse(
+            context(CREATED),
+            pauseCreation = false,
+            multiline = true,
+            legacy = true,
+        )
+
+    @Test
+    fun `a legacy first message keyed after creation keeps its retry ID`() =
+        rotateBeforeLostResponse(
+            context(null),
+            pauseCreation = false,
+            multiline = true,
+            legacy = true,
+        )
+
+    private fun rotateBeforeLostResponse(
+        context: SendContext,
+        pauseCreation: Boolean,
+        multiline: Boolean = false,
+        legacy: Boolean = false,
+    ) {
         val image =
             staged("image")
                 .copy(
                     attachment = file("image").copy(kind = "image", mediaType = "image/png"),
                     visualRole = VisualRole.Capture,
                 )
-        val original = composer(files = listOf(image))
+        val caption = if (multiline) "password=none\nContinuer après." else "Bonjour"
+        val original = composer(caption, listOf(image))
         val pending = CountDownLatch(1)
         val resume = CountDownLatch(1)
         answer = { method, path ->
@@ -654,7 +682,29 @@ class ComposerStateTest {
             }
         until { !vm.state.value.busy }
         assertTrue(sentIds().isNotEmpty())
-        val restored = checkNotNull(saver.restore(checkNotNull(saved)))
+        val snapshot = checkNotNull(saver.restore(checkNotNull(saved)))
+        val restored =
+            if (legacy) {
+                val message =
+                    build.cairn.contracts.EditChatMessage(
+                        text = caption,
+                        mode = "queue",
+                        provider = "",
+                        model = "",
+                        reasoning = "",
+                        plan = false,
+                        speed = "",
+                        attachmentIds = listOf("image"),
+                    )
+                val key = "$CREATED//${wireJson.encodeToString(message)}/null/false"
+                assertTrue(sensitiveText.containsMatchIn(key))
+                ComposerState(
+                    snapshot.draft(page).copy(submissionKey = key, submissionMovedKey = key)
+                )
+            } else snapshot
+        assertEquals(caption, restored.text)
+        assertFalse(restored.draft(page).submissionKey.contains("password="))
+        assertFalse(restored.draft(page).submissionMovedKey.contains("password="))
         assertEquals(sentIds().first(), restored.submissionId)
         assertEquals(!pauseCreation, restored.attachments.single().uploadAttempted)
         restored.persist(vm, context.draftKey, vm.draftScope, page)
@@ -672,6 +722,7 @@ class ComposerStateTest {
                 .all { it.second == "/chats/$CREATED/attachments/image" }
         )
         for (post in posts("/chats/$CREATED/messages")) {
+            assertEquals(caption, post.getValue("text").jsonPrimitive.content)
             assertEquals(
                 "image",
                 post.getValue("attachmentIds").jsonArray.single().jsonPrimitive.content,
@@ -1135,10 +1186,10 @@ class ComposerStateTest {
                 attachments = listOf(DraftAttachment(file("one"), "/tmp/one")),
                 editing = "queued",
                 submissionId = "id",
-                submissionKey = "key",
+                submissionKey = submissionFingerprint("key"),
                 submissionProvider = "claude",
                 submissionModel = "opus",
-                submissionMovedKey = "moved",
+                submissionMovedKey = submissionFingerprint("moved"),
                 provider = "claude",
                 catalog = "codex",
                 catalogAsked = true,

@@ -40,6 +40,18 @@ import kotlinx.serialization.json.encodeToJsonElement
 
 internal const val FIRST_MESSAGE_HANDOFF_MS = 5000L
 
+private fun digest(value: String) =
+    Base64.getEncoder()
+        .encodeToString(MessageDigest.getInstance("SHA-256").digest(value.toByteArray()))
+
+internal fun submissionFingerprint(key: String) = "sha256:${digest(key)}"
+
+private val opaqueKey = Regex("sha256:[A-Za-z0-9+/]{43}=")
+
+/** Migrate old keys without applying a text detector to JSON escapes or keeping the body. */
+private fun restoredSubmissionKey(key: String) =
+    if (key.isEmpty() || opaqueKey.matches(key)) key else submissionFingerprint(key)
+
 /** What the page shows when a message leaves: a send keeps to it until it ends. */
 internal class SendContext(
     /** The open conversation, or null when this message starts one. */
@@ -225,12 +237,13 @@ private constructor(
 
     /** The coding agent a message leaves with, while its files are still on their way. */
     private var sendingProvider = ""
-    private var submissionKey by mutableStateOf(safeDraftText(draft.submissionKey))
+    private var submissionKey by mutableStateOf(restoredSubmissionKey(draft.submissionKey))
     private var submissionProvider by mutableStateOf(draft.submissionProvider)
     private var submissionModel by mutableStateOf(draft.submissionModel)
 
     /** [submissionKey] once the conversation has left its model for the fallback. */
-    private var submissionMovedKey by mutableStateOf(safeDraftText(draft.submissionMovedKey))
+    private var submissionMovedKey by
+        mutableStateOf(restoredSubmissionKey(draft.submissionMovedKey))
 
     /** The message shown before the conversation confirms it. */
     var outgoing by mutableStateOf(outgoing)
@@ -486,21 +499,17 @@ private constructor(
             )
         // The mode is no part of the key: the first try may have started the turn that a second
         // one joins.
-        fun keyOf(message: EditChatMessage): String {
+        // A first draft can move to another agent if access is revoked. Bind its ID
+        // before creation, while the conversation ID itself is still unknown.
+        val destination = context.chatId ?: "${context.draftKey}/$agent"
+        fun keyOf(message: EditChatMessage, target: String = destination): String {
             val asked = wireJson.encodeToJsonElement(message.copy(mode = "queue", provider = ""))
-            // The same first draft may move to another agent after access to the first
-            // was revoked. Its previous message ID belongs to that agent's conversation.
-            val destination = context.chatId ?: "${context.draftKey}/$agent"
-            // A retry can recognize a reviewed message without persisting the original.
-            val fingerprint =
-                if (reviewed)
-                    Base64.getEncoder()
-                        .encodeToString(
-                            MessageDigest.getInstance("SHA-256")
-                                .digest(asked.toString().toByteArray())
-                        )
-                else asked.toString()
-            return "$destination/${editing.orEmpty()}/$fingerprint/$planApproval/${objective != null}"
+            // Match both legacy encodings when migrating an outstanding reservation.
+            // Previously only approved clear text was hashed before building the key.
+            val payload = if (reviewed) digest(asked.toString()) else asked.toString()
+            return submissionFingerprint(
+                "$target/${editing.orEmpty()}/$payload/$planApproval/${objective != null}"
+            )
         }
         val key = keyOf(chosen)
         // Another coding agent makes another message. A first try left it to the server when the
@@ -509,12 +518,17 @@ private constructor(
             submissionProvider == context.provider ||
                 (codingAgent.isEmpty() &&
                     (submissionProvider.isEmpty() || context.provider.isEmpty()))
+        // Older first-message reservations were made only after conversation creation.
+        // An abandoned conversation no longer has a createdId and must not match here.
+        val created = createdId
+        val legacyDestination =
+            context.chatId == null && created != null && submissionKey == keyOf(chosen, created)
         if (key != submissionKey || !repeats) {
             submissionKey = key
             submissionMovedKey = keyOf(chosen.copy(model = "", reasoning = "", speed = ""))
             submissionProvider = context.provider
             submissionModel = model
-            submissionId = UUID.randomUUID().toString()
+            if (!legacyDestination || !repeats) submissionId = UUID.randomUUID().toString()
         }
         vm.draftProgress(context.draftKey, context.open()) {
             it.copy(
