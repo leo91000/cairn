@@ -1,16 +1,39 @@
 import { availableParallelism } from 'node:os'
-import { defineConfig } from 'vitest/config'
+import { configDefaults, defineConfig } from 'vitest/config'
 import { isolateTestCredentials } from './scripts/dev/test-environment.mjs'
 
 isolateTestCredentials()
 
+// These fixtures time real privilege entry, process retirement and publication.
+// Keep their short deadlines independent of other test files spawning helpers.
+const deadlineTests = [
+  'scripts/tests/ci-backend-durable.test.mjs',
+  'scripts/tests/native-ci-dependencies.test.mjs',
+]
+
 export default defineConfig({
   test: {
-    include: ['scripts/tests/**/*.test.{ts,mjs}', 'apps/web/tests/**/*.test.ts'],
     testTimeout: 15000,
     pool: 'forks',
-    // Process lifecycle fixtures spawn their own helpers under real deadlines.
-    // Bound file concurrency so large hosts retain scheduling and I/O headroom.
     maxWorkers: Math.min(4, availableParallelism()),
+    projects: [
+      {
+        extends: true,
+        test: {
+          name: 'default',
+          include: ['scripts/tests/**/*.test.{ts,mjs}', 'apps/web/tests/**/*.test.ts'],
+          exclude: [...configDefaults.exclude, ...deadlineTests],
+        },
+      },
+      {
+        extends: true,
+        test: {
+          name: 'deadlines',
+          include: deadlineTests,
+          fileParallelism: false,
+          sequence: { groupOrder: 1 },
+        },
+      },
+    ],
   },
 })
