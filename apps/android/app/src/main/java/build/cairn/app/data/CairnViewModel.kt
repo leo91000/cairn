@@ -616,8 +616,10 @@ internal constructor(
             else ConversationSnoozeAction.C(finishedAt, trigger, until)
         }
 
-    fun restoreSnooze(chatId: String, until: Long, trigger: SnoozeTrigger?) =
-        updateSnooze(chatId) { ConversationSnoozeAction.B(until = until, trigger = trigger) }
+    fun restoreSnooze(chatId: String, finishedAt: Long, until: Long, trigger: SnoozeTrigger?) =
+        updateSnooze(chatId) {
+            ConversationSnoozeAction.B(finishedAt = finishedAt, until = until, trigger = trigger)
+        }
 
     private fun updateSnooze(
         chatId: String,

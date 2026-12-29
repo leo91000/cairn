@@ -3873,6 +3873,16 @@
         {
           "additionalProperties": false,
           "properties": {
+            "finishedAt": {
+              "description": "Send the observed activity time with until to protect a later turn's reminder.",
+              "format": "int64",
+              "maximum": 9007199254740991,
+              "minimum": 1,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
             "kind": {
               "const": "restore",
               "type": "string"
@@ -3889,7 +3899,7 @@
               "description": "The observed trigger, omitted for a timed reminder."
             },
             "until": {
-              "description": "Include the observed deadline to avoid restoring a replacement reminder.",
+              "description": "The observed deadline. Omit all fields for an unconditional restore.",
               "format": "int64",
               "maximum": 9007199254740991,
               "minimum": 1,

@@ -379,7 +379,11 @@ abstract class ConversationSearchCases {
         compose.runOnIdle {
             chats =
                 listOf(
-                    first.copy(snoozedUntil = deadline, snoozeTrigger = SnoozeTrigger.attention),
+                    first.copy(
+                        lastActivityAt = 115,
+                        snoozedUntil = deadline,
+                        snoozeTrigger = SnoozeTrigger.attention,
+                    ),
                     second.copy(snoozedUntil = deadline + 60_000),
                 )
         }
@@ -389,6 +393,7 @@ abstract class ConversationSearchCases {
         compose.onNodeWithText("Confirmer").performClick()
         waitFor(hasText("L’activité a changé.", substring = true))
         val payload = calls.single { it.first.endsWith("/snoozes") }.second
+        assertTrue(payload.contains("\"finishedAt\":115"))
         assertTrue(payload.contains("\"until\":$deadline"))
         assertTrue(payload.contains("\"trigger\":\"attention\""))
         compose.onNodeWithContentDescription("Sélectionner ${first.title}").assertIsOn()

@@ -206,6 +206,7 @@ internal fun ConversationQueue(
                             when {
                                 action == QueueOperation.RESTORE ->
                                     ConversationSnoozeAction.B(
+                                        finishedAt = item.snoozeAt,
                                         until = checkNotNull(item.wakeAt),
                                         trigger = item.snoozeTrigger,
                                     )

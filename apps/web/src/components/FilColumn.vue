@@ -1176,7 +1176,7 @@ onBeforeUnmount(() => {
                   role="menuitem"
                   tabindex="-1"
                   class="menu-item"
-                  @click="select(() => restoreConversation(item.chatId, item.wakeAt, item.snoozeTrigger))"
+                  @click="select(() => restoreConversation(item.chatId, item.snoozeAt ?? item.at, item.wakeAt, item.snoozeTrigger))"
                 >
                   <Icon :name="Clock" :size="16" />Restore
                 </button>

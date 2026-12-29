@@ -354,20 +354,24 @@ pub(crate) async fn snooze(
     };
     let observed = match &input.action {
         ConversationSnoozeAction::Restore {
+            finished_at: Some(finished_at),
             until: Some(until),
             trigger,
-        } => {
-            if !(1..=9_007_199_254_740_991).contains(until) {
-                return Err(Error::bad("Include a valid observed reminder deadline."));
-            }
-            Some((*until, *trigger))
+        } if (1..=at).contains(finished_at) && (1..=9_007_199_254_740_991).contains(until) => {
+            Some(StoredSnooze {
+                finished_at: *finished_at,
+                until: *until,
+                trigger: *trigger,
+            })
         }
         ConversationSnoozeAction::Restore {
+            finished_at: None,
             until: None,
-            trigger: Some(_),
-        } => {
+            trigger: None,
+        } => None,
+        ConversationSnoozeAction::Restore { .. } => {
             return Err(Error::bad(
-                "Include the observed deadline with the trigger.",
+                "Include both the observed activity time and reminder deadline.",
             ));
         }
         _ => None,

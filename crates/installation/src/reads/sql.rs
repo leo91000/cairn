@@ -119,18 +119,19 @@ impl Db<'_> {
         account: &str,
         chat_id: &str,
         at: i64,
-        observed: Option<(i64, Option<SnoozeTrigger>)>,
+        observed: Option<StoredSnooze>,
     ) -> Result<bool> {
-        let until = observed.map(|(until, _)| until);
-        let trigger = observed.and_then(|(_, trigger)| trigger).map(trigger_name);
+        let until = observed.map(|s| s.until);
+        let finished_at = observed.map(|s| s.finished_at);
+        let trigger = observed.and_then(|s| s.trigger).map(trigger_name);
         let restored = self
             .0
             .prepare_cached(
                 "UPDATE account_snoozes SET snoozed_until=max(finished_at+1,?3)
                  WHERE account_id=?1 AND chat_id=?2 AND snoozed_until>?3
-                 AND (?4 IS NULL OR (snoozed_until=?4 AND wake_on IS ?5))",
+                 AND (?4 IS NULL OR (snoozed_until=?4 AND wake_on IS ?5 AND finished_at<=?6))",
             )?
-            .execute(params![account, chat_id, at, until, trigger])?;
+            .execute(params![account, chat_id, at, until, trigger, finished_at])?;
         Ok(restored != 0)
     }
 

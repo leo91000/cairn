@@ -70,7 +70,12 @@ pub enum ConversationSnoozeAction {
         until: i64,
     },
     Restore {
-        /// Include the observed deadline to avoid restoring a replacement reminder.
+        /// Send the observed activity time with until to protect a later turn's reminder.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(range(min = 1, max = 9007199254740991_i64))]
+        #[ts(optional, type = "number")]
+        finished_at: Option<i64>,
+        /// The observed deadline. Omit all fields for an unconditional restore.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[schemars(range(min = 1, max = 9007199254740991_i64))]
         #[ts(optional, type = "number")]

@@ -738,7 +738,12 @@ isolatedWorkspaceTest('personal groups filter the queue and bulk actions respect
   await action.selectOption('restore')
   const restoring = page.waitForRequest('**/api/snoozes')
   await dialog.getByRole('button', { name: 'Apply and advance' }).click()
-  expect((await restoring).postDataJSON().action).toEqual({ kind: 'restore', until: expect.any(Number), trigger: 'attention' })
+  expect((await restoring).postDataJSON().action).toEqual({
+    kind: 'restore',
+    finishedAt: expect.any(Number),
+    until: expect.any(Number),
+    trigger: 'attention',
+  })
   await expect(dialog.getByRole('checkbox', { name: /Weekly release notes/ })).toBeChecked()
   await expect(dialog.getByRole('checkbox')).toHaveCount(1)
   await expect.poll(() => unreadOf(workspace, failedChat.id)).toBe(true)

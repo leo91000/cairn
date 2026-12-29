@@ -27,11 +27,14 @@ sealed interface ConversationSnoozeAction {
     @SerialName("restore")
     data class B(
         @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+        val finishedAt: Long? = null,
+        @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
         val trigger: SnoozeTrigger? = null,
         @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
         val until: Long? = null,
     ) : ConversationSnoozeAction {
         init {
+            finishedAt?.let { require(it in 1L..9007199254740991L) }
             until?.let { require(it in 1L..9007199254740991L) }
         }
     }

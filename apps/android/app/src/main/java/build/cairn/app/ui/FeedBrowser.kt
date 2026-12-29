@@ -137,7 +137,7 @@ internal fun rememberFeedBrowser(
             snooze = { snoozing = item },
             restore = {
                 if (item.chatId != null && item.wakeAt != null)
-                    vm.restoreSnooze(item.chatId, item.wakeAt, item.snoozeTrigger)
+                    vm.restoreSnooze(item.chatId, item.snoozeAt, item.wakeAt, item.snoozeTrigger)
             },
             delete = delete(item),
         )

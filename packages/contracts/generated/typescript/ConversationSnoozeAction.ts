@@ -15,7 +15,11 @@ export type ConversationSnoozeAction = {
 } | {
   kind: 'restore'
   /**
-   * Include the observed deadline to avoid restoring a replacement reminder.
+   * Send the observed activity time with until to protect a later turn's reminder.
+   */
+  finishedAt?: number
+  /**
+   * The observed deadline. Omit all fields for an unconditional restore.
    */
   until?: number
   /**
