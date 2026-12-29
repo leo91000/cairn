@@ -69,7 +69,17 @@ pub enum ConversationSnoozeAction {
         #[ts(type = "number")]
         until: i64,
     },
-    Restore,
+    Restore {
+        /// Include the observed deadline to avoid restoring a replacement reminder.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(range(min = 1, max = 9007199254740991_i64))]
+        #[ts(optional, type = "number")]
+        until: Option<i64>,
+        /// The observed trigger, omitted for a timed reminder.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        trigger: Option<SnoozeTrigger>,
+    },
     Wait {
         #[schemars(range(min = 1, max = 9007199254740991_i64))]
         #[ts(type = "number")]

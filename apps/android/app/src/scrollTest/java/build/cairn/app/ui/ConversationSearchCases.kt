@@ -87,6 +87,10 @@ abstract class ConversationSearchCases {
                         val path = request.requestUrl!!.encodedPath
                         val payload = request.body.readUtf8()
                         calls += path to payload
+                        if (path.endsWith("/snoozes") && payload.contains("\"restore\""))
+                            return MockResponse()
+                                .setResponseCode(409)
+                                .setBody("""{"error":"Changed"}""")
                         if (path.endsWith("/chats/organize") && failNextListing.getAndSet(false))
                             return MockResponse().setResponseCode(503)
                         val body =
@@ -367,6 +371,28 @@ abstract class ConversationSearchCases {
         compose.waitUntil(10_000) {
             calls.any { it.first.endsWith("/chats/organize") && it.second.contains(second.id) }
         }
+    }
+
+    @Test
+    fun restoringARescheduledReminderKeepsItsSelectionOnConflict() = journey {
+        val deadline = System.currentTimeMillis() + 60_000
+        compose.runOnIdle {
+            chats =
+                listOf(
+                    first.copy(snoozedUntil = deadline, snoozeTrigger = SnoozeTrigger.attention),
+                    second.copy(snoozedUntil = deadline + 60_000),
+                )
+        }
+        compose.onNodeWithText("Reportées").performScrollTo().performClick()
+        compose.onNodeWithText("Sélectionner la première").performScrollTo().performClick()
+        compose.onNodeWithText("Lever le report").performScrollTo().performClick()
+        compose.onNodeWithText("Confirmer").performClick()
+        waitFor(hasText("L’activité a changé.", substring = true))
+        val payload = calls.single { it.first.endsWith("/snoozes") }.second
+        assertTrue(payload.contains("\"until\":$deadline"))
+        assertTrue(payload.contains("\"trigger\":\"attention\""))
+        compose.onNodeWithContentDescription("Sélectionner ${first.title}").assertIsOn()
+        compose.onNodeWithContentDescription("Sélectionner Second").assertIsOff()
     }
 
     @Test

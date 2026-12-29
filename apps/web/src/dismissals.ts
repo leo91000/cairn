@@ -53,6 +53,11 @@ export function snoozeConversation(chatId: string, finishedAt: number, until: nu
     : { kind: 'snooze', finishedAt, until })
 }
 
-export function restoreConversation(chatId: string) {
-  return send(chatId, { kind: 'restore' })
+export function restoreConversation(chatId: string, until: number | undefined, trigger?: SnoozeTrigger) {
+  if (!until) {
+    notify('The reminder changed. Review it before restoring.')
+    return Promise.resolve(false)
+  }
+
+  return send(chatId, { kind: 'restore', until, trigger })
 }

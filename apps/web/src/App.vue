@@ -848,6 +848,8 @@ function key(event: KeyboardEvent) {
     return
   if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
     event.preventDefault()
+    if (organizer.value)
+      return
     if (paletteOpen.value)
       closePalette()
     else

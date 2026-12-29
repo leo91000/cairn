@@ -352,8 +352,28 @@ pub(crate) async fn snooze(
         ConversationSnoozeAction::Wait { trigger, .. } => Some(*trigger),
         _ => None,
     };
+    let observed = match &input.action {
+        ConversationSnoozeAction::Restore {
+            until: Some(until),
+            trigger,
+        } => {
+            if !(1..=9_007_199_254_740_991).contains(until) {
+                return Err(Error::bad("Include a valid observed reminder deadline."));
+            }
+            Some((*until, *trigger))
+        }
+        ConversationSnoozeAction::Restore {
+            until: None,
+            trigger: Some(_),
+        } => {
+            return Err(Error::bad(
+                "Include the observed deadline with the trigger.",
+            ));
+        }
+        _ => None,
+    };
     let snooze = match input.action {
-        ConversationSnoozeAction::Restore => None,
+        ConversationSnoozeAction::Restore { .. } => None,
         ConversationSnoozeAction::Snooze { finished_at, until }
         | ConversationSnoozeAction::Wait {
             finished_at, until, ..
@@ -425,7 +445,11 @@ pub(crate) async fn snooze(
                     .snoozed_until(&account, &chat, activity_at, false)?
                     .filter(|until| *until > at))
             } else {
-                db.restore_snooze(&account, &chat, at)?;
+                if !db.restore_snooze(&account, &chat, at, observed)? && observed.is_some() {
+                    return Err(Error::conflict(
+                        "The reminder changed. Review it before restoring.",
+                    ));
+                }
                 Ok(None)
             }
         })

@@ -616,7 +616,8 @@ internal constructor(
             else ConversationSnoozeAction.C(finishedAt, trigger, until)
         }
 
-    fun restoreSnooze(chatId: String) = updateSnooze(chatId) { ConversationSnoozeAction.B() }
+    fun restoreSnooze(chatId: String, until: Long, trigger: SnoozeTrigger?) =
+        updateSnooze(chatId) { ConversationSnoozeAction.B(until = until, trigger = trigger) }
 
     private fun updateSnooze(
         chatId: String,
@@ -632,6 +633,10 @@ internal constructor(
                     target.snoozeChat(SetConversationSnoozeInput(action = change, chatId = chatId))
                 if (generation != readsGeneration || connection !== target) return@launch
                 if (change is ConversationSnoozeAction.B) {
+                    if (saved.snoozedUntil != null) {
+                        notify("Le report a changé. Vérifiez sa nouvelle échéance.")
+                        return@launch
+                    }
                     localReads.remove("chat:$chatId")
                     Analytics.track("conversation_unsnoozed")
                 } else if (saved.snoozedUntil != deadline) {

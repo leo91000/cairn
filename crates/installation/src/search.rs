@@ -259,6 +259,8 @@ impl Page {
         source: Option<SearchSource>,
         query: &Query,
     ) -> Result<()> {
+        // Keep only proposal IDs for conversations still in this page's rotation.
+        let mut plans = HashMap::new();
         cursor.refill(chats);
         while !self.full() && !cursor.pending.is_empty() {
             // Reserve room on this page for independent conversations.
@@ -266,42 +268,51 @@ impl Page {
             let stop = self.hits.len() + quota;
             let (index, mut position, mut resume) = cursor.pending.pop_front().unwrap();
             let chat = &chats[index];
-            let finished = documents::batch(db, chat, source, position, |at, document| {
-                self.documents += 1;
-                let mut offset = 0;
-                if let Some((skip, revision)) = resume.take() {
-                    if position != at
-                        || document.as_ref().is_none_or(|doc| doc.revision != revision)
-                    {
-                        self.stale = true;
-                        return false;
-                    }
-                    offset = skip;
-                }
-
-                if let Some(document) = document {
-                    self.bytes += document.text.len();
-                    for (n, range) in query
-                        .matches(&document.text)
-                        .enumerate()
-                        .skip(offset as usize)
-                    {
-                        if self.hits.len() == stop {
-                            position = at;
-                            resume = Some((n as u32, document.revision.clone()));
+            let finished = documents::batch(
+                db,
+                chat,
+                source,
+                position,
+                plans.entry(index).or_default(),
+                |at, document| {
+                    self.documents += 1;
+                    let mut offset = 0;
+                    if let Some((skip, revision)) = resume.take() {
+                        if position != at
+                            || document.as_ref().is_none_or(|doc| doc.revision != revision)
+                        {
+                            self.stale = true;
                             return false;
                         }
-                        self.hits.push(document.hit(chat, n as u32, range, 64));
+                        offset = skip;
                     }
-                }
-                position = at - 1;
-                !self.full() && self.hits.len() < stop
-            })?;
+
+                    if let Some(document) = document {
+                        self.bytes += document.text.len();
+                        for (n, range) in query
+                            .matches(&document.text)
+                            .enumerate()
+                            .skip(offset as usize)
+                        {
+                            if self.hits.len() == stop {
+                                position = at;
+                                resume = Some((n as u32, document.revision.clone()));
+                                return false;
+                            }
+                            self.hits.push(document.hit(chat, n as u32, range, 64));
+                        }
+                    }
+                    position = at - 1;
+                    !self.full() && self.hits.len() < stop
+                },
+            )?;
             if self.stale || (finished && resume.is_some()) {
                 self.stale = true;
                 return Ok(());
             }
-            if !finished {
+            if finished {
+                plans.remove(&index);
+            } else {
                 cursor.pending.push_back((index, position, resume));
             }
             cursor.refill(chats);

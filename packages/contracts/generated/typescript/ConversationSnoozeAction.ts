@@ -12,7 +12,17 @@ export type ConversationSnoozeAction = {
    * At most 30 days ahead.
    */
   until: number
-} | { kind: 'restore' } | {
+} | {
+  kind: 'restore'
+  /**
+   * Include the observed deadline to avoid restoring a replacement reminder.
+   */
+  until?: number
+  /**
+   * The observed trigger, omitted for a timed reminder.
+   */
+  trigger?: SnoozeTrigger
+} | {
   kind: 'wait'
   finishedAt: number
   until: number

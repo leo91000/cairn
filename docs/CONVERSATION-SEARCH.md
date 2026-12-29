@@ -67,7 +67,9 @@ personal state. No account ID is accepted in a request body.
   to sort and select work.
 - `snooze_chat` accepts a `wait` action with `trigger` set to `attention`
   or `quota`. Pass the same observed `finishedAt` and fallback `until`
-  as for a timed snooze. Use `restore` to bring it back early.
+  as for a timed snooze. Use `restore` with the observed `until` and
+  `trigger` (when present) to bring it back early. A changed reminder returns
+  a conflict. Omitting both fields restores the current reminder unconditionally.
 - To acknowledge an active reminder via `mark_read`, include its observed
   `snoozedUntil` and `snoozeTrigger` if present. This protects reminders
   rescheduled with a different trigger at the same time.

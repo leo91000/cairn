@@ -140,7 +140,7 @@ async function apply() {
         if (disposed || !sameObservation(item, current().get(item.chatId)))
           break
         const ok = operation === 'restore'
-          ? await restoreConversation(item.chatId)
+          ? await restoreConversation(item.chatId, item.wakeAt, item.snoozeTrigger)
           : await snoozeConversation(item.chatId, item.snoozeAt ?? item.at, time!, operation === 'snooze' ? undefined : operation)
         if (!ok)
           break

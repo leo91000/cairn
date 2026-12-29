@@ -183,6 +183,7 @@ pub(super) fn batch(
     chat: &Chat,
     source: Option<SearchSource>,
     position: i64,
+    plans: &mut Option<HashSet<i64>>,
     mut visit: impl FnMut(i64, Option<Document>) -> bool,
 ) -> Result<bool> {
     if position == i64::MAX
@@ -213,7 +214,6 @@ pub(super) fn batch(
         source.is_none_or(|s| s == SearchSource::Agent),
         source.is_none_or(|s| s == SearchSource::Plan),
     ])?;
-    let mut plans = None;
     for _ in 0..64 {
         let Some(row) = rows.next()? else {
             return Ok(true);
@@ -221,7 +221,7 @@ pub(super) fn batch(
         let position = row.get(0)?;
         let document = match row.get::<_, Option<String>>(1)? {
             Some(id) => message(db, &chat.id, &id)?,
-            None => plan(db, &chat.id, position, &mut plans)?,
+            None => plan(db, &chat.id, position, plans)?,
         };
         if !visit(position, document) {
             break;

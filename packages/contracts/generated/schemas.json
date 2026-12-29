@@ -3876,6 +3876,27 @@
             "kind": {
               "const": "restore",
               "type": "string"
+            },
+            "trigger": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/SnoozeTrigger"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The observed trigger, omitted for a timed reminder."
+            },
+            "until": {
+              "description": "Include the observed deadline to avoid restoring a replacement reminder.",
+              "format": "int64",
+              "maximum": 9007199254740991,
+              "minimum": 1,
+              "type": [
+                "integer",
+                "null"
+              ]
             }
           },
           "required": [

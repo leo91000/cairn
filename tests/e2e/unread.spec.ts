@@ -717,6 +717,8 @@ isolatedWorkspaceTest('personal groups filter the queue and bulk actions respect
     const started = page.waitForRequest('**/api/snoozes')
     await dialog.getByRole('button', { name: 'Apply to 2' }).click()
     await started
+    await page.keyboard.press('Control+k')
+    await expect(page.getByRole('dialog', { name: 'Search and commands', exact: true })).toBeHidden()
     await page.keyboard.press('Escape')
     await expect(dialog).toBeVisible()
     await dialog.getByRole('button', { name: 'Close dialog' }).click()
@@ -734,7 +736,9 @@ isolatedWorkspaceTest('personal groups filter the queue and bulk actions respect
     expect(await unreadOf(workspace, id)).toBe(false)
   await dialog.getByRole('button', { name: 'Select first' }).click()
   await action.selectOption('restore')
+  const restoring = page.waitForRequest('**/api/snoozes')
   await dialog.getByRole('button', { name: 'Apply and advance' }).click()
+  expect((await restoring).postDataJSON().action).toEqual({ kind: 'restore', until: expect.any(Number), trigger: 'attention' })
   await expect(dialog.getByRole('checkbox', { name: /Weekly release notes/ })).toBeChecked()
   await expect(dialog.getByRole('checkbox')).toHaveCount(1)
   await expect.poll(() => unreadOf(workspace, failedChat.id)).toBe(true)

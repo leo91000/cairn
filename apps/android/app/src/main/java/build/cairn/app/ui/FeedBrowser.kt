@@ -135,7 +135,10 @@ internal fun rememberFeedBrowser(
             open = { item.chatId?.let(openChat) },
             markRead = { markRead(listOf(item)) },
             snooze = { snoozing = item },
-            restore = { item.chatId?.let(vm::restoreSnooze) },
+            restore = {
+                if (item.chatId != null && item.wakeAt != null)
+                    vm.restoreSnooze(item.chatId, item.wakeAt, item.snoozeTrigger)
+            },
             delete = delete(item),
         )
     }

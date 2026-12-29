@@ -17,6 +17,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
 import build.cairn.app.analytics.Analytics
+import build.cairn.app.data.ApiException
 import build.cairn.app.data.CairnViewModel
 import build.cairn.app.data.Chat
 import build.cairn.app.data.Workspace
@@ -203,7 +204,11 @@ internal fun ConversationQueue(
                         if (!item.sameObservation(current[item.key])) break
                         val change =
                             when {
-                                action == QueueOperation.RESTORE -> ConversationSnoozeAction.B()
+                                action == QueueOperation.RESTORE ->
+                                    ConversationSnoozeAction.B(
+                                        until = checkNotNull(item.wakeAt),
+                                        trigger = item.snoozeTrigger,
+                                    )
                                 trigger != null ->
                                     ConversationSnoozeAction.C(
                                         finishedAt = item.snoozeAt,
@@ -221,8 +226,10 @@ internal fun ConversationQueue(
                                 SetConversationSnoozeInput(change, checkNotNull(item.chatId))
                             )
                         if (vm.api !== api) return@launch
-                        if (action == QueueOperation.RESTORE) vm.localReads.remove(item.key)
-                        else if (response.snoozedUntil != until) continue
+                        if (action == QueueOperation.RESTORE) {
+                            if (response.snoozedUntil != null) continue
+                            vm.localReads.remove(item.key)
+                        } else if (response.snoozedUntil != until) continue
                         processed += item.key
                     }
                 }
@@ -231,7 +238,9 @@ internal fun ConversationQueue(
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
                 failure =
-                    "Action interrompue après ${processed.size} sur ${batch.size}. Vérifiez la sélection restante."
+                    if (e is ApiException && e.status == 409) changed
+                    else
+                        "Action interrompue après ${processed.size} sur ${batch.size}. Vérifiez la sélection restante."
             } finally {
                 selected = selected - processed
                 busy = false
@@ -317,7 +326,8 @@ internal fun ConversationQueue(
                         when (action) {
                             QueueOperation.READ -> checked.all { it.readable }
                             QueueOperation.SNOOZE -> checked.all { it.snoozeAt > 0 }
-                            QueueOperation.RESTORE -> checked.all { it.kind == FeedKind.SNOOZED }
+                            QueueOperation.RESTORE ->
+                                checked.all { it.kind == FeedKind.SNOOZED && it.wakeAt != null }
                         }
                     if (enabled)
                         TextButton(

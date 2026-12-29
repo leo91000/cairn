@@ -2003,6 +2003,38 @@ async fn stale_dismissal_preserves_a_replacement_with_the_same_deadline() {
 }
 
 #[tokio::test]
+async fn delayed_restore_cannot_wake_a_replacement_with_the_same_deadline() {
+    let app = App::new().await;
+    let chat = app.finished_chat().await;
+    let chat_id = text(&chat, "id");
+    let at = now();
+    let until = at + 60_000;
+    for action in [
+        json!({ "kind": "snooze", "finishedAt": at, "until": until }),
+        json!({ "kind": "wait", "finishedAt": at, "until": until, "trigger": "attention" }),
+    ] {
+        let (status, response) = app.snooze(&app.owner, chat_id, action).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+    }
+
+    for action in [
+        json!({ "kind": "restore", "until": until }),
+        json!({ "kind": "restore", "until": until + 1, "trigger": "attention" }),
+    ] {
+        let (status, response) = app.snooze(&app.owner, chat_id, action).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{response}");
+    }
+    let list = app.get(&app.owner, "/api/chats").await;
+    assert_eq!(find(&list, "id", chat_id)["snoozeTrigger"], "attention");
+
+    let action = json!({ "kind": "restore", "until": until, "trigger": "attention" });
+    let (status, response) = app.snooze(&app.owner, chat_id, action).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let list = app.get(&app.owner, "/api/chats").await;
+    assert!(find(&list, "id", chat_id)["snoozedUntil"].is_null());
+}
+
+#[tokio::test]
 async fn conditional_snoozes_follow_transitions_even_when_the_reader_is_offline() {
     let app = App::new().await;
     let chat = app.finished_chat().await;
