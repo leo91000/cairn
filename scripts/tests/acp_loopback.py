@@ -210,19 +210,27 @@ alias="{MODEL}"
     return env
 
 
-async def call(process, method, **params):
+async def call(process, method, *, gemini_usage=False, **params):
     frame = {"jsonrpc": "2.0", "method": method, "params": params, "id": method}
     process.stdin.write((json.dumps(frame) + "\n").encode())
     await process.stdin.drain()
     chunks = []
+    finished = False
     async with asyncio.timeout(60):
         while line := await process.stdout.readline():
             reply = json.loads(line)
             if reply.get("id") == method:
                 require("result" in reply, f"{method} failed")
+                require(not gemini_usage or finished, "No final Gemini usage update")
                 return reply["result"], "".join(chunks)
             if reply.get("method") == "session/update" and method == "session/prompt":
                 event = reply["params"]
+                if event["sessionId"] == params["sessionId"]:
+                    kind = event["update"]["sessionUpdate"]
+                    if kind == "usage_update":
+                        finished = event["update"]["used"] > 0
+                    elif kind in ("agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update"):
+                        finished = False
                 if event["update"]["sessionUpdate"] == "agent_message_chunk":
                     require(event["sessionId"] == params["sessionId"], "Wrong session")
                     chunks.append(event["update"]["content"]["text"])
@@ -288,6 +296,7 @@ async def turn(profile, argv, home, server, saved):
         result, text = await call(
             process,
             "session/prompt",
+            gemini_usage=profile == "gemini",
             sessionId=sid,
             prompt=[{"type": "text", "text": "confirm local"}],
         )

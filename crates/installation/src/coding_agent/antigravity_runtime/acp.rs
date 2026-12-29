@@ -421,7 +421,7 @@ impl Prompt {
         }
     }
 
-    fn settle_tools(&mut self) -> Vec<Value> {
+    fn settle_tools(&mut self, catalog: bool) -> Vec<Value> {
         std::mem::take(&mut self.tools)
             .into_values()
             .filter_map(|mut tool| {
@@ -432,7 +432,7 @@ impl Prompt {
                     return None;
                 }
                 tool.fields["status"] = "cancelled".into();
-                Some(tool_step(tool.index, &tool.fields, false))
+                Some(tool_step(tool.index, &tool.fields, false, catalog))
             })
             .collect()
     }
@@ -778,6 +778,9 @@ impl Session {
     pub async fn dispatch(&mut self, prompt: PreparedRequest) -> Result<()> {
         self.stderr.reset();
         let id = self.client.dispatch(prompt).await?;
+        if let Some(guard) = &mut self.catalog {
+            guard.begin_stream();
+        }
         self.pending = Some(Prompt {
             id,
             answer: String::new(),
@@ -852,7 +855,7 @@ impl Session {
             .flush_deferred_text(&mut prompt, Duration::from_millis(100), None)
             .await;
         prompt.answer.push_str(&delta);
-        let cancelled_tools = prompt.settle_tools();
+        let cancelled_tools = prompt.settle_tools(self.catalog.is_some());
         let mut answers = std::mem::take(&mut prompt.cancelled_answers);
         if !prompt.answer.is_empty() {
             let step = prompt.answer_step.unwrap_or_else(|| {
@@ -977,13 +980,8 @@ impl Session {
                 let Some(prompt) = &mut self.pending else {
                     return Ok(Vec::new());
                 };
-                if let Some(guard) = &self.catalog
-                    && matches!(
-                        text(&update, "sessionUpdate"),
-                        "current_model_update" | "config_option_update"
-                    )
-                {
-                    guard.check(&update)?;
+                if let Some(guard) = &mut self.catalog {
+                    guard.observe(&update)?;
                 }
                 let step = match text(&update, "sessionUpdate") {
                     "agent_message_chunk" => {
@@ -1144,7 +1142,12 @@ impl Session {
                             }
                         }
 
-                        let step = tool_step(tool.index, call, self.native_disk_diagnostics);
+                        let step = tool_step(
+                            tool.index,
+                            call,
+                            self.native_disk_diagnostics,
+                            self.catalog.is_some(),
+                        );
                         // These calls complete once the child starts or resumes.
                         if step["state"] == "DONE" {
                             let tool_name = text(&step, "tool_name");
@@ -1290,7 +1293,12 @@ impl Session {
                 if let Some(finished) = finished {
                     events.push(Event::Step(finished));
                 }
-                events.extend(prompt.settle_tools().into_iter().map(Event::Step));
+                events.extend(
+                    prompt
+                        .settle_tools(self.catalog.is_some())
+                        .into_iter()
+                        .map(Event::Step),
+                );
                 events.push(Event::Result {
                     result,
                     diagnostic: refusal,
@@ -1771,7 +1779,7 @@ fn titled_tool(title: &str) -> &str {
     }
 }
 
-fn tool_step(index: i64, call: &Value, native: bool) -> Value {
+fn tool_step(index: i64, call: &Value, native: bool, catalog: bool) -> Value {
     let input = &call["rawInput"];
     let name = match text(call, "name") {
         "" if !text(input, "ServerName").is_empty() => "call_mcp_tool",
@@ -1831,7 +1839,11 @@ fn tool_step(index: i64, call: &Value, native: bool) -> Value {
         _ => "ACTIVE",
     };
     let error = if state == "CANCELLED" {
-        let message = "Antigravity ended this tool before confirming its result.";
+        let message = if catalog {
+            "The ACP agent ended this tool before confirming its result."
+        } else {
+            "Antigravity ended this tool before confirming its result."
+        };
         if name == "run_command" {
             output = match output.as_str().filter(|output| !output.is_empty()) {
                 Some(output) => format!("{output}\n\n{message}").into(),
@@ -2075,7 +2087,7 @@ mod tests {
             "kind": "execute", "status": "failed", "title": "cat docs; false",
             "rawOutput": { "output": "Example: EDQUOT" },
         });
-        let step = tool_step(1, &call, true);
+        let step = tool_step(1, &call, true, false);
         assert_eq!(step["tool_info"]["output"], "Example: EDQUOT");
         assert!(step["tool_info"]["error"].is_null());
     }

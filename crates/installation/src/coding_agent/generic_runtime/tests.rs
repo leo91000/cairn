@@ -600,6 +600,12 @@ for line in sys.stdin:
             assert!(
                 events
                     .iter()
+                    .any(|e| text(&e["item"], "error").contains("ACP agent ended this tool"))
+            );
+            assert!(!events.iter().any(|e| e.to_string().contains("Antigravity")));
+            assert!(
+                events
+                    .iter()
                     .any(|e| text(&e["item"], "text").trim_end() == expected)
             );
             assert!(!events.iter().any(|e| e.to_string().contains("stance-key")));
@@ -725,6 +731,7 @@ fn gemini_model_usage_and_configuration_reports_must_match_an_explicit_choice() 
         expected: "large".into(),
         approved: vec!["large".into(), "small".into()],
         gemini: true,
+        final_usage: false,
     };
     for update in [
         json!({"_meta":{"quota":{"model_usage":[{"model":"small"}]}}}),
@@ -745,16 +752,32 @@ fn gemini_does_not_confirm_a_failed_stream_with_an_empty_usage_report() {
         "usage": {"inputTokens": 0, "outputTokens": 0, "totalTokens": 0},
         "_meta": {"quota": {"model_usage": []}},
     });
-    let guard = ModelGuard {
+    let mut guard = ModelGuard {
         approved: vec!["auto".into()],
         expected: "auto".into(),
         gemini: true,
+        final_usage: false,
     };
     assert!(guard.check(&report).is_err());
     report["usage"] = json!({"inputTokens": 1, "outputTokens": 2, "totalTokens": 3});
     assert!(guard.check(&report).is_err());
     report["_meta"]["quota"]["model_usage"] = json!([{"model": "native"}]);
+    let finished = json!({"sessionUpdate": "usage_update", "used": 3});
+    guard.observe(&finished).unwrap();
     guard.check(&report).unwrap();
+    for boundary in [
+        "tool_call",
+        "tool_call_update",
+        "agent_thought_chunk",
+        "agent_message_chunk",
+    ] {
+        guard.observe(&json!({"sessionUpdate": boundary})).unwrap();
+        assert!(guard.check(&report).is_err());
+        guard.observe(&finished).unwrap();
+        guard.check(&report).unwrap();
+    }
+    guard.begin_stream();
+    assert!(guard.check(&report).is_err());
 }
 
 #[test]

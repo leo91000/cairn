@@ -459,6 +459,7 @@ pub(super) struct ModelGuard {
     expected: String,
     approved: Vec<String>,
     gemini: bool,
+    final_usage: bool,
 }
 
 impl ModelGuard {
@@ -467,15 +468,36 @@ impl ModelGuard {
             expected: launch.model.clone(),
             approved: launch.models.clone(),
             gemini: launch.profile == "gemini",
+            final_usage: false,
         }
     }
 
+    pub(super) fn begin_stream(&mut self) {
+        self.final_usage = false;
+    }
+
+    pub(super) fn observe(&mut self, update: &Value) -> Result<()> {
+        match text(update, "sessionUpdate") {
+            "usage_update" => {
+                self.final_usage = update["used"].as_u64().is_some_and(|used| used > 0)
+            }
+            "agent_message_chunk" | "agent_thought_chunk" | "tool_call" | "tool_call_update" => {
+                self.begin_stream();
+            }
+            "current_model_update" | "config_option_update" => self.check(update)?,
+            _ => {}
+        }
+        Ok(())
+    }
+
     pub(super) fn check(&self, report: &Value) -> Result<()> {
-        // Gemini CLI 0.74.1 can turn a failed first stream into end_turn
-        // before recording any model usage. It has not confirmed completion.
+        // Gemini CLI 0.74.1 can turn an invalid stream into end_turn with
+        // nonzero totals from an earlier tool round. Only the Finished event
+        // publishes usage_update for the final model stream.
         if self.gemini
             && report["stopReason"] == "end_turn"
-            && (report["usage"]["totalTokens"].as_u64().unwrap_or_default() == 0
+            && (!self.final_usage
+                || report["usage"]["totalTokens"].as_u64().unwrap_or_default() == 0
                 || report["_meta"]["quota"]["model_usage"]
                     .as_array()
                     .is_none_or(Vec::is_empty))
