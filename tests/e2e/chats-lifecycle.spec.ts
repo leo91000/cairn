@@ -648,6 +648,16 @@ test('ordinary sends and steering stay in the transcript while only follow-ups q
   await page.emulateMedia({ colorScheme: 'dark' })
   const composer = page.getByRole('textbox', { name: 'Message', exact: true })
   const userMessages = page.locator('.activity-message').filter({ has: page.getByText('You', { exact: true }) })
+
+  // The fixture holds each acknowledgement for eight seconds. Give worker startup
+  // and delivery their own budget before checking the live transcript.
+  async function expectDelivered(text: string) {
+    await expect.poll(() => {
+      const { messages } = workspace.service.chats.detail(chat.id)
+      return messages.filter(message => message.text === text).map(message => message.status)
+    }, { timeout: 30000 }).toEqual(['delivered'])
+  }
+
   const first = 'Review the navigation. fixture:slow-delivery fixture:chat-hang'
   const { promise: gate, resolve: release } = Promise.withResolvers<void>()
   await page.route(`**/api/chats/${chat.id}/messages`, async (route) => {
@@ -672,6 +682,7 @@ test('ordinary sends and steering stay in the transcript while only follow-ups q
   await expect(page.locator('.agent-working')).toContainText('is thinking')
   await expect(page.getByTestId('conversation-queue')).toHaveCount(0)
   await page.screenshot({ path: test.info().outputPath('agent-starting-mobile.png'), animations: 'disabled' })
+  await expectDelivered(first)
   const firstRow = userMessages.filter({ hasText: first })
   await expect(firstRow.getByTestId('message-delivered')).toBeVisible({ timeout: 15000 })
   await expect(firstRow.getByRole('status')).toHaveCount(0)
@@ -689,6 +700,7 @@ test('ordinary sends and steering stay in the transcript while only follow-ups q
   await expect(userMessages.filter({ hasText: steer }).locator('.pending-hand')).toBeVisible()
   await expect(page.getByTestId('queued-message')).toHaveCount(1)
   await page.screenshot({ path: test.info().outputPath('steer-and-real-queue-mobile.png'), animations: 'disabled' })
+  await expectDelivered(steer)
   await expect(userMessages.filter({ hasText: steer }).getByRole('status')).toHaveText('Received by Codex', { timeout: 15000 })
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).messages.some((message: { text: string, status: string }) => message.text === steer && ['queued', 'sending'].includes(message.status)), { timeout: 15000 }).toBe(false)
   await expect(userMessages.filter({ hasText: steer })).toHaveCount(1)
