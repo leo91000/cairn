@@ -110,6 +110,82 @@ class Capture(unittest.TestCase):
         self.assertEqual("dirty before", retried["files"][0]["lines"][1]["text"])
         self.assertEqual("retry edit", retried["files"][0]["lines"][2]["text"])
 
+    def test_mode_only_change_and_executable_addition_deletion(self):
+        self.write("a.txt", "no final LF")
+        (self.repo / "b.txt").chmod(0o755)
+        base = self.commit("Existing executable")
+        self.git("update-ref", "refs/remotes/origin/main", base)
+        self.before()
+        (self.repo / "a.txt").chmod(0o755)
+        (self.repo / "b.txt").unlink()
+        self.write("c.txt", "new executable\n")
+        (self.repo / "c.txt").chmod(0o755)
+        view = self.after("progress")
+        changed, deleted, added = view["files"]
+        self.assertEqual(("100644", "100755"), (changed["oldMode"], changed["newMode"]))
+        self.assertEqual((0, 0), (changed["removed"], changed["added"]))
+        self.assertEqual([], changed["lines"])
+        self.assertTrue(changed["oldNoNewline"])
+        self.assertTrue(changed["newNoNewline"])
+        self.assertEqual("100755", deleted["oldMode"])
+        self.assertNotIn("newMode", deleted)
+        self.assertEqual("100755", added["newMode"])
+        self.assertNotIn("oldMode", added)
+        self.assertEqual(view["files"], self.comparison(view, "local")["files"])
+        self.commit("Change modes")
+        final = self.after()
+        self.assertEqual(view["files"], final["files"])
+        self.assertEqual(view["files"], self.comparison(final, "commit")["files"])
+        self.assertEqual(view["files"], self.comparison(final, "branch")["files"])
+
+    def test_mode_uses_index_when_worktree_exec_bit_is_unreliable(self):
+        self.git("config", "core.filemode", "false")
+        self.before()
+        (self.repo / "a.txt").chmod(0o755)
+        self.assertEqual([], self.after("progress")["files"])
+        self.git("update-index", "--chmod=+x", "b.txt")
+        files = self.after()["files"]
+        self.assertEqual(["b.txt"], [f["path"] for f in files])
+        self.assertEqual(("100644", "100755"), (files[0]["oldMode"], files[0]["newMode"]))
+
+    def test_final_newline_only_change_on_each_side(self):
+        self.write("a.txt", "original")
+        self.commit("No final LF")
+        self.before()
+        self.write("a.txt", "original\n")
+        self.write("b.txt", "before")
+        view = self.after("progress")
+        added, removed = view["files"]
+        self.assertTrue(added["oldNoNewline"])
+        self.assertNotIn("newNoNewline", added)
+        self.assertTrue(removed["newNoNewline"])
+        self.assertNotIn("oldNoNewline", removed)
+        for file, text in ((added, "original"), (removed, "before")):
+            self.assertEqual([text, text], [line["text"] for line in file["lines"]])
+            self.assertEqual((1, 1), (file["added"], file["removed"]))
+        self.commit("Change final LF")
+        final = self.after()
+        self.assertEqual(view["files"], self.comparison(final, "commit")["files"])
+
+    def test_final_newline_flags_only_for_known_nonempty_text(self):
+        self.write("a.txt", "first")
+        self.before()
+        self.write("a.txt", "second")
+        self.write("binary", b"\x00bin")
+        self.write("empty", b"")
+        self.write("invalid", b"\xff")
+        self.write("missing", "no final LF")
+        (self.repo / "link").symlink_to("missing")
+        files = {f["path"]: f for f in self.after()["files"]}
+        self.assertTrue(files["a.txt"]["oldNoNewline"])
+        self.assertTrue(files["a.txt"]["newNoNewline"])
+        self.assertTrue(files["missing"]["newNoNewline"])
+        self.assertNotIn("oldNoNewline", files["missing"])
+        self.assertEqual("120000", files["link"]["newMode"])
+        for path in ("binary", "empty", "invalid", "link"):
+            self.assertNotIn("newNoNewline", files[path])
+            self.assertEqual([], files[path]["lines"])
+
     def test_rename_delete_binary_untracked_fingerprint_and_limits(self):
         self.before()
         (self.repo / "a.txt").rename(self.repo / "c.txt")
@@ -781,11 +857,12 @@ class Capture(unittest.TestCase):
         self.before()
         self.assertFalse(snapshot.exists())
         for i in range(450):
-            self.write(f"new/{i}.txt", f"line {i}\n")
+            self.write(f"new/{i}.txt", f"line {i}")
         view = self.after()
         self.assertEqual(400, len(view["files"]))
         self.assertIn("truncated", str(view["warnings"]))
         self.assertTrue(all(f["added"] == 1 for f in view["files"]))
+        self.assertTrue(all(f["newNoNewline"] for f in view["files"]))
 
 
 if __name__ == "__main__":

@@ -223,6 +223,9 @@ def worktree(head, committed, warnings):
     # Avoid git status and git add. Either can run arbitrary clean filters.
     listing = ["ls-files", "-t", "-z", "--stage", "--cached", "--others", "--exclude-standard"]
     index = git(*listing)
+    filemode = git("config", "--type=bool", "--get", "core.filemode", status=(0, 1))
+    trust_filemode = filemode.strip() != b"false"
+    executable = set()
     paths = set()
     ignored = set()
     indexed = {}
@@ -238,7 +241,9 @@ def worktree(head, committed, warnings):
         path = path_name(raw, warnings)
         if path:
             if metadata:
-                _, oid, stage = metadata.decode().split()
+                mode, oid, stage = metadata.decode().split()
+                if not trust_filemode and mode == "100755" and stage in ("0", "2"):
+                    executable.add(path)
                 if stage != "0":
                     conflicts[path].append(metadata.decode())
                 elif OID.fullmatch(oid):
@@ -272,6 +277,8 @@ def worktree(head, committed, warnings):
         blob = None
         if data is not None:
             remaining -= len(data)
+            if not trust_filemode and mode != "120000":
+                mode = "100755" if path in executable else "100644"
             if mode != "120000" and b"\r\n" in data:
                 if rules is None:
                     rules = eol_rules(paths)
@@ -394,16 +401,29 @@ def blob_bytes(blob, contents):
 
 
 def fill(file, old, new, contents, budget):
-    left, right = blob_bytes(old, contents), blob_bytes(new, contents)
-    try:
-        for data in (left, right):
+    # Git's no-newline marker describes one side of the file. It is not a
+    # numbered line and must never become part of a comment's excerpt.
+    sides = []
+    for flag, blob in (("oldNoNewline", old), ("newNoNewline", new)):
+        try:
+            data = blob_bytes(blob, contents)
             if b"\0" in data:
                 file["binary"] = True
-                return
+                continue
             data.decode()
-    except UnicodeError:
-        file["binary"] = True
+        except UnicodeError:
+            file["binary"] = True
+            continue
+        except Unavailable:
+            file["truncated"] = True
+            continue
+        if data and not data.endswith(b"\n"):
+            file[flag] = True
+            budget -= len(encode({flag: True}))
+        sides.append(data)
+    if file["binary"] or file["truncated"]:
         return
+    left, right = sides
     if left == right:
         return
 
@@ -487,6 +507,10 @@ def changes(old, new, hidden, conflicts):
         fingerprint = hashlib.sha256(encode([kind, previous, path, left, right])).hexdigest()
         file = dict(path=path, kind=kind, added=0, removed=0, binary=False,
                     truncated=False, fingerprint=fingerprint, lines=[])
+        if left:
+            file["oldMode"] = left[0]
+        if right:
+            file["newMode"] = right[0]
         if path in renamed:
             file["oldPath"] = previous
         yield file, left, right
