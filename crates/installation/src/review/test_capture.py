@@ -269,6 +269,29 @@ class Capture(unittest.TestCase):
         self.assertNotIn("private body", str(view))
         self.assertIn("now ignored", str(view["warnings"]))
 
+    def test_pull_revealing_preexisting_ignored_files_warns_about_their_baseline(self):
+        self.prepare_pull()
+        self.write("nested/hidden.ignored", "preexisting\n")
+        self.write("../repo/.gitignore", "")
+        self.git("-C", "../repo", "commit", "-am", "Reveal files")
+        self.before()
+        snapshot = Path(self.env["HOME"]) / ".cairn-review" / (self.key + ".snapshot")
+        self.assertNotIn("hidden.ignored", snapshot.read_text())
+        self.git("pull", "--ff-only")
+        view = self.after()
+        self.assertEqual(["nested/hidden.ignored"], [f["path"] for f in view["files"]])
+        self.assertIn("may predate the turn", str(view["warnings"]))
+
+    def test_changed_nested_ignore_rules_only_warn_for_newly_visible_paths_in_scope(self):
+        self.write("nested/.gitignore", "sub/\n")
+        self.write("nested/existing.txt", "already visible\n")
+        self.before()
+        self.write("nested/.gitignore", "")
+        self.write("outside.txt", "unrelated\n")
+        self.assertNotIn("may predate", str(self.after("progress")["warnings"]))
+        self.write("nested/sub/inside.txt", "possibly preexisting\n")
+        self.assertIn("may predate the turn", str(self.after()["warnings"]))
+
     def test_ignoring_previously_staged_file_does_not_hide_index_removal(self):
         self.write("staged.txt", "reviewable\n")
         self.git("add", "staged.txt")
@@ -1277,16 +1300,67 @@ class Capture(unittest.TestCase):
     def test_upstream_edit_of_topic_rename_and_mode_change_is_not_local(self):
         self.check_upstream_edit_of_topic_rename(executable=True)
 
-    def test_ambiguous_upstream_rename_is_retained_and_flagged(self):
+    def prepare_ambiguous_rename(self):
         self.git("mv", "a.txt", "copy1.txt")
         self.write("copy2.txt", "a\nb\nc\n")
         self.commit("Ambiguous move")
         self.git("checkout", "-b", "topic", self.root)
+
+    def test_ambiguous_upstream_rename_uses_verified_paths_for_clean_imports(self):
+        self.prepare_ambiguous_rename()
         self.before()
         self.git("merge", "--ff-only", "main")
         view = self.after()
+        self.assertEqual(["Unchanged upstream imports excluded."], view["warnings"])
+        self.assertEqual([], view["files"])
+
+    def test_ambiguous_upstream_rename_preserves_uncertain_topic_edit(self):
+        self.prepare_ambiguous_rename()
+        self.write("a.txt", "topic edit\n")
+        self.commit("Earlier work")
+        self.before()
+        self.git("merge", "--no-edit", "main")
+        view = self.after()
         self.assertIn("Mixed", str(view["warnings"]))
-        self.assertEqual(["a.txt", "copy1.txt", "copy2.txt"], [f["path"] for f in view["files"]])
+        self.assertEqual(1, len(view["files"]))
+        move = view["files"][0]
+        self.assertEqual(("a.txt", "renamed"), (move["oldPath"], move["kind"]))
+        self.assertEqual("topic edit", (self.repo / move["path"]).read_text().strip())
+
+    def check_identical_upstream_moves(self, strategy):
+        for directory in ("models", "views"):
+            self.write(directory + "/__init__.py", "")
+        self.commit("Empty packages")
+        self.prepare_pull()
+        for directory in ("models", "views"):
+            self.git("-C", "../repo", "mv", directory, "new_" + directory)
+        self.git("-C", "../repo", "commit", "-m", "Move packages")
+        if strategy == "--rebase":
+            self.write("b.txt", "earlier work\n")
+            self.commit("Topic work")
+        self.before()
+        self.git("pull", strategy)
+        clean = self.after("progress")
+        self.assertEqual([], clean["files"])
+        self.assertEqual(["Unchanged upstream imports excluded."], clean["warnings"])
+
+        self.write("new_views/__init__.py", "from .views import View\n")
+        self.commit("Edit view package")
+        edited = self.after("progress")["files"]
+        self.assertEqual([("new_views/__init__.py", "modified", 1, 0)],
+                         [(f["path"], f["kind"], f["added"], f["removed"]) for f in edited])
+        self.git("rm", "new_models/__init__.py")
+        self.commit("Remove models package")
+        final = self.after()
+        self.assertEqual([("new_models/__init__.py", "deleted"), ("new_views/__init__.py", "modified")],
+                         [(f["path"], f["kind"]) for f in final["files"]])
+        self.assertEqual(clean["warnings"], final["warnings"])
+
+    def test_identical_upstream_moves_with_edits_after_fast_forward(self):
+        self.check_identical_upstream_moves("--ff-only")
+
+    def test_identical_upstream_moves_with_edits_after_rebase(self):
+        self.check_identical_upstream_moves("--rebase")
 
     def check_integrated_local_branch(self, *operation):
         self.before()

@@ -416,6 +416,28 @@ def hidden_untracked(start, committed, final):
     return hidden
 
 
+def possibly_unignored(initial, final, untracked):
+    # Compare visible ignore rules before import attribution adjusts the
+    # baseline. Do not list or store the paths Git ignored at turn start.
+    changed = {
+        os.path.dirname(path) for path in initial.keys() | final.keys()
+        if os.path.basename(path) == ".gitignore" and initial.get(path) != final.get(path)
+    }
+    if not changed:
+        return False
+    for path in untracked:
+        if path in initial or path not in final:
+            continue
+        parent = os.path.dirname(path)
+        while True:
+            if parent in changed and path != os.path.join(parent, ".gitignore"):
+                return True
+            if not parent:
+                break
+            parent = os.path.dirname(parent)
+    return False
+
+
 def overlay(committed, snapshot):
     result = committed.copy()
     for path, blob in snapshot["dirty"].items():
@@ -1473,9 +1495,16 @@ def renamed_entry(renamed, ancestor, edited):
 
 
 def align_renames(initial, common, incoming, topic, merged, conflicts):
-    upstream, uncertain = renames(common, incoming)
-    local, ambiguous = renames(common, topic)
-    uncertain.update(ambiguous)
+    upstream, upstream_ambiguous = renames(common, incoming)
+    local, local_ambiguous = renames(common, topic)
+    # Identical blobs may have several possible destinations. No pairing
+    # is needed for a path copied verbatim from upstream with no local
+    # changes. Let apply_import carry that addition or deletion forward.
+    uncertain = {
+        path for path in upstream_ambiguous | local_ambiguous
+        if path in conflicts or initial.get(path) != common.get(path)
+        or topic.get(path) != common.get(path) or merged.get(path) != incoming.get(path)
+    }
     handled = set()
     excluded = False
 
@@ -1641,6 +1670,8 @@ def after(root, key, digest, branch, deadline):
             view["warnings"].append("Some paths could not be read at turn start.")
         if start["conflicts"]:
             view["warnings"].append("The turn began with unresolved conflicts.")
+        if possibly_unignored(initial, final, current["untracked"]):
+            view["warnings"].append("Ignore rules changed. Some untracked files may predate the turn.")
         contents = start["contents"] | current["contents"]
         exclude_imports(view, initial, final, start, conflicts, omissions, contents, deadline)
         # Keep inherited conflicts in the local view. A turn must either
