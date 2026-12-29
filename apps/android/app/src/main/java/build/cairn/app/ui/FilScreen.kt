@@ -538,6 +538,13 @@ fun FilScreen(
             // row blurred behind them.
             Modifier.onSizeChanged { headerHeight = it.height }
                 .scrollable(listState, Orientation.Vertical, reverseDirection = true),
+            github = {
+                if (state.session.authenticated && !state.signingOut) {
+                    key(vm.api) {
+                        GithubInbox(vm.api, everyChat.orEmpty(), openChat)
+                    }
+                }
+            },
         )
     }
 }

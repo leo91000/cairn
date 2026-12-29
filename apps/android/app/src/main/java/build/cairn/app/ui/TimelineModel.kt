@@ -23,7 +23,8 @@ private fun ChatWakeup.resumedDisplays(resumed: ChatWakeup): ChatWakeup {
     fun registered(previous: build.cairn.contracts.WaitDisplay?, condition: JsonObject?) =
         if (
             condition.string("pluginId") == "github" &&
-                condition.string("type") in listOf("github_workflow", "github_pr_checks")
+                condition.string("type") in
+                    listOf("github_workflow", "github_pr_checks", "github_follow")
         )
             previous?.copy(details = emptyList())
         else previous

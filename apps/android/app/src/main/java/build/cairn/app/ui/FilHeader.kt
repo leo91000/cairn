@@ -55,10 +55,7 @@ import build.cairn.app.data.Workspace
 
 internal const val ALL_PROJECTS = "Tous les projets"
 
-/**
- * Three floating controls, as in a conversation: the account with its connection, the page with its
- * project, and the search. The list scrolls behind them.
- */
+/** The list scrolls behind the account, project filter, optional GitHub inbox and search. */
 @Composable
 internal fun FilHeader(
     state: Workspace,
@@ -68,12 +65,13 @@ internal fun FilHeader(
     search: () -> Unit,
     modifier: Modifier = Modifier,
     page: String = "Fil",
+    github: @Composable () -> Unit = {},
 ) =
-    SignalTopHeader(state, page, openConnection, search, modifier) {
+    SignalTopHeader(state, page, openConnection, search, modifier, github) {
         ProjectPill(project, page, chooseProject)
     }
 
-/** The header of a dock page: the account, [pill] with the page's name, and the search. */
+/** Dock pages share the account, page [pill] and search controls. */
 @Composable
 internal fun SignalTopHeader(
     state: Workspace,
@@ -81,6 +79,7 @@ internal fun SignalTopHeader(
     openConnection: () -> Unit,
     search: () -> Unit,
     modifier: Modifier = Modifier,
+    github: @Composable () -> Unit = {},
     pill: @Composable () -> Unit,
 ) {
     Row(
@@ -98,6 +97,7 @@ internal fun SignalTopHeader(
     ) {
         ConnectionAvatar(state, openConnection)
         Box(Modifier.weight(1f), contentAlignment = Alignment.Center) { pill() }
+        github()
         RoundAction(
             "Rechercher",
             CairnIcons.Search,

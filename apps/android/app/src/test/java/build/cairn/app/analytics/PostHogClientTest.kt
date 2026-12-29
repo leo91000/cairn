@@ -3,6 +3,7 @@ package build.cairn.app.analytics
 import build.cairn.contracts.ChatExecution
 import build.cairn.contracts.ConversationExecution
 import build.cairn.contracts.TurnTiming
+import build.cairn.contracts.UpdateGithubLinksInput
 import java.util.concurrent.TimeUnit
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.boolean
@@ -133,6 +134,46 @@ class PostHogClientTest {
             client.setEnabled(false, recordChange = false)
             client.setEnabled(true, recordChange = false)
             client.observeTurn(done.copy(chatExecution = ChatExecution(messageId = "pending")))
+            client.flushNow()
+            assertEquals(1, server.requestCount)
+        }
+    }
+
+    @Test
+    fun githubLinkAnalyticsRespectOptOutAndExcludeTargetsAndEventNames() {
+        withClient(replies = 1) { client, server, http ->
+            client.configure(server.url("/"), PostHogOptions(apiKey = "fixture"), http)
+            val input =
+                UpdateGithubLinksInput(
+                    chatId = "2a8c541e-da31-5626-abc9-62a7fb054a7b",
+                    projectId = "private-project",
+                    kind = "pull",
+                    number = 2147483647,
+                    action = "wait",
+                    events = listOf("comments", "reviews"),
+                    headSha = "a".repeat(40),
+                )
+            client.githubLinkUpdated(input, true)
+            client.flushNow()
+            val payload = server.awaitRequest().body.readUtf8()
+            for (sensitive in
+                listOf(
+                    input.chatId,
+                    input.projectId,
+                    input.number.toString(),
+                    input.headSha!!,
+                    "comments",
+                    "reviews",
+                )) assertFalse(payload.contains(sensitive))
+            val event =
+                Json.parseToJsonElement(payload).jsonObject["batch"]!!.jsonArray.single().jsonObject
+            assertEquals("github_link_updated", event["event"]!!.jsonPrimitive.content)
+            assertEquals(
+                "2",
+                event["properties"]!!.jsonObject["event_count"]!!.jsonPrimitive.content,
+            )
+            client.setEnabled(false, recordChange = false)
+            client.githubLinkUpdated(input, false)
             client.flushNow()
             assertEquals(1, server.requestCount)
         }
