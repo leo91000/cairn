@@ -31,16 +31,25 @@ internal class ConversationGroups(private val api: CairnApi, private val scope: 
     var pending by mutableStateOf(false)
         private set
 
-    var error by mutableStateOf(false)
+    private var listError by mutableStateOf(false)
+    var editError by mutableStateOf(false)
         private set
 
-    fun submit(operation: OrganizationAction = OrganizationAction.A(), done: () -> Unit = {}) {
+    val error: Boolean
+        get() = listError || editError
+
+    fun submit(
+        operation: OrganizationAction = OrganizationAction.A(),
+        automatic: Boolean = false,
+        done: () -> Unit = {},
+    ) {
         if (pending) return
         pending = true
-        error = false
+        if (!automatic) editError = false
         scope.launch {
             try {
                 list = api.organizeChats(OrganizeChatsInput(operation)).groups
+                listError = false
                 val action =
                     when (operation) {
                         is OrganizationAction.A -> null
@@ -55,7 +64,7 @@ internal class ConversationGroups(private val api: CairnApi, private val scope: 
                 done()
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
-                error = true
+                if (operation is OrganizationAction.A) listError = true else editError = true
             } finally {
                 pending = false
             }
@@ -70,10 +79,10 @@ internal fun rememberGroups(api: CairnApi): ConversationGroups {
     val owner = LocalLifecycleOwner.current
     LaunchedEffect(owner, groups) {
         owner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            do {
-                groups.submit()
+            while (true) {
+                groups.submit(automatic = true)
                 delay(30_000)
-            } while (!groups.error)
+            }
         }
     }
     return groups
@@ -173,7 +182,7 @@ internal fun GroupManager(
                             label = { Text("Objectif") },
                             singleLine = true,
                         )
-                    if (groups.error)
+                    if (groups.editError)
                         Text(
                             "Modification impossible. Réessayez.",
                             color = MaterialTheme.colorScheme.error,

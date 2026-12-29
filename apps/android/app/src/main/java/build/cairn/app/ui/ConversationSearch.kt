@@ -179,7 +179,8 @@ internal fun rememberResults(
 ): SearchResults {
     // A group refresh restarts its scan without remounting an open reader.
     val selection = remember(api, request) { mutableStateOf<SearchAnchor?>(null) }
-    val results = remember(api, request, members) { SearchResults(selection) }
+    var refresh by remember(api, request) { mutableIntStateOf(0) }
+    val results = remember(api, request, members, refresh) { SearchResults(selection) }
     if (request == null) return results
     LaunchedEffect(results, results.page) {
         results.loading = true
@@ -235,6 +236,7 @@ internal fun rememberResults(
                     })
                 else null,
             select = { results.selected = it },
+            refresh = { refresh++ },
             openChat = openChat,
         )
     }
@@ -311,6 +313,7 @@ private fun PassageDialog(
     next: SearchAnchor?,
     more: (() -> Unit)?,
     select: (SearchAnchor?) -> Unit,
+    refresh: () -> Unit,
     openChat: (String) -> Unit,
 ) {
     var passage by remember(anchor) { mutableStateOf<Passage?>(null) }
@@ -357,13 +360,19 @@ private fun PassageDialog(
         }
     }
 
+    fun close() {
+        select(null)
+        // Discard the obsolete excerpt and cursor, keeping the query and its filters.
+        if (stale || chat == null || newActivity) refresh()
+    }
+
     Dialog(
-        onDismissRequest = { select(null) },
+        onDismissRequest = ::close,
         properties = DialogProperties(usePlatformDefaultWidth = false),
     ) {
         Surface(Modifier.fillMaxSize()) {
             Column(Modifier.safeDrawingPadding().padding(horizontal = 12.dp)) {
-                TextButton(onClick = { select(null) }) { Text("Retour aux résultats") }
+                TextButton(onClick = ::close) { Text("Retour aux résultats") }
                 when {
                     chat == null || stale -> Text("Ce passage a changé ou n’est plus disponible.")
                     failed -> Text("Impossible de charger ce passage.")

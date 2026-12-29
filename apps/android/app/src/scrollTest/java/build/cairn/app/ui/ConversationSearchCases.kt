@@ -11,6 +11,7 @@ import androidx.test.core.app.ApplicationProvider
 import build.cairn.app.data.*
 import build.cairn.contracts.SnoozeTrigger
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.flow.first
 import okhttp3.mockwebserver.*
 import org.junit.Assert.*
@@ -42,10 +43,14 @@ abstract class ConversationSearchCases {
     private var account by mutableStateOf("owner")
     @Volatile private var revision = "1"
     @Volatile private var groupIds = listOf(first.id)
+    @Volatile private var replyChanged = false
+    private val failNextListing = AtomicBoolean(false)
     private val calls = CopyOnWriteArrayList<Pair<String, String>>()
     private val opened = mutableListOf<String>()
 
     private fun results(body: String): String {
+        if (replyChanged)
+            return """{"hits":[],"nextCursor":null,"stale":${body.contains("open")}}"""
         if (!body.contains("cursor") && !body.contains("open"))
             return """{"hits":[],"nextCursor":"page2","stale":false}"""
         fun hit(index: Int) =
@@ -67,6 +72,8 @@ abstract class ConversationSearchCases {
                         val path = request.requestUrl!!.encodedPath
                         val payload = request.body.readUtf8()
                         calls += path to payload
+                        if (path.endsWith("/chats/organize") && failNextListing.getAndSet(false))
+                            return MockResponse().setResponseCode(503)
                         val body =
                             when {
                                 path.endsWith("/account/session") ->
@@ -167,7 +174,7 @@ abstract class ConversationSearchCases {
     }
 
     @Test
-    fun changingGroupMembershipKeepsAnUnrelatedPassageOpen() = journey {
+    fun changingGroupMembershipKeepsAnUnrelatedPassageOpenAndRecoversAfterAnError() = journey {
         compose.onNodeWithText("Tous les groupes").performScrollTo().performClick()
         waitFor(hasText("Launch"))
         compose.onNodeWithText("Launch").performClick()
@@ -184,9 +191,32 @@ abstract class ConversationSearchCases {
             1,
             calls.count { it.first.endsWith("/chats/search") && it.second.contains("open") },
         )
-        groupIds = listOf(second.id)
+        failNextListing.set(true)
         compose.mainClock.advanceTimeBy(30_100)
+        compose.waitUntil(30_000) { !failNextListing.get() }
+        compose.onNodeWithTag("passage-reader").assertTextContains("Étape 0", substring = true)
+        groupIds = listOf(second.id)
+        compose.mainClock.advanceTimeBy(60_100)
         waitFor(hasText("Ce passage a changé ou n’est plus disponible."))
+    }
+
+    @Test
+    fun returningFromAStaleHitRestartsTheScopedSearchWithoutItsCursor() = journey {
+        compose.onNodeWithText("Tous les groupes").performScrollTo().performClick()
+        waitFor(hasText("Launch"))
+        compose.onNodeWithText("Launch").performClick()
+        compose.onNodeWithTag("search-field").performTextInput("migration")
+        waitFor(hasTestTag("passage-0"))
+        replyChanged = true
+        compose.onNodeWithTag("passage-0").performScrollTo().performClick()
+        waitFor(hasText("Ce passage a changé ou n’est plus disponible."))
+        compose.onNodeWithText("Retour aux résultats").performClick()
+        waitFor(hasText("Aucun passage correspondant."))
+        compose.onNodeWithTag("passage-0").assertDoesNotExist()
+        val payload = calls.last { it.first.endsWith("/chats/search") }.second
+        assertTrue(payload.contains("\"groupId\":\"launch\""))
+        assertTrue(payload.contains("\"query\":\"migration\""))
+        assertFalse(payload.contains("open") || payload.contains("cursor"))
     }
 
     @Test
