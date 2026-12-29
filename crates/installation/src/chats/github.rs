@@ -1666,7 +1666,15 @@ fn reconcile_refresh(
             .as_str()
             .or(recorded_head)
             .unwrap_or_default();
-        let same_head = expected.eq_ignore_ascii_case(&head);
+        // The link shows the latest commit. A mission must also account
+        // for an intervening push that was reverted during this same read.
+        let head = current
+            .and_then(|snapshot| snapshot["intermediateHeadSha"].as_str())
+            .filter(|other| {
+                expected.eq_ignore_ascii_case(&head) && !expected.eq_ignore_ascii_case(other)
+            })
+            .unwrap_or(&head);
+        let same_head = expected.eq_ignore_ascii_case(head);
         let pending = slot.observation.is_none();
         if slot
             .observation

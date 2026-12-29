@@ -507,6 +507,10 @@ local function prChecks(event: any, instance: string?): any?
         input.headSha = initial.headRefOid
     end
     local result = identity(initial, name, input)
+    if input.observed then
+        -- Preserve the validated head even if reading protection rules fails.
+        input.observed.head = string.lower(initial.headRefOid)
+    end
     if result then
         return result
     end
@@ -598,10 +602,15 @@ local function prChecks(event: any, instance: string?): any?
 end
 
 local function followItem(event: any, instance: string?): any
-    return follow.observe(event.input, repository(event), instance, function()
+    return follow.observe(event.input, repository(event), instance, function(observed)
         return prChecks({
             project = event.project,
-            input = { prNumber = event.input.number, headSha = event.input.headSha, follow = true },
+            input = {
+                prNumber = event.input.number,
+                headSha = event.input.headSha,
+                follow = true,
+                observed = observed,
+            },
         }, instance)
     end)
 end

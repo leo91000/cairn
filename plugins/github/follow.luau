@@ -267,9 +267,10 @@ local function observe(input: any, name: string, instance: string?, readChecks: 
     end
 
     local checks
+    local observed = {}
     if pull then
         -- Rules may be unavailable even though reviews and comments are readable.
-        local ok, report = pcall(readChecks)
+        local ok, report = pcall(readChecks, observed)
         if ok and report and report.state == "superseded" and input.headSha then
             -- A push observed anywhere in the read invalidates this watch, even
             -- if the branch moves back before the next request.
@@ -325,6 +326,14 @@ local function observe(input: any, name: string, instance: string?, readChecks: 
         result.headSha = github.sha(item.headRefOid)
         if not result.headSha then
             invalid()
+        end
+        -- A shared snapshot has no pin of its own. Preserve evidence of a
+        -- different head for any pinned mission it might satisfy, even when
+        -- the final metadata already shows the original commit again.
+        if observed.head and observed.head ~= result.headSha then
+            result.intermediateHeadSha = observed.head
+        elseif checks and checks.currentHeadSha and checks.currentHeadSha ~= result.headSha then
+            result.intermediateHeadSha = checks.currentHeadSha
         end
         if input.headSha and github.sha(input.headSha) ~= result.headSha then
             result.state = "superseded"
