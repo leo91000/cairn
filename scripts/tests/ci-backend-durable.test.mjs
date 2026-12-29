@@ -31,7 +31,12 @@ import {
 } from '../ci/ci-backend-durable.mjs'
 import { current, isLive, signalOwned } from './fixtures/process-identity.mjs'
 
-function fixture(t, mode = 'success', { periodicDelayMs = 0, readinessDelayMs = 0, uploadMs = 1000 } = {}) {
+function fixture(t, mode = 'success', {
+  periodicDelayMs = 0,
+  readinessDelayMs = 0,
+  // Keep the normal process startup and receipt allowance alongside simulated latency.
+  uploadMs = 1000 + periodicDelayMs,
+} = {}) {
   const root = mkdtempSync(path.join(os.tmpdir(), 'cairn-durable-'))
   onTestFinished(() => rmSync(root, { recursive: true, force: true }))
   const output = path.join(root, 'proof')
@@ -264,8 +269,13 @@ it('preserves individual fixture outcomes while always running cleanup', async (
   assert.equal(await withCleanup(() => 7, () => {}), 7)
 })
 
-// A 250 ms upload fits its individual bound, but five cannot fit the old
-// one-second window even without contention. Exercise both publisher timings.
+it('allows a deliberate periodic delay longer than the ordinary uploader budget', async (t) => {
+  const f = fixture(t, 'success', { periodicDelayMs: 1100 })
+  await f.publish({ ...f.receipt, acquisition: 'periodic' })
+  assert.equal(committed(f.sink)[0].acquisition, 'periodic')
+})
+
+// Five 250 ms delays cannot fit the old one-second workload window.
 it.each([0, 250])('commits source/clock/startup before the real child, checkpoints a never-exiting child, and keeps timeout nonzero (periodic upload delay %i ms)', async (periodicDelayMs, t) => {
   const f = fixture(t, 'success', { periodicDelayMs })
   const publish = f.options.publish
