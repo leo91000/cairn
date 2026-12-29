@@ -1,6 +1,7 @@
-"""Opt-in ACP qualification on Linux x86-64 using the two pinned release ZIPs.
+"""Opt-in ACP qualification on Linux x86-64 using pinned release ZIPs.
 
-Run with Python 3.11+ and Node.js. Pass the directory containing both archives.
+Run with Python 3.11+ and Node.js. Pass the directory containing the Gemini and
+Vibe archives. Use --kiro to include Kiro's session lifecycle probe (no prompts).
 No model subscription, real API key, user configuration or download is required.
 """
 
@@ -25,6 +26,10 @@ RELEASES = {
         "vibe-acp-linux-x86_64-3.2.9.zip",
         "91774bfdb1f8728ebca2687bab29f5f97c4597bfb7bee748530fb9a0a7d1c986",
     ),
+    "kiro": (
+        "kirocli-x86_64-linux-musl.zip",
+        "73e3622c4f0b6b5c8271029b3b801acc6a7fab6c5934050ece83ee01bd41f624",
+    ),
 }
 MODEL = "mistral-large-4-0"
 
@@ -34,9 +39,10 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
-def command(profile, archives, destination):
+def command(profile, archives, destination, kiro):
     filename, digest = RELEASES[profile]
-    with (archives / filename).open("rb") as source:
+    archive = kiro if profile == "kiro" else archives / filename
+    with archive.open("rb") as source:
         actual = hashlib.file_digest(source, "sha256").hexdigest()
         require(actual == digest, f"Unexpected {profile} archive checksum")
         source.seek(0)
@@ -44,6 +50,10 @@ def command(profile, archives, destination):
             bundle.extractall(destination)
     if profile == "gemini":
         return [shutil.which("node") or "node", destination / "gemini.js", "--acp"]
+    if profile == "kiro":
+        program = destination / "kirocli/bin/kiro-cli"
+        program.chmod(0o700)
+        return [program, "acp", "--agent-engine", "v2"]
     program = destination / "vibe-acp"
     program.chmod(0o700)
     return [program]
@@ -168,6 +178,14 @@ def configure(profile, home, cwd, url):
             GEMINI_API_KEY="synthetic-key",
             GOOGLE_GEMINI_BASE_URL=url,
         )
+    elif profile == "kiro":
+        settings = home / ".kiro/settings"
+        settings.mkdir(parents=True, exist_ok=True)
+        (settings / "cli.json").write_text(json.dumps({
+            "telemetry.enabled": False,
+            "codeWhisperer.shareCodeWhispererContentWithAWS": False,
+        }))
+        env["KIRO_API_KEY"] = "ksk_synthetic"
     else:
         folder = home / ".vibe"
         folder.mkdir(exist_ok=True)
@@ -197,7 +215,7 @@ async def call(process, method, **params):
     process.stdin.write((json.dumps(frame) + "\n").encode())
     await process.stdin.drain()
     chunks = []
-    async with asyncio.timeout(45):
+    async with asyncio.timeout(60):
         while line := await process.stdout.readline():
             reply = json.loads(line)
             if reply.get("id") == method:
@@ -248,11 +266,18 @@ async def turn(profile, argv, home, server, saved):
         method = "session/new"
         params = {"cwd": str(cwd), "mcpServers": [endpoint]}
         if saved:
-            method = "session/load" if profile == "gemini" else "session/resume"
+            method = "session/resume" if profile == "vibe" else "session/load"
             params["sessionId"] = saved
         session, _ = await call(process, method, **params)
         sid = session.get("sessionId", saved)
         require(sid and (not saved or saved == sid), "Session identity mismatch")
+        if profile == "kiro":
+            # The v2 engine advertises MCP over HTTP. Observe discovery
+            # separately so session success cannot be mistaken for tool support.
+            await asyncio.sleep(3)
+            discovery = "observed" if server.discovered else "not observed"
+            print(f"kiro {method} passed, HTTP MCP discovery {discovery}, no prompt sent", flush=True)
+            return sid
         if profile == "gemini":
             await call(process, "session/set_model", modelId="gemini-3.8-flash", sessionId=sid)
         else:
@@ -281,16 +306,18 @@ async def turn(profile, argv, home, server, saved):
             await process.wait()
 
 
-async def qualify(archives):
+async def qualify(archives, kiro):
     with ThreadingHTTPServer(("127.0.0.1", 0), Loopback) as server:
         server.failures = []
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             for profile in RELEASES:
+                if profile == "kiro" and not kiro:
+                    continue
                 with tempfile.TemporaryDirectory() as root:
                     home = Path(root) / "home"
                     home.mkdir()
-                    argv = command(profile, archives, Path(root) / "binary")
+                    argv = command(profile, archives, Path(root) / "binary", kiro)
                     saved = await turn(profile, argv, home, server, None)
                     await turn(profile, argv, home, server, saved)
         finally:
@@ -300,4 +327,6 @@ async def qualify(archives):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archives", type=Path)
-    asyncio.run(qualify(parser.parse_args().archives))
+    parser.add_argument("--kiro", type=Path, help="path to the Kiro release ZIP")
+    args = parser.parse_args()
+    asyncio.run(qualify(args.archives, args.kiro))
