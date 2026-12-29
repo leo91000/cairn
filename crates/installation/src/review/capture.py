@@ -88,6 +88,41 @@ def resolve(ref):
     return None
 
 
+def pending_merge_heads():
+    # rev-parse MERGE_HEAD returns only the first entry. Read this one
+    # per-worktree Git file without following links or accepting extra refs.
+    root = os.fsdecode(git("rev-parse", "--absolute-git-dir", limit=4096).removesuffix(b"\n"))
+    if not os.path.isabs(root) or os.path.normpath(root) != root:
+        raise Unavailable
+    try:
+        with directory("/", root.split("/")[1:]) as parent:
+            try:
+                info = os.stat("MERGE_HEAD", dir_fd=parent, follow_symlinks=False)
+            except FileNotFoundError:
+                return ()
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                    or not 0 < info.st_size <= 16 * 65):
+                raise Unavailable
+            with os.fdopen(os.open("MERGE_HEAD", READ, dir_fd=parent), "rb") as source:
+                if os.fstat(source.fileno()) != info:
+                    raise Unavailable
+                data = source.read(info.st_size + 1)
+                end = os.fstat(source.fileno())
+                if (len(data) != info.st_size or end.st_mtime_ns != info.st_mtime_ns
+                        or end.st_ctime_ns != info.st_ctime_ns):
+                    raise Unavailable
+    except OSError:
+        raise Unavailable from None
+
+    refs = data.removesuffix(b"\n").decode("ascii", "replace").split("\n")
+    if len(refs) > 16 or not all(OID.fullmatch(ref) for ref in refs):
+        raise Unavailable
+    heads = tuple(resolve(ref) for ref in refs)
+    if not all(heads) or len(set(heads)) != len(heads):
+        raise Unavailable
+    return heads
+
+
 def path_name(raw, warnings):
     try:
         path = raw.decode()
@@ -736,17 +771,53 @@ BranchHistory = collections.namedtuple(
 )
 
 
-def rebased_tip(action, target, result):
+BRANCH_RENAME = re.compile(rb"Branch: renamed (refs/heads/\S+) to (refs/heads/\S+)")
+
+
+def branch_logs(events):
+    # Git moves the branch's entire reflog on rename. Recover the name at
+    # each update by walking backwards from the current selector, requiring
+    # consecutive entries and the same commit on both sides of each rename.
+    logs = collections.defaultdict(dict)
+    for sha, action, selector in events:
+        match = re.fullmatch(rb"(refs/heads/\S+)@\{(\d{1,3})\}", selector)
+        if match:
+            logs[match[1]][int(match[2])] = sha, action
+    branches = {}
+    for ref, entries in logs.items():
+        name = ref
+        verified = {}
+        for index in range(len(entries)):
+            if index not in entries:
+                break
+            sha, action = entries[index]
+            rename = BRANCH_RENAME.fullmatch(action)
+            if rename:
+                if rename[2] != name or index + 1 not in entries or entries[index + 1][0] != sha:
+                    break
+                name = rename[1]
+            verified[index] = sha, action, name
+        branches[ref] = verified
+    return branches
+
+
+def rebased_tip(action, target, result, branches):
     # "git rebase upstream topic" may never check out topic in HEAD's
     # reflog. Match the exact update in the named branch's own reflog.
     command, _, ref = action.partition(b" (finish): returning to ")
     if not ref.startswith(b"refs/heads/") or len(ref) > 1024:
         raise Unavailable
     git("check-ref-format", ref)
-    entries = list(history(ref))
     expected = command + b" (finish): " + ref + b" onto " + target.encode()
-    previous = {older[0] for event, older in zip(entries, entries[1:])
-                if event == (result, expected)}
+    previous = {entries[index + 1][0] for entries in branches.values()
+                for index, event in entries.items()
+                if event == (result, expected, ref) and index + 1 in entries}
+    if not previous:
+        # A busy repository can evict an active branch from the shared
+        # window. Retain the bounded lookup of the original validated ref.
+        entries = list(history(ref))
+        previous = {older[0] for event, older in zip(entries, entries[1:])
+                    if event == (result, expected)}
     if len(previous) != 1:
         raise Unavailable
     return previous.pop()
@@ -820,27 +891,22 @@ def integrated_imports(paths, topic, incoming, result, rebase=False, octopus=Fal
                          current.overlaps | other.overlaps)
 
 
-def linked_histories(start, events, tips, deadline):
+def linked_histories(start, branches, tips, deadline):
     # A linked checkout has its own HEAD. Its branch reflog survives removal
     # of the worktree and records both the previous tip and the exact result.
     # Use only the shared, bounded reflog sample. Never open another checkout.
-    branches = collections.defaultdict(dict)
-    for sha, action, selector in events:
-        match = re.fullmatch(rb"(refs/heads/\S+)@\{(\d{1,3})\}", selector)
-        if match:
-            branches[match[1]][int(match[2])] = sha, action
     prior = set(start.get("rebased", start.get("known", ())))
     relevant = {}
     for ref, entries in branches.items():
-        if (any(sha in tips for sha, _ in entries.values())
+        if (any(sha in tips for sha, _, _ in entries.values())
                 and any(sha not in prior and REBASE_FINISH.fullmatch(action)
-                        for sha, action in entries.values())):
+                        for sha, action, _ in entries.values())):
             relevant[ref] = entries
     if not relevant:
         return {}
 
     # Verify all ordinary follow-up commits with a single bounded lookup.
-    commits = {sha for entries in relevant.values() for sha, _ in entries.values()}
+    commits = {sha for entries in relevant.values() for sha, _, _ in entries.values()}
     records = git("rev-list", "--parents", "--no-walk=unsorted", *sorted(commits), "--")
     parents = {}
     for line in records.decode().splitlines():
@@ -852,13 +918,13 @@ def linked_histories(start, events, tips, deadline):
     for ref, entries in relevant.items():
         branch = None
         for index in sorted(entries, reverse=True):
-            sha, action = entries[index]
+            sha, action, name = entries[index]
             if index + 1 not in entries:
                 branch = None
                 continue
             previous = entries[index + 1][0]
             finish = REBASE_FINISH.fullmatch(action)
-            if finish and finish[1] == ref and sha not in prior:
+            if finish and finish[1] == name and sha not in prior:
                 target = finish[2].decode()
                 if not checks or time.monotonic() >= deadline or not OID.fullmatch(target):
                     raise Unavailable
@@ -867,7 +933,7 @@ def linked_histories(start, events, tips, deadline):
                     raise Unavailable
                 original = branch or BranchHistory(previous, {})
                 branch = integrated_imports({previous: original}, previous, target, sha, rebase=True)
-            elif parents.get(sha) != [previous]:
+            elif not BRANCH_RENAME.fullmatch(action) and parents.get(sha) != [previous]:
                 branch = None
             if branch and sha in tips:
                 histories[sha][ref] = branch
@@ -909,9 +975,10 @@ def changed_entries(data, warnings):
 def octopus_imports(paths, previous, sources, result, linked, action, warnings, deadline):
     # Git omits the original HEAD from a fast-forwardable octopus. Require
     # both the merge event and evidence that a parent contains that HEAD.
-    if len(sources) > 16 or not action.startswith((b"merge ", b"pull", b"commit (merge):")):
+    if len(sources) > 16 or (result and not action.startswith((b"merge ", b"pull", b"commit (merge):"))):
         raise Unavailable
-    connected = previous in sources
+    # Pending MERGE_HEAD lists only incoming tips. HEAD is still the base.
+    connected = result is None or previous in sources
     combined = paths.copy()
     touched = {}
     overlaps = set()
@@ -957,9 +1024,9 @@ def import_parents(start, head, log, pending, events, deadline, final, warnings)
     tips = {sha for sha, action in log[:-1] if action.startswith(REPOSITION)
             or action.endswith(b": Fast-forward") or b" (start): checkout " in action}
     tips.update(tip for sources in parents.values() if 2 <= len(sources) <= 16 for tip in sources)
-    if pending:
-        tips.add(pending)
-    linked = linked_histories(start, events, tips, deadline)
+    tips.update(pending)
+    branches = branch_logs(events)
+    linked = linked_histories(start, branches, tips, deadline)
 
     rebasing = None
     for index in reversed(range(len(log) - 1)):
@@ -982,7 +1049,7 @@ def import_parents(start, head, log, pending, events, deadline, final, warnings)
             elif step and step[1] == b"finish":
                 if merge_base(sha, target) != target:
                     raise Unavailable
-                topic = rebased_tip(action, target, sha)
+                topic = rebased_tip(action, target, sha, branches)
                 paths.setdefault(topic, BranchHistory(topic, {}))
                 paths[sha] = integrated_imports(paths, topic, target, sha, rebase=True)
                 rebasing = None
@@ -1057,11 +1124,14 @@ def import_parents(start, head, log, pending, events, deadline, final, warnings)
         paths[head] = integrated_imports(paths, topic, target, result, rebase=True)
     if head not in paths:
         raise Unavailable
+    if len(pending) > 1:
+        return octopus_imports(paths, head, pending, None, linked, b"", warnings, deadline)
     if pending:
-        branch = linked_history(linked, pending, b"")
+        incoming = pending[0]
+        branch = linked_history(linked, incoming, b"")
         if branch:
-            paths.setdefault(pending, branch)
-        return integrated_imports(paths, head, pending, None)
+            paths.setdefault(incoming, branch)
+        return integrated_imports(paths, head, incoming, None)
     return paths[head]
 
 
@@ -1329,7 +1399,7 @@ def exclude_imports(view, initial, final, start, conflicts, warnings, contents, 
     try:
         log = list(history())
         boundary = turn_boundary(start, log)
-        pending = resolve("MERGE_HEAD")
+        pending = pending_merge_heads()
         reset_tips = {sha for sha, action in log[:boundary] if action.startswith(RESET)}
         if view["head"] == start["head"] and not pending and (not reset_tips or initial == final):
             return

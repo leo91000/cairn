@@ -665,6 +665,51 @@ class Capture(unittest.TestCase):
         self.assertIn("incomplete", str(view["warnings"]))
         self.assertNotIn("imports excluded", str(view["warnings"]))
 
+    def test_rebase_attribution_survives_branch_rename_chain_and_new_edits(self):
+        self.prepare_divergent_topic()
+        self.before()
+        self.git("rebase", "main")
+        clean = self.after("progress")
+        self.assertEqual([], clean["files"])
+        self.assertEqual(["Unchanged upstream imports excluded."], clean["warnings"])
+        self.git("branch", "-m", "renamed-topic")
+        renamed = self.after("progress")
+        self.assertEqual(clean["files"], renamed["files"])
+        self.assertEqual(clean["warnings"], renamed["warnings"])
+        self.git("branch", "topic", "main")
+        self.write("a.txt", "upstream\na\nb\nnew work\n")
+        self.commit("Local follow-up")
+        self.git("branch", "-m", "feature/final")
+        view = self.after()
+        self.assertEqual(["a.txt"], [f["path"] for f in view["files"]])
+        edit = view["files"][0]
+        self.assertEqual((1, 1), (edit["added"], edit["removed"]))
+        self.assertEqual(["topic", "new work"], [line["text"] for line in edit["lines"][-2:]])
+        self.assertEqual(clean["warnings"], view["warnings"])
+
+    def test_rename_after_rebase_while_another_branch_is_checked_out(self):
+        self.prepare_divergent_topic()
+        self.before()
+        self.git("rebase", "main")
+        self.git("switch", "main")
+        self.git("branch", "-m", "topic", "moved")
+        self.git("switch", "moved")
+        view = self.after()
+        self.assertEqual([], view["files"])
+        self.assertEqual(["Unchanged upstream imports excluded."], view["warnings"])
+
+    def test_unverified_rename_does_not_substitute_an_unrelated_branch(self):
+        self.prepare_divergent_topic()
+        self.before()
+        self.git("rebase", "main")
+        self.git("branch", "-m", "moved")
+        self.git("reflog", "delete", "refs/heads/moved@{0}")
+        self.write("b.txt", "local\n")
+        view = self.after()
+        self.assertIn("b.txt", [f["path"] for f in view["files"]])
+        self.assertIn("incomplete", str(view["warnings"]))
+        self.assertNotIn("imports excluded", str(view["warnings"]))
+
     def test_implicit_detached_rebase_uses_terminal_original_tip(self):
         self.prepare_divergent_topic()
         original = self.git("rev-parse", "topic")
@@ -770,11 +815,56 @@ class Capture(unittest.TestCase):
         self.prepare_octopus(["one", "two"], overlap=True)
         self.git("merge", "--no-commit", "one", "two")
         self.git("checkout", "one", "--", "a.txt")
+        pending = self.after("progress")
+        self.assertEqual(["a.txt"], [f["path"] for f in pending["files"]])
+        self.assertIn("Mixed", str(pending["warnings"]))
         self.commit("Keep only the first branch's changes on a.txt")
         view = self.after()
-        self.assertEqual(["a.txt"], [f["path"] for f in view["files"]])
+        self.assertEqual(pending["files"], view["files"])
         self.assertIn("Mixed", str(view["warnings"]))
         self.assertIn("imports excluded", str(view["warnings"]))
+
+    def test_pending_octopus_checks_every_parent_before_and_after_commit(self):
+        self.prepare_octopus(["one", "two", "three"])
+        self.write("b.txt", "local\n")
+        self.commit("Local work on main")
+        self.git("merge", "--no-commit", "one", "two", "three")
+        pending = self.after("progress")
+        self.assertEqual(["b.txt"], [f["path"] for f in pending["files"]])
+        self.assertEqual(["Unchanged upstream imports excluded."], pending["warnings"])
+        self.commit("Integrate three branches")
+        view = self.after()
+        self.assertEqual(pending["files"], view["files"])
+        self.assertEqual(pending["warnings"], view["warnings"])
+
+    def test_pending_octopus_uses_the_current_worktrees_merge_heads(self):
+        self.prepare_octopus(["one", "two"])
+        self.git("worktree", "add", "-b", "linked-base", "../linked")
+        self.repo = self.repo.parent / "linked"
+        self.key = uuid.uuid4().hex
+        self.before()
+        self.git("merge", "--no-commit", "one", "two")
+        clean = self.after("progress")
+        self.assertEqual([], clean["files"])
+        self.assertEqual(["Unchanged upstream imports excluded."], clean["warnings"])
+        self.commit("Finish linked octopus")
+        self.assertEqual([], self.after()["files"])
+
+    def test_pending_merge_rejects_linked_or_invalid_metadata_as_a_whole(self):
+        self.prepare_octopus(["one", "two"])
+        self.git("merge", "--no-commit", "one", "two")
+        metadata = self.repo / ".git" / "MERGE_HEAD"
+        saved = self.repo / ".git" / "saved-merge-heads"
+        metadata.rename(saved)
+        metadata.symlink_to(saved)
+        linked = self.after("progress")
+        metadata.unlink()
+        metadata.write_bytes(saved.read_bytes() + b"bad entry\n")
+        invalid = self.after()
+        for view in (linked, invalid):
+            self.assertEqual(["one.txt", "two.txt"], [f["path"] for f in view["files"]])
+            self.assertIn("incomplete", str(view["warnings"]))
+            self.assertNotIn("imports excluded", str(view["warnings"]))
 
     def test_up_to_date_implicit_rebase_selects_existing_topic(self):
         self.prepare_divergent_topic()
@@ -1499,6 +1589,16 @@ class Capture(unittest.TestCase):
         self.git("-C", "../linked", "rebase", "origin/main")
         self.linked_edit("b.txt", "after rebase")
         self.check_linked_rebase("b.txt", "before", "after rebase")
+
+    def test_linked_rebase_followed_by_branch_rename_and_commit(self):
+        self.prepare_linked_rebase()
+        self.git("-C", "../linked", "rebase", "origin/main")
+        self.git("-C", "../linked", "branch", "-m", "updated")
+        self.linked_edit("b.txt", "new work")
+        self.git("merge", "--ff-only", "updated")
+        view = self.after()
+        self.assertEqual(["b.txt"], [f["path"] for f in view["files"]])
+        self.assertEqual(["Unchanged upstream imports excluded."], view["warnings"])
 
     def test_primary_rebase_onto_rebased_linked_branch_keeps_new_work(self):
         self.prepare_linked_rebase()
