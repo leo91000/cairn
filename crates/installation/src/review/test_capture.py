@@ -301,6 +301,51 @@ class Capture(unittest.TestCase):
         self.assertEqual(["b.txt"], [f["path"] for f in view["files"]])
         self.assertIn("imports excluded", str(view["warnings"]))
 
+    def prepare_multicommit_pull(self, first, second):
+        self.prepare_pull()
+        self.write("../repo/a.txt", "incoming\nb\nc\n")
+        self.git("-C", "../repo", "commit", "-am", "Incoming edit")
+        self.write("a.txt", first)
+        self.commit("First local edit")
+        self.write("a.txt", second)
+        self.commit("Second local edit")
+        self.before()
+
+    def check_repeated_resolution(self, move):
+        last = "local" if move else "c"
+        self.prepare_multicommit_pull("local\nb\nc\n", f"a\nb\n{last}\n")
+        self.git("pull", "--rebase", status=1)
+        self.git("checkout", "--ours", "a.txt")
+        self.git("add", "a.txt")
+        self.git("rebase", "--continue", status=1)
+        if move:
+            self.write("a.txt", "incoming\nb\nlocal\n")
+        else:
+            self.git("checkout", "--ours", "a.txt")
+        self.git("add", "a.txt")
+        self.git("rebase", "--continue")
+        view = self.after()
+        self.assertEqual(["a.txt"], [f["path"] for f in view["files"]])
+        edit = view["files"][0]
+        self.assertEqual((1, 1), (edit["added"], edit["removed"]))
+        self.assertEqual(["a", "incoming", "b", last], [line["text"] for line in edit["lines"]])
+        self.assertIn("Mixed", str(view["warnings"]))
+        self.assertIn("imports excluded", str(view["warnings"]))
+        self.assertNotIn("incomplete", str(view["warnings"]))
+
+    def test_pull_rebase_keeps_resolution_when_original_edit_moved(self):
+        self.check_repeated_resolution(move=True)
+
+    def test_pull_rebase_keeps_resolution_even_if_both_replayed_commits_disappear(self):
+        self.check_repeated_resolution(move=False)
+
+    def test_pull_rebase_clean_repeated_edits_still_exclude_upstream_lines(self):
+        self.prepare_multicommit_pull("a\nb\nfirst\n", "a\nb\nsecond\n")
+        self.git("pull", "--rebase")
+        view = self.after()
+        self.assertEqual([], view["files"])
+        self.assertEqual(["Unchanged upstream imports excluded."], view["warnings"])
+
     def check_pull_on_other_branch(self, *operation):
         self.prepare_pull()
         self.git("checkout", "-b", "topic")
@@ -1089,6 +1134,34 @@ class Capture(unittest.TestCase):
         self.write(".gitattributes", "*.txt text eol=crlf\n")
         self.commit("Text attributes")
         self.check_crlf_checkout()
+
+    def test_plain_file_symlink_checkout_preserves_index_mode_and_tracks_edits(self):
+        self.prepare_pull()
+        self.git("config", "core.symlinks", "false")
+        (self.repo.parent / "repo" / "link").symlink_to("a.txt")
+        self.git("-C", "../repo", "add", "link")
+        self.git("-C", "../repo", "commit", "-m", "New link")
+        self.before()
+        self.git("pull")
+        self.assertFalse((self.repo / "link").is_symlink())
+        self.assertEqual("a.txt", (self.repo / "link").read_text())
+        self.assertEqual("", self.git("status", "--porcelain"))
+        clean = self.after("progress")
+        self.assertEqual([], clean["files"])
+        self.assertEqual([], self.comparison(clean, "local")["files"])
+
+        self.write("link", "b.txt")
+        edited = self.after()
+        for view in (edited, self.comparison(edited, "local")):
+            self.assertEqual(["link"], [f["path"] for f in view["files"]])
+            link = view["files"][0]
+            self.assertEqual(("modified", "120000", "120000"),
+                             (link["kind"], link["oldMode"], link["newMode"]))
+            self.assertEqual([], link["lines"])
+        self.commit("Change link target")
+        committed = self.after()
+        self.assertEqual(edited["files"], committed["files"])
+        self.assertEqual([], self.comparison(committed, "local")["files"])
 
     def test_clean_pull_and_later_edits_with_ident_and_working_tree_encoding(self):
         self.prepare_pull()

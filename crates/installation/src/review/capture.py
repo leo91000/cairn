@@ -263,6 +263,8 @@ def worktree(head, committed, warnings):
     index = git(*listing)
     filemode = git("config", "--type=bool", "--get", "core.filemode", status=(0, 1))
     trust_filemode = filemode.strip() != b"false"
+    symlinks = git("config", "--type=bool", "--get", "core.symlinks", status=(0, 1))
+    plain_links = set()
     executable = set()
     gitlinks = {}
     paths = set()
@@ -287,6 +289,8 @@ def worktree(head, committed, warnings):
                         gitlinks[path] = [mode, oid]
                 if not trust_filemode and mode == "100755" and stage in ("0", "2"):
                     executable.add(path)
+                if mode == "120000" and stage in ("0", "2") and symlinks.strip() == b"false":
+                    plain_links.add(path)
                 if stage != "0":
                     conflicts[path].append(metadata.decode())
                 elif OID.fullmatch(oid):
@@ -329,7 +333,11 @@ def worktree(head, committed, warnings):
         blob = None
         if data is not None:
             remaining -= len(data)
-            if not trust_filemode and mode != "120000":
+            # core.symlinks=false checks out the raw link target as a plain
+            # file. Preserve its index mode and bypass text conversions.
+            if path in plain_links:
+                mode = "120000"
+            elif not trust_filemode and mode != "120000":
                 mode = "100755" if path in executable else "100644"
             if mode != "120000":
                 try:
@@ -711,7 +719,7 @@ def commit_parents(commit):
     return [line for line in header.splitlines() if line.startswith(b"parent ")]
 
 
-BranchHistory = collections.namedtuple("BranchHistory", "checkout imports")
+BranchHistory = collections.namedtuple("BranchHistory", "checkout imports rebases", defaults=(frozenset(),))
 
 
 def rebased_tip(action, target, result):
@@ -752,7 +760,7 @@ def unfinished_rebase_tip(target, replay):
     return original
 
 
-def integrated_imports(paths, topic, incoming, result):
+def integrated_imports(paths, topic, incoming, result, rebase=False):
     operation = topic, incoming, result
     current = paths[topic]
     other = paths.get(incoming)
@@ -760,10 +768,13 @@ def integrated_imports(paths, topic, incoming, result):
         # A fast-forward or --no-ff wrapper of a branch that already
         # contains the destination has no new imports of its own.
         return other
+    rebases = current.rebases
+    if rebase:
+        rebases = rebases | {(topic, incoming)}
     if not other or other.checkout == incoming:
         # Visiting the incoming tip earlier did not merge it. Compare the
         # two sides against the result of this actual integration.
-        return BranchHistory(current.checkout, current.imports | {operation: ()})
+        return BranchHistory(current.checkout, current.imports | {operation: ()}, rebases)
 
     # An actual three-way merge can resolve conflicts. Only carry imports
     # from the other branch through cleanly merged paths. Each operation
@@ -777,7 +788,7 @@ def integrated_imports(paths, topic, incoming, result):
             combined.setdefault((common, other.checkout, other.checkout), (operation,))
     for change, guards in other.imports.items():
         combined.setdefault(change, guards + (operation,))
-    return BranchHistory(current.checkout, combined)
+    return BranchHistory(current.checkout, combined, rebases | other.rebases)
 
 
 def import_parents(base, head, log):
@@ -816,7 +827,7 @@ def import_parents(base, head, log):
                     raise Unavailable
                 topic = rebased_tip(action, target, sha)
                 paths.setdefault(topic, BranchHistory(topic, {}))
-                paths[sha] = integrated_imports(paths, topic, target, sha)
+                paths[sha] = integrated_imports(paths, topic, target, sha, rebase=True)
                 rebasing = None
             # Replayed commits can include work that predates the turn.
             # Keep the original topic history instead of treating each pick
@@ -858,7 +869,7 @@ def import_parents(base, head, log):
             raise Unavailable
         topic = unfinished_rebase_tip(target, log[:begin])
         paths.setdefault(topic, BranchHistory(topic, {}))
-        paths[head] = integrated_imports(paths, topic, target, head)
+        paths[head] = integrated_imports(paths, topic, target, head, rebase=True)
     if head not in paths:
         raise Unavailable
     if pending:
@@ -1041,6 +1052,63 @@ def check_text_merge(ours, ancestor, theirs, actual, contents, deadline):
         raise Unavailable
 
 
+def replay_conflicts(topic, target, warnings, deadline):
+    # A later commit may revert or move an earlier conflicting edit. Even
+    # accepting upstream at every stop can leave no "continue" reflog entry.
+    # Check the original patches in order before excluding clean imports.
+    commits = git("rev-list", "--topo-order", "--no-merges", "--max-count=129",
+                  topic, "^" + target, "--").decode().splitlines()
+    if len(commits) < 2:
+        return set()
+    if len(commits) > 128:
+        raise Unavailable
+
+    edits = collections.defaultdict(list)
+    remaining = 4 * MIB
+    for commit in reversed(commits):
+        if time.monotonic() >= deadline:
+            raise Unavailable
+        data = git("diff-tree", "-r", "-z", "--raw", "--no-commit-id", "--no-renames",
+                   "--no-abbrev", "--no-ext-diff", "--no-textconv", commit, "--", limit=remaining)
+        remaining -= len(data)
+        entries = data.split(b"\0")
+        for header, raw in zip(entries[::2], entries[1::2]):
+            path = path_name(raw, warnings)
+            if not path:
+                continue
+            old_mode, new_mode, old_id, new_id, _ = header[1:].decode().split()
+            old = [old_mode, old_id] if old_mode != "000000" else None
+            new = [new_mode, new_id] if new_mode != "000000" else None
+            edits[path].append((old, new))
+
+    # Single edits are already checked by apply_import. For repeated edits,
+    # retain only one synthetic blob at a time and never write Git objects.
+    incoming = tree(target, warnings)
+    blocked = set()
+    for path, patches in edits.items():
+        current = incoming.get(path)
+        if len(patches) == 1 or current == patches[0][0]:
+            continue
+        transient = {}
+        for old, new in patches:
+            if time.monotonic() >= deadline:
+                raise Unavailable
+            if current == new:
+                continue
+            if current == old:
+                current = new
+                continue
+            try:
+                merged = merge_text(current, old, new, transient)
+            except (OSError, Unavailable):
+                blocked.add(path)
+                break
+            oid = blob_id(topic, merged)
+            current = [current[0], oid]
+            transient = {oid: base64.b64encode(merged).decode()}
+    return blocked
+
+
 def exclude_imports(view, initial, final, start, conflicts, warnings, contents, deadline):
     mixed = excluded = unverified = False
     remaining = 8 * MIB
@@ -1053,6 +1121,8 @@ def exclude_imports(view, initial, final, start, conflicts, warnings, contents, 
         if not operations and branch.checkout == start["head"]:
             return
         local, verified = turn_commits(start, log, boundary)
+        for topic, target in sorted(branch.rebases):
+            conflicts.update(replay_conflicts(topic, target, warnings, deadline))
         if branch.checkout != start["head"]:
             # Switching to a divergent branch can remove files that existed
             # only on the previous branch. Compare from the verified starting
