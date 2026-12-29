@@ -1734,7 +1734,10 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
     acceptDraftSend()
     rememberWorkingDraft(activeWorkingDraftId(), workspaceDraftStorageScope(draftScope))
 
-    const sentDraft = currentComposition() && draft.value === originalDraft && planning.value === originalPlan
+    // The message and its attachments are already accepted. A failed queue
+    // resume must not leave the image behind for a second send without its text.
+    const sameComposer = currentComposition()
+    const sentDraft = sameComposer && draft.value === originalDraft && planning.value === originalPlan
     if (sentDraft) {
       restoringDraft = true
       try {
@@ -1743,15 +1746,30 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
       finally { restoringDraft = false }
     }
 
-    if (resumes)
-      await setChatPaused(api, { chatId: chat.id, paused: false })
+    if (sameComposer) {
+      editing.value = null
+      clearAttachments()
+      submission = undefined
+    }
+
+    if (resumes) {
+      try {
+        await setChatPaused(api, { chatId: chat.id, paused: false })
+      }
+      catch {
+        if (currentComposition()) {
+          outgoing.value = null
+          error.value = 'Message accepted. Check the queue and resume it if still paused.'
+        }
+
+        return
+      }
+    }
+
     // Another conversation was opened meanwhile; its composer is not this message's.
     if (!currentComposition())
       return
 
-    editing.value = null
-    clearAttachments()
-    submission = undefined
     if (!detail.value) {
       const key = workspaceDraftKey(draftScope, chat.id, agentId.value, projectId.value)
       persistDraft(key, draft.value, String(planning.value), { sent: sentDraft && !draft.value })
@@ -3141,6 +3159,7 @@ function key(event: KeyboardEvent) {
                     type="button"
                     :class="iconButton"
                     aria-label="Cancel edit"
+                    :disabled="busy"
                     @click="editing = null; draft = ''; clearAttachments()"
                   >
                     <Icon :name="X" :size="14" />

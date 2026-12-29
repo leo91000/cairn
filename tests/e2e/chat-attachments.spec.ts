@@ -2,6 +2,7 @@ import type { Page } from '@playwright/test'
 import { Buffer } from 'node:buffer'
 import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
+import { sendMessageAndWaitForSuccess } from './chat-turn-setup'
 import {
   expect,
   expectChatReady,
@@ -797,6 +798,40 @@ test('comparison replaces both imported JPEGs atomically and sends only fresh PN
     expect(bytes.subarray(1, 4).toString()).toBe('PNG')
     expect(bytes.includes(metadata)).toBe(false)
   }
+})
+
+test('a failed queue resume never offers the accepted image for a second send', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  await sendMessageAndWaitForSuccess(workspace, chat.id, 'Previous turn')
+  workspace.service.store.updateRun(chat.id, { status: 'cancelled' })
+  workspace.service.store.put('chats', { ...workspace.service.store.get('chats', chat.id)!, paused: true })
+  await signIn(page, `/chats/${chat.id}`)
+  await page.route(`**/chats/${chat.id}/pause`, route => route.fulfill({
+    status: 503,
+    json: { error: 'Temporary resume failure' },
+  }), { times: 1 })
+
+  const composer = page.getByRole('textbox', { name: 'Message', exact: true })
+  await composer.fill('Check the contrast')
+  await page.getByLabel('Attach files', { exact: true }).setInputFiles({
+    name: 'contrast.png',
+    mimeType: 'image/png',
+    buffer: Buffer.from(await syntheticImage(page, 'image/png'), 'base64'),
+  })
+  const remove = page.getByRole('button', { name: 'Remove contrast.png', exact: true })
+  await expect(remove).toBeVisible()
+  await page.getByRole('button', { name: 'Send', exact: true }).click()
+  await expect(page.getByText('Message accepted. Check the queue and resume it if still paused.')).toBeVisible()
+  await expect(composer).toHaveValue('')
+  await expect(remove).toHaveCount(0)
+  const messages = () => workspace.service.store.chatMessages(chat.id)
+  const accepted = messages().find(message => message.text === 'Check the contrast')!
+  expect(accepted.attachments).toHaveLength(1)
+  await page.getByTestId('conversation-queue').getByRole('button', { name: 'Resume', exact: true }).click()
+  await expect.poll(() => workspace.service.chats.detail(chat.id).paused).toBe(false)
+  expect(messages().map(message => message.id)).toEqual(expect.arrayContaining([accepted.id]))
+  expect(messages()).toHaveLength(2)
 })
 
 test('redacted images upload only flattened pixels and retry with the same attachment', async ({ page, workspace }) => {
