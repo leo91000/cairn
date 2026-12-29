@@ -264,6 +264,10 @@ test('uploads images and files, previews them and preserves attachments while ed
   await page.getByRole('button', { name: /^Queued message options/ }).first().click()
   await page.getByRole('dialog', { name: 'Queued message' }).getByRole('button', { name: 'Edit', exact: true }).click()
   await expect(page.getByRole('button', { name: 'Remove design.png' })).toBeVisible()
+  await page.getByRole('button', { name: 'Add images or files', exact: true }).click()
+  await expect(page.getByRole('menu', { name: 'Attach', exact: true })).toBeVisible()
+  await expect(page.getByRole('menuitem', { name: 'French dictation' })).toHaveCount(0)
+  await page.keyboard.press('Escape')
   await page.getByRole('textbox', { name: 'Message', exact: true }).fill('Review this image next.')
   await page.getByRole('button', { name: 'Save', exact: true }).click()
   await expect.poll(lastMessage).toMatchObject({
