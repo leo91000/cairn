@@ -1372,7 +1372,7 @@ test('reviews a Git turn on desktop and sends all saved comments together on mob
   const field = editor.getByRole('textbox', { name: 'Comment' })
   const save = editor.getByRole('button', { name: 'Save draft' })
   await field.fill('Check MY_SECRET=synthetic-password')
-  await expect(field).toHaveValue('Check ⟦hidden⟧')
+  await expect(field).toHaveValue('Check MY_⟦hidden⟧')
   await field.fill('Keep red for warnings')
   await save.click()
   await expect(editor.getByRole('alert')).toContainText('Review acknowledgement unavailable')

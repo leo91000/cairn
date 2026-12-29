@@ -111,7 +111,7 @@ abstract class CodeReviewCases {
                     id = "next",
                     line = 9,
                     side = "new",
-                    comment = "Second page [secret retiré]",
+                    comment = "Second page MY_[secret retiré]",
                     excerpt = "next",
                 )
             val two = marked.copy(drafts = listOf(old, next))
