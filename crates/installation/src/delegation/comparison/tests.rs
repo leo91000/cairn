@@ -89,9 +89,14 @@ async fn finish(s: &Service, chat: &str, status: RunStatus, reply: &str) {
         .await
         .unwrap();
     s.store
+        .save_checkpoint_boundary(chat, json!({ "workspaceInitialized": true }))
+        .await
+        .unwrap();
+    s.store
         .change_run(
             chat,
             RunChanges {
+                session_id: Some(Some(format!("session-{chat}"))),
                 summary: Some(reply.to_owned()),
                 started_at: Some(Some(now() - 450)),
                 recovery_pending: Some(false),
@@ -268,6 +273,13 @@ async fn only_matching_reports_count_and_selection_freezes_the_result() {
     assert!(view["candidates"][1]["tokens"].is_null());
     assert_eq!(view["candidates"][1]["state"], "invalid");
     assert_eq!(view["candidates"][1]["tests"], json!([]));
+    assert_eq!(view["candidates"][1]["canChoose"], true);
+    f.s.store.delete_checkpoint(&b).await.unwrap();
+    assert_eq!(
+        read(&f.s, parent).await["candidates"][1]["canChoose"],
+        false
+    );
+
     let choose = |candidate: &str| {
         call(
             &f.s,
@@ -288,6 +300,7 @@ async fn only_matching_reports_count_and_selection_freezes_the_result() {
     f.s.chat_tick(&HashSet::new()).await.unwrap();
     let next = f.s.store.run(&a).await.unwrap();
     assert_eq!(next["status"], "queued");
+    assert_eq!(next["sessionId"], format!("session-{a}"));
     assert_ne!(next["snapshot"]["delegation"], "comparison");
     assert_eq!(next["snapshot"]["agent"]["access"]["delegation"], true);
     assert_eq!(

@@ -1715,6 +1715,9 @@ impl Execution<'_> {
         window: &mut ResumeWindow,
     ) -> Result<bool> {
         let s = self.s;
+        // A chosen trial gets the ordinary profile's credential paths on its
+        // next turn. They were deliberately absent from this preparation.
+        let was_trial = self.run["snapshot"]["delegation"] == "comparison";
         let slot = &mut window.native;
         let saved = self.checkpoint.snapshot().await;
         let native = saved.native_execution(self.run);
@@ -1880,8 +1883,8 @@ impl Execution<'_> {
                     }
                     self.checkpoint.adopt_continuation().await?;
                     let model = text(&self.run["snapshot"]["agent"], "model").to_owned();
-                    if !can_reuse_environment(self.provider, self.run)? {
-                        // Keep the accepted fresh-session turn queued while this
+                    if !can_reuse_environment(self.provider, was_trial, self.run)? {
+                        // Keep the accepted turn queued while this
                         // owner stops its old environment and background work.
                         return Ok(HeldTurn::Close);
                     }

@@ -475,7 +475,11 @@ fn result(
     out.can_choose = record.chosen.is_none()
         && !pending
         && !chat.environment_expired
-        && matches!(state, "complete" | "invalid" | "missing" | "blocked");
+        && matches!(state, "complete" | "invalid" | "missing" | "blocked")
+        && db
+            .0
+            .prepare_cached("SELECT 1 FROM conversation_checkpoints WHERE chat_id=?")?
+            .exists([id])?;
     Ok(out)
 }
 

@@ -509,13 +509,26 @@ fn first_negotiated_turn_cannot_fall_back_to_automatic_account_replacement() {
 }
 
 #[test]
+fn choosing_a_comparison_requires_fresh_preparation_even_with_a_retained_session() {
+    let mut run = json!({
+        "snapshot": { "agent": { "provider": "codex" }, "delegation": "comparison" },
+        "sessionId": "session"
+    });
+    assert!(can_reuse_environment(Provider::Codex, true, &run).unwrap());
+
+    run["snapshot"]["delegation"] = Value::Null;
+    assert!(!can_reuse_environment(Provider::Codex, true, &run).unwrap());
+    assert!(can_reuse_environment(Provider::Codex, false, &run).unwrap());
+}
+
+#[test]
 fn explicit_session_restart_and_provider_switch_require_environment_fencing() {
     let mut run = json!({"snapshot":{"agent":{"provider":"codex"}},"sessionId":"session"});
-    assert!(can_reuse_environment(Provider::Codex, &run).unwrap());
+    assert!(can_reuse_environment(Provider::Codex, false, &run).unwrap());
     run["sessionId"] = Value::Null;
-    assert!(!can_reuse_environment(Provider::Codex, &run).unwrap());
+    assert!(!can_reuse_environment(Provider::Codex, false, &run).unwrap());
     run["sessionId"] = "session".into();
-    assert!(!can_reuse_environment(Provider::Claude, &run).unwrap());
+    assert!(!can_reuse_environment(Provider::Claude, false, &run).unwrap());
 }
 
 #[tokio::test]
