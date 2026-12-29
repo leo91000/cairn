@@ -168,6 +168,7 @@ async fn download_admitted(
         descriptor,
         Received::default(),
         Transfer::new(response, None)?,
+        None,
         stop,
         &mut |bytes| admit(temporary.path(), bytes),
     )
@@ -192,6 +193,7 @@ async fn receive(
     descriptor: &Archive,
     before: Received,
     mut stream: Transfer,
+    session: Option<&crate::nodes::executor::Session>,
     stop: &CancellationToken,
     admit: &mut (impl FnMut(u64) -> Result<()> + Send),
 ) -> Result<()> {
@@ -200,13 +202,34 @@ async fn receive(
             mut bytes,
             mut hash,
         } = before;
-        while let Some(chunk) = await_preparation(stop, async {
-            tokio::time::timeout(std::time::Duration::from_secs(30), stream.next())
-                .await
-                .map_err(|_| Error::timeout("Project archive download stalled."))?
-        })
-        .await?
-        {
+        loop {
+            let next = await_preparation(stop, async {
+                tokio::time::timeout(std::time::Duration::from_secs(30), stream.next())
+                    .await
+                    .map_err(|_| Error::timeout("Project archive download stalled."))?
+            })
+            .await;
+            if stream.lost_basis
+                && let Some(session) = session
+            {
+                // Eviction can race a COPY. Continue once from the same
+                // authorized ZIP, keeping the prefix and its running hash.
+                drop(stream);
+                check_preparing(stop)?;
+                let response = fetch_archive(session, descriptor, bytes, None, stop).await?;
+                if bytes != 0
+                    && response
+                        .headers()
+                        .get(ARCHIVE_OFFSET)
+                        .and_then(|value| value.to_str().ok()?.parse::<u64>().ok())
+                        != Some(bytes)
+                {
+                    return Err(Error::bad("Project archive offset changed."));
+                }
+                stream = Transfer::new(response, None)?;
+                continue;
+            }
+            let Some(chunk) = next? else { break };
             bytes = bytes.saturating_add(chunk.len() as u64);
             if bytes > descriptor.bytes {
                 return Err(Error::too_large("Project archive length changed."));
@@ -358,7 +381,6 @@ pub(crate) async fn stage(
         .await;
     }
     check_preparing(stop)?;
-    delta::remember(&crate::nodes::node_data_dir(), descriptors);
     pins.created.clear();
     Ok(None)
 }
@@ -382,7 +404,9 @@ struct StagePins {
 
 impl StagePins {
     fn link(&mut self, data: &Path, archive: &Archive) -> Result<()> {
-        self.link_from(&archive.path(data), archive)
+        self.link_from(&archive.path(data), archive)?;
+        delta::remember(data, archive);
+        Ok(())
     }
 
     fn link_from(&mut self, source: &Path, archive: &Archive) -> Result<()> {
@@ -413,6 +437,10 @@ async fn publish_staged(
             .await?;
         check_preparing(stop)?;
         std::fs::hard_link(source, target)?;
+        for archive in group {
+            pins.link(data, archive)?;
+        }
+        return Ok(());
     }
     for archive in group {
         pins.link_from(source, archive)?;
@@ -541,11 +569,19 @@ async fn receive_staged(
     let mut repeated = kept - before.bytes;
     let output = partial::open(file, before.bytes)?;
     let transfer = Transfer::new(response, basis)?;
-    let received = receive(output, descriptor, before, transfer, stop, &mut |bytes| {
-        let new = bytes.saturating_sub(repeated);
-        repeated = repeated.saturating_sub(bytes);
-        admission.admit_archive(new)
-    })
+    let received = receive(
+        output,
+        descriptor,
+        before,
+        transfer,
+        Some(session),
+        stop,
+        &mut |bytes| {
+            let new = bytes.saturating_sub(repeated);
+            repeated = repeated.saturating_sub(bytes);
+            admission.admit_archive(new)
+        },
+    )
     .await;
     if received.as_ref().is_err_and(partial::is_damage) {
         partial::empty(file)?;
@@ -1271,6 +1307,7 @@ impl Prefetch<'_> {
                     descriptor,
                     before,
                     Transfer::new(response, basis)?,
+                    None,
                     &transfer,
                     &mut |bytes| admission.admit_archive(bytes),
                 )

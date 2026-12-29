@@ -131,22 +131,20 @@ struct Hint {
 
 static RECENT: std::sync::Mutex<Vec<Hint>> = std::sync::Mutex::new(Vec::new());
 
-pub(super) fn remember(root: &Path, archives: &[Archive]) {
+pub(super) fn remember(root: &Path, archive: &Archive) {
     let Ok(mut recent) = RECENT.lock() else {
         return;
     };
     let directory = root.join("project-archives");
-    for archive in archives {
-        recent.retain(|hint| hint.directory != directory || hint.project != archive.project_id);
-        if recent.len() >= 256 {
-            recent.remove(0);
-        }
-        recent.push(Hint {
-            directory: directory.clone(),
-            project: archive.project_id.clone(),
-            hash: archive.hash.clone(),
-        });
+    recent.retain(|hint| hint.directory != directory || hint.project != archive.project_id);
+    if recent.len() >= 256 {
+        recent.remove(0);
     }
+    recent.push(Hint {
+        directory: directory.clone(),
+        project: archive.project_id.clone(),
+        hash: archive.hash.clone(),
+    });
 }
 
 impl Basis {
@@ -211,11 +209,7 @@ impl Basis {
             .collect();
     }
 
-    async fn read(&self, index: usize) -> Result<Bytes> {
-        let block = self
-            .blocks
-            .get(index)
-            .ok_or_else(|| Error::bad("Invalid archive block index."))?;
+    async fn read(&self, block: &Block) -> Result<Bytes> {
         // Never hold an unlinked archive open across a network wait.
         let mut file = tokio::fs::File::open(&self.path).await?;
         file.seek(io::SeekFrom::Start(block.offset)).await?;
@@ -234,6 +228,7 @@ pub(super) struct Transfer {
     pending: Bytes,
     literal: usize,
     reused: u64,
+    pub(super) lost_basis: bool,
 }
 
 impl Transfer {
@@ -249,6 +244,7 @@ impl Transfer {
             pending: Bytes::new(),
             literal: 0,
             reused: 0,
+            lost_basis: false,
         })
     }
 
@@ -292,7 +288,14 @@ impl Transfer {
             let word = u32::from_be_bytes(header);
             if word & COPY != 0 {
                 let basis = self.basis.as_ref().expect("block mode has a basis");
-                let bytes = basis.read((word ^ COPY) as usize).await?;
+                let block = basis
+                    .blocks
+                    .get((word ^ COPY) as usize)
+                    .ok_or_else(|| Error::bad("Invalid archive block index."))?;
+                let bytes = basis
+                    .read(block)
+                    .await
+                    .inspect_err(|_| self.lost_basis = true)?;
                 self.reused += bytes.len() as u64;
                 return Ok(Some(bytes));
             }

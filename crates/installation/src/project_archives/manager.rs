@@ -384,12 +384,12 @@ pub(crate) enum Offer {
 }
 
 impl Offer {
-    pub(crate) fn for_node(self, large_archives: bool) -> Self {
+    pub(crate) fn for_node(self, large_archives: bool, defer: bool) -> Self {
         if let Self::Archives(archives) = &self
             && !large_archives
             && archives.iter().map(|archive| archive.bytes).sum::<u64>() > LEGACY_ARCHIVE_BYTES
         {
-            return Self::Files;
+            return if defer { Self::Deferred } else { Self::Files };
         }
         self
     }
@@ -505,10 +505,11 @@ pub(crate) async fn offer(
     // A complete advertised set must fit the disposable cache. Otherwise keep
     // the established file-transfer path rather than repeatedly evicting a
     // sibling archive before the node has received it.
-    if archives.is_empty()
-        || archives.iter().map(|archive| archive.bytes).sum::<u64>() > MAX_ARCHIVE_BYTES
-    {
+    if archives.is_empty() {
         return Ok(Offer::Files);
+    }
+    if archives.iter().map(|archive| archive.bytes).sum::<u64>() > MAX_ARCHIVE_BYTES {
+        return Ok(if defer { Offer::Deferred } else { Offer::Files });
     }
     Ok(Offer::Archives(archives))
 }

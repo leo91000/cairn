@@ -120,8 +120,8 @@ limit. The manager sends either literal bytes or an index into that offer,
 only after checking the caller's access to the requested archive.
 
 The node reconstructs the ZIP under the same staging reservation and checks
-its full length and digest before publication. A vanished previous revision
-can interrupt the transfer. An interrupted foreground transfer continues by
+its full length and digest before publication. If the previous ZIP disappears during a start, the
+node asks once for plain bytes starting at the reconstructed prefix. An interrupted foreground transfer continues by
 offset on its next start. Older managers ignore the hashes and send a full ZIP.
 Serialized downloads retain the original protocol to avoid indexing gigabytes
 while holding the storage lock. The new path trades two local scans and a

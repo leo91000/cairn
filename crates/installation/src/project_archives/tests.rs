@@ -314,6 +314,7 @@ fn earlier_nodes_keep_their_combined_limit() {
     let mut entry = descriptor(b"");
     entry.bytes = LEGACY_ARCHIVE_BYTES / 2 + 1;
     let offer = || Offer::Archives(vec![entry.clone(), entry.clone()]);
-    assert!(matches!(offer().for_node(false), Offer::Files));
-    assert!(matches!(offer().for_node(true), Offer::Archives(_)));
+    assert!(matches!(offer().for_node(false, false), Offer::Files));
+    assert!(matches!(offer().for_node(false, true), Offer::Deferred));
+    assert!(matches!(offer().for_node(true, false), Offer::Archives(_)));
 }

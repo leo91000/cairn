@@ -1741,6 +1741,20 @@ async fn assert_native_project_archive_handshake(workspace_directory: &str) {
                 blake3::hash(&bytes).to_hex().as_str(),
                 archive["hash"].as_str().unwrap()
             );
+            let mut offered = body;
+            offered["blocksV1"] = json!([archive["hash"]]);
+            let request = owner
+                .request("POST", &path)
+                .header("authorization", bearer(&token))
+                .header("content-type", "application/json")
+                .body(Body::from(offered.to_string()))
+                .unwrap();
+            let response = common::send(&owner.app, request).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()["x-cairn-archive-blocks"], "1");
+            // This small ZIP fits in one block, already present on the node.
+            let frame = to_bytes(response.into_body(), 4).await.unwrap();
+            assert_eq!(frame.as_ref(), &(1_u32 << 31).to_be_bytes());
         }
     }
     owner.grant_nodes(MAIN_AGENT_ID, json!([])).await;
@@ -1748,7 +1762,7 @@ async fn assert_native_project_archive_handshake(workspace_directory: &str) {
         .call(
             "POST",
             &format!("/internal/node-workspace/cache/{project}"),
-            json!({ "hash": archive["hash"] }),
+            json!({ "hash": archive["hash"], "blocksV1": [archive["hash"]] }),
             Some(&token),
         )
         .await;

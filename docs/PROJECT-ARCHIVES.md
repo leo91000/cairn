@@ -86,7 +86,8 @@ The connector keeps these hints in memory until restart, independently of
 eviction. It can offer up to 2,048 BLAKE3 hashes of content-defined blocks
 (2–8 MiB except the last). An authorized manager sends matching block
 indices and the remaining bytes. The node still reserves and writes a full ZIP.
-Losing the predecessor mid-transfer can interrupt it. A saved partial takes
+Losing the predecessor during a start triggers one request for the plain ZIP
+from the current offset. A preload can retry later. A saved partial takes
 priority and resumes by byte offset. Serialized transfers, missing predecessors
 and older managers use the full ZIP. An exact hit skips the block scan.
 

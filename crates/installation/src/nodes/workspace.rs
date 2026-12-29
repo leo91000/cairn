@@ -531,7 +531,7 @@ async fn describe_plan(
         let phases = &mut observation.phases;
         let defer = request.defer_archives;
         let offer = crate::project_archives::offer(s, &run, &root, &plan, defer, phases).await?;
-        match offer.for_node(request.large_archives) {
+        match offer.for_node(request.large_archives, defer) {
             Offer::Archives(archives) => {
                 observation.archives("offered");
                 descriptor["projectArchives"] = serde_json::to_value(archives)?;

@@ -1324,12 +1324,26 @@ async fn delta_child() -> Result<()> {
     };
     let source = data.join("source");
     fs::write(&source, &bytes)?;
+    let previous = old.path(&data);
+    let expected = new.hash.clone();
+    let requests = Arc::new(AtomicU64::new(0));
+    let calls = requests.clone();
     let manager = Router::new().route(
         "/internal/node-workspace/{attempt}/archive",
         post(move |axum::Json(selection): axum::Json<Value>| {
-            let hashes = selection["blocksV1"].as_array().unwrap();
-            assert_eq!(hashes.len(), 2);
-            let reply = delta::response(fs::File::open(&source).unwrap(), hashes).unwrap();
+            calls.fetch_add(1, Ordering::Relaxed);
+            let reply = if let Some(hashes) = selection["blocksV1"].as_array() {
+                assert_eq!(hashes.len(), 2);
+                // The second start loses the backing archive after offering it.
+                if selection["hash"] == expected {
+                    fs::remove_file(&previous).unwrap();
+                }
+                delta::response(fs::File::open(&source).unwrap(), hashes).unwrap()
+            } else {
+                assert_eq!(selection["offset"], 8 * disk::MIB);
+                let suffix = fs::read(&source).unwrap().split_off(8 * disk::MIB as usize);
+                ([(ARCHIVE_OFFSET, "8388608")], suffix).into_response()
+            };
             async move { reply }
         }),
     );
@@ -1352,12 +1366,13 @@ async fn delta_child() -> Result<()> {
             &root,
             std::slice::from_ref(&wanted),
             None,
-            false,
+            true,
             &stop,
         )
         .await;
         if correct {
             result?;
+            assert_eq!(requests.load(Ordering::Relaxed), 3);
             assert!(fs::read(wanted.path(&data))? == bytes);
         } else {
             assert_eq!(
@@ -1385,6 +1400,14 @@ async fn large_verified_zip_can_be_pinned_without_retaining_a_cache_copy() -> Re
         bytes: 2560 * disk::MIB,
         ..partrest_archive()
     };
+    let previous = Archive {
+        hash: "c".repeat(64),
+        bytes: 4,
+        ..archive.clone()
+    };
+    fs::create_dir(data.join("project-archives"))?;
+    fs::write(previous.path(data), b"base")?;
+    delta::remember(data, &previous);
     fs::File::create(&source)?.set_len(archive.bytes)?;
     publish_staged(
         data,
@@ -1397,6 +1420,11 @@ async fn large_verified_zip_can_be_pinned_without_retaining_a_cache_copy() -> Re
     .await?;
     fs::remove_file(source)?;
     assert!(!archive.path(data).exists());
+    assert!(
+        Basis::find(data, &archive, &CancellationToken::new())
+            .await
+            .is_some()
+    );
     let path = pin(&pins.directory, &archive);
     assert_eq!(path.metadata()?.len(), archive.bytes);
     drop(pins);
