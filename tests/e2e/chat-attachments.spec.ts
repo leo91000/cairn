@@ -292,6 +292,12 @@ test('uploads images and files, previews them and preserves attachments while ed
   await expect(page.locator('.activity-message').getByRole('button', { name: 'Preview design.png', exact: true })).toBeVisible()
   await page.getByRole('textbox', { name: 'Message', exact: true }).fill('finish now')
   await page.getByRole('button', { name: 'Send now', exact: true }).click()
+  // Finishing the current turn starts a second one. Require the exact edited
+  // queue entry to complete before checking that the UI has settled.
+  await expect.poll(async () => {
+    const { execution } = await workspace.api(`/api/chats/${chatId}`)
+    return { status: execution?.status, messageId: execution?.chatExecution?.messageId }
+  }, { timeout: 30000 }).toEqual({ status: 'succeeded', messageId: queued.id })
   await expectChatReady(page)
   await expect.poll(async () => (await workspace.api(`/api/chats/${chatId}`)).messages.every((m: { status: string }) => m.status === 'delivered')).toBe(true)
   await expect(page.getByLabel('Attach files', { exact: true })).toBeEnabled()
