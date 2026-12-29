@@ -161,6 +161,13 @@ internal val contractJson = Json {
 }
 `)
 
+// Ship the ordered detector in the existing web contract bundle. Both the
+// production build and the web build ID consume this directory.
+writeFileSync(
+  path.join(generated, 'sensitive-patterns.json'),
+  readFileSync(path.join(root, 'crates/contracts/src/sensitive-patterns.json')),
+)
+
 const diagramSpec = JSON.parse(readFileSync(path.join(root, 'packages/contracts/diagram-spec.json'), 'utf8'))
 
 function tsConstants(fields) {

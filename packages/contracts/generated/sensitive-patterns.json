@@ -1,0 +1,6 @@
+{
+  "private_key": "-----BEGIN (?:[A-Z0-9]+ ){0,3}PRIVATE KEY-----[\\s\\S]*?(?:-----END (?:[A-Z0-9]+ ){0,3}PRIVATE KEY-----|$)",
+  "bearer": "Bearer[ \\t]+[A-Za-z0-9._~+/=-]{12,}",
+  "token": "(?:gh[pousr]_|github_pat_|glpat-|\\bsk-|[sr]k_(?:test|live)_|xox[baprs]-|ops_|AIza|npm_|pypi-|hf_)[A-Za-z0-9._-]{15,}[A-Za-z0-9_-]|(?:AKIA|ASIA)[A-Z0-9]{16}|eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}",
+  "assignment": "(?:api[_-]?key|access[_-]?key|password|passwd|secret|token)[\"']?[ \\t]*[:=][ \\t]*(?:\"(?:[^\":\\\\\\r\\n]|\\\\[^\\r\\n]){3}(?:[^\"\\\\\\r\\n]|\\\\[^\\r\\n]){5,}\"|'(?:[^':\\\\\\r\\n]|\\\\[^\\r\\n]){3}(?:[^'\\\\\\r\\n]|\\\\[^\\r\\n]){5,}'|[^\\s\"':,;]{3}[^\\s\"',;]{9,})"
+}

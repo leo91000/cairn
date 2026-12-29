@@ -13,7 +13,6 @@ const inputs = [
   'apps/web/shared.html',
   'apps/web/vite.config.ts',
   'apps/web/build-id.ts',
-  'crates/contracts/src/sensitive-patterns.json',
   'packages/contracts',
   'package.json',
   'pnpm-lock.yaml',

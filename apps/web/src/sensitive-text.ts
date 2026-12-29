@@ -1,4 +1,4 @@
-import patterns from '../../../crates/contracts/src/sensitive-patterns.json'
+import patterns from '../../../packages/contracts/generated/sensitive-patterns.json'
 
 const detector = new RegExp(Object.values(patterns).join('|'), 'gi')
 

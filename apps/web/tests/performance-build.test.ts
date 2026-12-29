@@ -22,7 +22,6 @@ function fixture() {
     'apps/web/shared.html',
     'apps/web/vite.config.ts',
     'apps/web/build-id.ts',
-    'crates/contracts/src/sensitive-patterns.json',
     'packages/contracts/contracts.ts',
     'package.json',
     'pnpm-lock.yaml',
@@ -53,7 +52,7 @@ it('identifies the same shipped sources without Git or host paths', () => {
 it('changes for UI, unbundled bootstrap, contracts and dependency changes', () => {
   const root = fixture()
   let previous = webBuildId(root)
-  for (const filename of ['apps/web/src/main.ts', 'apps/web/public/theme.js', 'packages/contracts/contracts.ts', 'crates/contracts/src/sensitive-patterns.json', 'pnpm-lock.yaml']) {
+  for (const filename of ['apps/web/src/main.ts', 'apps/web/public/theme.js', 'packages/contracts/contracts.ts', 'pnpm-lock.yaml']) {
     writeFileSync(path.join(root, filename), `${filename}: changed`)
     const current = webBuildId(root)
     expect(current).not.toBe(previous)
