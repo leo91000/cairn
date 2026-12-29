@@ -242,6 +242,54 @@ async fn read_marks_distinguish_repeated_hunks_but_follow_the_same_occurrence() 
 }
 
 #[tokio::test]
+async fn read_marks_follow_mode_only_changes_and_exact_text_renames_across_rebases() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(root.path()).unwrap();
+    store
+        .transaction(|db| {
+            let project = fixture(db)?;
+            let files = |identity: &str, mode: &str, destination: &str| {
+                let metadata = |path: &str| {
+                    let mut item = change(path, identity, json!([]));
+                    item.file.added = 0;
+                    item.file.removed = 0;
+                    item.file.old_mode = Some("100644".into());
+                    item.file.new_mode = item.file.old_mode.clone();
+                    item
+                };
+                let mut script = metadata("a");
+                script.file.new_mode = Some(mode.into());
+                let mut renamed = metadata(destination);
+                renamed.file.kind = "renamed".into();
+                renamed.file.old_path = Some("original".into());
+                let mut binary = metadata("z");
+                binary.file.binary = true;
+                binary.file.new_mode = Some("100755".into());
+                vec![script, renamed, binary]
+            };
+            let first = snapshot(db, &project, files("1", "100755", "b"))?;
+            for path in ["a", "b", "z"] {
+                write(db, "mark", &first, json!({"path": path, "read": true}))?;
+            }
+
+            let open = |revision: &str| read(db, &request("open", revision, json!({})), Some("a"));
+            let rebased = snapshot(db, &project, files("2", "100755", "b"))?;
+            let current = open(&rebased)?;
+            assert_eq!(current["files"][0]["read"], true);
+            assert_eq!(current["files"][1]["read"], true);
+            assert_eq!(current["files"][2]["read"], false);
+
+            let changed = snapshot(db, &project, files("3", "120000", "c"))?;
+            let current = open(&changed)?;
+            assert_eq!(current["files"][0]["read"], false);
+            assert_eq!(current["files"][1]["read"], false);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn read_marks_survive_preview_limits_but_follow_mode_and_final_newline_changes() {
     let root = tempfile::tempdir().unwrap();
     let store = Store::open(root.path()).unwrap();

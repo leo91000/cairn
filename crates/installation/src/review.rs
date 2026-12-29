@@ -323,11 +323,15 @@ fn save(
         // The entire before/after pair authenticates a draft anchor. A
         // read mark follows the visible text patch, even when upstream
         // edits elsewhere in either blob change the anchor fingerprint.
+        // For mode-only changes and exact renames, the complete patch is
+        // just the metadata. Missing expected text still needs exact blobs.
         let file = serde_json::to_string(&change.file)?;
+        let missing_text =
+            change.lines.is_empty() && (change.file.added > 0 || change.file.removed > 0);
         let patch = if change.file.binary
             || change.file.truncated
             || change.file.kind == "conflict"
-            || change.lines.is_empty()
+            || missing_text
             || change
                 .lines
                 .iter()
