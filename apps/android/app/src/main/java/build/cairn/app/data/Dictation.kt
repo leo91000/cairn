@@ -224,8 +224,8 @@ internal class Dictations(
     private val scope: CoroutineScope,
     private val record: suspend (Context, AtomicBoolean) -> ByteArray = ::recordPcm,
     private val local: suspend (Context, VoiceDraft) -> String = { app, voice ->
-        check(Build.VERSION.SDK_INT >= 31 && app.localSpeechAvailable())
-        localFrench(app, voice)
+        if (Build.VERSION.SDK_INT >= 31 && app.localSpeechAvailable()) localFrench(app, voice)
+        else error("On-device speech recognition unavailable")
     },
 ) {
     private val drafts = mutableStateMapOf<String, VoiceDraft>()

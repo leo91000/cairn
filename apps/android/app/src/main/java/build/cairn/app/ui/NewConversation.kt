@@ -154,9 +154,22 @@ private const val NEW_DRAFT = "new:"
 internal fun newDraftKey(id: String = UUID.randomUUID().toString()) = NEW_DRAFT + id
 
 /** The draft a new conversation in [target] picks up again: the last one meant for that place. */
-internal fun draftFor(drafts: Map<String, ChatDraft>, target: ConversationTarget): String? {
+internal fun draftFor(
+    drafts: Map<String, ChatDraft>,
+    target: ConversationTarget,
+    hasTools: (String) -> Boolean = { false },
+): String? {
     val same = drafts.entries.filter { it.key.startsWith(NEW_DRAFT) && it.value.target == target }
-    return (same.lastOrNull { it.value.kept } ?: same.lastOrNull())?.key
+    return (same.lastOrNull { it.value.kept || hasTools(it.key) } ?: same.lastOrNull())?.key
+}
+
+/** A page changes the writer, not the identity of the unsent message and its pending review. */
+internal fun CairnViewModel.claimDraftPage(key: String, saved: String): String {
+    val held = chatDrafts[key]
+    val page = if (held?.page == null || held.page == saved) saved else UUID.randomUUID().toString()
+    if (held?.target == null) discardComposerTools(key)
+    chatDrafts[key] = (held ?: ChatDraft()).copy(page = page)
+    return page
 }
 
 /**
@@ -172,20 +185,12 @@ internal fun rememberNewDraft(
     // The page keeps its draft when the member's default agent loads after it.
     val key = rememberSaveable {
         initialDraft.ifEmpty {
-            draftFor(vm.chatDrafts - vm.sendingDrafts, target) ?: newDraftKey()
+            draftFor(vm.chatDrafts - vm.sendingDrafts, target, vm::hasComposerTools)
+                ?: newDraftKey()
         }
     }
     var saved by rememberSaveable { mutableStateOf(UUID.randomUUID().toString()) }
-    val page =
-        remember(key, vm.draftRevision) {
-            val held = vm.chatDrafts[key]
-            val page =
-                if (held?.page == null || held.page == saved) saved
-                else UUID.randomUUID().toString()
-            if (held?.page != null && held.page != page) vm.discardComposerTools(key)
-            vm.chatDrafts[key] = (held ?: ChatDraft()).copy(page = page)
-            page
-        }
+    val page = remember(key, vm.draftRevision) { vm.claimDraftPage(key, saved) }
     SideEffect { saved = page }
     return key to page
 }
@@ -201,12 +206,21 @@ internal data class NewDraft(
  * Unsent first messages of the other new conversations. One meant for an agent the reader may no
  * longer use stays listed: its text opens with an agent they may use.
  */
-internal fun otherNewDrafts(drafts: Map<String, ChatDraft>, currentKey: String): List<NewDraft> =
-    drafts.mapNotNull { (key, draft) ->
-        val target = draft.target
-        if (!key.startsWith(NEW_DRAFT) || key == currentKey || !draft.kept || target == null) null
-        else NewDraft(key, target, draft)
-    }
+internal fun otherNewDrafts(
+    drafts: Map<String, ChatDraft>,
+    currentKey: String,
+    hasTools: (String) -> Boolean = { false },
+): List<NewDraft> = drafts.mapNotNull { (key, draft) ->
+    val target = draft.target
+    if (
+        !key.startsWith(NEW_DRAFT) ||
+            key == currentKey ||
+            (!draft.kept && !hasTools(key)) ||
+            target == null
+    )
+        null
+    else NewDraft(key, target, draft)
+}
 
 /** The choice open above the composer: one thing at a time. */
 internal enum class TargetChoice {
@@ -315,7 +329,10 @@ internal fun NewConversationIntro(
                                 )
                                 .joinToString(" · ")
                         DraftCard(
-                            draft.text.trim().ifEmpty { "Pièce jointe" },
+                            draft.text.trim().ifEmpty {
+                                if (draft.attachments.isNotEmpty()) "Pièce jointe"
+                                else "Brouillon à relire"
+                            },
                             place,
                             canOpenDraft,
                         ) {

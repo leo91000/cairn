@@ -346,11 +346,18 @@ internal fun VoiceComposer(
     )
 }
 
-private fun ComposerState.speechText(voice: VoiceDraft): String {
+/** Completing a mention can keep the original prefix and suffix around the rebased cursor. */
+private fun ComposerState.speechPosition(voice: VoiceDraft) =
+    mentionAt(text, voice.position)?.end ?: voice.position
+
+private fun ComposerState.speechText(
+    voice: VoiceDraft,
+    position: Int = speechPosition(voice),
+): String {
     val speech = voice.reviewed.trim()
     if (speech.isEmpty()) return ""
-    val before = text.getOrNull(voice.position - 1)
-    val after = text.getOrNull(voice.position)
+    val before = text.getOrNull(position - 1)
+    val after = text.getOrNull(position)
     val start =
         before != null && !before.isWhitespace() && before !in "'’([{" && speech.first() !in ".,…)]"
     val end = after != null && !after.isWhitespace() && after !in ".,…)]}" && speech.last() !in "'’"
@@ -359,10 +366,11 @@ private fun ComposerState.speechText(voice: VoiceDraft): String {
 
 internal fun ComposerState.insertTranscript(voice: VoiceDraft) {
     voice.follow(text)
-    val inserted = speechText(voice)
+    val position = speechPosition(voice)
+    val inserted = speechText(voice, position)
     if (text.length + inserted.length > 50000) return
     field.edit {
-        replace(voice.position, voice.position, inserted)
-        selection = TextRange(voice.position + inserted.length)
+        replace(position, position, inserted)
+        selection = TextRange(position + inserted.length)
     }
 }

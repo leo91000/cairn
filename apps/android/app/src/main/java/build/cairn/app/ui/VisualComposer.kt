@@ -121,7 +121,11 @@ internal fun rememberVisualPicker(
     }
 }
 
-/** Exclude uploaded and uncertain files. Only an explicit replacement retires an original. */
+/** A submission identifier says nothing about files added after a failed send. */
+internal fun ComposerState.imagesForAnnotation(visual: VisualDraft?) = attachments.filter {
+    it.editableImage && it !in visual?.originals.orEmpty()
+}
+
 @Composable
 internal fun DraftImageAction(
     vm: CairnViewModel,
@@ -130,11 +134,8 @@ internal fun DraftImageAction(
     composer: ComposerState,
     enabled: Boolean,
 ) {
-    val images =
-        composer.attachments.filter {
-            it.editableImage && it !in vm.visualDraft?.originals.orEmpty()
-        }
-    if (images.isEmpty() || composer.submissionId.isNotBlank()) return
+    val images = composer.imagesForAnnotation(vm.visualDraft)
+    if (images.isEmpty()) return
     var choose by remember { mutableStateOf(false) }
     val jobs = rememberCoroutineScope()
     val edit = composer.editing

@@ -560,6 +560,52 @@ class ComposerStateTest {
     }
 
     @Test
+    fun `a failed text submission leaves fresh images open for masking`() {
+        val composer = composer()
+        answer = { _, path -> if (path.endsWith("/messages")) refusal(503) else null }
+        composer.sendAndWait(context(null))
+        assertTrue(composer.submissionId.isNotBlank())
+
+        val fresh =
+            staged("fresh")
+                .copy(attachment = file("fresh").copy(kind = "image", mediaType = "image/png"))
+        val attempted = fresh.copy(uploadAttempted = true)
+        val uploaded = fresh.copy(attachment = fresh.attachment.copy(chatId = CREATED))
+        composer.attachments = listOf(attempted, uploaded, fresh)
+        assertEquals(listOf(fresh), composer.imagesForAnnotation(null))
+    }
+
+    @Test
+    fun `reopening a first message keeps its tools with and without typed text`() {
+        val target = ConversationTarget("agent", "project")
+        val voice = VoiceDraft("project", null, null, "draft", 5)
+        vm.dictations.start(KEY, voice, "", { false }) { _, _ -> error("No audio") }
+        val bitmap =
+            android.graphics.Bitmap.createBitmap(2, 2, android.graphics.Bitmap.Config.ARGB_8888)
+        val capture = VisualDraft(KEY, null, pinned = VisualFrame(bitmap))
+        vm.visualDraft = capture
+        vm.chatDrafts[KEY] = ChatDraft(text = "draft", target = target, page = PAGE)
+        val other = newDraftKey()
+        vm.chatDrafts[other] = ChatDraft(target = target)
+        for (text in listOf("draft", "")) {
+            vm.chatDrafts[KEY] = vm.chatDrafts.getValue(KEY).copy(text = text)
+            val explicit = otherNewDrafts(vm.chatDrafts, other, vm::hasComposerTools).single()
+            val implicit = checkNotNull(draftFor(vm.chatDrafts, target, vm::hasComposerTools))
+            for (key in listOf(explicit.key, implicit)) {
+                assertEquals(KEY, key)
+                val old = vm.chatDrafts.getValue(key).page
+                assertNotEquals(old, vm.claimDraftPage(key, "new page"))
+                assertSame(voice, vm.dictations[KEY])
+                assertSame(capture, vm.visualDraft)
+            }
+        }
+        vm.chatDrafts.remove(KEY)
+        vm.claimDraftPage(KEY, "replacement")
+        assertNull(vm.dictations[KEY])
+        assertNull(vm.visualDraft)
+    }
+
+    @Test
     fun `a first message handoff retires voice review and pinned captures`() {
         val voice = VoiceDraft("", null, null, "draft", 5)
         vm.dictations.start(KEY, voice, "", { false }) { _, _ -> error("No audio") }

@@ -2,6 +2,7 @@ package build.cairn.app.ui
 
 import android.Manifest
 import android.app.Application
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.test.core.app.ApplicationProvider
 import build.cairn.app.data.*
 import kotlinx.coroutines.CompletableDeferred
@@ -63,12 +64,16 @@ class VoiceComposerTest {
 
     @Test
     fun completedSkillRemainsASeparateWord() {
-        val composer = ComposerState(ChatDraft(text = "Use \$fo here"))
-        val voice = VoiceDraft("project", null, null, composer.text, 7)
-        composer.field.edit { replace(7, 7, "rmat") }
-        voice.reviewed = "Cairn"
-        composer.insertTranscript(voice)
-        assertEquals("Use \$format Cairn here", composer.text)
+        for (text in listOf("Use \$fo here", "Use \$for here", "Use \$fmt here")) {
+            val composer = ComposerState(ChatDraft(text = text))
+            val voice = VoiceDraft("project", null, null, composer.text, 7)
+            val mention = checkNotNull(mentionAt(text, 7))
+            val completion = insertSkill(TextFieldValue(text), mention, "format")
+            composer.field.edit { replace(0, length, completion.text) }
+            voice.reviewed = "Cairn"
+            composer.insertTranscript(voice)
+            assertEquals("Use \$format Cairn here", composer.text)
+        }
     }
 
     @Test

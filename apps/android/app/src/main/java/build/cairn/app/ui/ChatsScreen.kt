@@ -199,7 +199,10 @@ internal fun ChatPage(
             ?.let { "chat:${chat.id}" to it },
     )
     val savedDraft = remember(draftKey) { vm.chatDrafts[draftKey] ?: ChatDraft() }
-    val savedTarget = savedDraft.target?.takeIf { id == null && savedDraft.kept }
+    val savedTarget =
+        savedDraft.target?.takeIf {
+            id == null && (savedDraft.kept || vm.hasComposerTools(draftKey))
+        }
     // A conversation opened on the message just sent has nothing to show while it connects.
     val firstMessage =
         remember(id) {
@@ -1081,7 +1084,7 @@ internal fun ChatPage(
     val otherDrafts =
         remember(draftKey, usableAgents, vm.sendingDrafts) {
             if (id != null) emptyList()
-            else otherNewDrafts(vm.chatDrafts - vm.sendingDrafts, draftKey)
+            else otherNewDrafts(vm.chatDrafts - vm.sendingDrafts, draftKey, vm::hasComposerTools)
         }
     fun beginWriting() {
         if (compact && !writing) Analytics.track("conversation_composer_expanded")

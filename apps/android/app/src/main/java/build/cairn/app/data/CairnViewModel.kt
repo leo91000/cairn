@@ -200,6 +200,9 @@ internal constructor(
     // Retained pages may still try to save on disposal after deletion.
     private val deletedChatDrafts = mutableSetOf<String>()
 
+    internal fun hasComposerTools(key: String) =
+        dictations[key] != null || visualDraft?.draftKey == key
+
     internal fun discardComposerTools(key: String) {
         dictations.cancel(key)
         if (visualDraft?.draftKey == key) visualDraft = null
