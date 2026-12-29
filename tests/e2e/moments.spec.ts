@@ -285,8 +285,18 @@ test.describe('Model comparison', () => {
       serviceTiers: index ? [] : [{ id: 'priority', name: 'Fast' }],
     }))
     const expectedCandidates = [
-      { provider: 'codex', model: 'quick', reasoning: 'medium', speed: 'priority' },
-      { provider: 'codex', model: 'deep', reasoning: '', speed: 'standard' },
+      {
+        provider: 'codex',
+        model: 'quick',
+        reasoning: 'medium',
+        speed: 'priority',
+      },
+      {
+        provider: 'codex',
+        model: 'deep',
+        reasoning: '',
+        speed: 'standard',
+      },
     ]
     let revoked = false
     let moved = true
