@@ -2116,15 +2116,23 @@ isolatedWorkspaceTest('schedule a message, review a suggestion and return from t
   await expect(composer).toHaveValue('')
   await bar.getByText('Edit', { exact: true }).click()
   await modal.getByText('In 1 week').click()
+  const dateInput = modal.locator('input[type="datetime-local"]')
+  const editedTime = await dateInput.evaluate((input: HTMLInputElement) => new Date(input.value).toISOString())
   await modal.getByRole('button', { name: 'Schedule message' }).click()
   await expect(modal).toHaveCount(0)
   await page.reload()
+
+  // The cached schedule can show the same text before the edited revision arrives.
+  const scheduledTime = bar.locator('time')
   await expect(bar).toContainText(followup)
+  await expect(scheduledTime).toHaveAttribute('datetime', editedTime)
   await bar.getByText('Cancel', { exact: true }).click()
   await expect(bar).toHaveCount(0)
+
+  const suggestionAt = Date.now() + 86400000
   await workspace.api(`${path}/followups`, 'POST', {
     id: randomUUID(),
-    at: Date.now() + 86400000,
+    at: suggestionAt,
     action: 'suggest',
     text: followup,
   })
@@ -2144,6 +2152,7 @@ isolatedWorkspaceTest('schedule a message, review a suggestion and return from t
   await expect(link).toBeVisible()
   await page.screenshot({ path: test.info().outputPath('calendar.png'), animations: 'disabled' })
   await link.click()
+  await expect(scheduledTime).toHaveAttribute('datetime', new Date(suggestionAt).toISOString())
   await bar.getByText('Send now', { exact: true }).click()
   await expect(bar).toHaveCount(0)
   await expect(page.locator('.user-bubble').filter({ hasText: followup })).toHaveCount(1)
