@@ -438,6 +438,11 @@ async function runInstallationSubdomainJourney(
     }
 
     if (scenario === 'account-join') {
+      // The hosted shell can render before the installation relay is ready.
+      // Probe with a read so the chat creation is sent exactly once.
+      await expect(async () => {
+        await installationRequest('/api/chats')
+      }).toPass({ timeout: 20000 })
       const chat = await installationRequest('/api/chats', 'POST', {})
       const phrase = 'A private migration note'
       fixture.seed.chatRun(chat.id, 'Deployment')
