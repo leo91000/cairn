@@ -51,7 +51,8 @@ export function testPlan(commands: string) {
   return { tests, error }
 }
 
-// Keep the reader's place when they open a candidate and return.
+// Preserve pending retries and scroll position across navigation to a candidate and back.
+export const comparisonRetryReceipts = new Map<string, string>()
 export const comparisonPositions = new Map<string, number>()
 
 export const comparisonStates: Record<string, string> = {

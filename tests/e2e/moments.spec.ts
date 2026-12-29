@@ -274,6 +274,7 @@ test.describe('Model comparison', () => {
     const task = 'Keep search filters when returning to the list.'
     const commands = ['pnpm test', 'pnpm check']
     const starts: string[] = []
+    const retries: string[] = []
     const models = ['quick', 'deep'].map((model, index) => ({
       model,
       displayName: index ? 'Deep thinker' : 'Quick coder',
@@ -379,6 +380,9 @@ test.describe('Model comparison', () => {
           else if (input.action === 'retry') {
             expect(input.requestId).toMatch(/^[a-f0-9-]{36}$/)
             expect(input.candidateId).toBe('deep')
+            retries.push(input.requestId)
+            if (retries.length === 1)
+              return route.abort()
             Object.assign(results.candidates[1], {
               state: 'complete',
               canRetry: false,
@@ -412,6 +416,7 @@ test.describe('Model comparison', () => {
       commands,
       revision,
       starts,
+      retries,
       results,
       revoke() {
         revoked = true
@@ -425,6 +430,7 @@ test.describe('Model comparison', () => {
       commands,
       revision,
       starts,
+      retries,
     } = await simulate(page)
     await page.setViewportSize({ width: 390, height: 900 })
     await page.goto(`${comparisonUrl()}#/chats?project=project`)
@@ -459,7 +465,11 @@ test.describe('Model comparison', () => {
     expect(starts[1]).not.toBe(starts[0])
     expect(starts[2]).toBe(starts[1])
     await view.getByRole('button', { name: 'Retry B' }).click()
+    await expect(view.getByRole('alert')).toBeVisible()
+    await view.getByRole('button', { name: 'Confirm retry for B' }).click()
     await expect(view).toContainText('Different from request')
+    expect(retries).toHaveLength(2)
+    expect(retries[1]).toBe(retries[0])
     await expect(view).toContainText('Changes reported')
     await expect(view).toContainText('B only')
     await expect(view).toContainText('skipped')

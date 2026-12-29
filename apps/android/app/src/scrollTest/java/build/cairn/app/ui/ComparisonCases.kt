@@ -144,11 +144,19 @@ abstract class ComparisonCases {
                                     wireJson.encodeToString(comparison)
                                 }
                                 "/chats/$PARENT/comparison" -> {
-                                    if (request.method == "POST")
+                                    if (request.method == "POST") {
                                         actions +=
                                             wireJson
                                                 .parseToJsonElement(request.body.readUtf8())
                                                 .jsonObject
+                                        // The first retry was accepted and immediately failed
+                                        // again.
+                                        if (actions.size == 1)
+                                            return MockResponse()
+                                                .setSocketPolicy(
+                                                    SocketPolicy.DISCONNECT_AFTER_REQUEST
+                                                )
+                                    }
                                     val retried =
                                         second.copy(
                                             state = "complete",
@@ -163,9 +171,9 @@ abstract class ComparisonCases {
                                         )
                                     wireJson.encodeToString(
                                         comparison.copy(
-                                            selectedId = LEFT.takeIf { actions.size == 2 },
+                                            selectedId = LEFT.takeIf { actions.size == 4 },
                                             candidates =
-                                                if (actions.isEmpty()) comparison.candidates
+                                                if (actions.size < 3) comparison.candidates
                                                 else listOf(first, retried),
                                         )
                                     )
@@ -269,7 +277,14 @@ abstract class ComparisonCases {
                     .assertIsEnabled()
                     .performScrollTo()
                     .performClick()
+                await(hasText("Réessayer la relance de B") and isEnabled())
+                compose.onNodeWithText("Réessayer la relance de B").performScrollTo().performClick()
+                await(hasText("Relancer B") and isEnabled())
+                assertEquals(2, actions.size)
+                assertEquals(actions[0], actions[1])
+                compose.onNodeWithText("Relancer B").performScrollTo().performClick()
                 await(hasText("Fichiers communs"))
+                assertNotEquals(actions[1]["requestId"], actions[2]["requestId"])
                 compose.onNodeWithText("common.kt").assertExists()
                 compose.onNodeWithText("A · Réussi     B · Non exécuté").assertExists()
                 assertEquals("retry", actions.first().getValue("action").jsonPrimitive.content)

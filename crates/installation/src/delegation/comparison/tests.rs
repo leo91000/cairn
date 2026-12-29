@@ -1043,3 +1043,30 @@ async fn retry_replay_cannot_restart_a_candidate_that_immediately_failed_again()
         "queued"
     );
 }
+
+#[test]
+fn antigravity_defaults_and_unsupported_levels_cannot_duplicate_a_trial() {
+    let catalog = json!({
+        "models": [{
+            "model": "gemini-4-neon",
+            "defaultReasoningEffort": "high",
+            "supportedReasoningEfforts": [{"reasoningEffort": "high"}, {"reasoningEffort": "low"}],
+        }, {
+            "model": "gemini-3.5-flash",
+            "defaultReasoningEffort": "",
+            "supportedReasoningEfforts": [],
+        }],
+    });
+    let mut default = json!({"provider": "antigravity", "model": "gemini-4-neon"});
+    let mut explicit = default.clone();
+    explicit["reasoning"] = "high".into();
+    pin_antigravity(&mut default, &catalog).unwrap();
+    pin_antigravity(&mut explicit, &catalog).unwrap();
+    assert!(check_pair(&[default.clone(), explicit.clone()]).is_err());
+
+    explicit["reasoning"] = "low".into();
+    pin_antigravity(&mut explicit, &catalog).unwrap();
+    check_pair(&[default, explicit.clone()]).unwrap();
+    explicit["model"] = "gemini-3.5-flash".into();
+    assert!(pin_antigravity(&mut explicit, &catalog).is_err());
+}

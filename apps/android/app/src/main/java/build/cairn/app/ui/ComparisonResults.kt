@@ -90,6 +90,10 @@ internal fun ComparisonResults(
 
     fun act(action: String, candidate: String?) {
         vm.perform {
+            val requestId =
+                if (action == "retry" && candidate != null)
+                    pendingComparisonRetries.getOrPut(candidate) { UUID.randomUUID().toString() }
+                else null
             val updated =
                 try {
                     api.updateModelComparison(
@@ -97,15 +101,19 @@ internal fun ComparisonResults(
                             chatId = chatId,
                             action = action,
                             candidateId = candidate,
-                            requestId =
-                                if (action == "retry") UUID.randomUUID().toString() else null,
+                            requestId = requestId,
                         )
                     )
-                } catch (e: ApiException) {
-                    if (e.status in listOf(401, 403, 404)) comparison = null
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
+                    if (e is ApiException && e.status in listOf(401, 403, 404)) comparison = null
                     revision++
                     throw e
                 }
+            // A poll alone cannot confirm a retry. The trial may already have failed again.
+            if (candidate != null) pendingComparisonRetries.remove(candidate)
+            if (updated.stopped)
+                updated.candidates.forEach { pendingComparisonRetries.remove(it.chatId) }
             // Supersede any read still in flight before rendering the new state.
             revision++
             comparison = updated
@@ -138,7 +146,14 @@ internal fun ComparisonResults(
             return@Column
         }
         val enabled = !state.busy && failure == null
-        ComparisonSummary(current, enabled, readOnly, openChat, ::act)
+        ComparisonSummary(
+            current,
+            enabled,
+            readOnly,
+            openChat,
+            ::act,
+            vm.pendingComparisonRetries.keys,
+        )
     }
 }
 
@@ -149,6 +164,7 @@ internal fun ComparisonSummary(
     readOnly: Boolean,
     openChat: (String) -> Unit,
     act: (String, String?) -> Unit,
+    pendingRetries: Set<String> = emptySet(),
 ) {
     val (a, b) = current.candidates
     val writable = enabled && !readOnly
@@ -247,7 +263,10 @@ internal fun ComparisonSummary(
                 }
             if (item.canRetry)
                 OutlinedButton(onClick = { act("retry", item.chatId) }, enabled = writable) {
-                    Text("Relancer $letter")
+                    Text(
+                        if (item.chatId in pendingRetries) "Réessayer la relance de $letter"
+                        else "Relancer $letter"
+                    )
                 }
         }
         if (item.canChoose && !selected)

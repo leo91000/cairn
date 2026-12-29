@@ -21,6 +21,7 @@ import {
   fileChanges,
   inProgress,
   comparisonPositions as positions,
+  comparisonRetryReceipts as retryReceipts,
 } from '../model-comparison'
 import { duration } from '../time'
 import { chatPath } from '../workspace-links'
@@ -40,7 +41,7 @@ const updating = ref(false)
 const updateError = ref('')
 const error = ref('')
 const changes = computed(() => comparison.value && fileChanges(comparison.value.candidates))
-const busy = computed(() => updating.value || !!error.value)
+const busy = computed(() => updating.value || !!error.value || (refreshing.value && !!updateError.value))
 const active = computed(() => comparison.value?.candidates.some(inProgress))
 const labels = ['A', 'B']
 let timer: ReturnType<typeof setTimeout> | undefined
@@ -94,15 +95,27 @@ async function update(action: 'choose' | 'retry' | 'stop', candidateId?: string)
   updating.value = true
   updateError.value = ''
   try {
+    // A retry can finish and fail again before a lost acknowledgement is recovered.
+    if (action === 'retry' && candidateId && !retryReceipts.has(candidateId)) {
+      if (retryReceipts.size >= 64)
+        retryReceipts.delete(retryReceipts.keys().next().value!)
+      retryReceipts.set(candidateId, crypto.randomUUID())
+    }
     const result = await updateModelComparison(api, {
       chatId: props.chatId,
       action,
       candidateId,
-      requestId: action === 'retry' ? crypto.randomUUID() : undefined,
+      requestId: action === 'retry' && candidateId ? retryReceipts.get(candidateId) : undefined,
     })
     if (current !== generation)
       return
     comparison.value = result
+    if (candidateId)
+      retryReceipts.delete(candidateId)
+    if (result.selectedId || result.stopped) {
+      for (const item of result.candidates)
+        retryReceipts.delete(item.chatId)
+    }
     if (action === 'choose' && candidateId && result.selectedId === candidateId) {
       analytics.track('model_comparison_chosen')
       await router.push(chatPath({ id: candidateId }))
@@ -291,7 +304,7 @@ function differentModel(item: ComparisonResult) {
                   :disabled="busy"
                   @click="update('retry', item.chatId)"
                 >
-                  Retry {{ labels[index] }}
+                  {{ retryReceipts.has(item.chatId) ? 'Confirm retry for' : 'Retry' }} {{ labels[index] }}
                 </UiButton>
               </template>
               <UiButton

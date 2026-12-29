@@ -198,8 +198,12 @@ fn validate(db: &Db<'_>, agent: &Value, candidates: &[ComparisonCandidate]) -> R
     };
     let first = select_engine(db, agent, &message(a, "Compare")?)?;
     let second = select_engine(db, agent, &message(b, "Compare")?)?;
-    let same_speed = crate::models::service_tier(text(&first, "speed"))
-        == crate::models::service_tier(text(&second, "speed"));
+    Ok([first, second])
+}
+
+fn check_pair([first, second]: &[Value; 2]) -> Result<()> {
+    let same_speed = crate::models::service_tier(text(first, "speed"))
+        == crate::models::service_tier(text(second, "speed"));
     if same_speed
         && ["provider", "model", "reasoning"]
             .iter()
@@ -207,7 +211,51 @@ fn validate(db: &Db<'_>, agent: &Value, candidates: &[ComparisonCandidate]) -> R
     {
         return Err(Error::bad("Choose two different configurations."));
     }
-    Ok([first, second])
+    Ok(())
+}
+
+fn pin_antigravity(engine: &mut Value, catalog: &Value) -> Result<()> {
+    let model = text(engine, "model");
+    let entry = catalog["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|entry| entry["model"] == model)
+        .ok_or_else(|| {
+            Error::bad(format!(
+                "No connected Antigravity account offers model {model}."
+            ))
+        })?;
+    let level = text(engine, "reasoning");
+    if level.is_empty() {
+        engine["reasoning"] = entry["defaultReasoningEffort"].clone();
+    } else if !entry["supportedReasoningEfforts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|effort| effort["reasoningEffort"] == level)
+    {
+        return Err(Error::bad(format!(
+            "Antigravity does not offer {model} at {level} effort."
+        )));
+    }
+    Ok(())
+}
+
+async fn check_connected_pair(s: &Service, engines: &mut [Value; 2]) -> Result<()> {
+    let mut catalog = None;
+    for engine in &mut *engines {
+        if engine["provider"] == "antigravity" {
+            let models = match &catalog {
+                Some(models) => models,
+                None => catalog.insert(s.antigravity.models(s).await?),
+            };
+            pin_antigravity(engine, models)?;
+        } else {
+            super::check_connected_model(s, engine).await?;
+        }
+    }
+    check_pair(engines)
 }
 
 fn prompt(input: &StartModelComparisonInput) -> Result<String> {
@@ -234,7 +282,7 @@ fn create(
     db: &Db<'_>,
     input: StartModelComparisonInput,
     branch: String,
-    engines: [Value; 2],
+    engines: &[Value; 2],
     origin: &Origin,
     base: comparison_base::Base,
 ) -> Result<String> {
@@ -281,6 +329,9 @@ fn create(
         let mut initial = message(candidate, &task)?;
         // A queued candidate must not inherit a later change to the profile's
         // default service tier, even after a preparation failure.
+        if candidate.provider == "antigravity" {
+            initial["reasoning"] = engines[index]["reasoning"].clone();
+        }
         if candidate.provider == "codex" {
             let speed = text(&engines[index], "speed");
             initial["speed"] = if speed.is_empty() {
@@ -610,13 +661,11 @@ async fn start(
             Ok(Ok((agent, project, engines)))
         })
         .await?;
-    let (agent, project, engines) = match prepared {
+    let (agent, project, mut engines) = match prepared {
         Ok(pair) => pair,
         Err(parent) => return Ok(parent),
     };
-    for engine in &engines {
-        super::check_connected_model(s, engine).await?;
-    }
+    check_connected_pair(s, &mut engines).await?;
     let authority = guard_source(authority, &agent, &project, &origin);
     let base =
         comparison_base::prepare(s, &agent, &project, authority.clone(), &input.revision).await?;
@@ -628,12 +677,12 @@ async fn start(
             if let Some(existing) = replay(db, &input)? {
                 return Ok(existing);
             }
-            let engines = validate(db, &agent, &input.candidates)?;
+            validate(db, &agent, &input.candidates)?;
             create(
                 db,
                 input,
                 project.settings.base_branch,
-                engines,
+                &engines,
                 &origin,
                 base,
             )
@@ -671,7 +720,7 @@ async fn preview(
 ) -> Result<Value> {
     let check = authority.clone();
     let caller = origin.clone();
-    let (agent, project, engines) = s
+    let (agent, project, mut engines) = s
         .store
         .read(move |db| {
             check.check_local(db)?;
@@ -689,9 +738,7 @@ async fn preview(
             Ok((agent, project, engines))
         })
         .await?;
-    for engine in &engines {
-        super::check_connected_model(s, engine).await?;
-    }
+    check_connected_pair(s, &mut engines).await?;
     let authority = guard_source(authority, &agent, &project, &origin);
     let revision = comparison_base::resolve(s, &agent, &project, authority.clone()).await?;
     authority.recheck().await?;

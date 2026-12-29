@@ -181,12 +181,17 @@ class CairnApi(
             .callTimeout(java.time.Duration.ofMinutes(10))
             .readTimeout(java.time.Duration.ofSeconds(45))
             .build()
-    private val imports =
+
+    private fun longClient(minutes: Long) =
         http
             .newBuilder()
-            .callTimeout(java.time.Duration.ofMinutes(4))
-            .readTimeout(java.time.Duration.ofMinutes(4))
+            .callTimeout(java.time.Duration.ofMinutes(minutes))
+            .readTimeout(java.time.Duration.ofMinutes(minutes))
             .build()
+
+    private val imports = longClient(4)
+    // Resolving and preparing a common Git revision can take up to 270 seconds.
+    private val comparisons = longClient(5)
     internal val streamCalls = java.util.concurrent.ConcurrentHashMap.newKeySet<Call>()
     internal val streamGeneration = java.util.concurrent.atomic.AtomicLong()
     @Volatile var csrf: String = ""
@@ -285,7 +290,13 @@ class CairnApi(
         return Performance.measure(
             if (method in setOf("GET", "HEAD")) PerfOperation.API_READ else PerfOperation.API_WRITE
         ) {
-            exchange(request, if (method == "POST" && longRequest(path)) imports else http) {
+            val client =
+                when {
+                    method != "POST" || !longRequest(path) -> http
+                    comparisonPreparation(path) -> comparisons
+                    else -> imports
+                }
+            exchange(request, client) {
                 checkResponse(it)
                 it.body.string()
             }
@@ -433,13 +444,18 @@ private fun Response.withConnectionErrors(): Response {
     return newBuilder().body(wrapped).build()
 }
 
-/**
- * Imports, skill batches and staged uploads may clone or transfer several megabytes; trying a rule
- * may take the installation more than 15 seconds.
- */
+private fun comparisonPreparation(path: String): Boolean =
+    when (path.substringBefore('?')) {
+        "/chats/comparison",
+        "/chats/comparison/preview" -> true
+        else -> false
+    }
+
+/** Imports, staged uploads, Git preparation and rule trials can exceed the normal timeout. */
 internal fun longRequest(path: String): Boolean {
     val route = path.substringBefore('?')
-    return route == "/projects/import" ||
+    return comparisonPreparation(route) ||
+        route == "/projects/import" ||
         route == "/hook-rules/try" ||
         route == "/skills/uploads" ||
         (route.startsWith("/skills/") &&
