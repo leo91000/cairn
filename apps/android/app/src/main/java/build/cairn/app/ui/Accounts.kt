@@ -228,6 +228,12 @@ internal fun reconnectLabel(account: Account, short: Boolean = false): String =
         else -> "Reconnecter"
     }
 
+internal fun accountRemovalMessage(account: Account): String =
+    if (account.provider == ACP)
+        "La clé enregistrée sera supprimée. Les conversations liées à cette instance ne pourront plus reprendre. Pour suspendre temporairement les nouvelles exécutions, désactivez « Utiliser pour les nouvelles exécutions »."
+    else
+        "Ses identifiants sont supprimés du serveur. Les exécutions ${providerLabel(account.provider)} utiliseront vos autres comptes."
+
 /** One usage window as the page shows it. */
 internal class UsageWindow(val label: String, val remaining: Double, val resetsAt: Long?)
 
@@ -424,7 +430,7 @@ internal fun AccountPage(
     if (removing)
         Confirm(
             "Retirer ${account.name} ?",
-            "Ses identifiants sont supprimés du serveur. Les exécutions ${providerLabel(account.provider)} utiliseront vos autres comptes.",
+            accountRemovalMessage(account),
             state.busy,
             state.error,
             { removing = false },
