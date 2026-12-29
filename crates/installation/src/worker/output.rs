@@ -49,14 +49,6 @@ pub(super) fn record_capacity_refusal(
     id: &str,
     vm_disk: bool,
 ) -> Result<()> {
-    // The relay may already have applied this exact canonical rejection.
-    if saved.start_rejected == Some(true)
-        && saved
-            .last_error()
-            .starts_with(crate::nodes::placement::NO_CAPACITY)
-    {
-        return Ok(());
-    }
     let rejection = StartRejection {
         attempt: Attempt {
             previously_launched: saved.launched_before.unwrap_or(true),
@@ -84,6 +76,19 @@ fn record_start_rejection(
 ) -> Result<()> {
     let run = crate::error::required(db.run(id)?, "Run not found")?;
     let message_id = text(&run["chatExecution"], "messageId");
+    if rejection.input_not_dispatched {
+        saved.release_unstarted_review(db, id, Some(message_id))?;
+        // The relay may already have applied this exact canonical rejection.
+        if rejection.capacity
+            && saved.start_rejected == Some(true)
+            && saved
+                .last_error()
+                .starts_with(crate::nodes::placement::NO_CAPACITY)
+        {
+            return Ok(());
+        }
+    }
+
     let without_session = run["sessionId"].is_null() && saved.managed();
     // An unauthenticated relay failure cannot establish that Antigravity's
     // input was never sent. A canonical capacity rejection can.
