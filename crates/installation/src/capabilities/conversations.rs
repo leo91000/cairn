@@ -1,7 +1,7 @@
 //! Conversation capabilities shared by HTTP and both management tools.
 use super::{ResumeContext, decode};
 use crate::{
-    chats::Delivery,
+    chats::{Delivery, sensitive_text},
     error::{Error, Result},
     service::Service,
 };
@@ -19,6 +19,8 @@ crate::capabilities::operations! {
         "Revoke the conversation link and its artifact access immediately. Already downloaded copies cannot be recalled.";
     UploadChatAttachment = "upload_chat_attachment", "manage", UploadChatAttachmentInput => ChatAttachment,
         "Upload a file to a conversation as base64 data (up to 10 MiB decoded, subject to transport request limits). Supply a fresh UUID attachmentId; identical retries are safe. Include its ID in message.attachmentIds to send it.";
+    ManageSecretRequests = "manage_secret_requests", "manage", SecretRequestManagement => SecretRequestsResult,
+        "List redacted private browser requests for chatId. Supply requestId to withdraw a request or revoke an approval. Only the owner in Cairn can consent or deny. A chat answer never grants permission.";
     ListChatQuestions = "list_chat_questions", "read", GetChatInput => ListChatQuestionsOutput,
         "List conversation questionnaires with pagination, including fields and delivery status; saved answers are never returned.";
     AnswerChatQuestion = "answer_chat_question", "run", AnswerChatQuestionInput => ChatQuestion,
@@ -94,6 +96,19 @@ fn normalize<T: serde::de::DeserializeOwned + serde::Serialize>(input: Value) ->
 impl ChatOperation {
     pub(crate) fn mcp_descriptor(&self) -> Value {
         let mut operation = self.descriptor();
+        // The confirmation belongs only to a person reviewing a false positive
+        // in the apps. The dispatcher also enforces this for direct calls.
+        let message = match self.id {
+            ChatOperationId::SendChatMessage => Some("ChatMessageInput"),
+            ChatOperationId::EditChatMessage => Some("EditChatMessage"),
+            _ => None,
+        };
+        if let Some(message) = message {
+            operation["inputSchema"]["definitions"][message]["properties"]
+                .as_object_mut()
+                .expect("message input properties")
+                .remove("allowSensitiveText");
+        }
         if self.id == ChatOperationId::SendChatMessage {
             // The generated HTTP contract retains its queue default.
             let mode = &mut operation["inputSchema"]["definitions"]["ChatMessageInput"]["properties"]
@@ -128,6 +143,7 @@ impl ChatOperation {
         }
         let mcp_send = self.id == ChatOperationId::SendChatMessage
             && !matches!(context, ResumeContext::Human(_));
+        let can_review = matches!(&context, ResumeContext::Human(account) if !account.is_empty());
         let reader = super::personal::listing_reader(&context);
         context.require_scope(self.scope)?;
         let (bearer, origin) = match context {
@@ -145,6 +161,11 @@ impl ChatOperation {
         };
         let mut delivery = Delivery::AsRequested;
         let args = match self.id {
+            ChatOperationId::ManageSecretRequests => {
+                let auth =
+                    crate::installation_mcp::management_authorization(s, bearer.as_deref()).await?;
+                return crate::secret_handoff::manage(s, input, auth).await;
+            }
             ChatOperationId::ListChatQuestions
             | ChatOperationId::ListChatSideQuestions
             | ChatOperationId::GetChat => {
@@ -157,6 +178,9 @@ impl ChatOperation {
             ChatOperationId::AnswerChatQuestion => {
                 let mut input: AnswerChatQuestionInput = decode(input)?;
                 input.answer.validate().map_err(Error::bad)?;
+                for answer in input.answer.answers.values() {
+                    sensitive_text::check(&answer.comment)?;
+                }
                 if input.question_id.is_empty() || input.question_id.chars().count() > 200 {
                     return Err(Error::bad("Invalid question identity."));
                 }
@@ -172,6 +196,8 @@ impl ChatOperation {
             ChatOperationId::AskChatSideQuestion => {
                 let mut input: AskChatSideQuestionInput = decode(input)?;
                 input.question.validate().map_err(Error::bad)?;
+                sensitive_text::check(&input.question.text)?;
+                sensitive_text::check(&input.question.quote)?;
                 serde_json::to_value(input)?
             }
             ChatOperationId::CancelChatSideQuestion => {
@@ -218,7 +244,13 @@ impl ChatOperation {
             ChatOperationId::SendChatMessage => {
                 // Decoding fills an omitted mode with the apps' queue default.
                 let omitted = input["message"].get("mode").is_none();
-                let input: SendChatMessageInput = decode(input)?;
+                let mut input: SendChatMessageInput = decode(input)?;
+                sensitive_text::check_message(
+                    &input.message.text,
+                    input.message.allow_sensitive_text,
+                    can_review,
+                )?;
+                input.message.allow_sensitive_text = false;
                 if mcp_send
                     && input.message.plan_approval.is_none()
                     && (omitted || input.message.mode == MessageMode::Steer)
@@ -227,7 +259,16 @@ impl ChatOperation {
                 }
                 serde_json::to_value(input)?
             }
-            ChatOperationId::EditChatMessage => normalize::<EditChatMessageInput>(input)?,
+            ChatOperationId::EditChatMessage => {
+                let mut input: EditChatMessageInput = decode(input)?;
+                sensitive_text::check_message(
+                    &input.message.text,
+                    input.message.allow_sensitive_text,
+                    can_review,
+                )?;
+                input.message.allow_sensitive_text = false;
+                serde_json::to_value(input)?
+            }
             ChatOperationId::ResolveChatDelivery => normalize::<ResolveChatDeliveryInput>(input)?,
             ChatOperationId::DeleteChatMessage => normalize::<ChatMessageReference>(input)?,
             ChatOperationId::RenameChat => normalize::<RenameChatInput>(input)?,

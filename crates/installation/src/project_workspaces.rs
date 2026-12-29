@@ -352,6 +352,10 @@ async fn call_tool(s: &Service, bearer: &str, name: &str, args: &Value) -> Resul
                 crate::nodes::moves::request_by_agent_authorized(s, &run, args, authorize).await;
             ToolResult::from_result(result, summary)
         }
+        "secret_request" => ToolResult::from_result(
+            crate::secret_handoff::workspace(s, bearer, args.clone()).await,
+            summary,
+        ),
         "ask_questions" => ToolResult::from_result(
             crate::chats::questions::ask(s, bearer, args.clone()).await,
             summary,
@@ -471,7 +475,7 @@ pub async fn rpc(s: &Service, bearer: &str, method: &str, params: &Value) -> Res
         return Err(Error::not_found("Unknown workspace operation."));
     }
     // Conditions of granted plugins; listing without a live run offers Cairn's own.
-    let (conditions, planning, live, followups) = match authorize(s, bearer).await {
+    let (conditions, planning, live, followups, browser) = match authorize(s, bearer).await {
         Ok(run) => {
             let agent_id = text(&run["snapshot"]["agent"], "id");
             let conditions = crate::plugins::conditions::schemas(s, agent_id)
@@ -484,9 +488,10 @@ pub async fn rpc(s: &Service, bearer: &str, method: &str, params: &Value) -> Res
                 s.store.agent(agent_id).await?.is_some_and(|agent| {
                     agent.settings.followup_mode.as_deref() != Some("disabled")
                 }),
+                crate::service::policy(&run["snapshot"]["agent"])["browser"] == true,
             )
         }
-        Err(_) => (Vec::new(), false, false, true),
+        Err(_) => (Vec::new(), false, false, true, false),
     };
     let token = bearer.to_owned();
     let delegates = s
@@ -512,6 +517,9 @@ pub async fn rpc(s: &Service, bearer: &str, method: &str, params: &Value) -> Res
         crate::nodes::exclusive::status_tool(),
         crate::nodes::exclusive::renew_tool(),
     ];
+    if browser {
+        tools.push(crate::secret_handoff::tool());
+    }
     if followups {
         tools.push(crate::chats::followups::tool());
     }

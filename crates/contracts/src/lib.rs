@@ -423,3 +423,7 @@ pub use placement::*;
 mod artifacts;
 
 pub use artifacts::*;
+
+mod secret_handoff;
+
+pub use secret_handoff::*;

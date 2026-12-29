@@ -15,6 +15,7 @@ pub(crate) use fork::fork;
 mod handoff;
 pub(crate) mod question_storage;
 pub(crate) mod questions;
+pub(crate) mod sensitive_text;
 pub(crate) mod side_questions;
 
 pub use crate::waits as wait_for;

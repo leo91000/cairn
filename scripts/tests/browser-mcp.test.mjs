@@ -46,6 +46,7 @@ import {
   packProfileDirectory,
   pullProfile,
   pushProfile,
+  readApprovedSecret,
   unpackProfileArchive,
 } from '../../deploy/browser/lib/profile.mjs'
 import {
@@ -274,6 +275,16 @@ class FakePage extends EventEmitter {
     return {
       first() {
         return {
+          async elementHandle() {
+            return {
+              evaluate: async (_, target) => {
+                if (typeof target.value === 'string')
+                  await this.fill(target.value)
+                return true
+              },
+              dispose: async () => {},
+            }
+          },
           async evaluate(fn, _arg, options) {
             if (page._failEvaluate)
               throw new Error('Timeout waiting for element')
@@ -457,6 +468,54 @@ describe('patchright browser MCP helpers', () => {
     expect(() => assertSafeNavigationUrl('file:///etc/passwd')).toThrow()
     expect(() => assertSafeNavigationUrl('https://user:pass@example.test/')).toThrow()
     expect(assertSafeNavigationUrl('https://example.test/login')).toBe('https://example.test/login')
+  })
+
+  it('binds a private fill to one HTTPS input and hides provider errors and values', async () => {
+    const requestId = 'c61fdf57-0b46-48df-a86a-07022ce2fe79'
+    const page = new FakePage()
+    const context = new FakeContext(page)
+    const readApproved = vi.fn(async () => 'synthetic-only')
+    const session = new BrowserSession({
+      syncEnabled: false,
+      loadChromium: async () => ({ launchPersistentContext: async () => context }),
+      readApproved,
+    })
+    const call = createToolCaller(session)
+    const args = { selector: '#password', secret: { requestId } }
+    await call('browser_navigate', { url: 'http://portal.example.test/login' })
+    expect((await call('browser_fill', args)).isError).toBe(true)
+    await call('browser_navigate', { url: 'https://portal.example.test/login' })
+    for (const invalid of [{ submit: true }, { ref: '@e1', selector: undefined }, { secret: { requestId, file: 'a' } }])
+      expect((await call('browser_fill', { ...args, ...invalid })).isError).toBe(true)
+    expect(readApproved).not.toHaveBeenCalled()
+
+    const target = { requestId, pageOrigin: 'https://portal.example.test', selector: '#password' }
+    const result = await call('browser_fill', args)
+    expect(result.isError).toBeUndefined()
+    expect(readApproved).toHaveBeenCalledWith({ leaseId: null, ...target })
+    expect(JSON.stringify(result)).not.toContain('synthetic-only')
+    expect(page.filledValues).toEqual([{ selector: '#password', value: 'synthetic-only' }])
+    expect(session.redactor.redactString('synthetic-only')).toBe('[REDACTED]')
+    readApproved.mockImplementationOnce(async () => {
+      page._url = 'https://changed.example.test/'
+      return 'another-synthetic'
+    })
+    expect((await call('browser_fill', args)).isError).toBe(true)
+    expect(page.filledValues).toHaveLength(1)
+    await session.close()
+
+    const fetchImpl = vi.fn(async () => ({ ok: false, json: async () => ({ error: 'synthetic-only' }) }))
+    await expect(readApprovedSecret({
+      ...target,
+      leaseId: 'private-lease',
+      token: 'fixture',
+      fetchImpl,
+    })).rejects.toThrow(/^Private fill unavailable/)
+    expect(JSON.parse(fetchImpl.mock.calls[0][1].body)).toEqual({
+      action: 'fill',
+      leaseId: 'private-lease',
+      target: { requestId, origin: target.pageOrigin, selector: target.selector },
+    })
   })
 
   it('validates loopback channel origin and calls /plugin-command for 1Password references', async () => {

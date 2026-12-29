@@ -502,9 +502,10 @@ private fun ColumnScope.SideQuestionContent(
     }
     if (chat.canAskSideQuestion) {
         if (!compact) SideQuestionContext(side)
+        val (input, change) = protectedEditor(side.text) { side.editText(it.takeCodePoints(4000)) }
         OutlinedTextField(
-            value = side.text,
-            onValueChange = { side.editText(it.takeCodePoints(4000)) },
+            value = input,
+            onValueChange = change,
             enabled = !state.busy,
             maxLines = if (compact) 1 else 4,
             shape = RoundedCornerShape(20.dp),

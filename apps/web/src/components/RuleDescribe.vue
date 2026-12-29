@@ -6,6 +6,7 @@ import {
 } from 'vue'
 import { MAIN_AGENT_ID } from '../../../../packages/contracts/constants'
 import { canStartChatAs, state } from '../api'
+import { guardChatInput } from '../guard-chat-input'
 import { Send } from '../icons'
 import { unsentWords } from '../unsent-words'
 import { workspaceActionsKey } from '../workspace-actions'
@@ -55,6 +56,8 @@ async function submit() {
       :aria-label="label"
       :placeholder="placeholder"
       autocomplete="off"
+      @paste.capture="guardChatInput"
+      @input.capture="guardChatInput"
     >
     <button
       type="submit"

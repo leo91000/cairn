@@ -46,6 +46,10 @@ struct Fixture {
 }
 
 async fn fixture() -> Fixture {
+    fixture_with_access(false).await
+}
+
+async fn fixture_with_access(installation: bool) -> Fixture {
     let root = TempDir::new().unwrap();
     std::fs::create_dir_all(root.path().join("home")).unwrap();
     let mut config = common::config(root.path());
@@ -56,6 +60,14 @@ async fn fixture() -> Fixture {
     let program = root.path().join("op");
     write_program(&program, OP);
     s.plugins.use_program("onepassword", "op", program.clone());
+    if installation {
+        s.agent_fixture(
+            json!({ "name": "Main agent", "access": { "installation": true, "browser": true } }),
+            Some(MAIN_AGENT_ID),
+        )
+        .await
+        .unwrap();
+    }
     let bearer = common::bearer_for_agent(&s, MAIN_AGENT_ID, "Hello").await;
     Fixture {
         root,
@@ -1867,3 +1879,5 @@ printf 482913\n",
         json!({ "output": "secret", "value": "482913" })
     );
 }
+
+mod secret_handoff;

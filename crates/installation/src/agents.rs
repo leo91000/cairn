@@ -150,6 +150,7 @@ ON CONFLICT(id) DO UPDATE SET name=excluded.name,provider=excluded.provider,desc
     }
 
     pub fn remove_agent(&self, id: &str) -> Result<()> {
+        crate::secret_handoff::remove_agent(self, id)?;
         self.0
             .prepare_cached("DELETE FROM agents WHERE id=?")?
             .execute([id])?;

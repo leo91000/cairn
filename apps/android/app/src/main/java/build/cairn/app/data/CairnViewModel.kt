@@ -274,7 +274,12 @@ internal constructor(
             files.stageAll(emptyList(), kept, content.mediaType, skipUnreadable = true)
         if (kept.size < content.files.size) notify("Seuls les 8 premiers fichiers sont joints.")
         val key = newDraftKey()
-        chatDrafts[key] = ChatDraft(text = content.text, attachments = accepted, rejected = refused)
+        chatDrafts[key] =
+            ChatDraft(
+                text = safeDraftText(content.text),
+                attachments = accepted,
+                rejected = refused,
+            )
         return key
     }
 

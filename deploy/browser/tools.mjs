@@ -45,7 +45,7 @@ export const BROWSER_TOOL_DEFINITIONS = [
   },
   {
     name: 'browser_fill',
-    description: 'Fill a text field by snapshot ref (page or child frame) or active-page CSS selector, with exactly one source. Child-frame fields require a snapshot ref; a secret with a CSS selector never falls back to a child frame. value: plain text, accepted in any field (passwords, one-time codes, CAPTCHA answers and card data included). secret: a credential Cairn reads and types into the page without returning it to you; it is masked in later results. Use secret whenever the credential is in 1Password or a local file, rather than reading it yourself to pass as value. 1Password: { "reference": "op://vault/item/password" }, or the current TOTP code with { "reference": "op://vault/item/one-time password?attribute=otp" }; accountId is needed only when several 1Password accounts are granted (the error lists them). Local file: { "file": "/path/.env", "key": "INDY_PASSWORD" } reads that variable of a .env file; without key the whole file is used, minus its final line break. For a code split across one-character fields, fill each field or click the first and use browser_press per character. submit presses Enter afterwards. Attach files with browser_upload.',
+    description: 'Fill a text field by snapshot ref (page or child frame) or active-page CSS selector, with exactly one source. Child-frame fields require a snapshot ref; a secret with a CSS selector never falls back to a child frame. value: plain text, accepted in any field (passwords, one-time codes, CAPTCHA answers and card data included). secret: a credential Cairn reads and types into the page without returning it to you; it is masked in later results. Use secret whenever the credential is in 1Password or a local file, rather than reading it yourself to pass as value. 1Password: { "reference": "op://vault/item/password" }, or the current TOTP code with { "reference": "op://vault/item/one-time password?attribute=otp" }; accountId is needed only when several 1Password accounts are granted (the error lists them). For an approved private request, use secret { "requestId": "UUID" } with the approved CSS selector on the approved HTTPS origin, without submit. Never ask for a password in chat. Local file: { "file": "/path/.env", "key": "INDY_PASSWORD" } reads that variable of a .env file; without key the whole file is used, minus its final line break. For a code split across one-character fields, fill each field or click the first and use browser_press per character. submit presses Enter afterwards. Attach files with browser_upload.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -55,8 +55,9 @@ export const BROWSER_TOOL_DEFINITIONS = [
         secret: {
           type: 'object',
           additionalProperties: false,
-          description: 'Exactly one source: reference (1Password, with optional accountId) or file (with optional key).',
+          description: 'Exactly one source: requestId (one approved fill), reference (1Password, with optional accountId) or file (with optional key).',
           properties: {
+            requestId: { type: 'string', format: 'uuid' },
             reference: {
               type: 'string',
               pattern: '^op://',
