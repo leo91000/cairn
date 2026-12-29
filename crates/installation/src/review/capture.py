@@ -873,12 +873,11 @@ def linked_history(histories, sha, action):
     return None
 
 
-# Moving a branch ref is a checkout transition even when the new tip
-# happens to be a direct child of the previous commit.
-REPOSITION = (b"checkout: ", b"rebase: checkout ", b"branch: Reset to ", b"reset: moving to ")
+RESET = b"reset: moving to "
+REPOSITION = (b"checkout: ", b"rebase: checkout ", b"branch: Reset to ", RESET)
 
 
-def import_parents(start, head, log, pending, events, deadline):
+def import_parents(start, head, log, pending, events, deadline, final, warnings):
     # Walk forward, retaining the imports that led to each visited tip.
     # A checkout can leave a branch and later return to it via either a
     # fast-forward or a merge. Neither operation invalidates the history
@@ -930,6 +929,24 @@ def import_parents(start, head, log, pending, events, deadline):
         if step and step[1] in (b"abort", b"finish"):
             raise Unavailable
 
+        if action.startswith(RESET):
+            # A rewind brings in no commits. Soft and mixed resets leave
+            # the worktree intact, often to recommit a squashed patch.
+            # Keep the comparison history, including any earlier imports.
+            if time.monotonic() >= deadline:
+                raise Unavailable
+            if sha == previous:
+                continue
+            if merge_base(previous, sha) == sha:
+                if sha in paths and paths[sha] != paths[previous]:
+                    # A reset can also undo an import. Reuse the earlier
+                    # history when its affected paths were actually restored.
+                    source = tree(previous, warnings)
+                    restored = tree(sha, warnings)
+                    if reset_checkout(restored, source, final, warnings) is restored:
+                        continue
+                paths[sha] = paths[previous]
+                continue
         if action.startswith(REPOSITION):
             # A checkout selects a different starting tree. Its origin
             # still needs verification before it can replace the baseline.
@@ -1221,6 +1238,28 @@ def replay_conflicts(topic, target, warnings, deadline):
     return blocked
 
 
+def reset_checkout(initial, checkout, final, warnings):
+    # Git records the same reflog action for --soft, --mixed and --keep.
+    # A local edit to one reset path is not evidence that the others moved.
+    if initial == checkout:
+        return initial
+    applied = retained = False
+    for path in initial.keys() | checkout.keys():
+        before, target, actual = initial.get(path), checkout.get(path), final.get(path)
+        if before == target:
+            continue
+        if actual == target:
+            applied = True
+        elif actual == before:
+            retained = True
+
+    if applied and not retained:
+        return checkout
+    if applied or not retained:
+        warnings.add("Reset checkout could not be verified. Comparing with the original baseline.")
+    return initial
+
+
 def exclude_imports(view, initial, final, start, conflicts, warnings, contents, deadline):
     mixed = excluded = unverified = False
     remaining = 8 * MIB
@@ -1229,10 +1268,12 @@ def exclude_imports(view, initial, final, start, conflicts, warnings, contents, 
         log = list(history())
         boundary = turn_boundary(start, log)
         pending = resolve("MERGE_HEAD")
-        if view["head"] == start["head"] and not pending:
+        reset_tips = {sha for sha, action in log[:boundary] if action.startswith(RESET)}
+        if view["head"] == start["head"] and not pending and (not reset_tips or initial == final):
             return
         shared = list(history("--all", 512, selectors=True))
-        branch = import_parents(start, view["head"], log[:boundary + 1], pending, shared, deadline)
+        branch = import_parents(start, view["head"], log[:boundary + 1], pending, shared,
+                                deadline, final, warnings)
         operations = branch.imports
         if not operations and branch.checkout == start["head"]:
             return
@@ -1248,6 +1289,8 @@ def exclude_imports(view, initial, final, start, conflicts, warnings, contents, 
                 start["head"], branch.checkout, local, verified, checkout=True,
             )
             checkout = overlay(tree(prefix, warnings), start)
+            if branch.checkout in reset_tips:
+                checkout = reset_checkout(initial, checkout, final, warnings)
             if checkout != initial:
                 initial.clear()
                 initial.update(checkout)

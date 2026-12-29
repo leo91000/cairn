@@ -412,6 +412,155 @@ class Capture(unittest.TestCase):
         self.assertEqual(["local.txt"], [f["path"] for f in view["files"]])
         self.assertIn("imports excluded", str(view["warnings"]))
 
+    def check_history_only_reset(self, *options):
+        self.write("a.txt", "previous work\n")
+        self.write("previous.txt", "also committed earlier\n")
+        old = self.commit("Before the turn")
+        self.before()
+        self.git("reset", *options, "HEAD^")
+        unchanged = self.after("progress")
+        self.assertEqual(old, unchanged["base"])
+        self.assertEqual([], unchanged["files"])
+        self.assertEqual([], unchanged["warnings"])
+        local = self.comparison(unchanged, "local")
+        self.assertEqual(["a.txt", "previous.txt"], [f["path"] for f in local["files"]])
+
+        self.write("a.txt", "new work\n")
+        edited = self.after("progress")
+        self.assertEqual(["a.txt"], [f["path"] for f in edited["files"]])
+        self.assertEqual(["previous work", "new work"],
+                         [line["text"] for line in edited["files"][0]["lines"]])
+        self.commit("Recommit with one new edit")
+        committed = self.after()
+        self.assertEqual(edited["files"], committed["files"])
+        self.assertEqual([], self.comparison(committed, "local")["files"])
+
+    def test_soft_reset_to_parent_keeps_original_baseline(self):
+        self.check_history_only_reset("--soft")
+
+    def test_default_mixed_reset_to_parent_keeps_original_baseline(self):
+        self.check_history_only_reset()
+
+    def test_soft_squash_including_previous_commits_keeps_only_new_work(self):
+        self.write("a.txt", "earlier\n")
+        self.commit("Earlier work")
+        self.write("old.txt", "more earlier work\n")
+        self.commit("More earlier work")
+        self.before()
+        self.write("b.txt", "new work\n")
+        self.commit("New work")
+        self.git("reset", "--soft", "HEAD~3")
+        self.git("commit", "-m", "Squash all three commits")
+        view = self.after()
+        self.assertEqual(["b.txt"], [f["path"] for f in view["files"]])
+        self.assertEqual([], view["warnings"])
+
+    def test_mixed_reset_and_recommit_preserve_dirty_start(self):
+        self.write("a.txt", "committed\n")
+        self.commit("Earlier work")
+        self.write("a.txt", "dirty before turn\n")
+        self.before()
+        self.git("reset", "--mixed", "HEAD^")
+        self.commit("Recommit including pre-existing dirty changes")
+        self.assertEqual([], self.after("progress")["files"])
+        self.write("a.txt", "turn edit\n")
+        edit = self.after()["files"][0]
+        self.assertEqual(["dirty before turn", "turn edit"], [line["text"] for line in edit["lines"]])
+
+    def test_forward_soft_reset_does_not_invent_deletion_of_unapplied_import(self):
+        self.prepare_pull()
+        self.before()
+        self.git("fetch", "origin")
+        self.git("reset", "--soft", "origin/main")
+        clean = self.after("progress")
+        self.assertEqual([], clean["files"])
+        self.assertEqual([], clean["warnings"])
+        self.write("b.txt", "new work\n")
+        self.commit("Retain the original tree and one edit")
+        self.assertEqual(["b.txt"], [f["path"] for f in self.after()["files"]])
+
+    def test_soft_reset_to_start_after_pull_keeps_verified_imports(self):
+        self.prepare_pull()
+        self.before()
+        self.git("pull", "--ff-only")
+        self.git("reset", "--soft", "HEAD^")
+        unchanged = self.after("progress")
+        self.assertEqual([], unchanged["files"])
+        self.assertIn("imports excluded", str(unchanged["warnings"]))
+        self.write("b.txt", "new work\n")
+        self.commit("Recommit after pull")
+        self.assertEqual(["b.txt"], [f["path"] for f in self.after()["files"]])
+
+    def test_keep_reset_to_start_after_pull_does_not_invent_import_deletion(self):
+        self.prepare_pull()
+        self.before()
+        self.git("pull", "--ff-only")
+        self.git("reset", "--keep", "HEAD^")
+        self.write("b.txt", "new work\n")
+        view = self.after()
+        self.assertEqual(["b.txt"], [f["path"] for f in view["files"]])
+        self.assertEqual([], view["warnings"])
+
+    def test_keep_reset_after_pull_and_edit_of_one_restored_path(self):
+        self.prepare_pull()
+        self.write("../repo/a.txt", "upstream\nb\nc\n")
+        self.git("-C", "../repo", "commit", "-am", "Another upstream change")
+        self.before()
+        self.git("pull", "--ff-only")
+        self.git("reset", "--keep", self.root)
+        self.write("a.txt", "local\nb\nc\n")
+        view = self.after("progress")
+        self.assertEqual(["a.txt"], [f["path"] for f in view["files"]])
+        self.assertEqual(["a", "local"], [line["text"] for line in view["files"][0]["lines"][:2]])
+        self.assertEqual([], view["warnings"])
+        self.commit("Local edit on restored branch")
+        self.assertEqual(view["files"], self.after()["files"])
+
+    def check_forward_reset_with_local_edit(self, option, expected):
+        self.prepare_pull()
+        self.write("../repo/a.txt", "upstream\nb\nc\n")
+        self.git("-C", "../repo", "commit", "-am", "Another upstream change")
+        self.before()
+        self.git("fetch", "origin")
+        self.git("reset", option, "origin/main")
+        self.write("a.txt", "local\nb\nc\n")
+        view = self.after("progress")
+        self.assertEqual(["a.txt"], [f["path"] for f in view["files"]])
+        self.assertEqual([expected, "local"], [line["text"] for line in view["files"][0]["lines"][:2]])
+        self.commit("Commit local edit")
+        self.assertEqual(view["files"], self.after()["files"])
+
+    def test_forward_soft_reset_with_one_edited_path_preserves_other_paths(self):
+        self.check_forward_reset_with_local_edit("--soft", "a")
+
+    def test_forward_mixed_reset_with_one_edited_path_preserves_other_paths(self):
+        self.check_forward_reset_with_local_edit("--mixed", "a")
+
+    def test_forward_keep_reset_with_one_edited_path_retains_import(self):
+        self.check_forward_reset_with_local_edit("--keep", "upstream")
+
+    def test_forward_reset_with_no_surviving_evidence_reports_ambiguity(self):
+        self.prepare_pull()
+        self.before()
+        self.git("fetch", "origin")
+        self.git("reset", "--soft", "origin/main")
+        self.write("upstream.txt", "independent local addition\n")
+        view = self.after()
+        self.assertEqual([("upstream.txt", "added")], [(f["path"], f["kind"]) for f in view["files"]])
+        self.assertIn("Reset checkout could not be verified", str(view["warnings"]))
+
+    def test_partial_match_after_forward_reset_keeps_edit_and_reports_ambiguity(self):
+        self.prepare_pull()
+        self.write("../repo/a.txt", "incoming\n")
+        self.git("-C", "../repo", "commit", "-am", "Another upstream change")
+        self.before()
+        self.git("fetch", "origin")
+        self.git("reset", "--soft", "origin/main")
+        self.write("a.txt", "incoming\n")
+        view = self.after()
+        self.assertEqual(["a.txt"], [f["path"] for f in view["files"]])
+        self.assertIn("Reset checkout could not be verified", str(view["warnings"]))
+
     def prepare_divergent_topic(self):
         self.write("a.txt", "upstream\na\nb\nc\n")
         self.write("only-main.txt", "main\n")
