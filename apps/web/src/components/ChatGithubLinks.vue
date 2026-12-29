@@ -30,7 +30,12 @@ const {
 const projectId = ref(props.chat.projectId ?? '')
 const kind = ref('pull')
 const number = ref<number>()
-const editor = ref<{ key: string, revision: string, action: 'remind' | 'wait' | 'unlink', headSha?: string }>()
+const editor = ref<{
+  key: string
+  revision: string
+  action: 'remind' | 'wait' | 'unlink'
+  headSha?: string
+}>()
 const events = ref<string[]>([])
 const timeoutSeconds = ref(3600)
 
@@ -70,7 +75,12 @@ function target(item: GithubLink) {
 }
 
 function edit(item: GithubLink, action: 'remind' | 'wait' | 'unlink') {
-  editor.value = { key: githubKey(item), revision: props.chat.revision, action, headSha: item.headSha }
+  editor.value = {
+    key: githubKey(item),
+    revision: props.chat.revision,
+    action,
+    headSha: item.headSha,
+  }
   events.value = [...item.events]
   error.value = ''
 }
