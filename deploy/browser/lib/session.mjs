@@ -60,7 +60,7 @@ import {
   sanitizeUrlsInText,
   SecretRedactor,
 } from './redaction.mjs'
-import { readSecretReference } from './secret-bridge.mjs'
+import { readApprovedSecret, readSecretReference } from './secret-bridge.mjs'
 
 const MAX_NETWORK_ENTRIES = 200
 const MAX_PAGE_ERRORS = 100
@@ -541,11 +541,17 @@ function snapshotFrame(target, {
   })
 }
 
-// browser_fill secret: exactly one source, either a 1Password reference
+// browser_fill secret: exactly one private request, 1Password reference
 // ({ reference, accountId? }) or a local file ({ file, key? }).
 function validateSecretSource(secret) {
   if (!secret || typeof secret !== 'object' || Array.isArray(secret))
     throw new Error('secret must be an object: { reference, accountId? } or { file, key? }.')
+  if (secret.requestId !== undefined) {
+    if (Object.keys(secret).length !== 1 || typeof secret.requestId !== 'string' || !/^[a-f0-9-]{36}$/i.test(secret.requestId))
+      throw new Error('Provide only a private request UUID.')
+    return
+  }
+
   const hasReference = secret.reference !== undefined
   const hasFile = secret.file !== undefined
   if (hasReference === hasFile)
@@ -572,6 +578,7 @@ export class BrowserSession {
       releaseProfileLease,
     }
     this.readSecret = options.readSecret || readSecretReference
+    this.readApproved = options.readApproved || readApprovedSecret
     this.redactor = new SecretRedactor()
 
     this.context = null
@@ -2120,6 +2127,43 @@ export class BrowserSession {
     }, guard.marker, { timeout: 500 }).catch(() => {})
   }
 
+  // Hold a node handle across the provider read. Re-resolving a selector or
+  // marker after navigation could type a private value into a different field.
+  async fillApproved(guard, locator, selector, requestId) {
+    const url = new URL(guard.pageUrl)
+    if (url.protocol !== 'https:' || guard.frame !== guard.page)
+      throw new Error('Private fills require an HTTPS page and a top-level input.')
+
+    const field = await locator.elementHandle({ timeout: guard.timeoutMs })
+    const destination = { pageOrigin: url.origin, selector }
+    const matches = async () => await this.isGuardedDocumentCurrent(guard)
+      && await field.evaluate((el, target) => {
+        return location.origin === target.pageOrigin && el instanceof HTMLInputElement
+          && el.isConnected && el.matches(target.selector)
+          && document.querySelectorAll(target.selector).length === 1
+      }, destination)
+    try {
+      if (!await matches())
+        throw new Error('Choose a unique, top-level input on the approved site.')
+
+      const text = await this.readApproved({ requestId, ...destination })
+      this.redactor.remember(text)
+      await this.checkAuthority()
+      if (!await matches())
+        throw new Error('The private fill target changed. Nothing was typed.')
+
+      this.dirty = true
+      await field.evaluate(el => el.setAttribute('data-cairn-secret', '1'))
+      await field.fill(text, { timeout: guard.timeoutMs }).catch(() => {
+        throw new Error('Private fill failed. Check request status before retrying.')
+      })
+      return { ok: true, filledFromSecret: true }
+    }
+    finally {
+      await field.dispose().catch(() => {})
+    }
+  }
+
   async fill({
     ref,
     selector,
@@ -2133,6 +2177,8 @@ export class BrowserSession {
     const isSecret = secret !== undefined
     if (isSecret)
       validateSecretSource(secret)
+    if (secret?.requestId && (ref || !selector || submit))
+      throw new Error('Use the approved CSS selector without ref or submit.')
     const page = await this.ensureOpen()
     const resolved = await this.resolveLocator(page, { ref, selector, timeoutMs })
     let locator = resolved.locator
@@ -2153,6 +2199,9 @@ export class BrowserSession {
       : null
 
     try {
+      if (secret?.requestId)
+        return await this.fillApproved(guard, locator, selector, secret.requestId)
+
       let text = value
       if (isSecret) {
         text = secret.file !== undefined
