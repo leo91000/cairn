@@ -615,6 +615,44 @@ def commit_parents(commit):
 BranchHistory = collections.namedtuple("BranchHistory", "checkout imports")
 
 
+def rebased_tip(action, target, result):
+    # "git rebase upstream topic" may never check out topic in HEAD's
+    # reflog. Match the exact update in the named branch's own reflog.
+    command, _, ref = action.partition(b" (finish): returning to ")
+    if not ref.startswith(b"refs/heads/") or len(ref) > 1024:
+        raise Unavailable
+    git("check-ref-format", ref)
+    entries = list(history(ref))
+    expected = command + b" (finish): " + ref + b" onto " + target.encode()
+    previous = {older[0] for event, older in zip(entries, entries[1:])
+                if event == (result, expected)}
+    if len(previous) != 1:
+        raise Unavailable
+    return previous.pop()
+
+
+def unfinished_rebase_tip(target, replay):
+    # During a conflict the branch ref has not moved yet. Use Git's saved
+    # original tip only when the operation's destination matches as well.
+    for state in ("rebase-merge/", "rebase-apply/"):
+        if resolve(state + "onto") == target:
+            original = resolve(state + "orig-head")
+            if not original:
+                raise Unavailable
+            return original
+
+    # A detached rebase has no branch update or finish record. ORIG_HEAD
+    # may be overwritten by later operations, so limit it to a terminal
+    # sequence of replay steps with HEAD still detached.
+    if (not replay or any(not action.startswith(b"rebase (") for _, action in replay)
+            or git("symbolic-ref", "-q", "HEAD", status=(0, 1))):
+        raise Unavailable
+    original = resolve("ORIG_HEAD")
+    if not original:
+        raise Unavailable
+    return original
+
+
 def integrated_imports(paths, topic, incoming, result):
     operation = topic, incoming, result
     current = paths[topic]
@@ -667,17 +705,18 @@ def import_parents(base, head, log):
         if step and step[1] == b"start":
             if rebasing:
                 raise Unavailable
-            rebasing = previous, sha
+            rebasing = index, sha
             continue
         if rebasing:
-            topic, target = rebasing
+            _, target = rebasing
             if step and step[1] == b"abort":
-                if topic != sha:
-                    raise Unavailable
+                paths.setdefault(sha, BranchHistory(sha, {}))
                 rebasing = None
             elif step and step[1] == b"finish":
                 if merge_base(sha, target) != target:
                     raise Unavailable
+                topic = rebased_tip(action, target, sha)
+                paths.setdefault(topic, BranchHistory(topic, {}))
                 paths[sha] = integrated_imports(paths, topic, target, sha)
                 rebasing = None
             # Replayed commits can include work that predates the turn.
@@ -687,7 +726,7 @@ def import_parents(base, head, log):
         if step and step[1] in (b"abort", b"finish"):
             raise Unavailable
 
-        if action.startswith(b"checkout: "):
+        if action.startswith((b"checkout: ", b"rebase: checkout ")):
             # A checkout selects a different starting tree. Its origin
             # still needs verification before it can replace the baseline.
             paths.setdefault(sha, BranchHistory(sha, {}))
@@ -715,9 +754,11 @@ def import_parents(base, head, log):
         paths[sha] = integrated_imports(paths, previous, sources[1], sha)
 
     if rebasing:
-        topic, target = rebasing
+        begin, target = rebasing
         if merge_base(head, target) != target:
             raise Unavailable
+        topic = unfinished_rebase_tip(target, log[:begin])
+        paths.setdefault(topic, BranchHistory(topic, {}))
         paths[head] = integrated_imports(paths, topic, target, head)
     if head not in paths:
         raise Unavailable
