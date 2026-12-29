@@ -346,6 +346,21 @@ private fun ReviewFileInfo(file: ReviewFile) {
             (if (file.truncated) " · Diff tronqué" else ""),
         style = MaterialTheme.typography.bodySmall,
     )
+    if (file.oldMode != file.newMode) {
+        Text(
+            "Mode Git · ${file.oldMode ?: "—"} → ${file.newMode ?: "—"}",
+            style = MaterialTheme.typography.bodySmall,
+        )
+    }
+    if (file.oldNoNewline || file.newNoNewline) {
+        val side =
+            when {
+                file.oldNoNewline && file.newNoNewline -> "avant et après"
+                file.oldNoNewline -> "avant"
+                else -> "après"
+            }
+        Text("Saut de ligne final absent · $side", style = MaterialTheme.typography.bodySmall)
+    }
 }
 
 @Composable

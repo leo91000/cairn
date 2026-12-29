@@ -321,4 +321,33 @@ abstract class CodeReviewCases {
             compose.onNodeWithText("Unrelated request").assertDoesNotExist()
         }
     }
+
+    @Test
+    fun fileMetadataShowsExecutableBitAndMissingFinalNewlineOnEachSide() {
+        MockWebServer().use { server ->
+            val script = file.copy(oldMode = "100644", newMode = "100755", oldNoNewline = true)
+            val text =
+                file.copy(
+                    path = "b.txt",
+                    oldMode = "100644",
+                    newMode = "100644",
+                    newNoNewline = true,
+                )
+            server.reply(ReviewList(listOf(revision)))
+            server.reply(detail.copy(files = listOf(script, text)))
+            server.reply(ReviewPage(emptyList()))
+            server.reply(ReviewPage(emptyList()))
+            server.mount()
+
+            click("a.txt")
+            await("Aucune ligne de texte à afficher.")
+            compose.onNodeWithText("Mode Git · 100644 → 100755").assertExists()
+            compose.onNodeWithText("Saut de ligne final absent · avant").assertExists()
+            compose.onNodeWithContentDescription("Retour").performClick()
+            click("b.txt")
+            await("Aucune ligne de texte à afficher.")
+            compose.onNodeWithText("Mode Git · 100644 → 100644").assertDoesNotExist()
+            compose.onNodeWithText("Saut de ligne final absent · après").assertExists()
+        }
+    }
 }

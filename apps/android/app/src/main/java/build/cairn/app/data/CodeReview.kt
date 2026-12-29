@@ -32,6 +32,10 @@ internal data class ReviewFile(
     val binary: Boolean,
     val truncated: Boolean,
     val read: Boolean,
+    val oldMode: String? = null,
+    val newMode: String? = null,
+    val oldNoNewline: Boolean = false,
+    val newNoNewline: Boolean = false,
 )
 
 @Serializable

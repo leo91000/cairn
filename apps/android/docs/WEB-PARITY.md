@@ -5,7 +5,8 @@
 Both clients open a private review from the conversation, grouped by repository
 and turn, including captured local, branch and commit comparisons. They show
 capture status and warnings, paths grouped by directory, renames, binary and
-truncated files, additions and deletions. The initial conversation response
+truncated files, additions and deletions, Git mode changes and which side
+lacks a final newline. The initial conversation response
 does not include patches. Android opens a full-screen review from the conversation
 panel, appending requested pages of the selected file to a lazy list. The web
 workbench displays one page at a time.
