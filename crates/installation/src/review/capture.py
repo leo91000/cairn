@@ -606,95 +606,110 @@ def opened_seed(digest, branch):
     raise Unavailable
 
 
-def graph_merges(base, head):
-    # HEAD's reflog spans checkouts. Only consume a transition on the current
-    # first-parent path, and never leak a partial segment from a failed match.
-    merges = []
-    if base == head:
-        return merges
-    for line in git("rev-list", "--parents", "--first-parent", "-n", "128", head, "--").splitlines():
-        commit, *parents = line.decode().split()
-        if commit == base:
-            return merges
-        if len(parents) > 1:
-            if len(parents) != 2:
-                raise Unavailable
-            merges.append((parents[0], parents[1], commit))
-    return None
-
-
 def commit_parents(commit):
     # Read the commit itself. A shallow boundary can hide parents from rev-list.
     header = git("cat-file", "commit", commit).split(b"\n\n", 1)[0]
     return [line for line in header.splitlines() if line.startswith(b"parent ")]
 
 
-def import_parents(base, head, log):
-    # Every transition carries the pre-import topic, incoming tip, and result.
-    # Walk back to the turn boundary, then apply the imports oldest first.
-    operations = []
-    pending = resolve("MERGE_HEAD")
-    if pending:
-        operations.append((head, pending, None))
-    if base == head:
-        return operations
+def integrated_imports(paths, topic, incoming, result):
+    operation = topic, incoming, result
+    if incoming not in paths:
+        return paths[topic] | {operation: ()}
+    if merge_base(topic, incoming) == topic:
+        # A fast-forward or --no-ff wrapper of a branch that already
+        # contains the destination has no new imports of its own.
+        return paths[incoming]
 
-    cursor = head
-    rebased = aborted = None
-    for index, (sha, action) in enumerate(log[:-1]):
-        # Pull inherits its own reflog action even when it invokes rebase.
+    # An actual three-way merge can resolve conflicts. Only carry imports
+    # from the other branch through cleanly merged paths. Each operation
+    # maps to the subsequent integrations that must be checked for conflicts.
+    combined = paths[topic].copy()
+    for change, guards in paths[incoming].items():
+        combined.setdefault(change, guards + (operation,))
+    return combined
+
+
+def import_parents(base, head, log):
+    # Walk forward, retaining the imports that led to each visited tip.
+    # A checkout can leave a branch and later return to it via either a
+    # fast-forward or a merge. Neither operation invalidates the history
+    # of the branch being integrated, including a rebase that rewrote it.
+    paths = {base: {}}
+    parents = {}
+    pending = resolve("MERGE_HEAD")
+    if head == base and not pending:
+        return {}
+    commits = sorted({sha for sha, _ in log})
+    records = git("rev-list", "--parents", "--no-walk=unsorted", *commits, "--")
+    for record in records.decode().splitlines():
+        sha, *sources = record.split()
+        parents[sha] = sources
+
+    rebasing = None
+    for index in reversed(range(len(log) - 1)):
+        sha, action = log[index]
+        previous = log[index + 1][0]
         step = re.match(rb"^(?:rebase|pull(?: .+?)?) \(([a-z]+)\):", action)
-        # Replayed commits between start and abort were discarded. Skip
-        # only a complete pair that restored the original topic tip.
-        if aborted:
-            if step and step[1] == b"start":
-                if log[index + 1][0] != aborted:
-                    raise Unavailable
-                aborted = None
+        if step and step[1] == b"start":
+            if rebasing:
+                raise Unavailable
+            rebasing = previous, sha
             continue
-        # An amend replaces a commit instead of descending from it. Bridge
-        # only an explicit amendment with exactly the same ordered parents.
-        if not rebased and action.startswith(b"commit (amend):"):
-            segment = graph_merges(sha, cursor)
-            if segment is None:
-                continue
-            previous = log[index + 1][0]
+        if rebasing:
+            topic, target = rebasing
+            if step and step[1] == b"abort":
+                if topic != sha:
+                    raise Unavailable
+                rebasing = None
+            elif step and step[1] == b"finish":
+                if merge_base(sha, target) != target:
+                    raise Unavailable
+                paths[sha] = integrated_imports(paths, topic, target, sha)
+                rebasing = None
+            # Replayed commits can include work that predates the turn.
+            # Keep the original topic history instead of treating each pick
+            # as a new edit. Discard aborted attempts altogether.
+            continue
+        if step and step[1] in (b"abort", b"finish"):
+            raise Unavailable
+
+        if action.startswith(b"checkout: "):
+            # A first visit may bring in pre-existing changes. The incoming
+            # history check below still requires independent proof of origin.
+            paths.setdefault(sha, {(base, sha, sha): ()})
+            continue
+        if re.fullmatch(rb"(?:pull|merge)(?: .*)?: Fast-forward", action):
+            if merge_base(previous, sha) != previous:
+                raise Unavailable
+            paths.setdefault(sha, paths[previous] | {(previous, sha, sha): ()})
+            continue
+        if action.startswith(b"commit (amend):"):
             if commit_parents(sha) != commit_parents(previous):
                 raise Unavailable
-            operations.extend(segment)
-            cursor = previous
+            paths[sha] = paths[previous]
             continue
-        if step and step[1] == b"abort":
-            aborted = sha
+        if sha in paths:
             continue
-        if step and step[1] == b"finish":
-            if rebased:
-                raise Unavailable
-            rebased = sha
-            continue
-        if step and step[1] == b"start":
-            integrated = rebased or cursor
-            rebased = None
-        elif re.fullmatch(rb"(?:pull|merge)(?: .*)?: Fast-forward", action):
-            integrated = sha
-        else:
-            continue
-        segment = graph_merges(integrated, cursor)
-        if segment is None:
-            continue
-        topic = log[index + 1][0]
-        if step and merge_base(integrated, sha) != sha:
+        sources = parents.get(sha)
+        if not sources or sources[0] != previous or len(sources) > 2:
             raise Unavailable
-        if not step and merge_base(topic, sha) != topic:
+        if len(sources) == 1:
+            paths[sha] = paths[previous]
+            continue
+
+        paths[sha] = integrated_imports(paths, previous, sources[1], sha)
+
+    if rebasing:
+        topic, target = rebasing
+        if merge_base(head, target) != target:
             raise Unavailable
-        operations.extend(segment)
-        operations.append((topic, sha, integrated))
-        cursor = topic
-    segment = graph_merges(base, cursor)
-    if rebased or aborted or segment is None:
+        paths[head] = integrated_imports(paths, topic, target, head)
+    if head not in paths:
         raise Unavailable
-    operations.extend(segment)
-    return reversed(operations)
+    if pending:
+        return integrated_imports(paths, head, pending, None)
+    return paths[head]
 
 
 def turn_boundary(start, log):
@@ -782,6 +797,25 @@ def incoming_prefix(topic, tip, local, verified):
     return tip if tip in parents else None, list(reversed(nested)), uncertain
 
 
+def integration_conflicts(common, topic, full, merged, contents, deadline):
+    # Do not hide a resolution made when integrating the topic back
+    # into the original branch, even if it matches the upstream bytes.
+    blocked = set()
+    for path in common.keys() | topic.keys() | merged.keys() | full.keys():
+        ours, ancestor = topic.get(path), common.get(path)
+        theirs, actual = full.get(path), merged.get(path)
+        if ours == ancestor and actual == theirs:
+            continue
+        if ours != ancestor and theirs != ancestor and actual != theirs:
+            try:
+                check_text_merge(ours, ancestor, theirs, actual, contents, deadline)
+                continue
+            except (OSError, Unavailable):
+                pass
+        blocked.add(path)
+    return blocked
+
+
 def import_steps(topic_head, tip, integrated, prefix, nested, conflicts, final, warnings, contents, deadline):
     if not prefix and not nested:
         return
@@ -794,22 +828,8 @@ def import_steps(topic_head, tip, integrated, prefix, nested, conflicts, final, 
 
     full = tree(tip, warnings)
     if nested:
-        # Do not hide a resolution made when integrating the topic back
-        # into the original branch, even if it matches the upstream bytes.
         common = tree(merge_base(topic_head, tip), warnings)
-        blocked = conflicts.copy()
-        for path in common.keys() | topic.keys() | merged.keys() | full.keys():
-            ours, ancestor = topic.get(path), common.get(path)
-            theirs, actual = full.get(path), merged.get(path)
-            if ours == ancestor and actual == theirs:
-                continue
-            if ours != ancestor and theirs != ancestor and actual != theirs:
-                try:
-                    check_text_merge(ours, ancestor, theirs, actual, contents, deadline)
-                    continue
-                except (OSError, Unavailable):
-                    pass
-            blocked.add(path)
+        blocked = conflicts | integration_conflicts(common, topic, full, merged, contents, deadline)
     if prefix:
         # Compare to the imported prefix before local edits. Translate
         # only paths copied verbatim into the integration result.
@@ -874,17 +894,25 @@ def exclude_imports(view, initial, final, start, conflicts, warnings, contents, 
     try:
         log = list(history())
         boundary = turn_boundary(start, log)
-        operations = list(import_parents(start["head"], view["head"], log[:boundary + 1]))
+        operations = import_parents(start["head"], view["head"], log[:boundary + 1])
         if not operations:
             return
         local, verified = turn_commits(start, log, boundary)
-        for topic_head, tip, integrated in operations:
+        for (topic_head, tip, integrated), guards in operations.items():
             if time.monotonic() >= deadline:
                 raise Unavailable
             prefix, nested, unknown = incoming_prefix(topic_head, tip, local, verified)
             unverified |= unknown
+            protected = conflicts.copy()
+            for ours, theirs, result in guards:
+                if time.monotonic() >= deadline:
+                    raise Unavailable
+                protected.update(integration_conflicts(
+                    tree(merge_base(ours, theirs), warnings), tree(ours, warnings),
+                    tree(theirs, warnings), tree(result, warnings) if result else final, contents, deadline,
+                ))
             steps = import_steps(topic_head, tip, integrated, prefix, nested,
-                                 conflicts, final, warnings, contents, deadline)
+                                 protected, final, warnings, contents, deadline)
             for common, incoming, topic, merged, blocked in steps:
                 uncertain, removed, remaining = apply_import(
                     initial, common, incoming, topic, merged, blocked, contents, deadline, remaining,

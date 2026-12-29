@@ -565,6 +565,87 @@ class Capture(unittest.TestCase):
     def test_no_ff_topic_with_upstream_merge(self):
         self.check_integrated_topic_import("--no-ff")
 
+    def check_existing_topic(self, strategy, *operation, start_on_main=False, divergent=False):
+        self.prepare_pull()
+        self.git("checkout", "-b", "topic")
+        self.write("old.txt", "already on topic\n")
+        self.commit("Earlier topic change")
+        if start_on_main:
+            self.git("checkout", "main")
+        self.before()
+        if start_on_main:
+            self.git("checkout", "topic")
+        self.write("local.txt", "local work\n")
+        self.commit("Local work")
+        self.git("fetch", "origin")
+        self.git(*operation, "origin/main")
+        topic = self.after("progress")
+        self.assertEqual(["local.txt"], [f["path"] for f in topic["files"]])
+        self.assertEqual(["Unchanged upstream imports excluded."], topic["warnings"])
+        self.git("checkout", "main")
+        if divergent:
+            self.write("main.txt", "independent work\n")
+            self.commit("Main edit")
+        expected = ["local.txt", "main.txt"] if divergent else ["local.txt"]
+        if strategy == "rebase":
+            self.git("rebase", "topic")
+        elif strategy == "--no-ff":
+            self.git("merge", "--no-commit", strategy, "topic")
+            pending = self.after("progress")
+            self.assertEqual(expected, [f["path"] for f in pending["files"]])
+            self.assertEqual(topic["warnings"], pending["warnings"])
+            self.commit("Integrate topic")
+        else:
+            self.git("merge", strategy, "topic")
+        view = self.after()
+        self.assertEqual(expected, [f["path"] for f in view["files"]])
+        self.assertEqual(topic["files"][0], view["files"][0])
+        self.assertEqual(topic["warnings"], view["warnings"])
+
+    def test_fast_forward_after_rebasing_starting_topic(self):
+        self.check_existing_topic("--ff-only", "rebase")
+
+    def test_no_ff_after_rebasing_starting_topic(self):
+        self.check_existing_topic("--no-ff", "rebase")
+
+    def test_fast_forward_after_merging_into_starting_topic(self):
+        self.check_existing_topic("--ff-only", "merge", "--no-edit")
+
+    def test_no_ff_after_merging_into_starting_topic(self):
+        self.check_existing_topic("--no-ff", "merge", "--no-edit")
+
+    def test_rebased_preexisting_topic_work_is_not_new_after_fast_forward(self):
+        self.check_existing_topic("--ff-only", "rebase", start_on_main=True)
+
+    def test_rebased_preexisting_topic_work_is_not_new_after_no_ff(self):
+        self.check_existing_topic("--no-ff", "rebase", start_on_main=True)
+
+    def test_rebased_preexisting_topic_work_is_not_new_after_rebasing_main(self):
+        self.check_existing_topic("rebase", "rebase", start_on_main=True)
+
+    def test_rebased_topic_merged_back_after_new_main_commit(self):
+        self.check_existing_topic("--no-ff", "rebase", start_on_main=True, divergent=True)
+
+    def check_existing_destination_import(self, strategy):
+        self.write("a.txt", "incoming\n")
+        self.commit("Upstream")
+        self.git("checkout", "-b", "topic", self.root)
+        self.before()
+        self.write("b.txt", "new work\n")
+        self.commit("Local")
+        self.git("merge", "--no-edit", "main")
+        self.git("checkout", "main")
+        self.git("merge", "--no-edit", strategy, "topic")
+        view = self.after()
+        self.assertEqual(["b.txt"], [f["path"] for f in view["files"]])
+        self.assertEqual(["Unchanged upstream imports excluded."], view["warnings"])
+
+    def test_fast_forward_after_importing_existing_destination(self):
+        self.check_existing_destination_import("--ff-only")
+
+    def test_no_ff_after_importing_existing_destination(self):
+        self.check_existing_destination_import("--no-ff")
+
     def test_integrated_topic_keeps_mixed_edits_and_followup_work(self):
         self.prepare_pull()
         self.write("../repo/a.txt", "incoming\nb\nc\n")
