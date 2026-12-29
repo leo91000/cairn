@@ -92,10 +92,10 @@ async function createFailedCodexQuotaChat(
   error?: { message: string, codexErrorInfo: string },
 ) {
   const chat = await workspace.api('/api/chats', 'POST', {})
-  const turnId = randomUUID()
-  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: turnId, text: 'Keep this Codex turn and session' })
-  await expect.poll(() => workspace.service.chats.detail(chat.id).execution?.status).toBe('succeeded')
+  await sendMessageAndWaitForSuccess(workspace, chat.id, 'Keep this Codex turn and session')
+
   const before = workspace.service.chats.detail(chat.id).execution!
+  const turnId = before.chatExecution!.messageId
   const message = error?.message ?? 'Usage limit has been reached'
   workspace.service.store.updateRun(chat.id, {
     status: 'failed',
