@@ -620,7 +620,7 @@ fn result(
     // A finished turn can leave a question open. Keep its evidence even
     // while the pending question determines the available actions.
     let failed = out.error.is_some();
-    let finished = if status == "succeeded" && !running && !failed {
+    let finished = if status.as_str() == "succeeded" && !running && !failed {
         let report_state = if reply.is_empty() {
             "missing"
         } else if let Some(report) = parse_report(reply, &record.input.tests) {
