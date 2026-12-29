@@ -318,50 +318,72 @@ pub(crate) fn clear(db: &Db<'_>, chat: &str) -> Result<()> {
 /// transaction. A later re-grant must not resurrect a previous subscription.
 pub(crate) fn revoke_member(db: &Db<'_>, account: &str) -> Result<()> {
     for (key, mut link) in db.keys_as::<Link>(LINKS)? {
-        let reminder = link.reminders.get(account).is_some_and(|r| r.member);
-        let waiting = link.waiting_member.as_deref() == Some(account);
-        let pending = link.pending.contains(account);
-        if (!reminder && !waiting && !pending)
-            || crate::agent_access::authorize_member_chat_in(db, account, &link.item.chat_id)
-                .is_ok()
-        {
-            continue;
-        }
-        if reminder {
-            link.reminders.remove(account);
-        }
-        if pending {
-            link.pending.remove(account);
-            if link.pending.is_empty() && link.item.observed_at.is_none() {
-                link.item.unavailable = true;
-            }
-        }
-        if waiting {
-            if let Some(mut chat) = db.conversation(&link.item.chat_id)?
-                && chat
-                    .wakeup
-                    .as_ref()
-                    .is_some_and(|w| Some(&w.id) == link.wakeup.as_ref())
-            {
-                chat.wakeup = None;
-                db.save_conversation(&chat)?;
-            }
-            link.wakeup = None;
-            link.waiting_member = None;
-        }
-        let next = if !link.pending.is_empty()
-            || link
-                .reminders
-                .values()
-                .any(|person| !person.events.is_empty())
-        {
-            link.next
-        } else {
-            None
-        };
-        link.save(db, &key, next)?;
+        revoke_if_unauthorized(db, &key, &mut link, account)?;
     }
     Ok(())
+}
+
+/// Detachment removes access through the requester's agent even though
+/// the member still belongs to the installation and retains their grants.
+pub(crate) fn detached(db: &Db<'_>, chat: &str) -> Result<()> {
+    for (key, mut link) in db.keys_as::<Link>(&format!("{LINKS}{chat}:"))? {
+        let accounts = link
+            .reminders
+            .iter()
+            .filter_map(|(account, reminder)| reminder.member.then_some(account))
+            .chain(link.pending.iter().filter(|account| !account.is_empty()))
+            .chain(link.waiting_member.iter())
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        for account in accounts {
+            revoke_if_unauthorized(db, &key, &mut link, &account)?;
+        }
+    }
+    Ok(())
+}
+
+fn revoke_if_unauthorized(db: &Db<'_>, key: &str, link: &mut Link, account: &str) -> Result<()> {
+    let reminder = link.reminders.get(account).is_some_and(|r| r.member);
+    let waiting = link.waiting_member.as_deref() == Some(account);
+    let pending = link.pending.contains(account);
+    if (!reminder && !waiting && !pending)
+        || crate::agent_access::authorize_member_chat_in(db, account, &link.item.chat_id).is_ok()
+    {
+        return Ok(());
+    }
+    if reminder {
+        link.reminders.remove(account);
+    }
+    if pending {
+        link.pending.remove(account);
+        if link.pending.is_empty() && link.item.observed_at.is_none() {
+            link.item.unavailable = true;
+        }
+    }
+    if waiting {
+        if let Some(mut chat) = db.conversation(&link.item.chat_id)?
+            && chat
+                .wakeup
+                .as_ref()
+                .is_some_and(|w| Some(&w.id) == link.wakeup.as_ref())
+        {
+            chat.wakeup = None;
+            db.save_conversation(&chat)?;
+        }
+        link.wakeup = None;
+        link.waiting_member = None;
+    }
+    let next = if !link.pending.is_empty()
+        || link
+            .reminders
+            .values()
+            .any(|person| !person.events.is_empty())
+    {
+        link.next
+    } else {
+        None
+    };
+    link.save(db, key, next)
 }
 
 fn selection(input: &UpdateGithubLinksInput) -> Result<Vec<String>> {
@@ -771,8 +793,12 @@ fn reconcile_checks(
             };
         if !unchanged {
             link.item.unavailable = true;
-            link.pending.insert(String::new());
-            link.save(db, &key, Some(now()))?;
+            if request["projectId"] == link.item.project_id {
+                link.pending.insert(String::new());
+                link.save(db, &key, Some(now()))?;
+            } else {
+                link.save(db, &key, link.next)?;
+            }
         }
     }
     Ok(())
@@ -780,28 +806,44 @@ fn reconcile_checks(
 
 /// A contradictory observation invalidates a second project's old summary.
 /// Fetch its replacement under that link's own project and account grants.
-fn refresh_aliases(db: &Db<'_>, run: &Value, current: &Link) -> Result<()> {
-    let item = &current.item;
-    let prefix = format!("{LINKS}{}:", item.chat_id);
+fn refresh_aliases(
+    db: &Db<'_>,
+    run: &Value,
+    request: &Value,
+    current: Option<&Snapshot>,
+    superseded_head: Option<&str>,
+) -> Result<()> {
+    let Ok(repo) = repository(db, run, request) else {
+        return Ok(());
+    };
+    let prefix = format!("{LINKS}{}:", text(run, "chatId"));
     for (key, mut other) in db.keys_as::<Link>(&prefix)? {
         let previous = &other.item;
-        if previous.project_id == item.project_id
-            || previous.kind != item.kind
-            || previous.number != item.number
-            || !previous.repository.eq_ignore_ascii_case(&item.repository)
-            || previous.unavailable
-            || previous.observed_at.is_none()
+        if request["projectId"] == previous.project_id
+            || !matches_item(request, previous)
+            || !previous.repository.eq_ignore_ascii_case(&repo)
             || other.authorize(db, run).is_err()
         {
             continue;
         }
-        if previous.head_sha != item.head_sha
-            || previous.status != item.status
-            || previous.checks != item.checks
-            || previous.review != item.review
-            || previous.mergeable != item.mergeable
-            || previous.blocking != item.blocking
-        {
+        let contradicted = if let Some(head) = superseded_head {
+            previous
+                .head_sha
+                .as_ref()
+                .is_none_or(|old| !head.eq_ignore_ascii_case(old))
+        } else if let Some(item) = current {
+            item.repository.eq_ignore_ascii_case(&repo)
+                && previous.observed_at.is_some()
+                && (previous.head_sha != item.head_sha
+                    || previous.status != item.status
+                    || previous.checks != item.checks
+                    || previous.review != item.review
+                    || previous.mergeable != item.mergeable
+                    || previous.blocking != item.blocking)
+        } else {
+            false
+        };
+        if contradicted {
             other.item.unavailable = true;
             // Do not turn another project's read into a request by the
             // installation. Keep only the alias's preexisting subscriptions.
@@ -850,6 +892,19 @@ pub(crate) fn observe_wait(
             && snapshot.baseline.is_object())
         .then_some((snapshot, source))
     });
+    // A hidden origin suppresses inference, never the withdrawal of
+    // contradicted evidence on another independently authorized link.
+    if let Some((snapshot, _)) = &snapshot {
+        refresh_aliases(db, run, &request, Some(snapshot), None)?;
+    } else if let Some(observation) = observed
+        && let Some(result) = &observation.result
+        && result["state"] == "superseded"
+        && let Some(head) = result["currentHeadSha"].as_str()
+        && let Some(source) = &observation.source
+        && source.authorize(db, run, &request).is_ok()
+    {
+        refresh_aliases(db, run, &request, None, Some(head))?;
+    }
     if let Some((snapshot, _)) = &snapshot
         && observed.is_some_and(|o| o.result.is_none())
     {
@@ -878,7 +933,6 @@ pub(crate) fn observe_wait(
         }
         snapshot.reconcile_cursor(&link.baseline);
         publish(&mut link, snapshot, source.clone());
-        refresh_aliases(db, run, &link)?;
         if link.wakeup.as_deref() == Some(wakeup)
             && let Some(result) = observed.and_then(|o| o.result.as_ref())
             && let Some(triggered) = result["triggered"].as_array()
@@ -1739,8 +1793,8 @@ async fn refresh(s: &Service, probe: Probe, request: Value, run: Value) -> Resul
             });
             if let Some((snapshot, source, raw)) = observed {
                 link.pending.clear();
+                refresh_aliases(db, &run, &request, Some(&snapshot), None)?;
                 publish(&mut link, snapshot, source);
-                refresh_aliases(db, &run, &link)?;
                 reconcile_refresh(db, &run, &mut link, Some(&raw), started_at)?;
             } else {
                 reconcile_refresh(db, &run, &mut link, None, started_at)?;
