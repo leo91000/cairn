@@ -889,6 +889,66 @@ async fn preview_requires_distinct_efforts_or_speeds_and_rejects_speed_on_other_
 }
 
 #[tokio::test]
+async fn claude_direct_aliases_cannot_duplicate_a_trial_but_hybrid_modes_and_efforts_can_differ() {
+    let f = Fixture::new("local").await;
+    let resolved = "claude-opus-5-5[1m]";
+    let models = ["default", "opus[1m]", "opusplan[1m]"].map(|model| {
+        json!({
+            "model": model,
+            "resolvedModel": resolved,
+            "supportedReasoningEfforts": [
+                {"reasoningEffort": "medium"},
+                {"reasoningEffort": "high"},
+            ],
+        })
+    });
+    f.s.store
+        .set(
+            crate::claude::CATALOG,
+            json!({ "checkedAt": now(), "models": models }),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let mut args = request(&f).await;
+    let candidate = |model: &str, effort: &str| json!({ "provider": "claude", "model": model, "reasoning": effort });
+    for (a, b, effort) in [
+        ("default", "opus[1m]", ""),
+        ("default", resolved, "high"),
+        ("opus[1m]", resolved, "medium"),
+    ] {
+        args["candidates"] = json!([candidate(a, effort), candidate(b, effort)]);
+        let preview = json!({
+            "agentId": args["agentId"],
+            "projectId": args["projectId"],
+            "candidates": args["candidates"],
+        });
+        for (operation, input) in [
+            ("preview_model_comparison", preview),
+            ("start_model_comparison", args.clone()),
+        ] {
+            let error = call(&f.s, operation, input).await.unwrap_err();
+            assert_eq!(error.status, 400);
+            assert!(
+                error.message.contains("different configurations"),
+                "{error:?}"
+            );
+        }
+    }
+    assert!(f.s.chat_list().await.unwrap().is_empty());
+
+    for (model, effort) in [("opusplan[1m]", "high"), ("opus[1m]", "medium")] {
+        args["requestId"] = id().into();
+        args["candidates"] = json!([candidate("default", "high"), candidate(model, effort)]);
+        let view = call(&f.s, "start_model_comparison", args.clone())
+            .await
+            .unwrap();
+        assert_eq!(view["candidates"][1]["requested"]["model"], model);
+    }
+}
+
+#[tokio::test]
 async fn comparison_rejects_unavailable_effort_and_speed_before_publication() {
     let f = Fixture::new("local").await;
     let mut args = request(&f).await;
@@ -1364,11 +1424,11 @@ fn antigravity_defaults_and_unsupported_levels_cannot_duplicate_a_trial() {
     explicit["reasoning"] = "high".into();
     pin_catalog_effort(&mut default, &catalog).unwrap();
     pin_catalog_effort(&mut explicit, &catalog).unwrap();
-    assert!(check_pair(&[default.clone(), explicit.clone()]).is_err());
+    assert!(check_pair(&[default.clone(), explicit.clone()], None).is_err());
 
     explicit["reasoning"] = "low".into();
     pin_catalog_effort(&mut explicit, &catalog).unwrap();
-    check_pair(&[default, explicit.clone()]).unwrap();
+    check_pair(&[default, explicit.clone()], None).unwrap();
     explicit["model"] = "gemini-3.5-flash".into();
     assert!(pin_catalog_effort(&mut explicit, &catalog).is_err());
 }

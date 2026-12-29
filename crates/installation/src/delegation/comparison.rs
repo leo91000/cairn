@@ -260,10 +260,17 @@ fn validate(db: &Db<'_>, agent: &Value, candidates: &[ComparisonCandidate]) -> R
     Ok([first, second])
 }
 
-fn check_pair([first, second]: &[Value; 2]) -> Result<()> {
+fn check_pair([first, second]: &[Value; 2], claude_catalog: Option<&Value>) -> Result<()> {
     let same_speed = crate::models::service_tier(text(first, "speed"))
         == crate::models::service_tier(text(second, "speed"));
-    if same_speed && first["provider"] == second["provider"] && first["model"] == second["model"] {
+    let same_model = first["model"] == second["model"]
+        || claude_catalog.is_some_and(|catalog| {
+            let [a, b] = [first, second].map(|engine| {
+                crate::resume_selection::claude_comparison_model(catalog, text(engine, "model"))
+            });
+            a == b
+        });
+    if same_speed && first["provider"] == second["provider"] && same_model {
         let a = text(first, "reasoning").trim();
         let b = text(second, "reasoning").trim();
         if a == b {
@@ -318,6 +325,9 @@ fn pin_catalog_effort(engine: &mut Value, catalog: &Value) -> Result<()> {
 }
 
 async fn check_connected_pair(s: &Service, engines: &mut [Value; 2]) -> Result<()> {
+    let compare_aliases = engines.iter().all(|engine| engine["provider"] == "claude")
+        && engines[0]["model"] != engines[1]["model"];
+    let mut claude_catalog = None;
     for provider in Provider::ALL {
         let mut catalog = None;
         for engine in engines
@@ -343,8 +353,16 @@ async fn check_connected_pair(s: &Service, engines: &mut [Value; 2]) -> Result<(
                 crate::resume_selection::validate_comparison_settings(provider, engine, catalog)?;
             }
         }
+        if provider == Provider::Claude && compare_aliases {
+            // Alias-only requests can omit both effort and speed. Consult the
+            // same catalog once even when neither choice needed validation.
+            claude_catalog = Some(match catalog {
+                Some(loaded) => loaded,
+                None => provider.adapter().model_catalog(s).await?,
+            });
+        }
     }
-    check_pair(engines)
+    check_pair(engines, claude_catalog.as_ref())
 }
 
 fn prompt(input: &StartModelComparisonInput) -> Result<String> {

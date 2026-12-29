@@ -169,6 +169,24 @@ fn is_claude_direct_default_alias(row: &Value, resolved_model: &str) -> bool {
         .is_some_and(|family| strip_context_variant(&lower_model) == family)
 }
 
+/// Compare known direct aliases without rewriting the launch selection.
+/// A hybrid mode such as opusplan may also name its planning model here.
+pub(crate) fn claude_comparison_model<'a>(catalog: &'a Value, model: &'a str) -> &'a str {
+    let Some(row) = catalog["models"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["model"] == model))
+    else {
+        return model;
+    };
+    let resolved = text(row, "resolvedModel");
+    if !resolved.is_empty() && (model == "default" || is_claude_direct_default_alias(row, resolved))
+    {
+        resolved
+    } else {
+        model
+    }
+}
+
 fn model_row<'a>(
     catalog: &'a Value,
     provider: Provider,

@@ -264,7 +264,9 @@ and quota can change after the preview.
 1. Call `preview_model_comparison` with `agentId`, `projectId` and two
    `candidates`. Each needs `provider` and an explicit `model`. Supply
    `reasoning` and `speed` when applicable. To compare reasoning on the
-   same model and speed, select two distinct explicit levels. Explicit
+   same model and speed, select two distinct explicit levels. Known Claude
+   aliases that resolve directly to the same model count as one model.
+   Hybrid modes remain separate choices. Explicit
    efforts and nonstandard speeds require a matching catalog entry.
    Codex and Claude aliases with default settings can still be tried
    when no catalog is available. Review the
