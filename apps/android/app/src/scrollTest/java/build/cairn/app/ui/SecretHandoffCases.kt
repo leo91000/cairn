@@ -50,7 +50,8 @@ abstract class SecretHandoffCases {
                                     when (action) {
                                         "list" ->
                                             """{"profiles":[{"profileId":"profile","revision":"v1","name":"Demo","accountId":"account","reference":"$reference","dependencies":["req"]}],"accounts":[{"id":"account","name":"Test account"}]}"""
-                                        "validate" -> """{"valid":true}"""
+                                        "validate" ->
+                                            """{"valid":true,"verification":"fixture-version"}"""
                                         "browse" ->
                                             when {
                                                 "item" in input ->
@@ -110,6 +111,7 @@ abstract class SecretHandoffCases {
         waitFor("Référence vérifiée")
         click("Autoriser une fois")
         val approval = action("approve")
+        assertEquals(JsonPrimitive("fixture-version"), approval["verification"])
         assertEquals(JsonPrimitive("profile"), approval["profileId"])
         assertEquals(JsonPrimitive("v1"), approval["revision"])
         assertFalse("reference" in approval)
@@ -122,6 +124,29 @@ abstract class SecretHandoffCases {
         compose.onNodeWithTag("secret-requests").performClick()
         click("Révoquer")
         assertEquals(JsonPrimitive("req"), action("revoke")["requestId"])
+    }
+
+    @Test
+    fun directReferenceNeedsNoMetadataAndChangingItRequiresAnotherCheck() = fixture { api ->
+        compose.setContent { CairnTheme { SecretRequestsBanner(api, "chat", false) } }
+        waitFor("1Password · Demandes privées (1)")
+        compose.onNodeWithTag("secret-requests").performClick()
+        choose("Test account")
+        val field = compose.onNode(hasSetTextAction())
+        field.performTextReplacement(reference)
+        click("Vérifier la référence")
+        waitFor("Référence vérifiée")
+        field.performTextReplacement("$reference-new")
+        compose.onNodeWithText("Autoriser une fois").assertIsNotEnabled()
+        click("Vérifier la référence")
+        waitFor("Référence vérifiée")
+        click("Autoriser une fois")
+        val approval = action("approve")
+        assertEquals(JsonPrimitive("fixture-version"), approval["verification"])
+        assertEquals(JsonPrimitive("account"), approval["accountId"])
+        assertEquals(JsonPrimitive("$reference-new"), approval["reference"])
+        assertFalse("profileId" in approval)
+        assertTrue(requests.none { it["action"] == JsonPrimitive("browse") })
     }
 
     @Test
@@ -149,6 +174,7 @@ abstract class SecretHandoffCases {
         waitFor("Référence vérifiée")
         click("Enregistrer la référence")
         val save = action("save")
+        assertEquals(JsonPrimitive("fixture-version"), save["verification"])
         assertFalse("profileId" in save)
         assertEquals(JsonPrimitive(reference), save["reference"])
         click("Modifier")

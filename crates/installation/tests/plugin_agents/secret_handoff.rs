@@ -12,6 +12,7 @@ struct Browser {
     owner: common::RelayContext,
     chat: String,
     account: String,
+    lease: String,
 }
 
 fn no_values(response: &Value) {
@@ -35,7 +36,7 @@ fn target(request: &str) -> Value {
 }
 
 fn handoff(request: &str) -> Value {
-    json!({ "plugin": "onepassword", "browserHandoff": target(request) })
+    json!({ "action": "fill", "target": target(request) })
 }
 
 impl Browser {
@@ -48,13 +49,29 @@ impl Browser {
             .unwrap();
         let chat = text(&run, "chatId").to_owned();
         let account = text(&production_account(&f.s).await, "id").to_owned();
+        let pull =
+            f.s.browser_profiles
+                .handle_channel(&f.s, &f.bearer, &json!({ "action": "pull_start" }))
+                .await
+                .unwrap();
         Self {
+            lease: text(&pull, "leaseId").to_owned(),
             f,
             app,
             owner,
             chat,
             account,
         }
+    }
+
+    async fn fill(&self, mut body: Value) -> Result<Value, u16> {
+        body["leaseId"] = json!(self.lease);
+        self.f
+            .s
+            .browser_profiles
+            .handle_channel(&self.f.s, &self.f.bearer, &body)
+            .await
+            .map_err(|e| e.status)
     }
 
     async fn post_as(
@@ -106,19 +123,36 @@ impl Browser {
         response["structuredContent"].clone()
     }
 
-    fn approval(&self, request: &str) -> Value {
+    async fn verification(&self, reference: &str) -> Value {
+        let result = self
+            .post(
+                REFERENCES,
+                json!({
+                    "action": "validate",
+                    "accountId": self.account,
+                    "reference": reference,
+                }),
+            )
+            .await;
+        assert_eq!(result["valid"], true);
+        assert!(result["verification"].is_string());
+        result["verification"].clone()
+    }
+
+    async fn approval(&self, request: &str) -> Value {
         json!({
             "requestId": request,
             "action": "approve",
             "accountId": self.account,
             "reference": FIELD,
+            "verification": self.verification(FIELD).await,
         })
     }
 
     async fn approved(&self) -> String {
         let request = id();
         assert_eq!(self.create(&request).await["status"], "pending");
-        let result = self.post(REQUESTS, self.approval(&request)).await;
+        let result = self.post(REQUESTS, self.approval(&request).await).await;
         assert_eq!(result["status"], "approved");
         assert!(!result.to_string().contains(FIELD));
         request
@@ -150,7 +184,7 @@ async fn consent_is_atomic_bound_to_the_exact_target_and_usable_only_once() {
     let first = b.create(&request).await;
     assert_eq!(first["status"], "pending");
     assert_eq!(first, b.create(&request).await);
-    assert_eq!(run(&b.f, handoff(&request)).await, Err(403));
+    assert_eq!(b.fill(handoff(&request)).await, Err(403));
     for (field, invalid) in [
         ("origin", "https://elsewhere.test"),
         ("selector", "#other"),
@@ -166,9 +200,10 @@ async fn consent_is_atomic_bound_to_the_exact_target_and_usable_only_once() {
     let list = b.post(REQUESTS, json!({ "action": "list" })).await;
     assert_eq!(list["requests"], json!([first]));
 
+    let body = b.approval(&request).await;
     let (a, c) = tokio::join!(
-        b.post_as(&b.owner, REQUESTS, b.approval(&request)),
-        b.post_as(&b.owner, REQUESTS, b.approval(&request)),
+        b.post_as(&b.owner, REQUESTS, body.clone()),
+        b.post_as(&b.owner, REQUESTS, body),
     );
     let mut statuses = [a.0, c.0];
     statuses.sort();
@@ -177,21 +212,31 @@ async fn consent_is_atomic_bound_to_the_exact_target_and_usable_only_once() {
 
     for (field, replacement) in [("origin", "https://elsewhere.test"), ("selector", "#other")] {
         let mut altered = handoff(&request);
-        altered["browserHandoff"][field] = replacement.into();
-        assert_eq!(run(&b.f, altered).await, Err(403));
+        altered["target"][field] = replacement.into();
+        assert_eq!(b.fill(altered).await, Err(403));
     }
-    let other = common::bearer_for_agent(&b.f.s, MAIN_AGENT_ID, "Different chat").await;
+    let mut invalid = handoff(&request);
+    invalid["leaseId"] = json!(id());
     assert!(
         b.f.s
-            .plugins
-            .command(&b.f.s, &other, &handoff(&request))
+            .browser_profiles
+            .handle_channel(&b.f.s, &b.f.bearer, &invalid)
             .await
             .is_err()
     );
-    let (a, c) = tokio::join!(run(&b.f, handoff(&request)), run(&b.f, handoff(&request)),);
+    invalid["leaseId"] = json!(b.lease);
+    let other = common::bearer_for_agent(&b.f.s, MAIN_AGENT_ID, "Different chat").await;
+    assert!(
+        b.f.s
+            .browser_profiles
+            .handle_channel(&b.f.s, &other, &invalid)
+            .await
+            .is_err()
+    );
+    let (a, c) = tokio::join!(b.fill(handoff(&request)), b.fill(handoff(&request)),);
     assert_ne!(a.is_ok(), c.is_ok());
     assert_eq!(a.or(c).unwrap()["value"], "secret-with-no-newline");
-    assert!(run(&b.f, handoff(&request)).await.is_err());
+    assert!(b.fill(handoff(&request)).await.is_err());
     b.assert_status(&request, "consumed").await;
     assert_eq!(b.create(&request).await["status"], "consumed");
     let after = b.f.s.chat_detail(&b.chat).await.unwrap();
@@ -215,17 +260,19 @@ async fn failures_allow_retry_but_revocation_during_a_read_wins() {
     let b = Browser::new().await;
     let request = b.approved().await;
     write_program(&b.f.program, "#!/bin/sh\necho hidden-secret >&2\nexit 1\n");
+    let mut body = handoff(&request);
+    body["leaseId"] = json!(b.lease);
     let error =
         b.f.s
-            .plugins
-            .command(&b.f.s, &b.f.bearer, &handoff(&request))
+            .browser_profiles
+            .handle_channel(&b.f.s, &b.f.bearer, &body)
             .await
             .unwrap_err();
     no_values(&json!(error.message));
     b.assert_status(&request, "approved").await;
     write_program(&b.f.program, OP);
     assert_eq!(
-        run(&b.f, handoff(&request)).await.unwrap()["value"],
+        b.fill(handoff(&request)).await.unwrap()["value"],
         "secret-with-no-newline"
     );
 
@@ -249,10 +296,10 @@ async fn failures_allow_retry_but_revocation_during_a_read_wins() {
         .await;
         std::fs::write(&released, "").unwrap();
     };
-    let (result, ()) = tokio::join!(run(&b.f, handoff(&request)), revoke);
+    let (result, ()) = tokio::join!(b.fill(handoff(&request)), revoke);
     assert!(result.is_err());
     b.assert_status(&request, "revoked").await;
-    assert!(run(&b.f, handoff(&request)).await.is_err());
+    assert!(b.fill(handoff(&request)).await.is_err());
 }
 
 #[tokio::test]
@@ -263,15 +310,17 @@ async fn withdrawal_denial_expiry_and_grant_loss_prevent_future_use() {
     b.post(REQUESTS, json!({ "action": "deny", "requestId": request }))
         .await;
     b.assert_status(&request, "denied").await;
-    assert!(run(&b.f, handoff(&request)).await.is_err());
-    let (status, _) = b.post_as(&b.owner, REQUESTS, b.approval(&request)).await;
+    assert!(b.fill(handoff(&request)).await.is_err());
+    let (status, _) = b
+        .post_as(&b.owner, REQUESTS, b.approval(&request).await)
+        .await;
     assert_eq!(status, StatusCode::CONFLICT);
 
     let request = b.approved().await;
     b.workspace(json!({ "action": "withdraw", "requestId": request }))
         .await;
     b.assert_status(&request, "withdrawn").await;
-    assert!(run(&b.f, handoff(&request)).await.is_err());
+    assert!(b.fill(handoff(&request)).await.is_err());
 
     let request = b.approved().await;
     let key = format!("secret-request:{}:{request}", b.chat);
@@ -279,7 +328,7 @@ async fn withdrawal_denial_expiry_and_grant_loss_prevent_future_use() {
     expired["expires_at"] = json!(1);
     b.f.s.store.set(&key, expired, None).await.unwrap();
     b.assert_status(&request, "expired").await;
-    assert!(run(&b.f, handoff(&request)).await.is_err());
+    assert!(b.fill(handoff(&request)).await.is_err());
 
     let request = b.approved().await;
     for enabled in [false, true] {
@@ -292,8 +341,55 @@ async fn withdrawal_denial_expiry_and_grant_loss_prevent_future_use() {
         .await
         .unwrap();
         b.assert_status(&request, "revoked").await;
-        assert!(run(&b.f, handoff(&request)).await.is_err());
+        assert!(b.fill(handoff(&request)).await.is_err());
     }
+}
+
+#[tokio::test]
+async fn validation_is_bound_to_the_source_connection_and_current_agent_grant() {
+    let b = Browser::new().await;
+    let pending = id();
+    b.create(&pending).await;
+    let approval = b.approval(&pending).await;
+    let mut stale = approval.clone();
+    stale["reference"] = json!("op://vault/item/other");
+    assert_eq!(
+        b.post_as(&b.owner, REQUESTS, stale).await.0,
+        StatusCode::CONFLICT
+    );
+
+    for enabled in [false, true] {
+        connections::set_enabled(
+            &b.f.s,
+            "onepassword",
+            &b.account,
+            &cairn_contracts::PluginEnabledInput { enabled },
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(
+        b.post_as(&b.owner, REQUESTS, approval).await.0,
+        StatusCode::CONFLICT
+    );
+    b.assert_status(&pending, "pending").await;
+
+    let approval = b.approval(&pending).await;
+    let approved = b.approved().await;
+    b.f.s
+        .agent_fixture(
+            json!({ "access": { "browser": false, "installation": true } }),
+            Some(MAIN_AGENT_ID),
+        )
+        .await
+        .unwrap();
+    assert!(!b.post_as(&b.owner, REQUESTS, approval).await.0.is_success());
+    let list = b.post(REQUESTS, json!({ "action": "list" })).await;
+    assert_eq!(list["requests"].as_array().unwrap().len(), 2);
+    for entry in list["requests"].as_array().unwrap() {
+        assert_eq!(entry["status"], "revoked");
+    }
+    assert!(b.fill(handoff(&approved)).await.is_err());
 }
 
 #[tokio::test]
@@ -314,7 +410,7 @@ async fn only_the_owner_can_approve_and_only_with_an_existing_grant() {
     let member =
         common::RelayContext::new(&common::relay_fixture::member_context(&b.f.s, "member").await);
     for (path, body) in [
-        (REQUESTS, b.approval(&request)),
+        (REQUESTS, b.approval(&request).await),
         (REFERENCES, json!({ "action": "list" })),
     ] {
         assert_eq!(
@@ -322,7 +418,7 @@ async fn only_the_owner_can_approve_and_only_with_an_existing_grant() {
             StatusCode::FORBIDDEN
         );
     }
-    let mut invalid = b.approval(&request);
+    let mut invalid = b.approval(&request).await;
     invalid["accountId"] = private["id"].clone();
     assert_eq!(
         b.post_as(&b.owner, REQUESTS, invalid).await.0,
@@ -340,7 +436,10 @@ async fn only_the_owner_can_approve_and_only_with_an_existing_grant() {
         b.post_as(&b.owner, REFERENCES, validate).await.0,
         StatusCode::FORBIDDEN
     );
-    assert_eq!(b.workspace(b.approval(&request)).await["isError"], true);
+    assert_eq!(
+        b.workspace(b.approval(&request).await).await["isError"],
+        true
+    );
     b.f.s
         .chat_send(
             &b.chat,
@@ -349,7 +448,7 @@ async fn only_the_owner_can_approve_and_only_with_an_existing_grant() {
         .await
         .unwrap();
     b.assert_status(&request, "pending").await;
-    assert!(run(&b.f, handoff(&request)).await.is_err());
+    assert!(b.fill(handoff(&request)).await.is_err());
 }
 
 #[tokio::test]
@@ -369,10 +468,7 @@ async fn reference_browsing_and_validation_return_only_metadata_or_a_verdict() {
         "accountId": b.account,
         "reference": FIELD,
     });
-    assert_eq!(
-        b.post(REFERENCES, validate.clone()).await,
-        json!({ "valid": true })
-    );
+    assert_eq!(b.post(REFERENCES, validate.clone()).await["valid"], true);
     for reference in [
         "password",
         "op://vault//field",
@@ -409,6 +505,7 @@ async fn changing_or_deleting_a_profile_requires_the_current_dependency_set() {
     let mut save = json!({
         "action": "save",
         "name": "Login",
+        "verification": b.verification(FIELD).await,
         "reference": FIELD,
         "accountId": b.account,
     });
@@ -426,6 +523,7 @@ async fn changing_or_deleting_a_profile_requires_the_current_dependency_set() {
             "action": "approve",
             "requestId": request,
             "profileId": profile["profileId"],
+            "verification": b.verification(profile["reference"].as_str().unwrap()).await,
             "revision": profile["revision"],
         });
         b.post(REQUESTS, approval.clone()).await;
@@ -434,6 +532,7 @@ async fn changing_or_deleting_a_profile_requires_the_current_dependency_set() {
             let mut change = save.clone();
             change["name"] = "Updated".into();
             change["reference"] = "op://vault/item/other".into();
+            change["verification"] = b.verification("op://vault/item/other").await;
             change
         } else {
             json!({ "action": "delete" })
@@ -455,7 +554,7 @@ async fn changing_or_deleting_a_profile_requires_the_current_dependency_set() {
         edit["revision"] = selected["revision"].clone();
         b.post(REFERENCES, edit).await;
         b.assert_status(&request, "revoked").await;
-        assert!(run(&b.f, handoff(&request)).await.is_err());
+        assert!(b.fill(handoff(&request)).await.is_err());
         let next = id();
         b.create(&next).await;
         approval["requestId"] = next.into();
@@ -501,7 +600,7 @@ async fn changing_or_deleting_a_profile_requires_the_current_dependency_set() {
     ungranted["action"] = "create".into();
     assert_eq!(b.workspace(ungranted).await["isError"], true);
     b.assert_status(&request, "revoked").await;
-    assert!(run(&b.f, handoff(&request)).await.is_err());
+    assert!(b.fill(handoff(&request)).await.is_err());
 }
 
 #[tokio::test]
@@ -521,12 +620,12 @@ async fn both_management_tools_can_validate_and_revoke_but_never_approve() {
         let result = call(references, profile.clone()).await;
         no_values(&result);
         assert_eq!(
-            result["result"]["structuredContent"]["result"],
-            json!({ "valid": true })
+            result["result"]["structuredContent"]["result"]["valid"],
+            true
         );
         let request = id();
         b.create(&request).await;
-        let mut approval = b.approval(&request);
+        let mut approval = b.approval(&request).await;
         approval["chatId"] = json!(b.chat);
         let denied = call(requests, approval.clone()).await;
         assert_eq!(denied["result"]["isError"], true);
@@ -552,7 +651,7 @@ async fn both_management_tools_can_validate_and_revoke_but_never_approve() {
         .await;
         assert_ne!(revoke["result"]["isError"], true);
         b.assert_status(&request, "revoked").await;
-        assert!(run(&b.f, handoff(&request)).await.is_err());
+        assert!(b.fill(handoff(&request)).await.is_err());
     }
     let read = common::relay_fixture::grant(&b.f.s, &["read"]).await;
     let other = common::installation_token(&b.f.s).await;

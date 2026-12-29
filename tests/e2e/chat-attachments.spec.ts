@@ -326,14 +326,15 @@ test('pasted secrets are replaced before the first draft write and need explicit
   const chat = await workspace.api('/api/chats', 'POST', {})
   await workspace.api(`/api/chats/${chat.id}/pause`, 'POST', { paused: true })
   const fixture = 'ghp_0123456789abcdefghij'
-  await page.addInitScript((fixture) => {
+  const manual = 'unrecognized example'
+  await page.addInitScript(({ fixture, manual }) => {
     const save = Storage.prototype.setItem
     Storage.prototype.setItem = function (key, value) {
-      if (String(value).includes(fixture))
+      if (String(value).includes(fixture) || String(value).includes(manual))
         document.documentElement.dataset.unsafeDraft = 'true'
       return save.call(this, key, value)
     }
-  }, fixture)
+  }, { fixture, manual })
   await signIn(page, `/chats/${chat.id}`)
   const composer = page.getByRole('textbox', { name: 'Message', exact: true })
   const paste = (text: string) => composer.evaluate((field, text) => {
@@ -364,9 +365,14 @@ test('pasted secrets are replaced before the first draft write and need explicit
   await page.getByRole('button', { name: 'Add images or files', exact: true }).click()
   await page.getByRole('menuitem', { name: 'Hide next paste' }).click()
   await composer.evaluate((field: HTMLTextAreaElement) => field.setSelectionRange(field.value.length, field.value.length))
-  expect(await paste('unrecognized example')).toBe(true)
-  await expect(composer).toHaveValue(`${safe}⟦hidden⟧`)
+  expect(await paste(manual)).toBe(true)
+  await expect(composer).toHaveValue(`${safe}⟦hidden 4⟧`)
+  await expect(page.getByRole('checkbox', { name: /hidden 4/ })).toHaveCount(1)
+  await expect(page.locator('html')).not.toHaveAttribute('data-unsafe-draft', 'true')
+  await page.getByRole('button', { name: 'Remove ⟦hidden 2⟧' }).click()
+  const redacted = `${safe.replace('⟦hidden 2⟧', '')}⟦hidden 4⟧`
+  await expect(composer).toHaveValue(redacted)
   await page.getByRole('button', { name: 'Queue', exact: true }).click()
   await expect.poll(() => workspace.service.store.chatMessages(chat.id)).toHaveLength(1)
-  expect((await workspace.api(`/api/chats/${chat.id}`)).messages[0].text).toBe(`${safe}⟦hidden⟧`)
+  expect((await workspace.api(`/api/chats/${chat.id}`)).messages[0].text).toBe(redacted)
 })

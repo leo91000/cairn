@@ -26,7 +26,6 @@ export function resolveChannelToken(raw = process.env.CAIRN_MCP_RUN_TOKEN) {
 async function pluginCommand({
   command,
   args,
-  browserHandoff,
   origin,
   token,
   fetchImpl,
@@ -37,12 +36,7 @@ async function pluginCommand({
       'authorization': `Bearer ${token}`,
       'content-type': 'application/json',
     },
-    body: JSON.stringify({
-      plugin: 'onepassword',
-      command,
-      args,
-      browserHandoff,
-    }),
+    body: JSON.stringify({ plugin: 'onepassword', command, args }),
     redirect: 'error',
     signal: AbortSignal.timeout(30000),
   })
@@ -112,28 +106,6 @@ export async function readSecretReference({
   })
   if (payload?.output !== 'secret' || typeof payload?.value !== 'string')
     throw new Error('Secret reference did not return a secret value.')
-
-  return payload.value
-}
-
-// Only the private channel receives this response. Never propagate provider
-// messages, response bodies or transport errors to the tool.
-export async function readApprovedSecret({
-  requestId,
-  pageOrigin,
-  selector,
-  origin = resolveChannelOrigin(),
-  token = resolveChannelToken(),
-  fetchImpl = globalThis.fetch,
-}) {
-  const payload = await pluginCommand({
-    browserHandoff: { requestId, origin: pageOrigin, selector },
-    origin,
-    token,
-    fetchImpl,
-  }).catch(() => null)
-  if (payload?.output !== 'secret' || typeof payload.value !== 'string' || payload.value.length < 3)
-    throw new Error('Private fill unavailable. Check the request status and destination. Never ask for the value in chat.')
 
   return payload.value
 }

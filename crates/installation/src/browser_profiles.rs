@@ -828,6 +828,17 @@ impl BrowserProfiles {
             "push_start" => self.push_start(&agent_id, &chat_id, body),
             "push_chunk" => self.push_chunk(&agent_id, &chat_id, body),
             "push_commit" => self.push_commit(s, bearer, &agent_id, &chat_id, body).await,
+            "fill" => {
+                self.heartbeat(&agent_id, &chat_id, body)?;
+                let secret = Box::pin(crate::secret_handoff::fill(
+                    s,
+                    bearer,
+                    body["target"].clone(),
+                ))
+                .await?;
+                self.heartbeat(&agent_id, &chat_id, body)?;
+                Ok(secret)
+            }
             "heartbeat" => self.heartbeat(&agent_id, &chat_id, body),
             _ => Err(Error::bad("Unknown browser profile action.")),
         }

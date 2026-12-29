@@ -6,7 +6,10 @@ import kotlinx.serialization.json.Json
 /** Use the same ordered formats for composing locally and for the server's final check. */
 internal val sensitiveText by lazy {
     val formats = Json.decodeFromString<Map<String, String>>(BuildConfig.SENSITIVE_PATTERNS)
-    Regex(formats.values.joinToString("|"), RegexOption.IGNORE_CASE)
+    // The quoted assignment's alternatives never consume an unescaped closing quote.
+    // Possessive repetition preserves its matches and avoids a JVM stack frame per character.
+    val pattern = formats.values.joinToString("|").replace("){5,}", "){5,}+")
+    Regex(pattern, RegexOption.IGNORE_CASE)
 }
 
 internal val hiddenMarker = Regex("⟦masqué [0-9]+⟧")

@@ -17,18 +17,30 @@ export function secretDraft(detected: (count: number) => void) {
   const hideNext = ref(false)
   let serial = 0
 
-  function edit(text: string) {
+  const reviewItems = computed(() => {
+    const active = new Map(detections.value.map(entry => [entry.marker, entry]))
+    return [...new Set(safe.value.match(markers))].map(marker => ({ marker, entry: active.get(marker) }))
+  })
+
+  function capture(value: string, reserved: Set<string>) {
+    let marker: string
+    do {
+      marker = `⟦hidden ${++serial}⟧`
+    } while (reserved.has(marker))
+
+    values.set(marker, value)
+    return marker
+  }
+
+  function edit(text: string, manual?: { marker: string, value: string }) {
     const reserved = new Set(text.match(markers))
     let count = 0
     const next = redactSecrets(text, (value) => {
-      let marker: string
-      do {
-        marker = `⟦hidden ${++serial}⟧`
-      } while (reserved.has(marker))
-
-      values.set(marker, value)
       count++
-      return marker
+      // A quoted password assignment can match around the newly hidden paste.
+      // Keep that paste in the single outer detection, never resolve old markers.
+      const original = manual ? value.replace(manual.marker, () => manual.value) : value
+      return capture(original, reserved)
     })
     // An edited or duplicated marker can no longer identify one place to send.
     const unique = new Set<string>()
@@ -55,26 +67,48 @@ export function secretDraft(detected: (count: number) => void) {
     hideNext.value = false
   }
 
+  // Drafts can share the same marker text, even within a single mounted chat view.
+  function restore(text: string) {
+    forget()
+    edit(text)
+  }
+
+  function remove(marker: string) {
+    if (reviewItems.value.some(item => item.marker === marker))
+      edit(safe.value.replaceAll(marker, ''))
+  }
+
+  function hide(before: string, text: string, after: string) {
+    hideNext.value = false
+    const marker = capture(text, new Set((before + after).match(markers)))
+    edit(before + marker + after, { marker, value: text })
+  }
+
   function paste(event: ClipboardEvent) {
     const field = event.target
     const data = event.clipboardData
-    if (!(field instanceof HTMLTextAreaElement) || field.disabled || !data || data.files.length)
+    if (!(field instanceof HTMLTextAreaElement) || field.disabled || data?.files.length)
       return
 
-    const text = data.getData('text/plain').replace(/\r\n?/g, '\n')
-    if (!text)
+    const text = data?.getData('text/plain').replace(/\r\n?/g, '\n')
+    if (!text) {
+      if (hideNext.value)
+        event.preventDefault()
       return
+    }
 
     const before = field.value.slice(0, field.selectionStart)
     const after = field.value.slice(field.selectionEnd)
-    const next = before + (hideNext.value ? '⟦hidden⟧' : text) + after
+    const next = before + text + after
     if (!hideNext.value && redactSecrets(next) === next)
       return
 
     // Intercept the whole paste before native maxlength truncation or undo history.
     event.preventDefault()
-    hideNext.value = false
-    edit(next)
+    if (hideNext.value)
+      hide(before, text, after)
+    else
+      edit(next)
     field.value = safe.value
     const caret = safe.value.endsWith(after) ? safe.value.length - after.length : safe.value.length
     field.setSelectionRange(caret, caret)
@@ -100,7 +134,11 @@ export function secretDraft(detected: (count: number) => void) {
   return {
     draft: computed({ get: () => safe.value, set: edit }),
     detections,
+    reviewItems,
+    remove,
+    hide,
     hideNext,
+    restore,
     paste,
     forget,
     prepare,

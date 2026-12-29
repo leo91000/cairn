@@ -266,7 +266,8 @@ class PostHogClient(
     internal fun secretReferenceChecked(success: Boolean) =
         track("secret_reference_checked", mapOf("success" to success))
 
-    internal fun secretReferenceSaved(updated: Boolean) = track("secret_reference_saved", mapOf("updated" to updated))
+    internal fun secretReferenceSaved(updated: Boolean) =
+        track("secret_reference_saved", mapOf("updated" to updated))
 
     // Correlation lives only in this client. Neither ID goes into the event.
     internal fun turnSent(chatId: String, messageId: String) {

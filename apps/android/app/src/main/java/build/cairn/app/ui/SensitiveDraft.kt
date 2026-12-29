@@ -40,6 +40,7 @@ internal class SensitiveDraft : InputTransformation {
     override fun TextFieldBuffer.transformInput() {
         val candidate = asCharSequence().toString()
         if (candidate == originalText.toString()) return
+        revoke()
         val markers = hiddenMarker.findAll(candidate).map { it.value }.toSet()
         values.keys.retainAll(markers)
         val replacements =
@@ -57,8 +58,10 @@ internal class SensitiveDraft : InputTransformation {
     }
 
     fun hide(field: TextFieldState, value: String) {
+        revoke()
         field.edit {
-            val marker = capture(value, hiddenMarker.findAll(asCharSequence()).map { it.value }.toSet())
+            val marker =
+                capture(value, hiddenMarker.findAll(asCharSequence()).map { it.value }.toSet())
             val start = selection.min
             replace(start, selection.max, marker)
             selection = TextRange(start + marker.length)
@@ -106,18 +109,19 @@ internal class SensitiveDraft : InputTransformation {
         Analytics.secretReviewed("remove")
     }
 
-    fun ready(text: String) =
-        !sensitiveText.containsMatchIn(text) &&
-            hiddenMarker.findAll(text).all { included(it.value, text) }
+    fun ready(text: String) = !sensitiveText.containsMatchIn(text)
 
     fun forDelivery(text: String, body: String): String {
         require(ready(text) && !sensitiveText.containsMatchIn(body)) {
             "Vérifiez les passages masqués avant l’envoi."
         }
-        return hiddenMarker.replace(body) {
-            require(included(it.value, text))
-            values.getValue(it.value)
-        }
+        val delivery =
+            hiddenMarker.replace(body) {
+                if (included(it.value, text)) values.getValue(it.value) else it.value
+            }
+        // A retry requires fresh confirmation even when the previous response was lost.
+        revoke()
+        return delivery
     }
 }
 
@@ -136,7 +140,7 @@ internal fun SensitiveDraftReview(composer: ComposerState, enabled: Boolean) {
         Icon(CairnIcons.Key, null, Modifier.size(18.dp))
         Spacer(Modifier.width(6.dp))
         Text(
-            if (review.ready(text)) "Envoi en clair confirmé · Vérifier"
+            if (markers.any { review.included(it, text) }) "Envoi en clair confirmé · Vérifier"
             else "Passages masqués (${markers.size}) · Vérifier"
         )
     }
@@ -148,13 +152,13 @@ internal fun SensitiveDraftReview(composer: ComposerState, enabled: Boolean) {
             text = {
                 Column(Modifier.verticalScroll(rememberScrollState())) {
                     Text(
-                        "La détection est partielle. Pour un vrai secret, utilisez une demande privée 1Password. Chaque passage confirmé sera envoyé en clair et enregistré dans l’historique."
+                        "Les passages restent masqués à l’envoi. La détection est partielle. Pour un secret, utilisez une demande privée 1Password. Chaque passage confirmé sera envoyé en clair une fois et enregistré dans l’historique."
                     )
                     markers.forEach { marker ->
                         Spacer(Modifier.height(12.dp))
                         Text(marker, style = MaterialTheme.typography.titleMedium)
                         if (!review.canInclude(marker, text))
-                            Text("Valeur oubliée ou repère copié. Retirez ce passage.")
+                            Text("Valeur oubliée ou repère copié. Ce passage restera masqué.")
                         else if (review.included(marker, text)) Text("Envoi en clair confirmé")
                         else
                             TextButton(

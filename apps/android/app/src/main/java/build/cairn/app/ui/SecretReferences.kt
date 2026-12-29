@@ -79,18 +79,25 @@ internal suspend fun verifyReference(
     api: CairnApi,
     agentId: String,
     value: ReferenceSelection,
-): Boolean {
-    val valid =
+): CheckedReference? {
+    val result =
         try {
-            api.references<JsonObject>(agentId, "validate") { value.write(this) }["valid"] ==
-                JsonPrimitive(true)
+            val response = api.references<JsonObject>(agentId, "validate") { value.write(this) }
+            val proof = response["verification"] as? JsonPrimitive
+            if (
+                response["valid"] == JsonPrimitive(true) &&
+                    proof?.isString == true &&
+                    proof.content.isNotBlank()
+            )
+                CheckedReference(value, proof.content)
+            else null
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
-            false
+            null
         }
-    Analytics.secretReferenceChecked(valid)
-    return valid
+    Analytics.secretReferenceChecked(result != null)
+    return result
 }
 
 @Composable
@@ -101,7 +108,7 @@ internal fun ReferencePicker(
     initial: ReferenceSelection,
     enabled: Boolean,
     offerProfiles: Boolean,
-    verified: (ReferenceSelection?) -> Unit,
+    verified: (CheckedReference?) -> Unit,
 ) {
     var value by remember { mutableStateOf(initial) }
     fun choose(next: ReferenceSelection) {
@@ -142,10 +149,13 @@ internal fun ReferencePicker(
         if (value.accountId.isBlank()) return
         key(value.accountId) {
             var browsing by remember { mutableStateOf(false) }
-            TextButton(onClick = {
-                browsing = !browsing
-                if (browsing) choose(ReferenceSelection(value.accountId))
-            }, enabled = enabled) {
+            TextButton(
+                onClick = {
+                    browsing = !browsing
+                    if (browsing) choose(ReferenceSelection(value.accountId))
+                },
+                enabled = enabled,
+            ) {
                 Text(if (browsing) "Fermer le sélecteur" else "Parcourir les coffres")
             }
             if (browsing)
@@ -154,7 +164,17 @@ internal fun ReferencePicker(
                     browsing = false
                 }
         }
-        if (value.reference.isNotEmpty()) Text(value.reference)
+        Field(
+            "Référence op://",
+            value.reference,
+            { choose(ReferenceSelection(value.accountId, protectedComment(it).trim())) },
+            enabled = enabled,
+            keyboardOptions = InputKeyboards.Password,
+        )
+        Text(
+            "Saisissez uniquement la référence du champ. Ne collez jamais sa valeur.",
+            style = MaterialTheme.typography.bodySmall,
+        )
     } else {
         Text(catalog.accounts.find { it.id == value.accountId }?.name ?: "Compte indisponible")
         Text(value.reference)
@@ -168,13 +188,16 @@ internal fun ReferencePicker(
                 val result = verifyReference(api, agentId, candidate)
                 coroutineContext.ensureActive()
                 if (candidate == value) {
-                    valid = result
-                    verified(candidate.takeIf { result })
+                    valid = result != null
+                    verified(result)
                     checking = false
                 }
             }
         TextButton(
-            onClick = { verified(null); checking = true },
+            onClick = {
+                verified(null)
+                checking = true
+            },
             enabled = enabled && value.complete && !checking,
         ) {
             Text(if (checking) "Vérification…" else "Vérifier la référence")
@@ -284,7 +307,7 @@ private fun ProfileEditor(
     var profile by remember { mutableStateOf<SecretProfile?>(null) }
     var name by remember { mutableStateOf("") }
     var initial by remember { mutableStateOf(ReferenceSelection()) }
-    var checked by remember { mutableStateOf<ReferenceSelection?>(null) }
+    var checked by remember { mutableStateOf<CheckedReference?>(null) }
     var failed by remember { mutableStateOf(false) }
     var deleting by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
@@ -298,7 +321,7 @@ private fun ProfileEditor(
                     current?.let { identify(it) }
                     if (action == "save") {
                         put("name", name.trim())
-                        checkNotNull(checked).write(this)
+                        checkNotNull(checked).write(this, approval = false)
                     }
                 }
                 if (action == "save") Analytics.secretReferenceSaved(current != null)
@@ -368,7 +391,7 @@ private fun ProfileEditor(
             !busy &&
                 name.isNotBlank() &&
                 checked != null &&
-                catalog.accounts.any { it.id == checked?.accountId },
+                catalog.accounts.any { it.id == checked?.selection?.accountId },
     ) {
         Text("Enregistrer la référence")
     }

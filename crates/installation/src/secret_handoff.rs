@@ -69,6 +69,8 @@ impl Target {
 #[derive(Clone, Serialize, Deserialize)]
 struct Request {
     agent: String,
+    revision: String,
+    lineage: Vec<(String, String)>,
     target: Target,
     status: Status,
     expires_at: i64,
@@ -77,11 +79,9 @@ struct Request {
 #[derive(Serialize, Deserialize, PartialEq)]
 struct Approval {
     agent: String,
-    revision: String,
     connection_revision: String,
     profile: Option<String>,
     source: Source,
-    lineage: Vec<(String, String)>,
 }
 
 fn denied() -> Error {
@@ -122,17 +122,36 @@ impl Request {
         })
     }
 
+    fn live(&self, db: &Db<'_>, chat: &str) -> Result<()> {
+        let run = db.run(chat)?.ok_or_else(denied)?;
+        let current = db.agent_snapshot(&self.agent)?.ok_or_else(denied)?;
+        let granted = &run["snapshot"]["agent"];
+        if self.revision != current["revision"]
+            || self.agent != granted["id"]
+            || crate::service::policy(&current)["browser"] != true
+            || crate::service::policy(granted)["browser"] != true
+            || self.lineage != crate::delegation::requester_profiles(db, &run)?
+        {
+            return Err(denied());
+        }
+        crate::delegation::authorize_run(db, &run)
+    }
+
     fn refresh(&mut self, db: &Db<'_>, chat: &str, agent_id: &str) -> Result<()> {
         if !matches!(self.status, Status::Pending | Status::Approved) {
             return Ok(());
         }
         if self.expires_at <= now() {
             self.status = Status::Expired;
-        } else if self.agent != agent_id {
+        } else if self.agent != agent_id || self.live(db, chat).is_err() {
             self.status = Status::Revoked;
         } else if self.status == Status::Approved {
             let approval = db.kv_as::<Approval>(&approval_key(chat, &self.target.request_id))?;
-            if !approval.is_some_and(|approval| approval.live(db, chat).is_ok()) {
+            if !approval.is_some_and(|approval| {
+                approval.agent == self.agent
+                    && account(db, &self.agent, &approval.source.account_id)
+                        .is_ok_and(|instance| instance.revision == approval.connection_revision)
+            }) {
                 self.status = Status::Revoked;
             }
         }
@@ -152,21 +171,6 @@ impl Request {
         self.status = status;
         db.delete(&approval_key(chat, &self.target.request_id))?;
         db.set_as(&key(chat, &self.target.request_id), self, None)
-    }
-}
-
-impl Approval {
-    fn live(&self, db: &Db<'_>, chat: &str) -> Result<()> {
-        let run = db.run(chat)?.ok_or_else(denied)?;
-        if self.agent != agent(db, chat)?
-            || self.revision != db.agent(&self.agent)?.ok_or_else(denied)?.revision
-            || self.connection_revision
-                != account(db, &self.agent, &self.source.account_id)?.revision
-            || self.lineage != crate::delegation::requester_profiles(db, &run)?
-        {
-            return Err(denied());
-        }
-        Ok(())
     }
 }
 
@@ -228,6 +232,8 @@ fn create(db: &Db<'_>, chat: &str, caller: &str, target: Target) -> Result<Value
     }
     let request = Request {
         agent: caller.to_owned(),
+        revision: db.agent(caller)?.ok_or_else(denied)?.revision,
+        lineage: crate::delegation::requester_profiles(db, &db.run(chat)?.ok_or_else(denied)?)?,
         target,
         status: Status::Pending,
         expires_at: now() + TTL,
@@ -332,26 +338,34 @@ pub(crate) async fn decide(s: &Service, input: Value) -> Result<Value> {
     let chat = text(&input, "chatId").to_owned();
     uuid(&chat)?;
     let request = parse(input["requestId"].clone())?;
+    let proof = if input["action"] == "approve" {
+        let run = s.store.run(&chat).await?;
+        // The owner may respond between turns. A live execution grant is
+        // required only at creation and consumption.
+        let proof = crate::capabilities::plugin_packages::Authority::default();
+        Some(crate::delegation::authorize_async_with(s, &run, proof).await?)
+    } else {
+        None
+    };
     s.store
         .transaction(move |db| {
             let action = text(&input, "action");
             if action != "approve" {
                 return cancel(db, &chat, &request, action);
             }
+            proof.ok_or_else(denied)?.authorize(db)?;
             let mut current = Request::load(db, &chat, &request)?;
             if current.status != Status::Pending {
                 return Err(conflict());
             }
             let agent = &current.agent;
             let (source, profile) = references::select(db, agent, &input)?;
-            let run = db.run(&chat)?.ok_or_else(denied)?;
+            source.require_verified(db, agent, text(&input, "verification"))?;
             let approval = Approval {
                 agent: agent.clone(),
-                revision: db.agent(agent)?.ok_or_else(denied)?.revision,
                 connection_revision: account(db, agent, &source.account_id)?.revision,
                 profile,
                 source,
-                lineage: crate::delegation::requester_profiles(db, &run)?,
             };
             db.set_as(
                 &approval_key(&chat, &request),

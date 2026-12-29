@@ -294,9 +294,14 @@ const restoringMotion = provideLiveMoments(
 )
 const textarea = ref<InstanceType<typeof SkillTextarea>>()
 const privacy = secretDraft(count => analytics.track('secret_detected', { count }))
-const { draft, detections, hideNext } = privacy
+const {
+  draft,
+  detections,
+  hideNext,
+  reviewItems,
+} = privacy
 
-watch([chatId, () => state.accountId, () => state.installationId, () => state.signingOut], privacy.forget, { flush: 'sync' })
+watch([chatId, draftAgent, draftProject, linkedProject, () => state.accountId, () => state.installationId, () => state.signingOut], privacy.forget, { flush: 'sync' })
 window.addEventListener('pagehide', privacy.forget)
 onBeforeUnmount(() => {
   window.removeEventListener('pagehide', privacy.forget)
@@ -310,9 +315,12 @@ function hidePaste() {
   textarea.value?.focus()
 }
 
-function discardSecrets() {
+function discardSecrets(marker?: string) {
   analytics.track('secret_reviewed', { action: 'remove' })
-  privacy.forget()
+  if (marker)
+    privacy.remove(marker)
+  else
+    privacy.forget()
 }
 
 const model = ref('')
@@ -652,6 +660,7 @@ function mayWorkIn(id: string, project: string) {
 let started = startingTarget()
 const agentId = ref(started.agentId)
 const projectId = ref(started.projectId)
+watch([agentId, projectId, editing], privacy.forget, { flush: 'sync' })
 const keepsStart = () => agentId.value === started.agentId && projectId.value === started.projectId
 
 // Only the reader's own choice changes where the message being written goes.
@@ -975,7 +984,7 @@ let readingRevision = 0
 const canFoldComposer = computed(() => !!detail.value && timeline.value.length > 0
   && !readOnly.value && !noAgent.value && !editing.value && !held.value && !pending.value.length
   && !responding.value && !quota.value && !detail.value.wakeup && !canStopRun(detail.value.execution) && !planning.value
-  && !detections.value.length && !hideNext.value && !attachments.value.length && !dragging.value && !submitting.value && !detail.value.codingAgentSwitch)
+  && !reviewItems.value.length && !hideNext.value && !attachments.value.length && !dragging.value && !submitting.value && !detail.value.codingAgentSwitch)
 const compactComposer = computed(() => canFoldComposer.value && !writing.value)
 
 watch(streamPath, () => {
@@ -1156,7 +1165,7 @@ function loadDraft({ keepPlanning = false, previousKey, afresh = false }: { keep
     const conversationText = window.location.pathname === '/chats'
       ? takeTransferredConversationText(draftScope.accountId, draftScope.installationId)
       : undefined
-    draft.value = conversationText ?? saved.text ?? ''
+    privacy.restore(conversationText ?? saved.text ?? '')
     if (saved.plan !== null || !keepPlanning)
       planning.value = saved.plan === 'true'
     if (conversationText !== undefined) {
@@ -1184,7 +1193,7 @@ const stopDraftCleanup = onDraftCleanup((matches) => {
   if (matches(draftKey)) {
     draftKey = ''
     draftEdited = false
-    draft.value = ''
+    privacy.restore('')
     planning.value = false
   }
 })
@@ -1363,6 +1372,7 @@ async function focusNewComposer(withContext = false) {
 }
 
 function replaceComposition() {
+  privacy.forget()
   const generation = ++compositionGeneration
   busy.value = false
   submitting.value = false
@@ -3020,7 +3030,7 @@ function key(event: KeyboardEvent) {
                 <p v-if="goalHint" class="mb-1.5! px-2 text-xs text-muted" data-testid="goal-hint">
                   {{ goalHint }}
                 </p>
-                <div v-if="detections.length || hideNext" class="mb-2 grid max-h-36 gap-2 overflow-auto rounded-xl bg-soft p-2 text-xs">
+                <div v-if="reviewItems.length || hideNext" class="mb-2 grid max-h-36 gap-2 overflow-auto rounded-xl bg-soft p-2 text-xs">
                   <p role="status">
                     {{ hideNext ? 'Your next text paste will be hidden.' : 'Possible secrets removed. Only the numbered markers will be saved in drafts.' }}
                     <button
@@ -3033,16 +3043,29 @@ function key(event: KeyboardEvent) {
                     </button>
                     Detection can miss secrets. For passwords, ask the agent to request a private 1Password fill.
                   </p>
-                  <div v-if="detections.length" class="flex flex-wrap items-center gap-2">
-                    <label v-for="entry in detections" :key="entry.marker" class="inline-flex! flex-row! items-center gap-1 rounded-full border border-line bg-surface px-2 py-1 text-xs!">
-                      <input v-model="entry.include" type="checkbox" :disabled="busy">
-                      {{ entry.marker }} · Not a secret, include on send
-                    </label>
+                  <div v-if="reviewItems.length" class="flex flex-wrap items-center gap-2">
+                    <div v-for="{ marker, entry } in reviewItems" :key="marker" class="inline-flex flex-wrap items-center gap-2 rounded-xl border border-line bg-surface px-2 py-1">
+                      <label v-if="entry" class="inline-flex! flex-row! items-center gap-1 text-xs!">
+                        <input v-model="entry.include" type="checkbox" :disabled="busy">
+                        {{ marker }} · Not a secret, include on send
+                      </label>
+                      <span v-else>{{ marker }} · Original forgotten</span>
+                      <button
+                        type="button"
+                        class="font-semibold text-accent"
+                        :aria-label="`Remove ${marker}`"
+                        :disabled="busy"
+                        @click="discardSecrets(marker)"
+                      >
+                        Remove
+                      </button>
+                    </div>
                     <button
+                      v-if="detections.length"
                       type="button"
                       class="font-semibold text-accent"
                       :disabled="busy"
-                      @click="discardSecrets"
+                      @click="discardSecrets()"
                     >
                       Forget originals
                     </button>

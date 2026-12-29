@@ -44,6 +44,7 @@ import {
   packProfileDirectory,
   pullProfile,
   pushProfile,
+  readApprovedSecret,
   unpackProfileArchive,
 } from '../../deploy/browser/lib/profile.mjs'
 import {
@@ -52,7 +53,7 @@ import {
   sanitizeUrlsInText,
   SecretRedactor,
 } from '../../deploy/browser/lib/redaction.mjs'
-import { readApprovedSecret, readSecretReference, resolveChannelOrigin } from '../../deploy/browser/lib/secret-bridge.mjs'
+import { readSecretReference, resolveChannelOrigin } from '../../deploy/browser/lib/secret-bridge.mjs'
 import { fairShares, BrowserSession as ManagedBrowserSession, shareFrameText } from '../../deploy/browser/lib/session.mjs'
 import { createHandler } from '../../deploy/browser/mcp-server.mjs'
 import { BROWSER_TOOL_NAMES } from '../../deploy/browser/tools.mjs'
@@ -485,7 +486,7 @@ describe('patchright browser MCP helpers', () => {
     const target = { requestId, pageOrigin: 'https://portal.example.test', selector: '#password' }
     const result = await call('browser_fill', args)
     expect(result.isError).toBeUndefined()
-    expect(readApproved).toHaveBeenCalledWith(target)
+    expect(readApproved).toHaveBeenCalledWith({ leaseId: null, ...target })
     expect(JSON.stringify(result)).not.toContain('synthetic-only')
     expect(page.filledValues).toEqual([{ selector: '#password', value: 'synthetic-only' }])
     expect(session.redactor.redactString('synthetic-only')).toBe('[REDACTED]')
@@ -498,10 +499,16 @@ describe('patchright browser MCP helpers', () => {
     await session.close()
 
     const fetchImpl = vi.fn(async () => ({ ok: false, json: async () => ({ error: 'synthetic-only' }) }))
-    await expect(readApprovedSecret({ ...target, token: 'fixture', fetchImpl })).rejects.toThrow(/^Private fill unavailable/)
+    await expect(readApprovedSecret({
+      ...target,
+      leaseId: 'private-lease',
+      token: 'fixture',
+      fetchImpl,
+    })).rejects.toThrow(/^Private fill unavailable/)
     expect(JSON.parse(fetchImpl.mock.calls[0][1].body)).toEqual({
-      plugin: 'onepassword',
-      browserHandoff: { requestId, origin: target.pageOrigin, selector: target.selector },
+      action: 'fill',
+      leaseId: 'private-lease',
+      target: { requestId, origin: target.pageOrigin, selector: target.selector },
     })
   })
 

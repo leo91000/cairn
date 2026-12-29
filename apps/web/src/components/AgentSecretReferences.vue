@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { FieldReference, ReferenceCatalog, SavedReference } from '../secret-references'
+import type { CheckedReference, ReferenceCatalog, SavedReference } from '../secret-references'
 import { onBeforeUnmount, ref } from 'vue'
 import { analytics } from '../analytics'
 import { guardChatInput } from '../guard-chat-input'
@@ -15,7 +15,7 @@ const busy = ref(false)
 const error = ref('')
 const catalog = ref<ReferenceCatalog>()
 const editor = ref<{ name: string, current?: SavedReference, remove: boolean }>()
-const selected = ref<FieldReference>()
+const selected = ref<CheckedReference>()
 const controller = new AbortController()
 onBeforeUnmount(() => controller.abort())
 

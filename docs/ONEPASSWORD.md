@@ -137,6 +137,8 @@ These operations never edit or delete any item in the external vault.
 
 Management clients with `manage` can use `manage_secret_references` with
 `agentId` to list profiles and eligible accounts, browse metadata, validate a
-reference, save or delete. For replacements and deletions supply the current
+reference, save or delete. Include the `verification` returned by `validate`
+when saving. It identifies the checked source and account revision and grants
+no access. For replacements and deletions supply the current
 `profileId` and `revision`. Installation agents are restricted to their own
 profiles. Neither management interface can consent or obtain the value.

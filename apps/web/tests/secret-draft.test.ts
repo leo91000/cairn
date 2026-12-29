@@ -64,3 +64,50 @@ it('forgets ambiguous and deleted markers, and all values on navigation', () => 
   expect(detections.value).toEqual([])
   expect(privacy.prepare(draft.value, () => true)).toEqual({ text: draft.value })
 })
+
+it('reviews manual and automatic replacements individually without persisting the originals', () => {
+  const privacy = secretDraft(vi.fn())
+  const { draft, detections } = privacy
+  const written: string[] = []
+  watch(draft, text => written.push(text), { flush: 'sync' })
+  draft.value = `first ${token} after`
+  privacy.hide('first ⟦hidden 1⟧ and ', 'manual value', ' after')
+  expect(draft.value).toBe('first ⟦hidden 1⟧ and ⟦hidden 2⟧ after')
+  expect(privacy.prepare(draft.value, () => true)).toEqual({ text: draft.value })
+  detections.value[1]!.include = true
+  expect(privacy.prepare(draft.value, () => true)).toEqual({
+    text: 'first ⟦hidden 1⟧ and manual value after',
+    allowSensitiveText: true,
+  })
+  privacy.remove('⟦hidden 2⟧')
+  expect(draft.value).toBe('first ⟦hidden 1⟧ and  after')
+  expect(detections.value).toHaveLength(1)
+  expect(written.join('')).not.toContain('manual value')
+  expect(written.join('')).not.toContain(token)
+})
+
+it('forgets identical numbered markers when a different draft opens in the same editor', () => {
+  const privacy = secretDraft(vi.fn())
+  privacy.draft.value = token
+  privacy.detections.value[0]!.include = true
+  privacy.hideNext.value = true
+  privacy.restore('⟦hidden 1⟧')
+  expect(privacy.detections.value).toHaveLength(0)
+  expect(privacy.hideNext.value).toBe(false)
+  expect(privacy.prepare(privacy.draft.value, () => true)).toEqual({ text: '⟦hidden 1⟧' })
+  privacy.remove('⟦hidden 1⟧')
+  expect(privacy.draft.value).toBe('')
+})
+
+it('retains a manually hidden paste inside a detected assignment only for explicit review', () => {
+  const privacy = secretDraft(vi.fn())
+  privacy.hide('password="', 'example $&', '"')
+  const redacted = privacy.draft.value
+  expect(privacy.detections.value).toHaveLength(1)
+  expect(privacy.prepare(redacted, () => true)).toEqual({ text: redacted })
+  privacy.detections.value[0]!.include = true
+  expect(privacy.prepare(redacted, () => true)).toEqual({
+    text: 'password="example $&"',
+    allowSensitiveText: true,
+  })
+})

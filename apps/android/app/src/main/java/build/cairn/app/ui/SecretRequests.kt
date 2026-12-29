@@ -21,7 +21,12 @@ import kotlinx.serialization.json.JsonObject
 
 /** Separate from questionnaires, messages, the conversation stream and notification replies. */
 @Composable
-internal fun SecretRequestsBanner(api: CairnApi, chatId: String, active: Boolean, agentName: String = "") {
+internal fun SecretRequestsBanner(
+    api: CairnApi,
+    chatId: String,
+    active: Boolean,
+    agentName: String = "",
+) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     var pending by remember(api, chatId) { mutableStateOf<SecretRequests?>(null) }
     var selected by remember(api, chatId) { mutableStateOf<String?>(null) }
@@ -64,7 +69,7 @@ internal fun SecretRequestsBanner(api: CairnApi, chatId: String, active: Boolean
         var busy by remember { mutableStateOf(false) }
         var error by remember { mutableStateOf(false) }
         val scope = rememberCoroutineScope()
-        fun decide(action: String, choice: ReferenceSelection? = null) {
+        fun decide(action: String, choice: CheckedReference? = null) {
             if (busy) return
             busy = true
             error = false
@@ -74,13 +79,17 @@ internal fun SecretRequestsBanner(api: CairnApi, chatId: String, active: Boolean
                     Analytics.secretRequestDecided(action)
                     selected = null
                     // Keep the revoke action visible even if the immediate refresh goes offline.
-                    pending = current.copy(requests = current.requests.mapNotNull {
-                        when {
-                            it.requestId != request.requestId -> it
-                            action == "approve" -> it.copy(status = "approved")
-                            else -> null
-                        }
-                    })
+                    pending =
+                        current.copy(
+                            requests =
+                                current.requests.mapNotNull {
+                                    when {
+                                        it.requestId != request.requestId -> it
+                                        action == "approve" -> it.copy(status = "approved")
+                                        else -> null
+                                    }
+                                }
+                        )
                     revision++
                 } catch (cancelled: CancellationException) {
                     throw cancelled
@@ -104,7 +113,8 @@ internal fun SecretRequestsBanner(api: CairnApi, chatId: String, active: Boolean
                 ) {
                     selected = it
                 }
-            if (agentName.isNotBlank()) Text(agentName, style = MaterialTheme.typography.titleMedium)
+            if (agentName.isNotBlank())
+                Text(agentName, style = MaterialTheme.typography.titleMedium)
             Text("Site", style = MaterialTheme.typography.labelLarge)
             Text(request.origin)
             Text("Champ", style = MaterialTheme.typography.labelLarge)
@@ -126,8 +136,15 @@ internal fun SecretRequestsBanner(api: CairnApi, chatId: String, active: Boolean
                 ReferenceLookup(
                     load = { api.references<SecretReferences>(current.agentId, "list") }
                 ) { catalog ->
-                    var selection by remember { mutableStateOf<ReferenceSelection?>(null) }
-                    ReferencePicker(api, current.agentId, catalog, ReferenceSelection(), !busy, true) {
+                    var selection by remember { mutableStateOf<CheckedReference?>(null) }
+                    ReferencePicker(
+                        api,
+                        current.agentId,
+                        catalog,
+                        ReferenceSelection(),
+                        !busy,
+                        true,
+                    ) {
                         selection = it
                     }
                     Button(
@@ -135,7 +152,7 @@ internal fun SecretRequestsBanner(api: CairnApi, chatId: String, active: Boolean
                         enabled =
                             !busy &&
                                 selection != null &&
-                                catalog.accounts.any { it.id == selection?.accountId },
+                                catalog.accounts.any { it.id == selection?.selection?.accountId },
                     ) {
                         Text("Autoriser une fois")
                     }

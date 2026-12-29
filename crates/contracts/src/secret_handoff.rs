@@ -19,6 +19,7 @@ pub struct SecretReferenceManagement {
     pub profile_id: Option<Uuid>,
     pub revision: Option<String>,
     pub name: Option<String>,
+    pub verification: Option<String>,
     pub account_id: Option<Uuid>,
     pub reference: Option<String>,
     pub vault: Option<String>,
@@ -71,4 +72,6 @@ pub struct SecretReferencesResult {
     pub items: Option<Vec<SecretChoice>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub valid: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verification: Option<String>,
 }

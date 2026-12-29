@@ -51,6 +51,18 @@ internal data class ReferenceSelection(
     }
 }
 
+/** Never save this proof in a draft or send it to any other API. */
+internal class CheckedReference(
+    val selection: ReferenceSelection,
+    private val verification: String,
+) {
+    fun write(body: JsonObjectBuilder, approval: Boolean) {
+        body.put("verification", verification)
+        if (approval && selection.profile != null) body.identify(selection.profile)
+        else selection.write(body)
+    }
+}
+
 internal fun JsonObjectBuilder.identify(profile: SecretProfile) {
     put("profileId", profile.profileId)
     put("revision", profile.revision)
@@ -75,7 +87,7 @@ internal suspend inline fun <reified T> CairnApi.secretRequests(
     chatId: String,
     action: String,
     requestId: String? = null,
-    selection: ReferenceSelection? = null,
+    selection: CheckedReference? = null,
 ): T =
     send(
         "POST",
@@ -85,8 +97,7 @@ internal suspend inline fun <reified T> CairnApi.secretRequests(
             put("action", action)
             requestId?.let { put("requestId", it) }
             if (action == "approve") {
-                val chosen = checkNotNull(selection)
-                if (chosen.profile != null) identify(chosen.profile) else chosen.write(this)
+                checkNotNull(selection).write(this, approval = true)
             }
         },
     )

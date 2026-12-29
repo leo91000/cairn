@@ -49,6 +49,7 @@ import {
   packProfileDirectory,
   pullProfile,
   pushProfile,
+  readApprovedSecret,
   releaseProfileLease,
   unpackProfileArchive,
   waitForProfileFlush,
@@ -60,7 +61,7 @@ import {
   sanitizeUrlsInText,
   SecretRedactor,
 } from './redaction.mjs'
-import { readApprovedSecret, readSecretReference } from './secret-bridge.mjs'
+import { readSecretReference } from './secret-bridge.mjs'
 
 const MAX_NETWORK_ENTRIES = 200
 const MAX_PAGE_ERRORS = 100
@@ -2146,7 +2147,7 @@ export class BrowserSession {
       if (!await matches())
         throw new Error('Choose a unique, top-level input on the approved site.')
 
-      const text = await this.readApproved({ requestId, ...destination })
+      const text = await this.readApproved({ leaseId: this.leaseId, requestId, ...destination })
       this.redactor.remember(text)
       await this.checkAuthority()
       if (!await matches())

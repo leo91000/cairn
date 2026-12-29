@@ -59,6 +59,15 @@ class AttachSheetTest {
     }
 
     @Test
+    fun hiddenPasteIsAvailableWhenNoMoreAttachmentsFit() {
+        compose.setContent {
+            CairnTheme { AttachSheet(0, attach = { _, _ -> }, hidePaste = {}, close = {}) }
+        }
+        compose.onNodeWithText("Coller en masquant le texte").assertIsEnabled()
+        compose.onNodeWithText("Fichiers").assertDoesNotExist()
+    }
+
+    @Test
     fun limitedPhotoReselectionRefreshesTheListAndRemovesRevokedSelections() {
         val app = ApplicationProvider.getApplicationContext<Application>()
         val photos = Robolectric.buildContentProvider(Photos::class.java).create().get()

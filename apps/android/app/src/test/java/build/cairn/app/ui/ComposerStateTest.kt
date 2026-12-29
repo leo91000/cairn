@@ -409,6 +409,25 @@ class ComposerStateTest {
     }
 
     @Test
+    fun `a failed submission never carries permission to send plaintext to a retry`() {
+        val composer = composer("Test ")
+        val fixture = "ghp_0123456789abcdefghij"
+        composer.review.hide(composer.field, fixture)
+        val marker = hiddenMarker.find(composer.text)!!.value
+        composer.review.include(marker, composer.text)
+        answer = { _, path -> if (path.endsWith("/messages")) refusal(500) else null }
+        composer.sendAndWait(context(null))
+        assertFalse(composer.draft(PAGE).toString().contains(fixture))
+        assertFalse(vm.chatDrafts.getValue(KEY).toString().contains(fixture))
+        composer.sendAndWait(context(null))
+        val messages = posts("/chats/$CREATED/messages")
+        assertTrue(messages.first()["allowSensitiveText"]!!.jsonPrimitive.boolean)
+        assertEquals("Test $fixture", messages.first()["text"]!!.jsonPrimitive.content)
+        assertFalse("allowSensitiveText" in messages.last())
+        assertEquals("Test $marker", messages.last()["text"]!!.jsonPrimitive.content)
+    }
+
+    @Test
     fun `a retry repeats the first try though the agent was read since`() {
         val composer = composer()
         answer = { method, path ->

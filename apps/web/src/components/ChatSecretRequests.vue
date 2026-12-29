@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type {
+  CheckedReference,
   ConsentSource,
-  FieldReference,
   ReferenceCatalog,
   SecretRequest,
 } from '../secret-references'
@@ -26,13 +26,13 @@ const busy = ref(false)
 const reviewing = ref<SecretRequest>()
 const catalog = ref<ReferenceCatalog>()
 const profileId = ref('')
-const field = ref<FieldReference>()
+const field = ref<CheckedReference>()
 const profile = computed(() => catalog.value?.profiles.find(entry => entry.profileId === profileId.value))
 const source = computed<ConsentSource | undefined>(() => {
   if (!field.value)
     return
   if (profile.value)
-    return { profileId: profile.value.profileId, revision: profile.value.revision }
+    return { profileId: profile.value.profileId, revision: profile.value.revision, verification: field.value.verification }
   return field.value
 })
 watch(profileId, () => field.value = undefined, { flush: 'sync' })

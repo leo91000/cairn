@@ -33,7 +33,15 @@ abstract class ImagePasteCases {
     @Test
     fun consecutiveSensitivePastesAreReviewedBeforeSending() = conversation(false, sensitive = true)
 
-    private fun conversation(unconfirmed: Boolean, sensitive: Boolean = false) {
+    @Test
+    fun restoringEarlierTextDoesNotRestorePlaintextConsent() =
+        conversation(false, sensitive = true, undo = true)
+
+    private fun conversation(
+        unconfirmed: Boolean,
+        sensitive: Boolean = false,
+        undo: Boolean = false,
+    ) {
         MockWebServer().use { server ->
             val app = ApplicationProvider.getApplicationContext<Application>()
             val uploads = CopyOnWriteArrayList<Pair<String, Long>>()
@@ -188,7 +196,7 @@ abstract class ImagePasteCases {
                     assertFalse(draft.toString().contains(first))
                     assertFalse(draft.toString().contains(second))
                 }
-                compose.onNodeWithTag("conversation-send").assertIsNotEnabled()
+                compose.onNodeWithTag("conversation-send").assertIsEnabled()
                 compose.onNodeWithTag("secret-review").performClick()
                 compose.onAllNodesWithText("Retirer")[0].performScrollTo().performClick()
                 compose.onAllNodesWithText("Retirer")[1].performScrollTo().performClick()
@@ -197,6 +205,16 @@ abstract class ImagePasteCases {
                     .performScrollTo()
                     .performClick()
                 compose.onNodeWithText("Fermer").performClick()
+                if (undo) {
+                    val reviewed = "before \n⟦masqué 2⟧ after "
+                    field.performTextReplacement(reviewed + "⟦masqué 2⟧")
+                    field.performTextReplacement(reviewed)
+                    compose.onNodeWithTag("conversation-send").assertIsEnabled().performClick()
+                    compose.waitUntil(15000) { sent.isNotEmpty() }
+                    assertEquals(reviewed.trim(), sent.single()["text"]?.jsonPrimitive?.content)
+                    assertFalse("allowSensitiveText" in sent.single())
+                    return
+                }
                 compose.onNodeWithTag("conversation-send").assertIsEnabled().performClick()
                 compose.waitUntil(15000) { sent.isNotEmpty() }
                 assertEquals(

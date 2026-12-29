@@ -16,6 +16,32 @@ pub(super) struct Source {
 }
 
 impl Source {
+    // Optimistic concurrency only. This fingerprint grants no authority.
+    pub(super) fn version(&self, db: &Db<'_>, agent: &str) -> Result<String> {
+        let connection = account(db, agent, &self.account_id)?;
+        let revision = db.agent(agent)?.ok_or_else(denied)?.revision;
+        Ok(crate::auth::hex_digest(&serde_json::to_string(&(
+            self,
+            agent,
+            revision,
+            connection.revision,
+        ))?))
+    }
+
+    pub(super) fn require_verified(
+        &self,
+        db: &Db<'_>,
+        agent: &str,
+        verification: &str,
+    ) -> Result<()> {
+        if self.version(db, agent)? != verification {
+            return Err(Error::conflict(
+                "Verify this field again before continuing.",
+            ));
+        }
+        Ok(())
+    }
+
     fn new(account_id: String, reference: String) -> Result<Self> {
         uuid(&account_id)?;
         let path = reference.strip_prefix("op://").unwrap_or("");
@@ -57,7 +83,9 @@ fn dependencies(db: &Db<'_>, agent: &str, profile: &str) -> Result<Dependencies>
     for (key, approval) in db.keys_as::<Approval>("secret-use:")? {
         if approval.agent == agent && approval.profile.as_deref() == Some(profile) {
             let (_, chat, request) = split_key(&key)?;
-            result.push((chat.to_owned(), request));
+            if Request::load(db, chat, &request).is_ok_and(|r| r.status == Status::Approved) {
+                result.push((chat.to_owned(), request));
+            }
         }
     }
     Ok(result)
@@ -369,6 +397,9 @@ pub(crate) async fn manage(
                 let profiles = db
                     .keys_as::<Profile>(&profile_key(&agent, ""))?
                     .into_iter()
+                    .filter(|(_, p)| {
+                        bearer.is_none() || account(db, &agent, &p.source.account_id).is_ok()
+                    })
                     .map(|(_, p)| p.view(db, &agent))
                     .collect::<Result<Vec<_>>>()?;
                 Ok(json!({ "profiles": profiles, "accounts": eligible(db, &agent)? }))
@@ -408,7 +439,16 @@ pub(crate) async fn manage(
             if account(db, &agent, &expected.id)?.revision != expected.revision {
                 return Err(conflict());
             }
+            if input.action == "validate" {
+                let verification = source(&input)?.version(db, &agent)?;
+                return Ok(json!({ "valid": true, "verification": verification }));
+            }
             if input.action == "save" {
+                source(&input)?.require_verified(
+                    db,
+                    &agent,
+                    input.verification.as_deref().unwrap_or(""),
+                )?;
                 return edit(db, input);
             }
             Ok(result)

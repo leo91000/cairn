@@ -194,11 +194,6 @@ impl Plugins {
                 "Plugin commands are unavailable during a plan turn. Include the step in your plan; the user starts implementation explicitly.",
             ));
         }
-        if input["plugin"] == "onepassword"
-            && let Some(target) = input.get("browserHandoff")
-        {
-            return Box::pin(crate::secret_handoff::fill(s, bearer, target.clone())).await;
-        }
         agents::command(s, bearer, input).await
     }
 

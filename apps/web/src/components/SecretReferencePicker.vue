@@ -1,8 +1,19 @@
 <script setup lang="ts">
-import type { FieldReference, ReferenceCatalog, ReferenceOption } from '../secret-references'
-import { onBeforeUnmount, ref, watch } from 'vue'
+import type {
+  CheckedReference,
+  FieldReference,
+  ReferenceCatalog,
+  ReferenceOption,
+} from '../secret-references'
+import {
+  computed,
+  onBeforeUnmount,
+  ref,
+  watch,
+} from 'vue'
 import { analytics } from '../analytics'
-import { references } from '../secret-references'
+import { guardChatInput } from '../guard-chat-input'
+import { references, validFieldReference } from '../secret-references'
 import UiAlert from './UiAlert.vue'
 import UiButton from './UiButton.vue'
 
@@ -14,11 +25,12 @@ const props = defineProps<{
 }>()
 
 // Only the checked selection reaches the approval or save action.
-const checked = defineModel<FieldReference>()
+const checked = defineModel<CheckedReference>()
 const accountId = ref(props.initial?.accountId ?? '')
 const vault = ref('')
 const item = ref('')
 const reference = ref(props.initial?.reference ?? '')
+const canCheck = computed(() => props.accounts.some(account => account.id === accountId.value) && validFieldReference(reference.value))
 const vaults = ref<ReferenceOption[]>([])
 const items = ref<ReferenceOption[]>([])
 const fields = ref<ReferenceOption[]>([])
@@ -56,7 +68,7 @@ async function load(level: 'vault' | 'item' | 'field') {
   }
   catch {
     if (!controller.signal.aborted)
-      error.value = 'Could not load 1Password. Check the saved grant and try again.'
+      error.value = 'Browsing unavailable. Enter a field reference or check the saved grant.'
   }
   finally {
     if (!controller.signal.aborted)
@@ -88,16 +100,18 @@ watch(reference, reset, { flush: 'sync' })
 
 async function validate() {
   reset()
+  if (!canCheck.value)
+    return
   const controller = new AbortController()
   operation = controller
   const selected = { accountId: accountId.value, reference: reference.value }
   loading.value = true
   try {
-    const { valid } = await references<{ valid: boolean }>(props.agentId, { action: 'validate', ...selected }, controller.signal)
+    const { valid, verification } = await references<{ valid: boolean, verification: string }>(props.agentId, { action: 'validate', ...selected }, controller.signal)
     if (!controller.signal.aborted) {
-      if (!valid)
+      if (valid !== true || typeof verification !== 'string' || !verification)
         throw new Error()
-      checked.value = selected
+      checked.value = { ...selected, verification }
       analytics.track('secret_reference_checked', { success: true })
     }
   }
@@ -149,7 +163,22 @@ async function validate() {
           >{{ field.name }}</option>
         </select>
       </label>
-      <code v-if="reference" class="text-xs wrap-anywhere">{{ reference }}</code>
+      <code v-if="fixed" class="text-xs wrap-anywhere">{{ reference }}</code>
+      <label v-else-if="accountId">1Password field reference
+        <input
+          v-model="reference"
+          autocomplete="off"
+          autocapitalize="off"
+          :spellcheck="false"
+          maxlength="2000"
+          placeholder="op://vault/item/field"
+          @input.capture="guardChatInput"
+        >
+        <span class="text-xs text-muted">Enter an op:// reference only. Never paste the value itself.</span>
+      </label>
+      <p v-if="reference && !canCheck" role="status" class="text-xs text-danger">
+        Choose a granted account and an op://vault/item/field reference. Add ?attribute=otp for a current code.
+      </p>
       <UiAlert v-if="error">
         {{ error }}
       </UiAlert>
@@ -166,7 +195,7 @@ async function validate() {
         <UiButton
           v-if="reference"
           size="small"
-          :disabled="loading"
+          :disabled="loading || !canCheck"
           @click="validate"
         >
           Verify reference

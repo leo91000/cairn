@@ -323,6 +323,7 @@ private constructor(
     /** The message being edited came back undelivered: the edit becomes an ordinary draft. */
     fun keepReturnedEdit(message: ChatMessage, goal: ChatGoal?) {
         editing = null
+        review.revoke()
         val setGoal = commandText(message.text, goal) != message.text.trim()
         if (setGoal && goalCommand(text) == null)
             field.setTextAndPlaceCursorAtEnd("/goal ${text.trim()}")
@@ -336,6 +337,7 @@ private constructor(
         // The message comes back as written: its plan request and agent choices included.
         // A draft already written keeps its own agent choices; a plan request stays one.
         val empty = text.isBlank() && attachments.isEmpty()
+        review.revoke()
         val restored = restoredComposer(returned, text, goal)
         field.setTextAndPlaceCursorAtEnd(safeDraftText(restored.text))
         val kept = attachments.mapTo(mutableSetOf()) { it.attachment.id }

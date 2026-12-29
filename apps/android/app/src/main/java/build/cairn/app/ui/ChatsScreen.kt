@@ -2488,6 +2488,7 @@ internal fun ChatPage(
                                                 mention,
                                                 skill.name,
                                             )
+                                        composer.review.revoke()
                                         composer.field.edit {
                                             replace(0, length, inserted.text)
                                             selection = inserted.selection
@@ -2618,7 +2619,7 @@ internal fun ChatPage(
                                         ActionIcon(
                                             "Joindre",
                                             CairnIcons.Plus,
-                                            composerEnabled && composer.attachments.size < 8,
+                                            composerEnabled,
                                         ) {
                                             attaching = true
                                         }
@@ -2720,7 +2721,6 @@ internal fun ChatPage(
                                                 !noAgent &&
                                                 !planRequested &&
                                                 composer.attachments.isEmpty() &&
-                                                !hiddenMarker.containsMatchIn(composer.text) &&
                                                 goalCommand(composer.text) == null
                                         )
                                             RoundAction(

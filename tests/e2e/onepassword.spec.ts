@@ -188,6 +188,8 @@ test('private browser fills require a checked reference, consent and one matchin
     dependencies: [request.requestId],
   }
   const decisions: unknown[] = []
+  let browsing = true
+  const verification = 'fixture-verification'
   let validated = false
   let saved = false
   await page.route('**/secret-requests', (route) => {
@@ -205,6 +207,8 @@ test('private browser fills require a checked reference, consent and one matchin
     if (action === 'list')
       return route.fulfill({ json: { accounts: [{ id: accountId, name: 'Test account' }], profiles: saved ? [profile] : [] } })
     if (action === 'browse') {
+      if (!browsing)
+        return route.fulfill({ status: 403, json: { error: 'Metadata disabled' } })
       const items = body.item
         ? [{ id: 'password', name: 'Password', reference }, { id: 'username', name: 'Login', reference: 'op://demo/site/username' }]
         : body.vault ? [{ id: 'site', name: 'Site' }] : [{ id: 'demo', name: 'Demo' }]
@@ -213,11 +217,11 @@ test('private browser fills require a checked reference, consent and one matchin
 
     if (action === 'validate') {
       validated = body.accountId === accountId && body.reference === reference
-      return route.fulfill({ json: { valid: validated } })
+      return route.fulfill({ json: { valid: validated, verification } })
     }
 
     if (action === 'save')
-      saved = validated && body.accountId === accountId && body.reference === reference && body.name === profile.name
+      saved = validated && body.verification === verification && body.accountId === accountId && body.reference === reference && body.name === profile.name
     return route.fulfill({ json: {} })
   })
   await signIn(page, `/agents/${MAIN_AGENT_ID}`)
@@ -249,13 +253,25 @@ test('private browser fills require a checked reference, consent and one matchin
   await settings.getByRole('button', { name: 'Close dialog' }).click()
 
   validated = false
+  browsing = false
   await page.goto(workspacePath(`/chats/${chat.id}`))
   await page.getByRole('button', { name: 'Review fill' }).click()
   const consent = page.getByRole('dialog', { name: 'Private 1Password request' })
   await expect(consent).toContainText(request.origin)
   await expect(consent).toContainText(request.selector)
-  await consent.getByRole('combobox', { name: 'Saved reference' }).selectOption(profile.profileId)
   const approve = consent.getByRole('button', { name: 'Approve one fill' })
+  await consent.getByRole('combobox', { name: '1Password account' }).selectOption(accountId)
+  await expect(consent.getByText(/Browsing unavailable/)).toBeVisible()
+  const manual = consent.getByRole('textbox', { name: /1Password field reference/ })
+  await manual.fill('ghp_0123456789abcdefghij')
+  await expect(manual).toHaveValue('⟦hidden⟧')
+  await expect(consent.getByRole('button', { name: 'Verify reference' })).toBeDisabled()
+  await manual.fill(reference)
+  await consent.getByRole('button', { name: 'Verify reference' }).click()
+  await expect(approve).toBeEnabled()
+  await manual.fill('op://demo/site/username')
+  await expect(approve).toBeDisabled()
+  await consent.getByRole('combobox', { name: 'Saved reference' }).selectOption(profile.profileId)
   await expect(approve).toBeDisabled()
   await consent.getByRole('button', { name: 'Verify reference' }).click()
   await expect(approve).toBeEnabled()
@@ -272,6 +288,7 @@ test('private browser fills require a checked reference, consent and one matchin
       requestId: request.requestId,
       profileId: profile.profileId,
       revision: profile.revision,
+      verification,
     },
     { chatId: chat.id, action: 'revoke', requestId: request.requestId },
   ])
