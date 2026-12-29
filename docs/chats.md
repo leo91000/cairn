@@ -18,8 +18,9 @@ each Cairn account. A changed patch opens unread. Wait for a stable comparison
 before commenting, as the next sample replaces the previous one. Select either line number
 to save a private comment. The drafts for a repository and comparison follow
 you across revisions. Cairn moves a comment only when its excerpt matches exactly
-one line on that side of both complete files and the new match is visible in the patch. Review outdated comments
-and replace or remove them before sending. **Send review** queues the batch
+one line on that side of both complete files and the new match is visible
+in the patch. Excerpts with redaction markers stay outdated when the file
+changes. Review outdated comments and replace or remove them before sending. **Send review** queues the batch
 as one ordinary message with quoted excerpts and exact coordinates. Like any
 message it can appear on a shared conversation link. The review and unsent
 drafts are never included on the link.
@@ -48,7 +49,8 @@ Cairn checks for changes every 30 seconds. Unchanged samples are skipped.
 The combined transport budget per turn allows 2 MiB of provisional data and
 4 MiB of final comparisons. On a hard stop, the latest available sample
 may be the only available evidence. A stop before the first sample can leave
-no capture. Failed and interrupted adapters attempt a final capture. The
+no capture. Failed and interrupted adapters attempt a final capture. A stop
+limits that work to leave time for the native pause receipt. The
 installation keeps the newest 128 comparisons per conversation, including
 the other Git views. Review access follows the active conversation, agent
 permissions and project configuration. A deleted or replaced project cannot

@@ -71,8 +71,11 @@ impl Selection {
             draft["stale"] = false.into();
             return Ok(draft);
         }
-        // Truncation can hide a second match. Never guess based on proximity.
-        if !unique || file.truncated || text(&draft, "excerpt").trim().is_empty() {
+        // Truncation can hide a second match. Redaction can collapse two
+        // different source lines to the same excerpt after uniqueness checks.
+        let excerpt = text(&draft, "excerpt");
+        if !unique || file.truncated || excerpt.trim().is_empty() || excerpt.contains("[redacted]")
+        {
             return Ok(draft);
         }
         let number = coordinate(text(&draft, "side"))?;

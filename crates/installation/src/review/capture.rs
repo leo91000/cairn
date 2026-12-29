@@ -102,6 +102,7 @@ impl Samples {
     }
 }
 
+#[derive(Default)]
 pub struct Capture {
     samples: Samples,
     turn: String,

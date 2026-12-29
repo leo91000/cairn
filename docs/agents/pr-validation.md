@@ -52,6 +52,9 @@ suites; the behavior map determines the additional qualification required.
 These suites are a baseline, not the complete inventory of tests. Inspect the
 affected code and the full qualification workflows for specialist coverage:
 
+- Conversation review changes also require the Git fixture suite on Linux.
+  Run `python3 -I crates/installation/src/review/test_capture.py -v` to check
+  dirty baselines, commits, import attribution and shallow checkouts.
 - UI changes require the relevant browser and Android device journeys;
   [Android validation](../../apps/android/VALIDATION.md) documents the device tools.
   Run the affected Playwright projects against the committed PR source and

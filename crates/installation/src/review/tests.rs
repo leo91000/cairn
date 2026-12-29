@@ -143,6 +143,31 @@ async fn batches_are_personal_atomic_and_idempotent() {
 }
 
 #[tokio::test]
+async fn different_masked_lines_cannot_inherit_a_comment() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(root.path()).unwrap();
+    store
+        .transaction(|db| {
+            let project = fixture(db)?;
+            let masked = |identity, text: &str, number| {
+                let lines = json!([{"newLine": number, "text": text, "newUnique": true}]);
+                change("a", identity, run_output::payload(&lines, &[]))
+            };
+            let first = snapshot(db, &project, vec![masked("1", "accessToken=first", 1)])?;
+            write(db, "draft", &first, draft("a", "new", 1))?;
+            let next = snapshot(db, &project, vec![masked("2", "accessToken=second", 2)])?;
+            let current = read(db, &request("open", &next, json!({})), Some("a"))?;
+            let draft = &current["drafts"][0];
+            assert_eq!(draft["excerpt"], "accessToken=[redacted]");
+            assert_eq!(draft["stale"], true);
+            assert_eq!(draft["line"], 1);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn only_unique_anchors_move_and_only_changed_files_reopen() {
     let root = tempfile::tempdir().unwrap();
     let store = Store::open(root.path()).unwrap();

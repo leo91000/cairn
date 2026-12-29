@@ -617,6 +617,30 @@ where
     Ok(())
 }
 
+// A native pause waits for the wrapper's receipt. Bound capture work from
+// the stop signal, including time the adapter already spent winding down.
+// When this expires the manager keeps its last provisional sample.
+async fn finish_review(
+    stop: &CancellationToken,
+    stopping: Option<tokio::time::Instant>,
+    capture: impl Future<Output = ()>,
+) {
+    let deadline = async {
+        let start = if let Some(start) = stopping {
+            start
+        } else {
+            stop.cancelled().await;
+            tokio::time::Instant::now()
+        };
+        tokio::time::sleep_until(start + Duration::from_millis(600)).await;
+    };
+    tokio::select! {
+        biased;
+        () = deadline => {}
+        () = capture => {}
+    }
+}
+
 async fn chat(config: &Config, mut plan: Value, stop: CancellationToken) -> Result<i32> {
     let native = plan["backend"] == "native";
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Value>(32);
@@ -698,7 +722,11 @@ async fn chat(config: &Config, mut plan: Value, stop: CancellationToken) -> Resu
         }
         .instrument(span.clone()),
     );
-    let mut review = cairn_installation::review::Capture::begin(&mut plan, &tx).await;
+    let mut review = tokio::select! {
+        biased;
+        capture = cairn_installation::review::Capture::begin(&mut plan, &tx) => capture,
+        () = stop.cancelled() => cairn_installation::review::Capture::default(),
+    };
     let progress = async {
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(30)).await;
@@ -712,9 +740,17 @@ async fn chat(config: &Config, mut plan: Value, stop: CancellationToken) -> Resu
                 .run(config, plan, tx.clone(), stop.clone()),
         )
         .instrument(span);
-    let result = tokio::select! {
-        result = provider_run => result,
-        () = progress => unreachable!("progress runs until the provider returns"),
+    let (result, stopping) = {
+        tokio::pin!(provider_run);
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => {
+                let start = tokio::time::Instant::now();
+                (provider_run.await, Some(start))
+            }
+            result = &mut provider_run => (result, None),
+            () = progress => unreachable!("progress runs until the provider returns"),
+        }
     };
     drop(startup);
     // A stopped adapter did not fail its turn: the worker reports why it stopped.
@@ -751,7 +787,7 @@ async fn chat(config: &Config, mut plan: Value, stop: CancellationToken) -> Resu
     } else {
         "completed"
     };
-    review.publish(&tx, status).await;
+    finish_review(&stop, stopping, review.publish(&tx, status)).await;
     drop(tx);
     output.await.map_err(Error::internal)??;
     if native
@@ -769,6 +805,25 @@ async fn chat(config: &Config, mut plan: Value, stop: CancellationToken) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn native_pause_does_not_wait_for_a_slow_final_comparison() {
+        let stop = CancellationToken::new();
+        let start = tokio::time::Instant::now();
+        let capture = async {
+            stop.cancel();
+            tokio::time::sleep(Duration::from_secs(14)).await;
+            panic!("capture was allowed to delay the pause receipt");
+        };
+        finish_review(&stop, None, capture).await;
+        assert!(start.elapsed() < Duration::from_secs(1));
+
+        // Draining a slow adapter already used the capture budget.
+        tokio::time::advance(Duration::from_secs(3)).await;
+        let drained = tokio::time::Instant::now();
+        finish_review(&stop, Some(start), std::future::pending()).await;
+        assert!(drained.elapsed() < Duration::from_millis(10));
+    }
 
     #[test]
     fn only_provisioned_administrator_pools_advertise_temporary_resources() {
