@@ -411,7 +411,11 @@ pub(crate) fn next_selection(
     };
     let mut snapshot = json!({ "snapshot": { "agent": agent } });
     crate::chats::select_agent(&mut snapshot, run, &json!({}))?;
-    freeze_message(db, &mut snapshot, run, &json!({}))?;
+    // Reading history must remain possible after account removal. ACP has
+    // no inherited settings and only needs the live account when launching.
+    if Provider::of_run(&snapshot)? != Provider::Acp {
+        freeze_message(db, &mut snapshot, run, &json!({}))?;
+    }
     let agent = &snapshot["snapshot"]["agent"];
     Ok(Some(CodingAgentPreferences {
         model: text(agent, "model").into(),

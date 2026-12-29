@@ -265,7 +265,10 @@ impl<'a> Request<'a> {
         // read-only workspace.
         let agent = &run["snapshot"]["agent"];
         if agent["provider"] == "acp"
-            && (local_unconfigured || native || node["capabilities"]["os"] == "windows")
+            && (local_unconfigured
+                || native
+                || node["capabilities"]["os"] != "linux"
+                || node["capabilities"]["arch"] != "x86_64")
         {
             return false;
         }
@@ -3103,6 +3106,29 @@ mod preparation_measurements;
 mod tests {
     use super::*;
     use crate::node_fixture::DbNodeFixture;
+
+    #[test]
+    fn acp_requires_a_qualified_guest_target() {
+        let access = json!({ "backend": "firecracker", "nodes": null, "sandbox": "yolo" });
+        let run = json!({
+            "isolated": true,
+            "snapshot": { "agent": { "provider": "acp", "access": access } },
+        });
+        let request = Request::new(&run, &access, &Value::Null);
+        for (os, arch, backend, expected) in [
+            ("linux", "x86_64", "firecracker", true),
+            ("linux", "aarch64", "firecracker", false),
+            ("linux", "", "firecracker", false),
+            ("windows", "x86_64", "firecracker", false),
+            ("linux", "x86_64", "native", false),
+        ] {
+            let node = json!({
+                "id": "node",
+                "capabilities": { "os": os, "arch": arch, "backend": backend }
+            });
+            assert_eq!(request.allowed_destination(&node, true), expected);
+        }
+    }
 
     #[test]
     fn windows_nodes_only_receive_runs_they_support() {
