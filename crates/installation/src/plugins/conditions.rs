@@ -416,6 +416,9 @@ pub(crate) async fn observe_with(
     link: Option<crate::chats::github::Probe>,
 ) -> Result<(Observed, crate::capabilities::plugin_packages::Authority)> {
     let started_at = now();
+    if let Some(wakeup) = owner.as_ref().and_then(|owner| owner.wakeup.as_ref()) {
+        crate::chats::github::verify_wait_member(s, text(run, "chatId"), &wakeup.id).await?;
+    }
     let caller = run.clone();
     let source = crate::waits::condition_wire(condition);
     let project = s

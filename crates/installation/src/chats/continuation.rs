@@ -811,6 +811,11 @@ fn authorized_wait_input(db: &Db<'_>, run: &Value) -> Result<Option<(String, Opt
         return Ok(None);
     };
     let mut wakeup: ChatWakeup = serde_json::from_value(payload)?;
+    if !super::github::authorized_input(db, run, &wakeup)? {
+        return Err(crate::error::Error::conflict(
+            "GitHub wait authorization changed before launch.",
+        ));
+    }
     super::wait_for::revalidate_wait_observations(db, run, &mut wakeup);
     let observation = wakeup
         .progress

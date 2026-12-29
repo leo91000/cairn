@@ -744,36 +744,127 @@ async fn a_refresh_with_partial_recovery_does_not_repeat_the_other_failures() {
 
 #[tokio::test]
 async fn a_refresh_withdraws_approval_while_a_ready_wait_is_held() {
+    for unavailable in [false, true] {
+        let f = Fixture::new().await;
+        f.finish().await;
+        conflict(&f).await;
+        let mut request = wait(&f).await;
+        request["events"] = json!(["reviews"]);
+        change(&f, "alice", request).await;
+        let mut pr = pr_checks::follow_pr();
+        pr["reviewDecision"] = "APPROVED".into();
+        pr["latestOpinionatedReviews"]["nodes"] = json!([{
+            "id":"approval",
+            "state":"APPROVED",
+            "commit":{"oid":SHA},
+        }]);
+        f.github.state(&json!({"pr":pr}));
+        conditions::poll_once(&f.s).await.unwrap();
+        let ready = f.s.chat_detail(&f.chat).await.unwrap();
+        assert_eq!(
+            ready["wakeup"]["observation"]["pluginResult"]["review"],
+            "approved"
+        );
+        pr["latestOpinionatedReviews"]["nodes"][0]["state"] = "DISMISSED".into();
+        f.github.state(&json!({"pr":pr,"graphqlError":unavailable}));
+        change(&f, "alice", item(&f, "refresh")).await;
+        poll_once(&f.s).await.unwrap();
+        let current = f.s.chat_detail(&f.chat).await.unwrap();
+        let result = &current["wakeup"]["observation"]["pluginResult"];
+        if unavailable {
+            assert_eq!(current["wakeup"]["observation"]["state"], "unavailable");
+        } else {
+            assert_eq!(result["review"], "unknown");
+            assert_eq!(result["previouslyTriggered"], json!(["reviews"]));
+        }
+        assert!(f.tick().await["wakeup"].is_null());
+        let resume = f.resumed_observation().await;
+        assert!(!resume.contains("approved"), "{resume}");
+        assert!(
+            resume.contains(if unavailable {
+                "could no longer"
+            } else {
+                "invalidated"
+            }),
+            "{resume}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_new_head_cannot_resurrect_a_losing_member_of_a_settled_group() {
     let f = Fixture::new().await;
+    let first = f.target().await;
+    let mut node = pr_checks::follow_pr();
+    f.github.state(&json!({"pr":node}));
+    let mut request = json!({
+        "type":"github_follow","projectId":f.project,"kind":"pull","number":7
+    });
+    let snapshot = f.schedule(request.clone()).await;
+    request["baseline"] = snapshot["observation"]["pluginResult"]["baseline"].clone();
+    request["headSha"] = SHA.into();
+    request["events"] = json!(["conflicts"]);
+    let group = f
+        .group(
+            "any",
+            vec![
+                request,
+                json!({"type":"task_finished","chatId":first["chatId"]}),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(group["deferred"], true);
     f.finish().await;
-    conflict(&f).await;
-    let mut request = wait(&f).await;
-    request["events"] = json!(["reviews"]);
-    change(&f, "alice", request).await;
-    let mut pr = pr_checks::follow_pr();
-    pr["reviewDecision"] = "APPROVED".into();
-    pr["latestOpinionatedReviews"]["nodes"] = json!([{
-        "id":"approval",
-        "state":"APPROVED",
-        "commit":{"oid":SHA},
-    }]);
-    f.github.state(&json!({"pr":pr}));
-    conditions::poll_once(&f.s).await.unwrap();
-    let ready = f.s.chat_detail(&f.chat).await.unwrap();
-    assert_eq!(
-        ready["wakeup"]["observation"]["pluginResult"]["review"],
-        "approved"
-    );
-    pr["latestOpinionatedReviews"]["nodes"][0]["state"] = "DISMISSED".into();
-    f.github.state(&json!({"pr":pr}));
+    f.set_status(&first, "succeeded").await;
+    wait_for::tick_groups(&f.s, &HashSet::new()).await.unwrap();
+    node["headRefOid"] = "2".repeat(40).into();
+    f.github.state(&json!({"pr":node}));
     change(&f, "alice", item(&f, "refresh")).await;
     poll_once(&f.s).await.unwrap();
-    let current = f.s.chat_detail(&f.chat).await.unwrap();
-    let result = &current["wakeup"]["observation"]["pluginResult"];
-    assert_eq!(result["review"], "unknown");
-    assert_eq!(result["previouslyTriggered"], json!(["reviews"]));
-    assert!(f.tick().await["wakeup"].is_null());
-    let resume = f.resumed_observation().await;
-    assert!(!resume.contains("approved"), "{resume}");
-    assert!(resume.contains("invalidated"));
+    let ready = f.s.chat_detail(&f.chat).await.unwrap();
+    let members = &ready["wakeup"]["observation"]["members"];
+    assert!(members[1]["result"].is_object(), "{ready}");
+    assert!(members[0]["result"].is_null(), "{members}");
+}
+
+#[tokio::test]
+async fn deferred_member_reads_and_deadlines_reconcile_even_without_a_revocation_push() {
+    for action in ["remind", "wait", "timeout"] {
+        let f = Fixture::new().await;
+        common::relay_fixture::claimed(&f.s).await.unwrap();
+        common::relay_fixture::allow_member(&f.s, "member", MAIN_AGENT_ID).await;
+        let app = cairn_installation::http::router(f.s.clone()).await.unwrap();
+        conflict(&f).await;
+        f.finish().await;
+        let mut input = if action == "remind" {
+            item(&f, action)
+        } else {
+            wait(&f).await
+        };
+        input["events"] = json!(["conflicts"]);
+        let request = common::request("POST", &format!("/api/chats/{}/github-links", f.chat))
+            .extension(InstallationIdentity::trusted(
+                InstallationRole::Member,
+                "member",
+            ))
+            .header("content-type", "application/json")
+            .body(Body::from(input.to_string()))
+            .unwrap();
+        assert_eq!(common::send(&app, request).await.status(), StatusCode::OK);
+        let count = f.calls().len();
+        if action == "timeout" {
+            f.due().await;
+            common::relay_fixture::authority_unavailable(&f.s, true).await;
+            assert_eq!(f.tick().await["execution"]["status"], "succeeded");
+            common::relay_fixture::authority_unavailable(&f.s, false).await;
+        }
+        common::relay_fixture::remove_member(&f.s, "member").await;
+        if action == "wait" {
+            conditions::poll_once(&f.s).await.unwrap();
+        }
+        poll_once(&f.s).await.unwrap();
+        assert_eq!(f.tick().await["execution"]["status"], "succeeded");
+        assert_eq!(f.calls().len(), count);
+    }
 }

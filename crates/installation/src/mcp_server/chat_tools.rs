@@ -642,7 +642,9 @@ pub(crate) async fn invoke(
         ChatOperationId::ListGithubLinks => {
             let input = serde_json::from_value(args)?;
             if member.is_some() {
-                crate::agent_access::confirm_memberships(s).await;
+                s.memberships
+                    .verify_membership(s, std::time::Duration::from_secs(30))
+                    .await?;
             }
             s.store
                 .read_snapshot(move |db| {

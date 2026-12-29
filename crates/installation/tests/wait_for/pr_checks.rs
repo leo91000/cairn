@@ -687,3 +687,51 @@ async fn follow_refuses_invalid_watches_before_contacting_github() {
     assert_eq!(f.calls().len(), calls);
     assert!(f.s.chat_detail(&f.chat).await.unwrap()["wakeup"].is_null());
 }
+
+#[tokio::test]
+async fn follow_waits_for_confirmed_checks_before_consuming_activation() {
+    let f = Fixture::new().await;
+    let mut node = follow_pr();
+    let mut failure = check("CI", "COMPLETED", Some("FAILURE"), true);
+    failure["id"] = "run-1".into();
+    node["commits"] = pr(&[failure], &["CI"])["commits"].clone();
+    f.github.state(&json!({"pr":node}));
+    let mut request = follow(&f, "pull");
+    let snapshot = f.schedule(request.clone()).await;
+    request["baseline"] = snapshot["observation"]["pluginResult"]["baseline"].clone();
+    request["headSha"] = SHA.into();
+    request["events"] = json!(["failures"]);
+    f.github
+        .state(&json!({"pr":node,"rules":[{"type":"workflows"}]}));
+    let registration = f.schedule(request).await;
+    assert_eq!(registration["deferred"], true);
+    f.finish().await;
+    f.github.state(&json!({"pr":node}));
+    f.next_poll().await;
+    conditions::poll_once(&f.s).await.unwrap();
+    let chat = f.s.chat_detail(&f.chat).await.unwrap();
+    assert_eq!(
+        chat["wakeup"]["observation"]["pluginResult"]["triggered"],
+        json!(["failures"])
+    );
+}
+
+#[tokio::test]
+async fn follow_detects_individual_dismissal_even_if_another_review_is_still_required() {
+    let f = Fixture::new().await;
+    let mut node = follow_pr();
+    node["reviewDecision"] = "REVIEW_REQUIRED".into();
+    node["latestOpinionatedReviews"]["nodes"] = json!([{
+        "id":"a","state":"APPROVED","commit":{"oid":SHA}
+    }]);
+    let mut request = follow(&f, "pull");
+    f.github.state(&json!({"pr":node}));
+    let snapshot = f.schedule(request.clone()).await;
+    request["baseline"] = snapshot["observation"]["pluginResult"]["baseline"].clone();
+    node["latestOpinionatedReviews"]["nodes"] = json!([]);
+    f.github.state(&json!({"pr":node}));
+    let withdrawn = f.schedule(request).await;
+    let result = &withdrawn["observation"]["pluginResult"];
+    assert_eq!(result["review"], "review_required");
+    assert_eq!(result["triggered"], json!(["reviews"]));
+}

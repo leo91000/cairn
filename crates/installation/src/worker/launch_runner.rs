@@ -842,7 +842,8 @@ impl Execution<'_> {
         let adapter = self.provider.adapter();
         self.prepare_chat_inputs().await?;
         let mut run = crate::plugins::agents::with_instructions(s, self.run).await;
-        if run["waitInputId"].is_string() {
+        if let Some(wakeup) = run["waitInputId"].as_str() {
+            crate::chats::github::verify_wait_member(s, &self.id, wakeup).await?;
             let (prepared, wait_input) = s
                 .store
                 .read(move |db| {
@@ -1454,6 +1455,9 @@ impl Execution<'_> {
         admission: Option<NativeAdmission>,
         options: RelayOptions,
     ) -> Result<()> {
+        if let Some(wakeup) = self.run["waitInputId"].as_str() {
+            crate::chats::github::verify_wait_member(self.s, &self.id, wakeup).await?;
+        }
         let RelayOptions {
             paid_retry,
             manual_antigravity_resume,

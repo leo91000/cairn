@@ -323,6 +323,13 @@ impl Service {
                     message
                 }
             };
+            if let Some(wakeup) = message["wakeup"]["id"].as_str()
+                && github::verify_wait_member(self, &chat.id, wakeup)
+                    .await
+                    .is_err()
+            {
+                continue;
+            }
             if let Err(error) = self.chat_prepare(chat.clone(), run, message).await {
                 self.store
                     .transaction(move |db| preparation_failed(db, &chat, error))

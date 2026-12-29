@@ -163,8 +163,16 @@ local function pullState(result: any, pr: any, checks: any, previous: any, chang
     changes.comments = changes.comments or commented
     result.review, baseline.opinions = reviews(pr, head)
     baseline.review = result.review
+    local lostApproval = false
+    if pr.latestOpinionatedReviews.pageInfo and pr.latestOpinionatedReviews.pageInfo.hasNextPage == false then
+        for _, opinion in previous.opinions or {} do
+            if string.match(opinion, ":APPROVED$") and not table.find(baseline.opinions, opinion) then
+                lostApproval = true
+            end
+        end
+    end
     if open then
-        changes.reviews = newIds(baseline.opinions, previous.opinions)
+        changes.reviews = lostApproval or newIds(baseline.opinions, previous.opinions)
             or (result.review ~= previous.review and (result.review == "approved" or result.review == "changes_requested"))
             or (previous.review == "approved" and result.review ~= "approved")
         if result.review == "changes_requested" or result.review == "review_required" then
@@ -207,6 +215,9 @@ local function pullState(result: any, pr: any, checks: any, previous: any, chang
         table.insert(blockers, "checks_unknown")
         baseline.checks = previous.checks
         baseline.failures = previous.failures
+        -- An unknown first read cannot consume activation for either check event.
+        baseline.startFailures = previous.startFailures
+        baseline.startApproval = previous.startApproval
     end
 end
 
@@ -319,8 +330,8 @@ local function observe(input: any, name: string, instance: string?, readChecks: 
             end
             -- The same check can require action as well as fail. Each option
             -- has a separate activation edge even when selected together.
-            previous.startFailures = starting("failures")
-            previous.startApproval = starting("approval_required")
+            previous.startFailures = starting("failures") or previous.startFailures
+            previous.startApproval = starting("approval_required") or previous.startApproval
             if (previous.review == "changes_requested" and starting("reviews"))
                 or (previous.review == "review_required" and starting("approval_required")) then
                 previous.review = nil

@@ -663,6 +663,13 @@ pub(crate) fn authorized_wait(db: &Db<'_>, chat: &Conversation, run: &Value) -> 
     let Some(wakeup) = &chat.wakeup else {
         return Ok(true);
     };
+    authorized_input(db, run, wakeup)
+}
+
+/// Recheck the journaled wait even after chat_tick has consumed the live
+/// wakeup. A member can lose access during preparation or admission.
+pub(crate) fn authorized_input(db: &Db<'_>, run: &Value, wakeup: &ChatWakeup) -> Result<bool> {
+    let chat_id = text(run, "chatId");
     let Some(condition) = &wakeup.condition else {
         return Ok(true);
     };
@@ -671,7 +678,7 @@ pub(crate) fn authorized_wait(db: &Db<'_>, chat: &Conversation, run: &Value) -> 
         if !sources.iter().any(|member| followed(member)) {
             return Ok(true);
         }
-        let Some((id, grant)) = db.kv_as::<(String, String)>(&binding_key(&chat.id))? else {
+        let Some((id, grant)) = db.kv_as::<(String, String)>(&binding_key(chat_id))? else {
             return Ok(false);
         };
         return Ok(id == wakeup.id
@@ -683,7 +690,7 @@ pub(crate) fn authorized_wait(db: &Db<'_>, chat: &Conversation, run: &Value) -> 
     }
     let request = waits::condition_wire(condition);
     let key = key(
-        &chat.id,
+        chat_id,
         text(&request, "projectId"),
         text(&request, "kind"),
         request["number"].as_i64().unwrap_or_default() as i32,
@@ -691,10 +698,33 @@ pub(crate) fn authorized_wait(db: &Db<'_>, chat: &Conversation, run: &Value) -> 
     Ok(db.kv_as::<Link>(&key)?.is_some_and(|link| {
         link.wakeup.as_ref() == Some(&wakeup.id)
             && link.waiting_member.as_ref().is_none_or(|account| {
-                crate::agent_access::authorize_member_chat_in(db, account, &chat.id).is_ok()
+                crate::agent_access::authorize_member_chat_in(db, account, chat_id).is_ok()
             })
             && link.authorize(db, run).is_ok()
     }))
+}
+
+/// A queued continuation still belongs to the requesting member. Reconcile
+/// their current Beacon membership before each deferred dispatch.
+pub(crate) async fn verify_wait_member(s: &Service, chat: &str, wakeup: &str) -> Result<()> {
+    if !wakeup.starts_with(WAKE) {
+        return Ok(());
+    }
+    let started = std::time::Instant::now();
+    let prefix = format!("{LINKS}{chat}:");
+    let id = wakeup.to_owned();
+    let member = s
+        .store
+        .read(move |db| {
+            Ok(db.keys_as::<Link>(&prefix)?.into_iter().any(|(_, link)| {
+                link.wakeup.as_ref() == Some(&id) && link.waiting_member.is_some()
+            }))
+        })
+        .await?;
+    if member {
+        s.memberships.verify_membership_since(s, started).await?;
+    }
+    Ok(())
 }
 
 pub(crate) fn update(
@@ -820,6 +850,7 @@ pub(crate) fn update(
 /// link generation. A late response cannot restore a removed or replaced link.
 #[derive(Clone)]
 pub(crate) struct Probe {
+    member_only: bool,
     key: String,
     revision: String,
 }
@@ -941,10 +972,10 @@ fn supersede_on_refresh(
     db: &Db<'_>,
     run: &Value,
     link: &Link,
-    snapshot: &Snapshot,
+    current: Option<&Snapshot>,
     source: &ObservationSource,
 ) -> Result<()> {
-    let Some(head) = &snapshot.head_sha else {
+    let Some(head) = current.map_or(link.item.head_sha.as_ref(), |v| v.head_sha.as_ref()) else {
         return Ok(());
     };
     let mut owner = waits::Owner::for_run(db, run)?;
@@ -972,6 +1003,16 @@ fn supersede_on_refresh(
         {
             continue;
         }
+        if wakeup
+            .progress
+            .observation
+            .as_ref()
+            .and_then(|o| o.members.as_ref())
+            .is_some_and(|members| members.get(index).is_none_or(|m| m.result.is_none()))
+        {
+            // A settled any-group preserves null for every losing member.
+            continue;
+        }
         let slot = match &mut wakeup.members {
             Some(members) => &mut members[index],
             None => &mut wakeup.progress,
@@ -988,15 +1029,28 @@ fn supersede_on_refresh(
             "pluginId": "github",
             "type": "github_follow",
             "state": "superseded",
-            "repository": snapshot.repository,
+            "repository": link.item.repository,
             "kind": "pull",
-            "number": snapshot.number,
-            "status": snapshot.status,
+            "number": link.item.number,
+            "status": current.map_or("unknown", |v| v.status.as_str()),
             "headSha": expected,
             "currentHeadSha": head,
             "triggered": [],
         });
-        if expected.eq_ignore_ascii_case(head) {
+        if current.is_none() {
+            if !slot
+                .observation
+                .as_ref()
+                .is_some_and(|o| o.state == "completed")
+            {
+                continue;
+            }
+            result["state"] = "unavailable".into();
+            result["message"] = "GitHub could no longer confirm this observation. Verify the current state before acting.".into();
+            result.as_object_mut().unwrap().remove("currentHeadSha");
+        } else if let Some(snapshot) = current
+            && expected.eq_ignore_ascii_case(head)
+        {
             let Some(prior) = slot
                 .observation
                 .as_ref()
@@ -1065,7 +1119,17 @@ fn supersede_on_refresh(
 
 async fn refresh(s: &Service, probe: Probe, request: Value, run: Value) -> Result<()> {
     let condition = waits::condition_from_wire(&request)?;
-    let result = conditions::observe_with(s, &run, &condition, None, Some(probe.clone())).await;
+    // A membership outage behaves like any other failed read. Reschedule
+    // without holding the first queue page or contacting GitHub.
+    let result = async {
+        if probe.member_only {
+            s.memberships
+                .verify_membership_since(s, std::time::Instant::now())
+                .await?;
+        }
+        conditions::observe_with(s, &run, &condition, None, Some(probe.clone())).await
+    }
+    .await;
     s.store
         .transaction(move |db| {
             let Some(mut link) = db
@@ -1088,11 +1152,16 @@ async fn refresh(s: &Service, probe: Probe, request: Value, run: Value) -> Resul
                 .then_some((snapshot, source))
             });
             if let Some((snapshot, source)) = observed {
-                supersede_on_refresh(db, &run, &link, &snapshot, &source)?;
+                supersede_on_refresh(db, &run, &link, Some(&snapshot), &source)?;
                 link.pending.clear();
                 link.personal_baseline = None;
                 publish(&mut link, snapshot, source);
             } else {
+                if let Some(source) = &link.source
+                    && link.authorize(db, &run).is_ok()
+                {
+                    supersede_on_refresh(db, &run, &link, None, source)?;
+                }
                 link.item.unavailable = true;
             }
             let watching = link.reminders.values().any(|r| !r.events.is_empty());
@@ -1133,6 +1202,11 @@ pub async fn poll_once(s: &Service) -> Result<()> {
                 }
                 probes.push((
                     Probe {
+                        member_only: !link.pending.contains("")
+                            && !link
+                                .reminders
+                                .values()
+                                .any(|r| !r.member && !r.events.is_empty()),
                         key,
                         revision: link.revision,
                     },
@@ -1209,5 +1283,50 @@ pub(crate) async fn maintain(s: Arc<Service>) {
                 }
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::run_fixture::DbRunFixture;
+
+    #[tokio::test]
+    async fn revoked_link_cannot_dispatch_from_an_already_journaled_wakeup() {
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(root.path()).unwrap();
+        store
+            .transaction(|db| {
+                let wake = "github-follow:revoked";
+                let mut run = db.add_run_fixture(&json!({
+                    "id": "run",
+                    "taskId": "chat",
+                    "status": "queued",
+                    "snapshot": { "agent": { "id": "agent" } },
+                    "chatExecution": { "messageId": wake, "text": "Resume the wait" },
+                    "waitInputId": wake,
+                }))?;
+                let condition = waits::condition_from_wire(&json!({
+                    "type":"github_follow","pluginId":"github","kind":"pull",
+                    "projectId":"project","number":7
+                }))?;
+                db.event(
+                    "run",
+                    &cairn_contracts::EventKind::ChatWakeup,
+                    "",
+                    Some(&json!({
+                        "id": wake, "messageId": "previous", "reason": "Wait", "seconds": 1,
+                        "createdAt": 1, "wakeAt": 1001, "condition": condition,
+                        "observation":{"state":"timed_out"},
+                    })),
+                )?;
+                let denied = crate::chats::continuation::append_wait_input(db, &mut run)
+                    .err()
+                    .unwrap();
+                assert_eq!(denied.status, 409);
+                Ok(())
+            })
+            .await
+            .unwrap();
     }
 }
