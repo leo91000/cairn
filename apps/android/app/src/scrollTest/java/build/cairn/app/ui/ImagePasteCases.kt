@@ -3,6 +3,9 @@ package build.cairn.app.ui
 import android.app.Application
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Color
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.*
@@ -30,11 +33,14 @@ abstract class ImagePasteCases {
 
     @Test fun resendingAnUnconfirmedImageKeepsTheDraft() = conversation(true)
 
-    private fun conversation(unconfirmed: Boolean) {
+    @Test fun reviewedVisualsSendFlattenedPixelsOnly() = conversation(false, visual = true)
+
+    private fun conversation(unconfirmed: Boolean, visual: Boolean = false) {
         MockWebServer().use { server ->
             val app = ApplicationProvider.getApplicationContext<Application>()
             val uploads = CopyOnWriteArrayList<Pair<String, Long>>()
             val sent = CopyOnWriteArrayList<JsonObject>()
+            val copies = CopyOnWriteArrayList<ByteArray>()
             val agent = mainAgentFixture("Agent principal")
             val execution = succeededExecutionFixture(agent)
             val resolutions = CopyOnWriteArrayList<JsonObject>()
@@ -85,6 +91,7 @@ abstract class ImagePasteCases {
                             val id = path.substringAfterLast('/')
                             val name = request.requestUrl!!.queryParameter("name")!!
                             uploads += name to request.bodySize
+                            if (visual) copies += request.body.readByteArray()
                             return MockResponse()
                                 .setBody(
                                     wireJson.encodeToString(
@@ -164,6 +171,50 @@ abstract class ImagePasteCases {
             compose.waitUntil(20000) {
                 compose.onAllNodesWithText("Votre message…").fetchSemanticsNodes().isNotEmpty() &&
                     !vm.state.value.busy
+            }
+            if (visual) {
+                val source = Bitmap.createBitmap(200, 120, Bitmap.Config.ARGB_8888)
+                source.eraseColor(Color.BLUE)
+                compose.onNodeWithContentDescription("Joindre").performClick()
+                compose.onNodeWithText("Dicter en français").performClick()
+                compose.onNodeWithTag("voice-lexicon").performScrollTo().assertExists()
+                compose.onNodeWithText("Fermer").performClick()
+                compose.runOnIdle {
+                    vm.openCapture(chat.id, vm.draftScope, null, VisualFrame(source))
+                }
+                compose.onNodeWithText("Masquer").performClick()
+                compose.onNodeWithTag("visual-canvas").performScrollTo().performTouchInput {
+                    swipe(
+                        androidx.compose.ui.geometry.Offset(width * 0.25f, height * 0.25f),
+                        androidx.compose.ui.geometry.Offset(width * 0.75f, height * 0.75f),
+                    )
+                }
+                compose.onNodeWithText("Défaire").assertIsEnabled()
+                compose
+                    .onNodeWithTag("visual-comment")
+                    .performScrollTo()
+                    .performTextInput("Zone cachée")
+                assertTrue(uploads.isEmpty())
+                compose.onNodeWithTag("visual-attach").performClick()
+                compose.waitUntil(15000) {
+                    compose
+                        .onAllNodesWithContentDescription("Retirer capture.png")
+                        .fetchSemanticsNodes()
+                        .isNotEmpty()
+                }
+                assertTrue(uploads.isEmpty())
+                compose.onNodeWithTag("conversation-send").performClick()
+                compose.waitUntil(15000) {
+                    compose.onAllNodesWithText("Votre message…").fetchSemanticsNodes().isNotEmpty()
+                }
+                assertEquals(1, sent.size)
+                assertEquals("Capture · Zone cachée", sent.single()["text"]?.jsonPrimitive?.content)
+                val png = copies.single()
+                val flattened = BitmapFactory.decodeByteArray(png, 0, png.size)
+                assertEquals(Color.BLUE, source.getPixel(100, 60))
+                assertEquals(Color.BLACK, flattened.getPixel(100, 60))
+                assertEquals(Color.BLUE, flattened.getPixel(10, 10))
+                return
             }
             if (unconfirmed) {
                 val field = compose.onNode(hasSetTextAction())

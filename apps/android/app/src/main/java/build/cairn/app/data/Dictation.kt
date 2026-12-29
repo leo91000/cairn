@@ -20,6 +20,7 @@ import build.cairn.app.analytics.Analytics
 import build.cairn.app.system.DeviceCipher
 import java.util.Base64
 import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
@@ -50,20 +51,44 @@ internal suspend fun CairnApi.transcribe(
     chatId: String,
     node: DictationNode,
     audio: ByteArray,
+    sameAuthority: () -> Boolean,
 ): String {
     require(audio.isNotEmpty() && audio.size <= MAX_PCM_BYTES && audio.size % 2 == 0)
-    return send<DictationReply>(
-            "POST",
-            "/chats/${segment(chatId)}/dictation",
-            buildJsonObject {
-                put("chatId", chatId)
-                put("action", "transcribe")
-                put("nodeId", node.id)
-                put("consent", true)
-                put("audio", Base64.getEncoder().encodeToString(audio))
-            },
-        )
-        .text
+    val requestId = UUID.randomUUID().toString()
+    val path = "/chats/${segment(chatId)}/dictation"
+    try {
+        return send<DictationReply>(
+                "POST",
+                "/chats/${segment(chatId)}/dictation",
+                buildJsonObject {
+                    put("chatId", chatId)
+                    put("action", "transcribe")
+                    put("nodeId", node.id)
+                    put("requestId", requestId)
+                    put("consent", true)
+                    put("audio", Base64.getEncoder().encodeToString(audio))
+                },
+            )
+            .text
+    } catch (e: Exception) {
+        withContext(NonCancellable) {
+            withTimeoutOrNull(2500L) {
+                runCatching {
+                    if (sameAuthority())
+                        request(
+                            "POST",
+                            path,
+                            buildJsonObject {
+                                put("chatId", chatId)
+                                put("action", "cancel")
+                                put("requestId", requestId)
+                            },
+                        )
+                }
+            }
+        }
+        throw e
+    }
 }
 
 private const val SAMPLE_RATE = 16000
@@ -90,7 +115,17 @@ internal class ProjectLexicon(private val context: Context, scope: String, proje
 
 private fun String.alias() = replace('’', '\'').lowercase(Locale.FRANCE)
 
+internal fun validLexicon(lexicon: String): Boolean {
+    val lines = lexicon.lineSequence().filter { it.isNotBlank() }.toList()
+    return lines.size <= 64 &&
+        lines.all {
+            it.substringBefore('=').trim().length in 1..80 &&
+                it.substringAfter('=', "").trim().length in 1..80
+        }
+}
+
 internal fun correctFrench(original: String, lexicon: String): String {
+    if (!validLexicon(lexicon)) return original
     val aliases = linkedMapOf<String, String>()
     for (line in lexicon.lineSequence()) {
         val key = line.substringBefore('=').trim().alias()
@@ -131,6 +166,7 @@ internal fun Context.localSpeechAvailable() =
 
 internal enum class VoicePhase {
     Listening,
+    AwaitingConsent,
     Transcribing,
     Review,
     Failed,
@@ -148,6 +184,7 @@ internal class VoiceDraft(
     var reviewed by mutableStateOf("")
     var failure by mutableStateOf("")
     var job: Job? = null
+    val approved = CompletableDeferred<Unit>()
     val stopped = AtomicBoolean()
     var stopLocal: (() -> Unit)? = null
     private var reference = text
@@ -225,7 +262,11 @@ internal class Dictations(
                                 val pcm = record(context, draft.stopped)
                                 try {
                                     draft.stop()
+                                    check(allowed() && pcm.isNotEmpty())
+                                    draft.phase = VoicePhase.AwaitingConsent
+                                    draft.approved.await()
                                     check(allowed())
+                                    draft.phase = VoicePhase.Transcribing
                                     remote(node, pcm)
                                 } finally {
                                     pcm.fill(0)

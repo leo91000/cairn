@@ -195,6 +195,49 @@ class Files(private val context: Context) {
         return StagedFiles(accepted, refused)
     }
 
+    /** Stage a comparison atomically. No original file is ever added to the draft. */
+    internal suspend fun stageVisuals(
+        current: List<DraftAttachment>,
+        frames: List<VisualFrame>,
+    ): List<DraftAttachment> {
+        require(frames.size in 1..2 && current.size + frames.size <= MAX_MESSAGE_ATTACHMENTS)
+        val expected = synchronized(cacheLock) { generation }
+        val written = mutableListOf<File>()
+        try {
+            return withContext(Dispatchers.IO) {
+                var total = current.sumOf { it.attachment.size }
+                frames.mapIndexed { index, frame ->
+                    val id = UUID.randomUUID().toString()
+                    val file = File(root, "$id-upload")
+                    written += file
+                    file.outputStream().use(frame::flatten)
+                    val size = file.length()
+                    total += size
+                    require(
+                        size in 1..MAX_ATTACHMENT_BYTES && total <= MAX_MESSAGE_ATTACHMENT_BYTES
+                    )
+                    synchronized(cacheLock) { check(expected == generation) }
+                    val name =
+                        if (frames.size == 1) "capture.png"
+                        else if (index == 0) "avant.png" else "après.png"
+                    DraftAttachment(
+                        ChatAttachment(
+                            id = id,
+                            name = name,
+                            mediaType = "image/png",
+                            size = size.toInt(),
+                            kind = "image",
+                        ),
+                        file.path,
+                    )
+                }
+            }
+        } catch (e: Exception) {
+            written.forEach { it.delete() }
+            throw e
+        }
+    }
+
     fun discard(items: List<DraftAttachment>) {
         items.forEach { it.localPath?.let { path -> File(path).delete() } }
     }

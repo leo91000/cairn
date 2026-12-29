@@ -9,9 +9,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.unit.dp
 import build.cairn.app.data.CairnApi
+import build.cairn.app.data.LiveElement
+import build.cairn.app.data.VisualFrame
 import build.cairn.app.data.segment
+import java.util.Base64
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -33,10 +38,18 @@ private data class LiveReply(
     val sessions: List<LiveSession> = emptyList(),
     val disabled: Boolean = false,
     val url: String? = null,
+    val jpeg: String? = null,
+    val elements: List<LiveElement> = emptyList(),
+    val reference: String? = null,
 )
 
 @Composable
-internal fun LiveSessions(api: () -> CairnApi, chatId: String, close: () -> Unit) {
+internal fun LiveSessions(
+    api: () -> CairnApi,
+    chatId: String,
+    capture: ((VisualFrame) -> Unit)? = null,
+    close: () -> Unit,
+) {
     val scope = rememberCoroutineScope()
     val uriHandler = LocalUriHandler.current
     var sessions by remember(chatId) { mutableStateOf<List<LiveSession>>(emptyList()) }
@@ -46,16 +59,24 @@ internal fun LiveSessions(api: () -> CairnApi, chatId: String, close: () -> Unit
     var share by remember { mutableStateOf<String?>(null) }
     var link by remember { mutableStateOf<String?>(null) }
 
-    suspend fun call(action: String, id: String? = null): LiveReply {
+    suspend fun call(action: String, id: String? = null, viewport: String? = null): LiveReply {
         val body = buildJsonObject {
             put("chatId", chatId)
             put("action", action)
             if (id != null) put("id", id)
+            if (viewport != null)
+                put(
+                    "event",
+                    buildJsonObject {
+                        put("action", "viewport")
+                        put("size", viewport)
+                    },
+                )
         }
         return api().send("POST", "/chats/${segment(chatId)}/live", body)
     }
 
-    fun runAction(action: String, id: String? = null) {
+    fun runAction(action: String, id: String? = null, viewport: String? = null) {
         if (busy) return
         busy = true
         failure = false
@@ -64,7 +85,20 @@ internal fun LiveSessions(api: () -> CairnApi, chatId: String, close: () -> Unit
         scope.launch {
             try {
                 if (action != "list") {
-                    val result = call(action, id)
+                    val result = call(action, id, viewport)
+                    if (action == "frame" || action == "input") {
+                        val frame =
+                            withContext(Dispatchers.IO) {
+                                decodeFrame(
+                                    Base64.getDecoder().decode(requireNotNull(result.jpeg)),
+                                    result.elements,
+                                    result.reference,
+                                )
+                            }
+                        capture?.invoke(frame)
+                        close()
+                        return@launch
+                    }
                     if (action == "open" || action == "share") {
                         val url = requireNotNull(result.url)
                         val destination = url.toHttpUrl()
@@ -146,6 +180,31 @@ internal fun LiveSessions(api: () -> CairnApi, chatId: String, close: () -> Unit
                             Text("Ouvrir")
                         }
                         TextButton({ runAction("stop", id) }, enabled = !busy) { Text("Arrêter") }
+                    }
+                    if (capture != null && kind != "web") {
+                        val enabled = session.ready && !session.controlled && !busy
+                        OutlinedButton({ runAction("frame", id) }, enabled = enabled) {
+                            Text("Capturer et annoter")
+                        }
+                        if (kind == "browser" || kind == "nodeBrowser") {
+                            Text(
+                                "Redimensionner le navigateur Live et capturer",
+                                style = MaterialTheme.typography.labelLarge,
+                            )
+                            listOf(
+                                    "phone" to "Téléphone",
+                                    "tablet" to "Tablette",
+                                    "desktop" to "Ordinateur",
+                                )
+                                .forEach { (size, label) ->
+                                    TextButton(
+                                        { runAction("input", id, size) },
+                                        enabled = enabled,
+                                    ) {
+                                        Text(label)
+                                    }
+                                }
+                        }
                     }
                     if (kind == "web") {
                         if (share == id) {

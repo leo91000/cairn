@@ -346,6 +346,9 @@ internal fun ChatPage(
     }
     val draftScope = remember { vm.draftScope }
     val draftPage = page.takeIf { id == null }
+    val visualPicker =
+        key(draftKey, draftScope) { rememberVisualPicker(vm, draftKey, draftScope, composer) }
+    val visual = vm.visualDraft?.takeIf { it.draftKey == draftKey && vm.draftScope == draftScope }
     fun persistDraft() = composer.persist(vm, draftKey, draftScope, draftPage)
     SideEffect {
         if (id != null && chatDeletionConfirmed(chat, live)) vm.discardDeletedChatDraft(id)
@@ -815,6 +818,7 @@ internal fun ChatPage(
     val questions = chat?.questions.orEmpty().filter { it.status == "pending" }
     fun clearDraft() {
         vm.dictations.cancel(draftKey)
+        if (visual != null) vm.visualDraft = null
         setResumeReasoningIntent(ResumeReasoningIntent.Untouched)
         composer.clear(vm.files)
     }
@@ -869,7 +873,7 @@ internal fun ChatPage(
         composer.send(vm, context, mode, plan, planApproval, objective)
     }
     fun edit(message: ChatMessage) {
-        if (!composer.isEmpty || vm.dictations[draftKey] != null) {
+        if (!composer.isEmpty || vm.dictations[draftKey] != null || visual != null) {
             vm.report(
                 IllegalStateException(
                     "Envoyez ou effacez votre brouillon avant de modifier la file d’attente."
@@ -2449,6 +2453,22 @@ internal fun ChatPage(
                                         }
                                     }
                                 }
+                                if (visual != null) {
+                                    if (readOnly || noAgent || visual.editing != composer.editing) {
+                                        LaunchedEffect(visual) {
+                                            if (vm.visualDraft === visual) vm.visualDraft = null
+                                        }
+                                    } else
+                                        key(draftKey) {
+                                            VisualComposer(
+                                                vm,
+                                                visual,
+                                                composer,
+                                                draftScope,
+                                                composerEnabled,
+                                            )
+                                        }
+                                }
                                 if (planBlocked)
                                     Text(
                                         if (planAllowed)
@@ -2651,6 +2671,7 @@ internal fun ChatPage(
                                             AttachSheet(
                                                 remaining = 8 - composer.attachments.size,
                                                 dictate = { dictating = true },
+                                                annotate = visualPicker,
                                                 attach = { uris, staged ->
                                                     composer.attach(vm, uris, staged = staged)
                                                 },
@@ -2925,7 +2946,22 @@ internal fun ChatPage(
                     } else side.unreachable(itemId, replyEventId)
                 }
             if (showLive && chat?.lifecycle == "active" && state.isOwner)
-                key(chat.id) { LiveSessions({ vm.api }, chat.id) { showLive = false } }
+                key(chat.id) {
+                    val editing = remember { composer.editing }
+                    LiveSessions(
+                        { vm.api },
+                        chat.id,
+                        capture =
+                            if (composerEnabled)
+                                { frame ->
+                                    if (composer.editing == editing)
+                                        vm.openCapture(draftKey, draftScope, editing, frame)
+                                }
+                            else null,
+                    ) {
+                        showLive = false
+                    }
+                }
             if (sharing && chat != null && state.isOwner)
                 ConversationSharing(vm, chat.id) { sharing = false }
             if (forking && chat != null && !readOnly) {

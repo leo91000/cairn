@@ -1,0 +1,389 @@
+package build.cairn.app.ui
+
+import android.content.Context
+import android.graphics.BitmapFactory
+import android.media.ExifInterface
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import build.cairn.app.analytics.Analytics
+import build.cairn.app.data.*
+import java.io.ByteArrayOutputStream
+import kotlinx.coroutines.*
+
+internal fun decodeFrame(
+    bytes: ByteArray,
+    elements: List<LiveElement> = emptyList(),
+    reference: String? = null,
+): VisualFrame {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+    require(bounds.outWidth in 1..16384 && bounds.outHeight in 1..16384)
+    var sample = 1
+    while (bounds.outWidth.toLong() * bounds.outHeight > 4_194_304L * sample * sample) sample *= 2
+    val options = BitmapFactory.Options().apply { inSampleSize = sample }
+    val image = requireNotNull(BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options))
+    val rotation = runCatching {
+        ExifInterface(bytes.inputStream())
+            .getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+    }
+        .getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+    return VisualFrame(orientBitmap(image, rotation), elements, reference = reference)
+}
+
+private suspend fun importedFrame(context: Context, uri: Uri) =
+    withContext(Dispatchers.IO) {
+        val output = ByteArrayOutputStream()
+        requireNotNull(context.contentResolver.openInputStream(uri)).use { input ->
+            val buffer = ByteArray(65536)
+            while (true) {
+                val count = input.read(buffer)
+                if (count < 0) break
+                require(output.size() + count <= MAX_ATTACHMENT_BYTES)
+                output.write(buffer, 0, count)
+            }
+        }
+        decodeFrame(output.toByteArray())
+    }
+
+internal fun CairnViewModel.openCapture(
+    key: String,
+    scope: String,
+    editing: String?,
+    frame: VisualFrame,
+) {
+    if (!canSaveChatDraft(key, scope)) return
+    val draft = visualDraft ?: VisualDraft(key, editing)
+    if (draft.draftKey != key || draft.editing != editing || draft.current != null) {
+        notify("Terminez d’abord la capture déjà ouverte ou épinglée à un autre brouillon.")
+        return
+    }
+    if (draft.pinned != null) Analytics.track("visual_comparison_opened")
+    visualDraft = draft.copy(current = frame)
+}
+
+/** The system picker may recreate the activity. Bind its result to the original message. */
+@Composable
+internal fun rememberVisualPicker(
+    vm: CairnViewModel,
+    key: String,
+    scope: String,
+    composer: ComposerState,
+): () -> Unit {
+    val context = LocalContext.current
+    val jobs = rememberCoroutineScope()
+    var target by rememberSaveable(key, scope) { mutableStateOf<String?>(null) }
+    val picker =
+        rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+            val expected = target
+            target = null
+            if (uri != null && expected != null)
+                jobs.launch {
+                    try {
+                        val frame = importedFrame(context, uri)
+                        if (expected == composer.editing.orEmpty())
+                            vm.openCapture(key, scope, composer.editing, frame)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        vm.notify("Image illisible ou trop volumineuse (10 Mo maximum).")
+                    }
+                }
+        }
+    return {
+        target = composer.editing.orEmpty()
+        picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+    }
+}
+
+@Composable
+internal fun VisualComposer(
+    vm: CairnViewModel,
+    draft: VisualDraft,
+    composer: ComposerState,
+    scope: String,
+    enabled: Boolean,
+) {
+    val frame = draft.current
+    val before = draft.pinned
+    if (frame == null) {
+        if (before != null)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                FramePreview(before, Modifier.width(64.dp).heightIn(max = 72.dp))
+                TextButton({ vm.visualDraft = draft.reopen() }, Modifier.weight(1f)) {
+                    Text("Capture épinglée · ouvrir ou comparer avec une autre image via + ou Live")
+                }
+                TextButton({ vm.visualDraft = null }) { Text("Retirer") }
+            }
+        return
+    }
+    val jobs = rememberCoroutineScope()
+    var busy by remember { mutableStateOf(false) }
+    var failure by remember { mutableStateOf("") }
+
+    fun attach() {
+        if (busy) return
+        busy = true
+        jobs.launch {
+            val initial = composer.attachments
+            try {
+                val staged = vm.files.stageVisuals(initial, draft.frames)
+                val note = draft.caption()
+                if (
+                    composer.attachments != initial ||
+                        vm.visualDraft !== draft ||
+                        composer.editing != draft.editing ||
+                        !vm.canSaveChatDraft(draft.draftKey, scope) ||
+                        vm.state.value.busy ||
+                        composer.text.length +
+                            note.length +
+                            (if (note.isBlank() || composer.text.isEmpty()) 0 else 1) > 50000
+                ) {
+                    vm.files.discard(staged)
+                    failure = "Brouillon modifié ou trop long. Vérifiez le message."
+                    return@launch
+                }
+                composer.attachments = initial + staged
+                if (note.isNotBlank())
+                    composer.field.edit {
+                        if (length != 0) append("\n")
+                        append(note)
+                    }
+                vm.visualDraft = null
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                failure =
+                    "Vérifiez les limites de pièces jointes (8 fichiers, 10 Mo chacun, 40 Mo au total)."
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    Dialog(
+        onDismissRequest = {
+            if (!busy) vm.visualDraft = draft.copy(current = null).takeIf { before != null }
+        },
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(modifier = Modifier.fillMaxSize()) {
+            Column(Modifier.safeDrawingPadding().imePadding().padding(12.dp)) {
+                Text(
+                    if (before == null) "Annoter une capture" else "Comparer deux captures",
+                    style = MaterialTheme.typography.titleLarge,
+                )
+                Column(
+                    Modifier.weight(1f).verticalScroll(rememberScrollState()).fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (before != null) {
+                        Text("Avant · ${before.dimensions}")
+                        FramePreview(before, Modifier.fillMaxWidth())
+                        if (before.comment.isNotBlank()) Text(before.comment)
+                        if (
+                            before.dimensions != frame.dimensions || before.framing != frame.framing
+                        )
+                            Text(
+                                "Les dimensions, l’orientation ou le cadrage diffèrent.",
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        Text("Après · ${frame.dimensions}")
+                    } else {
+                        Text("Image figée · ${frame.dimensions}")
+                    }
+                    if (!busy) {
+                        FrameEditor(frame) { next ->
+                            if (!busy && vm.visualDraft === draft)
+                                vm.visualDraft = draft.copy(current = next)
+                        }
+                    } else LinearProgressIndicator()
+                    Text(
+                        "Seule la copie PNG aplatie sera jointe. Les commentaires seront ajoutés au texte du brouillon."
+                    )
+                    if (failure.isNotBlank()) Text(failure, color = MaterialTheme.colorScheme.error)
+                    if (before == null)
+                        OutlinedButton({ vm.visualDraft = draft.pin() }, enabled = !busy) {
+                            Text("Épingler pour comparer")
+                        }
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    TextButton(
+                        { vm.visualDraft = draft.copy(current = null).takeIf { before != null } },
+                        enabled = !busy,
+                    ) {
+                        Text("Annuler")
+                    }
+                    Button(
+                        ::attach,
+                        enabled = !busy && enabled,
+                        modifier = Modifier.testTag("visual-attach"),
+                    ) {
+                        Text(if (before == null) "Joindre au brouillon" else "Joindre les deux")
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FrameEditor(frame: VisualFrame, change: (VisualFrame) -> Unit) {
+    var tool by rememberSaveable { mutableStateOf(VisualTool.Outline) }
+    var zoom by rememberSaveable { mutableFloatStateOf(1f) }
+    var pending by remember { mutableStateOf<VisualMark?>(null) }
+    var missed by remember { mutableStateOf(false) }
+    val add by
+        rememberUpdatedState<(VisualMark?) -> Unit> { mark ->
+            missed = mark == null
+            if (mark != null && frame.marks.size < 100) {
+                change(frame.copy(marks = frame.marks + mark))
+                Analytics.track("annotation_added", mapOf("tool" to mark.tool.name.lowercase()))
+            }
+        }
+    Row(
+        Modifier.horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        VisualTool.entries.forEach { option ->
+            if (option != VisualTool.Element || frame.elements.isNotEmpty())
+                FilterChip(
+                    tool == option,
+                    {
+                        tool = option
+                        missed = false
+                        pending = null
+                    },
+                    {
+                        Text(
+                            when (option) {
+                                VisualTool.Outline -> "Encadrer"
+                                VisualTool.Redact -> "Masquer"
+                                VisualTool.Element -> "Élément"
+                                VisualTool.Pan -> "Déplacer"
+                                VisualTool.Crop -> "Recadrer"
+                            }
+                        )
+                    },
+                )
+        }
+    }
+    Text(
+        when {
+            frame.marks.size >= 100 -> "Limite de 100 annotations atteinte."
+            missed -> "Aucun élément ici. Encadrez la zone à la main."
+            tool == VisualTool.Element -> "Touchez un élément de cette capture historique."
+            tool == VisualTool.Pan -> "Faites glisser l’image agrandie."
+            else -> "Tracez un rectangle sur la capture. Déplacer permet de faire défiler l’image."
+        }
+    )
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text("Zoom")
+        Slider(zoom, { zoom = it }, Modifier.weight(1f), valueRange = 1f..4f)
+        TextButton(
+            { change(frame.copy(marks = frame.marks.dropLast(1))) },
+            enabled = frame.marks.isNotEmpty(),
+        ) {
+            Text("Défaire")
+        }
+    }
+    BoxWithConstraints(Modifier.fillMaxWidth().heightIn(max = 360.dp)) {
+        val width = maxWidth * zoom
+        val gestures =
+            Modifier.pointerInput(tool, frame.source, width) {
+                when (tool) {
+                    VisualTool.Pan -> Unit
+                    VisualTool.Element ->
+                        detectTapGestures {
+                            add(frame.elementAt(it.x / size.width, it.y / size.height))
+                        }
+                    else ->
+                        awaitEachGesture {
+                            val first = awaitFirstDown()
+                            first.consume()
+                            val x1 = first.position.x / size.width
+                            val y1 = first.position.y / size.height
+                            while (true) {
+                                val point =
+                                    awaitPointerEvent().changes.firstOrNull { it.id == first.id }
+                                        ?: break
+                                if (point.isConsumed) break
+                                point.consume()
+                                val x2 = (point.position.x / size.width).coerceIn(0f, 1f)
+                                val y2 = (point.position.y / size.height).coerceIn(0f, 1f)
+                                val mark =
+                                    VisualMark(
+                                        tool,
+                                        minOf(x1, x2),
+                                        minOf(y1, y2),
+                                        maxOf(x1, x2),
+                                        maxOf(y1, y2),
+                                    )
+                                pending = mark
+                                if (!point.pressed) {
+                                    if (mark.left < mark.right && mark.top < mark.bottom) add(mark)
+                                    break
+                                }
+                            }
+                            pending = null
+                        }
+                }
+            }
+        Box(
+            Modifier.verticalScroll(rememberScrollState()).horizontalScroll(rememberScrollState())
+        ) {
+            FramePreview(
+                frame,
+                Modifier.width(width).then(gestures).testTag("visual-canvas"),
+                pending,
+            )
+        }
+    }
+    OutlinedTextField(
+        frame.comment,
+        { if (it.length <= 2048) change(frame.copy(comment = it)) },
+        label = { Text("Commentaire pour le brouillon") },
+        modifier = Modifier.fillMaxWidth().testTag("visual-comment"),
+    )
+}
+
+@Composable
+private fun FramePreview(frame: VisualFrame, modifier: Modifier, pending: VisualMark? = null) {
+    Canvas(
+        modifier.aspectRatio(frame.width.toFloat() / frame.height).semantics {
+            contentDescription = "Capture annotée"
+        }
+    ) {
+        drawIntoCanvas { target ->
+            val canvas = target.nativeCanvas
+            canvas.save()
+            canvas.scale(size.width / frame.width, size.height / frame.height)
+            frame.draw(canvas, pending)
+            canvas.restore()
+        }
+    }
+}

@@ -134,6 +134,7 @@ internal fun AttachSheet(
     remaining: Int,
     attach: (uris: List<Uri>, staged: () -> Unit) -> Unit,
     dictate: (() -> Unit)? = null,
+    annotate: (() -> Unit)? = null,
     close: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -217,6 +218,11 @@ internal fun AttachSheet(
                 AttachmentAction(CairnIcons.Chat, "Dicter en français") {
                     close()
                     dictate()
+                }
+            if (annotate != null)
+                AttachmentAction(CairnIcons.Pencil, "Annoter une image") {
+                    close()
+                    annotate()
                 }
             if (context.packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY))
                 AttachmentAction(CairnIcons.Camera, "Appareil photo") {

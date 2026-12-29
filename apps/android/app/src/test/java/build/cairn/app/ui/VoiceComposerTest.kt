@@ -81,6 +81,9 @@ class VoiceComposerTest {
             }
         }
         runCurrent()
+        assertEquals(VoicePhase.AwaitingConsent, voice.phase)
+        voice.approved.complete(Unit)
+        runCurrent()
         assertEquals(VoicePhase.Transcribing, voice.phase)
         shadowOf(app).denyPermissions(Manifest.permission.RECORD_AUDIO)
         advanceTimeBy(200)

@@ -38,6 +38,7 @@ internal fun VoiceComposer(
     var vocabulary by remember(lexicon) { mutableStateOf("") }
     var notice by remember(lexicon) { mutableStateOf("") }
     var loaded by remember(lexicon) { mutableStateOf(false) }
+    val valid = validLexicon(vocabulary)
     var nodes by remember(chatId) { mutableStateOf<List<DictationNode>?>(null) }
     var loading by remember { mutableStateOf(false) }
     val permission =
@@ -72,6 +73,7 @@ internal fun VoiceComposer(
                 Text(
                     when (voice.phase) {
                         VoicePhase.Listening -> "Micro actif · arrêter"
+                        VoicePhase.AwaitingConsent -> "Confirmer la destination"
                         VoicePhase.Transcribing -> "Transcription…"
                         VoicePhase.Review -> "Relire la dictée"
                         VoicePhase.Failed -> "Dictée impossible · détails"
@@ -99,7 +101,7 @@ internal fun VoiceComposer(
             permission.launch(Manifest.permission.RECORD_AUDIO)
             return
         }
-        if (!enabled || !loaded || !vm.canSaveChatDraft(draftKey, draftScope)) return
+        if (!enabled || !loaded || !valid || !vm.canSaveChatDraft(draftKey, draftScope)) return
         val api = if (node == null) null else vm.api
         val draft =
             VoiceDraft(project, composer.editing, node, composer.text, composer.field.selection.max)
@@ -112,7 +114,11 @@ internal fun VoiceComposer(
                     (api == null || vm.state.value.isOwner && vm.api === api)
             },
         ) { target, bytes ->
-            checkNotNull(api).transcribe(checkNotNull(chatId), target, bytes)
+            checkNotNull(api).transcribe(checkNotNull(chatId), target, bytes) {
+                vm.canSaveChatDraft(draftKey, draftScope) &&
+                    vm.state.value.isOwner &&
+                    vm.api === api
+            }
         }
         notice = ""
         show(false)
@@ -128,6 +134,18 @@ internal fun VoiceComposer(
             ) {
                 when (voice?.phase) {
                     VoicePhase.Listening -> Button({ voice.stop() }) { Text("Arrêter") }
+                    VoicePhase.AwaitingConsent -> {
+                        val destination = checkNotNull(voice.node)
+                        Text(
+                            "Envoyer le son via cette installation à ${destination.name} (${destination.id}) pour transcription en français ?"
+                        )
+                        Button(
+                            { voice.approved.complete(Unit) },
+                            enabled = enabled && chatId != null,
+                        ) {
+                            Text("Envoyer le son pour transcription")
+                        }
+                    }
                     VoicePhase.Transcribing -> {
                         Text("Transcription en cours…")
                         LinearProgressIndicator()
@@ -160,7 +178,7 @@ internal fun VoiceComposer(
                             "30 s maximum. Relisez le texte avant de l’insérer. Aucun envoi de message automatique."
                         )
                         if (context.localSpeechAvailable()) {
-                            Button({ begin(null) }, enabled = enabled && loaded) {
+                            Button({ begin(null) }, enabled = enabled && loaded && valid) {
                                 Text("Dicter hors ligne sur cet appareil")
                             }
                             Text("Modèle français Android requis. Le son reste sur cet appareil.")
@@ -172,7 +190,7 @@ internal fun VoiceComposer(
                         if (chatId != null) {
                             HorizontalDivider()
                             Text(
-                                "Sur un nœud, le son transite par l’installation. Il sera envoyé uniquement au nœud choisi pour cette dictée à l’arrêt du micro."
+                                "Sur un nœud, le son transite par l’installation. Confirmez l’envoi au nœud choisi après la dictée."
                             )
                             TextButton(
                                 {
@@ -200,8 +218,11 @@ internal fun VoiceComposer(
                                 )
                             else
                                 nodes?.forEach { node ->
-                                    OutlinedButton({ begin(node) }, enabled = enabled && loaded) {
-                                        Text("Dicter et envoyer le son à ${node.name} (${node.id})")
+                                    OutlinedButton(
+                                        { begin(node) },
+                                        enabled = enabled && loaded && valid,
+                                    ) {
+                                        Text("Dicter pour ${node.name} (${node.id})")
                                     }
                                 }
                         }
@@ -211,7 +232,7 @@ internal fun VoiceComposer(
                     HorizontalDivider()
                     OutlinedTextField(
                         vocabulary,
-                        { if (it.length <= 2048) vocabulary = it },
+                        { if (it.length <= 10400) vocabulary = it },
                         enabled = loaded,
                         label = {
                             Text(
@@ -219,10 +240,11 @@ internal fun VoiceComposer(
                                 else "Lexique du projet"
                             )
                         },
+                        isError = !valid,
                         placeholder = { Text("a cé pé=ACP\nkerne=Cairn") },
                         supportingText = {
                             Text(
-                                "Une correction par ligne, sous la forme expression=terme. Conservé sur cet appareil."
+                                "64 lignes expression=terme, 1 à 80 caractères par côté. Conservé sur cet appareil."
                             )
                         },
                         modifier = Modifier.testTag("voice-lexicon"),
@@ -238,7 +260,7 @@ internal fun VoiceComposer(
                                 listOf(vocabulary, suggestion)
                                     .filter { it.isNotBlank() }
                                     .joinToString("\n")
-                                    .take(2048)
+                                    .take(10400)
                         }) {
                             Text("Suggérer le nom du projet")
                         }
@@ -256,7 +278,7 @@ internal fun VoiceComposer(
                                 }
                             }
                         },
-                        enabled = loaded,
+                        enabled = loaded && valid,
                     ) {
                         Text("Enregistrer le lexique")
                     }

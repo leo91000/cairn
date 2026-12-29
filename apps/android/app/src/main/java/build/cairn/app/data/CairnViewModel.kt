@@ -194,6 +194,7 @@ internal constructor(
         }
 
     val files = Files(application)
+    internal var visualDraft by mutableStateOf<VisualDraft?>(null)
     internal val dictations = Dictations(application, viewModelScope)
     val chatDrafts = mutableMapOf<String, ChatDraft>()
     // Retained pages may still try to save on disposal after deletion.
@@ -202,6 +203,7 @@ internal constructor(
     fun discardDeletedChatDraft(chatId: String) {
         deletedChatDrafts.add(chatId)
         dictations.cancel(chatId)
+        if (visualDraft?.draftKey == chatId) visualDraft = null
         chatDrafts.remove(chatId)?.let { files.discard(it.attachments) }
     }
 
@@ -305,6 +307,7 @@ internal constructor(
 
     private fun clearDrafts(scope: String? = null) {
         dictations.clear()
+        visualDraft = null
         // A sign-out that fails leaves the same pages open, still writing theirs.
         if (scope != null) draftScope = scope
         chatDrafts.values.forEach { files.discard(it.attachments) }
@@ -317,6 +320,7 @@ internal constructor(
 
     override fun onCleared() {
         dictations.clear()
+        visualDraft = null
         Analytics.flushAsync()
         connection?.closeStreams()
         accountConnection?.closeStreams()

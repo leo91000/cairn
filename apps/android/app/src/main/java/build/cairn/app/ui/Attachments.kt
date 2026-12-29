@@ -130,6 +130,10 @@ internal fun decodeSampled(file: File, target: Int): Bitmap? {
             )
     }
         .getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+    return orientBitmap(bitmap, orientation)
+}
+
+internal fun orientBitmap(bitmap: Bitmap, orientation: Int): Bitmap {
     val transform = Matrix()
     when (orientation) {
         ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> transform.setScale(-1f, 1f)
