@@ -1,6 +1,7 @@
 """Fresh Chromium instance, also embedded for optional execution-node browsers."""
 
 import asyncio
+import contextlib
 import os
 
 from playwright.async_api import Error as BrowserError
@@ -38,6 +39,7 @@ ELEMENTS = """(() => {
 class Browser:
     def __init__(self, *, allow_local=False):
         self.allow_local = allow_local
+        self.started_display = False
 
     async def __aenter__(self):
         self.engine = await async_playwright().start()
@@ -77,14 +79,30 @@ class Browser:
                 page = self.page
                 try:
                     frame = await page.screenshot(type="jpeg", quality=73, timeout=5000)
-                except BrowserError:
+                except BrowserError as error:
                     if page.is_closed() and self.context.pages:
+                        continue
+                    # The first blank tab can precede Chromium's compositor
+                    # surface. Await startup only until the capture deadline.
+                    # Once ready, a display failure remains terminal for control.
+                    if not self.started_display and "Unable to capture screenshot" in str(error):
+                        await asyncio.sleep(0.05)
                         continue
                     raise
                 if page is self.page:
+                    self.started_display = True
                     return frame
 
     async def capture_with_elements(self):
+        # Bound CDP work while the caller owns the control lock. A detached
+        # target or slow renderer still permits an ordinary image-only capture.
+        try:
+            async with asyncio.timeout(5):
+                return await self._capture_geometry()
+        except (BrowserError, TimeoutError):
+            return await self.capture(), []
+
+    async def _capture_geometry(self):
         page = self.page
         client = await self.context.new_cdp_session(page)
         try:
@@ -109,10 +127,10 @@ class Browser:
             if self.page is page and before == await bounds():
                 return frame, before
             return frame, []
-        except BrowserError:
-            return await self.capture(), []
         finally:
-            await client.detach()
+            with contextlib.suppress(BrowserError, TimeoutError):
+                async with asyncio.timeout(1):
+                    await client.detach()
 
     async def dispatch(self, event):
         page = self.page

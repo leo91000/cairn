@@ -14,14 +14,15 @@ import tempfile
 import unittest
 from fractions import Fraction
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 import aiohttp
 import av
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from browser import Browser
-from display import decode, element_boxes
+from display import agent_jpeg, decode, element_boxes
 from gateway import COOKIE, Gateway
 from playwright.async_api import Error as BrowserError
 from playwright.async_api import async_playwright
@@ -325,6 +326,30 @@ class Live(unittest.IsolatedAsyncioTestCase):
             finally:
                 await worker.close()
 
+    async def test_only_the_first_frame_waits_for_the_chromium_surface(self):
+        error = BrowserError("Page.captureScreenshot: Unable to capture screenshot")
+        page = SimpleNamespace(
+            screenshot=AsyncMock(side_effect=[error, b"ready", error]),
+            is_closed=lambda: False,
+        )
+        browser = Browser()
+        browser.context = SimpleNamespace(pages=[page])
+        self.assertEqual(await browser.capture(), b"ready")
+        with self.assertRaises(BrowserError):
+            await browser.capture()
+
+    async def test_flattening_drops_source_metadata(self):
+        await self.start("browser")
+        jpeg = self.session.frame
+        private = b"private JPEG comment"
+        comment = b"\xff\xfe" + (len(private) + 2).to_bytes(2) + private
+        source = jpeg[:2] + comment + jpeg[2:]
+        mark = {"action": "redact", "x": 0, "y": 0, "width": 1, "height": 1}
+        result = agent_jpeg(source, [mark])
+        self.assertNotIn(private, result)
+        self.assertEqual(decode(result).width, 1280)
+        await self.call("stop")
+
     async def test_capture_failure_ends_control(self):
         worker = await self.start("browser")
         socket = await self.public.ws_connect("/events", headers=await self.visitor())
@@ -497,6 +522,36 @@ class Live(unittest.IsolatedAsyncioTestCase):
         await socket.close()
         await worker.receive(timeout=10)
         self.assertFalse(self.gateway.registry.sessions)
+
+    async def test_control_rejects_agent_requests_before_the_display_lock_is_free(self):
+        await self.start("browser")
+        controller = object()
+        await self.session.take(controller)
+        async with self.session.lock, asyncio.timeout(2):
+            await self.call("frame", 409)
+            await self.call("input", 409, event={"action": "viewport", "size": "tablet"})
+        await self.session.release(controller)
+        await self.call("stop")
+
+    async def test_revoke_discards_pending_agent_capture(self):
+        await self.start("browser")
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def capture():
+            started.set()
+            await release.wait()
+            return self.session.frame, []
+
+        with patch.object(self.session.browser, "capture_with_elements", side_effect=capture):
+            async with asyncio.timeout(5):
+                pending = asyncio.create_task(self.call("frame", 409))
+                await started.wait()
+                await self.call("revoke")
+                release.set()
+                await pending
+        self.assertFalse(self.session.captures)
+        await self.call("stop")
 
     async def test_annotations_are_bound_to_a_historical_frame(self):
         await self.start("browser")

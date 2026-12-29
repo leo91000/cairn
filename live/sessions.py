@@ -147,7 +147,7 @@ class Session:
                 self.controller = None
 
     async def snapshot(self, socket):
-        # Serialize capture with takeover and input. None represents the agent.
+        # Serialize viewer refresh with takeover and input.
         async with self.lock:
             if not self.ready or (self.controller is not None and self.controller is not socket):
                 raise web.HTTPConflict()
@@ -203,12 +203,16 @@ class Session:
             self.pending_input = None
 
     async def agent_frame(self, event=None, annotation=None):
+        # Never queue an agent request behind an in-flight human action and
+        # execute it after control is returned or revoked.
+        if self.controller is not None or not self.ready:
+            raise web.HTTPConflict()
+        captures = self.captures
         async with self.lock:
             if self.kind not in ("browser", "nodeBrowser", "android"):
                 raise web.HTTPConflict()
-            if not self.ready or self.controller is not None:
+            if not self.ready or self.controller is not None or self.captures is not captures:
                 raise web.HTTPConflict()
-            captures = self.captures
             if annotation is not None:
                 # A stale reference must never silently select a newer screen.
                 if set(annotation) != {"reference", "marks"} or not annotation["marks"]:
