@@ -38,7 +38,14 @@ fn reserve(
     {
         // Null means the worker has never committed a launch. A replacement
         // preparation can safely collect the first sample in that case.
-        return Ok(json!({ "key": key, "digest": digest }));
+        let verified = digest.as_deref().map(|value| {
+            if value.starts_with("pending:") {
+                ""
+            } else {
+                value
+            }
+        });
+        return Ok(json!({ "key": key, "digest": verified }));
     }
     let key = id();
     db.0.execute(
@@ -112,12 +119,20 @@ pub(crate) async fn prepare(s: &Service, chat: &str, plan: &mut Value) -> Result
     Ok(())
 }
 
-/// Commit this marker with the worker's dispatch claim. An empty digest
-/// prevents replacing a lost baseline with an already modified workspace.
-pub(crate) fn claimed(db: &Db<'_>, chat: &str) -> Result<()> {
+/// Keep the dispatch identity until its baseline is authenticated. Only a
+/// proved refusal of that same dispatch can restore eligibility for capture.
+pub(crate) fn claimed(db: &Db<'_>, chat: &str, attempt: &str) -> Result<()> {
     db.0.execute(
-        "UPDATE review_baselines SET digest='' WHERE chat=? AND digest IS NULL",
-        [chat],
+        "UPDATE review_baselines SET digest=?1 WHERE chat=?2 AND digest IS NULL",
+        params![format!("pending:{attempt}"), chat],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn unstarted(db: &Db<'_>, chat: &str, attempt: &str) -> Result<()> {
+    db.0.execute(
+        "UPDATE review_baselines SET digest=NULL WHERE chat=?1 AND digest=?2",
+        params![chat, format!("pending:{attempt}")],
     )?;
     Ok(())
 }
@@ -129,7 +144,7 @@ pub(super) fn remember(db: &Db<'_>, chat: &str, frame: &Value) -> Result<()> {
     }
     db.0.execute(
         "UPDATE review_baselines SET digest=?1 WHERE chat=?2 AND project=?3 AND turn=?4
-         AND snapshot=?5 AND digest=''",
+         AND snapshot=?5 AND digest GLOB 'pending:*'",
         params![
             digest,
             chat,
@@ -168,7 +183,11 @@ mod tests {
                 let prepared_again = reserve(db, "chat", "turn", &project, None)?;
                 assert_eq!(prepared_again["key"], plan["key"]);
                 assert!(prepared_again["digest"].is_null());
-                claimed(db, "chat")?;
+                claimed(db, "chat", "first")?;
+                unstarted(db, "chat", "first")?;
+                assert!(reserve(db, "chat", "turn", &project, None)?["digest"].is_null());
+                claimed(db, "chat", "second")?;
+                unstarted(db, "chat", "first")?;
                 let uncertain = reserve(db, "chat", "turn", &project, None)?;
                 assert_eq!(uncertain["digest"], "");
                 let frame = json!({
@@ -178,6 +197,7 @@ mod tests {
                     "digest": "1".repeat(64),
                 });
                 remember(db, "chat", &frame)?;
+                unstarted(db, "chat", "second")?;
                 settle(db, "chat", cairn_contracts::RunStatus::Interrupted)?;
                 let entries = revisions(db, "chat")?;
                 assert_eq!(entries.len(), 5);

@@ -79,9 +79,17 @@ impl Selection {
         let mut matches = lines
             .iter()
             .filter(|l| draft["excerpt"] == l.text)
-            .filter_map(number);
-        if let Some(line) = matches.next()
+            .filter(|row| number(row).is_some());
+        // A second occurrence outside the displayed hunks is just as
+        // ambiguous. Require positive evidence from the whole Git blob.
+        if let Some(row) = matches.next()
             && matches.next().is_none()
+            && (if draft["side"] == "old" {
+                row.old_unique
+            } else {
+                row.new_unique
+            })
+            && let Some(line) = number(row)
         {
             draft["moved"] = (draft["line"] != line).into();
             draft["line"] = line.into();

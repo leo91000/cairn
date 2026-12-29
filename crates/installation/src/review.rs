@@ -13,23 +13,42 @@ use crate::{
     store::Db,
     validation::text,
 };
-pub(crate) use attempts::{claimed, opened, prepare};
+pub(crate) use attempts::{claimed, opened, prepare, unstarted};
 use cairn_contracts::{ConversationLifecycle, ReviewFile, ReviewLine, ReviewRevision};
 pub use capture::Capture;
 pub(crate) use capture::projects;
 use rusqlite::{OptionalExtension, params};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 pub(crate) const SCHEMA: &str = include_str!("review/schema.sql");
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CapturedLine {
+    #[serde(flatten)]
+    line: ReviewLine,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    old_unique: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    new_unique: bool,
+}
+
+impl std::ops::Deref for CapturedLine {
+    type Target = ReviewLine;
+
+    fn deref(&self) -> &ReviewLine {
+        &self.line
+    }
+}
 
 #[derive(Deserialize)]
 struct Change {
     #[serde(flatten)]
     file: ReviewFile,
     fingerprint: String,
-    lines: Vec<ReviewLine>,
+    lines: Vec<CapturedLine>,
 }
 
 #[derive(Deserialize)]
@@ -403,7 +422,7 @@ impl Selection {
         Ok(files)
     }
 
-    fn lines(&self, db: &Db<'_>, path: &str) -> Result<Vec<ReviewLine>> {
+    fn lines(&self, db: &Db<'_>, path: &str) -> Result<Vec<CapturedLine>> {
         let lines =
             db.0.query_row(
                 "SELECT lines FROM review_files WHERE revision=? AND path=?",
@@ -443,7 +462,8 @@ pub(crate) fn read(db: &Db<'_>, args: &Value, account: Option<&str>) -> Result<V
                 }
                 end += 1;
             }
-            let mut page = json!({ "lines": &lines[start..end] });
+            let visible: Vec<_> = lines[start..end].iter().map(|row| &row.line).collect();
+            let mut page = json!({ "lines": visible });
             if end < lines.len() {
                 page["nextOffset"] = end.into();
             }

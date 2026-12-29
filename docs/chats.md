@@ -17,7 +17,7 @@ Choose a path to load its patch in pages. Mark files read independently on
 each Cairn account. A changed patch opens unread. Select either line number
 to save a private comment. The drafts for a repository and comparison follow
 you across revisions. Cairn moves a comment only when its excerpt matches a
-single visible line on that side in the same file. Review outdated comments
+single line on that side of the entire file and that line is visible in the patch. Review outdated comments
 and replace or remove them before sending. **Send review** queues the batch
 as one ordinary message with quoted excerpts and exact coordinates. Like any
 message it can appear on a shared conversation link. The review and unsent

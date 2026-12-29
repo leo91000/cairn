@@ -26,17 +26,17 @@ pub(super) fn fixture(db: &Db<'_>) -> Result<cairn_contracts::Project> {
 }
 
 fn change(path: &str, identity: &str, lines: Value) -> Change {
-    serde_json::from_value(json!({
+    let mut value = json!({
         "path": path,
-        "lines": lines,
         "fingerprint": identity.repeat(64),
         "kind": "modified",
         "added": 1,
         "removed": 1,
         "binary": false,
         "truncated": false,
-    }))
-    .unwrap()
+    });
+    value["lines"] = lines;
+    serde_json::from_value(value).unwrap()
 }
 
 pub(super) fn snapshot(
@@ -56,14 +56,11 @@ pub(super) fn snapshot(
     Ok(revisions(db, "chat")?.remove(0).revision.revision)
 }
 
-fn request(action: &str, revision: &str, input: Value) -> Value {
-    let mut args = json!({
-        "chatId": "chat",
-        "revision": revision,
-        "action": action,
-    });
-    crate::store::merge(&mut args, &input);
-    args
+fn request(action: &str, revision: &str, mut input: Value) -> Value {
+    input["chatId"] = "chat".into();
+    input["revision"] = revision.into();
+    input["action"] = action.into();
+    input
 }
 
 fn write(db: &Db<'_>, action: &str, revision: &str, input: Value) -> Result<Value> {
@@ -164,6 +161,7 @@ async fn only_unique_anchors_move_and_only_changed_files_reopen() {
                             {"newLine": 1, "text": "move"},
                             {"newLine": 2, "text": "gone"},
                             {"newLine": 3, "text": "duplicate"},
+                            {"newLine": 4, "text": "hidden duplicate"},
                         ]),
                     ),
                     unchanged(),
@@ -172,7 +170,7 @@ async fn only_unique_anchors_move_and_only_changed_files_reopen() {
             for path in ["a", "b"] {
                 write(db, "mark", &first, json!({"path": path, "read": true}))?;
             }
-            for n in 1..=3 {
+            for n in 1..=4 {
                 write(db, "draft", &first, draft("a", "new", n))?;
             }
             let next = snapshot(
@@ -185,7 +183,8 @@ async fn only_unique_anchors_move_and_only_changed_files_reopen() {
                         json!([
                             {"newLine": 1, "text": "duplicate"},
                             {"newLine": 2, "text": "duplicate"},
-                            {"newLine": 5, "text": "move"},
+                            {"newLine": 5, "text": "move", "newUnique": true},
+                            {"newLine": 12, "text": "hidden duplicate"},
                         ]),
                     ),
                     {
@@ -204,6 +203,7 @@ async fn only_unique_anchors_move_and_only_changed_files_reopen() {
             assert_eq!(current["drafts"][1]["stale"], true);
             assert_eq!(current["drafts"][1]["excerpt"], "gone");
             assert_eq!(current["drafts"][2]["stale"], true);
+            assert_eq!(current["drafts"][3]["stale"], true);
             assert!(write(db, "send", &next, json!({"version": current["version"]})).is_err());
             assert!(read(db, &request("guide", &first, json!({})), None).is_err());
             let guide = read(db, &request("guide", &next, json!({})), None)?;

@@ -122,8 +122,7 @@ impl Capture {
                 project: project.clone(),
                 key: project["baseline"]["key"]
                     .as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(id),
+                    .map_or_else(id, str::to_owned),
                 digest: "opened".into(),
             };
             if let Some(digest) = project["baseline"]["digest"].as_str() {
