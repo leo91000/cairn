@@ -547,8 +547,6 @@ private constructor(
                     ),
                 )
                 if (objective != null) Analytics.track("conversation_goal_set")
-                if (context.resumesOnSend)
-                    vm.api.setChatPaused(SetChatPausedInput(chatId = chatId, paused = false))
             } else
                 vm.api.editChatMessage(
                     EditChatMessageInput(chatId = chatId, messageId = edited, message = content)
@@ -567,6 +565,19 @@ private constructor(
         acknowledge(receipt)
         vm.files.discard(submitted.attachments)
         if (context.chatId == null) opened(vm, context, chatId, plan)
+
+        // Resuming the queue is a separate operation. A refusal must never resurrect
+        // the accepted message or its already uploaded attachments.
+        if (edited == null && context.resumesOnSend) {
+            try {
+                vm.api.setChatPaused(SetChatPausedInput(chatId = chatId, paused = false))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                vm.notify("Message envoyé. La reprise de la file n’a pas été confirmée.")
+                throw e
+            }
+        }
     }
 
     private suspend fun create(vm: CairnViewModel, context: SendContext, plan: Boolean): String {

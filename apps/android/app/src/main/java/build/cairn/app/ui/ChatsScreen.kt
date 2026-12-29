@@ -458,10 +458,13 @@ internal fun ChatPage(
 
     // A member the owner has not yet given any agent cannot start a conversation.
     val noAgent = id == null && state.usableAgents?.isEmpty() == true
-    // Observe the original writer's acknowledgement. The persistence effect reconciles
-    // this page before its restored text or attachment can be submitted again.
-    val acknowledged = vm.receiptFor(draftKey, composer.submissionId) != null
-    val composerEnabled = !state.busy && !readOnly && !noAgent && !acknowledged
+    // Upload progress belongs to one page, but the reservation covers every restored
+    // copy until persistence reconciles the acknowledgement. Recheck late callbacks too.
+    fun submitting() =
+        draftKey in vm.sendingDrafts || vm.receiptFor(draftKey, composer.submissionId) != null
+    fun canChangeDraft() = !vm.state.value.busy && !submitting()
+    val draftEnabled = !state.busy && !submitting()
+    val composerEnabled = draftEnabled && !readOnly && !noAgent
     val composerFocus = remember { FocusRequester() }
     val focusManager = LocalFocusManager.current
     var writing by rememberSaveable(id) { mutableStateOf(false) }
@@ -777,7 +780,8 @@ internal fun ChatPage(
         if (mention == null || mention.start == dismissedMention) emptyList()
         else matchSkills(skillOptions, mention.query)
     val showSkills =
-        writing &&
+        composerEnabled &&
+            writing &&
             mention != null &&
             mention.start != dismissedMention &&
             (suggestions.isNotEmpty() || mention.query.firstOrNull()?.isDigit() != true)
@@ -839,6 +843,7 @@ internal fun ChatPage(
     }
 
     fun clearDraft() {
+        if (!canChangeDraft()) return
         vm.dictations.cancel(draftKey)
         if (visual != null) vm.visualDraft = null
         setResumeReasoningIntent(ResumeReasoningIntent.Untouched)
@@ -901,6 +906,7 @@ internal fun ChatPage(
         composer.send(vm, context, mode, plan, planApproval, objective)
     }
     fun edit(message: ChatMessage) {
+        if (!canChangeDraft()) return
         if (!composer.isEmpty || reviewing) {
             vm.report(
                 IllegalStateException(
@@ -1129,7 +1135,7 @@ internal fun ChatPage(
         remember(chat?.id) {
             chat?.id?.let { chatId ->
                 AttachmentReuse(chatId) { attachment ->
-                    if (vm.state.value.busy) return@AttachmentReuse
+                    if (!canChangeDraft()) return@AttachmentReuse
 
                     try {
                         composer.attachments = reuseAttachment(composer.attachments, attachment)
@@ -2534,7 +2540,9 @@ internal fun ChatPage(
                                         composer.rejected,
                                         composer.uploadProgress,
                                         composer.uploadErrors,
+                                        enabled = draftEnabled,
                                         remove = { key ->
+                                            if (!canChangeDraft()) return@ComposerAttachments
                                             if (
                                                 visual?.originals?.any {
                                                     it.attachment.id == key
@@ -2544,6 +2552,7 @@ internal fun ChatPage(
                                             composer.removeAttachment(vm.files, key)
                                         },
                                         dismiss = { key ->
+                                            if (!canChangeDraft()) return@ComposerAttachments
                                             composer.rejected =
                                                 composer.rejected.filter { it.id != key }
                                         },
@@ -2562,7 +2571,9 @@ internal fun ChatPage(
                                             "Modifier le message en attente",
                                             Modifier.weight(1f),
                                         )
-                                        TextButton(onClick = ::clearDraft) { Text("Annuler") }
+                                        TextButton(enabled = draftEnabled, onClick = ::clearDraft) {
+                                            Text("Annuler")
+                                        }
                                     }
                                 if (composer.editing == null)
                                     goalHint(composer.text, chat?.goal != null)?.let {
@@ -2586,6 +2597,7 @@ internal fun ChatPage(
                                                     ?: "Projet"
                                         },
                                     ) { skill ->
+                                        if (!canChangeDraft()) return@SkillSuggestions
                                         val inserted =
                                             insertSkill(
                                                 TextFieldValue(
@@ -2803,7 +2815,7 @@ internal fun ChatPage(
                                                     Modifier.padding(end = 4.dp)
                                                         .testTag("plan-toggle"),
                                                 enabled =
-                                                    !state.busy &&
+                                                    composerEnabled &&
                                                         (planAvailable || composer.planning),
                                                 leadingIcon = {
                                                     Icon(

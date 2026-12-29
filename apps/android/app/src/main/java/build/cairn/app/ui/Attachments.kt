@@ -397,6 +397,7 @@ internal fun ComposerAttachments(
     rejected: List<RejectedAttachment>,
     progress: Map<String, Float>,
     errors: Map<String, String>,
+    enabled: Boolean = true,
     remove: (String) -> Unit,
     dismiss: (String) -> Unit,
 ) {
@@ -410,7 +411,7 @@ internal fun ComposerAttachments(
             val attachment = item.attachment
             val uploading = progress[attachment.id]
             val error = errors[attachment.id]
-            TrayItem(attachment.name, { remove(attachment.id) }) {
+            TrayItem(attachment.name, enabled, { remove(attachment.id) }) {
                 val shape = RoundedCornerShape(12.dp)
                 val outline =
                     if (error != null) Modifier.border(2.dp, MaterialTheme.colorScheme.error, shape)
@@ -471,7 +472,7 @@ internal fun ComposerAttachments(
             }
         }
         itemsIndexed(rejected, key = { _, item -> "rejected:${item.id}" }) { _, item ->
-            TrayItem(item.name, { dismiss(item.id) }) {
+            TrayItem(item.name, enabled, { dismiss(item.id) }) {
                 FileCard(
                     vm,
                     ChatAttachment(id = item.id, name = item.name, mediaType = item.mediaType),
@@ -497,19 +498,25 @@ internal fun ComposerAttachments(
 }
 
 @Composable
-private fun TrayItem(name: String, remove: () -> Unit, content: @Composable () -> Unit) {
+private fun TrayItem(
+    name: String,
+    enabled: Boolean,
+    remove: () -> Unit,
+    content: @Composable () -> Unit,
+) {
     Box {
         Box(Modifier.padding(top = 8.dp, end = 8.dp)) { content() }
         // Small on screen; Compose extends its touch area to the minimum target size.
         Box(
             Modifier.align(Alignment.TopEnd)
                 .size(22.dp)
+                .alpha(if (enabled) 1f else 0.38f)
                 .clip(CircleShape)
                 .background(MaterialTheme.colorScheme.surface)
                 .padding(2.dp)
                 .clip(CircleShape)
                 .background(MaterialTheme.colorScheme.inverseSurface)
-                .clickable(onClickLabel = "Retirer") { remove() }
+                .clickable(enabled = enabled, onClickLabel = "Retirer") { remove() }
                 .semantics { contentDescription = "Retirer $name" },
             contentAlignment = Alignment.Center,
         ) {

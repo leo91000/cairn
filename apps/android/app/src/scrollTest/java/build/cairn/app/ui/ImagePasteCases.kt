@@ -20,6 +20,8 @@ import androidx.test.core.app.ApplicationProvider
 import build.cairn.app.data.*
 import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.flow.first
 import kotlinx.serialization.json.*
 import okhttp3.mockwebserver.*
@@ -32,6 +34,8 @@ abstract class ImagePasteCases {
     @Test fun pastedImageJoinsTheAttachmentsAndIsSentWithTheMessage() = conversation(false)
 
     @Test fun resendingAnUnconfirmedImageKeepsTheDraft() = conversation(true)
+
+    @Test fun aSecondUploadLocksTheWholeAttachmentTray() = conversation(false, delayed = true)
 
     @Test open fun reviewedVisualsSendFlattenedPixelsOnly() = conversation(false, visual = true)
 
@@ -53,10 +57,16 @@ abstract class ImagePasteCases {
         }
     }
 
-    private fun conversation(unconfirmed: Boolean, visual: Boolean = false) {
+    private fun conversation(
+        unconfirmed: Boolean,
+        visual: Boolean = false,
+        delayed: Boolean = false,
+    ) {
         MockWebServer().use { server ->
             val app = ApplicationProvider.getApplicationContext<Application>()
             val uploads = CopyOnWriteArrayList<Pair<String, Long>>()
+            val uploadedIds = CopyOnWriteArrayList<String>()
+            val release = CountDownLatch(1)
             val sent = CopyOnWriteArrayList<JsonObject>()
             val copies = CopyOnWriteArrayList<ByteArray>()
             val agent = mainAgentFixture("Agent principal")
@@ -108,7 +118,10 @@ abstract class ImagePasteCases {
                         ) {
                             val id = path.substringAfterLast('/')
                             val name = request.requestUrl!!.queryParameter("name")!!
+                            uploadedIds += id
                             uploads += name to request.bodySize
+                            if (delayed && uploads.size == 2)
+                                check(release.await(30, TimeUnit.SECONDS))
                             if (visual) copies += request.body.readByteArray()
                             return MockResponse()
                                 .setBody(
@@ -316,6 +329,28 @@ abstract class ImagePasteCases {
                     .text,
             )
             compose.onNodeWithContentDescription("Retirer capture.png").assertExists()
+            if (delayed) {
+                val second =
+                    File(image.parentFile, "second.png").apply { writeBytes(ByteArray(512)) }
+                val secondUri = FileProvider.getUriForFile(app, "${app.packageName}.files", second)
+                compose.waitUntil(15000) {
+                    compose
+                        .onAllNodes(hasSetTextAction() and isEnabled())
+                        .fetchSemanticsNodes()
+                        .isNotEmpty()
+                }
+                compose.runOnIdle {
+                    app.getSystemService(ClipboardManager::class.java)
+                        .setPrimaryClip(ClipData.newUri(app.contentResolver, "Second", secondUri))
+                }
+                field.performSemanticsAction(SemanticsActions.PasteText)
+                compose.waitUntil(15000) {
+                    compose
+                        .onAllNodesWithContentDescription("Retirer second.png")
+                        .fetchSemanticsNodes()
+                        .isNotEmpty()
+                }
+            }
             compose.waitUntil(15000) {
                 compose
                     .onAllNodes(hasTestTag("conversation-send") and isEnabled())
@@ -323,15 +358,38 @@ abstract class ImagePasteCases {
                     .isNotEmpty()
             }
             compose.onNodeWithTag("conversation-send").performClick()
+            if (delayed) {
+                try {
+                    compose.waitUntil(15000) {
+                        compose.onAllNodesWithTag("composer-attachments").fetchSemanticsNodes()
+                        uploads.size == 2
+                    }
+                    val remove = compose.onNodeWithContentDescription("Retirer capture.png")
+                    remove.assertIsNotEnabled()
+                    compose.onNodeWithContentDescription("Retirer second.png").assertIsNotEnabled()
+                    remove.performTouchInput { click() }
+                    remove.assertExists()
+                    assertTrue(sent.isEmpty())
+                } finally {
+                    release.countDown()
+                }
+            }
             // The composer empties once the message is accepted; querying it keeps the UI loop
             // running.
             compose.waitUntil(15000) {
                 compose.onAllNodesWithText("Votre message…").fetchSemanticsNodes().isNotEmpty()
             }
             assertEquals(1, sent.size)
-            assertEquals(listOf("capture.png" to 2048L), uploads.toList())
+            val expected = listOf("capture.png" to 2048L)
+            assertEquals(
+                if (delayed) expected + ("second.png" to 512L) else expected,
+                uploads.toList(),
+            )
             assertEquals("Regarde cette capture", sent[0]["text"]?.jsonPrimitive?.content)
-            assertEquals(1, sent[0]["attachmentIds"]?.jsonArray?.size)
+            assertEquals(
+                uploadedIds.toList(),
+                sent[0]["attachmentIds"]?.jsonArray?.map { it.jsonPrimitive.content },
+            )
             // Plain text still pastes into the message.
             compose.runOnIdle {
                 app.getSystemService(ClipboardManager::class.java)

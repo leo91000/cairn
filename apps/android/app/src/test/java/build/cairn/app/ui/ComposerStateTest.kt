@@ -953,6 +953,28 @@ class ComposerStateTest {
     }
 
     @Test
+    fun `a failed queue resume reports the failure without restoring an accepted image`() {
+        val image = image("accepted-image")
+        val composer = composer("Capture", listOf(image))
+        answer = { _, path -> if (path.endsWith("/pause")) refusal(409) else null }
+        composer.sendAndWait(context(CREATED, resumes = true))
+        assertEquals(1, sent)
+        assertEquals(sentIds().single(), composer.acceptedMessage)
+        assertTrue(composer.isEmpty)
+        assertEquals("", composer.submissionId)
+        assertFalse(vm.chatDrafts.getValue(CREATED).kept)
+        assertFalse(java.io.File(checkNotNull(image.localPath)).exists())
+        assertFalse(vm.state.value.error.isNullOrBlank())
+        assertTrue(vm.state.value.notice.orEmpty().contains("Message envoyé"))
+        composer.field.setTextAndPlaceCursorAtEnd("Suite")
+        composer.sendAndWait(context(CREATED))
+        assertEquals(2, sentIds().distinct().size)
+        assertEquals(1, calls.count { it.first == "PUT" })
+        val last = posts("/chats/$CREATED/messages").last()
+        assertTrue(last["attachmentIds"]?.jsonArray.isNullOrEmpty())
+    }
+
+    @Test
     fun `a held message waits without flying to the conversation`() {
         composer().sendAndWait(context(CREATED, held = true))
 
