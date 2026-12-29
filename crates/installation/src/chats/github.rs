@@ -1720,8 +1720,9 @@ fn reconcile_refresh(
             {
                 continue;
             }
-            // Delivery has already suppressed these blockers on rearm. Keep
-            // only their categories during an outage, never the old evidence.
+            // The mission cursor has advanced, so a comment or queue exit
+            // cannot be rediscovered by polling. Keep category names as
+            // history only. No prior evidence authorizes action now.
             if let Some(prior) = slot
                 .observation
                 .as_ref()
@@ -1730,21 +1731,8 @@ fn reconcile_refresh(
                     .0
                     .get("previouslyTriggered")
                     .or_else(|| prior.0.get("triggered"))
-                    .and_then(Value::as_array)
             {
-                let blockers = events
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .filter(|event| {
-                        matches!(
-                            *event,
-                            "failures" | "approval_required" | "conflicts" | "reviews"
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                if !blockers.is_empty() {
-                    result["previouslyTriggered"] = json!(blockers);
-                }
+                result["previouslyTriggered"] = events.clone();
             }
             result["state"] = "unavailable".into();
             result["message"] = "GitHub could no longer confirm this observation. Verify the current state before acting.".into();
@@ -1806,9 +1794,10 @@ fn reconcile_refresh(
                 .0
                 .get("baseline")
                 .is_some_and(|baseline| baseline["opinions"] != latest["baseline"]["opinions"]);
-            // A successful same-head read can restore a blocker withdrawn
-            // during an outage. Only this new read supplies named outcomes.
-            let reconfirmed = slot
+            // Keep the original reason for waking, but restore current
+            // evidence only from a new same-head read. A partial response
+            // still cannot attest to the result of a required check.
+            let recovered = slot
                 .observation
                 .as_ref()
                 .is_some_and(|o| o.state == "unavailable")
@@ -1817,11 +1806,15 @@ fn reconcile_refresh(
                     .get("previouslyTriggered")
                     .and_then(Value::as_array)
                     .is_some_and(|events| {
-                        let current = initial_events(snapshot);
-                        events
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .any(|event| current.contains(&event))
+                        let awaiting_checks = events.iter().any(|event| {
+                            matches!(
+                                event.as_str(),
+                                Some("failures" | "success" | "approval_required")
+                            )
+                        });
+                        !awaiting_checks
+                            || latest["checks"] != "unknown"
+                            || snapshot.status != "open"
                     });
             let invalidated = new_blocker
                 || details_changed
@@ -1831,12 +1824,12 @@ fn reconcile_refresh(
                 || (checks_only(member) && snapshot.status != "open")
                 || contradicted("mergeable", "mergeable", snapshot.mergeable.as_deref())
                 || contradicted("status", "open", Some(&snapshot.status));
-            if !invalidated && !reconfirmed {
+            if !invalidated && !recovered {
                 continue;
             }
             result["state"] = "completed".into();
-            result["message"] = if reconfirmed {
-                "GitHub confirmed a blocker again after an outage. Verify the current state before acting."
+            result["message"] = if recovered {
+                "GitHub responded again after an outage. The original triggers are historical. Verify the current state before acting."
             } else {
                 "A later GitHub read invalidated the earlier result. Verify the current state before acting."
             }.into();

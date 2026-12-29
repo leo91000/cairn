@@ -1445,6 +1445,52 @@ async fn shared_reads_deliver_a_transient_check_failure_once_with_its_details() 
 }
 
 #[tokio::test]
+async fn comment_and_queue_exit_remain_historical_during_an_outage_before_dispatch() {
+    let f = Fixture::new().await;
+    f.finish().await;
+    let mut node = pr_checks::follow_pr();
+    node["isInMergeQueue"] = true.into();
+    f.github.state(&json!({"pr": node}));
+    change(&f, "alice", item(&f, "link")).await;
+    poll_once(&f.s).await.unwrap();
+    let mut request = wait(&f).await;
+    request["events"] = json!(["comments", "queue"]);
+    change(&f, "alice", request).await;
+
+    node["isInMergeQueue"] = false.into();
+    node["comments"]["nodes"] = json!([{
+        "id": "new", "createdAt": "2026-03-01T11:00:00Z", "author": {"__typename":"User"},
+    }]);
+    for unavailable in [false, true, false] {
+        f.github
+            .state(&json!({"pr": node, "graphqlError": unavailable}));
+        change(&f, "alice", item(&f, "refresh")).await;
+        poll_once(&f.s).await.unwrap();
+    }
+
+    let ready = f.s.chat_detail(&f.chat).await.unwrap();
+    let observation = &ready["wakeup"]["observation"];
+    let result = &observation["pluginResult"];
+    assert_eq!(observation["state"], "completed", "{observation}");
+    assert_eq!(result["previouslyTriggered"], json!(["comments", "queue"]));
+    assert_eq!(result["triggered"], json!([]));
+    assert!(result["baseline"].is_null());
+    assert!(f.tick().await["wakeup"].is_null());
+    let resume = f.resumed_observation().await;
+    assert!(
+        resume.contains("comments") && resume.contains("queue"),
+        "{resume}"
+    );
+    f.finish().await;
+    let mut again = wait(&f).await;
+    again["events"] = json!(["comments", "queue"]);
+    change(&f, "alice", again).await;
+    conditions::poll_once(&f.s).await.unwrap();
+    let chat = f.s.chat_detail(&f.chat).await.unwrap();
+    assert!(chat["wakeup"]["observation"].is_null());
+}
+
+#[tokio::test]
 async fn confirmed_failures_survive_an_outage_before_the_single_resume() {
     let f = Fixture::new().await;
     f.finish().await;

@@ -195,6 +195,12 @@ observation time. Choose one or both kinds of follow-up.
   or merge also ends the wait, even when unselected. A personal reminder
   does not start or replace a wait.
 
+A failed PR refresh before dispatch withdraws the earlier evidence. The
+`previouslyTriggered` categories describe historical activity only. They
+never prove that a check is still green or a review still applies. A later
+read of the same head can confirm a blocker again and supply fresh details.
+Always verify the current state before acting.
+
 Issues support `comments`, `closed` and `reopened`. Pull requests support
 `comments`, `reviews`, `failures`, `success`, `conflicts`, `merged`, `closed`,
 `approval_required` and `queue`. The [plugin](PLUGINS.md#github) describes
