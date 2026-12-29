@@ -3,8 +3,10 @@ package build.cairn.app.ui
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
+import androidx.test.core.app.ApplicationProvider
 import build.cairn.app.data.*
 import java.io.ByteArrayOutputStream
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -55,6 +57,51 @@ class VisualDraftTest {
                 .copy(current = frame.copy(elements = emptyList(), comment = "B"))
         assertEquals(.1f, draft.pinned!!.marks.single().left)
         assertNull(draft.current!!.elementAt(.15f, .15f))
-        assertEquals("Avant · A\nAprès · B", draft.caption())
+        assertEquals(listOf("A", "B"), draft.frames.map { it.comment })
+    }
+
+    @Test
+    fun reverseComparisonAndReEditKeepEachCaptionWithItsOwnFlattenedImage() = runBlocking {
+        val files = Files(ApplicationProvider.getApplicationContext())
+        val image = Bitmap.createBitmap(64, 32, Bitmap.Config.ARGB_8888)
+        fun imported(id: String, name: String) =
+            DraftAttachment(
+                ChatAttachment(
+                    id = id,
+                    name = name,
+                    kind = "image",
+                    mediaType = "image/png",
+                    size = 1,
+                )
+            )
+        val a = imported("a", "secret-location.jpg")
+        val b = imported("b", "capture-0123456789ab.png")
+        val draft =
+            VisualDraft(
+                "chat",
+                null,
+                pinned = VisualFrame(image, comment = "B", replacing = b),
+                current = VisualFrame(image, comment = "A", replacing = a),
+            )
+        val staged = files.stageVisuals(emptyList(), draft.frames)
+        val tray = draft.applyTo(listOf(a, b), staged)
+        val nameA = tray.first().attachment.name
+        val nameB = tray.last().attachment.name
+        assertNotEquals(nameA, nameB)
+        assertFalse(nameA.contains("secret"))
+        assertNotEquals(b.attachment.name, nameB)
+        assertEquals("Avant ($nameB) · B\nAprès ($nameA) · A", draft.caption(staged))
+        val edited =
+            VisualDraft(
+                "chat",
+                null,
+                current = VisualFrame(image, comment = "B2", replacing = tray.last()),
+            )
+        val next = files.stageVisuals(listOf(tray.first()), edited.frames)
+        val revised = edited.applyTo(tray, next)
+        assertEquals(listOf(nameA, nameB), revised.map { it.attachment.name })
+        assertNotEquals(tray.last().attachment.id, revised.last().attachment.id)
+        assertEquals("Avant ($nameB) · B2", edited.caption(next))
+        files.discard(staged + next)
     }
 }

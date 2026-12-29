@@ -226,7 +226,7 @@ abstract class ImagePasteCases {
                 compose.onNodeWithTag("visual-attach").performClick()
                 compose.waitUntil(15000) {
                     compose
-                        .onAllNodesWithContentDescription("Retirer capture.png")
+                        .onAllNodesWithContentDescription("Retirer capture-", substring = true)
                         .fetchSemanticsNodes()
                         .isNotEmpty()
                 }
@@ -236,7 +236,12 @@ abstract class ImagePasteCases {
                     compose.onAllNodesWithText("Votre message…").fetchSemanticsNodes().isNotEmpty()
                 }
                 assertEquals(1, sent.size)
-                assertEquals("Capture · Zone cachée", sent.single()["text"]?.jsonPrimitive?.content)
+                val name = uploads.single().first
+                assertTrue(name.matches(Regex("capture-[a-f0-9]{12}[.]png")))
+                assertEquals(
+                    "Capture ($name) · Zone cachée",
+                    sent.single()["text"]?.jsonPrimitive?.content,
+                )
                 val png = copies.single()
                 val flattened = BitmapFactory.decodeByteArray(png, 0, png.size)
                 assertEquals(Color.BLUE, source.getPixel(100, 60))

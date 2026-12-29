@@ -136,12 +136,28 @@ internal data class VisualDraft(
 
     fun reopen() = copy(current = pinned, pinned = null)
 
-    fun caption() =
+    fun caption(staged: List<DraftAttachment>) =
         frames
-            .mapIndexedNotNull { index, frame ->
-                val label =
-                    if (frames.size == 1) "Capture" else if (index == 0) "Avant" else "Après"
-                frame.comment.trim().takeIf { it.isNotEmpty() }?.let { "$label · $it" }
+            .zip(staged)
+            .mapNotNull { (frame, file) ->
+                val label = "${checkNotNull(file.visualRole).caption} (${file.attachment.name})"
+                val comment = frame.comment.trim()
+                when {
+                    comment.isNotEmpty() -> "$label · $comment"
+                    staged.size == 2 -> label
+                    else -> null
+                }
             }
             .joinToString("\n")
+
+    /** Keep tray order even when the comparison starts with the second attachment. */
+    fun applyTo(
+        initial: List<DraftAttachment>,
+        staged: List<DraftAttachment>,
+    ): List<DraftAttachment> {
+        val changed = frames.zip(staged)
+        return initial.map { entry ->
+            changed.find { it.first.replacing == entry }?.second ?: entry
+        } + changed.filter { it.first.replacing == null }.map { it.second }
+    }
 }

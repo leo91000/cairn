@@ -12,11 +12,20 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 
 @Serializable
+enum class VisualRole(val caption: String) {
+    Capture("Capture"),
+    Before("Avant"),
+    After("Après"),
+}
+
+@Serializable
 data class DraftAttachment(
     val attachment: ChatAttachment,
     val localPath: String? = null,
     /** A lost upload response does not prove that these pixels stayed on this device. */
     val uploadAttempted: Boolean = false,
+    /** Local provenance set only when flattening. Imported names are never trusted. */
+    val visualRole: VisualRole? = null,
 ) {
     val editableImage: Boolean
         get() =
@@ -218,6 +227,10 @@ class Files(private val context: Context) {
         try {
             return withContext(Dispatchers.IO) {
                 var total = current.sumOf { it.attachment.size.toLong() }
+                val names =
+                    (current + frames.mapNotNull { it.replacing }).mapTo(mutableSetOf()) {
+                        it.attachment.name.lowercase()
+                    }
                 frames.mapIndexed { index, frame ->
                     val id = UUID.randomUUID().toString()
                     val file = File(root, "$id-upload")
@@ -229,9 +242,19 @@ class Files(private val context: Context) {
                         size in 1..MAX_ATTACHMENT_BYTES && total <= MAX_MESSAGE_ATTACHMENT_BYTES
                     )
                     synchronized(cacheLock) { check(expected == generation) }
+                    val previous = frame.replacing?.takeIf { it.visualRole != null }
                     val name =
-                        if (frames.size == 1) "capture.png"
-                        else if (index == 0) "avant.png" else "après.png"
+                        previous?.attachment?.name
+                            ?: generateSequence {
+                                "capture-${UUID.randomUUID().toString().takeLast(12)}.png"
+                            }
+                                .first { names.add(it) }
+                    val role =
+                        when {
+                            frames.size == 1 -> previous?.visualRole ?: VisualRole.Capture
+                            index == 0 -> VisualRole.Before
+                            else -> VisualRole.After
+                        }
                     DraftAttachment(
                         ChatAttachment(
                             id = id,
@@ -241,6 +264,7 @@ class Files(private val context: Context) {
                             kind = "image",
                         ),
                         file.path,
+                        visualRole = role,
                     )
                 }
             }

@@ -229,7 +229,7 @@ internal fun VisualComposer(
                         originals.distinct().size == originals.size
                 )
                 val staged = vm.files.stageVisuals(initial - originals.toSet(), draft.frames)
-                val note = draft.caption()
+                val note = draft.caption(staged)
                 if (
                     composer.attachments != initial ||
                         vm.visualDraft !== draft ||
@@ -244,11 +244,7 @@ internal fun VisualComposer(
                     failure = "Brouillon modifié ou trop long. Vérifiez le message."
                     return@launch
                 }
-                val changed = draft.frames.zip(staged)
-                composer.attachments =
-                    initial.map { entry ->
-                        changed.find { it.first.replacing == entry }?.second ?: entry
-                    } + changed.filter { it.first.replacing == null }.map { it.second }
+                composer.attachments = draft.applyTo(initial, staged)
                 vm.files.discard(originals)
                 draft.frames
                     .filter { it.marks.isNotEmpty() }
