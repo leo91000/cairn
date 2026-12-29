@@ -1033,9 +1033,11 @@ class Capture(unittest.TestCase):
     def open_local_checkout(self, branch):
         self.git("clone", "--local", "--no-hardlinks", "--no-checkout", ".", "../client")
         self.repo = self.repo.parent / "client"
-        tips = self.git("for-each-ref", "--count=1024", "--format=%(objectname)",
-                        "refs/remotes/origin")
-        self.git("config", "--local", "cairn.reviewInitialTips", tips)
+        tips = self.git("for-each-ref", "--count=1024",
+                        "--format=%(if:equals=commit)%(objecttype)%(then)%(objectname)"
+                        "%(else)%(if:equals=commit)%(*objecttype)%(then)%(*objectname)%(end)%(end)",
+                        "refs/remotes/origin", "refs/tags")
+        self.git("config", "--local", "cairn.reviewInitialTips", "\n".join(tips.split()))
         self.git("checkout", "--force", branch)
         self.git("config", "user.name", "Reviewer")
         self.git("config", "user.email", "review@example.test")
@@ -1080,6 +1082,55 @@ class Capture(unittest.TestCase):
 
     def test_opened_rebase_excludes_cloned_secondary_branch(self):
         self.check_opened_secondary_import("rebase")
+
+    def check_tag_import(self, operation, annotated):
+        self.git("checkout", "-b", "release")
+        self.write("incoming.txt", "tagged upstream work\n")
+        upstream = self.commit("Existing release commit")
+        if annotated:
+            self.git("tag", "-a", "v1", "-m", "Annotated release")
+        else:
+            self.git("tag", "v1")
+        self.git("tag", "blob", "HEAD:incoming.txt")
+        self.git("tag", "-a", "tree", "-m", "Tagged tree", "HEAD^{tree}")
+        self.git("checkout", "main")
+        self.git("branch", "-D", "release")
+        self.write("topic.txt", "earlier topic work\n")
+        topic = self.commit("Divergent topic")
+        self.open_local_checkout("main")
+        self.before()
+        snapshot = Path(self.env["HOME"]) / ".cairn-review" / (self.key + ".snapshot")
+        self.assertEqual({upstream, topic}, set(json.loads(snapshot.read_text())["known"]))
+        tips = self.git("config", "--local", "--get", "cairn.reviewInitialTips")
+        self.assertEqual({upstream, topic}, set(tips.splitlines()))
+
+        self.git(*operation, "v1")
+        self.git("tag", "-d", "v1")
+        digests = (self.digest, "opened", "opened:" + topic)
+        for digest in digests:
+            clean = json.loads(self.capture("progress", digest, "main"))
+            self.assertEqual(topic, clean["base"])
+            self.assertEqual([], clean["files"])
+            self.assertIn("imports excluded", str(clean["warnings"]))
+        self.write("incoming.txt", "local edit\n")
+        self.commit("Edit imported file")
+        for digest in digests:
+            view = json.loads(self.capture("after", digest, "main"))
+            self.assertEqual(["incoming.txt"], [f["path"] for f in view["files"]])
+            self.assertEqual(["tagged upstream work", "local edit"],
+                             [line["text"] for line in view["files"][0]["lines"]])
+
+    def test_merge_lightweight_tag_without_branch(self):
+        self.check_tag_import(("merge", "--no-edit"), annotated=False)
+
+    def test_merge_annotated_tag_without_branch(self):
+        self.check_tag_import(("merge", "--no-edit"), annotated=True)
+
+    def test_rebase_lightweight_tag_without_branch(self):
+        self.check_tag_import(("rebase",), annotated=False)
+
+    def test_rebase_annotated_tag_without_branch(self):
+        self.check_tag_import(("rebase",), annotated=True)
 
     def test_local_open_uses_configured_checkout_after_no_checkout_clone(self):
         self.git("checkout", "-b", "release")

@@ -464,12 +464,16 @@ def before(root, key, previous):
     snapshot["reflog"] = []
     with contextlib.suppress(Unavailable):
         snapshot["reflog"] = [sha for sha, _ in history()]
-    # Record reachable tips before branches or linked worktrees can disappear.
+    # Record reachable tips before branches, tags or linked worktrees disappear.
     # An incomplete sample can retain extra changes, never prove an import.
     snapshot["known"] = []
     with contextlib.suppress(Unavailable):
-        refs = git("for-each-ref", "--count=1024", "--format=%(objectname)",
-                   "refs/heads", "refs/remotes").decode().splitlines()
+        # Match the local clone inventory in project_git.rs. Peel annotated
+        # tags and leave non-commit objects out of the verified histories.
+        refs = git("for-each-ref", "--count=1024",
+                   "--format=%(if:equals=commit)%(objecttype)%(then)%(objectname)"
+                   "%(else)%(if:equals=commit)%(*objecttype)%(then)%(*objectname)%(end)%(end)",
+                   "refs/heads", "refs/remotes", "refs/tags").decode().splitlines()
         known = {sha for sha in refs if OID.fullmatch(sha)}
         events = list(history("--all", 512))
         known.update(sha for sha, _ in events)
@@ -1283,7 +1287,7 @@ def turn_commits(start, log, boundary, shared):
     initial = set()
     if "reflog" not in start and log[-1][1].startswith(b"clone: "):
         known.add(log[-1][0])
-        # Other local-clone branches have no clone reflog. Use only the
+        # Other local-clone branches and tags have no clone reflog. Use only the
         # bounded IDs saved before handing the checkout to the agent.
         with contextlib.suppress(Unavailable):
             tips = git("config", "--local", "--no-includes", "--get",
