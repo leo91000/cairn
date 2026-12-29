@@ -498,6 +498,12 @@ export function chatFixture() {
         writeFileSync('theme.ts', 'export const theme = \'dark\'\n')
       }
 
+      if (text.includes('fixture:review-accent')) {
+        if (readFileSync('palette.ts', 'utf8') !== 'export const tone = \'blue\'\n')
+          throw new Error('Review continuation needs the previous turn’s palette')
+        appendFileSync('palette.ts', 'export const accent = \'green\'\n')
+      }
+
       if (text.includes('fixture:activity')) {
         for (const event of activityEvents.filter(event => event.type.startsWith('item.'))) {
           const { item } = event

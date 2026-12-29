@@ -24,6 +24,45 @@ use sha2::{Digest, Sha256};
 
 pub(crate) const SCHEMA: &str = include_str!("review/schema.sql");
 
+fn same_checkout(a: &cairn_contracts::Project, b: &cairn_contracts::Project) -> bool {
+    a.id == b.id
+        && a.settings.path == b.settings.path
+        && a.settings.source_mode == b.settings.source_mode
+        && a.settings.base_branch == b.settings.base_branch
+        && a.origin == b.origin
+        && a.source == b.source
+}
+
+fn matches_grant(current: &cairn_contracts::Project, granted: &Value) -> bool {
+    serde_json::from_value(granted.clone()).is_ok_and(|prior| same_checkout(current, &prior))
+}
+
+// Project settings use a new revision for every save, even a description edit.
+// Only rebind the immediately preceding registration, in the same transaction.
+pub(crate) fn project_updated(
+    db: &Db<'_>,
+    prior: &cairn_contracts::Project,
+    current: &cairn_contracts::Project,
+) -> Result<()> {
+    let project = current.id.to_string();
+    if !same_checkout(prior, current) {
+        // Marks are scoped by project ID. The other tables have an explicit
+        // registration revision, which stops matching after replacement.
+        db.0.execute("DELETE FROM review_marks WHERE project=?", [project])?;
+        return Ok(());
+    }
+
+    for table in ["review_revisions", "review_batches", "review_baselines"] {
+        db.0.execute(
+            &format!(
+                "UPDATE {table} SET project_revision=? WHERE project=? AND project_revision=?"
+            ),
+            params![current.revision, project, prior.revision],
+        )?;
+    }
+    Ok(())
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CapturedLine {
@@ -231,7 +270,7 @@ pub(crate) async fn record(
                 .find(|entry| entry["projectId"] == project && entry["kind"] != "copy")
                 .ok_or_else(invalid)?;
             let current = db.project(&project)?.ok_or_else(invalid)?;
-            if !project_workspaces::unchanged(&current, &granted) {
+            if !matches_grant(&current, &granted) {
                 return Err(invalid());
             }
             for mut view in views {
@@ -505,7 +544,7 @@ fn revisions(db: &Db<'_>, chat: &str) -> Result<Vec<Selection>> {
     )?;
     let scope = policy(&agent);
     let mut query = db.0.prepare_cached(
-        "SELECT r.metadata, r.project_revision, json_extract(r.metadata,'$.provisional')
+        "SELECT r.metadata, r.project_revision, json_extract(r.metadata,'$.provisional'), p.name
          FROM review_revisions r
          JOIN projects p ON p.id=r.project AND p.revision=r.project_revision
          WHERE r.chat=? ORDER BY r.rowid DESC",
@@ -514,7 +553,8 @@ fn revisions(db: &Db<'_>, chat: &str) -> Result<Vec<Selection>> {
     let mut seen = std::collections::HashSet::new();
     let mut result = Vec::new();
     while let Some(row) = rows.next()? {
-        let revision: ReviewRevision = serde_json::from_str(&row.get::<_, String>(0)?)?;
+        let mut revision: ReviewRevision = serde_json::from_str(&row.get::<_, String>(0)?)?;
+        revision.project_name = row.get(3)?;
         if allowed(&scope["projects"], &revision.project_id) {
             let newest = seen.insert((revision.project_id.clone(), revision.kind.clone()));
             let latest = newest && !row.get::<_, bool>(2)?;

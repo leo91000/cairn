@@ -175,6 +175,59 @@ async fn batches_are_personal_atomic_and_idempotent() {
 }
 
 #[tokio::test]
+async fn project_metadata_edits_keep_reviews_but_checkout_replacements_isolate_them() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(root.path()).unwrap();
+    store
+        .transaction(|db| {
+            let project = fixture(db)?;
+            let files = || vec![change("a", "1", json!([{"newLine": 1, "text": "line"}]))];
+            let revision = snapshot(db, &project, files())?;
+            let saved = write(db, "draft", &revision, draft("a", "new", 1))?;
+            write(db, "mark", &revision, json!({"path": "a", "read": true}))?;
+            db.0.execute(
+                "INSERT INTO review_baselines VALUES('chat',?,?,'turn','key',NULL)",
+                params![project.id.to_string(), project.revision],
+            )?;
+
+            let mut renamed = project.clone();
+            renamed.settings.description = "Revised description".into();
+            renamed.settings.name = "Renamed".into();
+            renamed.revision = id();
+            db.save_project(&renamed, Some(&project.revision))?;
+            assert!(matches_grant(&renamed, &json!(project)));
+            let open = |revision: &str| read(db, &request("open", revision, json!({})), Some("a"));
+            let original = open(&revision)?;
+            assert_eq!(original["revision"]["projectName"], "Renamed");
+            assert_eq!(original["drafts"], saved["drafts"]);
+            assert_eq!(original["version"], saved["version"]);
+            assert_eq!(original["files"][0]["read"], true);
+            let baseline: String = db.0.query_row(
+                "SELECT project_revision FROM review_baselines WHERE snapshot='key'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(baseline, renamed.revision);
+            let next = snapshot(db, &renamed, files())?;
+            assert_eq!(open(&next)?["drafts"], saved["drafts"]);
+
+            let mut replacement = renamed.clone();
+            replacement.origin = "https://example.test/other.git".into();
+            replacement.revision = id();
+            db.save_project(&replacement, Some(&renamed.revision))?;
+            assert!(!matches_grant(&replacement, &json!(renamed)));
+            assert!(open(&revision).is_err());
+            assert!(open(&next).is_err());
+            let fresh = open(&snapshot(db, &replacement, files())?)?;
+            assert_eq!(fresh["drafts"], json!([]));
+            assert_eq!(fresh["files"][0]["read"], false);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn read_marks_follow_complete_patches_but_drafts_verify_whole_files() {
     let root = tempfile::tempdir().unwrap();
     let store = Store::open(root.path()).unwrap();

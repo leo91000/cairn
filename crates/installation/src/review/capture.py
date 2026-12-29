@@ -2,6 +2,7 @@
 import base64
 import collections
 import contextlib
+import functools
 import hashlib
 import json
 import os
@@ -216,38 +217,68 @@ def blob_id(head, data):
     return digest.hexdigest()
 
 
-def checkout_rules(paths, warnings):
-    # check-attr reads per-path settings without running clean filters.
-    # Limit each batch to 512 paths of at most 256 bytes.
-    default = git("config", "--get", "core.autocrlf", status=(0, 1)).strip().lower()
-    automatic = default in (b"true", b"yes", b"on", b"1", b"input")
-    rules = {}
+def attributes(paths, names, source=None):
+    # check-attr reads per-path settings without running filters or diff
+    # drivers. Limit each batch to 512 paths of at most 256 bytes.
     paths = sorted(paths)
-    names = ("text", "eol", "crlf", "ident", "working-tree-encoding", "filter")
+    options = ["--source=" + source] if source else []
     width = 3 * len(names)
     for offset in range(0, len(paths), 512):
         batch = paths[offset:offset + 512]
-        raw = git("check-attr", "-z", *names, "--", *batch)
+        raw = git("check-attr", "-z", *options, *names, "--", *batch)
         entries = raw.removesuffix(b"\0").split(b"\0")
         if len(entries) != width * len(batch):
             raise Unavailable
         for i in range(0, len(entries), width):
             path = entries[i].decode()
-            text, eol, legacy, ident, encoding, driver = entries[i + 2:i + width:3]
-            if text == b"unspecified":
-                text = legacy
-            newline = None
-            if text != b"unset":
-                if text == b"auto":
-                    newline = "auto"
-                elif text in (b"set", b"input") or eol in (b"lf", b"crlf"):
-                    newline = "text"
-                elif automatic:
-                    newline = "auto"
-            if driver not in (b"unspecified", b"unset"):
-                warnings.add("External filters were not run. Their checkout changes may appear in the patch.")
-            rules[path] = newline, ident == b"set", encoding
-    return rules
+            if path != batch[i // width]:
+                raise Unavailable
+            yield path, entries[i + 2:i + width:3]
+
+
+@functools.cache
+def binary_drivers():
+    # Read only the driver's boolean flag. Never invoke a command or textconv.
+    # "auto" leaves classification to the blob content.
+    raw = git("config", "--null", "--type=bool-or-str", "--get-regexp",
+              r"^diff\..*\.binary$", status=(0, 1))
+    flags = {}
+    for record in raw.split(b"\0"):
+        if record:
+            name, _, value = record.rpartition(b"\n")
+            flags[name.removeprefix(b"diff.").removesuffix(b".binary")] = value == b"true"
+    return {name for name, enabled in flags.items() if enabled}
+
+
+def binary_diff(diff):
+    # Git's built-in "binary" macro expands to -diff -merge -text.
+    return diff == b"unset" or (diff not in (b"set", b"unspecified") and diff in binary_drivers())
+
+
+def checkout_rules(paths, warnings):
+    default = git("config", "--get", "core.autocrlf", status=(0, 1)).strip().lower()
+    automatic = default in (b"true", b"yes", b"on", b"1", b"input")
+    rules = {}
+    binary = set()
+    names = ("text", "eol", "crlf", "ident", "working-tree-encoding", "filter", "diff")
+    for path, values in attributes(paths, names):
+        text, eol, legacy, ident, encoding, driver, diff = values
+        if text == b"unspecified":
+            text = legacy
+        newline = None
+        if text != b"unset":
+            if text == b"auto":
+                newline = "auto"
+            elif text in (b"set", b"input") or eol in (b"lf", b"crlf"):
+                newline = "text"
+            elif automatic:
+                newline = "auto"
+        if driver not in (b"unspecified", b"unset"):
+            warnings.add("External filters were not run. Their checkout changes may appear in the patch.")
+        if binary_diff(diff):
+            binary.add(path)
+        rules[path] = newline, ident == b"set", encoding
+    return rules, binary
 
 
 ENCODINGS = {
@@ -348,7 +379,7 @@ def worktree(head, committed, warnings):
         if len(paths) + len(ignored) > MAX_PATHS:
             raise Unavailable
 
-    rules = checkout_rules(paths, warnings)
+    rules, binary = checkout_rules(paths, warnings)
     dirty = {}
     contents = {}
     remaining = 256 * MIB
@@ -391,7 +422,8 @@ def worktree(head, committed, warnings):
                     continue
             oid = blob_id(head, data)
             blob = [mode, oid]
-            if committed.get(path) != blob and mode != "120000" and oid not in contents:
+            if (committed.get(path) != blob and mode != "120000"
+                    and oid not in contents and path not in binary):
                 if b"\0" in data:
                     contents[oid] = None
                 elif len(data) <= MAX_BLOB and saved + len(data) <= 8 * MIB:
@@ -402,7 +434,7 @@ def worktree(head, committed, warnings):
 
     if git(*listing) != index or resolve("HEAD") != head:
         raise Unavailable
-    return dict(head=head, dirty=dirty, contents=contents, skipped=sorted(ignored),
+    return dict(head=head, dirty=dirty, contents=contents, binary=sorted(binary), skipped=sorted(ignored),
                 conflicts=conflicts, warnings=sorted(warnings), untracked=sorted(untracked))
 
 
@@ -722,7 +754,53 @@ def changes(old, new, hidden, conflicts):
         yield file, left, right
 
 
-def render(view, old, new, contents, budget, deadline, hidden=frozenset(), conflicts=frozenset()):
+@functools.cache
+def tree_attributes_supported():
+    return b"--source" in git("check-attr", "-h", status=(0, 129))
+
+
+def historical_attributes_changed(path, tree, checkout):
+    if tree is checkout:
+        return False
+    directory = os.path.dirname(path)
+    while True:
+        name = os.path.join(directory, ".gitattributes")
+        if tree.get(name) != checkout.get(name):
+            return True
+        if not directory:
+            return False
+        directory = os.path.dirname(directory)
+
+
+def binary_paths(view, pending, known, before, after, checkout):
+    # A deletion may no longer be present in the checkout. Check both
+    # names of renames and, where supported, both recorded trees as well
+    # so removing an attribute cannot expose a previously binary side.
+    old = {file.get("oldPath", file["path"]) for file, left, _ in pending if left}
+    new = {file["path"] for file, _, right in pending if right}
+    paths = old | new
+    binary = paths & known
+    uncertain = set()
+    sources = [(None, paths)]
+    if paths and tree_attributes_supported():
+        sources.append((view["base"], old))
+        if view["head"] != view["base"]:
+            sources.append((view["head"], new))
+    else:
+        # Older Git only supports the current checkout or index. Do not
+        # substitute their rules when a historical side used different ones.
+        for candidates, tree in ((old, before), (new, after)):
+            uncertain.update(path for path in candidates
+                             if historical_attributes_changed(path, tree, checkout))
+    for source, candidates in sources:
+        for path, (diff,) in attributes(candidates - binary, ("diff",), source):
+            if binary_diff(diff):
+                binary.add(path)
+    return binary, uncertain - binary
+
+
+def render(view, old, new, contents, budget, deadline, hidden=frozenset(), conflicts=frozenset(),
+           known_binary=frozenset(), checkout=None):
     pending = []
     reserved = budget // 4
     for file, left, right in changes(old, new, hidden, conflicts):
@@ -734,7 +812,26 @@ def render(view, old, new, contents, budget, deadline, hidden=frozenset(), confl
         pending.append((file, left, right))
         view["files"].append(file)
 
+    try:
+        binary, uncertain = binary_paths(view, pending, known_binary, old, new,
+                                         new if checkout is None else checkout)
+    except (OSError, Unavailable):
+        view["warnings"].append("Git attributes unavailable. File contents omitted.")
+        for file, _, _ in pending:
+            file["truncated"] = True
+        return
+    if uncertain:
+        view["warnings"].append("Git cannot verify historical attributes. Affected file contents omitted.")
     for file, left, right in pending:
+        if file["path"] in binary or file.get("oldPath") in binary:
+            # A draft anchored while these same blobs were text is stale.
+            file["binary"] = True
+            file["fingerprint"] = hashlib.sha256(encode(["binary", file["fingerprint"]])).hexdigest()
+            continue
+        if file["path"] in uncertain or file.get("oldPath") in uncertain:
+            file["truncated"] = True
+            file["fingerprint"] = hashlib.sha256(encode(["unverified", file["fingerprint"]])).hexdigest()
+            continue
         size = len(encode(file))
         try:
             if budget <= 0 or time.monotonic() >= deadline:
@@ -1733,7 +1830,7 @@ def branch_base(head, branch):
     return merge_base(head, target)
 
 
-def revision(head, committed, branch, deadline, kind, warnings):
+def revision(head, committed, checkout, branch, deadline, kind, warnings):
     view = result(head)
     view["kind"] = kind
     omissions = warnings.copy()
@@ -1741,7 +1838,7 @@ def revision(head, committed, branch, deadline, kind, warnings):
         base = branch_base(head, branch) if kind == "branch" else resolve(head + "^1")
         parent = tree(base, omissions)
         view["base"] = base
-        render(view, parent, committed, {}, 150 * 1024, deadline)
+        render(view, parent, committed, {}, 150 * 1024, deadline, checkout=checkout)
     except Unavailable:
         if kind == "branch":
             view["warnings"].append("Origin branch or unique merge base unavailable locally. Check shallow history.")
@@ -1802,14 +1899,16 @@ def after(root, key, digest, branch, deadline):
         if hidden:
             view["warnings"].append("Some previously untracked paths are now ignored or inaccessible.")
         render(view, initial, final, contents, 550 * 1024,
-               deadline, skipped | set(start["skipped"]) | hidden, changed_conflicts)
+               deadline, skipped | set(start["skipped"]) | hidden, changed_conflicts,
+               set(start.get("binary", ())) | set(current["binary"]))
     except (OSError, Unavailable):
         view["warnings"].append("Turn baseline missing or unverifiable. No turn comparison is available.")
 
     view["warnings"].extend(sorted(omissions))
-    render(local, committed, final, current["contents"], 150 * 1024, deadline, skipped, conflicts)
-    view["comparisons"] = [local, revision(head, committed, branch, deadline, "branch", warnings),
-                           revision(head, committed, branch, deadline, "commit", warnings)]
+    render(local, committed, final, current["contents"], 150 * 1024, deadline, skipped, conflicts,
+           set(current["binary"]))
+    view["comparisons"] = [local, revision(head, committed, final, branch, deadline, "branch", warnings),
+                           revision(head, committed, final, branch, deadline, "commit", warnings)]
     if resolve("HEAD") != head:
         raise Unavailable
     return view

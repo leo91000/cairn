@@ -107,9 +107,9 @@ pub(crate) async fn prepare(s: &Service, chat: &str, plan: &mut Value) -> Result
                     .flatten()
                     .any(|w| w["projectId"] == project_id && w["kind"] != "copy")
                     && let Some(project) = db.project(project_id)?
-                    && catalog.iter().any(|p| {
-                        p["id"] == project_id && project_workspaces::unchanged(&project, p)
-                    })
+                    && catalog
+                        .iter()
+                        .any(|p| p["id"] == project_id && matches_grant(&project, p))
                 {
                     entry["baseline"] = reserve(db, &chat, &turn, &project, None)?;
                 }

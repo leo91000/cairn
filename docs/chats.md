@@ -42,7 +42,9 @@ After a new revision arrives, generate another checklist.
 Capture runs with the working copy's permissions in non-Plan turns. It requires
 Git and Python 3.9 or later at the standard Linux paths. No fetch, checkout,
 reset or index write is performed. Ignored untracked files and common private
-paths are excluded. Capture normalizes text line endings, Git identifier
+paths are excluded. Files declared binary through Git attributes have no
+line preview, even for UTF-8 data. Checking historical attributes also
+requires Git with `check-attr --source` support. Capture normalizes text line endings, Git identifier
 expansion and common working-tree encodings. Unsupported encodings are
 omitted with a warning. External clean filters never run, so their checkout
 transformations may appear as changes. Review text passes through the agent output redactor.
@@ -65,8 +67,10 @@ no capture. Failed and interrupted adapters attempt a final capture. A stop
 limits that work to leave time for the native pause receipt. The
 installation keeps the newest 128 comparisons per conversation, including
 the other Git views. Review access follows the active conversation, agent
-permissions and project configuration. A deleted or replaced project cannot
-be used to read its earlier comparisons.
+permissions and project configuration. Renaming a project or editing its
+description keeps comparisons, drafts and read marks. A deleted project or a
+change of checkout path, origin, source, source mode or base branch makes
+earlier comparisons and drafts unavailable.
 
 Each checkout is bounded to 25,000 paths, 256 MiB of working file reads,
 16 MiB per working file and 8 MiB of saved dirty text. The turn baseline is

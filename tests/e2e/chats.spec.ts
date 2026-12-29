@@ -1294,12 +1294,29 @@ async function createGitReviewChat({ projectPath, service, api }: Workspace) {
   execFileSync('git', ['-C', projectPath, '-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '-m', 'Initial palette'])
   const projectId = service.store.projects()[0]!.id
   const chat = await api('/api/chats', 'POST', { projectId })
-  return { chat, projectId, original }
+  const endpoint = `/api/chats/${chat.id}/review`
+  const latestTurn = async () => {
+    const { revisions } = await api(endpoint, 'POST', { action: 'list' })
+    return revisions.find((item: { kind: string }) => item.kind === 'turn')
+  }
+
+  return {
+    chat,
+    projectId,
+    original,
+    endpoint,
+    latestTurn,
+  }
 }
 
 test('keeps the final Git turn diff when the adapter fails after editing files', async ({ workspace }) => {
   test.setTimeout(60000)
-  const { chat, projectId } = await createGitReviewChat(workspace)
+  const {
+    chat,
+    projectId,
+    endpoint,
+    latestTurn,
+  } = await createGitReviewChat(workspace)
   const turnId = randomUUID()
   const route = `/api/chats/${chat.id}`
   await workspace.api(`${route}/messages`, 'POST', {
@@ -1308,9 +1325,7 @@ test('keeps the final Git turn diff when the adapter fails after editing files',
   })
   await expect.poll(async () => (await workspace.api(route)).execution?.status, { timeout: 30000 }).toBe('failed')
 
-  const endpoint = `${route}/review`
-  const { revisions } = await workspace.api(endpoint, 'POST', { action: 'list' })
-  const turn = revisions.find((item: { kind: string }) => item.kind === 'turn')
+  const turn = await latestTurn()
   expect(turn).toMatchObject({
     turnId,
     projectId,
@@ -1340,6 +1355,84 @@ test('keeps the final Git turn diff when the adapter fails after editing files',
   const events = JSON.stringify(workspace.service.store.events(chat.id))
   expect(events).toContain('The fixture task failed.')
   expect(events).not.toContain('@review')
+})
+
+test('a stopped Git turn keeps its diff and requires a final capture to guide or send a review', async ({ workspace }) => {
+  test.setTimeout(120000)
+  const {
+    chat,
+    projectId,
+    endpoint,
+    latestTurn,
+  } = await createGitReviewChat(workspace)
+  const route = `/api/chats/${chat.id}`
+  const { api } = workspace
+
+  // Carry a real draft into the next turn so the send check has a valid batch and anchor.
+  await sendMessageAndWaitForSuccess(workspace, chat.id, 'Update the theme. fixture:review-changes')
+  const { version } = await api(endpoint, 'POST', {
+    action: 'draft',
+    revision: (await latestTurn()).revision,
+    id: randomUUID(),
+    path: 'palette.ts',
+    side: 'new',
+    line: 1,
+    comment: 'Keep blue as the main tone',
+  })
+  const guide = (revision: string) => api(endpoint, 'POST', { action: 'guide', revision })
+  const send = (revision: string) => api(endpoint, 'POST', { action: 'send', revision, version })
+  const expectProvisional = async (revision: string) => {
+    await expect(guide(revision)).rejects.toThrow(/latest verified revision/)
+    await expect(send(revision)).rejects.toThrow(/latest verified revision/)
+    expect(workspace.service.chats.detail(chat.id).messages).toHaveLength(2)
+  }
+
+  const turnId = randomUUID()
+  await api(`${route}/messages`, 'POST', {
+    id: turnId,
+    text: 'Add an accent. fixture:review-accent fixture:hang',
+  })
+  // The first sample with an edit replaces the empty placeholder after 30 seconds.
+  const expected = { turnId, projectId, count: 1 }
+  await expect.poll(latestTurn, { timeout: 65000, intervals: [1000, 2000] })
+    .toMatchObject({ ...expected, status: 'partial' })
+  const sample = await latestTurn()
+  await expectProvisional(sample.revision)
+  await api(`${route}/stop`, 'POST', {})
+  await expect.poll(async () => (await api(route)).execution?.status, { timeout: 20000 }).toBe('cancelled')
+
+  const turn = await latestTurn()
+  expect(turn).toMatchObject({ ...expected, status: 'cancelled' })
+  const { revision } = turn
+  const detail = await api(endpoint, 'POST', { action: 'open', revision })
+  expect(detail.files).toMatchObject([{ path: 'palette.ts', added: 1, removed: 0 }])
+  expect(detail.drafts).toMatchObject([{ stale: false, line: 1 }])
+  const { lines } = await api(endpoint, 'POST', {
+    action: 'file',
+    revision,
+    path: 'palette.ts',
+    offset: 0,
+  })
+  expect(lines).toEqual([
+    { oldLine: 1, newLine: 1, text: 'export const tone = \'blue\'' },
+    { oldLine: null, newLine: 2, text: 'export const accent = \'green\'' },
+  ])
+
+  // If the final capture times out during Stop, settlement preserves the same sample ID.
+  if (revision === sample.revision) {
+    expect(detail.latest).toBe(false)
+    expect(turn.warnings).toContainEqual(expect.stringContaining('earlier sample'))
+    await expectProvisional(revision)
+  }
+  else {
+    expect(detail.latest).toBe(true)
+    expect((await guide(revision)).guide).toContain('palette.ts')
+    expect((await send(revision)).drafts).toEqual([])
+    expect(workspace.service.chats.detail(chat.id).messages.at(-1)).toMatchObject({
+      id: version,
+      text: expect.stringContaining('Keep blue as the main tone'),
+    })
+  }
 })
 
 test('reviews a Git turn on desktop and sends all saved comments together on mobile', async ({ page, workspace }) => {

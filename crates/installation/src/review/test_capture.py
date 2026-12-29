@@ -12,6 +12,8 @@ SCRIPT = Path(__file__).with_name("capture.py").read_text()
 
 
 class Capture(unittest.TestCase):
+    script = SCRIPT
+
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -54,7 +56,7 @@ class Capture(unittest.TestCase):
 
     def capture(self, *args, status=0):
         result = subprocess.run(
-            ["/usr/bin/python3", "-I", "-c", SCRIPT, args[0], self.key, *args[1:]],
+            ["/usr/bin/python3", "-I", "-c", self.script, args[0], self.key, *args[1:]],
             cwd=self.repo, env=self.env, capture_output=True, timeout=16,
         )
         self.assertEqual(status, result.returncode, result.stderr)
@@ -206,6 +208,94 @@ class Capture(unittest.TestCase):
         for path in ("binary", "empty", "invalid", "link"):
             self.assertNotIn("newNoNewline", files[path])
             self.assertEqual([], files[path]["lines"])
+
+    def test_git_binary_attributes_suppress_text_in_all_comparisons(self):
+        self.write(".gitattributes", "*.bundle binary\n*.blob -diff\n*.asset diff=archive\n*.txt diff=plain\n")
+        self.git("config", "diff.archive.binary", "true")
+        self.git("config", "diff.plain.binary", "auto")
+        for path in ("a.bundle", "b.blob", "c.asset", "deleted.bundle", "renamed.blob"):
+            self.write(path, "old payload " + path)
+        base = self.commit("Binary assets")
+        self.git("update-ref", "refs/remotes/origin/main", base)
+        self.git("config", "diff.archive.textconv", "touch ran")
+        self.git("config", "diff.archive.command", "touch ran")
+        self.before()
+        for path in ("a.bundle", "b.blob", "c.asset", "added.bundle"):
+            self.write(path, "new payload " + path)
+        self.git("rm", "deleted.bundle")
+        self.git("mv", "renamed.blob", "renamed.txt")
+        self.write("visible.txt", "visible change\n")
+        self.assertIn("-\t-\ta.bundle", self.git("diff", "--no-ext-diff", "--no-textconv", "--numstat"))
+        active = self.after("progress")
+        self.commit("Update assets")
+        final = self.after()
+        self.assertFalse((self.repo / "ran").exists())
+        for view in (active, self.comparison(active, "local"), final,
+                     self.comparison(final, "branch"), self.comparison(final, "commit")):
+            files = {f["path"]: f for f in view["files"]}
+            self.assertEqual("visible change", files.pop("visible.txt")["lines"][0]["text"])
+            self.assertEqual({"a.bundle", "b.blob", "c.asset", "added.bundle",
+                              "deleted.bundle", "renamed.txt"}, set(files))
+            self.assertEqual("renamed.blob", files["renamed.txt"]["oldPath"])
+            self.assertNotIn("payload", str(view))
+            for file in files.values():
+                self.assertTrue(file["binary"])
+                self.assertFalse(file["truncated"])
+                self.assertEqual((0, 0, []), (file["added"], file["removed"], file["lines"]))
+                self.assertNotIn("oldNoNewline", file)
+                self.assertNotIn("newNoNewline", file)
+
+    def test_binary_classification_is_per_path_and_invalidates_existing_text_anchors(self):
+        self.before()
+        self.write("data.bundle", "shared content\n")
+        self.write("data.txt", "shared content\n")
+        text = self.after("progress")["files"][0]
+        self.assertTrue(text["lines"])
+        self.write(".git/info/attributes", "*.bundle -diff\n")
+        binary, visible = self.after()["files"]
+        self.assertTrue(binary["binary"])
+        self.assertNotEqual(text["fingerprint"], binary["fingerprint"])
+        self.assertEqual([], binary["lines"])
+        self.assertEqual("shared content", visible["lines"][0]["text"])
+
+    def check_removed_binary_rule(self, tree_attributes):
+        self.write(".gitattributes", "*.bundle binary\n")
+        self.write("data.bundle", "committed payload\n")
+        base = self.commit("Binary asset")
+        self.git("update-ref", "refs/remotes/origin/main", base)
+        self.write("data.bundle", "dirty payload\n")
+        self.before()
+        snapshot = self.repo.parent / ".cairn-review" / (self.key + ".snapshot")
+        self.assertEqual({}, json.loads(snapshot.read_text())["contents"])
+        self.git("rm", ".gitattributes")
+        self.write("data.bundle", "new payload\n")
+        self.write("new.bundle", "new text file\n")
+        active = self.after("progress")
+        self.commit("Remove attributes and update asset")
+        final = self.after()
+        for view in (active, self.comparison(active, "local"), final,
+                     self.comparison(final, "branch"), self.comparison(final, "commit")):
+            asset = next(file for file in view["files"] if file["path"] == "data.bundle")
+            if tree_attributes or "kind" not in view:
+                self.assertTrue(asset["binary"])
+            else:
+                self.assertTrue(asset["truncated"])
+                self.assertIn("cannot verify historical attributes", str(view["warnings"]))
+            self.assertEqual([], asset["lines"])
+            added = next(file for file in view["files"] if file["path"] == "new.bundle")
+            self.assertEqual("new text file", added["lines"][0]["text"])
+
+    def test_binary_preimage_survives_removal_of_attributes_and_dirty_baseline(self):
+        help_text = subprocess.run(["/usr/bin/git", "check-attr", "-h"], env=self.env,
+                                   cwd=self.repo, capture_output=True)
+        self.assertIn(help_text.returncode, (0, 129))
+        self.check_removed_binary_rule(tree_attributes=b"--source" in help_text.stdout)
+
+    def test_binary_preimage_without_tree_attribute_support_is_never_displayed(self):
+        # Exercise the older Git fallback even on a host with --source.
+        self.script = ("__name__ = 'capture'\n" + SCRIPT
+                       + "\ntree_attributes_supported = lambda: False\nmain()\n")
+        self.check_removed_binary_rule(tree_attributes=False)
 
     def test_rename_delete_binary_untracked_fingerprint_and_limits(self):
         self.before()
