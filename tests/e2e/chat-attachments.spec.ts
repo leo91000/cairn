@@ -1,7 +1,7 @@
 import type { Page } from '@playwright/test'
 import { Buffer } from 'node:buffer'
+import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
-import { sendMessageAndWaitForSuccess } from './chat-turn-setup'
 import {
   expect,
   expectChatReady,
@@ -524,14 +524,20 @@ test('a fresh conversation retires the previous unsent dictation at the same add
 
 test('the mobile questionnaire stops the microphone and leaves its answer blank', async ({ page, workspace }) => {
   const chat = await workspace.api('/api/chats', 'POST', {})
-  await sendMessageAndWaitForSuccess(workspace, chat.id, 'fixture:cairn-question')
   await page.setViewportSize({ width: 390, height: 844 })
   await mockSpeech(page)
   await signIn(page, `/chats/${chat.id}`)
   const dialog = await openDictation(page)
   await dialog.getByRole('button', { name: 'Dictate on this device' }).click()
   await expect(page.getByRole('button', { name: 'Stop dictation' })).toBeVisible()
-  await page.getByRole('button', { name: 'Answer', exact: true }).click()
+
+  // Another client starts a turn while the user is speaking. Synchronize on the
+  // actual question, which can arrive before the worker finishes that turn.
+  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'fixture:cairn-question' })
+  const answer = page.getByRole('button', { name: 'Answer', exact: true })
+  await answer.waitFor()
+  await expect(page.getByRole('button', { name: 'Stop dictation' })).toBeVisible()
+  await answer.click()
   await expect(page.locator('html')).toHaveAttribute('data-mic-closed', 'true')
   await page.evaluate(() => window.dispatchEvent(new Event('deliver-transcript')))
   await expect(page.getByRole('button', { name: 'Send answer', exact: true })).toBeDisabled()
