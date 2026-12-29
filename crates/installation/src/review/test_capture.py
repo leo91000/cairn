@@ -272,6 +272,30 @@ class Capture(unittest.TestCase):
         self.assertEqual(["b.txt"], [f["path"] for f in view["files"]])
         self.assertIn("imports excluded", str(view["warnings"]))
 
+    def check_pull_on_other_branch(self, *operation):
+        self.prepare_pull()
+        self.git("checkout", "-b", "topic")
+        self.before()
+        self.write("local.txt", "local work\n")
+        self.commit("Local work")
+        self.git("checkout", "main")
+        self.git("pull")
+        self.git("checkout", "topic")
+        separate = self.after("progress")
+        self.assertEqual(["local.txt"], [f["path"] for f in separate["files"]])
+        self.assertEqual([], separate["warnings"])
+
+        self.git(*operation, "main")
+        view = self.after()
+        self.assertEqual(["local.txt"], [f["path"] for f in view["files"]])
+        self.assertEqual(["Unchanged upstream imports excluded."], view["warnings"])
+
+    def test_pull_on_main_then_rebase_topic(self):
+        self.check_pull_on_other_branch("rebase")
+
+    def test_pull_on_main_then_merge_into_topic(self):
+        self.check_pull_on_other_branch("merge", "--no-edit")
+
     def check_same_file_import(self, operation, dirty=False):
         self.write("a.txt", "upstream\na\nb\nc\n")
         self.commit("Upstream insert")
@@ -518,6 +542,106 @@ class Capture(unittest.TestCase):
 
     def test_rebase_onto_branch_created_during_turn(self):
         self.check_integrated_local_branch("rebase")
+
+    def check_integrated_topic_import(self, strategy):
+        self.prepare_pull()
+        self.before()
+        self.git("checkout", "-b", "topic")
+        self.write("local.txt", "local work\n")
+        self.commit("Local work")
+        self.git("fetch", "origin")
+        self.git("merge", "--no-edit", "origin/main")
+        topic = self.after("progress")
+        self.assertEqual(["local.txt"], [f["path"] for f in topic["files"]])
+        self.git("checkout", "main")
+        self.git("merge", "--no-edit", strategy, "topic")
+        view = self.after()
+        self.assertEqual(topic["files"], view["files"])
+        self.assertEqual(["Unchanged upstream imports excluded."], view["warnings"])
+
+    def test_fast_forward_topic_with_upstream_merge(self):
+        self.check_integrated_topic_import("--ff-only")
+
+    def test_no_ff_topic_with_upstream_merge(self):
+        self.check_integrated_topic_import("--no-ff")
+
+    def test_integrated_topic_keeps_mixed_edits_and_followup_work(self):
+        self.prepare_pull()
+        self.write("../repo/a.txt", "incoming\nb\nc\n")
+        self.git("-C", "../repo", "commit", "-am", "Upstream edit")
+        self.before()
+        self.git("checkout", "-b", "topic")
+        self.write("a.txt", "a\nb\nlocal\n")
+        self.commit("Local edit")
+        self.git("fetch", "origin")
+        self.git("merge", "--no-edit", "origin/main")
+        self.write("upstream.txt", "follow-up\n")
+        self.commit("Edit imported file")
+        self.git("checkout", "main")
+        self.git("merge", "--ff-only", "topic")
+        view = self.after()
+        self.assertEqual(["a.txt", "upstream.txt"], [f["path"] for f in view["files"]])
+        self.assertEqual([["c", "local"], ["incoming", "follow-up"]], [
+            [line["text"] for line in f["lines"] if "oldLine" not in line or "newLine" not in line]
+            for f in view["files"]
+        ])
+        self.assertEqual(["Unchanged upstream imports excluded."], view["warnings"])
+
+    def test_integrated_topic_keeps_independent_main_edit_in_same_file(self):
+        self.prepare_pull()
+        self.write("../repo/a.txt", "incoming\nb\nc\n")
+        self.git("-C", "../repo", "commit", "-am", "Upstream edit")
+        self.before()
+        self.git("checkout", "-b", "topic")
+        self.write("local.txt", "topic work\n")
+        self.commit("Local edit")
+        self.git("fetch", "origin")
+        self.git("merge", "--no-edit", "origin/main")
+        self.git("checkout", "main")
+        self.write("a.txt", "a\nb\nmain\n")
+        self.commit("Independent edit")
+        self.git("merge", "--no-edit", "--no-ff", "topic")
+        view = self.after()
+        self.assertEqual(["a.txt", "local.txt"], [f["path"] for f in view["files"]])
+        edit = view["files"][0]
+        self.assertEqual((1, 1), (edit["added"], edit["removed"]))
+        self.assertEqual(["c", "main"], [line["text"] for line in edit["lines"][-2:]])
+        self.assertEqual(["Unchanged upstream imports excluded."], view["warnings"])
+
+    def check_topic_conflict_resolution(self, inner):
+        self.prepare_pull()
+        self.write("../repo/a.txt", "incoming\n")
+        self.git("-C", "../repo", "commit", "-am", "Upstream edit")
+        self.before()
+        self.git("checkout", "-b", "topic")
+        self.write("local.txt", "topic work\n")
+        if inner:
+            self.write("a.txt", "topic\n")
+        self.commit("Topic edits")
+        self.git("fetch", "origin")
+        self.git("merge", "--no-edit", "origin/main", status=1 if inner else 0)
+        if inner:
+            self.git("checkout", "--theirs", "a.txt")
+            self.commit("Resolve on topic")
+        self.git("checkout", "main")
+        if not inner:
+            self.write("a.txt", "main edit\n")
+            self.commit("Main edit")
+        self.git("merge", "--no-ff", "--no-edit", "topic", status=0 if inner else 1)
+        if not inner:
+            self.git("checkout", "--theirs", "a.txt")
+            self.commit("Resolve on main")
+        view = self.after()
+        self.assertEqual(["a.txt", "local.txt"], [f["path"] for f in view["files"]])
+        self.assertEqual("incoming", view["files"][0]["lines"][-1]["text"])
+        self.assertIn("Mixed", str(view["warnings"]))
+        self.assertNotIn("incomplete", str(view["warnings"]))
+
+    def test_integrated_topic_preserves_resolution_in_upstream_merge(self):
+        self.check_topic_conflict_resolution(inner=True)
+
+    def test_integrated_topic_preserves_resolution_in_outer_merge(self):
+        self.check_topic_conflict_resolution(inner=False)
 
     def commit_in_worktree(self, detached=False):
         original = self.repo

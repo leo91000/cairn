@@ -607,19 +607,20 @@ def opened_seed(digest, branch):
 
 
 def graph_merges(base, head):
-    # Return two-parent merges in reverse order between reflog transitions.
-    # A gap may contain ordinary commits but must reach its exact starting tip.
+    # HEAD's reflog spans checkouts. Only consume a transition on the current
+    # first-parent path, and never leak a partial segment from a failed match.
+    merges = []
     if base == head:
-        return
+        return merges
     for line in git("rev-list", "--parents", "--first-parent", "-n", "128", head, "--").splitlines():
         commit, *parents = line.decode().split()
         if commit == base:
-            return
+            return merges
         if len(parents) > 1:
             if len(parents) != 2:
                 raise Unavailable
-            yield parents[0], parents[1], commit
-    raise Unavailable
+            merges.append((parents[0], parents[1], commit))
+    return None
 
 
 def commit_parents(commit):
@@ -640,28 +641,27 @@ def import_parents(base, head, log):
 
     cursor = head
     rebased = aborted = None
-    for index, (sha, action) in enumerate(log):
+    for index, (sha, action) in enumerate(log[:-1]):
         # Pull inherits its own reflog action even when it invokes rebase.
         step = re.match(rb"^(?:rebase|pull(?: .+?)?) \(([a-z]+)\):", action)
         # Replayed commits between start and abort were discarded. Skip
         # only a complete pair that restored the original topic tip.
         if aborted:
             if step and step[1] == b"start":
-                if index + 1 == len(log) or log[index + 1][0] != aborted:
+                if log[index + 1][0] != aborted:
                     raise Unavailable
                 aborted = None
             continue
-        if sha == base:
-            break
         # An amend replaces a commit instead of descending from it. Bridge
         # only an explicit amendment with exactly the same ordered parents.
         if not rebased and action.startswith(b"commit (amend):"):
-            if index + 1 == len(log):
-                raise Unavailable
+            segment = graph_merges(sha, cursor)
+            if segment is None:
+                continue
             previous = log[index + 1][0]
             if commit_parents(sha) != commit_parents(previous):
                 raise Unavailable
-            operations.extend(graph_merges(sha, cursor))
+            operations.extend(segment)
             cursor = previous
             continue
         if step and step[1] == b"abort":
@@ -675,29 +675,29 @@ def import_parents(base, head, log):
         if step and step[1] == b"start":
             integrated = rebased or cursor
             rebased = None
-            if merge_base(integrated, sha) != sha:
-                raise Unavailable
         elif re.fullmatch(rb"(?:pull|merge)(?: .*)?: Fast-forward", action):
             integrated = sha
         else:
             continue
-        if index + 1 == len(log):
-            raise Unavailable
+        segment = graph_merges(integrated, cursor)
+        if segment is None:
+            continue
         topic = log[index + 1][0]
+        if step and merge_base(integrated, sha) != sha:
+            raise Unavailable
         if not step and merge_base(topic, sha) != topic:
             raise Unavailable
-        operations.extend(graph_merges(integrated, cursor))
+        operations.extend(segment)
         operations.append((topic, sha, integrated))
         cursor = topic
-    else:
+    segment = graph_merges(base, cursor)
+    if rebased or aborted or segment is None:
         raise Unavailable
-    if rebased:
-        raise Unavailable
-    operations.extend(graph_merges(base, cursor))
+    operations.extend(segment)
     return reversed(operations)
 
 
-def turn_commits(start, log):
+def turn_boundary(start, log):
     previous = start.get("reflog")
     current = [sha for sha, _ in log]
     if previous is None:
@@ -705,19 +705,21 @@ def turn_commits(start, log):
         # even if the agent later visited that same commit again.
         if len(current) >= 128 or start["head"] not in current:
             raise Unavailable
-        boundary = len(current) - 1 - current[::-1].index(start["head"])
-    else:
-        if not previous or previous[0] != start["head"]:
-            raise Unavailable
-        # The original window may no longer fit in the bounded reflog. Require
-        # a unique overlap instead of guessing at a repeated checkout.
-        matches = [i for i in range(len(current))
-                   if (len(current) == 128 or i + len(previous) == len(current))
-                   and len(current) - i >= min(len(previous), 8)
-                   and current[i:] == previous[:len(current) - i]]
-        if len(matches) != 1:
-            raise Unavailable
-        boundary = matches[0]
+        return len(current) - 1 - current[::-1].index(start["head"])
+    if not previous or previous[0] != start["head"]:
+        raise Unavailable
+    # The original window may no longer fit in the bounded reflog. Require
+    # a unique overlap instead of guessing at a repeated checkout.
+    matches = [i for i in range(len(current))
+               if (len(current) == 128 or i + len(previous) == len(current))
+               and len(current) - i >= min(len(previous), 8)
+               and current[i:] == previous[:len(current) - i]]
+    if len(matches) != 1:
+        raise Unavailable
+    return matches[0]
+
+
+def turn_commits(start, log, boundary):
     # --all includes linked-worktree HEADs and local branches. A branch
     # reflog can outlive its worktree, but deleting both removes that evidence.
     known = set(start.get("known", [])) | {start["head"]}
@@ -725,7 +727,7 @@ def turn_commits(start, log):
     # clone still proves the source HEAD existed before the configured branch
     # was checked out, even when those two commits differ.
     initial = set()
-    if previous is None and log[-1][1].startswith(b"clone: "):
+    if "reflog" not in start and log[-1][1].startswith(b"clone: "):
         known.add(log[-1][0])
         # Other local-clone branches have no clone reflog. Use only the
         # bounded IDs saved before handing the checkout to the agent.
@@ -736,6 +738,7 @@ def turn_commits(start, log):
     events = log[:boundary] + list(history("--all", 512))
     local = {sha for sha, action in events
              if action.startswith((b"commit:", b"commit (", b"cherry-pick:", b"revert:"))
+             or re.match(rb"^(?:pull|merge)(?: .*)?: Merge made by ", action)
              or re.match(rb"^(?:rebase|pull(?: .+?)?) \((?:pick|squash|fixup|reword)\):", action)}
     # Remote-tracking refs can also advance via a local push. Accept only
     # tips explicitly recorded by clone, fetch or pull.
@@ -760,15 +763,76 @@ def incoming_prefix(topic, tip, local, verified):
                          "--not", topic, *sorted(verified), "--").decode().splitlines())
     uncertain = bool(unverified - local)
     retained = unverified | (local & parents.keys())
+    nested = []
     while tip in retained:
         retained.remove(tip)
-        if len(parents[tip]) != 1:
+        sources = parents[tip]
+        if len(sources) == 2:
+            # A local topic may already have merged upstream. Keep the
+            # actual merge result so conflict resolutions remain observable.
+            if sources[1] in parents:
+                nested.append((sources[0], sources[1], tip))
+        elif len(sources) != 1:
             raise Unavailable
-        tip = parents[tip][0]
+        tip = sources[0]
     if retained:
-        # Interleaved imports and edits need evidence beyond a simple prefix.
+        # A second parent also carries unverified work. It cannot safely
+        # be treated as an upstream import.
         raise Unavailable
-    return tip, uncertain
+    return tip if tip in parents else None, list(reversed(nested)), uncertain
+
+
+def import_steps(topic_head, tip, integrated, prefix, nested, conflicts, final, warnings, contents, deadline):
+    if not prefix and not nested:
+        return
+    topic = tree(topic_head, warnings)
+    merged = tree(integrated, warnings) if integrated else final
+    if prefix == tip:
+        common = tree(merge_base(topic_head, tip), warnings)
+        yield common, tree(prefix, warnings), topic, merged, conflicts
+        return
+
+    full = tree(tip, warnings)
+    if nested:
+        # Do not hide a resolution made when integrating the topic back
+        # into the original branch, even if it matches the upstream bytes.
+        common = tree(merge_base(topic_head, tip), warnings)
+        blocked = conflicts.copy()
+        for path in common.keys() | topic.keys() | merged.keys() | full.keys():
+            ours, ancestor = topic.get(path), common.get(path)
+            theirs, actual = full.get(path), merged.get(path)
+            if ours == ancestor and actual == theirs:
+                continue
+            if ours != ancestor and theirs != ancestor and actual != theirs:
+                try:
+                    check_text_merge(ours, ancestor, theirs, actual, contents, deadline)
+                    continue
+                except (OSError, Unavailable):
+                    pass
+            blocked.add(path)
+    if prefix:
+        # Compare to the imported prefix before local edits. Translate
+        # only paths copied verbatim into the integration result.
+        ancestor = tree(merge_base(topic_head, prefix), warnings)
+        incoming = tree(prefix, warnings)
+        protected = conflicts.copy()
+        translated = merged.copy()
+        for path in incoming.keys() | full.keys():
+            if incoming.get(path) == full.get(path):
+                continue
+            if topic.get(path) != ancestor.get(path) or merged.get(path) != full.get(path):
+                protected.add(path)
+            elif path in incoming:
+                translated[path] = incoming[path]
+            else:
+                translated.pop(path, None)
+        yield ancestor, incoming, topic, translated, protected
+
+    for ours, theirs, result in nested:
+        if time.monotonic() >= deadline:
+            raise Unavailable
+        yield (tree(merge_base(ours, theirs), warnings), tree(theirs, warnings),
+               tree(ours, warnings), tree(result, warnings), blocked)
 
 
 def merge_text(topic, common, incoming, contents):
@@ -795,48 +859,38 @@ def merge_text(topic, common, incoming, contents):
     return merged
 
 
+def check_text_merge(ours, ancestor, theirs, actual, contents, deadline):
+    if time.monotonic() >= deadline or not actual or not ours or actual[0] != ours[0]:
+        raise Unavailable
+    expected = merge_text(ours, ancestor, theirs, contents)
+    if expected != blob_bytes(actual, contents):
+        raise Unavailable
+
+
 def exclude_imports(view, initial, final, start, conflicts, warnings, contents, deadline):
     mixed = excluded = unverified = False
     remaining = 8 * MIB
     conflicts = conflicts | set(start["conflicts"])
     try:
         log = list(history())
-        operations = list(import_parents(start["head"], view["head"], log))
+        boundary = turn_boundary(start, log)
+        operations = list(import_parents(start["head"], view["head"], log[:boundary + 1]))
         if not operations:
             return
-        local, verified = turn_commits(start, log)
+        local, verified = turn_commits(start, log, boundary)
         for topic_head, tip, integrated in operations:
             if time.monotonic() >= deadline:
                 raise Unavailable
-            base = merge_base(topic_head, tip)
-            prefix, unknown = incoming_prefix(topic_head, tip, local, verified)
+            prefix, nested, unknown = incoming_prefix(topic_head, tip, local, verified)
             unverified |= unknown
-            if prefix == base:
-                continue
-            common = tree(base, warnings)
-            incoming = tree(prefix, warnings)
-            topic = tree(topic_head, warnings)
-            merged = tree(integrated, warnings) if integrated else final
-            blocked = conflicts.copy()
-            if prefix != tip:
-                # Compare to the imported prefix before local edits. Translate
-                # only paths copied verbatim into the integration result.
-                full = tree(tip, warnings)
-                merged = merged.copy()
-                for path in incoming.keys() | full.keys():
-                    if incoming.get(path) == full.get(path):
-                        continue
-                    if topic.get(path) != common.get(path) or merged.get(path) != full.get(path):
-                        blocked.add(path)
-                    elif path in incoming:
-                        merged[path] = incoming[path]
-                    else:
-                        merged.pop(path, None)
-            uncertain, removed, remaining = apply_import(
-                initial, common, incoming, topic, merged, blocked, contents, deadline, remaining,
-            )
-            mixed |= uncertain
-            excluded |= removed
+            steps = import_steps(topic_head, tip, integrated, prefix, nested,
+                                 conflicts, final, warnings, contents, deadline)
+            for common, incoming, topic, merged, blocked in steps:
+                uncertain, removed, remaining = apply_import(
+                    initial, common, incoming, topic, merged, blocked, contents, deadline, remaining,
+                )
+                mixed |= uncertain
+                excluded |= removed
     except Unavailable:
         view["warnings"].append("Import history is incomplete. Some changes may be imports.")
     if unverified:
@@ -899,12 +953,9 @@ def apply_import(initial, common, incoming, topic, merged, conflicts, contents, 
 
         try:
             if ours != ancestor:
-                if (time.monotonic() >= deadline or not actual or not ours
-                        or actual[0] != ours[0] or (before != ours and actual == theirs)):
+                if before != ours and actual == theirs:
                     raise Unavailable
-                expected = merge_text(ours, ancestor, theirs, contents)
-                if expected != blob_bytes(actual, contents):
-                    raise Unavailable
+                check_text_merge(ours, ancestor, theirs, actual, contents, deadline)
             elif actual != theirs:
                 raise Unavailable
 
