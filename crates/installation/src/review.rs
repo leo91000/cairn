@@ -157,7 +157,33 @@ fn comparisons(mut payload: Value) -> Result<Vec<Comparison>> {
     }
     views.reverse();
     views.push(net);
-    for view in &views {
+    for view in &mut views {
+        // Redaction can expand otherwise legal lines or turn distinct
+        // filenames into the same path. Never expose a partial secret or
+        // let one unaddressable file discard the whole turn.
+        let count = view.files.len();
+        view.files.retain(|change| {
+            !change.file.path.contains("[redacted]")
+                && !change
+                    .file
+                    .old_path
+                    .as_deref()
+                    .is_some_and(|p| p.contains("[redacted]"))
+        });
+        if view.files.len() != count {
+            view.warnings
+                .push("Files with redacted paths were omitted.".into());
+        }
+        for change in &mut view.files {
+            if let Some(first) = change
+                .lines
+                .iter()
+                .position(|line| line.text.len() > 8192 && line.text.contains("[redacted]"))
+            {
+                change.lines.truncate(first);
+                change.file.truncated = true;
+            }
+        }
         validate(view)?;
     }
 

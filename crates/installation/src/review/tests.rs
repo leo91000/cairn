@@ -282,6 +282,73 @@ async fn read_marks_survive_preview_limits_but_follow_mode_and_final_newline_cha
 }
 
 #[tokio::test]
+async fn expanding_redactions_retain_the_rest_of_every_comparison() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(root.path()).unwrap();
+    store
+        .transaction(|db| {
+            let project = fixture(db)?;
+            let file = |path: &str, body: &str| {
+                json!({
+                    "path": path,
+                    "fingerprint": "a".repeat(64),
+                    "kind": "modified",
+                    "added": 2,
+                    "removed": 0,
+                    "binary": false,
+                    "truncated": false,
+                    "lines": [
+                        {"newLine": 1, "text": "first"},
+                        {"newLine": 2, "text": body}
+                    ],
+                })
+            };
+            let large = format!("Bearer x {}", "a".repeat(8182));
+            assert_eq!(large.len(), 8191);
+            assert!(run_output::redact(&large, &[]).len() > 8192);
+            let comparison = |kind: &str| {
+                json!({
+                    "kind": kind,
+                    "base": "b".repeat(40),
+                    "head": "c".repeat(40),
+                    "warnings": [],
+                    "files": [
+                        file("a", &large),
+                        file("b", "unchanged preview"),
+                        file("Bearer x", "omit"),
+                        file("Bearer y", "omit")
+                    ]
+                })
+            };
+            let mut frame = comparison("turn");
+            frame["comparisons"] = json!([
+                comparison("local"),
+                comparison("branch"),
+                comparison("commit")
+            ]);
+            for view in comparisons(run_output::payload(&frame, &[]))? {
+                save(db, "chat", "one", &project, "completed", view)?;
+            }
+
+            let entries = revisions(db, "chat")?;
+            assert_eq!(entries.len(), 4);
+            for entry in entries {
+                let files = entry.files(db, "chat", None)?;
+                assert_eq!(files.len(), 2);
+                assert!(files[0].truncated);
+                assert!(!files[1].truncated);
+                let clipped = entry.lines(db, "a")?;
+                assert_eq!(clipped.len(), 1);
+                assert_eq!(clipped[0].text, "first");
+                assert_eq!(entry.lines(db, "b")?[1].text, "unchanged preview");
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn different_masked_lines_cannot_inherit_a_comment() {
     let root = tempfile::tempdir().unwrap();
     let store = Store::open(root.path()).unwrap();
