@@ -47,16 +47,14 @@ async fn list(s: &Arc<Service>, account: &str, query: &str) -> Value {
     result
 }
 
-#[tokio::test]
-async fn five_links_survive_restart_and_reverse_lookup_never_crosses_repositories() {
-    let f = Fixture::new().await;
+async fn add_project(f: &Fixture, origin: &'static str) -> String {
     let (first, chat, second) = (f.project.clone(), f.chat.clone(), id());
     let other = second.clone();
     f.s.store
         .transaction(move |db| {
             let mut project = db.project(&first)?.unwrap();
             project.id = cairn_contracts::ProjectId(uuid::Uuid::parse_str(&other).unwrap());
-            project.origin = "git@github.com:Elsewhere/Repo.git".into();
+            project.origin = origin.into();
             project.settings.name = "Another".into();
             project.settings.path.push_str("-other");
             db.save_project(&project, None)?;
@@ -73,6 +71,13 @@ async fn five_links_survive_restart_and_reverse_lookup_never_crosses_repositorie
         })
         .await
         .unwrap();
+    second
+}
+
+#[tokio::test]
+async fn five_links_survive_restart_and_reverse_lookup_never_crosses_repositories() {
+    let f = Fixture::new().await;
+    let second = add_project(&f, "git@github.com:Elsewhere/Repo.git").await;
     for (project, kind, number) in [
         (&f.project, "pull", 7),
         (&second, "pull", 7),
@@ -1094,5 +1099,41 @@ async fn both_management_tools_can_link_find_and_schedule_only_the_verified_head
             json!([])
         );
         assert!(f.s.chat_detail(&f.chat).await.unwrap()["wakeup"].is_null());
+    }
+}
+
+#[tokio::test]
+async fn an_authorized_alias_of_the_same_repository_also_supersedes_the_wait() {
+    for queued in [true, false] {
+        let f = Fixture::new().await;
+        let other = add_project(&f, "git@github.com:fixture/repo.git").await;
+        f.finish().await;
+        conflict(&f).await;
+        change(&f, "alice", wait(&f).await).await;
+        conditions::poll_once(&f.s).await.unwrap();
+        if queued {
+            assert!(f.tick().await["wakeup"].is_null());
+        }
+        let mut node = pr_checks::follow_pr();
+        node["headRefOid"] = "2".repeat(40).into();
+        f.github.state(&json!({"pr":node}));
+        let mut alias = item(&f, "link");
+        alias["projectId"] = other.into();
+        change(&f, "alice", alias).await;
+        poll_once(&f.s).await.unwrap();
+        if queued {
+            let staged =
+                f.s.store
+                    .kv(&format!("github-staged:{}", f.chat))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(staged["observation"]["state"], "superseded");
+            continue;
+        }
+        let ready = f.s.chat_detail(&f.chat).await.unwrap();
+        assert_eq!(ready["wakeup"]["observation"]["state"], "superseded");
+        f.tick().await;
+        assert!(f.resumed_observation().await.contains("superseded"));
     }
 }

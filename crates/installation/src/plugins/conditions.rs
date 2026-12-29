@@ -313,6 +313,8 @@ pub struct Observed {
 pub(crate) struct ObservationSource {
     agent: String,
     project_origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    related_project: Option<(String, String)>,
     instances: Vec<InstanceSource>,
     package: Option<ObservedPackage>,
 }
@@ -361,6 +363,23 @@ pub(crate) fn github_grant(db: &Db<'_>, run: &Value) -> Result<String> {
 }
 
 impl ObservationSource {
+    /// If two authorized projects refer to the same GitHub item, retain
+    /// both source bindings when withdrawing an obsolete result.
+    pub(crate) fn related_github_read(
+        &self,
+        db: &Db<'_>,
+        run: &Value,
+        request: &Value,
+        project_id: &str,
+    ) -> Result<Self> {
+        let target = project(db, run, request)?;
+        let mut related = self.clone();
+        let origin = self.project_origin.clone().ok_or_else(source_changed)?;
+        related.related_project = Some((project_id.to_owned(), origin));
+        related.project_origin = Some(crate::auth::hex_digest(text(&target, "origin")));
+        Ok(related)
+    }
+
     pub(crate) fn authorize(&self, db: &Db<'_>, run: &Value, condition: &Value) -> Result<()> {
         if self.agent != text(&run["snapshot"]["agent"], "id") || self.instances.is_empty() {
             return Err(source_changed());
@@ -373,6 +392,12 @@ impl ObservationSource {
         };
         if project_origin != self.project_origin {
             return Err(source_changed());
+        }
+        if let Some((id, origin)) = &self.related_project {
+            let other = project(db, run, &json!({"projectId": id}))?;
+            if crate::auth::hex_digest(text(&other, "origin")) != *origin {
+                return Err(source_changed());
+            }
         }
         let plugin = text(condition, "pluginId");
         if let Some(expected) = &self.package {
@@ -501,6 +526,7 @@ pub(crate) async fn observe_with(
                 })
                 .collect::<Result<Vec<_>>>()?;
             Ok(ObservationSource {
+                related_project: None,
                 agent: source_agent,
                 project_origin,
                 instances,
@@ -1367,6 +1393,7 @@ mod tests {
                 }))?;
                 let condition = json!({ "type": "fixture_ready", "pluginId": "fixture" });
                 let source = ObservationSource {
+                    related_project: None,
                     agent: agent.clone(),
                     project_origin: None,
                     instances: vec![InstanceSource {

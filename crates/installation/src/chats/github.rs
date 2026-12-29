@@ -578,16 +578,17 @@ pub(crate) fn newer_read(
         return Ok(false);
     }
     let request = waits::condition_wire(condition);
-    let key = key(
-        text(run, "chatId"),
-        text(&request, "projectId"),
-        text(&request, "kind"),
-        request["number"].as_i64().unwrap_or_default() as i32,
-    );
-    Ok(db
-        .kv_as::<Link>(&key)?
-        .and_then(|l| l.item.observed_at)
-        .is_some_and(|at| at > started_at))
+    let Ok(repo) = repository(db, run, &request) else {
+        return Ok(false);
+    };
+    let prefix = format!("{LINKS}{}:", text(run, "chatId"));
+    Ok(db.keys_as::<Link>(&prefix)?.into_iter().any(|(_, link)| {
+        request["number"] == link.item.number
+            && link.item.kind == request["kind"]
+            && link.item.repository.eq_ignore_ascii_case(&repo)
+            && link.item.observed_at.is_some_and(|at| at > started_at)
+            && link.authorize(db, run).is_ok()
+    }))
 }
 
 /// Update the linked summary even if only an agent is watching. An agent's
@@ -1145,9 +1146,10 @@ fn supersede_on_refresh(
         let Some(expected) = request["headSha"].as_str() else {
             continue;
         };
-        if request["projectId"] != link.item.project_id
-            || request["number"] != link.item.number
+        if request["number"] != link.item.number
             || request["kind"] != "pull"
+            || !repository(db, run, &request)
+                .is_ok_and(|repo| repo.eq_ignore_ascii_case(&link.item.repository))
         {
             continue;
         }
@@ -1225,11 +1227,16 @@ fn supersede_on_refresh(
             result["blocking"] = json!(snapshot.blocking);
         }
         let observation = waits::observed_from_wire(&result)?;
+        let source = if request["projectId"] == link.item.project_id {
+            source.clone()
+        } else {
+            source.related_github_read(db, run, &request, &link.item.project_id)?
+        };
         let observed = conditions::Observed {
             started_at: now(),
             result: Some(result),
             display: None,
-            source: Some(source.clone()),
+            source: Some(source),
             check_after: None,
             github_snapshot: None,
         };
