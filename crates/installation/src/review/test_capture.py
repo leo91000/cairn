@@ -261,16 +261,40 @@ class Capture(unittest.TestCase):
         view = self.after()
         self.assertIn("incomplete", str(view["warnings"]))
 
+    def open_local_checkout(self, branch):
+        self.git("clone", "--local", "--no-hardlinks", "--no-checkout", ".", "../client")
+        self.repo = self.repo.parent / "client"
+        self.git("checkout", "--force", branch)
+        self.git("config", "user.name", "Reviewer")
+        self.git("config", "user.email", "review@example.test")
+
+    def check_opened_import(self, *operation):
+        self.git("branch", "topic")
+        self.write("incoming.txt", "already on main\n")
+        self.commit("Existing main commit")
+        self.open_local_checkout("topic")
+        self.write("local.txt", "local work\n")
+        self.commit("Topic work")
+        self.git(*operation, "origin/main")
+        for digest in ("opened", "opened:" + self.root):
+            view = json.loads(self.capture("after", digest, "topic"))
+            self.assertEqual(self.root, view["base"])
+            self.assertEqual(["local.txt"], [f["path"] for f in view["files"]])
+            self.assertIn("imports excluded", str(view["warnings"]))
+            self.assertNotIn(str(self.repo.parent), str(view))
+
+    def test_opened_older_topic_merge_excludes_cloned_main(self):
+        self.check_opened_import("merge", "--no-edit")
+
+    def test_opened_older_topic_rebase_excludes_cloned_main(self):
+        self.check_opened_import("rebase")
+
     def test_local_open_uses_configured_checkout_after_no_checkout_clone(self):
         self.git("checkout", "-b", "release")
         self.write("release.txt", "released\n")
         release = self.commit("Release")
         self.git("checkout", "main")
-        self.git("clone", "--local", "--no-hardlinks", "--no-checkout", ".", "../client")
-        self.repo = self.repo.parent / "client"
-        self.git("checkout", "--force", "release")
-        self.git("config", "user.name", "Reviewer")
-        self.git("config", "user.email", "review@example.test")
+        self.open_local_checkout("release")
         self.write("local.txt", "local work\n")
         self.commit("Topic work")
         view = json.loads(self.capture("after", "opened", "release"))

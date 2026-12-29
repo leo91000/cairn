@@ -668,14 +668,19 @@ def turn_commits(start, log):
     # --all includes linked-worktree HEADs and local branches. A branch
     # reflog can outlive its worktree, but deleting both removes that evidence.
     known = set(start.get("known", [])) | {start["head"]}
+    # A project opened during the turn has no before snapshot. Its initial
+    # clone still proves the source HEAD existed before the configured branch
+    # was checked out, even when those two commits differ.
+    if previous is None and log[-1][1].startswith(b"clone: "):
+        known.add(log[-1][0])
     events = log[:boundary] + list(history("--all", 512))
     local = {sha for sha, action in events
              if action.startswith((b"commit:", b"commit (", b"cherry-pick:", b"revert:"))
              or re.match(rb"^(?:rebase|pull(?: .+?)?) \((?:pick|squash|fixup|reword)\):", action)}
-    # Remote-tracking refs can also advance via a local push. Only a fetch
-    # or pull records a new externally sourced tip.
+    # Remote-tracking refs can also advance via a local push. Accept only
+    # tips explicitly recorded by clone, fetch or pull.
     fetched = {sha for sha, action in history("--remotes", 512)
-               if re.match(rb"^(?:fetch|pull)(?: |:)", action)}
+               if re.match(rb"^(?:clone|fetch|pull)(?: |:)", action)}
     return local - known, known | fetched
 
 
