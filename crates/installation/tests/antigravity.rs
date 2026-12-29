@@ -623,17 +623,24 @@ async fn planned_native_headless_pause_cannot_repeat_an_unacknowledged_input() {
         input["backend"] = "native".into();
         input["antigravitySettings"]["permissions"]["deny"] = json!(["command(*)"]);
         let cancel = CancellationToken::new();
+        let thread_started = tokio::sync::Notify::new();
         let stop = async {
-            wait_marker(
-                &root.path().join("agy-before-user-step"),
-                20,
-                "missing fixture marker",
-            )
-            .await;
+            // The fixture can record the input before the adapter reads its init frame.
+            // Recovery needs the session ID while the user step is still unacknowledged.
+            let marker = root.path().join("agy-before-user-step");
+            let ((), started) = tokio::join!(
+                wait_marker(&marker, 20, "missing fixture marker"),
+                tokio::time::timeout(Duration::from_secs(10), thread_started.notified())
+            );
+            started.expect("the adapter announced the native conversation");
             cancel.cancel();
         };
         let ((result, events), ()) = tokio::join!(
             run_cancellable(&s, input.clone(), cancel.clone(), 256, |event| {
+                if event["type"] == "thread.started" {
+                    thread_started.notify_one();
+                }
+
                 if steer && event["type"] == "chat.delivered" && event["messageId"] == "initial" {
                     write_inbox(&root, &json!([{ "id": "steer", "text": pending }]));
                 }
@@ -642,6 +649,7 @@ async fn planned_native_headless_pause_cannot_repeat_an_unacknowledged_input() {
         );
         assert!(result.unwrap_err().message.contains("execution stopped"));
         assert_eq!(delivered(&events, "initial"), steer);
+        assert!(!delivered(&events, "steer"));
         assert!(events.iter().any(
             |e| e["type"] == "antigravity.stop_disposition" && e["requiresFreshInput"] == true
         ));
