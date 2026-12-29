@@ -2023,7 +2023,7 @@ async fn acp_owner_approval_and_instance_selection_across_transports() {
             }},
         });
         add_conversation_run_fixture(&s.store, &mut run).await;
-        let question = "a".repeat(64);
+        let question = hex_digest(&chat);
         s.question_receive(
             &chat,
             json!({
