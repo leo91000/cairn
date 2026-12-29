@@ -3666,3 +3666,42 @@ async fn codex_receipt_hint_requires_the_exact_durable_delivery_set() {
         }
     }
 }
+
+#[tokio::test]
+async fn comparison_records_speed_fallback_and_uncertainty_after_delivery() {
+    let mut fixture = Fixture::new().await;
+    let key = crate::delegation::comparison::trial_key(&fixture.id);
+    fixture
+        .service
+        .store
+        .set(
+            &key,
+            json!({
+                "provider": "codex",
+                "delivery": "selected",
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    for (message, speed, expected) in [
+        ("selected", json!({"applied":"standard"}), "standard"),
+        ("selected", json!({"unconfirmed":true}), "unconfirmed"),
+        ("selected", json!({"confirmed":true}), "priority"),
+        ("earlier", json!({"applied":"standard"}), "priority"),
+    ] {
+        let mut speed = speed;
+        speed["requested"] = "priority".into();
+        fixture
+            .event(json!({
+                "type": "turn.speed",
+                "messageId": message,
+                "speed": speed,
+            }))
+            .await;
+        assert_eq!(
+            fixture.service.store.kv(&key).await.unwrap().unwrap()["speed"],
+            expected
+        );
+    }
+}

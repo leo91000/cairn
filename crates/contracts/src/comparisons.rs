@@ -96,6 +96,9 @@ pub struct ComparisonResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub observed_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub observed_speed: Option<String>,
     pub state: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -123,6 +126,9 @@ pub struct ComparisonResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub queue_paused: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub human_input: Option<bool>,
     pub intervened: bool,
     pub can_retry: bool,
     pub can_choose: bool,

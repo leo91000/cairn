@@ -589,6 +589,7 @@ pub(super) async fn record(
                 if let Some(message) = message {
                     db.event(&id, &EventKind::Status, message, Some(&event))?;
                 }
+                crate::delegation::comparison::record_speed(db, &id, &event, &outcome)?;
                 db.set(
                     &format!("turn-speed:{id}"),
                     &outcome,

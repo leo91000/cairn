@@ -263,8 +263,9 @@ and quota can change after the preview.
 
 1. Call `preview_model_comparison` with `agentId`, `projectId` and two
    `candidates`. Each needs `provider` and an explicit `model`. Supply
-   `reasoning` and `speed` when applicable. Review the returned `branch` and
-   `revision` before launching.
+   `reasoning` and `speed` when applicable. To compare reasoning on the
+   same model and speed, select two distinct explicit levels. Review the
+   returned `branch` and `revision` before launching.
 2. Call `start_model_comparison` with those same arguments, `revision`,
    a fresh UUID `requestId`, `task` (up to 40,000 characters), `tests` (one
    to eight ordered local commands of up to 500 characters each), and
@@ -277,7 +278,12 @@ and quota can change after the preview.
    its report. Cairn records the engine and resolved launch model at the
    last input acknowledgement, including the route behind an OpenCode
    automatic selection and the Antigravity model slug for the resolved
-   reasoning level. It cannot attest to internal routing at a provider. The optional token count is the
+   reasoning level. It cannot attest to internal routing at a provider.
+   Codex `observedSpeed` identifies Standard, an unconfirmed request or
+   a listed tier requested for the turn. The account plan still decides
+   whether a listed tier applies. `intervened` includes extra input and model
+   changes. `humanInput` marks additional messages attributed to a person.
+   The optional token count is the
    latest cumulative Codex thread total. It excludes other sessions and
    providers. Missing counts and monetary cost are unknown.
 4. Call `update_model_comparison` with the parent `chatId`, an `action`

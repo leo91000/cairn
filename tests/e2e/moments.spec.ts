@@ -296,7 +296,14 @@ test.describe('Model comparison', () => {
       selectedId: '',
       candidates: models.map((model, index) => ({
         chatId: model.model,
-        requested: { provider: 'codex', model: model.model, reasoning: model.defaultReasoningEffort },
+        requested: {
+          provider: 'codex',
+          model: model.model,
+          reasoning: model.defaultReasoningEffort,
+          speed: index ? 'standard' : 'priority',
+        },
+        observedProvider: index ? undefined : 'codex',
+        observedSpeed: index ? undefined : 'standard',
         state: index ? 'failed' : 'complete',
         canRetry: !!index,
         canChoose: !index,
@@ -460,6 +467,8 @@ test.describe('Model comparison', () => {
     const view = page.getByRole('region', { name: 'Model comparison' })
     await expect(view).toContainText('Execution failed')
     await expect(view).toContainText('Queue paused')
+    await expect(view).toContainText('Fallback to Standard')
+    await expect(view).toContainText('Additional input or model change')
     expect(starts).toHaveLength(3)
     expect(starts[0]).toBeTruthy()
     expect(starts[1]).not.toBe(starts[0])

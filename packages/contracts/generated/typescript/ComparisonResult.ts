@@ -6,6 +6,7 @@ export interface ComparisonResult {
   requested: ComparisonCandidate
   observedProvider?: string
   observedModel?: string
+  observedSpeed?: string
   state: string
   error?: string
   report?: string
@@ -17,6 +18,7 @@ export interface ComparisonResult {
   durationMs?: number
   tokens?: number
   queuePaused?: boolean
+  humanInput?: boolean
   intervened: boolean
   canRetry: boolean
   canChoose: boolean

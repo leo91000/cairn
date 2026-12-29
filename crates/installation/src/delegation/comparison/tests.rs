@@ -657,10 +657,11 @@ async fn choosing_after_a_workspace_grant_reduction_keeps_both_candidates() {
 }
 
 #[tokio::test]
-async fn preview_rejects_equivalent_standard_speeds_and_speed_on_other_engines() {
+async fn preview_requires_distinct_efforts_or_speeds_and_rejects_speed_on_other_engines() {
     let f = Fixture::new("local").await;
     for second in [
         json!({"provider":"codex","model":"gpt-5.4","speed":"standard"}),
+        json!({"provider":"codex","model":"gpt-5.4","reasoning":"medium"}),
         json!({"provider":"claude","model":"claude-sonnet-5","speed":"priority"}),
     ] {
         let input = json!({
@@ -679,6 +680,18 @@ async fn preview_rejects_equivalent_standard_speeds_and_speed_on_other_engines()
             400
         );
     }
+
+    let explicit = json!({
+        "agentId": f.agent["id"],
+        "projectId": f.project.id,
+        "candidates": [
+            {"provider":"codex","model":"gpt-5.4","reasoning":"medium"},
+            {"provider":"codex","model":"gpt-5.4","reasoning":"high"},
+        ],
+    });
+    call(&f.s, "preview_model_comparison", explicit)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -1060,13 +1073,54 @@ fn antigravity_defaults_and_unsupported_levels_cannot_duplicate_a_trial() {
     let mut default = json!({"provider": "antigravity", "model": "gemini-4-neon"});
     let mut explicit = default.clone();
     explicit["reasoning"] = "high".into();
-    pin_antigravity(&mut default, &catalog).unwrap();
-    pin_antigravity(&mut explicit, &catalog).unwrap();
+    pin_catalog_effort(&mut default, &catalog).unwrap();
+    pin_catalog_effort(&mut explicit, &catalog).unwrap();
     assert!(check_pair(&[default.clone(), explicit.clone()]).is_err());
 
     explicit["reasoning"] = "low".into();
-    pin_antigravity(&mut explicit, &catalog).unwrap();
+    pin_catalog_effort(&mut explicit, &catalog).unwrap();
     check_pair(&[default, explicit.clone()]).unwrap();
     explicit["model"] = "gemini-3.5-flash".into();
-    assert!(pin_antigravity(&mut explicit, &catalog).is_err());
+    assert!(pin_catalog_effort(&mut explicit, &catalog).is_err());
+}
+
+#[test]
+fn opencode_efforts_must_be_available_on_the_chosen_route() {
+    let catalog = json!({
+        "models": [{
+            "model": "auto/example",
+            "supportedReasoningEfforts": [],
+            "routes": [
+                {"model": "first/example", "supportedReasoningEfforts": []},
+                {"model": "second/example", "supportedReasoningEfforts": [{"reasoningEffort":"high"}]},
+            ],
+        }],
+    });
+    let mut engine = json!({"provider":"opencode", "model":"auto/example", "reasoning":"high"});
+    assert!(pin_catalog_effort(&mut engine, &catalog).is_err());
+    engine["model"] = "first/example".into();
+    assert!(pin_catalog_effort(&mut engine, &catalog).is_err());
+    engine["model"] = "second/example".into();
+    pin_catalog_effort(&mut engine, &catalog).unwrap();
+}
+
+#[tokio::test]
+async fn additional_messages_distinguish_automated_input_from_a_person() {
+    let f = Fixture::new("local").await;
+    let started = launch(&f).await;
+    let [a, b] = candidates(&started);
+    f.s.store
+        .transaction(move |db| {
+            for (chat, origin) in [(a, Origin::Run(id())), (b, Origin::Human("owner".into()))] {
+                let input = chats::parse_message(json!({"id": id(), "text": "Updated task"}))?;
+                chats::send(db, &chat, input, None, &origin)?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let result = read(&f.s, &started["chatId"]).await;
+    assert_eq!(result["candidates"][0]["intervened"], true);
+    assert!(result["candidates"][0]["humanInput"].is_null());
+    assert_eq!(result["candidates"][1]["humanInput"], true);
 }

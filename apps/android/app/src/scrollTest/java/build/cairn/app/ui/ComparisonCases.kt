@@ -40,6 +40,8 @@ abstract class ComparisonCases {
             requested = ComparisonCandidate("alpha", "codex"),
             observedProvider = "codex",
             observedModel = "alpha2",
+            observedSpeed = "standard",
+            humanInput = true,
             state = "complete",
             tests = listOf("passed", "failed"),
             changedTests = true,
@@ -55,6 +57,10 @@ abstract class ComparisonCases {
         first.copy(
             chatId = RIGHT,
             requested = ComparisonCandidate("beta", "claude"),
+            observedProvider = "claude",
+            observedModel = "beta",
+            observedSpeed = null,
+            humanInput = false,
             state = "failed",
             error = "Exécution interrompue",
             report = null,
@@ -254,6 +260,7 @@ abstract class ComparisonCases {
                 assertEquals(comparison.task, launches.first().task)
                 compose.onNodeWithText("Dispositif de test modifié").assertExists()
                 compose.onNodeWithText("Intervention humaine").assertExists()
+                compose.onNodeWithText("Vitesse Codex · Standard (repli possible)").assertExists()
                 compose.onNodeWithText("Fichiers propres à A").assertDoesNotExist()
                 compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
                 compose.onNodeWithContentDescription("Fermer le panneau").assertExists()
@@ -323,7 +330,13 @@ abstract class ComparisonCases {
 
     @Test
     fun pausedQueueKeepsTheTrialStatusAndOnlyRunningTrialsCanStop() {
-        val done = first.copy(queuePaused = true, tokens = 123)
+        val done =
+            first.copy(
+                queuePaused = true,
+                tokens = 123,
+                observedSpeed = "unconfirmed",
+                humanInput = null,
+            )
         var trial by mutableStateOf(second.copy(state = "paused", canRetry = false))
         compose.setContent {
             val data = comparison.copy(candidates = listOf(done, trial))
@@ -332,6 +345,9 @@ abstract class ComparisonCases {
             }
         }
         compose.onNodeWithText("A · Terminé").assertExists()
+        compose.onNodeWithText("Vitesse Codex · Non confirmée", substring = true).assertExists()
+        compose.onNodeWithText("Intervention humaine").assertDoesNotExist()
+        compose.onNodeWithText("Saisie supplémentaire ou changement de modèle").assertExists()
         compose.onNodeWithText("File d’attente en pause").assertExists()
         compose.onNodeWithText("123 jetons du fil Codex", substring = true).assertExists()
         compose.onNodeWithText("B · En pause").assertExists()

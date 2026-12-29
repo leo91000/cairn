@@ -101,6 +101,7 @@ async function update(action: 'choose' | 'retry' | 'stop', candidateId?: string)
         retryReceipts.delete(retryReceipts.keys().next().value!)
       retryReceipts.set(candidateId, crypto.randomUUID())
     }
+
     const result = await updateModelComparison(api, {
       chatId: props.chatId,
       action,
@@ -116,6 +117,7 @@ async function update(action: 'choose' | 'retry' | 'stop', candidateId?: string)
       for (const item of result.candidates)
         retryReceipts.delete(item.chatId)
     }
+
     if (action === 'choose' && candidateId && result.selectedId === candidateId) {
       analytics.track('model_comparison_chosen')
       await router.push(chatPath({ id: candidateId }))
@@ -248,6 +250,11 @@ function differentModel(item: ComparisonResult) {
                 </dt>
                 <dd>
                   {{ [item.observedProvider, item.observedModel].filter(Boolean).join(' · ') || 'Unknown' }}
+                  <span v-if="item.observedProvider === 'codex'" class="block">
+                    Speed · {{ item.observedSpeed || 'Unknown' }}
+                    <strong v-if="item.observedSpeed === 'standard' && item.requested.speed && item.requested.speed !== 'standard'" class="text-warning">Fallback to Standard</strong>
+                    <span v-else-if="item.observedSpeed && item.observedSpeed !== 'standard' && item.observedSpeed !== 'unconfirmed'">(listed, application depends on account)</span>
+                  </span>
                   <strong v-if="differentModel(item)" class="block text-warning">Different from request</strong>
                 </dd>
               </div>
@@ -259,9 +266,9 @@ function differentModel(item: ComparisonResult) {
               </div>
               <div>
                 <dt class="text-xs text-muted">
-                  Human input
+                  Intervention
                 </dt>
-                <dd>{{ item.intervened ? 'Yes' : 'None recorded' }}</dd>
+                <dd>{{ item.humanInput ? 'Human input' : item.intervened ? 'Additional input or model change' : 'None recorded' }}</dd>
               </div>
               <div>
                 <dt class="text-xs text-muted">

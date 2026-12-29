@@ -111,6 +111,15 @@ pub(crate) fn delivered(db: &Db<'_>, chat: &str) -> Result<()> {
     {
         let agent = &run["snapshot"]["agent"];
         trial["provider"] = agent["provider"].clone();
+        trial["delivery"] = run["chatExecution"]["messageId"].clone();
+        trial["speed"] = if agent["provider"] == "codex"
+            && crate::models::service_tier(text(agent, "speed"))
+                == crate::models::CODEX_STANDARD_TIER
+        {
+            crate::models::STANDARD_SPEED.into()
+        } else {
+            Value::Null
+        };
         let launch = &trial["launch"];
         let same_input = launch["messageId"] == run["chatExecution"]["messageId"]
             && launch["provider"] == agent["provider"]
@@ -123,6 +132,24 @@ pub(crate) fn delivered(db: &Db<'_>, chat: &str) -> Result<()> {
             Value::Null
         } else {
             agent["model"].clone()
+        };
+        db.set(&trial_key(chat), &trial, None)?;
+    }
+    Ok(())
+}
+
+// Codex reports the speed check after acknowledging a turn. Save that
+// observation with this trial even when the ordinary notice is deduplicated.
+pub(crate) fn record_speed(db: &Db<'_>, chat: &str, event: &Value, outcome: &Value) -> Result<()> {
+    if let Some(mut trial) = db.kv(&trial_key(chat))?
+        && trial["provider"] == "codex"
+        && event["messageId"].is_string()
+        && trial["delivery"] == event["messageId"]
+    {
+        trial["speed"] = if outcome["outcome"] == "confirmed" {
+            event["speed"]["requested"].clone()
+        } else {
+            outcome["outcome"].clone()
         };
         db.set(&trial_key(chat), &trial, None)?;
     }
@@ -204,31 +231,47 @@ fn validate(db: &Db<'_>, agent: &Value, candidates: &[ComparisonCandidate]) -> R
 fn check_pair([first, second]: &[Value; 2]) -> Result<()> {
     let same_speed = crate::models::service_tier(text(first, "speed"))
         == crate::models::service_tier(text(second, "speed"));
-    if same_speed
-        && ["provider", "model", "reasoning"]
-            .iter()
-            .all(|field| first[field] == second[field])
-    {
-        return Err(Error::bad("Choose two different configurations."));
+    if same_speed && first["provider"] == second["provider"] && first["model"] == second["model"] {
+        let a = text(first, "reasoning").trim();
+        let b = text(second, "reasoning").trim();
+        if a == b {
+            return Err(Error::bad("Choose two different configurations."));
+        }
+        // A provider can resolve an omitted effort after account assignment.
+        if a.is_empty() || b.is_empty() {
+            return Err(Error::bad(
+                "Select two explicit reasoning levels to compare efforts on the same model.",
+            ));
+        }
     }
     Ok(())
 }
 
-fn pin_antigravity(engine: &mut Value, catalog: &Value) -> Result<()> {
+fn pin_catalog_effort(engine: &mut Value, catalog: &Value) -> Result<()> {
     let model = text(engine, "model");
+    let provider = text(engine, "provider");
     let entry = catalog["models"]
         .as_array()
         .into_iter()
         .flatten()
-        .find(|entry| entry["model"] == model)
+        .find_map(|entry| {
+            if entry["model"] == model && entry["hidden"] != true {
+                Some(entry)
+            } else {
+                entry["routes"]
+                    .as_array()?
+                    .iter()
+                    .find(|route| route["model"] == model)
+            }
+        })
         .ok_or_else(|| {
             Error::bad(format!(
-                "No connected Antigravity account offers model {model}."
+                "No connected {provider} account offers model {model}."
             ))
         })?;
     let level = text(engine, "reasoning");
     if level.is_empty() {
-        engine["reasoning"] = entry["defaultReasoningEffort"].clone();
+        engine["reasoning"] = text(entry, "defaultReasoningEffort").into();
     } else if !entry["supportedReasoningEfforts"]
         .as_array()
         .into_iter()
@@ -236,23 +279,23 @@ fn pin_antigravity(engine: &mut Value, catalog: &Value) -> Result<()> {
         .any(|effort| effort["reasoningEffort"] == level)
     {
         return Err(Error::bad(format!(
-            "Antigravity does not offer {model} at {level} effort."
+            "{provider} does not offer {model} at {level} effort."
         )));
     }
     Ok(())
 }
 
 async fn check_connected_pair(s: &Service, engines: &mut [Value; 2]) -> Result<()> {
-    let mut catalog = None;
-    for engine in &mut *engines {
-        if engine["provider"] == "antigravity" {
-            let models = match &catalog {
-                Some(models) => models,
-                None => catalog.insert(s.antigravity.models(s).await?),
+    for provider in ["antigravity", "opencode"] {
+        if engines.iter().any(|e| e["provider"] == provider) {
+            let catalog = if provider == "antigravity" {
+                s.antigravity.models(s).await?
+            } else {
+                s.opencode.models(s).await?
             };
-            pin_antigravity(engine, models)?;
-        } else {
-            super::check_connected_model(s, engine).await?;
+            for engine in engines.iter_mut().filter(|e| e["provider"] == provider) {
+                pin_catalog_effort(engine, &catalog)?;
+            }
         }
     }
     check_pair(engines)
@@ -467,6 +510,8 @@ fn result(
         requested: record.input.candidates[index].clone(),
         observed_provider: None,
         observed_model: None,
+        observed_speed: None,
+        human_input: None,
         state: "deleted".into(),
         error: None,
         report: None,
@@ -514,12 +559,23 @@ fn result(
     out.intervened = trial["intervened"] == true
         || messages.len() != 1
         || messages.first().is_none_or(|m| trial["messageId"] != m.id);
+    if out.intervened {
+        for message in &messages {
+            if trial["messageId"] != message.id
+                && crate::conversation_writers::person(db, id, &message.id)?.is_some()
+            {
+                out.human_input = Some(true);
+                break;
+            }
+        }
+    }
     let run = run.unwrap_or(Value::Null);
     out.observed_provider = trial["provider"].as_str().map(str::to_owned);
     out.observed_model = trial["model"]
         .as_str()
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    out.observed_speed = trial["speed"].as_str().map(str::to_owned);
     out.tokens = run["usage"]["threadTokens"]
         .as_i64()
         .filter(|tokens| *tokens > 0 && out.observed_provider.as_deref() == Some("codex"));

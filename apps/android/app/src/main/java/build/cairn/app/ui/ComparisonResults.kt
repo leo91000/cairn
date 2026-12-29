@@ -226,11 +226,23 @@ internal fun ComparisonSummary(
             "Observé · $observed · ${item.observedModel ?: "Modèle inconnu"}",
             color = if (changed) signal.warning else MaterialTheme.colorScheme.onSurface,
         )
+        if (item.observedProvider == "codex" || item.requested.provider == "codex") {
+            val speed =
+                when (item.observedSpeed) {
+                    null -> "Inconnue"
+                    "standard" -> "Standard (repli possible)"
+                    "unconfirmed" -> "Non confirmée, exécution en mode Standard possible"
+                    else -> "${item.observedSpeed} demandé, sans garantie du fournisseur"
+                }
+            Text("Vitesse Codex · $speed", style = style.bodyMedium)
+        }
         val duration =
             item.durationMs?.let { "${it / 60_000} min ${it / 1000 % 60} s" } ?: "Durée inconnue"
         val tokens = item.tokens?.let { "$it jetons du fil Codex" } ?: "Consommation inconnue"
         Text("$duration · $tokens", style = style.bodyMedium)
-        if (item.intervened) Text("Intervention humaine", color = signal.warning)
+        if (item.humanInput == true) Text("Intervention humaine", color = signal.warning)
+        else if (item.intervened)
+            Text("Saisie supplémentaire ou changement de modèle", color = signal.warning)
         if (item.changedTests == true) Text("Dispositif de test modifié", color = signal.warning)
         item.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         if (item.added != null && item.removed != null) {

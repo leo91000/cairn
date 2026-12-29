@@ -3235,6 +3235,12 @@
           },
           "type": "array"
         },
+        "humanInput": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "intervened": {
           "type": "boolean"
         },
@@ -3245,6 +3251,12 @@
           ]
         },
         "observedProvider": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "observedSpeed": {
           "type": [
             "string",
             "null"
