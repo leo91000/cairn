@@ -630,6 +630,43 @@ fn cursor_key(wakeup: &str, condition: &WaitCondition) -> Result<String> {
     Ok(format!("github-cursor:{wakeup}:{digest}"))
 }
 
+/// Validate every follow request before the group can create links. Only
+/// the first four plugins are invoked synchronously during registration.
+fn validate_follow(request: &Value) -> Result<()> {
+    let pull = request["kind"] == "pull";
+    let pinned = request["headSha"].is_string();
+    if !pull && pinned {
+        return Err(Error::conflict("An issue has no head SHA."));
+    }
+    let Some(events) = request["events"].as_array() else {
+        return Ok(());
+    };
+    let baseline = &request["baseline"];
+    if !baseline.is_object() || (pull && !pinned) {
+        return Err(Error::conflict(
+            "Supply a GitHub baseline and the full PR head SHA to wait for changes.",
+        ));
+    }
+    for event in events.iter().filter_map(Value::as_str) {
+        if (pull && event == "reopened")
+            || (!pull && !matches!(event, "comments" | "closed" | "reopened"))
+        {
+            return Err(Error::conflict(
+                "Choose events supported by this GitHub item.",
+            ));
+        }
+        if event == "comments"
+            && (!baseline["comments"].is_object()
+                || (pull && !baseline["reviewComments"].is_object()))
+        {
+            return Err(Error::conflict(
+                "Read the current GitHub comments baseline before waiting for new comments.",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Wait conditions are copied into public history and group results. Keep only
 /// a stable digest there, and key each private cursor by that public condition.
 pub(crate) fn take_cursors(
@@ -642,8 +679,11 @@ pub(crate) fn take_cursors(
     };
     let mut cursors = Vec::new();
     for member in members {
-        if followed(member)
-            && let WaitCondition::Plugin { input, .. } = member
+        if !followed(member) {
+            continue;
+        }
+        validate_follow(&waits::condition_wire(member))?;
+        if let WaitCondition::Plugin { input, .. } = member
             && let Some(baseline) = input.0.get_mut("baseline")
             && baseline.is_object()
         {
@@ -738,6 +778,38 @@ fn reconcile_checks(
     Ok(())
 }
 
+/// A contradictory observation invalidates a second project's old summary.
+/// Fetch its replacement under that link's own project and account grants.
+fn refresh_aliases(db: &Db<'_>, run: &Value, current: &Link) -> Result<()> {
+    let item = &current.item;
+    let prefix = format!("{LINKS}{}:", item.chat_id);
+    for (key, mut other) in db.keys_as::<Link>(&prefix)? {
+        let previous = &other.item;
+        if previous.project_id == item.project_id
+            || previous.kind != item.kind
+            || previous.number != item.number
+            || !previous.repository.eq_ignore_ascii_case(&item.repository)
+            || previous.unavailable
+            || previous.observed_at.is_none()
+            || other.authorize(db, run).is_err()
+        {
+            continue;
+        }
+        if previous.head_sha != item.head_sha
+            || previous.status != item.status
+            || previous.checks != item.checks
+            || previous.review != item.review
+            || previous.mergeable != item.mergeable
+            || previous.blocking != item.blocking
+        {
+            other.item.unavailable = true;
+            other.pending.insert(String::new());
+            other.save(db, &key, Some(now()))?;
+        }
+    }
+    Ok(())
+}
+
 /// Update the linked summary even if only an agent is watching. An agent's
 /// selection must never advance a person's cursor or consume their alerts.
 pub(crate) fn observe_wait(
@@ -805,6 +877,7 @@ pub(crate) fn observe_wait(
         }
         snapshot.reconcile_cursor(&link.baseline);
         publish(&mut link, snapshot, source.clone());
+        refresh_aliases(db, run, &link)?;
         if link.wakeup.as_deref() == Some(wakeup)
             && let Some(result) = observed.and_then(|o| o.result.as_ref())
             && let Some(triggered) = result["triggered"].as_array()
@@ -1310,11 +1383,31 @@ fn shared_result(
         db.set(&cursor_key(wakeup, member)?, &baseline, Some(deadline))?;
         return Ok(None);
     }
-    if link.wakeup.as_deref() == Some(wakeup) {
-        for event in &triggered {
-            let ids = blocker_ids(&baseline, event);
-            if !ids.is_empty() {
-                link.reported.insert((*event).to_owned(), ids);
+    if wakeup.starts_with(WAKE) {
+        let deliver = |target: &mut Link| {
+            for event in &triggered {
+                let ids = blocker_ids(&baseline, event);
+                if !ids.is_empty() {
+                    target.reported.insert((*event).to_owned(), ids);
+                }
+            }
+        };
+        if link.wakeup.as_deref() == Some(wakeup) {
+            deliver(link);
+        } else {
+            // The read and the mission may belong to separate projects
+            // pointing at the same PR. Only the scheduled link owns rearm.
+            let key = key(
+                &link.item.chat_id,
+                text(&request, "projectId"),
+                &link.item.kind,
+                link.item.number,
+            );
+            if let Some(mut target) = db.kv_as::<Link>(&key)?
+                && target.wakeup.as_deref() == Some(wakeup)
+            {
+                deliver(&mut target);
+                target.save(db, &key, target.next)?;
             }
         }
     }
@@ -1469,7 +1562,19 @@ fn reconcile_refresh(
             let contradicted = |field: &str, value: &str, latest: Option<&str>| {
                 prior.0.get(field).and_then(Value::as_str) == Some(value) && latest != Some(value)
             };
-            let invalidated = contradicted("review", "approved", snapshot.review.as_deref())
+            let new_blocker = prior
+                .0
+                .get("blocking")
+                .and_then(Value::as_array)
+                .is_some_and(|known| {
+                    snapshot.blocking.iter().any(|blocker| {
+                        !known
+                            .iter()
+                            .any(|value| value.as_str() == Some(blocker.as_str()))
+                    })
+                });
+            let invalidated = new_blocker
+                || contradicted("review", "approved", snapshot.review.as_deref())
                 || contradicted("checks", "success", snapshot.checks.as_deref())
                 || contradicted("conclusion", "success", snapshot.checks.as_deref())
                 || (checks_only(member) && snapshot.status != "open")
@@ -1480,7 +1585,12 @@ fn reconcile_refresh(
             }
             result["state"] = "completed".into();
             result["message"] = "A later GitHub read invalidated the earlier result. Verify the current state before acting.".into();
-            result["previouslyTriggered"] = prior.0.get("triggered").cloned().unwrap_or_default();
+            result["previouslyTriggered"] = prior
+                .0
+                .get("previouslyTriggered")
+                .or_else(|| prior.0.get("triggered"))
+                .cloned()
+                .unwrap_or_default();
             result["review"] = json!(snapshot.review);
             result["checks"] = json!(snapshot.checks);
             result["mergeable"] = json!(snapshot.mergeable);
@@ -1596,6 +1706,7 @@ async fn refresh(s: &Service, probe: Probe, request: Value, run: Value) -> Resul
             if let Some((snapshot, source, raw)) = observed {
                 link.pending.clear();
                 publish(&mut link, snapshot, source);
+                refresh_aliases(db, &run, &link)?;
                 reconcile_refresh(db, &run, &mut link, Some(&raw), started_at)?;
             } else {
                 reconcile_refresh(db, &run, &mut link, None, started_at)?;

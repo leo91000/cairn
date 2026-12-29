@@ -1557,3 +1557,83 @@ async fn group_members_use_private_baselines_inside_and_beyond_the_initial_batch
         }
     }
 }
+
+#[tokio::test]
+async fn a_conflict_delivered_through_an_alias_is_not_replayed_on_the_original_link() {
+    let f = Fixture::new().await;
+    let alias = add_project(&f, "git@github.com:fixture/repo.git").await;
+    f.finish().await;
+    let mut node = pr_checks::follow_pr();
+    f.github.state(&json!({"pr":node}));
+    change(&f, "alice", item(&f, "link")).await;
+    poll_once(&f.s).await.unwrap();
+    change(&f, "alice", wait(&f).await).await;
+    node["mergeable"] = "CONFLICTING".into();
+    f.github.state(&json!({"pr":node}));
+    let mut other = item(&f, "link");
+    other["projectId"] = alias.into();
+    change(&f, "alice", other).await;
+    poll_once(&f.s).await.unwrap();
+    assert!(f.tick().await["wakeup"].is_null());
+    assert!(f.resumed_observation().await.contains("conflicts"));
+    f.finish().await;
+    change(&f, "alice", item(&f, "refresh")).await;
+    poll_once(&f.s).await.unwrap();
+    change(&f, "alice", wait(&f).await).await;
+    conditions::poll_once(&f.s).await.unwrap();
+    let chat = f.s.chat_detail(&f.chat).await.unwrap();
+    assert!(chat["wakeup"]["observation"].is_null(), "{chat}");
+    assert!(chat["wakeup"]["display"].is_object());
+}
+
+#[tokio::test]
+async fn invalid_follow_members_beyond_the_first_batch_never_create_links() {
+    let f = Fixture::new().await;
+    let mut group = (1..=4)
+        .map(|id| {
+            let mut workflow = f.github_condition();
+            workflow["runId"] = id.into();
+            workflow
+        })
+        .collect::<Vec<_>>();
+    group.push(json!({
+        "type":"github_follow", "projectId":f.project, "kind":"issue", "number":7,
+        "headSha":SHA, "events":["closed"], "baseline":{"status":"open"},
+    }));
+    let count = f.calls().len();
+    assert_eq!(f.group("all", group).await.unwrap_err(), 409);
+    assert_eq!(f.calls().len(), count);
+    assert_eq!(
+        list(&f.s, "alice", &format!("chatId={}", f.chat)).await["links"],
+        json!([])
+    );
+}
+
+#[tokio::test]
+async fn advancing_the_base_withdraws_an_unblocked_snapshot_on_the_same_head() {
+    let f = Fixture::new().await;
+    f.finish().await;
+    conflict(&f).await;
+    let mut request = wait(&f).await;
+    request["events"] = json!(["success"]);
+    change(&f, "alice", request).await;
+    let mut node = pr_checks::follow_pr();
+    let check = pr_checks::check("CI", "COMPLETED", Some("SUCCESS"), true);
+    node["commits"] = pr_checks::pr(&[check], &["CI"])["commits"].clone();
+    f.github.state(&json!({"pr":node}));
+    conditions::poll_once(&f.s).await.unwrap();
+    let ready = f.s.chat_detail(&f.chat).await.unwrap();
+    assert_eq!(
+        ready["wakeup"]["observation"]["pluginResult"]["blocking"],
+        json!([])
+    );
+    node["mergeStateStatus"] = "BEHIND".into();
+    f.github.state(&json!({"pr":node}));
+    change(&f, "alice", item(&f, "refresh")).await;
+    poll_once(&f.s).await.unwrap();
+    let ready = f.s.chat_detail(&f.chat).await.unwrap();
+    let updated = &ready["wakeup"]["observation"]["pluginResult"];
+    assert_eq!(updated["blocking"], json!(["behind"]));
+    assert_eq!(updated["previouslyTriggered"], json!(["success"]));
+    assert_eq!(updated["triggered"], json!([]));
+}
