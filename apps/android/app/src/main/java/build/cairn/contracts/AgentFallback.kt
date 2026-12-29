@@ -13,7 +13,7 @@ data class AgentFallback(
 ) {
     init {
         provider?.let {
-            require(Regex("^(codex|claude|opencode|antigravity)\$").containsMatchIn(it))
+            require(Regex("^(codex|claude|opencode|antigravity|acp)\$").containsMatchIn(it))
         }
         require(Regex("^(?:[a-z][a-z0-9_-]*)?\$").containsMatchIn(reasoning))
         require(Regex("^(?:[a-z][a-z0-9_-]*)?\$").containsMatchIn(speed))

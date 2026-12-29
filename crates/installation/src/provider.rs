@@ -10,14 +10,16 @@ pub enum Provider {
     Claude,
     Opencode,
     Antigravity,
+    Acp,
 }
 
 impl Provider {
-    pub const ALL: [Provider; 4] = [
+    pub const ALL: [Provider; 5] = [
         Provider::Codex,
         Provider::Claude,
         Provider::Opencode,
         Provider::Antigravity,
+        Provider::Acp,
     ];
 
     /// Current agent and run records explicitly select their coding engine.
@@ -42,6 +44,7 @@ impl Provider {
             "codex" => Ok(Self::Codex),
             "claude" => Ok(Self::Claude),
             "opencode" => Ok(Self::Opencode),
+            "acp" => Ok(Self::Acp),
             "antigravity" => Ok(Self::Antigravity),
             _ => Err(Error::bad("Choose a supported coding agent.")),
         }
@@ -53,6 +56,7 @@ impl Provider {
             Self::Claude => "claude",
             Self::Opencode => "opencode",
             Self::Antigravity => "antigravity",
+            Self::Acp => "acp",
         }
     }
 
@@ -67,6 +71,7 @@ impl Provider {
             Self::Claude => "Claude Code",
             Self::Opencode => "OpenCode",
             Self::Antigravity => "Antigravity",
+            Self::Acp => "ACP",
         }
     }
 }
@@ -78,6 +83,7 @@ impl From<Provider> for cairn_contracts::AgentProvider {
             Provider::Claude => Self::Claude,
             Provider::Opencode => Self::Opencode,
             Provider::Antigravity => Self::Antigravity,
+            Provider::Acp => Self::Acp,
         }
     }
 }
@@ -89,6 +95,7 @@ impl From<cairn_contracts::AgentProvider> for Provider {
             cairn_contracts::AgentProvider::Claude => Self::Claude,
             cairn_contracts::AgentProvider::Opencode => Self::Opencode,
             cairn_contracts::AgentProvider::Antigravity => Self::Antigravity,
+            cairn_contracts::AgentProvider::Acp => Self::Acp,
         }
     }
 }
