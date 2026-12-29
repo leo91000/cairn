@@ -10,6 +10,7 @@ COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 RUN --mount=type=cache,id=pnpm-store,target=/pnpm/store pnpm install --frozen-lockfile
 COPY apps/web ./apps/web
 COPY packages/contracts ./packages/contracts
+COPY crates/contracts/src/sensitive-patterns.json ./crates/contracts/src/
 RUN pnpm build
 
 FROM debian:bookworm-slim AS cargo-workspace

@@ -5,6 +5,7 @@ import { computed, ref } from 'vue'
 import { updateChatFollowup } from '../../../../packages/contracts/generated/updateChatFollowup'
 import { analytics } from '../analytics'
 import { api } from '../api'
+import { guardChatInput } from '../guard-chat-input'
 import {
   CalendarClock,
   Clock,
@@ -221,6 +222,7 @@ async function change(action: 'schedule' | 'send' | 'cancel', item?: ChatFollowu
           maxlength="4000"
           placeholder="What should Cairn check?"
           class="w-full font-normal"
+          @input.capture="guardChatInput"
         />
       </label>
       <p v-if="error || !at || at <= Date.now()" role="alert" class="text-sm text-danger">

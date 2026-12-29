@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { IconName } from '../icons'
-
 import type { FilItem } from '../signal'
+
 import {
   computed,
   nextTick,
@@ -15,6 +15,7 @@ import { MAIN_AGENT_ID } from '../../../../packages/contracts/constants'
 import { canStartChatAs, state } from '../api'
 import { chatList } from '../chat-list'
 import { matchedText, paletteRunsHighlightedCommand, paletteStartsTask } from '../command-palette-keys'
+import { guardChatInput } from '../guard-chat-input'
 import {
   ArrowUp,
   BookOpen,
@@ -501,6 +502,7 @@ function cancel() {
           aria-expanded="true"
           aria-controls="command-results"
           :aria-activedescendant="displayedResults.length ? `command-${active}` : undefined"
+          @input.capture="guardChatInput"
         >
         <kbd class="keycap phone:hidden">Esc</kbd>
         <button

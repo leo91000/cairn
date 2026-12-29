@@ -14,6 +14,7 @@ import { answerChatQuestion } from '../../../../packages/contracts/generated/ans
 import { cancelChatQuestion } from '../../../../packages/contracts/generated/cancelChatQuestion'
 import { analytics } from '../analytics'
 import { api, state } from '../api'
+import { guardChatInput } from '../guard-chat-input'
 import {
   ArrowLeft,
   ArrowRight,
@@ -549,6 +550,7 @@ async function settle(current: ChatQuestion, request: () => Promise<unknown>) {
           aria-label="Your answer"
           class="min-h-11 min-w-0 flex-1 rounded-[14px]!"
           maxlength="10000"
+          @input.capture="guardChatInput"
         >
         <textarea
           v-else
@@ -559,6 +561,7 @@ async function settle(current: ChatQuestion, request: () => Promise<unknown>) {
           :aria-label="field.options.length ? 'Comment or your own answer (optional with choices)' : 'Your answer'"
           :aria-describedby="`${id}-${field.id}`"
           :placeholder="field.options.length ? 'Or answer in your own words…' : 'Your answer…'"
+          @input.capture="guardChatInput"
           @keydown.enter="enter"
         />
       </template>
@@ -671,6 +674,7 @@ async function settle(current: ChatQuestion, request: () => Promise<unknown>) {
             autocomplete="off"
             class="mt-2!"
             maxlength="10000"
+            @input.capture="guardChatInput"
           >
           <textarea
             v-else
@@ -679,6 +683,7 @@ async function settle(current: ChatQuestion, request: () => Promise<unknown>) {
             maxlength="10000"
             class="mt-2! max-h-40 resize-y"
             placeholder="What do you have in mind?"
+            @input.capture="guardChatInput"
           />
         </label>
       </fieldset>

@@ -166,3 +166,114 @@ test('1Password service accounts are plugin instances with private tokens, grant
   await page.getByRole('dialog').getByRole('button', { name: 'Delete service account', exact: true }).click()
   await expect(page.getByRole('region', { name: 'Set up your first service account' })).toBeVisible()
 })
+
+test('private browser fills require a checked reference, consent and one matching target', async ({ page, workspace }, testInfo) => {
+  await useRelayForHttpMocks(page)
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  const request = {
+    requestId: '00000000-0000-4000-8000-000000000042',
+    status: 'pending',
+    origin: 'https://signin.example.test',
+    selector: '#password',
+    expiresAt: Date.now() + 600000,
+  }
+  const accountId = '00000000-0000-4000-8000-000000000043'
+  const reference = 'op://demo/site/password'
+  const profile = {
+    profileId: '00000000-0000-4000-8000-000000000044',
+    revision: 'v1',
+    name: 'Sample site',
+    accountId,
+    reference,
+    dependencies: [request.requestId],
+  }
+  const decisions: unknown[] = []
+  let validated = false
+  let saved = false
+  await page.route('**/secret-requests', (route) => {
+    const body = route.request().postDataJSON()
+    if (body.action !== 'list') {
+      decisions.push(body)
+      request.status = body.action === 'approve' ? 'approved' : 'revoked'
+    }
+
+    return route.fulfill({ json: { agentId: MAIN_AGENT_ID, requests: [request] } })
+  })
+  await page.route('**/secret-references', (route) => {
+    const body = route.request().postDataJSON()
+    const { action } = body
+    if (action === 'list')
+      return route.fulfill({ json: { accounts: [{ id: accountId, name: 'Test account' }], profiles: saved ? [profile] : [] } })
+    if (action === 'browse') {
+      const items = body.item
+        ? [{ id: 'password', name: 'Password', reference }, { id: 'username', name: 'Login', reference: 'op://demo/site/username' }]
+        : body.vault ? [{ id: 'site', name: 'Site' }] : [{ id: 'demo', name: 'Demo' }]
+      return route.fulfill({ json: { items } })
+    }
+
+    if (action === 'validate') {
+      validated = body.accountId === accountId && body.reference === reference
+      return route.fulfill({ json: { valid: validated } })
+    }
+
+    if (action === 'save')
+      saved = validated && body.accountId === accountId && body.reference === reference && body.name === profile.name
+    return route.fulfill({ json: {} })
+  })
+  await signIn(page, `/agents/${MAIN_AGENT_ID}`)
+  await openAgentSection(page, 'Secrets & plugins')
+  await page.getByRole('button', { name: 'Manage references' }).click()
+  const settings = page.getByRole('dialog', { name: 'Private browser fills' })
+  await settings.getByRole('button', { name: 'New reference' }).click()
+  await settings.getByRole('textbox', { name: 'Reference name' }).fill(profile.name)
+  await settings.getByRole('combobox', { name: '1Password account' }).selectOption(accountId)
+  await settings.getByRole('combobox', { name: 'Vault' }).selectOption('demo')
+  await settings.getByRole('combobox', { name: 'Item' }).selectOption('site')
+  const field = settings.getByRole('combobox', { name: 'Field' })
+  await field.selectOption(reference)
+  const save = settings.getByRole('button', { name: 'Save reference' })
+  await expect(save).toBeDisabled()
+  await settings.getByRole('button', { name: 'Verify reference' }).click()
+  await expect(save).toBeEnabled()
+  await field.selectOption('op://demo/site/username')
+  await expect(save).toBeDisabled()
+  await field.selectOption(reference)
+  await settings.getByRole('button', { name: 'Verify reference' }).click()
+  await save.click()
+  await settings.getByRole('button', { name: 'Duplicate' }).click()
+  await expect(settings.getByRole('combobox', { name: '1Password account' })).toHaveValue('')
+  await expect(save).toBeDisabled()
+  await settings.getByRole('button', { name: 'Cancel' }).click()
+  await settings.getByRole('button', { name: 'Remove' }).click()
+  await expect(settings.getByText(request.requestId)).toBeVisible()
+  await settings.getByRole('button', { name: 'Close dialog' }).click()
+
+  validated = false
+  await page.goto(workspacePath(`/chats/${chat.id}`))
+  await page.getByRole('button', { name: 'Review fill' }).click()
+  const consent = page.getByRole('dialog', { name: 'Private 1Password request' })
+  await expect(consent).toContainText(request.origin)
+  await expect(consent).toContainText(request.selector)
+  await consent.getByRole('combobox', { name: 'Saved reference' }).selectOption(profile.profileId)
+  const approve = consent.getByRole('button', { name: 'Approve one fill' })
+  await expect(approve).toBeDisabled()
+  await consent.getByRole('button', { name: 'Verify reference' }).click()
+  await expect(approve).toBeEnabled()
+  expect(validated).toBe(true)
+  expect(decisions).toEqual([])
+  await consent.screenshot({ path: testInfo.outputPath('private-fill.png') })
+  await approve.click()
+  await page.getByRole('button', { name: 'Revoke fill' }).click()
+  await expect(page.getByRole('region', { name: 'Private requests' })).toHaveCount(0)
+  expect(decisions).toEqual([
+    {
+      chatId: chat.id,
+      action: 'approve',
+      requestId: request.requestId,
+      profileId: profile.profileId,
+      revision: profile.revision,
+    },
+    { chatId: chat.id, action: 'revoke', requestId: request.requestId },
+  ])
+  expect(workspace.service.store.chatMessages(chat.id)).toHaveLength(0)
+})

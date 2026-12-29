@@ -6,6 +6,7 @@ import {
   installationSubdomains,
   installationUrl,
 } from './beacon-location'
+import { redactSecrets } from './sensitive-text'
 import {
   importWorkspaceDrafts,
   workspaceDraftPrefix,
@@ -43,7 +44,7 @@ function draftEntries(drafts: unknown, installationId: string, accountId: string
   if (draftKeys.size > 1000 || entries.length > 2000 || entries.some(([key, value]) => !key.startsWith(prefix) || typeof value !== 'string' || value.length > 1000000 || (key.endsWith(':plan') && value !== 'true' && value !== 'false')))
     throw new Error('Invalid draft transfer')
   return (entries as [string, string][]).filter(([key]) =>
-    key.endsWith(':plan') || Object.hasOwn(drafts, `${key}:plan`))
+    key.endsWith(':plan') || Object.hasOwn(drafts, `${key}:plan`)).map(([key, value]): [string, string] => [key, redactSecrets(value)])
 }
 
 function draftTimestamps(value: unknown, fields: [string, string][]) {
@@ -128,7 +129,7 @@ export function restoreInstallationDrafts(installationId: string, accountId: str
       if (!importWorkspaceDrafts(scope, drafts))
         throw new Error('Unable to persist transferred drafts')
       if (window.location.pathname === '/chats' && validConversationText(batch.conversationText))
-        transferredConversation = { installationId, accountId, text: batch.conversationText }
+        transferredConversation = { installationId, accountId, text: redactSecrets(batch.conversationText) }
     }
 
     localStorage.removeItem(key)
@@ -154,7 +155,7 @@ export async function transferInstallationDrafts(
     if (!key || (!key.endsWith(':plan') && sessionStorage.getItem(`${key}:plan`) === null))
       continue
     if (key.startsWith(prefix))
-      drafts[key] = sessionStorage.getItem(key) || ''
+      drafts[key] = redactSecrets(sessionStorage.getItem(key) || '')
   }
 
   const scopedDraftKeys = new Set(Object.keys(drafts).map(key => key.replace(/:plan$/, '')))
@@ -195,7 +196,7 @@ export async function transferInstallationDrafts(
           accountId,
           drafts,
           timestamps,
-          conversationText,
+          conversationText: conversationText && redactSecrets(conversationText),
         }, target.origin)
       }
 
@@ -242,9 +243,9 @@ export async function receiveInstallationDrafts(slug: string) {
         accountId: session.account.id,
         origin: beaconOrigin,
         expiresAt: Date.now() + transferLifetime,
-        drafts: data.drafts,
+        drafts: Object.fromEntries(fields),
         timestamps: data.timestamps,
-        conversationText: data.conversationText,
+        conversationText: data.conversationText && redactSecrets(data.conversationText),
       }))
       ok = true
     }
