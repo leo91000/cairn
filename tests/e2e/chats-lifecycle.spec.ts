@@ -1637,6 +1637,12 @@ for (const state of ['open', 'away from Cairn', 'away with local storage at quot
   test(`deleting a conversation clears its UUID and slug drafts from a tab that is ${state}`, async ({ page, workspace }) => {
     const limited = state === 'away with local storage at quota and a rate-limited confirmation'
     const quota = state === 'away with local storage at quota' || limited
+
+    // Both tabs need real reads before the returning tab can confirm deletion.
+    // Start with a fresh request budget so only the intentional 429 affects confirmation.
+    if (quota)
+      await workspace.restart()
+
     const chat = await workspace.api('/api/chats', 'POST', {})
     // Another conversation deleted elsewhere: its draft goes too, whether or not cleanup has
     // removed the record yet.
