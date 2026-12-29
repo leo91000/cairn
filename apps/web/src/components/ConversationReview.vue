@@ -16,7 +16,12 @@ import {
 } from 'vue'
 import { analytics } from '../analytics'
 import { api } from '../api'
-import { groupReviewFiles, reviewSession, reviewTitles } from '../code-review'
+import {
+  groupReviewFiles,
+  reviewFileDetails,
+  reviewSession,
+  reviewTitles,
+} from '../code-review'
 import {
   Check,
   FileCode,
@@ -323,7 +328,7 @@ watch([
                   <div class="min-w-0 flex-1">
                     <code>{{ file.oldPath ? `${file.oldPath} → ` : '' }}{{ file.path }}</code>
                     <p class="text-xs text-muted">
-                      {{ file.kind }} <span v-if="file.truncated" class="text-warning">· Truncated diff</span>
+                      {{ reviewFileDetails(file) }} <span v-if="file.truncated" class="text-warning">· Truncated diff</span>
                     </p>
                   </div>
                   <UiButton size="small" :disabled="!canWrite" @click="write({ action: 'mark', path: file.path, read: !file.read })">

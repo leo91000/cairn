@@ -1308,16 +1308,27 @@ test('reviews a Git turn on desktop and sends all saved comments together on mob
     const detail = await response.json()
     detail.revision.status = 'partial'
     detail.latest = false
+    for (const file of detail.files) {
+      if (file.path === 'palette.ts') {
+        file.oldMode = '100644'
+        file.newMode = '100755'
+        file.oldNoNewline = true
+        file.newNoNewline = false
+      }
+    }
+
     return route.fulfill({ response, json: detail })
   })
   await open()
   await review.getByRole('button', { name: 'palette.ts', exact: true }).click()
   await expect(review).toContainText('Wait until the turn ends to add comments.')
+  await expect(review.getByRole('region', { name: 'File diff' })).toContainText('Mode 100644 → 100755 · No final newline on the old side')
   for (const side of ['old', 'new'])
     await expect(review.getByRole('button', { name: `Comment on ${side} line 1` })).toBeDisabled()
   await page.unroute(`**${endpoint}`)
   await review.getByRole('button', { name: 'Refresh review' }).click()
   await expect(review).toContainText('Choose an old or new line number')
+  await expect(review.getByRole('region', { name: 'File diff' })).not.toContainText('No final newline')
   await expect(review.getByRole('combobox', { name: 'Turn and comparison' }).locator('option:checked')).toContainText('Update the theme.')
   await expect(review.getByRole('region', { name: 'File diff' })).toContainText('export const tone = \'blue\'')
   await review.getByRole('button', { name: 'Mark read' }).click()

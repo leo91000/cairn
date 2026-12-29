@@ -20,6 +20,10 @@ export interface Revision {
 export interface ReviewFile {
   path: string
   oldPath?: string | null
+  oldMode?: string | null
+  newMode?: string | null
+  oldNoNewline?: boolean
+  newNoNewline?: boolean
   kind: string
   added: number
   removed: number
@@ -80,6 +84,31 @@ export function reviewTitles(chat: Pick<Chat, 'id' | 'messages'>, timeline: read
   }
 
   return titles
+}
+
+export function reviewFileDetails({
+  kind,
+  oldMode,
+  newMode,
+  oldNoNewline,
+  newNoNewline,
+}: ReviewFile) {
+  const details = [kind]
+  if (oldMode && newMode && oldMode !== newMode)
+    details.push(`Mode ${oldMode} → ${newMode}`)
+  else if (oldMode && !newMode)
+    details.push(`Old mode ${oldMode}`)
+  else if (newMode && !oldMode)
+    details.push(`New mode ${newMode}`)
+
+  if (oldNoNewline && newNoNewline)
+    details.push('No final newline on either side')
+  else if (oldNoNewline)
+    details.push('No final newline on the old side')
+  else if (newNoNewline)
+    details.push('No final newline on the new side')
+
+  return details.join(' · ')
 }
 
 export function groupReviewFiles(files: ReviewFile[], filter: string) {

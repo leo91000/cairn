@@ -7,7 +7,12 @@ import {
   it,
   vi,
 } from 'vitest'
-import { groupReviewFiles, reviewSession, reviewTitles } from '../src/code-review'
+import {
+  groupReviewFiles,
+  reviewFileDetails,
+  reviewSession,
+  reviewTitles,
+} from '../src/code-review'
 
 const revision: Revision = {
   revision: 'one',
@@ -128,6 +133,28 @@ describe('conversation code review', () => {
     expect(session.review.value).toBeUndefined()
     expect(session.canWrite.value).toBe(false)
     expect(session.revisions.value).toEqual([])
+  })
+
+  it('shows changed modes and identifies each side missing a final newline', () => {
+    const details = (extra: Partial<ReviewFile>) => reviewFileDetails(file('script', extra))
+    expect(details({})).toBe('modified')
+    expect(details({ oldMode: '100644', newMode: '100644' })).toBe('modified')
+    expect(details({ oldMode: '100644', newMode: '100755' })).toBe('modified · Mode 100644 → 100755')
+    expect(details({
+      kind: 'added',
+      oldMode: null,
+      newMode: '100755',
+      newNoNewline: true,
+    }))
+      .toBe('added · New mode 100755 · No final newline on the new side')
+    expect(details({
+      kind: 'deleted',
+      oldMode: '100644',
+      newMode: null,
+      oldNoNewline: true,
+    }))
+      .toBe('deleted · Old mode 100644 · No final newline on the old side')
+    expect(details({ oldNoNewline: true, newNoNewline: true })).toBe('modified · No final newline on either side')
   })
 
   it('groups files by directory and filters by old and new names', () => {
