@@ -573,6 +573,8 @@ private fun WatchOptions(
         !link.unavailable &&
             link.observedAt != null &&
             (link.kind == "issue" || link.status == "open")
+    val turn = chat.execution?.chatExecution
+    val followsPlan = turn?.plan == true || (turn?.operation == "compact" && turn.afterPlan == true)
     val idle =
         queueEmpty &&
             !chat.environmentExpired &&
@@ -616,6 +618,10 @@ private fun WatchOptions(
         Text(
             "La conversation a changé. Vérifiez-la avant de programmer une reprise.",
             color = MaterialTheme.colorScheme.error,
+        )
+    } else if (followsPlan) {
+        Text(
+            "Après un tour en mode Plan, terminez un tour hors de ce mode avant de programmer une reprise. Les rappels personnels restent disponibles."
         )
     } else if (canWait) {
         val fence =

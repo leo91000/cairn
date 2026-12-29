@@ -8,6 +8,7 @@ import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import build.cairn.app.data.CairnApi
 import build.cairn.app.data.Chat
+import build.cairn.app.data.ChatExecution
 import build.cairn.app.data.ConversationExecution
 import build.cairn.app.data.SessionVault
 import java.util.concurrent.CopyOnWriteArrayList
@@ -150,6 +151,33 @@ abstract class GithubLinksCases {
             assertEquals(JsonPrimitive(sha), writes[2]["headSha"])
             assertEquals(JsonPrimitive(3600), writes[2]["timeoutSeconds"])
             assertEquals(writes[1]["events"], writes[2]["events"])
+        }
+    }
+
+    @Test
+    fun planAndCompactionKeepPersonalRemindersWithoutOfferingAgentResumption() {
+        MockWebServer().use { server ->
+            val api = fixture(server)
+            val turn = mutableStateOf(ChatExecution(messageId = chatId, plan = true))
+            compose.setContent {
+                val current =
+                    chat.copy(execution = chat.execution!!.copy(chatExecution = turn.value))
+                CairnTheme { ConversationGithubLinks(api, current, true) {} }
+            }
+            click("Configurer le suivi")
+            fun assertPlan() {
+                compose
+                    .onNodeWithText("Après un tour en mode Plan", substring = true)
+                    .assertExists()
+                compose.onNodeWithText("Programmer la reprise de l’agent").assertDoesNotExist()
+            }
+            assertPlan()
+            turn.value = ChatExecution(messageId = chatId, operation = "compact", afterPlan = true)
+            assertPlan()
+            click("Contrôle requis en échec ou annulé")
+            click("Enregistrer mes rappels")
+            waitFor("Mes alertes · Contrôle requis en échec ou annulé")
+            assertEquals(JsonPrimitive("remind"), posts().single()["action"])
         }
     }
 

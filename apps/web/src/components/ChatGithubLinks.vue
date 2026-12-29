@@ -19,6 +19,10 @@ import UiButton from './UiButton.vue'
 const props = defineProps<{ chat: Chat, canWait: boolean }>()
 const emit = defineEmits<{ close: [] }>()
 const chatId = props.chat.id
+const followsPlan = computed(() => {
+  const turn = props.chat.execution?.chatExecution
+  return turn?.plan || (turn?.operation === 'compact' && turn.afterPlan)
+})
 const {
   result,
   error,
@@ -98,7 +102,7 @@ function available(item: GithubLink) {
 }
 
 function waitAllowed(item: GithubLink) {
-  return props.canWait && available(item) && (item.kind === 'issue' || /^[a-f0-9]{40}$/i.test(item.headSha ?? ''))
+  return props.canWait && !followsPlan.value && available(item) && (item.kind === 'issue' || /^[a-f0-9]{40}$/i.test(item.headSha ?? ''))
 }
 
 function canSave(item: GithubLink) {
@@ -288,7 +292,10 @@ async function save(item: GithubLink) {
           </button>
         </div>
       </article>
-      <p v-if="result?.links.length && !canWait" class="text-xs text-muted">
+      <p v-if="result?.links.length && followsPlan" class="text-xs text-muted">
+        After a Plan turn, complete a turn outside Plan mode before scheduling the agent. Personal reminders are still available.
+      </p>
+      <p v-else-if="result?.links.length && !canWait" class="text-xs text-muted">
         The agent can wait after a successful turn, when the queue is empty, the conversation is active and no wait is scheduled.
       </p>
     </div>

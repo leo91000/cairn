@@ -186,7 +186,9 @@ observation time. Choose one or both kinds of follow-up.
   four simultaneous reads. A confirmed PR closure or merge stops reminders.
   Issue subscriptions can continue through closure to detect reopening.
 - An agent wait is for an explicit mission on the last successful turn.
-  The conversation must be idle and have no existing wait. Its saved session,
+  The conversation must be idle and have no existing wait. After a Plan turn,
+  complete a turn outside Plan mode before scheduling the agent. Compaction
+  preserves that restriction. Personal reminders still work. The saved session,
   queue, Stop, pause, deadline and permission checks follow the ordinary
   continuation contract. The first matching observation can contain several
   results. A different head ends the original wait as `superseded`. PR closure

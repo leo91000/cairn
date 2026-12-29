@@ -2174,6 +2174,40 @@ test('a scheduled message starts a turn after its deadline despite intervening c
   expect((await workspace.api(path)).followups ?? []).toHaveLength(0)
 })
 
+isolatedWorkspaceTest('a successful Plan turn allows GitHub reminders but keeps agent waits unavailable', async ({ page, workspace }) => {
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  const id = randomUUID()
+  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id, text: 'Plan the next release', plan: true })
+  await expect.poll(() => {
+    const { execution } = workspace.service.chats.detail(chat.id)
+    return { status: execution?.status, plan: execution?.chatExecution?.plan }
+  }, { timeout: 30000 }).toEqual({ status: 'succeeded', plan: true })
+
+  const project = { repository: 'team/web', projectId: randomUUID() }
+  const link: GithubLink = {
+    ...project,
+    chatId: chat.id,
+    number: 42,
+    kind: 'issue',
+    status: 'open',
+    observedAt: Date.now(),
+    unavailable: false,
+    blocking: [],
+    events: [],
+    alerts: [],
+  }
+  await useRelayForHttpMocks(page)
+  await page.route(/\/github-links(?:\?.*)?$/, route => route.fulfill({ json: { links: [link], projects: [project] } }))
+  await signIn(page, `/chats/${chat.id}`)
+  await (await openChatDetails(page)).action('GitHub links').click()
+  const modal = page.getByRole('dialog', { name: 'GitHub links' })
+  await expect(modal).toContainText('After a Plan turn')
+  await expect(modal.getByRole('button', { name: 'Resume agent' })).toBeDisabled()
+  await modal.getByRole('button', { name: 'Remind me' }).click()
+  await modal.getByRole('checkbox', { name: 'Human comments' }).check()
+  await expect(modal.getByRole('button', { name: 'Save reminders' })).toBeEnabled()
+})
+
 isolatedWorkspaceTest('GitHub links distinguish repositories and separate personal reminders from agent waits', async ({ page, workspace }) => {
   isolatedWorkspaceTest.setTimeout(60000)
   const chat = await workspace.api('/api/chats', 'POST', {})
