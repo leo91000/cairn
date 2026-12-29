@@ -340,6 +340,8 @@ test('workspace shortcuts open search while the initial refresh is pending', asy
 test('starting a conversation from the command palette focuses its composer', async ({ page, workspace }) => {
   const chat = await workspace.api('/api/chats', 'POST', {})
   await signIn(page, '/')
+  await expect(sidebar(page).getByRole('button', { name: 'Search workspace', exact: true })).toBeEnabled()
+
   const composer = page.getByRole('textbox', { name: 'Message', exact: true })
   const palette = page.getByRole('dialog', { name: 'Search and commands', exact: true })
   const search = palette.getByRole('combobox', { name: 'Search', exact: true })
