@@ -15,6 +15,39 @@ import org.robolectric.annotation.Config
 @Config(sdk = [36])
 class SensitiveDraftTest {
     @Test
+    fun returnedQueueCapturesAreIndependentAndExistingDraftKeepsOnlyItsReview() {
+        val composer = ComposerState(ChatDraft(text = "draft "))
+        val existing = "existing synthetic example"
+        composer.review.hide(composer.field, existing)
+        val old = hiddenMarker.find(composer.text)!!.value
+        composer.review.include(old, composer.text)
+
+        val first = "ghp_0123456789abcdefghij"
+        val second = "sk-0123456789abcdefghij"
+        composer.restore(listOf(ChatMessage(id = "returned", text = "$first and $second")), "codex")
+        val markers = hiddenMarker.findAll(composer.text).map { it.value }.toList()
+        assertEquals(3, markers.distinct().size)
+        assertEquals(old, markers.last())
+        assertFalse(composer.review.included(old, composer.text))
+        assertTrue(markers.all { composer.review.canInclude(it, composer.text) })
+        composer.review.remove(markers.first(), composer.field)
+        assertTrue(markers[1] in composer.text)
+        composer.review.include(markers[1], composer.text)
+        assertEquals(
+            composer.text.replace(markers[1], second),
+            composer.review.forDelivery(composer.text, composer.text),
+        )
+        composer.review.include(old, composer.text)
+        val saver = ComposerState.saver(null)
+        val saved = checkNotNull(with(saver) { SaverScope { true }.save(composer) })
+        for (value in listOf(existing, first, second)) assertFalse(saved.toString().contains(value))
+        val restored = checkNotNull(saver.restore(saved))
+        assertEquals(composer.text, restored.text)
+        assertTrue(markers.none { restored.review.canInclude(it, restored.text) })
+        assertEquals(restored.text, restored.review.forDelivery(restored.text, restored.text))
+    }
+
+    @Test
     fun partialKeyConsumesAnExistingClosingDelimiter() {
         val paste = "-----BEGIN PRIVATE KEY-----\nsynthetic"
         val tail = "\nrest\n-----END PRIVATE KEY-----"

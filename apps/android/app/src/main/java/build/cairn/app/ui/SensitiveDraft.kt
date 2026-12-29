@@ -112,10 +112,10 @@ internal class SensitiveDraft : InputTransformation {
         Analytics.secretReviewed("hide")
     }
 
-    /** Reopening an existing queued message starts a new review, with no inherited approvals. */
-    fun editQueued(text: String): String {
-        clear()
-        val reserved = hiddenMarker.findAll(text).map { it.value }.toSet()
+    /** Capture only fresh queue text, never an editor restored from saved state. */
+    fun captureQueued(text: String, draft: String = ""): String {
+        val reserved = hiddenMarker.findAll(text).map { it.value }.toMutableSet()
+        hiddenMarker.findAll(draft).forEach { reserved += it.value }
         return sensitiveText.replace(text) { capture(it.value, reserved) }
     }
 

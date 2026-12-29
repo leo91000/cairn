@@ -316,7 +316,8 @@ private constructor(
     /** [agentProvider] is null until the agent is read: the server then keeps picking its own. */
     fun edit(message: ChatMessage, agentProvider: String?) {
         editing = message.id
-        field.setTextAndPlaceCursorAtEnd(review.editQueued(message.text))
+        review.clear()
+        field.setTextAndPlaceCursorAtEnd(review.captureQueued(message.text))
         provider = message.provider.ifBlank { agentProvider.orEmpty() }
         forgetCatalog()
         model = message.model
@@ -344,8 +345,9 @@ private constructor(
         // A draft already written keeps its own agent choices; a plan request stays one.
         val empty = text.isBlank() && attachments.isEmpty()
         review.revoke()
-        val restored = restoredComposer(returned, text, goal)
-        field.setTextAndPlaceCursorAtEnd(safeDraftText(restored.text))
+        val restored = restoredComposer(returned, text, goal) { review.captureQueued(it, text) }
+        review.reconcile(restored.text)
+        field.setTextAndPlaceCursorAtEnd(restored.text)
         val kept = attachments.mapTo(mutableSetOf()) { it.attachment.id }
         attachments =
             attachments +
