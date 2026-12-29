@@ -1,4 +1,5 @@
 import type { Page } from '@playwright/test'
+import type { ChatMessage } from '../../packages/contracts/chats'
 import type { Workspace } from './fixtures'
 import type { ResumeDiagnosticRecord } from './resume-diagnostic'
 import { Buffer } from 'node:buffer'
@@ -92,10 +93,10 @@ async function createFailedCodexQuotaChat(
   error?: { message: string, codexErrorInfo: string },
 ) {
   const chat = await workspace.api('/api/chats', 'POST', {})
-  const turnId = randomUUID()
-  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: turnId, text: 'Keep this Codex turn and session' })
-  await expect.poll(() => workspace.service.chats.detail(chat.id).execution?.status).toBe('succeeded')
+  await sendMessageAndWaitForSuccess(workspace, chat.id, 'Keep this Codex turn and session')
+
   const before = workspace.service.chats.detail(chat.id).execution!
+  const turnId = before.chatExecution!.messageId
   const message = error?.message ?? 'Usage limit has been reached'
   workspace.service.store.updateRun(chat.id, {
     status: 'failed',
@@ -717,7 +718,9 @@ test('cancelling automatic recovery pauses the conversation and preserves its wo
     id: randomUUID(),
     text: 'fixture:agent-failures:[{"code":"server_overloaded","message":"Please try again"}]',
   })
-  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.retry?.attempt).toBe(1)
+  // The provider must receive and reject the message before the worker schedules recovery.
+  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution, { timeout: 15000 })
+    .toMatchObject({ status: 'queued', retry: { attempt: 1 } })
   const waiting = (await workspace.api(`/api/chats/${chat.id}`)).execution
   workspace.service.store.updateRun(chat.id, { retry: { ...waiting.retry, nextAttemptAt: Date.now() + 60_000 } })
   await signIn(page, `/chats/${chat.id}`)
@@ -1156,6 +1159,10 @@ test('starts project chats, steers, edits the queue and preserves a compact mobi
   await page.getByRole('textbox', { name: 'Message', exact: true }).fill('Review our component architecture. fixture:chat-hang')
   await page.getByRole('button', { name: 'Send', exact: true }).click()
   await expect(page).toHaveURL(/\/chats\/[a-z]+-[a-z]+-[a-f0-9]{8}$/)
+  const chatKey = new URL(page.url()).pathname.split('/').at(-1)!
+  const chatId = (await workspace.api(`/api/chats/${chatKey}`)).id
+  const pendingMessages = async (): Promise<ChatMessage[]> => (await workspace.api(`/api/chats/${chatId}`)).messages
+
   // The header stays quiet while the agent works: the avatar's ring says it.
   await page.getByRole('button', { name: 'Conversation panel', exact: true }).click()
   await expect(page.getByTestId('conversation-panel').locator('.avatar-orbit')).toHaveCount(1)
@@ -1167,11 +1174,12 @@ test('starts project chats, steers, edits the queue and preserves a compact mobi
   await expect(page.getByTestId('queued-message')).toHaveCount(1)
   await page.getByRole('button', { name: /^Queued message options/ }).first().click()
   await page.getByRole('dialog', { name: 'Queued message' }).getByRole('button', { name: 'Edit', exact: true }).click()
-  await page.getByRole('textbox', { name: 'Message', exact: true }).fill('Add a regression test for keyboard navigation')
+  const editedText = 'Add a regression test for keyboard navigation'
+  await page.getByRole('textbox', { name: 'Message', exact: true }).fill(editedText)
   await page.getByRole('button', { name: 'Save', exact: true }).click()
   // Saving an edit while the agent works keeps the message queued for the next turn.
-  await expect(page.getByTestId('queued-message')).toContainText('Add a regression test for keyboard navigation')
-  await expect.poll(() => workspace.service.chats.detail(workspace.service.store.list('chats')[0].id).messages.find(message => message.text === 'Add a regression test for keyboard navigation')?.mode).toBe('queue')
+  await expect(page.getByTestId('queued-message')).toContainText(editedText)
+  await expect.poll(async () => (await pendingMessages()).find(message => message.text === editedText)?.mode).toBe('queue')
   await page.getByRole('textbox', { name: 'Message', exact: true }).fill('Focus on accessibility first.')
   await page.getByRole('button', { name: 'Send now' }).click()
   await expect(page.locator('.activity-message').filter({ hasText: 'Focus on accessibility first.' }).first()).toBeVisible()
@@ -1201,9 +1209,18 @@ test('starts project chats, steers, edits the queue and preserves a compact mobi
   await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toHaveValue('Consider the mobile experience too')
   await page.getByRole('textbox', { name: 'Message', exact: true }).fill('finish now')
   await page.getByRole('button', { name: 'Send now' }).click()
-  await expect.poll(() => workspace.service.chats.detail(workspace.service.store.list('chats')[0].id).messages.filter(message => message.status !== 'delivered').length).toBe(0)
+
+  // The steer finishes the active turn. The edited message needs a new turn before Codex can acknowledge it.
+  const editedMessage = page.locator('.activity-message').filter({ hasText: editedText })
+  await expect(editedMessage.getByTestId('message-delivered')).toBeVisible({ timeout: 15000 })
+  await expect.poll(pendingMessages).toEqual([])
   await expectChatReady(page)
-  await expect(page.locator('.activity-message').filter({ hasText: 'Add a regression test for keyboard navigation' }).last()).toBeVisible()
+
+  // The HTTP window omits delivered messages. Verify the saved edit in the full history.
+  const { messages } = workspace.service.chats.detail(chatId)
+  expect(messages.find(message => message.text === editedText)).toMatchObject({ mode: 'queue', status: 'delivered' })
+  expect(messages.filter(message => message.status !== 'delivered')).toHaveLength(0)
+  await expect(editedMessage.last()).toBeVisible()
   await page.goto(workspacePath('/agents'))
   await page.locator('li[data-agent-card]').filter({ has: page.getByRole('heading', { name: 'Release engineer', exact: true }) }).getByRole('link', { name: /New task/ }).click()
   await expectTarget(page, 'Agent', 'Release engineer')

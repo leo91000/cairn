@@ -216,6 +216,9 @@ identity and settles its registered APT group if that controller disappears.
 A private per-phase closure receipt is published after cleanup; the launcher
 waits for it even after a failed sudo/controller exit. Receipt acquisition uses
 the existing kill-after allowance clipped to the original outer phase budget.
+On cancellation the launcher also waits within that allowance for the admitted
+controller to disconnect. This keeps the cancellation marker available if the
+sudo fallback exits between group closure and controller retirement.
 Missing or unreadable closure remains explicit unknown/non-green, retaining an
 original failure code and refusing the next phase. Neither side starts subsequent
 phases after failure.
