@@ -893,6 +893,11 @@ pub(super) fn continue_run(
         patch.summary = Some(String::new());
         let boundary = patch.boundary.as_mut().unwrap();
         boundary["outcome"] = Value::Null;
+        // A trial's latest turn may enter a new thread or finish without
+        // metering. Only show a total reported for this turn.
+        if run["snapshot"]["delegation"] == "comparison" {
+            boundary["usage"] = Value::Null;
+        }
 
         // Implicit completion retires questions asked before this turn (ADR-0099). A relaunch
         // of the same turn keeps its start (none for a first turn, so it retires nothing), and a

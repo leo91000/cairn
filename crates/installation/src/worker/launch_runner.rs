@@ -934,6 +934,9 @@ impl Execution<'_> {
         adapter
             .configure_plan(s, &mut chat, self.account.as_ref())
             .await?;
+        if run["snapshot"]["delegation"] == "comparison" {
+            crate::delegation::comparison::stage_model(s, &run, &chat).await?;
+        }
         launch.binary = current_exe()?;
         launch.args = vec!["chat".into(), adapter.binary(&s.config).to_owned()];
         // Isolated launches attach the hint only to the final chat field,

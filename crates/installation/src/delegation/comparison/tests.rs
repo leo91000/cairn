@@ -718,3 +718,83 @@ async fn withdrawing_a_trial_does_not_transfer_its_identity_to_a_replacement() {
     let result = read(&f.s, &started["chatId"]).await;
     assert_eq!(result["candidates"][0]["intervened"], true);
 }
+
+#[tokio::test]
+async fn acknowledged_model_uses_the_actual_route_for_automatic_and_pinned_selections() {
+    let f = Fixture::new("local").await;
+    let started = launch(&f).await;
+    let [a, b] = candidates(&started);
+    let parent = &started["chatId"];
+    f.s.chat_tick(&HashSet::new()).await.unwrap();
+
+    let model = "example/model";
+    for (chat, selection) in [(&a, "auto/model"), (&b, model)] {
+        let mut run = f.s.store.run(chat).await.unwrap();
+        run["snapshot"]["agent"]["provider"] = "opencode".into();
+        run["snapshot"]["agent"]["model"] = selection.into();
+        f.s.store
+            .change_run(
+                chat,
+                RunChanges::snapshot(serde_json::from_value(run["snapshot"].clone()).unwrap()),
+            )
+            .await
+            .unwrap();
+        stage_model(&f.s, &run, &json!({ "model": model }))
+            .await
+            .unwrap();
+    }
+    let pending = read(&f.s, parent).await;
+    assert!(pending["candidates"][0]["observedModel"].is_null());
+    for chat in [&a, &b] {
+        finish(&f.s, chat, RunStatus::Succeeded, "").await;
+    }
+    let acknowledged = read(&f.s, parent).await;
+    for index in 0..2 {
+        assert_eq!(
+            acknowledged["candidates"][index]["observedProvider"],
+            "opencode"
+        );
+        assert_eq!(acknowledged["candidates"][index]["observedModel"], model);
+    }
+}
+
+#[tokio::test]
+async fn returning_to_codex_without_new_usage_does_not_count_an_earlier_thread() {
+    let f = Fixture::new("local").await;
+    let started = launch(&f).await;
+    let [a, _] = candidates(&started);
+    let parent = &started["chatId"];
+    f.s.chat_tick(&HashSet::new()).await.unwrap();
+    finish(&f.s, &a, RunStatus::Succeeded, "").await;
+    f.s.store
+        .change_run(
+            &a,
+            RunChanges {
+                boundary: Some(json!({ "usage": { "threadTokens": 123 } })),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(read(&f.s, parent).await["candidates"][0]["tokens"], 123);
+
+    for (provider, model) in [("claude", "claude-sonnet-5"), ("codex", "gpt-5.4")] {
+        f.s.chat_send(
+            &a,
+            json!({
+                "id": id(),
+                "text": "Check the change",
+                "provider": provider,
+                "model": model,
+            }),
+        )
+        .await
+        .unwrap();
+        f.s.chat_tick(&HashSet::new()).await.unwrap();
+        assert_eq!(f.s.store.run(&a).await.unwrap()["status"], "queued");
+        finish(&f.s, &a, RunStatus::Succeeded, "").await;
+        let view = read(&f.s, parent).await;
+        assert_eq!(view["candidates"][0]["observedProvider"], provider);
+        assert!(view["candidates"][0]["tokens"].is_null());
+    }
+}

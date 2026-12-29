@@ -77,6 +77,27 @@ pub(crate) fn record_selection(db: &Db<'_>, chat: &str) -> Result<()> {
     Ok(())
 }
 
+// A provider adapter can resolve an alias differently on each account retry.
+// Keep the launch choice private until the worker acknowledges this input.
+pub(crate) async fn stage_model(s: &Service, run: &Value, plan: &Value) -> Result<()> {
+    let chat = text(run, "chatId").to_owned();
+    let staged = json!({
+        "messageId": run["chatExecution"]["messageId"],
+        "provider": run["snapshot"]["agent"]["provider"],
+        "requested": run["snapshot"]["agent"]["model"],
+        "model": plan["model"],
+    });
+    s.store
+        .transaction(move |db| {
+            if let Some(mut trial) = db.kv(&trial_key(&chat))? {
+                trial["launch"] = staged;
+                db.set(&trial_key(&chat), &trial, None)?;
+            }
+            Ok(())
+        })
+        .await
+}
+
 // An engine switch can reuse a delivered message ID. Remember only engines
 // that actually acknowledged input, independently of the next prepared run.
 pub(crate) fn delivered(db: &Db<'_>, chat: &str) -> Result<()> {
@@ -85,7 +106,19 @@ pub(crate) fn delivered(db: &Db<'_>, chat: &str) -> Result<()> {
     {
         let agent = &run["snapshot"]["agent"];
         trial["provider"] = agent["provider"].clone();
-        trial["model"] = agent["model"].clone();
+        let launch = &trial["launch"];
+        let same_input = launch["messageId"] == run["chatExecution"]["messageId"]
+            && launch["provider"] == agent["provider"]
+            && launch["requested"] == agent["model"];
+        trial["model"] = if same_input {
+            launch["model"].clone()
+        } else if agent["provider"] == "opencode"
+            && text(agent, "model").starts_with(crate::opencode::AUTO)
+        {
+            Value::Null
+        } else {
+            agent["model"].clone()
+        };
         db.set(&trial_key(chat), &trial, None)?;
     }
     Ok(())

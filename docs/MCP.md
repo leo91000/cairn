@@ -274,10 +274,9 @@ and quota can change after the preview.
    to follow the two children. Open either child using its own `chatId` to
    inspect activity or answer questions. Missing, invalid and blocked reports
    are distinct from execution failures. A deleted child no longer exposes
-   its report. The execution snapshot identifies the engine and model used
-   by Cairn at the last input acknowledgement, which can differ from the
-   request after a switch. It cannot
-   attest to internal routing at a provider. The optional token count is the
+   its report. Cairn records the engine and resolved launch model at the
+   last input acknowledgement, including the route behind an OpenCode
+   automatic selection. It cannot attest to internal routing at a provider. The optional token count is the
    latest cumulative Codex thread total. It excludes other sessions and
    providers. Missing counts and monetary cost are unknown.
 4. Call `update_model_comparison` with the parent `chatId`, an `action`
