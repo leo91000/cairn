@@ -99,6 +99,7 @@ pub use cairn_installation_core::run_retry;
 pub mod run_status;
 pub mod runner;
 pub mod runs;
+mod secret_handoff;
 pub mod service;
 pub mod skills;
 pub mod storage;

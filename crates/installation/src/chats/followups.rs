@@ -183,6 +183,7 @@ pub(crate) fn update(
             "Choose a future time and write a message of up to 4000 characters.",
         ));
     }
+    sensitive_text::check(body)?;
     if previous.is_none() && list(db, &chat_id)?.len() >= MAX_UNDELIVERED {
         return Err(Error::conflict(
             "Remove a scheduled message or suggestion first.",

@@ -5,12 +5,18 @@ import {
   Images,
   Paperclip,
   Plus,
+  Shield,
 } from '../icons'
 import Icon from './Icon.vue'
 import MenuButton from './MenuButton.vue'
 
-defineProps<{ disabled?: boolean, triggerClass?: ClassValue }>()
-const emit = defineEmits<{ files: [files: File[]] }>()
+defineProps<{
+  disabled?: boolean
+  full?: boolean
+  hiding?: boolean
+  triggerClass?: ClassValue
+}>()
+const emit = defineEmits<{ files: [files: File[]], hidePaste: [] }>()
 const pickers = [
   {
     name: 'Photos',
@@ -55,12 +61,12 @@ function picked(event: Event) {
     :multiple="picker.multiple"
     class="hidden"
     :aria-label="picker.label"
-    :disabled="disabled"
+    :disabled="disabled || full"
     @change="picked"
   >
   <MenuButton
     label="Add images or files"
-    title="Add images or files · up to 8 files, 10 MB each"
+    title="Add images or files · up to 8 files, 10 MB each · Hide next paste"
     menu-label="Attach"
     :disabled="disabled"
     :trigger-class="triggerClass"
@@ -79,9 +85,19 @@ function picked(event: Event) {
         role="menuitem"
         tabindex="-1"
         class="menu-item"
+        :disabled="full"
         @click="select(() => inputs[picker.name]?.click())"
       >
         <Icon :name="picker.icon" :size="16" />{{ picker.name }}
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        tabindex="-1"
+        class="menu-item"
+        @click="select(() => emit('hidePaste'))"
+      >
+        <Icon :name="Shield" :size="16" />{{ hiding ? 'Cancel hidden paste' : 'Hide next paste' }}
       </button>
     </template>
   </MenuButton>

@@ -98,6 +98,7 @@ import AgentPluginsSection from '../components/AgentPluginsSection.vue'
 import AgentPortraitEditor from '../components/AgentPortraitEditor.vue'
 import AgentPowers from '../components/AgentPowers.vue'
 import AgentReview from '../components/AgentReview.vue'
+import AgentSecretReferences from '../components/AgentSecretReferences.vue'
 import AgentSelection from '../components/AgentSelection.vue'
 import AssistantPicker from '../components/AssistantPicker.vue'
 import Icon from '../components/Icon.vue'
@@ -1594,6 +1595,12 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
               :packages="catalog.packages"
               :connections="catalog.connections"
               :suspended="suspended"
+              :disabled="busy"
+            />
+            <AgentSecretReferences
+              v-if="!isNew && state.installationRole === 'owner'"
+              :key="`${state.accountId}:${state.installationId}:${id}`"
+              :agent-id="id"
               :disabled="busy"
             />
             <p v-if="!catalogError && !catalog.packages.length" class="text-xs text-muted">

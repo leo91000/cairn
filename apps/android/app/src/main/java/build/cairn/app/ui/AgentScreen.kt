@@ -911,6 +911,12 @@ private fun AgentPage(
                                 Text("Réessayer")
                             }
                         } else {
+                            if (state.isOwner && !creating)
+                                AgentSecretReferences(
+                                    vm.api,
+                                    agentId,
+                                    enabled = !saving && grants == savedGrants,
+                                )
                             PluginGrantEditor(
                                 vm.api,
                                 catalog!!,

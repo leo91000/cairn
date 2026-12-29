@@ -37,6 +37,7 @@ import androidx.compose.foundation.text.input.InputTransformation
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.clearText
 import androidx.compose.foundation.text.input.maxLength
+import androidx.compose.foundation.text.input.then
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
@@ -207,7 +208,7 @@ internal fun ChatPage(
                 ?.takeIf { System.currentTimeMillis() - it.openedAt < FIRST_MESSAGE_HANDOFF_MS }
         }
     val composer =
-        rememberSaveable(id, saver = ComposerState.saver(firstMessage?.message)) {
+        rememberSaveable(id, vm.draftScope, saver = ComposerState.saver(firstMessage?.message)) {
             ComposerState(
                 if (savedTarget != null) savedDraft
                 else
@@ -355,6 +356,7 @@ internal fun ChatPage(
         open.set(true)
         onDispose {
             open.set(false)
+            composer.review.clear()
             persistDraft()
         }
     }
@@ -727,6 +729,7 @@ internal fun ChatPage(
     val defaultReasoning = inheritedAssistant?.reasoning.orEmpty()
     val defaultSpeed = inheritedAssistant?.speed.orEmpty()
     fun chooseProvider(value: String) {
+        if (value != chosenProvider) composer.review.clear()
         val saved = editedMessage?.takeIf { editedProvider == value }
         setResumeReasoningIntent(ResumeReasoningIntent.Untouched)
         composer.provider = value
@@ -830,8 +833,15 @@ internal fun ChatPage(
         requestedMode: String,
         plan: Boolean = planRequested,
         planApproval: PlanApproval? = null,
+        confirmed: Boolean = false,
     ) {
         if (readOnly || noAgent || incompatibleAcp) return
+        if (
+            planApproval == null && !confirmed && composer.review.needsConfirmation(composer.text)
+        ) {
+            composer.review.confirmSend = requestedMode to plan
+            return
+        }
         // Editing a queued message keeps what it is: only a new message sets or changes the goal.
         val command =
             if (planApproval != null || composer.editing != null) null
@@ -867,6 +877,12 @@ internal fun ChatPage(
                 openChat = openChat,
             )
         composer.send(vm, context, mode, plan, planApproval, objective)
+    }
+    DisposableEffect(composer, chat?.agentId, chat?.projectId) {
+        onDispose { composer.review.clear() }
+    }
+    ConfirmSensitiveSend(composer.review, composerEnabled) { mode, plan ->
+        send(mode, plan, confirmed = true)
     }
     fun edit(message: ChatMessage) {
         if (!composer.isEmpty) {
@@ -953,7 +969,19 @@ internal fun ChatPage(
             planApproval = PlanApproval(sourceId = sourceId, revision = revision),
         )
     }
-    fun steerQueued(message: ChatMessage) {
+    // Steering edits the queued message. A previous confirmation covered only its first send.
+    var confirmingSteer by
+        remember(id, chat?.agentId, chat?.projectId, pending, active, readOnly) {
+            mutableStateOf<String?>(null)
+        }
+    fun steerQueued(message: ChatMessage, confirmed: Boolean = false) {
+        if (readOnly || !active || state.busy) return
+        val sensitive = sensitiveText.containsMatchIn(message.text)
+        if (sensitive && !confirmed) {
+            confirmingSteer = message.id
+            return
+        }
+        if (sensitive) Analytics.secretReviewed("include")
         vm.perform {
             api.editChatMessage(
                 EditChatMessageInput(
@@ -962,6 +990,7 @@ internal fun ChatPage(
                     message =
                         EditChatMessage(
                             text = message.text,
+                            allowSensitiveText = true.takeIf { sensitive && confirmed },
                             mode = "steer",
                             provider = message.provider,
                             model = message.model,
@@ -974,6 +1003,18 @@ internal fun ChatPage(
             )
         }
     }
+    pending
+        .firstOrNull { it.id == confirmingSteer }
+        ?.let { message ->
+            ConfirmSensitiveSteer(
+                enabled = !state.busy,
+                dismiss = { confirmingSteer = null },
+                send = {
+                    confirmingSteer = null
+                    steerQueued(message, confirmed = true)
+                },
+            )
+        }
     fun setPaused(current: Chat, paused: Boolean) {
         vm.perform {
             api.setChatPaused(SetChatPausedInput(chatId = current.id, paused = paused))
@@ -2324,6 +2365,10 @@ internal fun ChatPage(
                                 openedSubagent = null
                             }
                         }
+                        if (
+                            state.isOwner && chat != null && !readOnly && chat.lifecycle == "active"
+                        )
+                            SecretRequestsBanner(vm.api, chat.id, active, chat.agentName)
                         // Questions the conversation opens with are already there.
                         QuestionBanner(questions, readOnly, isLive()) {
                             asking = it
@@ -2386,7 +2431,7 @@ internal fun ChatPage(
                                         canSteer = active && currentProvider != ACP,
                                         paused = chat?.paused == true,
                                         edit = ::edit,
-                                        steer = ::steerQueued,
+                                        steer = { steerQueued(it) },
                                         remove = { removing = it },
                                         togglePause = { chat?.let(::togglePause) },
                                         readOnly = readOnly,
@@ -2476,6 +2521,7 @@ internal fun ChatPage(
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         )
                                     }
+                                SensitiveDraftReview(composer, composerEnabled)
                                 if (showSkills)
                                     SkillSuggestions(
                                         suggestions,
@@ -2497,6 +2543,7 @@ internal fun ChatPage(
                                                 mention,
                                                 skill.name,
                                             )
+                                        composer.review.revoke()
                                         composer.field.edit {
                                             replace(0, length, inserted.text)
                                             selection = inserted.selection
@@ -2559,7 +2606,9 @@ internal fun ChatPage(
                                             androidx.compose.ui.graphics.SolidColor(
                                                 MaterialTheme.colorScheme.primary
                                             ),
-                                        inputTransformation = InputTransformation.maxLength(50000),
+                                        inputTransformation =
+                                            InputTransformation.maxLength(50000)
+                                                .then(composer.review),
                                         keyboardOptions = InputKeyboards.Sentences,
                                         outputTransformation =
                                             SkillMentionHighlight(
@@ -2625,13 +2674,20 @@ internal fun ChatPage(
                                         ActionIcon(
                                             "Joindre",
                                             CairnIcons.Plus,
-                                            composerEnabled && composer.attachments.size < 8,
+                                            composerEnabled,
                                         ) {
                                             attaching = true
                                         }
                                         if (attaching)
                                             AttachSheet(
                                                 remaining = 8 - composer.attachments.size,
+                                                hidePaste = { value ->
+                                                    if (value.isBlank() || value.length > 50000)
+                                                        vm.notify(
+                                                            "Copiez un texte de 50 000 caractères maximum."
+                                                        )
+                                                    else composer.review.hide(composer.field, value)
+                                                },
                                                 attach = { uris, staged ->
                                                     composer.attach(vm, uris, staged = staged)
                                                 },
@@ -2726,6 +2782,7 @@ internal fun ChatPage(
                                                 !noAgent &&
                                                 !planRequested &&
                                                 composer.attachments.isEmpty() &&
+                                                !composer.review.needsConfirmation(composer.text) &&
                                                 goalCommand(composer.text) == null
                                         )
                                             RoundAction(
@@ -2743,6 +2800,7 @@ internal fun ChatPage(
                                                 composer.rejected.isEmpty() &&
                                                 composer.uploadProgress.isEmpty() &&
                                                 hasDraft &&
+                                                composer.ready &&
                                                 (id == null || chat != null) &&
                                                 live.error == null
                                         // During a reply, sending joins the agent's turn; the

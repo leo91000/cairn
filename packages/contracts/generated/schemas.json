@@ -2174,6 +2174,10 @@
     },
     "ChatMessageInput": {
       "properties": {
+        "allowSensitiveText": {
+          "description": "One reviewed false positive in the apps. Unavailable through management tools.",
+          "type": "boolean"
+        },
         "attachmentIds": {
           "default": [],
           "items": {
@@ -4584,6 +4588,10 @@
     "EditChatMessage": {
       "additionalProperties": false,
       "properties": {
+        "allowSensitiveText": {
+          "description": "One reviewed false positive in the apps. Unavailable through management tools.",
+          "type": "boolean"
+        },
         "attachmentIds": {
           "default": [],
           "items": {

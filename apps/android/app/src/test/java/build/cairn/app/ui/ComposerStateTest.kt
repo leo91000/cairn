@@ -426,6 +426,25 @@ class ComposerStateTest {
     }
 
     @Test
+    fun `a failed submission never carries permission to send plaintext to a retry`() {
+        val composer = composer("Test ")
+        val fixture = "ghp_0123456789abcdefghij"
+        composer.review.hide(composer.field, fixture)
+        val marker = hiddenMarker.find(composer.text)!!.value
+        composer.review.include(marker, composer.text)
+        answer = { _, path -> if (path.endsWith("/messages")) refusal(500) else null }
+        composer.sendAndWait(context(null))
+        assertFalse(composer.draft(PAGE).toString().contains(fixture))
+        assertFalse(vm.chatDrafts.getValue(KEY).toString().contains(fixture))
+        composer.sendAndWait(context(null))
+        val messages = posts("/chats/$CREATED/messages")
+        assertTrue(messages.first()["allowSensitiveText"]!!.jsonPrimitive.boolean)
+        assertEquals("Test $fixture", messages.first()["text"]!!.jsonPrimitive.content)
+        assertFalse("allowSensitiveText" in messages.last())
+        assertEquals("Test $marker", messages.last()["text"]!!.jsonPrimitive.content)
+    }
+
+    @Test
     fun `a retry repeats the first try though the agent was read since`() {
         val composer = composer()
         answer = { method, path ->
@@ -679,6 +698,24 @@ class ComposerStateTest {
         assertNull(composer.outgoing)
         assertEquals("Gardé", composer.text)
         assertEquals(0, sent)
+    }
+
+    @Test
+    fun `editing a queued false positive allows fresh selective inclusion`() {
+        val composer = composer("")
+        val first = "ghp_0123456789abcdefghij"
+        val second = "Bearer SyntheticFixture000"
+        composer.edit(ChatMessage(id = QUEUED, text = "$first or $second"), "claude")
+        val markers = hiddenMarker.findAll(composer.text).map { it.value }.toList()
+        assertEquals(2, markers.distinct().size)
+        assertFalse(composer.draft(null).toString().contains(first))
+        assertFalse(composer.draft(null).toString().contains(second))
+        composer.review.include(markers.last(), composer.text)
+        composer.sendAndWait(context(CREATED))
+        val edit = calls.single { it.second == "/chats/$CREATED/messages/$QUEUED" }
+        val body = wireJson.parseToJsonElement(edit.third).jsonObject
+        assertEquals("${markers.first()} or $second", body.getValue("text").jsonPrimitive.content)
+        assertTrue(body.getValue("allowSensitiveText").jsonPrimitive.boolean)
     }
 
     @Test
