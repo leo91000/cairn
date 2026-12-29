@@ -717,7 +717,9 @@ test('cancelling automatic recovery pauses the conversation and preserves its wo
     id: randomUUID(),
     text: 'fixture:agent-failures:[{"code":"server_overloaded","message":"Please try again"}]',
   })
-  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.retry?.attempt).toBe(1)
+  // The provider must receive and reject the message before the worker schedules recovery.
+  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution, { timeout: 15000 })
+    .toMatchObject({ status: 'queued', retry: { attempt: 1 } })
   const waiting = (await workspace.api(`/api/chats/${chat.id}`)).execution
   workspace.service.store.updateRun(chat.id, { retry: { ...waiting.retry, nextAttemptAt: Date.now() + 60_000 } })
   await signIn(page, `/chats/${chat.id}`)
