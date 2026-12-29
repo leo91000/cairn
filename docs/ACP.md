@@ -9,10 +9,18 @@ with a provider API key. Use a distinct name for each connection.
 | --- | --- | --- | --- |
 | [Google Gemini CLI 0.74.1](https://github.com/google-gemini/gemini-cli/releases/tag/v0.74.1) | Gemini developer API key | Auto or a listed Gemini model | ACP load |
 | [Mistral Vibe 3.2.9](https://github.com/mistralai/mistral-vibe/releases/tag/v3.2.9) | Mistral API key | Mistral Large 4 | ACP resume or load |
-| [Kiro CLI 3.14.0](https://kiro.dev/docs/cli/authentication/) | Kiro API key for an eligible subscription | Default, v2 engine | Advertises ACP load |
+| [Kiro CLI 3.14.0](https://kiro.dev/docs/cli/authentication/) | Qualification only | Default, v2 engine | ACP new and load verified |
+
+Kiro session creation and load worked with a synthetic credential. Tool
+discovery and prompts remain unqualified. The catalog shows the release with
+a reserved `qualification-only-` prefix and disables connection. Neither the
+catalog entry nor its unprefixed version can authorize a run.
 
 Gemini CLI has its own private home and vault entry. It never uses an Antigravity
-connection. The CLI authenticates when the turn starts. Connecting checks the
+connection. Gemini trusts the canonical working directory for MCP only
+when neither that directory nor a parent contains `.env` or `.gemini` overrides.
+Vibe refreshes its MCP descriptor cache before resuming so tool discovery uses
+the current grant. The CLI authenticates when the turn starts. Connecting checks the
 key's format and distribution integrity. It cannot verify an entitlement offline.
 There is no sign-in through a terminal or browser for these profiles.
 
@@ -107,6 +115,7 @@ The transport reuses the turn receipts and stop protocol in
 [ADR 0090](adr/0090-antigravity-coding-agent.md). An ACP provider never falls back to
 Antigravity's legacy transport. Agent settings, grants and conversation
 snapshots continue to use [the adapter boundary](adr/0037-coding-agent-execution-adapters.md).
-Database schema 53 extends provider constraints in one transaction. Back up
+Database schema 53 extends provider constraints and stores each instance's
+approved models for transactional admission. Back up
 the installation before upgrading. An older manager requires the pre-upgrade
 backup.

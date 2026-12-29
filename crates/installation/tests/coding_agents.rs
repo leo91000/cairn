@@ -49,19 +49,26 @@ fn adapters_preserve_native_mcp_permissions_and_thread_credentials() {
         },
     );
     for provider in Provider::ALL {
-        if provider == Provider::Acp {
+        let limited = if provider == Provider::Acp {
             assert!(
                 provider
                     .adapter()
                     .mcp_configuration(&configuration)
                     .is_err()
             );
-            configuration.servers.remove("cairn_selected");
-        }
+            configuration.servers.remove("cairn_selected")
+        } else {
+            None
+        };
         let native = provider
             .adapter()
             .mcp_configuration(&configuration)
             .unwrap();
+        if let Some(server) = limited {
+            configuration
+                .servers
+                .insert("cairn_selected".into(), server);
+        }
         let chat = provider.adapter().chat_mcp(&native);
         match provider {
             Provider::Codex => {

@@ -88,7 +88,8 @@ PRIVATE_COMPONENTS = frozenset({
     b".git", b".codex", b".claude", b".agents", b".config", b".ssh",
     b".gnupg", b".aws", b".cache", b".local", b"node_modules", b".git-credentials",
     b".netrc", b".npmrc", b".pypirc", b".env", b".gitconfig", b".opencode",
-    b".gemini", b".antigravity", b".kube", b".docker", b".gcloud", b".secrets",
+    b".gemini", b".antigravity", b".acp", b".kiro", b".vibe",
+    b".kube", b".docker", b".gcloud", b".secrets",
     b".password-store",
 })
 ENV_TEMPLATES = frozenset({b".env.example", b".env.sample", b".env.template"})

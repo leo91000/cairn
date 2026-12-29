@@ -65,7 +65,7 @@ const RELEASES: &[Release] = &[
         models: &["mistral-large-4-0"],
     },
     Release {
-        id: "kiro-3.14.0",
+        id: KIRO,
         profile: "kiro",
         publisher: "AWS Kiro CLI (v2 engine)",
         license: "Proprietary",
@@ -78,6 +78,8 @@ const RELEASES: &[Release] = &[
     },
 ];
 
+const QUALIFICATION_ONLY: &str = "qualification-only-";
+const KIRO: &str = "kiro-3.14.0";
 const TARGET: &str = "Linux x86-64 Firecracker · YOLO · ACP v1 · queue, stop, session load and MCP";
 const MAX_ARCHIVE: u64 = 256 << 20;
 const MAX_LOCAL: u64 = 48 << 10;
@@ -195,13 +197,26 @@ pub(crate) async fn profiles(s: &Service) -> Result<Vec<Profile>> {
     let mut entries = Vec::new();
     for r in RELEASES {
         if policy.allow.iter().any(|id| id == r.id) {
+            let (id, capabilities, models) = if r.id == KIRO {
+                (
+                    format!("{QUALIFICATION_ONLY}{}", r.id),
+                    "Linux x86-64 · ACP v1 · session creation and load verified. Connection disabled until tools and prompts are qualified.",
+                    Vec::new(),
+                )
+            } else {
+                (
+                    r.id.to_owned(),
+                    TARGET,
+                    r.models.iter().map(|m| (*m).to_owned()).collect(),
+                )
+            };
             entries.push(Profile {
-                id: r.id.into(),
+                id,
                 name: format!(
-                    "{} · {} · {} · ZIP from {} · SHA-256 {} · {TARGET}",
+                    "{} · {} · {} · ZIP from {} · SHA-256 {} · {capabilities}",
                     r.publisher, r.id, r.license, r.url, r.sha256
                 ),
-                models: r.models.iter().map(|m| (*m).to_owned()).collect(),
+                models,
                 local: None,
             });
         }
@@ -224,7 +239,7 @@ pub(crate) async fn authorized(s: &Service, id: &str) -> Result<Profile> {
     profiles(s)
         .await?
         .into_iter()
-        .find(|p| p.id == id)
+        .find(|p| p.id == id && !p.models.is_empty())
         .ok_or_else(denied)
 }
 
@@ -402,6 +417,13 @@ pub(crate) async fn prepare_launch(
     home: &Path,
     credentials: &Value,
 ) -> Result<Launch> {
+    if plan["acpProfile"] == KIRO {
+        return Err(denied());
+    }
+    verified_launch(plan, home, credentials).await
+}
+
+async fn verified_launch(plan: &Value, home: &Path, credentials: &Value) -> Result<Launch> {
     if !cfg!(all(target_os = "linux", target_arch = "x86_64")) || plan["backend"] != "firecracker" {
         return Err(Error::conflict(
             "ACP requires a Linux x86-64 Firecracker guest.",
@@ -511,7 +533,18 @@ mod tests {
         let s = Service::new(Config::for_test(root.path())).await.unwrap();
         let policy = s.config.data_dir.join("acp-policy.json");
         let archive_dir = s.config.data_dir.join("acp-archives");
-        assert_eq!(profiles(&s).await.unwrap().len(), 3);
+        let catalog = profiles(&s).await.unwrap();
+        assert_eq!(catalog.len(), 3);
+        assert!(catalog[2].id.starts_with(QUALIFICATION_ONLY));
+        for id in [KIRO, &catalog[2].id] {
+            assert!(authorized(&s, id).await.is_err());
+            let plan = json!({"backend":"firecracker","acpProfile":id});
+            assert!(
+                prepare_launch(&plan, root.path(), &Value::Null)
+                    .await
+                    .is_err()
+            );
+        }
         assert!(!archive_dir.exists());
 
         tokio::fs::write(&policy, br#"{"allow":[]}"#).await.unwrap();
@@ -673,7 +706,7 @@ mod tests {
             let plan = json!({"model":format!("{account}/{}",r.models[0]),"acpProfile":r.id,"backend":"firecracker"});
             let credentials =
                 json!({"instance":account,"modelProvider":r.id,"key":"ksk_synthetic"});
-            let launch = prepare_launch(&plan, root.path(), &credentials)
+            let launch = verified_launch(&plan, root.path(), &credentials)
                 .await
                 .unwrap();
             let mut child = tokio::process::Command::new(&launch.program)
