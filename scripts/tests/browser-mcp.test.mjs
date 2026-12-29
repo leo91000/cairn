@@ -1,7 +1,7 @@
 import { Buffer } from 'node:buffer'
 import { spawn } from 'node:child_process'
-import { EventEmitter } from 'node:events'
-import {
+import { EventEmitter, once } from 'node:events'
+import fsPromises, {
   mkdir,
   mkdtemp,
   readdir,
@@ -12,9 +12,11 @@ import {
   symlink,
   writeFile,
 } from 'node:fs/promises'
+import { syncBuiltinESMExports } from 'node:module'
 import os from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
+import { createInterface } from 'node:readline'
 import { gzipSync } from 'node:zlib'
 import {
   describe,
@@ -56,6 +58,7 @@ import { readSecretReference, resolveChannelOrigin } from '../../deploy/browser/
 import { fairShares, BrowserSession as ManagedBrowserSession, shareFrameText } from '../../deploy/browser/lib/session.mjs'
 import { createHandler } from '../../deploy/browser/mcp-server.mjs'
 import { BROWSER_TOOL_NAMES } from '../../deploy/browser/tools.mjs'
+import { current, isLive, signalOwned } from './fixtures/process-identity.mjs'
 
 async function testDirectory(prefix) {
   const directory = await mkdtemp(path.join(os.tmpdir(), prefix))
@@ -749,54 +752,81 @@ describe('patchright browser MCP helpers', () => {
   })
 
   it('ends a refused Chrome that still holds the profile', async () => {
-    const profile = await mkdtemp(path.join(os.tmpdir(), 'cairn-refused-'))
+    const profile = await testDirectory('cairn-refused-')
+
+    // Keep host size out of repeated scans. Only narrow the directory listing:
+    // the command lines, groups and signals (including the other profile) are real.
+    const processes = new Map()
+    const register = (pid) => {
+      const { start } = current(pid)
+      const identity = { pid, startTicks: start }
+      processes.set(String(pid), identity)
+      return identity
+    }
+
+    const list = fsPromises.readdir
+    const listing = vi.spyOn(fsPromises, 'readdir').mockImplementation(async (directory, ...options) => {
+      const names = await list(directory, ...options)
+      return directory === '/proc' ? names.filter(name => processes.has(name) && isLive(processes.get(name))) : names
+    })
+    syncBuiltinESMExports()
+    onTestFinished(() => {
+      listing.mockRestore()
+      syncBuiltinESMExports()
+      for (const identity of processes.values())
+        signalOwned(identity)
+    })
+
     // Stands for a Chrome that never answers, with the command line Patchright gives it.
     const start = async (userDataDir, options = { detached: true }) => {
       const chrome = spawn(process.execPath, ['-e', 'console.log("up"); setInterval(() => {}, 1000)', '--', `--user-data-dir=${userDataDir}`], { ...options, stdio: ['ignore', 'pipe', 'ignore'] })
+      register(chrome.pid)
       const exited = new Promise(resolve => chrome.once('exit', (_code, signal) => resolve(signal)))
-      await new Promise(resolve => chrome.stdout.once('data', resolve))
+      await once(chrome.stdout, 'data')
       return { chrome, exited }
     }
 
     const other = await start(`${profile}-other`)
-    const started = [other]
-    try {
-      const stuck = await start(profile)
-      started.push(stuck)
-      // Closing only returns once the process is gone, as with Patchright.
-      await closeRefusedBrowser({ close: async () => void await stuck.exited }, profile, 20)
-      expect(await stuck.exited).toBe('SIGKILL')
+    const stuck = await start(profile)
 
-      // A launch that timed out has no context, yet its process remains.
-      const launching = await start(profile)
-      started.push(launching)
-      await closeRefusedBrowser(null, profile)
-      expect(await launching.exited).toBe('SIGKILL')
+    // Closing only returns once the process is gone, as with Patchright.
+    await closeRefusedBrowser({ close: async () => void await stuck.exited }, profile, 20)
+    expect(await stuck.exited).toBe('SIGKILL')
 
-      // Chrome has exited, but its stuck graphics process and a helper have not.
-      const leader = spawn('/bin/sh', ['-c', '"$0" -e "$1" -- "$2" & sleep 60 & echo up', process.execPath, 'setInterval(() => {}, 1000)', `--type=gpu-process --user-data-dir=${profile} --shared`], { detached: true, stdio: ['ignore', 'pipe', 'ignore'] })
-      const released = new Promise(resolve => leader.once('close', resolve))
-      await new Promise(resolve => leader.once('exit', resolve))
-      leader.stdout.resume()
-      await closeRefusedBrowser({ close: async () => void await released }, profile, 200)
+    // A launch that timed out has no context, yet its process remains.
+    const launching = await start(profile)
+    await closeRefusedBrowser(null, profile)
+    expect(await launching.exited).toBe('SIGKILL')
 
-      // A process that shares this one's group is ended alone.
-      const member = await start(profile, {})
-      started.push(member)
-      await closeRefusedBrowser({ close: async () => void await member.exited }, profile, 20)
-      expect(await member.exited).toBe('SIGKILL')
+    // Chrome has exited, but its stuck graphics process and a helper have not.
+    // Wait for the graphics process itself to report both PIDs after exec.
+    const leader = spawn('/bin/sh', [
+      '-c',
+      'sleep 60 & "$0" -e "$1" -- "$2" "$!" &',
+      process.execPath,
+      'console.log(process.pid, process.argv[2]); setTimeout(() => {}, 60000)',
+      `--type=gpu-process --user-data-dir=${profile} --shared`,
+    ], { detached: true, stdio: ['ignore', 'pipe', 'ignore'] })
+    const released = new Promise(resolve => leader.once('close', resolve))
+    const lines = createInterface({ input: leader.stdout })
+    const [[ready]] = await Promise.all([once(lines, 'line'), once(leader, 'exit')])
+    expect(ready).toMatch(/^\d+ \d+$/)
+    const [gpu, helper] = ready.split(' ').map(pid => register(Number(pid)))
 
-      // Even a process that cannot be killed does not hold the next browser.
-      await closeRefusedBrowser({ close: () => new Promise(() => {}) }, profile, 20, 100)
+    await closeRefusedBrowser({ close: async () => void await released }, profile, 200)
+    expect(isLive(gpu)).toBe(false)
+    expect(isLive(helper)).toBe(false)
 
-      await closeRefusedBrowser({ close: async () => {} }, profile, 20)
-      expect(other.chrome.exitCode ?? other.chrome.signalCode).toBeNull()
-    }
-    finally {
-      for (const { chrome } of started)
-        chrome.kill('SIGKILL')
-      await rm(profile, { recursive: true, force: true })
-    }
+    // A process that shares this one's group is ended alone.
+    const member = await start(profile, {})
+    await closeRefusedBrowser({ close: async () => void await member.exited }, profile, 20)
+    expect(await member.exited).toBe('SIGKILL')
+
+    // Even a process that cannot be killed does not hold the next browser.
+    await closeRefusedBrowser({ close: () => new Promise(() => {}) }, profile, 20, 100)
+
+    await closeRefusedBrowser({ close: async () => {} }, profile, 20)
+    expect(other.chrome.exitCode ?? other.chrome.signalCode).toBeNull()
   })
 
   it('never gives up the sandbox because of a graphics driver', async () => {
