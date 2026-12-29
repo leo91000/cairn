@@ -337,6 +337,9 @@ test('pasted secrets are replaced before the first draft write and need explicit
   }, { fixture, manual })
   await signIn(page, `/chats/${chat.id}`)
   const composer = page.getByRole('textbox', { name: 'Message', exact: true })
+  // Wait for the paused chat, including the switch from its provisional draft.
+  const queue = page.getByRole('button', { name: 'Queue', exact: true })
+  await expect(queue).toBeVisible()
   const paste = (text: string) => composer.evaluate((field, text) => {
     const clipboardData = new DataTransfer()
     clipboardData.setData('text/plain', text)
@@ -354,11 +357,12 @@ test('pasted secrets are replaced before the first draft write and need explicit
   await page.locator('.chat-composer').screenshot({ path: testInfo.outputPath('private-paste.png') })
   await expect(page.locator('html')).not.toHaveAttribute('data-unsafe-draft', 'true')
   page.once('dialog', dialog => dialog.dismiss())
-  await page.getByRole('button', { name: 'Queue', exact: true }).click()
+  await queue.click()
   await expect(composer).toHaveValue(safe)
   await expect(page.getByRole('checkbox', { name: /hidden 2/ })).not.toBeChecked()
   expect(workspace.service.store.chatMessages(chat.id)).toHaveLength(0)
   await page.reload()
+  await expect(queue).toBeVisible()
   await expect(composer).toHaveValue(safe)
   await expect(page.getByRole('checkbox', { name: /Not a secret/ })).toHaveCount(0)
   await composer.focus()
@@ -372,7 +376,7 @@ test('pasted secrets are replaced before the first draft write and need explicit
   await page.getByRole('button', { name: 'Remove ⟦hidden 2⟧' }).click()
   const redacted = `${safe.replace('⟦hidden 2⟧', '')}⟦hidden 4⟧`
   await expect(composer).toHaveValue(redacted)
-  await page.getByRole('button', { name: 'Queue', exact: true }).click()
+  await queue.click()
   await expect.poll(() => workspace.service.store.chatMessages(chat.id)).toHaveLength(1)
   expect((await workspace.api(`/api/chats/${chat.id}`)).messages[0].text).toBe(redacted)
 })

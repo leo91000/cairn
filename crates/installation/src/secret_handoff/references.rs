@@ -335,7 +335,7 @@ fn source(input: &Input) -> Result<Source> {
     )
 }
 
-fn edit(db: &Db<'_>, input: Input) -> Result<Value> {
+fn edit(db: &Db<'_>, input: &Input) -> Result<Value> {
     let agent = input.agent_id.to_string();
     let profile = if let Some(profile) = input.profile_id {
         let (current, uses) = Profile::load(
@@ -369,7 +369,7 @@ fn edit(db: &Db<'_>, input: Input) -> Result<Value> {
             id: profile,
             name: name.into(),
             revision: id(),
-            source: source(&input)?,
+            source: source(input)?,
         };
         db.set_as(&key, &saved, None)?;
     }
@@ -414,7 +414,7 @@ pub(crate) async fn manage(
             .store
             .transaction(move |db| {
                 auth.authorize(db)?;
-                edit(db, input)
+                edit(db, &input)
             })
             .await;
     }
@@ -452,7 +452,7 @@ pub(crate) async fn manage(
                     &agent,
                     input.verification.as_deref().unwrap_or(""),
                 )?;
-                return edit(db, input);
+                return edit(db, &input);
             }
             Ok(result)
         })
