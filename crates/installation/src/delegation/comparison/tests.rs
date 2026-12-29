@@ -476,9 +476,18 @@ async fn tools_share_the_same_result_and_recheck_grants() {
             403
         );
     }
+    args["candidates"][0]["model"] = " gpt-5.4 ".into();
     let started = public("manage run read", "start_model_comparison", args.clone())
         .await
         .unwrap();
+    assert_eq!(started["candidates"][0]["requested"]["model"], "gpt-5.4");
+    args["candidates"][0]["model"] = "gpt-5.4".into();
+    assert_eq!(
+        public("manage run read", "start_model_comparison", args.clone())
+            .await
+            .unwrap(),
+        started
+    );
     for scope in ["manage read", "run read", "manage run"] {
         assert_eq!(
             public(
@@ -722,6 +731,65 @@ async fn trial_input_is_fixed_and_held_for_retry_before_process_launch() {
         retried["chatExecution"]["messageId"],
         before["chatExecution"]["messageId"]
     );
+}
+
+#[tokio::test]
+async fn withdrawing_a_failed_trial_prevents_replaying_the_frozen_prompt() {
+    let f = Fixture::new("local").await;
+    let started = launch(&f).await;
+    let [a, b] = candidates(&started);
+    f.s.chat_tick(&HashSet::new()).await.unwrap();
+    f.s.store
+        .change_run(&a, RunChanges::finished(RunStatus::Failed, now()))
+        .await
+        .unwrap();
+    let chat = a.clone();
+    f.s.store
+        .transaction(move |db| {
+            let run = db.run(&chat)?.unwrap();
+            chats::settle_turn(db, &chat, &run)?;
+            chats::pause_in(db, &b, true)?;
+            let original = initial_message(db, &chat)?.unwrap();
+            chats::edit_as(db, &chat, &original, None, &Origin::Human("owner".into()))?;
+            assert!(chats::skips_replay(db, &chat, &run)?);
+            assert_eq!(
+                crate::worker::control::requeue(db, &chat, None, None, None, None)
+                    .unwrap_err()
+                    .status,
+                409
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let parent = &started["chatId"];
+    assert_eq!(read(&f.s, parent).await["candidates"][0]["canRetry"], false);
+    let error = call(
+        &f.s,
+        "update_model_comparison",
+        json!({
+            "action": "retry",
+            "candidateId": a,
+            "chatId": parent,
+            "requestId": id(),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.status, 409);
+    let next = id();
+    f.s.chat_send(&a, json!({ "id": next, "text": "Replacement" }))
+        .await
+        .unwrap();
+    let chat = a.clone();
+    f.s.store
+        .transaction(move |db| chats::pause_in(db, &chat, false))
+        .await
+        .unwrap();
+    f.s.chat_tick(&HashSet::new()).await.unwrap();
+    let run = f.s.store.run(&a).await.unwrap();
+    assert_eq!(run["chatExecution"]["messageId"], next);
+    assert_eq!(run["chatExecution"]["text"], "Replacement");
 }
 
 #[tokio::test]

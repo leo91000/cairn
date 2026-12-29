@@ -62,6 +62,16 @@ pub(crate) fn withdrawn(db: &Db<'_>, chat: &str, message: &str) -> Result<()> {
     if let Some(mut trial) = db.kv(&trial_key(chat))?
         && trial["messageId"] == message
     {
+        // A failed admission holds the generated prompt instead of returning
+        // it to a composer. Withdrawal must retire that frozen turn too.
+        // launch_turn clears this replay fence when new input is admitted.
+        if db
+            .run(chat)?
+            .is_some_and(|run| run["chatExecution"]["messageId"] == message)
+        {
+            db.set(&format!("turn-returned:{chat}"), &json!(message), None)?;
+        }
+
         // A fresh user message may reuse a withdrawn UUID. It must not inherit
         // the generated task's retry and editing semantics.
         trial["messageId"] = Value::Null;
@@ -725,6 +735,13 @@ fn view(db: &Db<'_>, id: &str) -> Result<ModelComparison> {
     })
 }
 
+// Match ChatMessageInput before comparing receipts or recording requests.
+fn normalize_models(candidates: &mut [ComparisonCandidate]) {
+    for candidate in candidates {
+        candidate.model = candidate.model.trim().to_owned();
+    }
+}
+
 fn request_id(raw: &str) -> Result<String> {
     uuid::Uuid::parse_str(raw)
         .map(|uuid| uuid.to_string())
@@ -738,6 +755,7 @@ async fn start(
     origin: Origin,
 ) -> Result<String> {
     input.request_id = request_id(&input.request_id)?;
+    normalize_models(&mut input.candidates);
     if !(1..=2).contains(&input.max_concurrent_tasks)
         || input.task.trim().is_empty()
         || input.task.chars().count() > 40000
@@ -840,10 +858,11 @@ fn guard_source(
 
 async fn preview(
     s: &Service,
-    input: PreviewModelComparisonInput,
+    mut input: PreviewModelComparisonInput,
     authority: Authorization,
     origin: Origin,
 ) -> Result<Value> {
+    normalize_models(&mut input.candidates);
     let check = authority.clone();
     let caller = origin.clone();
     let (agent, project, mut engines) = s
