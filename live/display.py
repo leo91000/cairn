@@ -49,11 +49,7 @@ def element_boxes(elements):
     return sorted(boxes, key=lambda b: b["width"] * b["height"])
 
 
-def flatten(frame, marks):
-    """Paint into fresh RGB pixels. No source metadata or editable layers survive."""
-    if not isinstance(marks, list) or not 1 <= len(marks) <= 32:
-        raise ValueError("Expected 1 to 32 annotations")
-    width, height = frame.width, frame.height
+def copy_pixels(frame, left, top, width, height):
     rgb = av.VideoFrame(width, height, "rgb24")
     source = frame.reformat(format="rgb24").planes[0]
     original = memoryview(source)
@@ -61,15 +57,25 @@ def flatten(frame, marks):
     pixels = memoryview(target)
     for row in range(height):
         start = row * target.line_size
-        offset = row * source.line_size
+        offset = (row + top) * source.line_size + left * 3
         pixels[start:start + width * 3] = original[offset:offset + width * 3]
+    return rgb
+
+
+def flatten(frame, marks):
+    """Paint into fresh RGB pixels. No source metadata or editable layers survive."""
+    if not isinstance(marks, list) or not 1 <= len(marks) <= 32:
+        raise ValueError("Expected 1 to 32 annotations")
+    width, height = frame.width, frame.height
+    rgb = copy_pixels(frame, 0, 0, width, height)
+    target = rgb.planes[0]
+    pixels = memoryview(target)
+    crop = None
 
     for mark in marks:
         bounds = rectangle(mark)
-        if mark.get("action") not in ("box", "redact"):
+        if mark.get("action") not in ("box", "redact", "crop"):
             raise ValueError("Unsupported annotation")
-        redact = mark["action"] == "redact"
-        color = b"\x00\x00\x00" if redact else b"\xff\x25\x25"
         # Round outwards to cover every selected pixel.
         left = math.floor(bounds["x"] * width)
         top = math.floor(bounds["y"] * height)
@@ -77,6 +83,12 @@ def flatten(frame, marks):
         bottom = min(height, math.ceil((bounds["y"] + bounds["height"]) * height))
         if right <= left or bottom <= top:
             raise ValueError("Empty annotation")
+        if mark["action"] == "crop":
+            # Keep all marks in original coordinates until the last crop.
+            crop = (left, top, right - left, bottom - top)
+            continue
+        redact = mark["action"] == "redact"
+        color = b"\x00\x00\x00" if redact else b"\xff\x25\x25"
         line = color * (right - left)
         for row in range(top, bottom):
             start = row * target.line_size + left * 3
@@ -85,7 +97,7 @@ def flatten(frame, marks):
                 pixels[start:end] = line
             else:
                 pixels[start:start + 9] = pixels[end - 9:end] = color * 3
-    return rgb
+    return copy_pixels(rgb, *crop) if crop else rgb
 
 
 def agent_jpeg(data, marks=None):
@@ -99,6 +111,7 @@ def agent_jpeg(data, marks=None):
         frame = next(stream.decode(video=0))
     if marks is not None:
         frame = flatten(frame, marks)
+        width, height = frame.width, frame.height
 
     # Never change tap coordinates. For very noisy screens smooth fine detail
     # before the last encode instead of returning a truncated image.

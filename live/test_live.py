@@ -606,6 +606,17 @@ class Live(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(pixel(outlined, 90, 90)[2], 245)
         self.assertGreater(pixel(outlined, 1, 120)[0], 200)
 
+        event["marks"] = [
+            {"action": "crop", **box},
+            {"action": "crop", **box, "x": 0.25, "y": 0.25},
+            {"action": "redact", **box},
+        ]
+        cropped = await self.call("frame", event=event)
+        image = decode(base64.b64decode(cropped["jpeg"]))
+        self.assertEqual((image.width, image.height), (196, 422))
+        self.assertLess(max(pixel(cropped, 40, 100)), 10)
+        self.assertGreater(min(pixel(cropped, 150, 300)), 245)
+
         await self.call("frame")
         await self.call("frame", 409, event=event)
         await self.call("stop")

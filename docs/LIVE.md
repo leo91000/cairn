@@ -230,7 +230,9 @@ of the image dimensions, relative to the top left. For an annotated copy use
 ```
 
 Pass this object as `event`. The response contains only `annotated: true`
-and a flattened `jpeg`. The relay keeps the two latest requested images in
+and a flattened `jpeg`. Use a `crop` rectangle to keep a region of the
+image. The last crop applies after every other mark, so all coordinates
+always refer to the original screen. The relay keeps the two latest requested images in
 session memory. Takeover, revocation or session end clears the references.
 A reference cannot authorize input or cross sessions, chats or installations.
 An expired reference fails without capturing a replacement. Redaction protects

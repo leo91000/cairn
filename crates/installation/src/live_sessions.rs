@@ -154,7 +154,7 @@ pub(crate) fn tool() -> Value {
                 "id": { "type": "string" },
                 "event": {
                     "type": "object",
-                    "description": "Browser input includes viewport with size phone, tablet or desktop. Frame returns a JPEG, an opaque reference and optional element bounds, smallest first. To annotate one of the last two captures use frame with reference and marks in normalized image coordinates. References expire on takeover or revocation and cannot control the browser.",
+                    "description": "Browser input includes viewport with size phone, tablet or desktop. Frame returns a JPEG, an opaque reference and optional element bounds, smallest first. To annotate one of the last two captures use frame with reference and marks in normalized image coordinates. The final crop applies after all marks. References expire on takeover or revocation and cannot control the browser.",
                     "properties": {
                         "action": { "enum": ["navigate", "viewport", "tap", "swipe", "key", "text", "dark", "rotate", "resolution", "location"] },
                         "reference": { "type": "string" },
@@ -165,7 +165,7 @@ pub(crate) fn tool() -> Value {
                             "items": {
                                 "type": "object",
                                 "properties": {
-                                    "action": { "enum": ["box", "redact"] },
+                                    "action": { "enum": ["box", "redact", "crop"] },
                                     "x": { "type": "number", "minimum": 0, "maximum": 1 },
                                     "y": { "type": "number", "minimum": 0, "maximum": 1 },
                                     "width": { "type": "number", "exclusiveMinimum": 0, "maximum": 1 },
