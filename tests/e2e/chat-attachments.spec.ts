@@ -11,7 +11,7 @@ import {
   initializeRepository,
   openChatDetails,
   signIn,
-  test,
+  isolatedWorkspaceTest as test,
   useRelayForHttpMocks,
 } from './fixtures'
 import { chooseTarget, filList, showWholeFil } from './navigation'
