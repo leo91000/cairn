@@ -719,6 +719,31 @@ test('a fresh conversation retires the previous unsent dictation at the same add
   await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toHaveValue('')
 })
 
+test('opening code review stops dictation and keeps the transcript out of feedback', async ({ page, workspace }) => {
+  await mockSpeech(page)
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  await signIn(page, `/chats/${chat.id}`)
+  const message = page.getByRole('textbox', { name: 'Message', exact: true })
+  await message.fill('Draft')
+  const dialog = await openDictation(page)
+  await dialog.getByRole('button', { name: 'Dictate on this device' }).click()
+  await expect(page.getByRole('button', { name: 'Stop dictation' })).toBeVisible()
+
+  const panel = await openChatDetails(page)
+  await panel.action('Review changes').click()
+  const review = page.getByRole('dialog', { name: 'Review changes' })
+  await expect(review).toBeVisible()
+  await expect(page.locator('html')).toHaveAttribute('data-mic-closed', 'true')
+  await page.evaluate(() => window.dispatchEvent(new Event('deliver-transcript')))
+  await expect(review).not.toContainText('carne et a c p')
+  await review.getByRole('button', { name: 'Close dialog' }).click()
+
+  await expect(message).toHaveValue('Draft')
+  await page.getByRole('button', { name: 'Review', exact: true }).click()
+  await expect(dialog.getByLabel('Reviewed transcript')).toHaveValue('carne et a c p')
+  expect(workspace.service.store.chatMessages(chat.id)).toHaveLength(0)
+})
+
 test('a private fill review stops the microphone and never receives the transcript', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   const chat = await workspace.api('/api/chats', 'POST', {})

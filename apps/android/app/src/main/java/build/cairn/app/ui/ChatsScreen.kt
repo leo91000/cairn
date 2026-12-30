@@ -297,6 +297,7 @@ internal fun ChatPage(
     var attaching by rememberSaveable(id) { mutableStateOf(false) }
     var follow by rememberSaveable(id) { mutableStateOf(true) }
     var showLive by rememberSaveable(id) { mutableStateOf(false) }
+    var reviewing by remember(id) { mutableStateOf(false) }
     var panelOpen by rememberSaveable(id) { mutableStateOf(false) }
     fun openPanel() {
         Analytics.track("conversation_panel_opened")
@@ -353,7 +354,7 @@ internal fun ChatPage(
     val visualPicker =
         key(draftKey, draftScope) { rememberVisualPicker(vm, draftKey, draftScope, composer) }
     val visual = vm.visualDraft?.takeIf { it.draftKey == draftKey && vm.draftScope == draftScope }
-    val reviewing = vm.dictations[draftKey] != null || visual != null
+    val reviewingDraft = vm.dictations[draftKey] != null || visual != null
     fun persistDraft() = composer.persist(vm, draftKey, draftScope, draftPage)
     SideEffect {
         if (id != null && chatDeletionConfirmed(chat, live)) vm.discardDeletedChatDraft(id)
@@ -839,6 +840,7 @@ internal fun ChatPage(
             asking != null ||
                 side.open ||
                 panelOpen ||
+                reviewing ||
                 attaching ||
                 choosing ||
                 showLive ||
@@ -926,7 +928,7 @@ internal fun ChatPage(
     }
     fun edit(message: ChatMessage) {
         if (!canChangeDraft()) return
-        if (!composer.isEmpty || reviewing) {
+        if (!composer.isEmpty || reviewingDraft) {
             vm.report(
                 IllegalStateException(
                     "Envoyez ou effacez votre brouillon avant de modifier la file d’attente."
@@ -993,7 +995,7 @@ internal fun ChatPage(
     // the agent's usual permissions.
     fun implementPlan(entry: TimelineEntry) {
         if (
-            reviewing ||
+            reviewingDraft ||
                 !composer.isEmpty ||
                 composer.editing != null ||
                 active ||
@@ -1094,7 +1096,7 @@ internal fun ChatPage(
     )
     val agentName = chat?.agentName?.ifBlank { null } ?: selectedAgent?.name ?: "Agent"
     val canFoldComposer =
-        !reviewing &&
+        !reviewingDraft &&
             chat != null &&
             timeline.isNotEmpty() &&
             !readOnly &&
@@ -1684,6 +1686,12 @@ internal fun ChatPage(
                             }
                         }
                         SignalSection("Conversation")
+                        if (alive && !readOnly) {
+                            SignalRow("Revue de code", leading = { RowMark(CairnIcons.Code) }) {
+                                leavePanel { reviewing = true }
+                            }
+                            RowDivider()
+                        }
                         if (sideChat != null && sideStatus != null) {
                             SideQuestionButton(sideChat, side, status = sideStatus)
                             RowDivider()
@@ -2029,7 +2037,7 @@ internal fun ChatPage(
                                                             ({ implementPlan(it) })
                                                         else null,
                                                     canImplement =
-                                                        !reviewing &&
+                                                        !reviewingDraft &&
                                                             !readOnly &&
                                                             !state.busy &&
                                                             !active &&
@@ -2924,12 +2932,14 @@ internal fun ChatPage(
                                                 CairnIcons.Calendar,
                                                 size = 40.dp,
                                                 enabled =
-                                                    !reviewing && !state.busy && live.error == null,
+                                                    !reviewingDraft &&
+                                                        !state.busy &&
+                                                        live.error == null,
                                             ) {
                                                 followupEditor = FollowupEditor(composer.text)
                                             }
                                         val canSend =
-                                            !reviewing &&
+                                            !reviewingDraft &&
                                                 !planBlocked &&
                                                 !incompatibleAcp &&
                                                 composerEnabled &&
@@ -3071,6 +3081,9 @@ internal fun ChatPage(
                     ) {
                         asking = null
                     }
+            }
+            if (reviewing && chat != null && !readOnly && chat.lifecycle == "active") {
+                CodeReviewScreen(vm.api, chat, live.entries, vm::report) { reviewing = false }
             }
             if (side.open && chat != null)
                 SideQuestionScreen(

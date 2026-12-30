@@ -1189,6 +1189,26 @@ impl RunCheckpoint {
             && !self.provider_failed()
     }
 
+    /// A controller identifies the runner, while the review claim belongs to
+    /// the execution published with that runner. Progress can outlive a turn.
+    pub(super) fn release_unstarted_review(
+        &self,
+        db: &Db<'_>,
+        id: &str,
+        turn: Option<&str>,
+    ) -> Result<()> {
+        if self.turn_pending != Some(true)
+            && turn.is_some()
+            && let Some(runner) = self.runner_id()
+            && let Some(progress) = &self.progress
+            && progress.runner_id.as_deref() == Some(runner)
+            && progress.turn_id.as_deref() == turn
+        {
+            crate::review::unstarted(db, id, &progress.execution_id)?;
+        }
+        Ok(())
+    }
+
     fn settle_initial_refusal(&mut self, db: &Db<'_>, id: &str) -> Result<bool> {
         let Some(record) = db.run_record(id)? else {
             return Ok(false);
@@ -1206,6 +1226,7 @@ impl RunCheckpoint {
 
         // The controller sealed dispatch for this exact input. Undo only the
         // relay claim so even Stop or exhaustion can return it under ADR-0091.
+        self.release_unstarted_review(db, id, self.launched_turn.as_deref())?;
         let lost_start = self.pending_native_start_error.take().is_some();
         let interrupted =
             (lost_start || self.settled().is_none()) && self.terminal_code().is_none();
@@ -1293,6 +1314,7 @@ impl RunCheckpoint {
         if !self.record_native_recovery_refusal(refusal) {
             return Ok(false);
         }
+        self.release_unstarted_review(db, run_id, input.as_deref())?;
         let Some(run) = db.run_state(run_id)? else {
             return Ok(true);
         };
