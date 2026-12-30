@@ -5,6 +5,7 @@ import { renderedOutlineContrast } from '../fixtures/text-contrast'
 import {
   signIn as authenticateWorkspace,
   expect,
+  expectFollowing,
   expectSingleScroll,
   isolatedWorkspaceTest,
   test,
@@ -427,14 +428,17 @@ isolatedWorkspaceTest('E acknowledges the focused Fil row after Tab and stays di
   const notesUnreadMore = unreadSection.locator(`[data-fil-key="chat:${notes.id}"]`).getByRole('button', { name: /^More actions for “/ })
   await notesUnreadMore.focus()
   await expect(notesUnreadMore).toBeFocused()
-  const observedNotes = (await workspace.api('/api/chats')).find((entry: { id: string }) => entry.id === notes.id)
   const notesWaitingMore = inbox.getByRole('region', { name: 'Waiting', exact: true }).locator(`[data-fil-key="chat:${notes.id}"]`).getByRole('button', { name: /^More actions for “/ })
 
   async function snoozeAndRestoreNotes() {
-    await workspace.api('/api/snoozes', 'POST', {
+    // Each restore advances the reminder's readAt, even on an otherwise unchanged conversation.
+    const observedNotes = (await workspace.api('/api/chats')).find((entry: { id: string }) => entry.id === notes.id)
+    const until = Date.now() + 60000
+    const snoozed = await workspace.api('/api/snoozes', 'POST', {
       chatId: notes.id,
-      action: { kind: 'snooze', finishedAt: observedNotes.readAt ?? observedNotes.updatedAt, until: Date.now() + 60000 },
+      action: { kind: 'snooze', finishedAt: observedNotes.readAt ?? observedNotes.updatedAt, until },
     })
+    expect(snoozed.snoozedUntil).toBe(until)
     await expect(notesWaitingMore).toBeFocused()
     await workspace.api('/api/snoozes', 'POST', { chatId: notes.id, action: { kind: 'restore' } })
     await expect(notesUnreadMore).toBeFocused()
@@ -617,4 +621,231 @@ isolatedWorkspaceTest('E acknowledges the focused Fil row after Tab and stays di
   const filteredResult = page.locator(`aside[aria-label="Sidebar"] [data-fil-key="chat:${notes.id}"]`).getByRole('button', { name: /^Open “/ })
   await filteredResult.click()
   await expect(page.getByRole('heading', { name: 'Weekly release notes' })).toBeVisible()
+})
+
+isolatedWorkspaceTest('search opens an exact old passage without paging or marking new work read', async ({ page, workspace }, testInfo) => {
+  test.setTimeout(90000)
+  await workspace.api('/api/chats')
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  const title = 'Migration notes'
+  workspace.service.store.put('chats', { id: chat.id, title })
+  workspace.service.chatRun(chat.id, title)
+  const events = Array.from({ length: 420 }, (_, index) => {
+    const text = index === 0
+      ? 'First **migration** sans interruption. Then: Migration sans interruption.'
+      : `Later item ${index}`
+    return { type: 'item.completed', text, payload: { item: { id: `reply-${index}`, type: 'agent_message', text } } }
+  })
+  workspace.service.store.seedEvents(chat.id, events)
+  await expect.poll(() => unreadOf(workspace, chat.id)).toBe(true)
+  await useRelayForHttpMocks(page)
+  await authenticateWorkspace(page, '/')
+  const requests: string[] = []
+  page.on('request', (request) => {
+    if (/\/(?:history\?|reads$)/.test(request.url()))
+      requests.push(request.url())
+  })
+  await page.getByRole('button', { name: 'Search and organize conversations', exact: true }).click()
+  const organizer = page.getByRole('dialog', { name: 'Search and organize', exact: true })
+  await organizer.getByRole('searchbox').fill('"migration sans interruption"')
+  await organizer.getByLabel('Search in', { exact: true }).selectOption('agent')
+  const hits = organizer.getByTestId('search-hit')
+  await expect(hits).toHaveCount(2, { timeout: 20000 })
+  await hits.nth(1).click()
+  const reader = page.getByRole('dialog', { name: 'Read passage', exact: true })
+  const mark = reader.getByTestId('search-passage').locator('mark')
+  await expect(mark).toHaveText('Migration sans interruption')
+  await expect(mark).toBeInViewport()
+  await page.screenshot({ path: testInfo.outputPath('search-old-passage.png'), animations: 'disabled' })
+  await reader.getByRole('button', { name: 'Previous match' }).click()
+  await expect(mark).toHaveText('migration sans interruption')
+  await reader.getByRole('button', { name: 'Back to results' }).click()
+  await expect(hits).toHaveCount(2)
+  expect(await unreadOf(workspace, chat.id)).toBe(true)
+  expect(requests).toEqual([])
+  await hits.first().click()
+  await reader.getByRole('button', { name: 'Join latest' }).click()
+  await expect(page.locator('.activity-message').filter({ hasText: 'Later item 419' })).toBeVisible()
+  await expect.poll(() => unreadOf(workspace, chat.id)).toBe(false)
+
+  // Join again with this conversation already open and paused in the middle.
+  // No route change will remount the activity feed in this case.
+  const scroller = page.getByRole('region', { name: 'Activity output' })
+  await scroller.evaluate(el => el.scrollTop = Math.round(el.scrollHeight / 2))
+  const latest = page.getByRole('button', { name: 'Latest messages', exact: true })
+  await expect(latest).toBeVisible()
+  await page.getByRole('button', { name: 'Search and organize conversations', exact: true }).click()
+  await organizer.getByRole('searchbox').fill('"migration sans interruption"')
+  await hits.first().click()
+  await reader.getByRole('button', { name: 'Join latest' }).click()
+  await expect(organizer).toHaveCount(0)
+  await expect(latest).toHaveCount(0)
+  await expectFollowing(page)
+})
+
+isolatedWorkspaceTest('personal groups filter the queue and bulk actions respect the selected conversations', async ({ page, workspace }, testInfo) => {
+  test.setTimeout(90000)
+  const { notes, failedChat, chat } = await seed(workspace)
+  await useRelayForHttpMocks(page)
+  await page.setViewportSize({ width: 390, height: 844 })
+  await authenticateWorkspace(page, '/')
+  await page.getByRole('button', { name: 'Search and organize conversations', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: 'Search and organize', exact: true })
+  await dialog.getByRole('button', { name: 'New group' }).click()
+  await dialog.getByLabel('Group name').fill('Release')
+  await dialog.getByRole('button', { name: 'Create group' }).click()
+  const group = dialog.getByLabel('Filter by group', { exact: true })
+  await expect(group.locator('option')).toHaveCount(2)
+  await dialog.getByRole('checkbox', { name: /Weekly release notes/ }).check()
+  await dialog.getByRole('checkbox', { name: /Nightly security audit/ }).check()
+  const action = dialog.getByLabel('Selected action', { exact: true })
+  await action.selectOption('add')
+  await dialog.getByRole('button', { name: 'Apply to 2' }).click()
+  await expect(dialog.getByText('Updated 2 conversations.')).toBeVisible()
+  await group.selectOption({ label: 'Release' })
+  await dialog.getByLabel('Queue', { exact: true }).selectOption('unread')
+  await dialog.getByLabel('Sort conversations', { exact: true }).selectOption('title')
+  await expect(dialog.getByRole('checkbox')).toHaveCount(2)
+  await dialog.getByRole('button', { name: 'Select shown' }).click()
+  await action.selectOption('attention')
+  await page.screenshot({ path: testInfo.outputPath('search-queue-phone.png'), animations: 'disabled' })
+
+  // Ordinary dismissal must not abandon the second reminder during a slow first write.
+  const resume = Promise.withResolvers<void>()
+  await page.route('**/api/snoozes', async (route) => {
+    await resume.promise
+    await route.continue()
+  }, { times: 1 })
+  try {
+    const started = page.waitForRequest('**/api/snoozes')
+    await dialog.getByRole('button', { name: 'Apply to 2' }).click()
+    await started
+    await page.keyboard.press('Control+k')
+    await expect(page.getByRole('dialog', { name: 'Search and commands', exact: true })).toBeHidden()
+    await page.keyboard.press('Escape')
+    await expect(dialog).toBeVisible()
+    await dialog.getByRole('button', { name: 'Close dialog' }).click()
+    await expect(dialog).toBeVisible()
+  }
+  finally {
+    resume.resolve()
+  }
+
+  await expect(dialog.getByText('Updated 2 conversations.')).toBeVisible()
+  await dialog.getByLabel('Queue', { exact: true }).selectOption('snoozed')
+  await expect(dialog.getByRole('checkbox')).toHaveCount(2)
+  expect(await unreadOf(workspace, chat.id)).toBe(true)
+  for (const id of [notes.id, failedChat.id])
+    expect(await unreadOf(workspace, id)).toBe(false)
+  await dialog.getByRole('button', { name: 'Select first' }).click()
+  await action.selectOption('restore')
+  const restoring = page.waitForRequest('**/api/snoozes')
+  await dialog.getByRole('button', { name: 'Apply and advance' }).click()
+  expect((await restoring).postDataJSON().action).toEqual({
+    kind: 'restore',
+    finishedAt: expect.any(Number),
+    until: expect.any(Number),
+    trigger: 'attention',
+  })
+  await expect(dialog.getByRole('checkbox', { name: /Weekly release notes/ })).toBeChecked()
+  await expect(dialog.getByRole('checkbox')).toHaveCount(1)
+  await expect.poll(() => unreadOf(workspace, failedChat.id)).toBe(true)
+})
+
+isolatedWorkspaceTest('creating and renaming a group count Unicode code points without splitting an emoji', async ({ page, workspace }) => {
+  await seed(workspace)
+  await authenticateWorkspace(page, '/')
+  await page.getByRole('button', { name: 'Search and organize conversations', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: 'Search and organize', exact: true })
+  const filter = dialog.getByLabel('Filter by group', { exact: true })
+  const input = dialog.getByLabel('Group name')
+  for (const [action, submit, prefix] of [['New group', 'Create group', 'A'], ['Rename group', 'Save name', 'B']] as const) {
+    await dialog.getByRole('button', { name: action }).click()
+    const save = dialog.getByRole('button', { name: submit })
+    const name = `${prefix.repeat(79)}🚀`
+    await input.fill(`${name}X`)
+    await expect(input).toHaveValue(`${name}X`)
+    await expect(save).toBeDisabled()
+    await input.fill(name)
+    await save.click()
+    await expect(filter.locator('option')).toHaveText(['All groups', name])
+    await filter.selectOption({ label: name })
+  }
+})
+
+isolatedWorkspaceTest('a new group draft survives membership changes and removal of the filtered group elsewhere', async ({ page, workspace }) => {
+  await seed(workspace)
+  const path = '/api/chats/organize'
+  const { groups: [group] } = await workspace.api(path, 'POST', { action: { kind: 'create', name: 'Release' } })
+  await authenticateWorkspace(page, '/')
+  await page.getByRole('button', { name: 'Search and organize conversations', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: 'Search and organize', exact: true })
+  const filter = dialog.getByLabel('Filter by group', { exact: true })
+  await expect(filter.locator('option')).toHaveCount(2)
+  await dialog.getByRole('button', { name: 'New group' }).click()
+  const draft = dialog.getByLabel('Group name')
+  await draft.fill('Next launch')
+  await dialog.getByRole('checkbox', { name: /Weekly release notes/ }).check()
+  await dialog.getByLabel('Selected action', { exact: true }).selectOption('add')
+  await dialog.getByRole('button', { name: 'Apply', exact: true }).click()
+  await expect(dialog.getByText('Updated 1 conversation.')).toBeVisible()
+  await expect(draft).toHaveValue('Next launch')
+  await filter.selectOption({ label: 'Release' })
+  await workspace.api(path, 'POST', { action: { kind: 'delete', groupId: group.id } })
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+  await expect(dialog.getByText(/This group no longer exists/)).toBeVisible()
+  await expect(draft).toHaveValue('Next launch')
+  await filter.selectOption('')
+  await dialog.getByRole('button', { name: 'Create group' }).click()
+  await expect(draft).toBeHidden()
+  await expect(filter.locator('option')).toHaveText(['All groups', 'Next launch'])
+})
+
+isolatedWorkspaceTest('a withdrawn group stops pending reminders and releases the queue', async ({ page, workspace }) => {
+  const { notes, failedChat } = await seed(workspace)
+  const path = '/api/chats/organize'
+  const { groups: [group] } = await workspace.api(path, 'POST', { action: { kind: 'create', name: 'Release' } })
+  await workspace.api(path, 'POST', { action: { kind: 'add', groupId: group.id, chatIds: [notes.id, failedChat.id] } })
+  await useRelayForHttpMocks(page)
+  await authenticateWorkspace(page, '/')
+  await page.getByRole('button', { name: 'Search and organize conversations', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: 'Search and organize', exact: true })
+  const filter = dialog.getByLabel('Filter by group', { exact: true })
+  await filter.selectOption({ label: 'Release' })
+  await expect(dialog.getByRole('checkbox')).toHaveCount(2)
+  await dialog.getByRole('button', { name: 'Select shown' }).click()
+  await dialog.getByLabel('Selected action', { exact: true }).selectOption('attention')
+
+  const refresh = Promise.withResolvers<void>()
+  const resume = Promise.withResolvers<void>()
+  await page.route('**/api/chats/organize', async (route) => {
+    await refresh.promise
+    await route.continue()
+  }, { times: 1 })
+  await page.route('**/api/snoozes', async (route) => {
+    await resume.promise
+    await route.continue()
+  }, { times: 1 })
+  try {
+    const listing = page.waitForRequest('**/api/chats/organize')
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+    await listing
+    const started = page.waitForRequest('**/api/snoozes')
+    await dialog.getByRole('button', { name: 'Apply to 2' }).click()
+    await started
+    await workspace.api(path, 'POST', { action: { kind: 'delete', groupId: group.id } })
+    refresh.resolve()
+    await expect(dialog.getByText(/This group no longer exists/)).toBeVisible()
+    await expect(filter).toBeDisabled()
+  }
+  finally {
+    refresh.resolve()
+    resume.resolve()
+  }
+
+  await expect(dialog.getByText(/Updated 1 of 2/)).toBeVisible()
+  await expect(filter).toBeEnabled()
+  await expect(dialog.getByRole('checkbox')).toHaveCount(0)
+  await page.keyboard.press('Escape')
+  await expect(dialog).toBeHidden()
 })

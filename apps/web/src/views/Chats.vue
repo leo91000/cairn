@@ -272,7 +272,9 @@ watch(chatId, (key) => {
   const known = key && chats.value.find(chat => chat.id === key || chat.slug === key)
   streamPath.value = key ? `/chats/${known ? known.slug || known.id : key}/stream` : undefined
 }, { immediate: true, flush: 'sync' })
+const joining = computed(() => workspaceActions?.joiningLatest.value === route.path)
 const live = useLiveRun(() => streamPath.value, {
+  joinLatest: () => joining.value,
   current: currentCopy,
   list: true,
   // Also saved under its slug when a link by identifier opened it: the Fil links to slugs.
@@ -1324,8 +1326,20 @@ function observeTurn() {
 }
 
 watch([detail, live.synced, catchingUp, selectedChatId], observeTurn)
+// Join latest overrides any saved scroll position, even on a different conversation.
+// Resume automatic reads only after its synchronized feed has followed the end.
+watch([joining, live.synced, catchingUp, activity, () => detail.value?.id], async ([requested, synced, catching, feed, id]) => {
+  if (!workspaceActions || !requested || !synced || catching || !id || id !== selectedChatId.value)
+    return
+  await feed?.followLatest()
+  if (joining.value && selectedChatId.value === id)
+    workspaceActions.joiningLatest.value = ''
+}, { flush: 'post', immediate: true })
+
 // The open conversation's finished turns are read while the page is visible.
 useReadWhileOpen(() => {
+  if (workspaceActions?.organizing.value || joining.value)
+    return null
   const chat = detail.value
   const readAt = chat?.readAt ?? chat?.execution?.finishedAt
   if (!chat || !live.synced.value || catchingUp.value || chat.id !== selectedChatId.value || !readAt)
@@ -2739,7 +2753,7 @@ function key(event: KeyboardEvent) {
             ref="activity"
             :key="streamPath"
             :cache-key="streamPath"
-            :position="live.position"
+            :position="joining ? undefined : live.position"
             :synced="live.synced.value"
             :deliverables="deliverables"
             :outcome="detail?.execution?.status === 'succeeded' ? detail.execution.outcome : null"

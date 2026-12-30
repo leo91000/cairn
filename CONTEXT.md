@@ -320,8 +320,18 @@ questions, as long as that conversation exists.
 _Avoid_: subagent (reserved for a coding agent's native subagents), parent, child
 
 **Conversation snooze**:
-An account's choice to defer a conversation in "For You" until a given time; each
-member snoozes only for themselves, until the next event in that conversation.
+An account's choice to defer a conversation in "For You" until a deadline.
+By default, new activity ends the snooze. The account can instead ask to be
+reminded when human attention is needed or a current quota wait ends.
+
+**Conversation group**:
+A personal selection of conversations that serve the same objective, across
+projects and agents. Membership changes neither access nor execution.
+
+**Search occurrence**:
+A match within a specific revision of a title, delivered message, reply or
+proposed plan. [Reading a passage](docs/CONVERSATION-SEARCH.md) leaves newer
+work unread.
 
 **Skill**:
 Reusable know-how that agents apply: its instructions and accompanying files

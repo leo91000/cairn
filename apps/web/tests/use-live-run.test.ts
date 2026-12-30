@@ -146,6 +146,31 @@ it('checkpoints scrolls without invalidating the chat render and reconnects at t
   expect(live.position).toBeUndefined()
 })
 
+it('joins the latest window from a paused cached view without forcing subsequent manual scrolls', async () => {
+  const scope = await cacheScope('test-session')
+  const stream = '/chats/a/stream'
+  await writeHistory(scope, stream, {
+    version: 2,
+    cursor: 20,
+    history: 'v2:r:1',
+    oldest: 20,
+    hasOlder: true,
+    state: { execution: null, chat: null, artifacts: [] },
+    entries: [],
+    events: [],
+    savedAt: Date.now(),
+    position: { top: 53, follow: false },
+  })
+
+  const { live } = await openStream(stream, { joinLatest: () => true })
+  const [, , , initial, followsLatest] = vi.mocked(liveConnection).mock.calls.at(-1)!
+  expect(initial?.cursor).toBe(20)
+  expect(live.position).toBeUndefined()
+  expect(followsLatest?.()).toBe(true)
+  live.savePosition({ top: 100, follow: false }, stream)
+  expect(followsLatest?.()).toBe(false)
+})
+
 it.each(['navigation', 'hidden', 'dispose'] as const)('retains older history when an outdated copy is saved on %s before receiving a batch', async (reason) => {
   const scope = await cacheScope('test-session')
   const stream = '/chats/a/stream'
