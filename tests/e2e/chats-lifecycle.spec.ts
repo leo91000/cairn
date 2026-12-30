@@ -1396,8 +1396,7 @@ test('an explicit immediate result replaces the wait despite changed wording', a
 
 test('a plugin condition wait reads in its plugin\'s words, with generic fallbacks', async ({ page, workspace }) => {
   const chat = await workspace.api('/api/chats', 'POST', {})
-  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Merge once CI passes' })
-  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status).toBe('succeeded')
+  await sendMessageAndWaitForSuccess(workspace, chat.id, 'Merge once CI passes')
   const detail = await workspace.api(`/api/chats/${chat.id}`)
   const wakeup = {
     id: randomUUID(),
