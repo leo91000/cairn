@@ -9,6 +9,7 @@ struct Actor {
 
 async fn fixture(backend: &str) -> Fixture {
     let mut f = Fixture::with_workspace(true).await;
+    common::relay_fixture::serve_seeded_native_accounts(&f.service).await;
     f.agent["access"]["installation"] = true.into();
     f.agent["access"]["delegation"] = true.into();
     f.agent["access"]["backend"] = backend.into();
@@ -142,6 +143,9 @@ async fn allowed(f: &Fixture, actor: &Actor) -> bool {
         .run(text(&actor.run, "chatId"))
         .await
         .unwrap();
+
+    // Check lineage against current account evidence even after a slow send.
+    policy::refresh(&f.service).await.unwrap();
     f.allows(&run, &f.node).await
 }
 
@@ -553,6 +557,24 @@ async fn fresh_environment_cannot_reserve_or_materialize_after_a_back_edge() {
 }
 
 #[tokio::test]
+async fn expired_authority_refresh_preserves_the_lineage_fixture_accounts() {
+    let f = fixture("native").await;
+    let parent = root(&f).await;
+    let child = delegated(&f, &parent).await;
+
+    let store = &f.service.store;
+    let mut proof = store.kv("native-authority").await.unwrap().unwrap();
+    let accounts = proof["accounts"].clone();
+    proof["observedAt"] = 0.into();
+    store.set("native-authority", proof, None).await.unwrap();
+    assert!(!f.allows(&child.run, &f.node).await);
+
+    assert!(allowed(&f, &child).await);
+    let refreshed = store.kv("native-authority").await.unwrap().unwrap();
+    assert_eq!(refreshed["accounts"], accounts);
+}
+
+#[tokio::test]
 async fn concurrent_opposing_directions_commit_only_one_acyclic_effect() {
     let f = fixture("native").await;
     let a = root(&f).await;
@@ -564,6 +586,13 @@ async fn concurrent_opposing_directions_commit_only_one_acyclic_effect() {
     let a_ok = a_response["result"]["isError"] != true;
     let b_ok = b_response["result"]["isError"] != true;
     assert_ne!(a_ok, b_ok, "Exactly one opposing direction must commit");
+    let rejected = if a_ok { &b_response } else { &a_response };
+    assert!(
+        rejected["result"]
+            .to_string()
+            .contains("cyclic native authority lineage"),
+        "{rejected}"
+    );
     assert_eq!(messages(&f, &b).await.contains(&a_message), a_ok);
     assert_eq!(messages(&f, &a).await.contains(&b_message), b_ok);
     let saved_a = f.service.store.run(text(&a.run, "chatId")).await.unwrap();
