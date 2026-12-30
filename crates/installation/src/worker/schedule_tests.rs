@@ -1868,6 +1868,29 @@ async fn save_completed_checkpoint(store: &Store, run: &str) -> RunCheckpoint {
 }
 
 #[tokio::test]
+async fn comparison_recovery_keeps_a_missing_reply_distinct_from_an_invalid_report() {
+    for trial in [true, false] {
+        let (_root, service, _, run, _) = fixture().await;
+        let saved = save_completed_checkpoint(&service.store, &run).await;
+        service
+            .store
+            .transaction(move |db| {
+                if trial {
+                    let key = crate::delegation::comparison::trial_key(&run);
+                    db.set(&key, &json!({"messageId": "test"}), None)?;
+                }
+                assert!(!finish_recovery(db, &run, Some(&saved))?);
+                let recovered = db.run(&run)?.unwrap();
+                assert_eq!(recovered["status"], "succeeded");
+                assert_eq!(text(&recovered, "summary").is_empty(), trial);
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
 async fn shutdown_during_active_observation_keeps_pending_checkpoint() {
     let (app, entered) = pending_controller();
     let (url, server) = serve_locally(app).await;
