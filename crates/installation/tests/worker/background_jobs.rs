@@ -97,6 +97,11 @@ impl JobsController {
                 while !state.root.join("finish-provider").exists()
                     && !state.closed.load(Ordering::SeqCst)
                 {
+                    if state.root.join("stopped-turn").exists() {
+                        state.turns.lock().await[index].2 = true;
+                        state.turn_completed.notify_waiters();
+                        return;
+                    }
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
             }
@@ -318,6 +323,9 @@ async fn serve_jobs_controller(
                         return Json(json!({"offset":0})).into_response();
                     }
                     if *done {
+                        if state.root.join("stopped-turn").exists() {
+                            return fixture_turn_receipt(text(plan, "id"), turn, 143, 1);
+                        }
                         return Json(TurnReceipt {
                             attempt_id: text(plan, "id").into(),
                             generation: "fixture-generation".into(),
@@ -398,6 +406,16 @@ async fn serve_jobs_controller(
         return Json(json!({})).into_response();
     }
     if request.method() == "DELETE" && path.starts_with("/runs/") {
+        if let Some(turn) = request
+            .uri()
+            .query()
+            .and_then(|query| query.strip_prefix("turn="))
+            && let Some((plan, _, false)) = state.turns.lock().await.last()
+            && plan["chat"]["provider"] == "acp"
+        {
+            assert_eq!(plan["turnId"], turn);
+            std::fs::write(state.root.join("stopped-turn"), turn).unwrap();
+        }
         state.delete_requested.store(true, Ordering::SeqCst);
         state.jobs.lock().await.close().await.unwrap();
         state.deleted.store(true, Ordering::SeqCst);
@@ -490,8 +508,23 @@ async fn workspace_call(plan: &Value, name: &str, args: Value, call: u64) -> Val
         .timeout(Duration::from_secs(15))
         .build()
         .unwrap();
-    let response = client.post(text(&plan["chat"]["codexConfig"]["mcp_servers"]["cairn_workspace"],"url"))
-        .bearer_auth(text(&plan["mcpEnv"],"CAIRN_MCP_RUN_TOKEN"))
+    let token = text(&plan["mcpEnv"], "CAIRN_MCP_RUN_TOKEN");
+    let server = if plan["chat"]["provider"] == "acp" {
+        let server = plan["chat"]["acpMcp"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|server| server["name"] == "cairn_workspace")
+            .unwrap();
+        assert_eq!(server["type"], "http");
+        assert_eq!(server["headers"][0]["name"], "Authorization");
+        assert!(server["headers"][0]["value"] == format!("Bearer {token}"));
+        server
+    } else {
+        &plan["chat"]["codexConfig"]["mcp_servers"]["cairn_workspace"]
+    };
+    let response = client.post(text(server, "url"))
+        .bearer_auth(token)
         .header("mcp-protocol-version","2025-11-25")
         .json(&json!({"jsonrpc":"2.0","id":call,"method":"tools/call","params":{"name":name,"arguments":args}})).send().await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
@@ -603,6 +636,195 @@ async fn jobs_fixture(
         .await
         .unwrap();
     (fixture, state, server)
+}
+
+#[tokio::test]
+async fn managed_acp_queues_a_model_change_on_the_same_instance_and_session() {
+    verify_managed_acp(false).await;
+}
+
+#[tokio::test]
+async fn managed_acp_stops_the_delivered_turn_without_replaying_it() {
+    verify_managed_acp(true).await;
+}
+
+async fn verify_managed_acp(stop: bool) {
+    use sha2::{Digest, Sha256};
+
+    let (mut fixture, state, server) = jobs_fixture(None).await;
+    let service = fixture.service.clone();
+    let program = state.root.join("acp-worker-fixture");
+    let bytes = b"#!/bin/false\n";
+    std::fs::write(&program, bytes).unwrap();
+    let policy = json!({
+        "allow": [],
+        "local": [{
+            "name": "Worker-fixture",
+            "version": "1",
+            "license": "MIT",
+            "program": program,
+            "sha256": format!("{:x}", Sha256::digest(bytes)),
+            "args": ["literal"],
+            "env": {},
+            "keyEnv": "ACP_KEY",
+            "models": ["first", "second"],
+        }],
+    });
+    std::fs::write(
+        service.config.data_dir.join("acp-policy.json"),
+        policy.to_string(),
+    )
+    .unwrap();
+    let profiles = Provider::Acp
+        .driver()
+        .api_key_providers(&service)
+        .await
+        .unwrap();
+    let revision = text(&profiles[0], "id");
+    let mut instances = Vec::new();
+    for name in ["Other", "Selected"] {
+        let account = service
+            .accounts
+            .connect_api_key(
+                &service,
+                Provider::Acp,
+                name,
+                revision,
+                &format!("synthetic-acp-worker-{name}"),
+                None,
+            )
+            .await
+            .unwrap();
+        instances.push(account.id);
+    }
+
+    let model = format!("{}/first", instances[1]);
+    let agent = service
+        .agent_fixture(
+            json!({
+                "name": "ACP fixture",
+                "provider": "acp",
+                "model": model,
+                "reasoning": "",
+                "access": {"sandbox": "yolo", "backend": "firecracker", "installation": false},
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let chat = service
+        .chat_create(json!({"agentId": agent["id"]}))
+        .await
+        .unwrap();
+    let chat = text(&chat, "id");
+    let first = message("Run a managed ACP turn");
+    service.chat_send(chat, first.clone()).await.unwrap();
+    fixture.start().await;
+    let run = fixture.chat_run(chat).await;
+    let running = fixture
+        .until(&run, |run| run["sessionId"] == "fixture-session")
+        .await;
+    fixture.until_first_message_delivered(chat).await;
+    let lease = service
+        .accounts
+        .lease(&service, &run)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(lease.provider, Provider::Acp);
+    assert_eq!(lease.account_id, instances[1]);
+    assert_eq!(lease.model, model);
+    assert_eq!(
+        running["snapshot"]["nativeConfiguration"]["revision"],
+        revision
+    );
+
+    let check_plan = |plan: &Value, message: &Value, model: &str| {
+        let chat = &plan["chat"];
+        assert_eq!(plan["backend"], "firecracker");
+        assert_eq!(chat["sandbox"], "yolo");
+        assert_eq!(chat["provider"], "acp");
+        assert_eq!(chat["model"], model);
+        assert_eq!(chat["execution"]["messageId"], message["id"]);
+        assert_eq!(chat["nativeConfigurationRevision"], revision);
+        assert_eq!(chat["acpProfile"], revision);
+        let servers = chat["acpMcp"].as_array().unwrap();
+        assert!(
+            servers
+                .iter()
+                .any(|server| server["name"] == "cairn_workspace")
+        );
+        assert!(
+            !servers
+                .iter()
+                .any(|server| server["name"] == "cairn_installation")
+        );
+        assert!(!plan.to_string().contains("synthetic-acp-worker-"));
+    };
+    let plan = state.turns.lock().await[0].0.clone();
+    check_plan(&plan, &first, &model);
+    assert!(plan["chat"]["sessionId"].is_null());
+
+    if stop {
+        let relay = common::relay_fixture::context(&service).await;
+        fixture
+            .stop_chat(&reqwest::Client::new(), chat, text(&relay, "value"))
+            .await;
+        let cancelled = fixture
+            .until(&run, |run| run["status"] == "cancelled")
+            .await;
+        // A delivered prompt must never become eligible for one-click replay.
+        assert_eq!(cancelled["resumeAvailable"], false);
+        assert!(text(&cancelled, "error").contains("Send a new message"));
+        assert_eq!(cancelled["sessionId"], "fixture-session");
+        assert_eq!(
+            std::fs::read_to_string(state.root.join("stopped-turn")).unwrap(),
+            plan["turnId"]
+        );
+        assert_eq!(state.turns.lock().await.len(), 1);
+    } else {
+        // Keep the environment alive across turns through the actual workspace gateway.
+        let job = workspace_call(
+            &plan,
+            "start_job",
+            json!({
+                "name": "ACP fixture",
+                "command": "while [ ! -e finish-job ]; do sleep 0.05; done",
+            }),
+            71,
+        )
+        .await;
+        assert!(job["jobId"].is_string());
+        let mut refused = message("Change the instance");
+        refused["model"] = format!("{}/second", instances[0]).into();
+        let error = service.chat_send(chat, refused).await.unwrap_err();
+        assert!(error.message.contains("change an ACP instance"));
+
+        let next_model = format!("{}/second", instances[1]);
+        let mut next = message("Continue on another model");
+        next["mode"] = "queue".into();
+        next["model"] = next_model.clone().into();
+        service.chat_send(chat, next.clone()).await.unwrap();
+        assert_eq!(state.turns.lock().await.len(), 1);
+        std::fs::write(state.root.join("finish-provider"), []).unwrap();
+        let completed = fixture
+            .until(&run, |run| {
+                run["status"] == "succeeded" && run["summary"] == "Background completion observed"
+            })
+            .await;
+        assert_eq!(completed["sessionId"], "fixture-session");
+        std::fs::write(state.root.join("finish-job"), []).unwrap();
+        let turns = state.turns.lock().await;
+        assert_eq!(turns.len(), 2);
+        let resumed = &turns[1].0;
+        check_plan(resumed, &next, &next_model);
+        assert_eq!(resumed["id"], plan["id"]);
+        assert_ne!(resumed["turnId"], plan["turnId"]);
+        assert_eq!(resumed["chat"]["sessionId"], "fixture-session");
+    }
+
+    fixture.stop(false).await;
+    server.abort();
 }
 
 #[tokio::test]

@@ -90,7 +90,11 @@ pub async fn list(s: &Service, run: &Value) -> Result<Value> {
     let inventory = super::inventory(s).await?;
     let nodes = inventory
         .iter()
-        .filter(|node| node["revoked"] != true && crate::service::allowed(scope, text(node, "id")))
+        .filter(|node| {
+            node["revoked"] != true
+                && crate::coding_agent::catalog::compatible_node(run, node)
+                && crate::service::allowed(scope, text(node, "id"))
+        })
         .map(|node| {
             serde_json::to_value(NodeSummary {
                 backend: &node["capabilities"]["backend"],
@@ -300,6 +304,7 @@ pub(crate) fn require_destination(
     let backend = if native { "native" } else { "firecracker" };
     let profile = &crate::service::policy(&agent)["backend"];
     if record["revoked"] == true
+        || !crate::coding_agent::catalog::compatible_node(run, &record)
         || !super::agent_allows(&agent, node)
         || !crate::native::policy::supports(&run["snapshot"]["agent"], backend)
         || !(profile.is_null() || profile == "auto" || profile == backend)

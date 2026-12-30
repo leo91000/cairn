@@ -406,6 +406,9 @@ async fn provider_launch(
             Path::new("/opt/cairn-mbx/bin/cairn-resource"),
         );
     }
+    if provider == cairn_installation::provider::Provider::Acp && plan["backend"] == "firecracker" {
+        prompt["backend"] = "firecracker".into();
+    }
     if plan["backend"] == "native" {
         prompt["backend"] = "native".into();
         if let Some(jobs) = plan["nativeBuildJobs"].as_u64() {

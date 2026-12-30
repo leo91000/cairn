@@ -40,7 +40,7 @@ const READERS: usize = 4;
 
 /// The schema this release writes. To change it, bump this version and extend the
 /// upgrade in the transaction of `Store::open`.
-pub(crate) const DATABASE_VERSION: i64 = 52;
+pub(crate) const DATABASE_VERSION: i64 = 53;
 
 /// The oldest schema this release opens, upgrading it in place: the last release's.
 const OLDEST_VERSION: i64 = 50;
@@ -117,6 +117,59 @@ fn enable_wal(connection: &Connection, timeout: Duration) -> rusqlite::Result<()
     connection.busy_timeout(timeout)
 }
 
+/// SQLite cannot extend a CHECK in place. Keep the original table definitions,
+/// rowids (including message ordering), indexes and notification triggers.
+fn add_acp_provider(db: &Connection) -> Result<()> {
+    for table in [
+        "agents",
+        "coding_agent_accounts",
+        "account_leases",
+        "conversation_executions",
+        "chat_messages",
+    ] {
+        let sql: String = db.query_row(
+            "SELECT sql FROM sqlite_schema WHERE type='table' AND name=?",
+            [table],
+            |row| row.get(0),
+        )?;
+        let expanded = sql.replace(
+            "'opencode','antigravity')",
+            "'opencode','antigravity','acp')",
+        );
+        if expanded == sql {
+            if sql.contains("'antigravity','acp')") {
+                continue;
+            }
+            return Err(Error::bad("Unexpected coding agent provider constraint."));
+        }
+        let columns = db
+            .prepare("SELECT name FROM pragma_table_info(?) ORDER BY cid")?
+            .query_map([table], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .join(",");
+        let auxiliary = db.prepare(
+            "SELECT sql FROM sqlite_schema WHERE tbl_name=? AND type IN ('index','trigger') AND sql IS NOT NULL ORDER BY rowid"
+        )?.query_map([table], |row| row.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+
+        db.execute_batch(&format!(
+            "ALTER TABLE {table} RENAME TO pre_acp;
+             {expanded};
+             INSERT INTO {table}(rowid, {columns}) SELECT rowid,* FROM pre_acp;
+             DROP TABLE pre_acp;"
+        ))?;
+        for statement in auxiliary {
+            db.execute_batch(&statement)?;
+        }
+    }
+
+    if db.prepare("PRAGMA foreign_key_check")?.exists([])? {
+        return Err(Error::bad(
+            "Foreign key violation while upgrading coding agents.",
+        ));
+    }
+    Ok(())
+}
+
 impl Store {
     pub fn open(directory: &Path) -> Result<Self> {
         std::fs::create_dir_all(directory)?;
@@ -133,6 +186,10 @@ impl Store {
         writer.busy_timeout(Duration::from_secs(30))?;
         writer.pragma_update(None, "foreign_keys", true)?;
         if version != DATABASE_VERSION {
+            // Keep references from other tables pointing at their original names
+            // while rebuilding provider constraints. These settings are connection-local.
+            writer.pragma_update(None, "foreign_keys", false)?;
+            writer.pragma_update(None, "legacy_alter_table", true)?;
             let tx = writer.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
 
@@ -143,7 +200,10 @@ impl Store {
                 if version == OLDEST_VERSION {
                     tx.execute_batch(crate::chats::goals::SCHEMA)?;
                 }
-                tx.execute_batch(crate::plugins::samples::SCHEMA)?;
+                if version < 52 {
+                    tx.execute_batch(crate::plugins::samples::SCHEMA)?;
+                }
+                add_acp_provider(&tx)?;
                 tx.pragma_update(None, "user_version", DATABASE_VERSION)?;
             } else if version != DATABASE_VERSION {
                 let empty = version == 0
@@ -211,6 +271,8 @@ CREATE INDEX IF NOT EXISTS events_steps ON events(chat_id,json_extract(payload,'
                 tx.pragma_update(None, "user_version", DATABASE_VERSION)?;
             }
             tx.commit()?;
+            writer.pragma_update(None, "legacy_alter_table", false)?;
+            writer.pragma_update(None, "foreign_keys", true)?;
         }
 
         // Also refuse a file that carries the current version without its tables.

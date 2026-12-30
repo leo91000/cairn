@@ -1,3 +1,4 @@
+import { createHash, randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { writeFile } from 'node:fs/promises'
 import path from 'node:path'
@@ -5,9 +6,11 @@ import { renderedTextContrast } from '../fixtures/text-contrast'
 import { codexSignInMode, limits, seedCodexAccount } from './accounts'
 import {
   signIn as authenticateWorkspace,
+  createAgent,
   expect,
   expectSingleScroll,
   isolatedWorkspaceTest,
+  openAgentSection,
   test,
   useRelayForHttpMocks,
   workspacePath,
@@ -18,6 +21,183 @@ async function signIn(page: import('@playwright/test').Page) {
   await page.goto(workspacePath('/connections'))
   await authenticateWorkspace(page)
 }
+
+test('ACP preparation needs an explicit catalog choice and changing profile clears its key', async ({ page }) => {
+  await useRelayForHttpMocks(page)
+  const digest = 'a'.repeat(64)
+  let providers = [
+    { id: 'gemini-0.74.1', name: `Google Gemini CLI · gemini-0.74.1 · Apache-2.0 · ZIP from https://example.test/gemini-0.74.1.zip · SHA-256 ${digest} · Linux x86-64 Firecracker · YOLO` },
+    { id: 'vibe-3.2.9', name: `Mistral Vibe · vibe-3.2.9 · Apache-2.0 · ZIP from https://example.test/vibe-3.2.9.zip · SHA-256 ${digest} · Linux x86-64 Firecracker · YOLO` },
+    { id: 'qualification-only-kiro-3.14.0', name: 'AWS Kiro CLI · 3.14.0 · Tool discovery not qualified' },
+    { id: `local-${digest}`, name: `Local · Example · v1 · Linux x86-64 · SHA-256 ${digest}` },
+  ]
+  const account = {
+    id: 'e7fe8bd2-52fc-4ed1-bf96-ef58d79bd908',
+    name: 'Review',
+    provider: 'acp',
+    modelProvider: 'vibe-3.2.9',
+    modelProviderName: providers[1].name,
+    enabled: true,
+    state: 'ready',
+    status: 'ready',
+    activeChatIds: [],
+    maxConcurrentRuns: 1,
+  }
+  const submissions: unknown[] = []
+  await page.route('**/api/accounts/providers/acp', route => route.fulfill({ json: { kind: 'available', providers } }))
+  await page.route('**/api/accounts', (route) => {
+    if (route.request().method() === 'POST') {
+      submissions.push(route.request().postDataJSON())
+      return route.fulfill({ json: { kind: 'connected', account } })
+    }
+
+    return route.fulfill({ json: { accounts: submissions.length ? [account] : [], signIn: null } })
+  })
+  await signIn(page)
+  await page.getByRole('button', { name: 'Add account', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: 'Add an account' })
+  await dialog.getByRole('radio', { name: /^ACP/ }).click()
+  await dialog.getByLabel('Instance name').fill('Review')
+  const search = dialog.getByRole('searchbox', { name: 'Search ACP catalog' })
+  const key = dialog.getByLabel('API key', { exact: true })
+  const connect = dialog.getByRole('button', { name: 'Prepare and connect instance' })
+  await expect(key).toBeDisabled()
+  await expect(connect).toBeDisabled()
+  await search.fill('Kiro')
+  await expect(dialog.getByRole('radio', { name: /Unavailable for connection.*Kiro/ })).toBeDisabled()
+  await expect(key).toBeDisabled()
+  await expect(connect).toBeDisabled()
+  await search.clear()
+  await dialog.getByRole('radio', { name: /Gemini CLI/ }).check()
+  await expect(dialog.getByText(/Gemini CLI/)).toContainText(digest)
+  expect(await dialog.getByText(/Gemini CLI/).evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true)
+  await key.fill('synthetic-gemini')
+  await search.fill('Mistral 3.2.9')
+  await expect(dialog.getByRole('radio', { name: /Gemini CLI/ })).toHaveCount(0)
+  await expect(key).toHaveValue('')
+  await expect(key).toBeDisabled()
+  await dialog.getByRole('radio', { name: /Vibe/ }).check()
+  await key.fill('synthetic-vibe')
+  expect(submissions).toEqual([])
+  await connect.click()
+  await expect(dialog).toHaveCount(0)
+  expect(submissions).toEqual([{
+    provider: 'acp',
+    name: 'Review',
+    modelProvider: 'vibe-3.2.9',
+    apiKey: 'synthetic-vibe',
+  }])
+
+  // An unavailable saved release must never silently select the first remaining profile.
+  providers = providers.slice(0, 1)
+  await page.getByRole('region', { name: 'ACP accounts' }).getByRole('button', { name: /^Review,/ }).click()
+  await page.getByRole('button', { name: 'Replace API key' }).click()
+  const replacement = page.getByRole('dialog', { name: 'Replace API key' })
+  await expect(replacement).toContainText('The saved profile is unavailable')
+  await expect(replacement.getByLabel('API key', { exact: true })).toBeDisabled()
+  await expect(replacement.getByRole('button', { name: 'Replace API key' })).toBeDisabled()
+})
+
+isolatedWorkspaceTest('ACP connects a local profile and pins the chosen instance through agent creation and chat', async ({ page, workspace }) => {
+  isolatedWorkspaceTest.setTimeout(60000)
+  const { dataDir } = workspace.service.config
+  const program = path.join(dataDir, 'local-acp-fixture')
+  // This journey stops at admission. Preparing the profile must never execute it.
+  const bytes = '#!/bin/false\n'
+  const sha256 = createHash('sha256').update(bytes).digest('hex')
+  await writeFile(program, bytes, { mode: 0o700 })
+  const local = {
+    name: 'LocalFixture',
+    version: '1.0.0',
+    license: 'MIT',
+    program,
+    sha256,
+    args: [],
+    env: {},
+    keyEnv: 'ACP_FIXTURE_KEY',
+    models: ['alpha', 'beta'],
+  }
+  await writeFile(path.join(dataDir, 'acp-policy.json'), JSON.stringify({
+    allow: [],
+    local: [local, { ...local, env: { ACP_REGION: 'private-test-region' } }],
+  }))
+
+  await signIn(page)
+  await page.getByRole('button', { name: 'Add account', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: 'Add an account' })
+  await dialog.getByRole('radio', { name: /^ACP/ }).click()
+  await dialog.getByLabel('Instance name').fill('Review')
+  const revisions = dialog.getByRole('radio', { name: /LocalFixture 1\.0\.0/ })
+  await expect(revisions).toHaveCount(2)
+  const { providers } = await workspace.api('/api/accounts/providers/acp')
+  expect(providers[0].id).not.toBe(providers[1].id)
+  for (const { id } of providers)
+    await expect(dialog.getByRole('radio', { name: new RegExp(id) })).toHaveCount(1)
+  await expect(dialog).not.toContainText('private-test-region')
+  await revisions.first().check()
+  await expect(dialog).toContainText(sha256)
+  await expect(dialog.getByRole('radio', { name: /Gemini CLI|Mistral Vibe|Kiro CLI/ })).toHaveCount(0)
+  await dialog.getByLabel('API key', { exact: true }).fill('synthetic-review-key')
+  await dialog.getByRole('button', { name: 'Prepare and connect instance' }).click()
+  await expect(dialog).toHaveCount(0)
+  await expect(page.getByRole('region', { name: 'ACP accounts' })).toContainText('Review')
+  const { accounts } = await workspace.api('/api/accounts')
+  const review = accounts.find((account: { provider: string }) => account.provider === 'acp')
+  expect(review).toMatchObject({ name: 'Review', modelProvider: expect.stringMatching(/^local-[a-f0-9]{64}$/) })
+  expect(JSON.stringify(accounts)).not.toContain('synthetic-review-key')
+  const { account: other } = await workspace.api('/api/accounts', 'POST', {
+    provider: 'acp',
+    name: 'Other',
+    modelProvider: review.modelProvider,
+    apiKey: 'synthetic-other-key',
+  })
+
+  await page.goto(workspacePath('/agents/new'))
+  await page.getByLabel('Name', { exact: true }).fill('Local reviewer')
+  const picker = page.getByRole('button', { name: /^Agent, model, reasoning and speed/ })
+  const menu = page.getByRole('dialog', { name: 'Agent & model' })
+  await picker.click()
+  await menu.getByRole('radio', { name: 'ACP', exact: true }).click()
+  await expect(menu.getByRole('radio', { name: 'Other · beta' })).toHaveAttribute('aria-checked', 'false')
+  const selected = menu.getByRole('radio', { name: 'Review · beta' })
+  await expect(selected).toHaveAccessibleDescription(/LocalFixture 1\.0\.0/)
+  await selected.click()
+  await menu.getByRole('button', { name: 'Close', exact: true }).click()
+  await page.getByRole('button', { name: 'Choose Firecracker VM and machines' }).click()
+  await page.getByRole('combobox', { name: 'Agent execution backend' }).click()
+  await expect(page.getByRole('option', { name: /Native process/ })).toBeDisabled()
+  await page.getByRole('option', { name: 'Firecracker VM', exact: true }).click()
+  await page.getByRole('switch', { name: 'Can run its conversations on Current runner' }).check()
+  await openAgentSection(page, 'Model')
+  const agentId = await createAgent(page)
+  expect(await workspace.api(`/api/agents/${agentId}`)).toMatchObject({
+    provider: 'acp',
+    model: `${review.id}/beta`,
+    access: { backend: 'firecracker', sandbox: 'yolo' },
+  })
+
+  const chat = await workspace.api('/api/chats', 'POST', { agentId })
+  await page.goto(workspacePath(`/chats/${chat.id}`))
+  await picker.click()
+  await expect(selected).toHaveAttribute('aria-checked', 'true')
+  await expect(menu.getByRole('radio', { name: 'Review · alpha' })).toBeVisible()
+  await expect(menu.getByRole('radio', { name: /Other ·/ })).toHaveCount(0)
+  await expect(workspace.api(`/api/chats/${chat.id}/messages`, 'POST', {
+    id: randomUUID(),
+    text: 'Attempt to change instances',
+    provider: 'acp',
+    model: `${other.id}/beta`,
+  })).rejects.toThrow(/Start another conversation to change an ACP instance/)
+
+  await writeFile(path.join(dataDir, 'acp-policy.json'), JSON.stringify({ allow: [] }))
+  await expect(workspace.api(`/api/chats/${chat.id}/messages`, 'POST', {
+    id: randomUUID(),
+    text: 'Attempt to use a revoked profile',
+    provider: 'acp',
+    model: `${review.id}/beta`,
+  })).rejects.toThrow(/ACP policy/)
+  expect((await workspace.api(`/api/chats/${chat.id}`)).execution).toBeNull()
+})
 
 isolatedWorkspaceTest('paused account quota-window labels meet AA contrast in both themes', async ({ page, workspace }) => {
   await seedCodexAccount(workspace, 'Travel', limits(20, 50), { enabled: false })

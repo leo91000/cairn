@@ -41,7 +41,7 @@ data class ChatMessage(
     init {
         require(createdAt in 0L..9007199254740991L)
         require(Regex("^(queue|steer)\$").containsMatchIn(mode))
-        require(Regex("^(|codex|claude|opencode|antigravity)\$").containsMatchIn(provider))
+        require(Regex("^(|codex|claude|opencode|antigravity|acp)\$").containsMatchIn(provider))
         require(Regex("^(queued|sending|delivered|cancelled)\$").containsMatchIn(status))
     }
 }

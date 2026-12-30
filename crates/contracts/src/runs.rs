@@ -54,14 +54,14 @@ pub struct ExecutionState {
     #[serde(default)]
     #[schemars(
         with = "Option<String>",
-        pattern("^(codex|claude|opencode|antigravity)$")
+        pattern("^(codex|claude|opencode|antigravity|acp)$")
     )]
     #[ts(optional = nullable)]
     pub account_required: Option<AgentProvider>,
     #[serde(default)]
     #[schemars(
         with = "Option<String>",
-        pattern("^(codex|claude|opencode|antigravity)$")
+        pattern("^(codex|claude|opencode|antigravity|acp)$")
     )]
     #[ts(optional = nullable)]
     pub provider: Option<AgentProvider>,

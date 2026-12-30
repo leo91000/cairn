@@ -820,8 +820,10 @@ fn detach_environment_in(
         chat.lifecycle == cairn_contracts::ConversationLifecycle::Active && !chat.paused
     });
     let replay_refused = checkpoint.antigravity_replay_refused_for(&run)
-        || (run["snapshot"]["agent"]["provider"] == "antigravity"
-            && run["retry"]["cause"]["startup"] == false
+        || (matches!(
+            run["snapshot"]["agent"]["provider"].as_str(),
+            Some("antigravity" | "acp")
+        ) && run["retry"]["cause"]["startup"] == false
             && run["retry"]["nextAttemptAt"].is_number());
     let native_replay_refused = checkpoint.native_replay_refused();
     let claimed_wait = checkpoint.wait_launch_claimed(&run);

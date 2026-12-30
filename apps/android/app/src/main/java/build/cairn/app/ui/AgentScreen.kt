@@ -833,7 +833,7 @@ private fun AgentPage(
                         unpublished,
                         errors.keys + listOfNotNull(errorSection),
                         changes.toSet(),
-                        state.modelCatalog("codex").models,
+                        state.modelCatalog(displayDraft.agent.provider).models,
                         people,
                         grantsLoaded,
                         grantsError,
@@ -937,8 +937,11 @@ private fun AgentPage(
                             change = ::update,
                         )
                     AgentSection.Sandbox ->
-                        SandboxSection(draft.agent.access.sandbox, draft.agent.access.backend) {
-                            value ->
+                        SandboxSection(
+                            draft.agent.access.sandbox,
+                            draft.agent.access.backend,
+                            acp = draft.agent.provider == ACP,
+                        ) { value ->
                             access { it.copy(sandbox = value) }
                         }
                     AgentSection.Powers ->
@@ -978,6 +981,8 @@ private fun AgentPage(
                             !creating && !dirty,
                             saved = baseline.takeUnless { creating && creation.id.isBlank() },
                             startingFallback = startingFallback,
+                            resources = resources,
+                            open = ::show,
                             openConnections = { navigate("connections") },
                         ) {
                             navigate(

@@ -1302,3 +1302,22 @@ fn antigravity_settings_only_add_deny_rules_and_the_terminal_sandbox() {
         );
     }
 }
+
+#[tokio::test]
+async fn deleted_acp_account_does_not_hide_existing_conversation_history() {
+    with_db(|db| {
+        let id = agent(db, "codex")?;
+        let model = format!("{id}/approved");
+        let previous = json!({
+            "snapshot": {
+                "agent": { "id": id, "provider": "acp", "model": model }
+            }
+        });
+        let saved = next_selection(db, &id.to_string(), Some(&previous))?.unwrap();
+        assert_eq!(saved.model, model);
+        let mut next = previous.clone();
+        assert!(freeze_message(db, &mut next, Some(&previous), &json!({})).is_err());
+        Ok(())
+    })
+    .await;
+}

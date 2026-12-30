@@ -49,6 +49,8 @@ class AccountsDeviceTest {
         }
     }
 
+    @Test fun acpRequiresAnExplicitProfileAndClearsKeysBetweenProfiles() = compose.connectAcp()
+
     @Test
     fun claudeAccountSignsInWithAuthorizationCode() {
         MockWebServer().use { server ->

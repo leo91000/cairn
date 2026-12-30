@@ -71,6 +71,65 @@ abstract class ModelPickerCases {
         }
     }
 
+    private val acpCatalog =
+        ModelCatalog(
+            connected = true,
+            models =
+                listOf(
+                    CodingAgentModel(model = "work/fast", displayName = "Work Fast"),
+                    CodingAgentModel(model = "personal/fast", displayName = "Personal Fast"),
+                    CodingAgentModel(model = "work/pro", displayName = "Work Pro"),
+                ),
+        )
+
+    @Test
+    fun acpAgentRequiresSelectingAnInstanceEvenWithALoadedCatalog() {
+        var model by mutableStateOf("")
+        compose.setContent {
+            CairnTheme {
+                SurfaceForTest {
+                    ModelPicker(acpCatalog, model, "", provider = ACP, field = true) { next, _ ->
+                        model = next
+                    }
+                }
+            }
+        }
+        compose.onNodeWithTag("model-picker").performClick()
+        compose.runOnIdle { assertEquals("", model) }
+        compose.onNodeWithText("Personal Fast").performScrollTo().performClick()
+        compose.runOnIdle { assertEquals("personal/fast", model) }
+        compose.onNodeWithTag("reasoning-slider").assertDoesNotExist()
+        compose.onNodeWithTag("follow-default-toggle").assertDoesNotExist()
+    }
+
+    @Test
+    fun acpConversationOnlyOffersModelsFromItsAssignedInstance() {
+        var model by mutableStateOf("")
+        compose.setContent {
+            CairnTheme {
+                SurfaceForTest {
+                    ModelPicker(
+                        acpCatalog,
+                        model,
+                        "",
+                        defaultModel = "work/fast",
+                        provider = ACP,
+                        inherit = true,
+                        conversationDefault = true,
+                    ) { next, _ ->
+                        model = next
+                    }
+                }
+            }
+        }
+        compose.onNodeWithTag("model-picker").performClick()
+        compose.onNodeWithText("Personal Fast").assertDoesNotExist()
+        compose.onNodeWithText("Work Pro").performScrollTo().performClick()
+        compose.runOnIdle { assertEquals("work/pro", model) }
+        compose.onNodeWithText("Work Fast").performScrollTo().performClick()
+        compose.runOnIdle { assertEquals("", model) }
+    }
+
     @Test
     fun reasoningSliderRespondsToTouch() {
         var result = "high"
