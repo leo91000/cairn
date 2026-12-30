@@ -2725,6 +2725,84 @@ async fn bot_history_rotation_is_silent_and_a_new_same_second_comment_is_deliver
 }
 
 #[tokio::test]
+async fn incomplete_head_changes_withdraw_success_on_all_project_aliases() {
+    for mode in ["shared", "direct", "group"] {
+        let f = Fixture::new().await;
+        let alias = add_project(&f, "git@github.com:fixture/repo.git").await;
+        let mut node = pr_checks::follow_pr();
+        f.github.state(&json!({"pr": node}));
+        let read = json!({
+            "type": "github_follow",
+            "kind": "pull",
+            "number": 7,
+            "projectId": f.project,
+        });
+        f.schedule(read.clone()).await;
+        let mut other = item(&f, "link");
+        other["projectId"] = alias.into();
+        change(&f, "alice", other.clone()).await;
+        poll_once(&f.s).await.unwrap();
+        other["action"] = "remind".into();
+        other["events"] = json!(["success"]);
+        change(&f, "alice", other).await;
+        let checks = pr_checks::check("CI", "COMPLETED", Some("SUCCESS"), true);
+        node["commits"] = pr_checks::pr(&[checks], &["CI"])["commits"].clone();
+        f.github.state(&json!({"pr": node}));
+        poll_once(&f.s).await.unwrap();
+        f.schedule(read.clone()).await;
+        assert_eq!(
+            list(&f.s, "alice", "alertsOnly=true").await["links"][0]["alerts"],
+            json!(["success"])
+        );
+
+        let mut final_pr = node.clone();
+        final_pr["timelineItems"] = Value::Null;
+        node["headRefOid"] = "2".repeat(40).into();
+        node["commits"]["nodes"][0]["commit"]["oid"] = "2".repeat(40).into();
+        f.github.state(&json!({"pr": node, "finalPr": final_pr}));
+        match mode {
+            "shared" => {
+                change(&f, "alice", item(&f, "refresh")).await;
+                poll_once(&f.s).await.unwrap();
+            }
+            "direct" => {
+                let input = json!({
+                    "conditions": [read],
+                    "reason": "Read the latest PR",
+                    "timeoutSeconds": 420,
+                });
+                let error = wait_for::schedule(&f.s, &f.token, &input)
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.status, 409);
+            }
+            _ => {
+                let task = f.target().await;
+                let finished = json!({"type": "task_finished", "chatId": task["chatId"]});
+                let group = f.group("all", vec![read, finished]).await.unwrap();
+                assert_eq!(
+                    group["wakeup"]["members"][0]["observation"]["state"],
+                    "unavailable"
+                );
+            }
+        }
+
+        let view = list(&f.s, "alice", &format!("chatId={}", f.chat)).await;
+        let links = view["links"].as_array().unwrap();
+        assert_eq!(links.len(), 2);
+        for link in links {
+            assert_eq!(link["unavailable"], true, "{mode}: {link}");
+            assert!(link["headSha"].is_null());
+            assert!(link["checks"].is_null());
+        }
+        assert_eq!(
+            list(&f.s, "alice", "alertsOnly=true").await["links"],
+            json!([])
+        );
+    }
+}
+
+#[tokio::test]
 async fn shared_refresh_remembers_a_reverted_push_before_delivering_comments() {
     for incomplete in [false, true] {
         let f = Fixture::new().await;

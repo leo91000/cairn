@@ -834,13 +834,25 @@ pub async fn schedule(s: &Service, bearer: &str, raw: &Value) -> Result<Value> {
     let checks = stream::iter(checks)
         .map(|(index, condition)| {
             let run = &run;
+            let request = &request;
             async move {
                 let observed = conditions::observe(s, run, &condition).await?;
                 if !grouped
                     && let Some(value) = &observed.result
                     && value["state"] == "unavailable"
                 {
-                    return Err(Error::conflict(text(value, "message").to_owned()));
+                    let message = text(value, "message").to_owned();
+                    if value["type"] == "github_follow" && value["headSha"].is_string() {
+                        let token = bearer.to_owned();
+                        let request = request.clone();
+                        s.store
+                            .transaction(move |db| {
+                                let (run, _) = registering(db, &token, &request)?;
+                                crate::chats::github::rejected_read(db, &run, &condition, &observed)
+                            })
+                            .await?;
+                    }
+                    return Err(Error::conflict(message));
                 }
                 Ok((index, observed))
             }

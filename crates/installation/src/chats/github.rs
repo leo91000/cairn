@@ -848,46 +848,92 @@ fn reconcile_checks(
     Ok(())
 }
 
+enum Evidence<'a> {
+    Snapshot(&'a Snapshot),
+    Superseded(&'a str),
+    Partial(&'a Value),
+}
+
+/// A direct read can be rejected before registration. Preserve only the
+/// withdrawal of disproved evidence, never create a link or arm a watch.
+pub(crate) fn rejected_read(
+    db: &Db<'_>,
+    run: &Value,
+    condition: &WaitCondition,
+    observed: &conditions::Observed,
+) -> Result<()> {
+    if !followed(condition) || newer_read(db, run, condition, observed.started_at)? {
+        return Ok(());
+    }
+    let request = waits::condition_wire(condition);
+    if let Some(source) = &observed.source
+        && let Some(result) = &observed.result
+        && result["state"] == "unavailable"
+        && result["headSha"].is_string()
+    {
+        source.authorize(db, run, &request)?;
+        refresh_aliases(db, run, &request, Evidence::Partial(result))?;
+    }
+    Ok(())
+}
+
 /// A contradictory observation invalidates a second project's old summary.
 /// Fetch its replacement under that link's own project and account grants.
 fn refresh_aliases(
     db: &Db<'_>,
     run: &Value,
     request: &Value,
-    current: Option<&Snapshot>,
-    superseded_head: Option<&str>,
+    evidence: Evidence<'_>,
 ) -> Result<()> {
     let Ok(repo) = repository(db, run, request) else {
         return Ok(());
     };
-    if current.is_some_and(|item| !item.repository.eq_ignore_ascii_case(&repo)) {
-        return Ok(());
+    match evidence {
+        Evidence::Snapshot(item) if !item.repository.eq_ignore_ascii_case(&repo) => return Ok(()),
+        Evidence::Partial(raw)
+            if !text(raw, "repository").eq_ignore_ascii_case(&repo)
+                || raw["kind"] != request["kind"]
+                || raw["number"] != request["number"] =>
+        {
+            return Ok(());
+        }
+        _ => {}
     }
     record_read(db, run, &repo, request)?;
     let prefix = format!("{LINKS}{}:", text(run, "chatId"));
     for (key, mut other) in db.keys_as::<Link>(&prefix)? {
         let previous = &other.item;
-        if request["projectId"] == previous.project_id
+        let original = request["projectId"] == previous.project_id;
+        if (original && !matches!(evidence, Evidence::Partial(_)))
             || !matches_item(request, previous)
             || !previous.repository.eq_ignore_ascii_case(&repo)
             || other.authorize(db, run).is_err()
         {
             continue;
         }
-        let contradicted = if let Some(head) = superseded_head {
+        let different_head = |head: &str| {
             previous
                 .head_sha
                 .as_ref()
                 .is_none_or(|old| !head.eq_ignore_ascii_case(old))
-        } else if let Some(item) = current {
-            previous.head_sha != item.head_sha
-                || previous.status != item.status
-                || previous.checks != item.checks
-                || previous.review != item.review
-                || previous.mergeable != item.mergeable
-                || previous.blocking != item.blocking
-        } else {
-            continue;
+        };
+        let contradicted = match evidence {
+            Evidence::Superseded(head) => different_head(head),
+            Evidence::Partial(raw) => {
+                original
+                    || raw["headSha"].as_str().is_some_and(different_head)
+                    || raw["intermediateHeadSha"]
+                        .as_str()
+                        .is_some_and(different_head)
+            }
+            Evidence::Snapshot(item) => {
+                previous.head_sha != item.head_sha
+                    || previous.status != item.status
+                    || previous.checks != item.checks
+                    || previous.review != item.review
+                    || previous.mergeable != item.mergeable
+                    || previous.blocking != item.blocking
+            }
         };
         // Fence in-flight reads even when the visible summary agrees or
         // does not exist yet. A hidden origin stores no timestamp of its own.
@@ -940,15 +986,19 @@ pub(crate) fn observe_wait(
     // A hidden origin suppresses inference, never the withdrawal of
     // contradicted evidence on another independently authorized link.
     if let Some((snapshot, _)) = &snapshot {
-        refresh_aliases(db, run, &request, Some(snapshot), None)?;
+        refresh_aliases(db, run, &request, Evidence::Snapshot(snapshot))?;
     } else if let Some(observation) = observed
         && let Some(result) = &observation.result
-        && result["state"] == "superseded"
-        && let Some(head) = result["currentHeadSha"].as_str()
         && let Some(source) = &observation.source
         && source.authorize(db, run, &request).is_ok()
     {
-        refresh_aliases(db, run, &request, None, Some(head))?;
+        if result["state"] == "superseded"
+            && let Some(head) = result["currentHeadSha"].as_str()
+        {
+            refresh_aliases(db, run, &request, Evidence::Superseded(head))?;
+        } else if result["state"] == "unavailable" && result["headSha"].is_string() {
+            refresh_aliases(db, run, &request, Evidence::Partial(result))?;
+        }
     }
     if let Some((snapshot, _)) = &snapshot
         && observed.is_some_and(|o| o.result.is_none())
@@ -2053,15 +2103,12 @@ async fn refresh(s: &Service, probe: Probe, request: Value, run: Value) -> Resul
                 && snapshot.baseline.is_object()
             {
                 link.pending.clear();
-                refresh_aliases(db, &run, &request, Some(&snapshot), None)?;
+                refresh_aliases(db, &run, &request, Evidence::Snapshot(&snapshot))?;
                 publish(&mut link, snapshot, source.clone());
                 reconcile_refresh(db, &run, &mut link, Some(raw), started_at)?;
             } else {
                 // A failed refresh also supersedes an older observation
                 // still waiting on another group member before registration.
-                if link.authorize(db, &run).is_ok() {
-                    record_read(db, &run, &link.item.repository, &request)?;
-                }
                 let partial = observed.and_then(|(source, raw)| {
                     if raw["state"] != "unavailable" || !raw["headSha"].is_string() {
                         return None;
@@ -2069,6 +2116,11 @@ async fn refresh(s: &Service, probe: Probe, request: Value, run: Value) -> Resul
                     link.source = Some(source);
                     Some(raw)
                 });
+                if let Some(raw) = &partial {
+                    refresh_aliases(db, &run, &request, Evidence::Partial(raw))?;
+                } else if link.authorize(db, &run).is_ok() {
+                    record_read(db, &run, &link.item.repository, &request)?;
+                }
                 reconcile_refresh(db, &run, &mut link, partial.as_ref(), started_at)?;
                 link.item.unavailable = true;
             }
