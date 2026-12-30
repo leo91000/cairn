@@ -577,6 +577,7 @@ fn load(db: &Db<'_>, id: &str) -> Result<(Conversation, Record)> {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Report {
     summary: String,
+    #[serde(deserialize_with = "test_objects")]
     tests: Vec<Test>,
     changed_tests: bool,
     files: Vec<String>,
@@ -591,12 +592,32 @@ struct Test {
     status: String,
 }
 
+// Serde structs also accept positional arrays. Require JSON objects at
+// both levels and keep the typed decoder's duplicate-field checks.
+fn test_objects<'de, D: serde::Deserializer<'de>>(
+    decoder: D,
+) -> std::result::Result<Vec<Test>, D::Error> {
+    let entries = Vec::<&serde_json::value::RawValue>::deserialize(decoder)?;
+    entries
+        .into_iter()
+        .map(|entry| {
+            if !entry.get().starts_with('{') {
+                return Err(serde::de::Error::custom("Expected a test object"));
+            }
+            serde_json::from_str(entry.get()).map_err(serde::de::Error::custom)
+        })
+        .collect()
+}
+
 fn parse_report(raw: &str, plan: &[String]) -> Option<Report> {
     let raw = raw.trim();
     let raw = raw
         .strip_prefix("```json")
         .and_then(|body| body.strip_suffix("```"))
         .unwrap_or(raw);
+    if !raw.trim_start().starts_with('{') {
+        return None;
+    }
     let mut report: Report = serde_json::from_str(raw).ok()?;
     if report.summary.trim().is_empty()
         || report.tests.len() != plan.len()

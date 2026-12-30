@@ -457,6 +457,17 @@ fn report() -> Value {
     })
 }
 
+#[test]
+fn positional_reports_and_test_entries_are_invalid() {
+    let plan = ["git diff --check".to_owned()];
+    let positional = json!(["Done", report()["tests"], false, [], 0, 0]);
+    assert!(parse_report(&positional.to_string(), &plan).is_none());
+
+    let mut nested = report();
+    nested["tests"] = json!([["git diff --check", "passed"]]);
+    assert!(parse_report(&nested.to_string(), &plan).is_none());
+}
+
 #[tokio::test]
 async fn only_matching_reports_count_and_selection_freezes_the_result() {
     let f = Fixture::new("local").await;
@@ -1050,13 +1061,19 @@ async fn a_revoked_checkpoint_node_only_blocks_the_trial_placed_there() {
 
     for status in [RunStatus::Succeeded, RunStatus::Failed] {
         let f = Fixture::new("local").await;
+        let first = id();
+        let other = id();
+        let mut profile = f.agent.clone();
+        profile["access"]["nodes"] = json!([first, other]);
+        profile["revision"] = id().into();
+        f.s.store.put_agent_fixture(profile).await.unwrap();
+
         let started = launch(&f).await;
         let [a, b] = candidates(&started);
         let parent = &started["chatId"];
         f.s.chat_tick(&HashSet::new()).await.unwrap();
-        let other = id();
         for (chat, outcome, node) in [
-            (&a, status, id()),
+            (&a, status, first),
             (&b, RunStatus::Succeeded, other.clone()),
         ] {
             finish(&f.s, chat, outcome, &report().to_string()).await;
