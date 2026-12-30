@@ -1603,6 +1603,24 @@ def range_step(operation, initial, conflicts, warnings):
     return before, after, before, after, protected
 
 
+def edited_upstream_moves(topic_head, tip, common, incoming, edited, warnings, deadline):
+    # If the incoming branch edited a file before or after an exact move,
+    # its endpoint blobs no longer match. Require a linear, bounded history
+    # with a unique move and no reuse or competing endpoint match.
+    exact, ambiguous = renames(common, incoming)
+    sources = (common.keys() - incoming.keys()) & edited
+    sources.difference_update(exact.values(), ambiguous)
+    targets = incoming.keys() - common.keys() - exact.keys() - ambiguous
+    if not sources or not targets:
+        return {}
+    try:
+        _, moved = topic_patches(tip, topic_head, warnings, deadline)
+    except Unavailable:
+        return {}
+    return {name: source for name, source in moved.items()
+            if source in sources and name in targets}
+
+
 def recorded_renames(topic_head, tip, moves, common, incoming, topic, merged, conflicts,
                      initial, warnings, deadline):
     # A topic edit can precede an exact rename in a separate commit. Its
@@ -1643,6 +1661,21 @@ def import_steps(topic_head, tip, integrated, prefix, nested, conflicts, initial
         incoming = tree(prefix, warnings)
         if not integrated:
             merged = merged.copy()
+        edited = {path for path in common.keys() & topic.keys() & initial.keys()
+                  if topic[path] != common[path] and path not in merged and path not in conflicts}
+        upstream = edited_upstream_moves(topic_head, tip, common, incoming, edited, warnings, deadline)
+        for target, source in upstream.items():
+            if target in initial or target in topic or target in conflicts:
+                continue
+            # Only translate a proven clean integration. Keep both paths
+            # visible if a conflict or resolution changed the merged bytes.
+            try:
+                check_merge(topic[source], common[source], incoming[target], merged.get(target),
+                            contents, deadline)
+            except (OSError, Unavailable):
+                continue
+            for entries in (initial, common, topic):
+                entries[target] = entries.pop(source)
         recorded_renames(topic_head, tip, moves, common, incoming, topic, merged, conflicts,
                          initial, warnings, deadline)
         yield common, incoming, topic, merged, conflicts
@@ -1787,6 +1820,8 @@ def replay_conflicts(topic, target, warnings, deadline):
     incoming = tree(target, warnings)
     common = tree(merge_base(topic, target), warnings)
     upstream, _ = renames(common, incoming)
+    upstream.update(edited_upstream_moves(topic, target, common, incoming, edits.keys(),
+                                          warnings, deadline))
     moved = set(moves.values()) | moves.keys()
     destinations = {source: name for name, source in upstream.items()
                     if name not in edits and name not in moved and source not in moved}
@@ -1795,8 +1830,8 @@ def replay_conflicts(topic, target, warnings, deadline):
         if len(patches) < 2:
             continue
         current = incoming.get(path)
-        # An exact upstream rename carries the same preimage to the new
-        # path. A competing destination, delete or re-add is not equivalent.
+        # Replay against the incoming bytes at a verified destination.
+        # A competing destination, delete or re-add is not equivalent.
         if (path in destinations and patches[0][0] == common[path]
                 and all(old and new for old, new in patches)):
             current = incoming[destinations[path]]

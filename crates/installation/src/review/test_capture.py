@@ -1629,6 +1629,59 @@ class Capture(unittest.TestCase):
     def test_upstream_rename_and_mode_change_of_topic_edit_is_not_local(self):
         self.check_upstream_rename_of_topic_edit(executable=True)
 
+    def prepare_edited_upstream_move(self, conflict=False):
+        middle = "b\nc\nd\ne\nf\ng\nh\ni\n"
+        self.write("a.txt", "a\n" + middle + "j\n")
+        base = self.commit("Extend file")
+        self.git("mv", "a.txt", "new.txt")
+        self.commit("Move upstream")
+        self.write("new.txt", "incoming\n" + middle + "j\n")
+        self.commit("Edit upstream")
+        self.git("switch", "-c", "topic", base)
+        self.write("a.txt", ("topic\n" if conflict else "a\n") + middle + "first\n")
+        self.commit("Earlier work")
+        self.before()
+        return middle
+
+    def check_edited_upstream_move(self, *command):
+        middle = self.prepare_edited_upstream_move()
+        self.git(*command, "main")
+        clean = self.after("progress")
+        self.assertEqual([], clean["files"])
+        self.assertEqual(["Unchanged upstream imports excluded."], clean["warnings"])
+        self.write("new.txt", "incoming\n" + middle + "second\n")
+        self.assert_only_moved_edit()
+
+    def assert_only_moved_edit(self):
+        view = self.after()
+        self.assertEqual(["Unchanged upstream imports excluded."], view["warnings"])
+        self.assertEqual(["new.txt"], [f["path"] for f in view["files"]])
+        edit = view["files"][0]
+        self.assertEqual(("modified", 1, 1), (edit["kind"], edit["added"], edit["removed"]))
+        self.assertEqual(["first", "second"], [line["text"] for line in edit["lines"][-2:]])
+
+    def test_merge_edited_upstream_move(self):
+        self.check_edited_upstream_move("merge", "--no-edit")
+
+    def test_rebase_edited_upstream_move(self):
+        self.check_edited_upstream_move("rebase")
+
+    def test_rebase_edits_during_turn_over_edited_upstream_move(self):
+        middle = self.prepare_edited_upstream_move()
+        self.write("a.txt", "a\n" + middle + "second\n")
+        self.commit("Local edit")
+        self.git("rebase", "main")
+        self.assert_only_moved_edit()
+
+    def test_edited_upstream_move_keeps_resolution(self):
+        middle = self.prepare_edited_upstream_move(conflict=True)
+        self.git("merge", "--no-edit", "main", status=1)
+        self.write("new.txt", "resolved\n" + middle + "first\n")
+        self.commit("Resolve conflict")
+        view = self.after()
+        self.assertIn("Mixed", str(view["warnings"]))
+        self.assertIn("resolved", str(view["files"]))
+
     def prepare_upstream_rename(self):
         self.git("mv", "a.txt", "new.txt")
         self.commit("Rename upstream")
