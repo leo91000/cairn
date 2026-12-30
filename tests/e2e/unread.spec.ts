@@ -428,14 +428,17 @@ isolatedWorkspaceTest('E acknowledges the focused Fil row after Tab and stays di
   const notesUnreadMore = unreadSection.locator(`[data-fil-key="chat:${notes.id}"]`).getByRole('button', { name: /^More actions for “/ })
   await notesUnreadMore.focus()
   await expect(notesUnreadMore).toBeFocused()
-  const observedNotes = (await workspace.api('/api/chats')).find((entry: { id: string }) => entry.id === notes.id)
   const notesWaitingMore = inbox.getByRole('region', { name: 'Waiting', exact: true }).locator(`[data-fil-key="chat:${notes.id}"]`).getByRole('button', { name: /^More actions for “/ })
 
   async function snoozeAndRestoreNotes() {
-    await workspace.api('/api/snoozes', 'POST', {
+    // Each restore advances the reminder's readAt, even on an otherwise unchanged conversation.
+    const observedNotes = (await workspace.api('/api/chats')).find((entry: { id: string }) => entry.id === notes.id)
+    const until = Date.now() + 60000
+    const snoozed = await workspace.api('/api/snoozes', 'POST', {
       chatId: notes.id,
-      action: { kind: 'snooze', finishedAt: observedNotes.readAt ?? observedNotes.updatedAt, until: Date.now() + 60000 },
+      action: { kind: 'snooze', finishedAt: observedNotes.readAt ?? observedNotes.updatedAt, until },
     })
+    expect(snoozed.snoozedUntil).toBe(until)
     await expect(notesWaitingMore).toBeFocused()
     await workspace.api('/api/snoozes', 'POST', { chatId: notes.id, action: { kind: 'restore' } })
     await expect(notesUnreadMore).toBeFocused()
