@@ -1344,7 +1344,7 @@ async fn settle_behind_write(
     error: Error,
     delay: Duration,
     change: impl FnOnce(&crate::store::Db<'_>, &str) -> Result<()> + Send + 'static,
-) {
+) -> std::ops::RangeInclusive<i64> {
     let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel();
     let store = service.store.clone();
@@ -1361,22 +1361,22 @@ async fn settle_behind_write(
     });
     entered_rx.await.unwrap();
 
-    let service = service.clone();
-    let settlement = tokio::spawn(async move {
-        record_failure(
-            &service,
-            &checkpoint,
-            &CancellationToken::new(),
-            &error,
-            &[],
-        )
-        .await
-        .unwrap();
-    });
+    let cancel = CancellationToken::new();
+    let settlement = record_failure(service, &checkpoint, &cancel, &error, &[]);
+    tokio::pin!(settlement);
+    // Only the writer should suspend this first poll, not Tokio's cooperative budget.
+    assert!(futures_util::poll!(tokio::task::unconstrained(&mut settlement)).is_pending());
+    assert!(
+        checkpoint.try_snapshot().is_none(),
+        "settlement must hold the checkpoint while waiting for the writer"
+    );
+
     tokio::time::sleep(delay).await;
+    let released_at = now();
     release_tx.send(()).unwrap();
     blocker.await.unwrap();
     settlement.await.unwrap();
+    released_at..=now()
 }
 
 #[tokio::test]
@@ -1726,6 +1726,27 @@ async fn provider_capacity_refund_requires_same_attempt_and_retry_cause() {
     service.shutdown.cancel();
 }
 
+// The writer charges elapsed time when it makes the decision. Reconstruct
+// that instant from the original deadline and one administrative pause.
+fn assert_pause_credit(
+    saved: &RunCheckpoint,
+    original_deadline: i64,
+    settlement: std::ops::RangeInclusive<i64>,
+) {
+    let observation = saved.administrative_pause_observation.as_ref().unwrap();
+    assert_eq!(
+        (observation.attempt.as_str(), observation.total_ms),
+        ("attempt", 30_000)
+    );
+
+    let remaining = saved.remaining_ms.flatten().unwrap();
+    let charged_at = original_deadline + 30_000 - remaining;
+    assert!(
+        settlement.contains(&charged_at),
+        "expected the budget to be charged during {settlement:?}, got {charged_at} ({remaining} ms left)"
+    );
+}
+
 #[tokio::test]
 async fn failure_settlement_rechecks_deadline_after_waiting_for_store() {
     let root = tempfile::tempdir().unwrap();
@@ -1772,7 +1793,9 @@ async fn failure_settlement_rechecks_deadline_after_waiting_for_store() {
     .unwrap();
     saved.store(&service.store, &resumed_id).await.unwrap();
     let checkpoint = Checkpoint::new(service.store.clone(), resumed_id.clone(), saved);
+    let original_deadline = checkpoint.deadline().unwrap();
     checkpoint.account_pause("attempt", 30_000);
+    let started = now();
     record_failure(
         &service,
         &checkpoint,
@@ -1782,16 +1805,12 @@ async fn failure_settlement_rechecks_deadline_after_waiting_for_store() {
     )
     .await
     .unwrap();
+    let settlement = started..=now();
     let persisted = RunCheckpoint::load(&service.store, &resumed_id)
         .await
         .unwrap()
         .unwrap();
-    let observation = persisted.administrative_pause_observation.unwrap();
-    assert_eq!(
-        (observation.attempt.as_str(), observation.total_ms),
-        ("attempt", 30_000)
-    );
-    assert!(persisted.remaining_ms.flatten().unwrap() > 89_000);
+    assert_pause_credit(&persisted, original_deadline, settlement);
     assert_eq!(
         service.store.run_state(&resumed_id).await.unwrap().status,
         RunStatus::Succeeded
@@ -1813,8 +1832,9 @@ async fn failure_settlement_rechecks_deadline_after_waiting_for_store() {
         .unwrap();
         saved.store(&service.store, &retry_id).await.unwrap();
         let checkpoint = Checkpoint::new(service.store.clone(), retry_id.clone(), saved);
+        let original_deadline = checkpoint.deadline().unwrap();
         checkpoint.account_pause("attempt", 30_000);
-        settle_behind_write(
+        let settlement = settle_behind_write(
             &service,
             checkpoint,
             Error::unavailable("transport interrupted"),
@@ -1837,11 +1857,7 @@ async fn failure_settlement_rechecks_deadline_after_waiting_for_store() {
             .unwrap();
         assert_eq!(paid.controller_recoveries(), 1);
         assert!(paid.has_controller_recovery_reservation());
-        assert_eq!(
-            paid.administrative_pause_observation.unwrap().total_ms,
-            30_000
-        );
-        assert!(paid.remaining_ms.flatten().unwrap() > 89_000);
+        assert_pause_credit(&paid, original_deadline, settlement);
     }
 
     service.shutdown.cancel();
