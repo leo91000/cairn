@@ -246,7 +246,7 @@ local function unavailable(message: string): any
     return { state = "unavailable", message = message }
 end
 
-local function observe(input: any, name: string, instance: string?, readChecks: any): any
+local function read(input: any, name: string, instance: string?, readChecks: any, observed: any): any
     local pull = input.kind == "pull"
     local watch = input.events ~= nil
     if watch and (not input.baseline or (pull and not github.sha(input.headSha))) then
@@ -267,7 +267,6 @@ local function observe(input: any, name: string, instance: string?, readChecks: 
     end
 
     local checks
-    local observed = {}
     if pull then
         -- Rules may be unavailable even though reviews and comments are readable.
         local ok, report = pcall(readChecks, observed)
@@ -288,6 +287,9 @@ local function observe(input: any, name: string, instance: string?, readChecks: 
         end
         if ok then
             checks = report
+            if report and report.currentHeadSha and report.currentHeadSha ~= observed.head then
+                observed.other = report.currentHeadSha
+            end
         end
     end
     local owner, repo = string.match(name, "^([^/]+)/(.+)$")
@@ -303,6 +305,30 @@ local function observe(input: any, name: string, instance: string?, readChecks: 
     end
     if item.state ~= "OPEN" and item.state ~= "CLOSED" and not (pull and item.state == "MERGED") then
         invalid()
+    end
+    if pull then
+        local head = github.sha(item.headRefOid)
+        if not head then
+            invalid()
+        end
+        observed.final = head
+        if input.headSha and github.sha(input.headSha) ~= head then
+            return {
+                state = "superseded",
+                repository = name,
+                kind = input.kind,
+                number = input.number,
+                status = string.lower(item.state),
+                headSha = github.sha(input.headSha),
+                currentHeadSha = head,
+                triggered = cairn.array({}),
+                display = {
+                    tone = "warning",
+                    title = "PR #" .. input.number .. " has a new head",
+                    detail = github.shortSha(head),
+                },
+            }
+        end
     end
     local label = (if pull then "PR #" else "Issue #") .. input.number
     local status = string.lower(item.state)
@@ -323,24 +349,14 @@ local function observe(input: any, name: string, instance: string?, readChecks: 
     }
     result.baseline.comments, changes.comments = comments(item.comments, previous.comments)
     if pull then
-        result.headSha = github.sha(item.headRefOid)
-        if not result.headSha then
-            invalid()
-        end
+        result.headSha = observed.final
         -- A shared snapshot has no pin of its own. Preserve evidence of a
         -- different head for any pinned mission it might satisfy, even when
         -- the final metadata already shows the original commit again.
         if observed.head and observed.head ~= result.headSha then
             result.intermediateHeadSha = observed.head
-        elseif checks and checks.currentHeadSha and checks.currentHeadSha ~= result.headSha then
-            result.intermediateHeadSha = checks.currentHeadSha
-        end
-        if input.headSha and github.sha(input.headSha) ~= result.headSha then
-            result.state = "superseded"
-            result.currentHeadSha = result.headSha
-            result.headSha = github.sha(input.headSha)
-            result.display = { tone = "warning", title = label .. " has a new head", detail = github.shortSha(result.currentHeadSha) }
-            return result
+        elseif observed.other and observed.other ~= result.headSha then
+            result.intermediateHeadSha = observed.other
         end
         -- A snapshot seeds future comments. Surface existing blockers once
         -- when activating a watch, then accept the returned baseline on rearm.
@@ -415,6 +431,30 @@ local function observe(input: any, name: string, instance: string?, readChecks: 
         detail = table.concat(result.triggered, ", "),
     }
     return result
+end
+
+local function observe(input: any, name: string, instance: string?, readChecks: any): any
+    local observed = {}
+    local ok, result = pcall(read, input, name, instance, readChecks, observed)
+    if ok then
+        return result
+    end
+    -- A shared read has no pin. Retain only validated heads if loading
+    -- the rest of the snapshot fails. Any two distinct heads suffice to
+    -- invalidate every pinned mission, even after a force-push back.
+    local head = observed.final or observed.head
+    if head and not input.headSha then
+        return {
+            state = "unavailable",
+            message = "GitHub could not confirm the full pull request state.",
+            repository = name,
+            kind = input.kind,
+            number = input.number,
+            headSha = head,
+            intermediateHeadSha = if observed.head and observed.head ~= head then observed.head else observed.other,
+        }
+    end
+    error(result, 0)
 end
 
 return { observe = observe }

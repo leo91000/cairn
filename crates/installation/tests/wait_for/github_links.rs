@@ -2726,31 +2726,44 @@ async fn bot_history_rotation_is_silent_and_a_new_same_second_comment_is_deliver
 
 #[tokio::test]
 async fn shared_refresh_remembers_a_reverted_push_before_delivering_comments() {
-    let f = Fixture::new().await;
-    f.finish().await;
-    conflict(&f).await;
-    let mut request = wait(&f).await;
-    request["events"] = json!(["comments"]);
-    change(&f, "alice", request).await;
+    for incomplete in [false, true] {
+        let f = Fixture::new().await;
+        f.finish().await;
+        conflict(&f).await;
+        let mut request = wait(&f).await;
+        request["events"] = json!(["comments"]);
+        change(&f, "alice", request).await;
 
-    let mut during = pr_checks::follow_pr();
-    let other = "2".repeat(40);
-    during["headRefOid"] = other.clone().into();
-    during["commits"]["nodes"][0]["commit"]["oid"] = other.clone().into();
-    let mut latest = pr_checks::follow_pr();
-    latest["comments"]["nodes"] = json!([{
-        "id": "new", "createdAt": "2026-03-01T11:00:00Z", "author": {"__typename":"User"},
-    }]);
-    f.github.state(&json!({"pr": during, "finalPr": latest}));
-    change(&f, "alice", item(&f, "refresh")).await;
-    poll_once(&f.s).await.unwrap();
-    let chat = f.s.chat_detail(&f.chat).await.unwrap();
-    let observation = &chat["wakeup"]["observation"];
-    assert_eq!(observation["state"], "superseded", "{observation}");
-    let result = &observation["pluginResult"];
-    assert_eq!(result["headSha"], SHA);
-    assert_eq!(result["currentHeadSha"], other);
-    assert_eq!(result["triggered"], json!([]));
-    let view = list(&f.s, "alice", &format!("chatId={}", f.chat)).await;
-    assert_eq!(view["links"][0]["headSha"], SHA);
+        let mut during = pr_checks::follow_pr();
+        let other = "2".repeat(40);
+        during["headRefOid"] = other.clone().into();
+        during["commits"]["nodes"][0]["commit"]["oid"] = other.clone().into();
+        let mut latest = pr_checks::follow_pr();
+        latest["comments"]["nodes"] = json!([{
+            "id": "new", "createdAt": "2026-03-01T11:00:00Z", "author": {"__typename":"User"},
+        }]);
+        let mut final_pr = latest.clone();
+        if incomplete {
+            final_pr["timelineItems"] = Value::Null;
+        }
+        f.github.state(&json!({"pr": during, "finalPr": final_pr}));
+        change(&f, "alice", item(&f, "refresh")).await;
+        poll_once(&f.s).await.unwrap();
+        f.github.state(&json!({"pr": latest}));
+        conditions::poll_once(&f.s).await.unwrap();
+        let chat = f.s.chat_detail(&f.chat).await.unwrap();
+        let observation = &chat["wakeup"]["observation"];
+        assert_eq!(observation["state"], "superseded", "{observation}");
+        let result = &observation["pluginResult"];
+        assert_eq!(result["headSha"], SHA);
+        assert_eq!(result["currentHeadSha"], other);
+        assert_eq!(result["triggered"], json!([]));
+        let view = list(&f.s, "alice", &format!("chatId={}", f.chat)).await;
+        if incomplete {
+            assert_eq!(view["links"][0]["unavailable"], true);
+            assert!(view["links"][0]["headSha"].is_null());
+        } else {
+            assert_eq!(view["links"][0]["headSha"], SHA);
+        }
+    }
 }

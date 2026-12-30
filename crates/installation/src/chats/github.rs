@@ -1630,7 +1630,13 @@ fn reconcile_refresh(
     current: Option<&Value>,
     started_at: i64,
 ) -> Result<()> {
-    let head = link.item.head_sha.clone().unwrap_or_default();
+    // A partial response can prove a change of head, but cannot confirm
+    // comments, blockers or any other state. Never substitute a cached SHA.
+    let head = current
+        .and_then(|value| value["headSha"].as_str())
+        .unwrap_or_default();
+    let intermediate = current.and_then(|value| value["intermediateHeadSha"].as_str());
+    let current = current.filter(|value| value["state"] != "unavailable");
     // The run can have advanced while this HTTP request was in flight.
     let Some(latest) = db.run(text(run, "chatId"))? else {
         return Ok(());
@@ -1700,12 +1706,11 @@ fn reconcile_refresh(
             .unwrap_or_default();
         // The link shows the latest commit. A mission must also account
         // for an intervening push that was reverted during this same read.
-        let head = current
-            .and_then(|snapshot| snapshot["intermediateHeadSha"].as_str())
+        let head = intermediate
             .filter(|other| {
-                expected.eq_ignore_ascii_case(&head) && !expected.eq_ignore_ascii_case(other)
+                expected.eq_ignore_ascii_case(head) && !expected.eq_ignore_ascii_case(other)
             })
-            .unwrap_or(&head);
+            .unwrap_or(head);
         let same_head = expected.eq_ignore_ascii_case(head);
         let pending = slot.observation.is_none();
         if slot
@@ -1744,7 +1749,7 @@ fn reconcile_refresh(
                 continue;
             };
             result = observation;
-        } else if current.is_none() {
+        } else if current.is_none() && (head.is_empty() || same_head) {
             if !slot
                 .observation
                 .as_ref()
@@ -2037,27 +2042,34 @@ async fn refresh(s: &Service, probe: Probe, request: Value, run: Value) -> Resul
                 let source = observation.source?;
                 source.authorize(db, &run, &request).ok()?;
                 let raw = observation.result?;
-                let snapshot: Snapshot = serde_json::from_value(raw.clone()).ok()?;
-                (snapshot
-                    .repository
-                    .eq_ignore_ascii_case(&link.item.repository)
-                    && snapshot.kind == link.item.kind
-                    && snapshot.number == link.item.number
-                    && snapshot.baseline.is_object())
-                .then_some((snapshot, source, raw))
+                (text(&raw, "repository").eq_ignore_ascii_case(&link.item.repository)
+                    && raw["kind"] == link.item.kind
+                    && raw["number"] == link.item.number)
+                    .then_some((source, raw))
             });
-            if let Some((snapshot, source, raw)) = observed {
+            if let Some((source, raw)) = &observed
+                && raw["state"] == "completed"
+                && let Ok(snapshot) = serde_json::from_value::<Snapshot>(raw.clone())
+                && snapshot.baseline.is_object()
+            {
                 link.pending.clear();
                 refresh_aliases(db, &run, &request, Some(&snapshot), None)?;
-                publish(&mut link, snapshot, source);
-                reconcile_refresh(db, &run, &mut link, Some(&raw), started_at)?;
+                publish(&mut link, snapshot, source.clone());
+                reconcile_refresh(db, &run, &mut link, Some(raw), started_at)?;
             } else {
                 // A failed refresh also supersedes an older observation
                 // still waiting on another group member before registration.
                 if link.authorize(db, &run).is_ok() {
                     record_read(db, &run, &link.item.repository, &request)?;
                 }
-                reconcile_refresh(db, &run, &mut link, None, started_at)?;
+                let partial = observed.and_then(|(source, raw)| {
+                    if raw["state"] != "unavailable" || !raw["headSha"].is_string() {
+                        return None;
+                    }
+                    link.source = Some(source);
+                    Some(raw)
+                });
+                reconcile_refresh(db, &run, &mut link, partial.as_ref(), started_at)?;
                 link.item.unavailable = true;
             }
             let watching = link.reminders.values().any(|r| !r.events.is_empty());
