@@ -107,6 +107,7 @@ internal data class FeedItem(
     val snoozeAt: Long = readAt,
     /** It finished as expected: its row shows no status label, only a quiet mark. */
     val finished: Boolean = false,
+    val snoozeTrigger: build.cairn.contracts.SnoozeTrigger? = null,
 ) {
     /** Reading it changes something: it is unread, or a reminder still holds it. */
     val readable
@@ -267,7 +268,10 @@ internal fun buildFeed(
                             ?.let(::providerLabel)
                 } else null
             when {
-                snoozed -> waiting += item(FeedKind.SNOOZED, "Reportée").copy(wakeAt = until)
+                snoozed ->
+                    waiting +=
+                        item(FeedKind.SNOOZED, "Reportée")
+                            .copy(wakeAt = until, snoozeTrigger = chat.snoozeTrigger)
                 chat.pendingQuestions > 0 && !canDirectChat(usable, chat, everyChat) ->
                     waiting +=
                         item(

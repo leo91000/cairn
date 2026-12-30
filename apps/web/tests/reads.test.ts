@@ -5,7 +5,8 @@ import {
   vi,
 } from 'vitest'
 
-const mocked = vi.hoisted(() => ({ api: vi.fn(), notify: vi.fn() }))
+const mocked = vi.hoisted(() => ({ api: vi.fn(), notify: vi.fn(), track: vi.fn() }))
+vi.mock('../src/analytics', () => ({ analytics: { track: mocked.track } }))
 vi.mock('../src/api', async () => {
   const { reactive } = await import('vue')
   return {
@@ -19,6 +20,7 @@ vi.mock('../src/api', async () => {
   }
 })
 const { state } = await import('../src/api')
+const { snoozeConversation } = await import('../src/dismissals')
 const { localReads, markRead } = await import('../src/reads')
 
 beforeEach(() => {
@@ -48,6 +50,22 @@ it('keeps successful batches when a later batch fails', async () => {
   expect(mocked.notify).toHaveBeenCalledWith('Offline')
 })
 
+it('sends the observed reminder trigger even when the completion was already read', async () => {
+  localReads['chat:paused'] = 10
+  await markRead([{
+    key: 'chat:paused',
+    at: 10,
+    snoozedUntil: 100,
+    snoozeTrigger: 'quota',
+  }])
+  expect(JSON.parse(mocked.api.mock.calls[0][1].body).items).toEqual([{
+    target: { kind: 'chat', chatId: 'paused' },
+    finishedAt: 10,
+    snoozedUntil: 100,
+    snoozeTrigger: 'quota',
+  }])
+})
+
 it('clears optimistic marks across accounts and installations and ignores stale failures', async () => {
   let fail!: (error: Error) => void
   mocked.api.mockImplementationOnce(() => new Promise((_, reject) => fail = reject))
@@ -74,4 +92,15 @@ it('an older failed request cannot roll back a newer successful completion', asy
   fail(new Error('Old request failed'))
   await old
   expect(localReads['chat:a']).toBe(20)
+})
+
+it('does not advance or record a successful snooze when the prior deadline survives a stale reschedule', async () => {
+  mocked.api.mockResolvedValueOnce({ chatId: 'one', snoozedUntil: 30 })
+  expect(await snoozeConversation('one', 5, 50, 'attention')).toBe(false)
+  expect(mocked.notify).toHaveBeenCalledWith('The conversation changed. Snooze its latest activity.')
+  expect(mocked.track).not.toHaveBeenCalled()
+
+  mocked.api.mockResolvedValueOnce({ chatId: 'one', snoozedUntil: 50 })
+  expect(await snoozeConversation('one', 10, 50, 'attention')).toBe(true)
+  expect(mocked.track).toHaveBeenCalledWith('conversation_snoozed', { trigger: 'attention' })
 })

@@ -491,13 +491,28 @@ async fn conversations_can_be_snoozed_restored_and_cleared_by_mark_read() {
     assert!(reminder["readAt"].as_i64().unwrap() < until);
     assert_eq!(reminder["unread"], true);
 
-    // An already-observed read can arrive after another device snoozed that activity.
-    app.snooze(
-        &app.owner,
-        chat_id,
-        json!({ "kind": "snooze", "finishedAt": finished_at, "until": until }),
-    )
-    .await;
+    // A delayed request based on the original turn cannot hide the restored reminder.
+    let (status, stale) = app
+        .snooze(
+            &app.owner,
+            chat_id,
+            json!({ "kind": "snooze", "finishedAt": finished_at, "until": until }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{stale}");
+    assert!(stale["snoozedUntil"].is_null());
+
+    // A fresh snooze and a delayed read both observed the restored reminder.
+    let finished_at = reminder["readAt"].as_i64().unwrap();
+    let (status, snoozed) = app
+        .snooze(
+            &app.owner,
+            chat_id,
+            json!({ "kind": "snooze", "finishedAt": finished_at, "until": until }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{snoozed}");
+    assert_eq!(snoozed["snoozedUntil"], until);
     let (status, _) = app
         .read(&app.owner, &[chat_read(chat_id, &json!(finished_at))])
         .await;
@@ -1845,4 +1860,462 @@ async fn a_goal_notifies_only_once_it_stops_continuing() {
     app.turn(&app.owner, &chat, RunStatus::Succeeded).await;
     app.elapse().await;
     assert_eq!(app.pushed().await[0]["turn"], "finished");
+}
+
+#[tokio::test]
+async fn groups_and_search_obey_account_scope_across_all_three_transports() {
+    let app = App::new().await;
+    let execution = installation_token(&app.service).await;
+    let public = common::relay_fixture::grant(&app.service, &["read", "manage"]).await;
+    let readonly = common::relay_fixture::grant(&app.service, &["read"]).await;
+    app.get(&app.owner, "/api/chats").await;
+    let chat = app.finished_chat().await;
+    let chat_id = text(&chat, "id");
+    let path = format!("/api/chats/{chat_id}");
+    let detail = app.get(&app.owner, &path).await;
+    let title = json!({ "title": "Launch rehearsal", "revision": detail["revision"] });
+    let (status, renamed) = app.request(&app.owner, "PUT", &path, title).await;
+    assert_eq!(status, StatusCode::OK, "{renamed}");
+
+    let groups = "/api/chats/organize";
+    let search = "/api/chats/search";
+    let create = json!({ "action": { "kind": "create", "name": "  Launch  " } });
+    let list = json!({ "action": { "kind": "list" } });
+    let (status, created) = app
+        .request(&app.owner, "POST", groups, create.clone())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let group = &created["groups"][0]["id"];
+    assert_eq!(created["groups"][0]["name"], "Launch");
+
+    let edit = |ids: Value| {
+        json!({
+            "action": { "kind": "add", "groupId": group, "chatIds": ids }
+        })
+    };
+    let add = edit(json!([chat_id]));
+    let unauthorized = app.request(&app.member, "POST", groups, add.clone()).await;
+    assert_eq!(unauthorized.0, StatusCode::NOT_FOUND);
+    assert_eq!(
+        app.request(&app.member, "POST", groups, list.clone())
+            .await
+            .1,
+        json!({"groups":[]})
+    );
+    for (route, token) in [("/mcp-installation", &execution), ("/mcp", &readonly)] {
+        let response = tool(&app.router, route, token, "organize_chats", create.clone()).await;
+        assert_eq!(response["result"]["isError"], true, "{response}");
+    }
+
+    // Reject the whole batch, including any earlier valid IDs.
+    let bad_batch = edit(json!([chat_id, id()]));
+    assert_eq!(
+        app.request(&app.owner, "POST", groups, bad_batch).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        app.request(&app.owner, "POST", groups, list.clone())
+            .await
+            .1,
+        created
+    );
+    let response = tool(&app.router, "/mcp", &public, "organize_chats", add).await;
+    let added = result(&response);
+    assert_eq!(added["groups"][0]["chatIds"], json!([chat_id]));
+    assert_eq!(
+        app.request(&app.owner, "POST", groups, list.clone())
+            .await
+            .1,
+        *added
+    );
+
+    let query = json!({ "query": "REHEARSAL", "source": "title" });
+    let (status, hits) = app
+        .request(&app.member, "POST", search, query.clone())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{hits}");
+    assert_eq!(hits["hits"][0]["anchor"]["chatId"], chat_id);
+    for (route, token) in [("/mcp-installation", &execution), ("/mcp", &readonly)] {
+        let response = tool(&app.router, route, token, "search_chats", query.clone()).await;
+        assert_eq!(*result(&response), hits);
+    }
+    let filtered = json!({ "query": "REHEARSAL", "source": "title", "groupId": group });
+    let response = tool(
+        &app.router,
+        "/mcp",
+        &public,
+        "search_chats",
+        filtered.clone(),
+    )
+    .await;
+    assert_eq!(*result(&response), hits);
+    let response = tool(
+        &app.router,
+        "/mcp-installation",
+        &execution,
+        "search_chats",
+        filtered.clone(),
+    )
+    .await;
+    assert_eq!(response["result"]["isError"], true);
+    assert_eq!(
+        app.request(&app.member, "POST", search, filtered).await.0,
+        StatusCode::NOT_FOUND
+    );
+
+    let open = json!({ "query": "rehearsal", "open": hits["hits"][0]["anchor"] });
+    assert_eq!(
+        app.request(&app.owner, "POST", search, open.clone())
+            .await
+            .1["stale"],
+        false
+    );
+    assert_eq!(
+        find(&app.get(&app.owner, "/api/chats").await, "id", chat_id)["unread"],
+        true
+    );
+
+    let deleted = app
+        .request(&app.owner, "DELETE", &path, json!({ "confirm": true }))
+        .await;
+    assert_eq!(deleted.0, StatusCode::OK, "{deleted:?}");
+    assert_eq!(
+        app.request(&app.owner, "POST", groups, list).await.1,
+        created
+    );
+    let stale = app.request(&app.owner, "POST", search, open).await.1;
+    assert_eq!(stale["stale"], true, "{stale}");
+    assert_eq!(stale["hits"], json!([]));
+}
+
+#[tokio::test]
+async fn stale_dismissal_preserves_a_replacement_with_the_same_deadline() {
+    let app = App::new().await;
+    let chat = app.finished_chat().await;
+    let chat_id = text(&chat, "id");
+    let at = now();
+    let until = at + 60_000;
+    let mut read = chat_read(chat_id, &json!(at));
+    read["snoozedUntil"] = json!(until);
+    for action in [
+        json!({ "kind": "snooze", "finishedAt": at, "until": until }),
+        json!({ "kind": "wait", "finishedAt": at, "until": until, "trigger": "attention" }),
+    ] {
+        let (status, response) = app.snooze(&app.owner, chat_id, action).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+    }
+    assert_eq!(
+        app.read(&app.owner, std::slice::from_ref(&read)).await.0,
+        StatusCode::OK
+    );
+    let list = app.get(&app.owner, "/api/chats").await;
+    assert_eq!(find(&list, "id", chat_id)["snoozeTrigger"], "attention");
+
+    read["snoozeTrigger"] = json!("attention");
+    assert_eq!(app.read(&app.owner, &[read]).await.0, StatusCode::OK);
+    let list = app.get(&app.owner, "/api/chats").await;
+    assert!(find(&list, "id", chat_id)["snoozedUntil"].is_null());
+}
+
+#[tokio::test]
+async fn delayed_restore_cannot_wake_a_replacement_with_the_same_deadline() {
+    let app = App::new().await;
+    let chat = app.finished_chat().await;
+    let chat_id = text(&chat, "id");
+    let at = now();
+    let until = at + 60_000;
+    for action in [
+        json!({ "kind": "snooze", "finishedAt": at, "until": until }),
+        json!({ "kind": "wait", "finishedAt": at, "until": until, "trigger": "attention" }),
+    ] {
+        let (status, response) = app.snooze(&app.owner, chat_id, action).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+    }
+
+    for action in [
+        json!({ "kind": "restore", "finishedAt": at, "until": until }),
+        json!({ "kind": "restore", "finishedAt": at, "until": until + 1, "trigger": "attention" }),
+    ] {
+        let (status, response) = app.snooze(&app.owner, chat_id, action).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{response}");
+    }
+    let list = app.get(&app.owner, "/api/chats").await;
+    assert_eq!(find(&list, "id", chat_id)["snoozeTrigger"], "attention");
+
+    let action = json!({
+        "kind": "restore",
+        "finishedAt": at,
+        "until": until,
+        "trigger": "attention"
+    });
+    let (status, response) = app.snooze(&app.owner, chat_id, action).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response, json!({ "chatId": chat_id, "snoozedUntil": null }));
+
+    // The Fil keeps the due reminder until the account acknowledges it.
+    let list = app.get(&app.owner, "/api/chats").await;
+    let reminder = find(&list, "id", chat_id);
+    assert_eq!(reminder["readAt"], reminder["snoozedUntil"]);
+    assert!(reminder["readAt"].as_i64().unwrap() < until);
+    assert_eq!(reminder["unread"], true);
+}
+
+#[tokio::test]
+async fn restore_cannot_wake_a_newer_turn_with_the_same_deadline_and_trigger() {
+    let app = App::new().await;
+    let chat = app.finished_chat().await;
+    let chat_id = text(&chat, "id");
+    let at = now();
+    let until = at + 60_000;
+    let timed = |finished_at| {
+        json!({
+            "kind": "snooze",
+            "finishedAt": finished_at,
+            "until": until
+        })
+    };
+    let (status, response) = app.snooze(&app.owner, chat_id, timed(at)).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let later = now();
+    app.service
+        .store
+        .change_run_fixture(
+            chat_id,
+            json!({
+                "status": "succeeded",
+                "finishedAt": later
+            }),
+        )
+        .await
+        .unwrap();
+    let (status, response) = app.snooze(&app.owner, chat_id, timed(now())).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["snoozedUntil"], until);
+
+    let action = json!({ "kind": "restore", "finishedAt": at, "until": until });
+    let (status, response) = app.snooze(&app.owner, chat_id, action).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{response}");
+    let list = app.get(&app.owner, "/api/chats").await;
+    assert_eq!(find(&list, "id", chat_id)["snoozedUntil"], until);
+}
+
+#[tokio::test]
+async fn conditional_snoozes_follow_transitions_even_when_the_reader_is_offline() {
+    let app = App::new().await;
+    let chat = app.finished_chat().await;
+    let chat_id = text(&chat, "id");
+    let current = async || find(&app.get(&app.owner, "/api/chats").await, "id", chat_id).clone();
+    let action = |trigger: &str| {
+        json!({
+            "kind": "wait", "trigger": trigger, "finishedAt": now(), "until": now() + 60_000
+        })
+    };
+    let change = async |patch: Value| {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        app.service
+            .store
+            .change_run_fixture(chat_id, patch)
+            .await
+            .unwrap();
+    };
+    let schedule = async |trigger: &str| {
+        let (status, body) = app.snooze(&app.owner, chat_id, action(trigger)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(current().await["snoozeTrigger"], trigger);
+    };
+
+    schedule("attention").await;
+    let original = current().await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    change(json!({ "status": "running", "finishedAt": null })).await;
+    change(json!({ "status": "succeeded", "finishedAt": now() })).await;
+    assert_eq!(current().await["snoozeTrigger"], "attention");
+    assert_eq!(current().await["unread"], false);
+
+    let stale = json!({
+        "kind": "snooze",
+        "finishedAt": original["readAt"],
+        "until": original["snoozedUntil"],
+    });
+    let (status, response) = app.snooze(&app.owner, chat_id, stale).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert!(response["snoozedUntil"].is_null());
+    let mut stale = action("attention");
+    stale["finishedAt"] = original["readAt"].clone();
+    assert_eq!(
+        app.snooze(&app.owner, chat_id, stale).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(current().await["snoozedUntil"], original["snoozedUntil"]);
+
+    change(json!({ "status": "failed", "finishedAt": now() })).await;
+    change(json!({ "status": "running", "finishedAt": null })).await;
+    let returned = current().await;
+    assert_eq!(returned["unread"], true, "{returned}");
+    assert!(returned["snoozeTrigger"].is_null());
+    let read = chat_read(chat_id, &returned["readAt"]);
+    assert_eq!(app.read(&app.owner, &[read]).await.0, StatusCode::OK);
+    assert!(current().await["snoozedUntil"].is_null());
+
+    change(json!({ "status": "queued", "accountWaitReason": "Waiting for capacity." })).await;
+    assert_eq!(
+        app.snooze(&app.owner, chat_id, action("quota")).await.0,
+        StatusCode::CONFLICT
+    );
+    change(json!({ "accountWaitReason": "Waiting for a Codex account with available usage." }))
+        .await;
+    schedule("quota").await;
+    change(json!({ "accountWaitReason": "Usage exhausted. Retrying shortly." })).await;
+    assert_eq!(current().await["unread"], false);
+    let waiting = current().await;
+    change(json!({ "accountWaitReason": null })).await;
+    let returned = current().await;
+    assert_eq!(returned["unread"], true, "{returned}");
+    assert!(returned["snoozeTrigger"].is_null());
+    assert_eq!(returned["updatedAt"], waiting["updatedAt"]);
+    assert_eq!(returned["readAt"], returned["snoozedUntil"]);
+    assert!(returned["readAt"].as_i64().unwrap() > waiting["readAt"].as_i64().unwrap());
+
+    let delayed = json!({
+        "kind": "snooze",
+        "finishedAt": waiting["readAt"],
+        "until": now() + 60_000,
+    });
+    let (status, response) = app.snooze(&app.owner, chat_id, delayed).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert!(response["snoozedUntil"].is_null());
+    let mut reschedule = action("attention");
+    reschedule["finishedAt"] = waiting["readAt"].clone();
+    assert_eq!(
+        app.snooze(&app.owner, chat_id, reschedule.clone()).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(current().await["unread"], true);
+    reschedule["finishedAt"] = returned["readAt"].clone();
+    let (status, response) = app.snooze(&app.owner, chat_id, reschedule).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(current().await["snoozeTrigger"], "attention");
+    let member = app.get(&app.member, "/api/chats").await;
+    assert!(find(&member, "id", chat_id)["snoozedUntil"].is_null());
+}
+
+#[tokio::test]
+async fn attention_waits_for_a_pending_question_or_a_final_block() {
+    let app = App::new().await;
+    for question in [false, true] {
+        let chat = app.finished_chat().await;
+        let chat_id = text(&chat, "id");
+        let until = now() + 60_000;
+        let action = json!({
+            "kind": "wait",
+            "trigger": "attention",
+            "finishedAt": now(),
+            "until": until,
+        });
+        let (status, response) = app.snooze(&app.owner, chat_id, action).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        let change = async |patch: Value| {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            app.service
+                .store
+                .change_run_fixture(chat_id, patch)
+                .await
+                .unwrap();
+        };
+        change(json!({ "status": "running", "finishedAt": null })).await;
+        if question {
+            let asked = json!({
+                "id": id(),
+                "chatId": chat_id,
+                "blocking": false,
+                "source": "cairn",
+                "status": "pending",
+                "createdAt": now(),
+                "fields": [{
+                    "id": "selection", "title": "Which option?", "mode": "single", "options": []
+                }],
+            });
+            app.service
+                .store
+                .transaction(move |db| db.save_question(&serde_json::from_value(asked)?))
+                .await
+                .unwrap();
+        } else {
+            change(json!({
+                "outcome": { "status": "blocked", "reason": "Needs a decision." },
+            }))
+            .await;
+            let listed = app.get(&app.owner, "/api/chats").await;
+            assert_eq!(find(&listed, "id", chat_id)["snoozedUntil"], until);
+            change(json!({ "status": "succeeded", "finishedAt": now() })).await;
+        }
+        let listed = app.get(&app.owner, "/api/chats").await;
+        let reminder = find(&listed, "id", chat_id);
+        assert!(
+            reminder["snoozedUntil"]
+                .as_i64()
+                .is_some_and(|at| at <= now())
+        );
+        assert_eq!(reminder["unread"], true, "{reminder}");
+    }
+}
+
+#[tokio::test]
+async fn successful_compaction_does_not_repeat_a_blocked_turn_for_attention_reminders() {
+    let app = App::new().await;
+    let chat = app.finished_chat().await;
+    let chat_id = text(&chat, "id");
+    let change = async |patch: Value| {
+        app.service
+            .store
+            .change_run_fixture(chat_id, patch)
+            .await
+            .unwrap()
+    };
+    let blocked = json!({ "status": "blocked", "reason": "Needs a decision." });
+    let previous = change(json!({ "outcome": blocked })).await;
+    let until = now() + 60_000;
+    let action = json!({
+        "kind": "wait",
+        "trigger": "attention",
+        "finishedAt": now(),
+        "until": until,
+    });
+    let (status, response) = app.snooze(&app.owner, chat_id, action).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+
+    change(json!({
+        "status": "running",
+        "finishedAt": null,
+        "chatExecution": { "operation": "compact" },
+        "outcome": null,
+    }))
+    .await;
+    change(json!({
+        "status": "succeeded",
+        "finishedAt": previous["finishedAt"],
+        "outcome": blocked,
+    }))
+    .await;
+    let listed = app.get(&app.owner, "/api/chats").await;
+    assert_eq!(find(&listed, "id", chat_id)["snoozedUntil"], until);
+
+    change(json!({
+        "status": "running",
+        "finishedAt": null,
+        "chatExecution": { "operation": null },
+        "outcome": null,
+    }))
+    .await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    change(json!({
+        "status": "succeeded",
+        "finishedAt": now(),
+        "outcome": blocked,
+    }))
+    .await;
+    let listed = app.get(&app.owner, "/api/chats").await;
+    assert_eq!(find(&listed, "id", chat_id)["unread"], true);
 }

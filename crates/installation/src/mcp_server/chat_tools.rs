@@ -67,6 +67,7 @@ fn summary(chat: &Value) -> Result<Value> {
         "personParticipated",
         "outcome",
         "snoozedUntil",
+        "snoozeTrigger",
         "unread",
         "preview",
         "waitResume",
@@ -573,6 +574,7 @@ pub(crate) async fn invoke(
             | ChatOperationId::DeleteChatMessage
             | ChatOperationId::CancelChatSideQuestion
             | ChatOperationId::GetChatCodingAgentOptions
+            | ChatOperationId::SearchChats
             | ChatOperationId::ListChats
             | ChatOperationId::GetChat
             | ChatOperationId::ListChatQuestions
@@ -624,7 +626,8 @@ pub(crate) async fn invoke(
         ChatOperationId::SwitchChatCodingAgent => {
             s.switch_chat_coding_agent_live(args, authorize).await
         }
-        ChatOperationId::ReadChatReview
+        ChatOperationId::SearchChats
+        | ChatOperationId::ReadChatReview
         | ChatOperationId::ListChats
         | ChatOperationId::GetChat
         | ChatOperationId::ListChatQuestions
@@ -643,6 +646,13 @@ pub(crate) async fn invoke(
                 .read_snapshot(move |db| {
                     authorize.authorize(db)?;
                     let result = match operation {
+                        ChatOperationId::SearchChats => {
+                            serde_json::to_value(crate::search::search(
+                                db,
+                                serde_json::from_value(args)?,
+                                reader.as_deref(),
+                            )?)?
+                        }
                         ChatOperationId::ReadChatReview => {
                             crate::review::read(db, &args, reader.as_deref())?
                         }

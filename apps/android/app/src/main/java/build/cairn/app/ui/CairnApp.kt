@@ -88,6 +88,7 @@ private fun WorkspaceBody(
 private val topLevel = setOf("fil", "agents", "rules", "atelier")
 private const val NEW_CHAT_ROUTE = "new-chat?agent={agent}&project={project}&draft={draft}"
 private const val RULES_ROUTE = "rules?agent={agent}&instance={instance}&rule={rule}"
+private const val JOIN_LATEST = "search-join-latest"
 private const val NEW_CHAT_FOCUS_REQUEST = "new-chat-focus-request"
 
 /** How long a page takes to replace another; a new conversation is quicker. */
@@ -833,6 +834,12 @@ private fun WorkspaceApp(
                                     state,
                                     back = { close(entry) },
                                     openChat = { nav.navigate("chat/$it") { popUpTo("fil") } },
+                                    joinLatest = {
+                                        nav.navigate("chat/$it") { popUpTo("fil") }
+                                        nav.currentBackStackEntry
+                                            ?.savedStateHandle
+                                            ?.set(JOIN_LATEST, true)
+                                    },
                                     newChat = { startNew(it) },
                                     openAgent = {
                                         // A member only has the list: it must hold the agent found.
@@ -849,29 +856,35 @@ private fun WorkspaceApp(
                                 )
                             }
                             composable("chat/{id}") { entry ->
-                                ChatScreen(
-                                    vm,
-                                    state,
-                                    entry.arguments?.getString("id"),
-                                    openChat = {
-                                        val previous = nav.previousBackStackEntry
-                                        if (
-                                            previous?.destination?.route == "chat/{id}" &&
-                                                previous.arguments?.getString("id") == it
-                                        ) {
-                                            nav.popBackStack()
-                                        } else nav.navigate("chat/$it") { popUpTo("fil") }
-                                    },
-                                    // Keep the comparison and its reading position on Back.
-                                    openCandidate = { nav.navigate("chat/$it") },
-                                    back = { nav.popBackStack("fil", inclusive = false) },
-                                    create = ::create,
-                                    openConnections = ::openConnections,
-                                    openSettings = ::openSettings,
-                                    openTab = ::follow,
-                                    filProject = filProject,
-                                    chooseFilProject = { filProject = it },
-                                )
+                                val joinLatest =
+                                    remember(entry) {
+                                        entry.savedStateHandle.remove<Boolean>(JOIN_LATEST) == true
+                                    }
+                                CompositionLocalProvider(LocalJoinLatest provides joinLatest) {
+                                    ChatScreen(
+                                        vm,
+                                        state,
+                                        entry.arguments?.getString("id"),
+                                        openChat = {
+                                            val previous = nav.previousBackStackEntry
+                                            if (
+                                                previous?.destination?.route == "chat/{id}" &&
+                                                    previous.arguments?.getString("id") == it
+                                            ) {
+                                                nav.popBackStack()
+                                            } else nav.navigate("chat/$it") { popUpTo("fil") }
+                                        },
+                                        // Keep the comparison and its reading position on Back.
+                                        openCandidate = { nav.navigate("chat/$it") },
+                                        back = { nav.popBackStack("fil", inclusive = false) },
+                                        create = ::create,
+                                        openConnections = ::openConnections,
+                                        openSettings = ::openSettings,
+                                        openTab = ::follow,
+                                        filProject = filProject,
+                                        chooseFilProject = { filProject = it },
+                                    )
+                                }
                             }
                             composable(
                                 NEW_CHAT_ROUTE,

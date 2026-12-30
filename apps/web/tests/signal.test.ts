@@ -555,12 +555,13 @@ describe('fil sections', () => {
 
   it('keeps every active conversation in exactly one section', () => {
     const chats = [
-      chat('snoozed', { snoozedUntil: 10_000, updatedAt: 5 }),
+      chat('snoozed', { snoozedUntil: 10_000, snoozeTrigger: 'attention', updatedAt: 5 }),
       chat('queued', { status: 'queued' }),
       chat('paused', { paused: true }),
       chat('idle'),
     ]
     const fil = filOf(chats, {}, 100)
+    expect(fil.waiting[0]).toMatchObject({ kind: 'snoozed', wakeAt: 10_000, snoozeTrigger: 'attention' })
     const titles = filSections(fil).flatMap(section => section.items.map(item => item.title))
     expect(titles.sort()).toEqual(filViews(fil).all.map(item => item.title).sort())
     expect(filSections(fil).find(section => section.key === 'waiting')?.items.map(item => item.title)).toEqual(['snoozed'])

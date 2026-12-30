@@ -28,6 +28,7 @@ import build.cairn.contracts.MarkReadInput
 import build.cairn.contracts.ReadMark
 import build.cairn.contracts.ReadTarget
 import build.cairn.contracts.SetConversationSnoozeInput
+import build.cairn.contracts.SnoozeTrigger
 import build.cairn.contracts.getInstallationOverview
 import build.cairn.contracts.listAccountMethods
 import build.cairn.contracts.listAgents
@@ -623,12 +624,22 @@ internal constructor(
         localReads.clear()
     }
 
-    fun snooze(chatId: String, finishedAt: Long, until: Long) =
-        updateSnooze(chatId) { ConversationSnoozeAction.A(finishedAt, until) }
+    fun snooze(chatId: String, finishedAt: Long, until: Long, trigger: SnoozeTrigger? = null) =
+        updateSnooze(chatId, until) {
+            if (trigger == null) ConversationSnoozeAction.A(finishedAt, until)
+            else ConversationSnoozeAction.C(finishedAt, trigger, until)
+        }
 
-    fun restoreSnooze(chatId: String) = updateSnooze(chatId) { ConversationSnoozeAction.B() }
+    fun restoreSnooze(chatId: String, finishedAt: Long, until: Long, trigger: SnoozeTrigger?) =
+        updateSnooze(chatId) {
+            ConversationSnoozeAction.B(finishedAt = finishedAt, until = until, trigger = trigger)
+        }
 
-    private fun updateSnooze(chatId: String, action: () -> ConversationSnoozeAction) {
+    private fun updateSnooze(
+        chatId: String,
+        deadline: Long? = null,
+        action: () -> ConversationSnoozeAction,
+    ) {
         val target = connection ?: return
         val generation = readsGeneration
         viewModelScope.launch {
@@ -638,9 +649,13 @@ internal constructor(
                     target.snoozeChat(SetConversationSnoozeInput(action = change, chatId = chatId))
                 if (generation != readsGeneration || connection !== target) return@launch
                 if (change is ConversationSnoozeAction.B) {
+                    if (saved.snoozedUntil != null) {
+                        notify("Le report a changé. Vérifiez sa nouvelle échéance.")
+                        return@launch
+                    }
                     localReads.remove("chat:$chatId")
                     Analytics.track("conversation_unsnoozed")
-                } else if (saved.snoozedUntil == null) {
+                } else if (saved.snoozedUntil != deadline) {
                     notify("La conversation a changé. Reportez sa dernière activité.")
                 } else {
                     Analytics.track("conversation_snoozed")
@@ -652,15 +667,25 @@ internal constructor(
         }
     }
 
-    private fun readMark(key: String, at: Long, snoozedUntil: Long?) =
+    private fun readMark(
+        key: String,
+        at: Long,
+        snoozedUntil: Long?,
+        snoozeTrigger: SnoozeTrigger?,
+    ) =
         ReadMark(
             target = ReadTarget.A(chatId = key.removePrefix("chat:")),
             finishedAt = at,
             snoozedUntil = snoozedUntil,
+            snoozeTrigger = snoozeTrigger,
         )
 
     /** Marks the observed conversation activity as read on every device. */
-    fun markRead(items: List<Pair<String, Long>>, snoozedUntil: Long? = null) {
+    fun markRead(
+        items: List<Pair<String, Long>>,
+        snoozedUntil: Long? = null,
+        snoozeTrigger: SnoozeTrigger? = null,
+    ) {
         val target = connection ?: return
         if (!state.value.session.authenticated || state.value.signingOut) return
         val unread =
@@ -675,7 +700,11 @@ internal constructor(
                 batch.forEach { (key, at) -> localReads[key] = maxOf(localReads[key] ?: 0, at) }
                 try {
                     target.markRead(
-                        MarkReadInput(batch.map { (key, at) -> readMark(key, at, snoozedUntil) })
+                        MarkReadInput(
+                            batch.map { (key, at) ->
+                                readMark(key, at, snoozedUntil, snoozeTrigger)
+                            }
+                        )
                     )
                 } catch (e: Exception) {
                     if (e is CancellationException) throw e
