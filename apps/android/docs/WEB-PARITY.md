@@ -33,6 +33,33 @@ reviewed them for inclusion in an ordinary message. Common test inputs use
 the same protection as other secondary inputs. Canceling the preview leaves
 the ordinary draft and its review intact.
 
+## Conversation code review (2026-12-29)
+
+Both clients open a private review from the conversation, grouped by repository
+and turn, including captured local, branch and commit comparisons. They show
+capture status and warnings, paths grouped by directory, renames, binary and
+truncated files, additions and deletions, Git mode changes and which side
+lacks a final newline. The initial conversation response
+does not include patches. Android opens a full-screen review from the conversation
+panel, appending requested pages of the selected file to a lazy list. The web
+workbench displays one page at a time.
+
+On both clients, readers mark files as read, annotate either side by line
+number, inspect moved and stale anchors, remove drafts and send a single
+batch to the agent. Provisional patches remain readable, but new comments are
+disabled until the turn settles so a replacement cannot erase an unfinished
+comment. A stale draft or superseded revision prevents sending.
+Requesting a guide requires the current revision. Conversation updates clear
+the guide and refresh the review. Both clients check the newest comparison
+before displaying the guide and every five seconds while it is active, including
+provisional captures that do not change the conversation stream. The apps emit the same opt-out-aware events
+without source text or identifiers. The corresponding MCP operations are
+`read_chat_review`, `update_chat_review` and `send_chat_review`.
+
+`CodeReviewTest` and `CodeReviewDeviceTest` share native interaction and
+HTTP assertions for page loading, personal read state, both sides, batch
+delivery and retries, guide invalidation and stale drafts.
+
 ## ACP instances (2026-12-29)
 
 On both platforms, owners can search Connections for the installation's approved ACP profiles.

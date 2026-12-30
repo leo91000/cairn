@@ -605,6 +605,159 @@ async fn admission_refusal_during_retirement_releases_only_the_current_wait_laun
 }
 
 #[tokio::test]
+async fn only_a_proven_unsent_attempt_can_reopen_review_capture_on_retry() -> Result<()> {
+    use crate::runner::{ControllerResult, TerminalReason};
+
+    for case in [
+        "relay",
+        "controller",
+        "native",
+        "uncertain",
+        "earlier",
+        "verified",
+    ] {
+        let mut f = Fixture::new().await;
+        f.bind_progress().await;
+        let id = f.id.clone();
+        let project = f
+            .service
+            .store
+            .transaction(move |db| {
+                let project = db.save_project(
+                    &serde_json::from_value(json!({
+                        "id": crate::config::id(),
+                        "name": "Fixture",
+                        "path": "/checkout",
+                        "origin": "",
+                        "createdAt": 1,
+                        "revision": crate::config::id(),
+                    }))?,
+                    None,
+                )?;
+                db.update_run_boundary_fixture(
+                    &id,
+                    &json!({
+                        "snapshot": { "availableProjects": [project] },
+                        "workspaces": [{ "projectId": project.id }],
+                    }),
+                )?;
+                Ok(project.id.to_string())
+            })
+            .await?;
+
+        let mut plan = json!({
+            "execution": { "messageId": "progress-turn" },
+            "reviewProjects": [{ "projectId": project }],
+        });
+        crate::review::prepare(&f.service, &f.id, &mut plan).await?;
+        let key = plan["reviewProjects"][0]["baseline"]["key"].clone();
+        assert!(key.is_string());
+        let id = f.id.clone();
+        f.checkpoint
+            .decide(move |saved, db| {
+                let backend = if case == "native" {
+                    "native"
+                } else {
+                    "firecracker"
+                };
+                saved.prepared = Some(Some(json!({ "backend": backend, "isolated": true })));
+                if case == "native" {
+                    saved.record_native_dispatch(Some("progress-turn".into()), "wire".into(), None);
+                } else {
+                    saved.record_launch(Some("progress-turn".into()));
+                }
+                let claim = if case == "earlier" {
+                    "earlier-execution"
+                } else {
+                    "progress-execution"
+                };
+                crate::review::claimed(db, &id, claim)
+            })
+            .await?;
+
+        let digest = "a".repeat(64);
+        let sample = json!({
+            "@review": true,
+            "status": "baseline",
+            "projectId": project,
+            "turnId": "progress-turn",
+            "key": key,
+            "digest": digest,
+        });
+        if case == "verified" {
+            f.event(sample.clone()).await;
+        }
+
+        if matches!(case, "controller" | "native") {
+            let id = f.id.clone();
+            f.service
+                .store
+                .transaction(move |db| {
+                    let mut saved = RunCheckpoint::load_in(db, &id)?.unwrap();
+                    if case == "native" {
+                        let refusal = crate::background_jobs::protocol::NativeRecoveryRefusal {
+                            attempt_id: "progress-attempt".into(),
+                            turn_id: "wire".into(),
+                            message: "Node busy".into(),
+                            capacity: true,
+                        };
+                        assert!(saved.settle_native_recovery_refusal_in(db, &id, &refusal)?);
+                    } else {
+                        saved.record_controller_result(
+                            db,
+                            &id,
+                            "progress-attempt",
+                            Some(ControllerResult {
+                                code: crate::runner::CONTROLLER_INTERRUPTED,
+                                finalization_failed: false,
+                                physical_finalized: false,
+                                terminal_reason: Some(TerminalReason::VmDiskRefused),
+                                native_cleanup: None,
+                            }),
+                        )?;
+                    }
+                    saved.store_in(db, &id)
+                })
+                .await?;
+        } else {
+            f.event(json!({
+                "type": "runner.start_rejected",
+                "message": crate::runner::vm_disk_wait_error().message,
+                "capacityRejection": true,
+                "inputNotDispatched": case != "uncertain",
+            }))
+            .await;
+        }
+
+        crate::review::prepare(&f.service, &f.id, &mut plan).await?;
+        let baseline = &plan["reviewProjects"][0]["baseline"];
+        assert_eq!(baseline["key"], key, "{case}");
+        if matches!(case, "uncertain" | "earlier") {
+            assert_eq!(baseline["digest"], "", "{case}");
+            continue;
+        }
+        if case == "verified" {
+            assert_eq!(baseline["digest"], digest);
+            continue;
+        }
+        assert!(baseline["digest"].is_null(), "{case}");
+
+        let id = f.id.clone();
+        f.service
+            .store
+            .transaction(move |db| crate::review::claimed(db, &id, "retry"))
+            .await?;
+        f.event(sample).await;
+        crate::review::prepare(&f.service, &f.id, &mut plan).await?;
+        assert_eq!(
+            plan["reviewProjects"][0]["baseline"]["digest"], digest,
+            "{case}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn workspace_refusal_restores_the_prior_launch_once() {
     use crate::{
         background_jobs::protocol::NativeRecoveryRefusal,

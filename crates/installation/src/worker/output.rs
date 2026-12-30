@@ -49,14 +49,6 @@ pub(super) fn record_capacity_refusal(
     id: &str,
     vm_disk: bool,
 ) -> Result<()> {
-    // The relay may already have applied this exact canonical rejection.
-    if saved.start_rejected == Some(true)
-        && saved
-            .last_error()
-            .starts_with(crate::nodes::placement::NO_CAPACITY)
-    {
-        return Ok(());
-    }
     let rejection = StartRejection {
         attempt: Attempt {
             previously_launched: saved.launched_before.unwrap_or(true),
@@ -84,6 +76,19 @@ fn record_start_rejection(
 ) -> Result<()> {
     let run = crate::error::required(db.run(id)?, "Run not found")?;
     let message_id = text(&run["chatExecution"], "messageId");
+    if rejection.input_not_dispatched {
+        saved.release_unstarted_review(db, id, Some(message_id))?;
+        // The relay may already have applied this exact canonical rejection.
+        if rejection.capacity
+            && saved.start_rejected == Some(true)
+            && saved
+                .last_error()
+                .starts_with(crate::nodes::placement::NO_CAPACITY)
+        {
+            return Ok(());
+        }
+    }
+
     let without_session = run["sessionId"].is_null() && saved.managed();
     // An unauthenticated relay failure cannot establish that Antigravity's
     // input was never sent. A canonical capacity rejection can.
@@ -533,6 +538,27 @@ pub(super) async fn record(
         return Ok(false);
     }
     if raw.trim().is_empty() {
+        return Ok(false);
+    }
+    // A disconnected relay can leave half a private review frame. Never send
+    // such fragments to the conversation log or to shared views.
+    if raw.starts_with(r#"{"@review":"#) {
+        if raw.len() <= 1_100_000
+            && let Ok(event) = serde_json::from_str::<Value>(raw)
+        {
+            let status = if event["status"] != "partial"
+                && checkpoint
+                    .read(super::checkpoint::RunCheckpoint::provider_failed)
+                    .await
+            {
+                "failed"
+            } else {
+                text(&event, "status")
+            };
+            if let Err(error) = crate::review::record(s, id, &event, status, secrets).await {
+                tracing::warn!(status = error.status, "Could not retain the turn's review");
+            }
+        }
         return Ok(false);
     }
     let Ok(event) = serde_json::from_str::<Value>(raw) else {

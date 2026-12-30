@@ -359,7 +359,7 @@ fn gate(
         ("POST", ["chats", id, "comparison"]) if body["action"] != "stop" => {
             require_chat(db, identity, id)
         }
-        ("POST", ["chats", id, "side-questions" | "followups"])
+        ("POST", ["chats", id, "side-questions" | "followups" | "review"])
         | ("POST", ["chats", id, "messages"])
         | ("POST", ["chats", id, "messages", _, "resolve"])
         | ("PUT", ["chats", id, "messages", _])

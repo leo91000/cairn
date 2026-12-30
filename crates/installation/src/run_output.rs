@@ -843,6 +843,10 @@ pub fn chat_plan(
         "sandbox": policy(agent)["sandbox"],
         "writableRoots": roots,
     });
+    let projects = crate::review::projects(run, prepared);
+    if !projects.is_empty() {
+        plan["reviewProjects"] = projects.into();
+    }
     crate::store::merge(&mut plan, &provider.adapter().chat_mcp(mcp));
     crate::coding_agent_configuration::apply(&mut plan, &run["snapshot"]["nativeConfiguration"])?;
     if run["snapshot"]["delegation"] == "comparison" {

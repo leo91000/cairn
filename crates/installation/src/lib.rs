@@ -92,6 +92,7 @@ pub mod rules;
 
 pub(crate) use cairn_installation_core::run_limits;
 
+pub mod review;
 pub mod run_output;
 
 pub use cairn_installation_core::run_retry;

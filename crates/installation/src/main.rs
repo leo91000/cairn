@@ -620,9 +620,49 @@ where
     Ok(())
 }
 
-async fn chat(config: &Config, plan: Value, stop: CancellationToken) -> Result<i32> {
+// A native pause waits for the wrapper's receipt. Bound capture work from
+// the stop signal, including time the adapter already spent winding down.
+// When this expires the manager keeps its last provisional sample.
+async fn finish_review(
+    stop: &CancellationToken,
+    stopping: Option<tokio::time::Instant>,
+    mut failure: tokio::sync::watch::Receiver<Option<tokio::time::Instant>>,
+    capture: impl Future<Output = ()>,
+) {
+    let deadline = async {
+        let start = if let Some(start) = stopping {
+            start
+        } else {
+            stop.cancelled().await;
+            tokio::time::Instant::now()
+        };
+        tokio::time::sleep_until(start + Duration::from_millis(600)).await;
+    };
+    // Managed Codex waits ten seconds for a failure receipt. Count from
+    // the first failure frame, even when the adapter is still winding down.
+    // Leave half the window for draining stdout and closing the runner.
+    let failure_deadline = async {
+        let started = failure
+            .wait_for(Option::is_some)
+            .await
+            .ok()
+            .and_then(|at| *at);
+        if let Some(started) = started {
+            tokio::time::sleep_until(started + Duration::from_secs(5)).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        () = deadline => {}
+        () = failure_deadline => {}
+        () = capture => {}
+    }
+}
+
+async fn chat(config: &Config, mut plan: Value, stop: CancellationToken) -> Result<i32> {
     let native = plan["backend"] == "native";
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Value>(32);
+    let (failed_at, failure_clock) = tokio::sync::watch::channel(None);
     let run_id = cairn_installation::performance::identity(text(&plan, "runId"));
     let attempt_id = cairn_installation::performance::identity(text(&plan, "attemptId"));
     let span =
@@ -678,11 +718,17 @@ async fn chat(config: &Config, plan: Value, stop: CancellationToken) -> Result<i
                 match value["type"].as_str() {
                     Some("turn.started") => {
                         failed = false;
+                        failed_at.send_replace(None);
                         reported_disk_failures.clear();
                         failed_commands.clear();
                     }
                     Some("turn.failed") if failed && !new_disk_failure => continue,
-                    Some("turn.failed") => failed = true,
+                    Some("turn.failed") => {
+                        if !failed {
+                            failed_at.send_replace(Some(tokio::time::Instant::now()));
+                        }
+                        failed = true;
+                    }
                     _ => {}
                 }
 
@@ -701,14 +747,36 @@ async fn chat(config: &Config, plan: Value, stop: CancellationToken) -> Result<i
         }
         .instrument(span.clone()),
     );
-    let result = startup
+    let mut review = tokio::select! {
+        biased;
+        capture = cairn_installation::review::Capture::begin(&mut plan, &tx) => capture,
+        () = stop.cancelled() => cairn_installation::review::Capture::default(),
+    };
+    let progress = async {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            review.publish(&tx, "partial").await;
+        }
+    };
+    let provider_run = startup
         .observe(
             provider
                 .adapter()
                 .run(config, plan, tx.clone(), stop.clone()),
         )
-        .instrument(span)
-        .await;
+        .instrument(span);
+    let (result, stopping) = {
+        tokio::pin!(provider_run);
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => {
+                let start = tokio::time::Instant::now();
+                (provider_run.await, Some(start))
+            }
+            result = &mut provider_run => (result, None),
+            () = progress => unreachable!("progress runs until the provider returns"),
+        }
+    };
     drop(startup);
     // A stopped adapter did not fail its turn: the worker reports why it stopped.
     if let Err(error) = &result
@@ -737,6 +805,14 @@ async fn chat(config: &Config, plan: Value, stop: CancellationToken) -> Result<i
         // The output task only stops when stdout is gone; nobody would read the event.
         let _ = tx.send(failure).await;
     }
+    let status = if stop.is_cancelled() {
+        "interrupted"
+    } else if result.is_err() {
+        "failed"
+    } else {
+        "completed"
+    };
+    finish_review(&stop, stopping, failure_clock, review.publish(&tx, status)).await;
     drop(tx);
     output.await.map_err(Error::internal)??;
     if native
@@ -754,6 +830,48 @@ async fn chat(config: &Config, plan: Value, stop: CancellationToken) -> Result<i
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn native_pause_does_not_wait_for_a_slow_final_comparison() {
+        let stop = CancellationToken::new();
+        let (_output, failure) = tokio::sync::watch::channel(None);
+        let start = tokio::time::Instant::now();
+        let capture = async {
+            stop.cancel();
+            tokio::time::sleep(Duration::from_secs(14)).await;
+            panic!("capture was allowed to delay the pause receipt");
+        };
+        finish_review(&stop, None, failure.clone(), capture).await;
+        assert!(start.elapsed() < Duration::from_secs(1));
+
+        // Draining a slow adapter already used the capture budget.
+        tokio::time::advance(Duration::from_secs(3)).await;
+        let drained = tokio::time::Instant::now();
+        finish_review(&stop, Some(start), failure, std::future::pending()).await;
+        assert!(drained.elapsed() < Duration::from_millis(10));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_turn_bounds_the_whole_capture_from_the_first_output_failure() {
+        let stop = CancellationToken::new();
+        let (output, failure) = tokio::sync::watch::channel(None);
+        let start = tokio::time::Instant::now();
+        output.send_replace(Some(start));
+        tokio::time::advance(Duration::from_secs(3)).await;
+        finish_review(&stop, None, failure.clone(), std::future::pending()).await;
+        assert_eq!(start.elapsed(), Duration::from_secs(5));
+
+        // The adapter can finish before the output task reads its failure.
+        output.send_replace(None);
+        let started = tokio::time::Instant::now();
+        finish_review(&stop, None, failure, async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            output.send_replace(Some(tokio::time::Instant::now()));
+            std::future::pending::<()>().await;
+        })
+        .await;
+        assert_eq!(started.elapsed(), Duration::from_secs(6));
+    }
 
     #[test]
     fn only_provisioned_administrator_pools_advertise_temporary_resources() {
