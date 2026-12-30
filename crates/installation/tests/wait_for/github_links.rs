@@ -909,6 +909,62 @@ async fn rearming_after_a_launched_turn_does_not_repeat_a_conflict_across_an_out
 }
 
 #[tokio::test]
+async fn acknowledging_a_review_preserves_unconfirmed_check_actions_for_new_subscribers() {
+    for still_blocked in [false, true] {
+        let f = Fixture::new().await;
+        f.finish().await;
+        let mut state = mixed_blockers(false);
+        state["pr"]["latestOpinionatedReviews"]["nodes"] = json!([]);
+        f.github.state(&state);
+        change(&f, "alice", item(&f, "link")).await;
+        poll_once(&f.s).await.unwrap();
+        let mut remind = item(&f, "remind");
+        remind["events"] = json!(["approval_required"]);
+        let first = change(&f, "alice", remind.clone()).await;
+        assert_eq!(first["links"][0]["alerts"], json!(["approval_required"]));
+        change(&f, "alice", item(&f, "ack")).await;
+
+        state["pr"]["reviewDecision"] = "REVIEW_REQUIRED".into();
+        state["rules"] = json!([{"type":"workflows"}]);
+        f.github.state(&state);
+        poll_once(&f.s).await.unwrap();
+        change(&f, "bob", remind).await;
+        for account in ["alice", "bob"] {
+            let alert = list(&f.s, account, "alertsOnly=true").await;
+            assert_eq!(alert["links"][0]["alerts"], json!(["approval_required"]));
+            change(&f, account, item(&f, "ack")).await;
+        }
+        // A second unreadable observation cannot consume Bob's activation.
+        poll_once(&f.s).await.unwrap();
+        assert_eq!(
+            list(&f.s, "bob", "alertsOnly=true").await["links"],
+            json!([])
+        );
+
+        if still_blocked {
+            state["pr"]["reviewDecision"] = Value::Null;
+        } else {
+            // The existing human review requirement alone must stay quiet.
+            state["pr"]["commits"] = pr_checks::follow_pr()["commits"].clone();
+        }
+        state["rules"] = json!([]);
+        f.github.state(&state);
+        change(&f, "alice", item(&f, "refresh")).await;
+        poll_once(&f.s).await.unwrap();
+        assert_eq!(
+            list(&f.s, "alice", "alertsOnly=true").await["links"],
+            json!([])
+        );
+        let bob = list(&f.s, "bob", "alertsOnly=true").await;
+        if still_blocked {
+            assert_eq!(bob["links"][0]["alerts"], json!(["approval_required"]));
+        } else {
+            assert_eq!(bob["links"], json!([]));
+        }
+    }
+}
+
+#[tokio::test]
 async fn rearming_after_a_human_review_requirement_only_reports_undelivered_actions() {
     for shared in [false, true] {
         for already_delivered in [false, true] {

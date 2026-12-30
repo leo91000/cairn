@@ -1448,11 +1448,12 @@ pub(crate) fn update(
                             if person.events.contains(name) {
                                 continue;
                             }
-                            if initial.contains(&name.as_str()) {
-                                if !person.alerts.contains(name) {
-                                    person.alerts.push(name.clone());
-                                }
-                            } else if unconfirmed(&link.item, name) {
+                            if initial.contains(&name.as_str()) && !person.alerts.contains(name) {
+                                person.alerts.push(name.clone());
+                            }
+                            // The review requirement may already be visible
+                            // while check actions are still unconfirmed.
+                            if unconfirmed(&link.item, name) {
                                 person.unconfirmed.insert(name.clone());
                             }
                         }
@@ -1637,10 +1638,15 @@ fn publish(link: &mut Link, snapshot: Snapshot, source: ObservationSource) {
     let initial = initial_events(item);
     for person in link.reminders.values_mut() {
         for event in &person.events {
-            let activate = person.unconfirmed.contains(event) && initial.contains(&event.as_str());
-            if activate || !unconfirmed(item, event) {
-                person.unconfirmed.remove(event);
-            }
+            let recovered = !unconfirmed(item, event) && person.unconfirmed.remove(event);
+            let activate = recovered
+                && if event == "approval_required" {
+                    // Acknowledging a review does not acknowledge a check
+                    // action that was unreadable at subscription time.
+                    item.blocking.iter().any(|b| b == "approval_required")
+                } else {
+                    initial.contains(&event.as_str())
+                };
             let changed = reminder_changed(&previous, &link.baseline, item, event);
             if (activate || changed) && !person.alerts.contains(event) {
                 person.alerts.push(event.clone());
