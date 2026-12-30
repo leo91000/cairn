@@ -57,8 +57,8 @@ test.beforeAll(async () => {
                 Object.assign(modelCatalogs.acp.catalog, {
                   loaded: true,
                   models: [
-                    { model: 'first/alpha', displayName: 'Work · Alpha', description: 'Gemini CLI · 0.74.1 · Firecracker · YOLO' },
-                    { model: 'first/beta', displayName: 'Work · Beta', description: 'Gemini CLI · 0.74.1 · Firecracker · YOLO' },
+                    { model: 'first/alpha', displayName: 'Work · Alpha', description: 'Local · Team 1.0 · Firecracker · YOLO' },
+                    { model: 'first/beta', displayName: 'Work · Beta', description: 'Local · Team 1.0 · Firecracker · YOLO' },
                     { model: 'second/alpha', displayName: 'Home · Alpha', description: 'Vibe · 3.2.9 · Firecracker · YOLO' }
                   ]
                 })

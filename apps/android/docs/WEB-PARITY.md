@@ -131,6 +131,8 @@ delivery and retries, guide invalidation and stale drafts.
 ## ACP instances (2026-12-29)
 
 On both platforms, owners can search Connections for the installation's approved ACP profiles.
+The built-in catalog offers Mistral Vibe for connection and lists Kiro for qualification.
+Gemini models remain available through the separate Antigravity integration.
 The owner names an instance, reviews its distribution and compatibility, then
 prepares it with a dedicated API key. Replacing a key preserves the profile.
 Android uses a scrollable sheet with radio buttons. A change of profile clears

@@ -451,7 +451,14 @@ async fn model_catalogs_and_unsupported_account_capabilities_share_all_three_tra
                     assert_eq!(expected["connected"], false, "{expected}");
                 }
             } else if provider == "acp" {
-                assert_eq!(expected["providers"].as_array().unwrap().len(), 3);
+                let profiles = expected["providers"].as_array().unwrap();
+                assert_eq!(
+                    profiles
+                        .iter()
+                        .map(|p| p["id"].as_str().unwrap())
+                        .collect::<Vec<_>>(),
+                    ["vibe-3.2.9", "qualification-only-kiro-3.14.0"]
+                );
                 assert!(
                     expected["providers"][0]["name"]
                         .as_str()

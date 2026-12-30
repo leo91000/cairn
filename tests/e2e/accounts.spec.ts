@@ -26,10 +26,9 @@ test('ACP preparation needs an explicit catalog choice and changing profile clea
   await useRelayForHttpMocks(page)
   const digest = 'a'.repeat(64)
   let providers = [
-    { id: 'gemini-0.74.1', name: `Google Gemini CLI · gemini-0.74.1 · Apache-2.0 · ZIP from https://example.test/gemini-0.74.1.zip · SHA-256 ${digest} · Linux x86-64 Firecracker · YOLO` },
+    { id: `local-${digest}`, name: `Local · Example · v1 · Linux x86-64 · SHA-256 ${digest}` },
     { id: 'vibe-3.2.9', name: `Mistral Vibe · vibe-3.2.9 · Apache-2.0 · ZIP from https://example.test/vibe-3.2.9.zip · SHA-256 ${digest} · Linux x86-64 Firecracker · YOLO` },
     { id: 'qualification-only-kiro-3.14.0', name: 'AWS Kiro CLI · 3.14.0 · Tool discovery not qualified' },
-    { id: `local-${digest}`, name: `Local · Example · v1 · Linux x86-64 · SHA-256 ${digest}` },
   ]
   const account = {
     id: 'e7fe8bd2-52fc-4ed1-bf96-ef58d79bd908',
@@ -68,12 +67,12 @@ test('ACP preparation needs an explicit catalog choice and changing profile clea
   await expect(key).toBeDisabled()
   await expect(connect).toBeDisabled()
   await search.clear()
-  await dialog.getByRole('radio', { name: /Gemini CLI/ }).check()
-  await expect(dialog.getByText(/Gemini CLI/)).toContainText(digest)
-  expect(await dialog.getByText(/Gemini CLI/).evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true)
-  await key.fill('synthetic-gemini')
+  await dialog.getByRole('radio', { name: /Local · Example/ }).check()
+  await expect(dialog.getByText(/Local · Example/)).toContainText(digest)
+  expect(await dialog.getByText(/Local · Example/).evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true)
+  await key.fill('synthetic-local')
   await search.fill('Mistral 3.2.9')
-  await expect(dialog.getByRole('radio', { name: /Gemini CLI/ })).toHaveCount(0)
+  await expect(dialog.getByRole('radio', { name: /Local · Example/ })).toHaveCount(0)
   await expect(key).toHaveValue('')
   await expect(key).toBeDisabled()
   await dialog.getByRole('radio', { name: /Vibe/ }).check()
@@ -100,6 +99,11 @@ test('ACP preparation needs an explicit catalog choice and changing profile clea
 
 isolatedWorkspaceTest('ACP connects a local profile and pins the chosen instance through agent creation and chat', async ({ page, workspace }) => {
   isolatedWorkspaceTest.setTimeout(60000)
+  const catalog = await workspace.api('/api/accounts/providers/acp')
+  expect(catalog.providers.map(({ id }: { id: string }) => id)).toEqual([
+    'vibe-3.2.9',
+    'qualification-only-kiro-3.14.0',
+  ])
   const { dataDir } = workspace.service.config
   const program = path.join(dataDir, 'local-acp-fixture')
   // This journey stops at admission. Preparing the profile must never execute it.
@@ -136,7 +140,7 @@ isolatedWorkspaceTest('ACP connects a local profile and pins the chosen instance
   await expect(dialog).not.toContainText('private-test-region')
   await revisions.first().check()
   await expect(dialog).toContainText(sha256)
-  await expect(dialog.getByRole('radio', { name: /Gemini CLI|Mistral Vibe|Kiro CLI/ })).toHaveCount(0)
+  await expect(dialog.getByRole('radio', { name: /Mistral Vibe|Kiro CLI/ })).toHaveCount(0)
   await dialog.getByLabel('API key', { exact: true }).fill('synthetic-review-key')
   await dialog.getByRole('button', { name: 'Prepare and connect instance' }).click()
   await expect(dialog).toHaveCount(0)

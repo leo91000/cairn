@@ -1,7 +1,7 @@
 """Opt-in ACP qualification on Linux x86-64 using pinned release ZIPs.
 
-Run with Python 3.11+ and Node.js. Pass the directory containing the Gemini and
-Vibe archives. Use --kiro to include Kiro's session lifecycle probe (no prompts).
+Run with Python 3.11+ and pass the directory containing the Vibe archive.
+Use --kiro to include Kiro's session lifecycle probe (no prompts).
 No model subscription, real API key, user configuration or download is required.
 """
 
@@ -18,10 +18,6 @@ import zipfile
 
 
 RELEASES = {
-    "gemini": (
-        "gemini-cli-bundle.zip",
-        "7d3c358a993cb526c96e18d50cbea5428f192f927dd349d5af9fde592ff3771b",
-    ),
     "vibe": (
         "vibe-acp-linux-x86_64-3.2.9.zip",
         "91774bfdb1f8728ebca2687bab29f5f97c4597bfb7bee748530fb9a0a7d1c986",
@@ -48,8 +44,6 @@ def command(profile, archives, destination, kiro):
         source.seek(0)
         with zipfile.ZipFile(source) as bundle:
             bundle.extractall(destination)
-    if profile == "gemini":
-        return [shutil.which("node") or "node", destination / "gemini.js", "--acp"]
     if profile == "kiro":
         program = destination / "kirocli/bin/kiro-cli"
         program.chmod(0o700)
@@ -101,28 +95,6 @@ class Loopback(BaseHTTPRequestHandler):
         raw = self.rfile.read(int(self.headers["Content-Length"]))
         if self.path == "/mcp":
             self.mcp(json.loads(raw))
-        elif "streamGenerateContent" in self.path or ":generateContent" in self.path:
-            blocked = self.server.answer is None
-            self.respond(
-                {
-                    "candidates": [
-                        {
-                            "content": {
-                                "role": "model",
-                                "parts": [] if blocked else [{"text": self.server.answer}],
-                            },
-                            "finishReason": "SAFETY" if blocked else "STOP",
-                            "index": 0,
-                        }
-                    ],
-                    "usageMetadata": {
-                        "promptTokenCount": 10,
-                        "candidatesTokenCount": 0 if blocked else 4,
-                        "totalTokenCount": 10 if blocked else 14,
-                    },
-                },
-                stream="streamGenerateContent" in self.path,
-            )
         elif self.path == "/v1/chat/completions":
             base = {
                 "id": "chatcmpl-demo",
@@ -149,8 +121,7 @@ class Loopback(BaseHTTPRequestHandler):
     def respond(self, *frames, stream=False):
         if stream:
             body = "".join(f"data: {json.dumps(frame)}\n\n" for frame in frames)
-            if len(frames) > 1:
-                body += "data: [DONE]\n\n"
+            body += "data: [DONE]\n\n"
         else:
             body = json.dumps(frames[0])
         payload = body.encode()
@@ -161,7 +132,7 @@ class Loopback(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
 
-def configure(profile, home, cwd, url):
+def configure(profile, home, url):
     env = {
         "PATH": "/usr/local/bin:/usr/bin:/bin",
         "HOME": str(home),
@@ -169,17 +140,7 @@ def configure(profile, home, cwd, url):
         "HTTP_PROXY": "http://127.0.0.1:1",
         "NO_PROXY": "localhost,127.0.0.1",
     }
-    if profile == "gemini":
-        folder = home / ".gemini"
-        folder.mkdir(exist_ok=True)
-        (folder / "trustedFolders.json").write_text(json.dumps({str(cwd): "TRUST_FOLDER"}))
-        env.update(
-            GEMINI_TELEMETRY_ENABLED="false",
-            GEMINI_CLI_NO_RELAUNCH="1",
-            GEMINI_API_KEY="synthetic-key",
-            GOOGLE_GEMINI_BASE_URL=url,
-        )
-    elif profile == "kiro":
+    if profile == "kiro":
         settings = home / ".kiro/settings"
         settings.mkdir(parents=True, exist_ok=True)
         (settings / "cli.json").write_text(json.dumps({
@@ -211,43 +172,35 @@ alias="{MODEL}"
     return env
 
 
-async def call(process, method, *, gemini_usage=False, **params):
+async def call(process, method, **params):
     frame = {"jsonrpc": "2.0", "method": method, "params": params, "id": method}
     process.stdin.write((json.dumps(frame) + "\n").encode())
     await process.stdin.drain()
     chunks = []
-    finished = False
     async with asyncio.timeout(60):
         while line := await process.stdout.readline():
             reply = json.loads(line)
             if reply.get("id") == method:
                 require("result" in reply, f"{method} failed")
-                require(not gemini_usage or finished, "No final Gemini usage update")
                 return reply["result"], "".join(chunks)
             if reply.get("method") == "session/update" and method == "session/prompt":
                 event = reply["params"]
-                if event["sessionId"] == params["sessionId"]:
-                    kind = event["update"]["sessionUpdate"]
-                    if kind == "usage_update":
-                        finished = event["update"]["used"] > 0
-                    elif kind in ("agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update"):
-                        finished = False
                 if event["update"]["sessionUpdate"] == "agent_message_chunk":
                     require(event["sessionId"] == params["sessionId"], "Wrong session")
                     chunks.append(event["update"]["content"]["text"])
     raise RuntimeError(f"Child exited during {method}")
 
 
-async def turn(profile, argv, home, server, saved, *, blocked=False):
+async def turn(profile, argv, home, server, saved):
     cwd = home / "work"
     cwd.mkdir(exist_ok=True)
     url = f"http://127.0.0.1:{server.server_port}"
     server.grant = "Bearer synthetic-second" if saved else "Bearer synthetic-first"
-    server.answer = None if blocked else ("RESUMED" if saved else "INITIAL")
+    server.answer = "RESUMED" if saved else "INITIAL"
     server.discovered = False
     process = await asyncio.create_subprocess_exec(
         *argv,
-        env=configure(profile, home, cwd, url),
+        env=configure(profile, home, url),
         cwd=cwd,
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
@@ -264,8 +217,6 @@ async def turn(profile, argv, home, server, saved, *, blocked=False):
         )
         caps = initialized["agentCapabilities"]
         require(caps["mcpCapabilities"]["http"], "No HTTP MCP support")
-        if profile == "gemini":
-            await call(process, "authenticate", methodId="gemini-api-key")
         endpoint = {
             "name": "cairn_workspace",
             "type": "http",
@@ -287,32 +238,17 @@ async def turn(profile, argv, home, server, saved, *, blocked=False):
             discovery = "observed" if server.discovered else "not observed"
             print(f"kiro {method} passed, HTTP MCP discovery {discovery}, no prompt sent", flush=True)
             return sid
-        if profile == "gemini":
-            await call(process, "session/set_model", modelId="gemini-3.8-flash", sessionId=sid)
-        else:
-            require(
-                any(option.get("currentValue") == MODEL for option in session["configOptions"]),
-                "Vibe did not confirm the requested model",
-            )
+        require(
+            any(option.get("currentValue") == MODEL for option in session["configOptions"]),
+            "Vibe did not confirm the requested model",
+        )
         result, text = await call(
             process,
             "session/prompt",
-            gemini_usage=profile == "gemini",
             sessionId=sid,
             prompt=[{"type": "text", "text": "confirm local"}],
         )
         require(result.get("stopReason") == "end_turn", "Unconfirmed turn")
-        if profile == "gemini":
-            require(result["usage"]["totalTokens"] > 0, "Missing Gemini usage")
-            require(result["_meta"]["quota"]["model_usage"], "Missing Gemini model usage")
-            if blocked:
-                # The pinned CLI reports success on this input-only response.
-                # The Rust model guard must reject it even after an earlier answer.
-                require(not text and result["usage"]["outputTokens"] == 0, "Unexpected blocked stream")
-                require(not server.failures, ", ".join(server.failures))
-                print("gemini SAFETY reproduced input-only end_turn without visible text", flush=True)
-                return sid
-            require(result["usage"]["outputTokens"] > 0, "Missing Gemini output tokens")
         require(text == server.answer, "Missing or unexpected stream")
         require(server.discovered, "Missing MCP tools/list with the current grant")
         require(not server.failures, ", ".join(server.failures))
@@ -341,10 +277,6 @@ async def qualify(archives, kiro):
                     argv = command(profile, archives, Path(root) / "binary", kiro)
                     saved = await turn(profile, argv, home, server, None)
                     await turn(profile, argv, home, server, saved)
-                    if profile == "gemini":
-                        isolated = Path(root) / "blocked"
-                        isolated.mkdir()
-                        await turn(profile, argv, isolated, server, None, blocked=True)
         finally:
             server.shutdown()
 

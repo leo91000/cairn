@@ -65,7 +65,7 @@ fn environment(
     inherited: impl Iterator<Item = (String, String)>,
 ) -> Environment {
     // Use a positive list instead of guessing every possible vendor's auth
-    // variables. The private HOME also separates Gemini CLI from agy.
+    // variables.
     let inherited: Environment = inherited
         .filter(|(key, _)| {
             matches!(
@@ -137,40 +137,6 @@ pub(super) struct Started {
     pub secrets: Vec<String>,
 }
 
-// Gemini ignores ACP MCP servers in an untrusted folder. Trust exactly the
-// active guest directory and never opt into repository-defined startup code,
-// hooks, environment variables or extra MCP servers as a side effect.
-async fn prepare_gemini(home: &Path, cwd: &Path) -> Result<()> {
-    if cwd.parent().is_none()
-        || tokio::fs::canonicalize(cwd).await? != cwd
-        || home.join(".gemini").is_symlink()
-    {
-        return Err(Error::conflict(
-            "Gemini CLI requires a private home and a canonical workspace.",
-        ));
-    }
-    for ancestor in cwd.ancestors() {
-        for name in [".gemini", ".env"] {
-            match tokio::fs::symlink_metadata(ancestor.join(name)).await {
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                _ => {
-                    return Err(Error::conflict(
-                        "Gemini CLI cannot trust this workspace with .gemini or .env overrides in it or a parent directory.",
-                    ));
-                }
-            }
-        }
-    }
-    let directory = home.join(".gemini");
-    crate::skills::private_dir(&directory).await?;
-    let folders = json!({ (cwd.to_string_lossy()): "TRUST_FOLDER" });
-    crate::skills::atomic_write(
-        &directory.join("trustedFolders.json"),
-        &serde_json::to_vec(&folders)?,
-    )
-    .await
-}
-
 // Vibe caches tools by endpoint even when MCP credentials have rotated.
 // Refresh only its MCP discovery cache, leaving native session logs intact.
 async fn refresh_vibe_tools(home: &Path) -> Result<()> {
@@ -204,10 +170,6 @@ pub(super) async fn launch(config: &Config, home: &Path, plan: &Value) -> Result
     let mut env = environment(&config.home, home, std::env::vars());
     env.extend(launch.env.drain());
     match launch.profile.as_str() {
-        "gemini" => {
-            prepare_gemini(home, cwd).await?;
-            env.insert("GEMINI_TELEMETRY_ENABLED".into(), "false".into());
-        }
         "vibe" => {
             refresh_vibe_tools(home).await?;
             env.insert("VIBE_ENABLE_TELEMETRY".into(), "false".into());
@@ -361,7 +323,6 @@ pub(super) async fn open(
     let id = configure(
         &mut client,
         plan,
-        &settings.profile,
         &settings.model,
         &settings.models,
         previous,
@@ -378,7 +339,6 @@ pub(super) async fn open(
 async fn configure<W: AsyncWrite + Unpin>(
     client: &mut Client<W>,
     plan: &Value,
-    profile: &str,
     model: &str,
     models: &[String],
     previous: &str,
@@ -404,25 +364,8 @@ async fn configure<W: AsyncWrite + Unpin>(
             "The ACP agent does not support the authorized HTTP MCP servers.",
         ));
     }
-    // Vibe, Kiro and local profiles receive the selected key in their environment.
-    // Calling authenticate on those profiles can initiate interactive sign-in.
-    if profile == "gemini" {
-        if !initialized["authMethods"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|method| method["id"] == "gemini-api-key")
-        {
-            return Err(Error::conflict(
-                "This Gemini CLI does not offer API key authentication.",
-            ));
-        }
-        client
-            .call("authenticate", json!({ "methodId": "gemini-api-key" }))
-            .await
-            .map_err(|_| auth_error())?;
-    }
-
+    // Profiles receive the selected key in their environment. An explicit
+    // authentication request could start interactive sign-in.
     crate::performance::startup::phase("session_open");
     let saved = (!previous.is_empty()).then_some(previous);
     let session = client
@@ -462,9 +405,6 @@ fn effective_model(report: &Value) -> Option<&str> {
 pub(super) struct ModelGuard {
     expected: String,
     approved: Vec<String>,
-    gemini: bool,
-    visible_answer: bool,
-    final_usage: bool,
 }
 
 impl ModelGuard {
@@ -472,68 +412,22 @@ impl ModelGuard {
         Self {
             expected: launch.model.clone(),
             approved: launch.models.clone(),
-            gemini: launch.profile == "gemini",
-            visible_answer: false,
-            final_usage: false,
         }
     }
 
-    pub(super) fn begin_stream(&mut self) {
-        self.visible_answer = false;
-        self.final_usage = false;
-    }
-
-    pub(super) fn observe(&mut self, update: &Value) -> Result<()> {
+    pub(super) fn observe(&self, update: &Value) -> Result<()> {
         match text(update, "sessionUpdate") {
-            "usage_update" => {
-                self.final_usage = update["used"].as_u64().is_some_and(|used| used > 0);
-            }
-            "agent_message_chunk" => {
-                self.final_usage = false;
-                let content = &update["content"];
-                self.visible_answer |=
-                    content["type"] == "text" && !text(content, "text").trim().is_empty();
-            }
-            "agent_thought_chunk" | "tool_call" | "tool_call_update" => self.begin_stream(),
-            "current_model_update" | "config_option_update" => self.check(update)?,
-            _ => {}
+            "current_model_update" | "config_option_update" => self.check(update),
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     pub(super) fn check(&self, report: &Value) -> Result<()> {
-        // Gemini CLI 0.74.1 can emit usage_update and end_turn even when a
-        // blocked stream has only input tokens. Totals can include earlier
-        // tool rounds, so require visible text in the final stream as well.
-        if self.gemini
-            && report["stopReason"] == "end_turn"
-            && (!self.visible_answer
-                || !self.final_usage
-                || report["usage"]["outputTokens"].as_u64().unwrap_or_default() == 0
-                || report["usage"]["totalTokens"].as_u64().unwrap_or_default() == 0
-                || report["_meta"]["quota"]["model_usage"]
-                    .as_array()
-                    .is_none_or(Vec::is_empty))
-        {
-            return Err(Error::bad_gateway("Gemini did not confirm the response."));
-        }
-        // A single implicit default permits the engine to name its actual
-        // model. Gemini's auto router can also use more than one model.
-        if (self.expected == "default" && self.approved.len() == 1)
-            || (self.gemini && self.expected == "auto")
-        {
+        // A single implicit default permits the engine to name its actual model.
+        if self.expected == "default" && self.approved.len() == 1 {
             return Ok(());
         }
-        let usage = report["_meta"]["quota"]["model_usage"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|_| self.gemini)
-            .filter_map(|entry| entry["model"].as_str());
-        if let Some(actual) = effective_model(report)
-            .into_iter()
-            .chain(usage)
-            .find(|reported| *reported != self.expected)
+        if let Some(actual) = effective_model(report).filter(|reported| *reported != self.expected)
         {
             let current = approved_label(actual, &self.approved);
             return Err(Error::coded(

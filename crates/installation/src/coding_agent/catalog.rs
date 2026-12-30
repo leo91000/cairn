@@ -34,25 +34,6 @@ struct Release {
 
 const RELEASES: &[Release] = &[
     Release {
-        id: "gemini-0.74.1",
-        profile: "gemini",
-        publisher: "Google Gemini CLI",
-        license: "Apache-2.0",
-        url: "https://github.com/google-gemini/gemini-cli/releases/download/v0.74.1/gemini-cli-bundle.zip",
-        sha256: "7d3c358a993cb526c96e18d50cbea5428f192f927dd349d5af9fde592ff3771b",
-        entry: "gemini.js",
-        args: &["--acp"],
-        secret: "GEMINI_API_KEY",
-        models: &[
-            "auto",
-            "gemini-3.8-flash",
-            "gemini-3.5-flash-lite",
-            "gemini-3.1-pro-preview-customtools",
-            "gemini-3-flash-preview",
-            "gemini-2.5-pro",
-        ],
-    },
-    Release {
         id: "vibe-3.2.9",
         profile: "vibe",
         publisher: "Mistral Vibe",
@@ -509,21 +490,8 @@ async fn verified_launch(plan: &Value, home: &Path, credentials: &Value) -> Resu
             .await
             .map_err(|_| unavailable())??;
         env.insert(r.secret.into(), key.into());
-        let mut args: Vec<_> = r.args.iter().map(|a| (*a).to_owned()).collect();
-        let entry = bundle.path().join(r.entry);
-        let program = if r.profile == "gemini" {
-            env.insert("GEMINI_CLI_NO_RELAUNCH".into(), "1".into());
-            args.insert(0, entry.to_string_lossy().into_owned());
-            ["/usr/local/bin/node", "/usr/bin/node"]
-                .into_iter()
-                .map(PathBuf::from)
-                .find(|p| p.is_file())
-                .ok_or_else(|| {
-                    Error::unavailable("Gemini CLI requires Node.js on the execution node.")
-                })?
-        } else {
-            entry
-        };
+        let args = r.args.iter().map(|a| (*a).to_owned()).collect();
+        let program = bundle.path().join(r.entry);
         (
             r.profile,
             program,
@@ -579,9 +547,11 @@ mod tests {
         let policy = s.config.data_dir.join("acp-policy.json");
         let archive_dir = s.config.data_dir.join("acp-archives");
         let catalog = profiles(&s).await.unwrap();
-        assert_eq!(catalog.len(), 3);
-        assert!(catalog[2].id.starts_with(QUALIFICATION_ONLY));
-        for id in [KIRO, &catalog[2].id] {
+        assert!(release("gemini-0.74.1").is_err());
+        assert_eq!(catalog.len(), 2);
+        assert_eq!(catalog[0].id, "vibe-3.2.9");
+        assert!(catalog[1].id.starts_with(QUALIFICATION_ONLY));
+        for id in [KIRO, &catalog[1].id] {
             assert!(authorized(&s, id).await.is_err());
             let plan = json!({"backend":"firecracker","acpProfile":id});
             assert!(
@@ -595,7 +565,7 @@ mod tests {
         tokio::fs::write(&policy, br#"{"allow":[]}"#).await.unwrap();
         let driver = Provider::Acp.driver();
         assert_eq!(driver.api_key_providers(&s).await.unwrap(), json!([]));
-        for denied in ["gemini-0.74.1", "bash", "/bin/sh", "kiro", "vibe@latest"] {
+        for denied in ["vibe-3.2.9", "bash", "/bin/sh", "kiro", "vibe@latest"] {
             let error = s
                 .accounts
                 .connect_api_key(&s, Provider::Acp, "Denied", denied, "synthetic-key", None)
@@ -778,7 +748,7 @@ mod tests {
     /// The release ZIPs are never downloaded by the ordinary regression suite.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[tokio::test]
-    #[ignore = "explicit local qualification of the three pinned release archives"]
+    #[ignore = "explicit local qualification of the pinned release archives"]
     async fn qualify_pinned_acp_releases() {
         use super::super::acp::Client;
         use std::process::Stdio;
@@ -814,12 +784,6 @@ mod tests {
             let init = client.initialize(&json!({})).await.unwrap();
             assert_eq!(init["agentCapabilities"]["loadSession"], true, "{}", r.id);
             assert_eq!(init["agentCapabilities"]["mcpCapabilities"]["http"], true);
-            if r.profile == "gemini" {
-                client
-                    .call("authenticate", json!({"methodId":"gemini-api-key"}))
-                    .await
-                    .unwrap();
-            }
             let opened = client
                 .open(root.path(), None, json!([]), |_| {})
                 .await
