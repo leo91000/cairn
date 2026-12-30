@@ -56,18 +56,18 @@ test('unconfirmed deliveries preserve an image-only resend and leave the draft a
 })
 
 async function expectAttachmentTurnReady(page: Page, workspace: Workspace, filename: string) {
-  // The message can already be visible while the worker is still finishing.
-  // Wait for this upload's turn, then check the panel's own refresh separately.
+  // Delivered messages leave the pending queue. Match the rendered attachment
+  // to its turn before checking the panel's own refresh.
   const chatId = page.url().split('/').at(-1)!
+  const row = page.locator('.activity-message').filter({
+    has: page.getByRole('button', { name: `Preview ${filename}`, exact: true }),
+  })
+  await expect(row).toHaveAttribute('data-message-id', /.+/)
+  const messageId = await row.getAttribute('data-message-id')
   await expect.poll(async () => {
-    const { execution, messages } = await workspace.api(`/api/chats/${chatId}`)
-    const latest = messages.at(-1)
-    return {
-      filename: latest?.attachments?.[0]?.name,
-      current: !!latest && execution?.chatExecution?.messageId === latest.id,
-      status: execution?.status,
-    }
-  }, { timeout: 30000 }).toEqual({ filename, current: true, status: 'succeeded' })
+    const { execution } = await workspace.api(`/api/chats/${chatId}`)
+    return { status: execution?.status, messageId: execution?.chatExecution?.messageId }
+  }, { timeout: 30000 }).toEqual({ status: 'succeeded', messageId })
   await expectChatReady(page)
 }
 
@@ -329,12 +329,12 @@ test('uploads images and files, previews them and preserves attachments while ed
   const singleMessage = page.locator('.activity-message').filter({ has: page.getByRole('button', { name: 'Preview image-only.png', exact: true }) })
   const single = singleMessage.getByRole('button', { name: 'Preview image-only.png', exact: true })
   await expect(single).toBeVisible()
-  // Acknowledgement replaces the optimistic row. Measure the settled image, since a
-  // detached image can remain complete while its bounding rectangle is 0 × 0.
-  await expect(singleMessage.getByRole('status')).toHaveCount(0)
   // Scrolling into view can resume following. Let the reply finish before revealing
   // the thumbnail so the growing reply cannot scroll it out of view.
   await expectAttachmentTurnReady(page, workspace, 'image-only.png')
+  // Acknowledgement replaces the optimistic row. Measure the settled image, since a
+  // detached image can remain complete while its bounding rectangle is 0 × 0.
+  await expect(singleMessage.getByRole('status')).toHaveCount(0)
   // The installation records the picture's 1440 × 1000 size, so the placeholder and the
   // picture take the same box: the conversation does not move when the preview loads.
   const box = /^width: 15rem; height: 10\.416\d*rem;$/
