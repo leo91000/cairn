@@ -1045,6 +1045,74 @@ async fn choosing_requires_a_current_node_grant_and_an_existing_project() {
 }
 
 #[tokio::test]
+async fn a_revoked_checkpoint_node_only_blocks_the_trial_placed_there() {
+    use crate::node_fixture::StoreNodeFixture;
+
+    for status in [RunStatus::Succeeded, RunStatus::Failed] {
+        let f = Fixture::new("local").await;
+        let started = launch(&f).await;
+        let [a, b] = candidates(&started);
+        let parent = &started["chatId"];
+        f.s.chat_tick(&HashSet::new()).await.unwrap();
+        let other = id();
+        for (chat, outcome, node) in [
+            (&a, status, id()),
+            (&b, RunStatus::Succeeded, other.clone()),
+        ] {
+            finish(&f.s, chat, outcome, &report().to_string()).await;
+            f.s.store
+                .put_node_fixture(json!({"id": node}))
+                .await
+                .unwrap();
+            f.s.store
+                .save_checkpoint_boundary(
+                    chat,
+                    json!({ "workspaceInitialized": true, "nodeId": node }),
+                )
+                .await
+                .unwrap();
+        }
+        let (action, capability) = if status == RunStatus::Succeeded {
+            ("choose", "canChoose")
+        } else {
+            ("retry", "canRetry")
+        };
+        let before = read(&f.s, parent).await;
+        assert_eq!(before["candidates"][0][capability], true);
+        let mut restricted = f.agent.clone();
+        restricted["access"]["nodes"] = json!([other]);
+        restricted["revision"] = id().into();
+        f.s.store.put_agent_fixture(restricted).await.unwrap();
+
+        let view = read(&f.s, parent).await;
+        assert_eq!(view["candidates"][0][capability], false);
+        assert_eq!(view["candidates"][1]["canChoose"], true);
+        let rejected = call(
+            &f.s,
+            "update_model_comparison",
+            json!({
+                "chatId": parent,
+                "candidateId": a,
+                "action": action,
+                "requestId": (action == "retry").then(crate::config::id),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(rejected.status, 403);
+        assert_eq!(read(&f.s, parent).await, view);
+        let chosen = call(
+            &f.s,
+            "update_model_comparison",
+            json!({ "chatId": parent, "candidateId": b, "action": "choose" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(chosen["selectedId"], b);
+    }
+}
+
+#[tokio::test]
 async fn choosing_or_retrying_after_a_workspace_grant_reduction_keeps_both_candidates() {
     let f = Fixture::new("local").await;
     let started = launch(&f).await;

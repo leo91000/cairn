@@ -250,6 +250,19 @@ fn require_candidate_access(
     }
     if !run.is_null() {
         chats::require_workspace_access(run, &agent)?;
+
+        // A saved checkout stays on its checkpoint node until an explicit
+        // move. An unplaced attempt can still use any authorized node.
+        let checkpoint =
+            crate::worker::checkpoint::RunCheckpoint::load_in(db, text(run, "chatId"))?;
+        if let Some(node) = checkpoint.and_then(|saved| saved.node_id.flatten())
+            && (!crate::nodes::agent_allows(&agent, &node)
+                || db.node(&node)?.is_none_or(|current| current.revoked))
+        {
+            return Err(Error::forbidden(
+                "This agent no longer has access to the candidate's execution node.",
+            ));
+        }
     }
     Ok(())
 }
