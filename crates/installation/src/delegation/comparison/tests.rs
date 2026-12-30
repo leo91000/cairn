@@ -294,6 +294,55 @@ async fn partial_preparation_failure_retries_one_child_stop_fences_the_tree() {
 }
 
 #[tokio::test]
+async fn preparation_failure_after_a_cancelled_turn_can_retry_the_fresh_input() {
+    let f = Fixture::new("local").await;
+    let started = launch(&f).await;
+    let [a, b] = candidates(&started);
+    f.s.chat_tick(&HashSet::new()).await.unwrap();
+    finish(&f.s, &a, RunStatus::Cancelled, "").await;
+    let chat = a.clone();
+    let message = id();
+    let fresh = message.clone();
+    f.s.store
+        .transaction(move |db| {
+            chats::pause_in(db, &b, true)?;
+            db.change_run(&chat, RunChanges::finished(RunStatus::Cancelled, now() - 1))?;
+            let input = chats::parse_message(json!({"id": fresh, "text": "Updated task"}))?;
+            chats::send(db, &chat, input, None, &Origin::Human("owner".into()))?;
+            chats::pause_in(db, &chat, false)?;
+            db.set(
+                &format!("chat-error:{chat}"),
+                &json!({"message":"No capacity", "at":now()}),
+                None,
+            )?;
+            chats::pause_in(db, &chat, true)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let view = read(&f.s, &started["chatId"]).await;
+    assert_eq!(view["candidates"][0]["error"], "No capacity");
+    assert_eq!(view["candidates"][0]["state"], "failed");
+    assert_eq!(view["candidates"][0]["canRetry"], true);
+    let retried = call(
+        &f.s,
+        "update_model_comparison",
+        json!({
+            "chatId": started["chatId"],
+            "candidateId": a,
+            "action": "retry",
+            "requestId": id(),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(retried["candidates"][0]["state"], "queued");
+    f.s.chat_tick(&HashSet::new()).await.unwrap();
+    let run = f.s.store.run(&a).await.unwrap();
+    assert_eq!(run["chatExecution"]["messageId"], message);
+}
+
+#[tokio::test]
 async fn resuming_only_the_stopped_turn_exposes_new_questions_and_failures() {
     let f = Fixture::new("local").await;
     let started = launch(&f).await;

@@ -743,6 +743,11 @@ fn result(
     };
     let state = match status.as_str() {
         _ if stopped && !running && (questions > 0 || pending) => "stopped",
+        // A new turn can fail preparation before it replaces a cancelled run.
+        // A cancellation's own error still belongs to the stopped turn.
+        "cancelled" if !running && pending && chats::preparation_failure(db, &chat)?.is_some() => {
+            "failed"
+        }
         "cancelled" if !running => "stopped",
         _ if questions > 0 => "question",
         "running" | "waiting" if running => status.as_str(),
