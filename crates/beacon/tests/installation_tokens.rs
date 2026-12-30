@@ -143,7 +143,7 @@ async fn the_machine_resumes_rotation_after_the_beacon_response_is_lost() {
     let (dir, mut identity, id) = rotation_identity(&relay).await;
     let path = dir.join("identity.json");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy = format!("http://localhost:{}", listener.local_addr().unwrap().port());
+    let proxy = format!("http://{}", listener.local_addr().unwrap());
     let router = axum::Router::new()
         .route("/api/relay/{installation}/rotate-token", post(forward))
         .route(
@@ -151,7 +151,7 @@ async fn the_machine_resumes_rotation_after_the_beacon_response_is_lost() {
             get(forward_policy),
         )
         .with_state((
-            format!("{}/api/relay/{id}", relay.app.url),
+            format!("{}/api/relay/{id}", relay.beacon_origin),
             Arc::new(AtomicBool::new(true)),
         ));
     let server = tokio::spawn(async move {
@@ -212,7 +212,7 @@ async fn the_machine_resumes_rotation_after_the_beacon_response_is_lost() {
     );
     wait_for_previous_connector(&mut relay).await;
     // Restore the direct origin after the response-loss adapter, then exercise the real connector.
-    updated["origin"] = json!(relay.app.url);
+    updated["origin"] = json!(relay.beacon_origin);
     tokio::fs::write(&path, serde_json::to_vec(&updated).unwrap())
         .await
         .unwrap();
