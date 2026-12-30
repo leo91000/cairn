@@ -10,6 +10,11 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 const QUOTA_FAILURE: &str =
     "Usage limit reached for Antigravity. Check this account's quota or connect another account.";
 
+/// What an environment reported for any Docker check that failed.
+const INTERNAL: &str = "An internal error occurred. Check the server logs.";
+
+const FOLLOW_UP_FAILURE: &str = "The follow-up turn failed.";
+
 const CODEX_ROUTING_FAILURE: &str = "workspace routing discovery timed out";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -26,6 +31,10 @@ struct JobsController {
     turn_completed: tokio::sync::Notify,
     quota_wait_started: tokio::sync::Notify,
     activity: tokio::sync::Notify,
+    /// A container the finished turn left running.
+    containers: AtomicBool,
+    /// How often the environment could not list its containers, once it fails.
+    container_checks_failed: AtomicUsize,
     observation_interruption: tokio::sync::Mutex<Option<ObservationInterruption>>,
     observation_interrupted: tokio::sync::Notify,
     disk_recovery_observed: tokio::sync::Notify,
@@ -71,6 +80,9 @@ impl JobsController {
         }
         if self.root.join("fail-provider-quota").exists() {
             return Some(json!({ "message": QUOTA_FAILURE }));
+        }
+        if index == 1 && self.root.join("fail-follow-up").exists() {
+            return Some(json!({ "message": FOLLOW_UP_FAILURE, "codexErrorInfo": "badRequest" }));
         }
         (index == 0 && self.root.join("fail-codex-routing").exists())
             .then(|| json!({ "message": CODEX_ROUTING_FAILURE, "codexErrorInfo": "other" }))
@@ -250,11 +262,19 @@ async fn serve_jobs_controller(
                     return Body::from_stream(header.chain(disconnected)).into_response();
                 }
                 let jobs = state.jobs.lock().await.active();
+                if !jobs && state.root.join("docker-silent").exists() {
+                    state.container_checks_failed.fetch_add(1, Ordering::SeqCst);
+                    return Json(Event::Refused {
+                        request_id,
+                        message: INTERNAL.into(),
+                    })
+                    .into_response();
+                }
                 state.activity.notify_one();
                 Event::Activity {
                     request_id,
                     jobs,
-                    containers: false,
+                    containers: state.containers.load(Ordering::SeqCst),
                     disk: None,
                 }
             }
@@ -593,6 +613,8 @@ async fn jobs_fixture(
         turn_completed: tokio::sync::Notify::new(),
         quota_wait_started: tokio::sync::Notify::new(),
         activity: tokio::sync::Notify::new(),
+        containers: AtomicBool::new(false),
+        container_checks_failed: AtomicUsize::new(0),
         observation_interruption: tokio::sync::Mutex::new(None),
         observation_interrupted: tokio::sync::Notify::new(),
         disk_recovery_observed: tokio::sync::Notify::new(),
@@ -2262,6 +2284,146 @@ async fn restart_at_deadline_keeps_the_confirmed_plan_without_an_agent_message()
 #[tokio::test]
 async fn restart_at_deadline_keeps_the_whole_confirmed_multipart_reply() {
     check_shutdown_after_receipt(ReceiptExit::Multipart).await;
+}
+
+/// The conversation as its web and Android clients read it.
+async fn read_chat(fixture: &Fixture, chat: &str) -> Value {
+    let relay = common::relay_fixture::context(&fixture.service).await;
+    reqwest::Client::new()
+        .get(format!("{}/api/chats/{chat}", fixture.url))
+        .header("x-test-relay-token", text(&relay, "value"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+async fn event_texts(fixture: &Fixture, run: &str, kind: &str) -> Vec<String> {
+    fixture
+        .events(run, 500)
+        .await
+        .iter()
+        .filter(|event| event["type"] == kind)
+        .map(|event| text(event, "text").to_owned())
+        .collect()
+}
+
+/// Finish a turn that reports a blocker for the person and leaves a container
+/// running, then stop Docker from answering.
+async fn blocked_turn_with_silent_docker() -> (
+    Fixture,
+    Arc<JobsController>,
+    tokio::task::JoinHandle<()>,
+    String,
+    Value,
+) {
+    let (mut fixture, state, server) = jobs_fixture(None).await;
+    state.containers.store(true, Ordering::SeqCst);
+    let chat = fixture.start_chat(message("Open the pull request")).await;
+    fixture.start().await;
+    let run = fixture.chat_run(&chat).await;
+    fixture
+        .until(&run, |run| run["sessionId"] == "fixture-session")
+        .await;
+    let plan = state.turns.lock().await[0].0.clone();
+    workspace_call(
+        &plan,
+        "report_outcome",
+        json!({
+            "status": "blocked",
+            "waitingOn": "user",
+            "reason": "The hosted checks did not start.",
+            "evidence": ["Seven jobs were refused."],
+        }),
+        71,
+    )
+    .await;
+    tokio::fs::write(state.root.join("finish-provider"), "")
+        .await
+        .unwrap();
+    let completed = fixture
+        .until(&run, |run| run["status"] == "succeeded")
+        .await;
+    assert_eq!(completed["outcome"]["status"], "blocked");
+    tokio::time::timeout(WORKER_FIXTURE_TIMEOUT, state.activity.notified())
+        .await
+        .expect("the finished turn did not keep its environment");
+    assert_eq!(fixture.worker_active_runs().await, Some(1));
+
+    tokio::fs::write(state.root.join("docker-silent"), "")
+        .await
+        .unwrap();
+    eventually(
+        WORKER_FIXTURE_TIMEOUT,
+        Duration::from_millis(20),
+        async || (state.container_checks_failed.load(Ordering::SeqCst) > 0).then_some(()),
+    )
+    .await;
+    (fixture, state, server, chat, completed)
+}
+
+#[tokio::test]
+async fn a_finished_blocked_chat_keeps_its_outcome_when_docker_stops_answering() {
+    let (mut fixture, state, server, chat, completed) = blocked_turn_with_silent_docker().await;
+    let run = text(&completed, "chatId").to_owned();
+
+    // Longer than the period during which the owner repeats the check.
+    fixture.until_worker_quiescent().await;
+    let detail = read_chat(&fixture, &chat).await;
+    let shown = &detail["execution"];
+    assert_eq!(shown["status"], "succeeded", "{shown}");
+    assert!(shown["error"].is_null(), "{shown}");
+    assert_eq!(shown["finishedAt"], completed["finishedAt"]);
+    assert_eq!(shown["outcome"], completed["outcome"]);
+    assert_eq!(event_texts(&fixture, &run, "error").await, [""; 0]);
+    let notices = event_texts(&fixture, &run, "diagnostic").await;
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].starts_with("Docker in this environment could not report"));
+    assert!(state.closed.load(Ordering::SeqCst));
+    assert!(state.deleted.load(Ordering::SeqCst));
+    assert_eq!(state.turns.lock().await.len(), 1, "no turn was replayed");
+    fixture.stop(false).await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn failed_container_checks_neither_reach_the_next_turn_nor_hide_its_own_failure() {
+    let (mut fixture, state, server, chat, completed) = blocked_turn_with_silent_docker().await;
+    let run = text(&completed, "chatId").to_owned();
+    tokio::fs::write(state.root.join("fail-follow-up"), "")
+        .await
+        .unwrap();
+    fixture
+        .service
+        .chat_send(&chat, message("Try again"))
+        .await
+        .unwrap();
+    let failed = fixture.until(&run, |run| run["status"] == "failed").await;
+    fixture.until_worker_quiescent().await;
+
+    let turns = state.turns.lock().await;
+    assert_eq!(turns.len(), 2);
+    assert_eq!(
+        turns[0].0["id"], turns[1].0["id"],
+        "the next turn used the environment whose checks had failed"
+    );
+    drop(turns);
+    assert_ne!(
+        failed["chatExecution"]["messageId"],
+        completed["chatExecution"]["messageId"]
+    );
+    let detail = read_chat(&fixture, &chat).await;
+    let shown = &detail["execution"];
+    assert_eq!(shown["status"], "failed", "{shown}");
+    assert_eq!(shown["error"], FOLLOW_UP_FAILURE, "{shown}");
+    let errors = event_texts(&fixture, &run, "error").await;
+    assert!(!errors.iter().any(|text| text == INTERNAL), "{errors:?}");
+    fixture.stop(false).await;
+    server.abort();
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
