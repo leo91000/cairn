@@ -163,14 +163,8 @@ async fn older_copies_gain_the_missing_tables_and_keep_their_data() {
         let file = copy.path().join("manager.db");
         let db = Connection::open(&file).unwrap();
         let fresh = schema(&db);
-        db.execute_batch(
-            "DROP TABLE conversation_group_members;
-             DROP TABLE conversation_groups;
-             DROP INDEX events_search_plans;
-             DROP INDEX account_snoozes_wait;
-             ALTER TABLE account_snoozes DROP COLUMN wake_on;",
-        )
-        .unwrap();
+        db.execute_batch(include_str!("fixtures/recreate-schema-54.sql"))
+            .unwrap();
         if version < 54 {
             db.execute_batch(
                 "DROP TABLE review_baselines; DROP TABLE review_files; DROP TABLE review_batches;
