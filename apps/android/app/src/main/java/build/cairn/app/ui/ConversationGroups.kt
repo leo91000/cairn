@@ -202,6 +202,7 @@ internal fun GroupManager(
         }
 
         val group = selected
+        val nameTooLong = name.codePointCount(0, name.length) > 80
         AlertDialog(
             onDismissRequest = ::cancel,
             title = {
@@ -216,10 +217,15 @@ internal fun GroupManager(
                     else
                         OutlinedTextField(
                             name,
-                            { if (!groups.savingEditor) name = it.take(80) },
+                            { if (!groups.savingEditor) name = it },
                             Modifier.testTag("group-name"),
                             enabled = !groups.savingEditor,
                             label = { Text("Objectif") },
+                            isError = nameTooLong,
+                            supportingText =
+                                if (nameTooLong) {
+                                    { Text("80 caractères maximum.") }
+                                } else null,
                             singleLine = true,
                         )
                     if (groups.editError)
@@ -232,7 +238,7 @@ internal fun GroupManager(
             confirmButton = {
                 Button(
                     modifier = Modifier.testTag("group-edit-confirm"),
-                    enabled = !groups.pending && (deleting || name.isNotBlank()),
+                    enabled = !groups.pending && (deleting || (!nameTooLong && name.isNotBlank())),
                     onClick = {
                         val change =
                             when {

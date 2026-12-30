@@ -37,6 +37,9 @@ const saving = ref(false)
 const processing = ref(false)
 const busy = computed(() => saving.value || processing.value)
 const error = ref('')
+const maxGroupNameLength = 80
+const nameTooLong = computed(() => name.value.length > maxGroupNameLength * 2 || [...name.value].length > maxGroupNameLength)
+const canSave = computed(() => !busy.value && (editing.value === 'delete' || (!nameTooLong.value && name.value.trim().length > 0)))
 const all = computed(() => filViews(props.fil).all)
 const projects = computed(() => projectChoices(state.projects, all.value))
 const agents = computed(() => new Map(all.value.map(item => [item.agentKey, item.agent])))
@@ -108,7 +111,7 @@ async function changeGroup(action: OrganizationAction) {
 }
 
 function save() {
-  if (busy.value)
+  if (!canSave.value)
     return
 
   if (editing.value === 'create')
@@ -237,10 +240,11 @@ onBeforeUnmount(() => {
           <input
             v-model="name"
             required
-            maxlength="80"
+            :aria-invalid="nameTooLong"
             :disabled="busy"
           >
-          <small>Only you see your groups. Select conversations in the queue to add them to a group.</small>
+          <small v-if="nameTooLong" role="alert">Use at most {{ maxGroupNameLength }} characters.</small>
+          <small v-else>Only you see your groups. Select conversations in the queue to add them to a group.</small>
         </label>
         <div class="flex justify-end gap-2">
           <UiButton size="small" :disabled="busy" @click="edit(undefined)">
@@ -250,7 +254,7 @@ onBeforeUnmount(() => {
             size="small"
             type="submit"
             :variant="editing === 'delete' ? 'danger' : 'primary'"
-            :disabled="busy || (editing !== 'delete' && !name.trim())"
+            :disabled="!canSave"
           >
             {{ editing === 'create' ? 'Create group' : editing === 'delete' ? 'Confirm deletion' : 'Save name' }}
           </UiButton>

@@ -749,6 +749,27 @@ isolatedWorkspaceTest('personal groups filter the queue and bulk actions respect
   await expect.poll(() => unreadOf(workspace, failedChat.id)).toBe(true)
 })
 
+isolatedWorkspaceTest('creating and renaming a group count Unicode code points without splitting an emoji', async ({ page, workspace }) => {
+  await seed(workspace)
+  await authenticateWorkspace(page, '/')
+  await page.getByRole('button', { name: 'Search and organize conversations', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: 'Search and organize', exact: true })
+  const filter = dialog.getByLabel('Filter by group', { exact: true })
+  const input = dialog.getByLabel('Group name')
+  for (const [action, submit, prefix] of [['New group', 'Create group', 'A'], ['Rename group', 'Save name', 'B']] as const) {
+    await dialog.getByRole('button', { name: action }).click()
+    const save = dialog.getByRole('button', { name: submit })
+    const name = `${prefix.repeat(79)}🚀`
+    await input.fill(`${name}X`)
+    await expect(input).toHaveValue(`${name}X`)
+    await expect(save).toBeDisabled()
+    await input.fill(name)
+    await save.click()
+    await expect(filter.locator('option')).toHaveText(['All groups', name])
+    await filter.selectOption({ label: name })
+  }
+})
+
 isolatedWorkspaceTest('a new group draft survives membership changes and removal of the filtered group elsewhere', async ({ page, workspace }) => {
   await seed(workspace)
   const path = '/api/chats/organize'

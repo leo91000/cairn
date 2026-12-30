@@ -19,6 +19,11 @@ class ConversationSearchTest : ConversationSearchCases() {
     override fun savingAGroupLocksTheEditorAndAFailureKeepsTheDraftForRetry() =
         super.savingAGroupLocksTheEditorAndAFailureKeepsTheDraftForRetry()
 
+    @Test
+    @Config(qualifiers = "w320dp-h915dp-mdpi")
+    override fun creatingAndRenamingGroupsCountWholeUnicodeCodePoints() =
+        super.creatingAndRenamingGroupsCountWholeUnicodeCodePoints()
+
     @Before
     fun setup() {
         initializeSynchronousWorkManager(ApplicationProvider.getApplicationContext<Application>())

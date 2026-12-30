@@ -29,9 +29,10 @@ reading or explicitly acknowledge the observed work.
 
 Create a group for an objective, select conversations and add them to it.
 A conversation can belong to several groups. Removing a membership or
-deleting a group leaves every conversation intact. Each account can keep
-100 groups with 4,000 memberships in total. Membership changes accept up to
-200 conversations at a time and fail together if a conversation disappeared.
+deleting a group leaves every conversation intact. Names can contain up to 80
+Unicode code points. Each account can keep 100 groups with 4,000 memberships
+in total. Membership changes accept up to 200 conversations at a time and
+fail together if a conversation disappeared.
 
 Filter for work needing attention, unread work or snoozed conversations.
 Sort by priority, time or title. During a pass the queue keeps the order

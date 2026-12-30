@@ -288,6 +288,30 @@ abstract class ConversationSearchCases {
         }
 
     @Test
+    open fun creatingAndRenamingGroupsCountWholeUnicodeCodePoints() = journey {
+        compose.onNodeWithText("Mes groupes").performScrollTo().performClick()
+        val editor = compose.onNodeWithTag("group-name")
+        val save = compose.onNodeWithTag("group-edit-confirm")
+        for ((label, kind) in listOf("Créer un groupe" to "create", "Renommer" to "rename")) {
+            waitFor(hasText(label))
+            compose.onNodeWithText(label).performScrollTo().performClick()
+            waitFor(hasTestTag("group-name"))
+            val name = kind.first().toString().repeat(79) + "🚀"
+            editor.performTextReplacement(name + "X")
+            editor.assertTextContains(name + "X")
+            save.assertIsNotEnabled()
+            editor.performTextReplacement(name)
+            save.assertIsEnabled().performClick()
+            compose.waitUntil(10_000) {
+                compose.onAllNodesWithTag("group-name").fetchSemanticsNodes().isEmpty()
+            }
+            assertTrue(
+                calls.any { it.second.contains("\"kind\":\"$kind\"") && it.second.contains(name) }
+            )
+        }
+    }
+
+    @Test
     open fun savingAGroupLocksTheEditorAndAFailureKeepsTheDraftForRetry() = journey {
         compose.onNodeWithText("Mes groupes").performScrollTo().performClick()
         waitFor(hasText("Renommer"))
