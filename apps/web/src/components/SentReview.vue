@@ -41,7 +41,7 @@ const labels = {
     >
       <summary class="cursor-pointer rounded-xl px-3 py-2.5 text-xs font-semibold hover:bg-hover">
         <Icon :name="FileCode" :size="14" class="mr-1 align-middle text-accent" />
-        <bdi class="font-mono">{{ path }}</bdi>
+        <bdi class="font-mono whitespace-pre-wrap">{{ path }}</bdi>
         <span class="ml-1 text-muted">({{ notes.length }})</span>
       </summary>
       <div v-for="(note, index) in notes" :key="index" class="border-t border-line">

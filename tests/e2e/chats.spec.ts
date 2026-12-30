@@ -7,6 +7,7 @@ import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { readFileSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
+import { reviewPrefix } from '../../apps/web/src/sent-review'
 import { MAIN_AGENT_ID } from '../../packages/contracts/constants'
 import { fillSessionStorage } from './account-draft-journey'
 import { enableChatPlan } from './chat-plan-setup'
@@ -1608,6 +1609,32 @@ test('reviews a Git turn on desktop and sends all saved comments together on mob
   await receipt.scrollIntoViewIfNeeded()
   await receipt.screenshot({ path: test.info().outputPath('sent-review-desktop.png'), animations: 'disabled' })
   expect(readFileSync(path.join(projectPath, 'palette.ts'), 'utf8')).toBe(original)
+})
+
+test('a sent code review preserves distinct spaces in file names', async ({ page, workspace }) => {
+  const { chat } = await createGitReviewChat(workspace)
+  const paths = ['src/my file.ts', 'src/my  file.ts']
+  const review = {
+    project: 'Design system',
+    projectId: 'p',
+    turnId: 't',
+    revision: 'r',
+    comparison: 'turn',
+    base: 'a'.repeat(40),
+    head: 'b'.repeat(40),
+    annotations: paths.map(path => ({
+      path,
+      side: 'new',
+      line: 1,
+      excerpt: 'const x = 1',
+      comment: 'Use a name',
+    })),
+  }
+  await sendMessageAndWaitForSuccess(workspace, chat.id, reviewPrefix + JSON.stringify(review))
+  await signIn(page, `/chats/${chat.id}`)
+  const names = page.getByRole('region', { name: 'Code review', exact: true }).locator('summary bdi')
+  await expect(names).toHaveCount(2)
+  expect(await names.allInnerTexts()).toEqual(paths)
 })
 
 test('a queued code review stays readable before delivery and preserves the edit payload', async ({ page, workspace }) => {

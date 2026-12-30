@@ -332,7 +332,7 @@ watch([
                   {{ unreadOnly && readCount === review.files.length ? 'All files read.' : filter ? 'No matching paths.' : 'No files to show.' }}
                 </p>
                 <details v-for="[folder, files] in folders" :key="folder" open>
-                  <summary class="cursor-pointer px-2 py-2 text-xs font-semibold wrap-anywhere text-muted">
+                  <summary class="cursor-pointer px-2 py-2 text-xs font-semibold wrap-anywhere whitespace-pre-wrap text-muted">
                     {{ folder || 'Repository root' }}
                   </summary>
                   <button
@@ -344,7 +344,7 @@ watch([
                     @click="choose(item)"
                   >
                     <Icon :name="item.read ? Check : FileCode" :size="14" :class="{ 'text-success': item.read }" />
-                    <span class="min-w-0 flex-1 wrap-anywhere" :class="{ 'text-muted': item.read }">{{ item.path.slice(folder.length) }}</span>
+                    <span class="min-w-0 flex-1 wrap-anywhere whitespace-pre-wrap" :class="{ 'text-muted': item.read }">{{ item.path.slice(folder.length) }}</span>
                     <span v-if="drafts.has(item.path)" class="flex items-center gap-1 rounded bg-soft px-1 text-accent" title="Drafts">
                       <Icon :name="MessageSquare" :size="12" />{{ drafts.get(item.path)?.length }}
                     </span>
@@ -365,7 +365,7 @@ watch([
               <template v-else>
                 <div class="flex max-h-32 shrink-0 items-center gap-2 overflow-auto border-b border-line px-4 py-3">
                   <div class="min-w-0 flex-1">
-                    <code class="wrap-anywhere">{{ file.oldPath ? `${file.oldPath} → ` : '' }}{{ file.path }}</code>
+                    <code class="wrap-anywhere whitespace-pre-wrap">{{ file.oldPath ? `${file.oldPath} → ` : '' }}{{ file.path }}</code>
                     <p class="text-xs text-muted">
                       {{ reviewFileDetails(file) }} <span v-if="file.truncated" class="text-warning">· Truncated diff</span>
                     </p>
@@ -423,7 +423,7 @@ watch([
                 <article v-for="draft in review.drafts" :key="draft.id" class="mt-4 rounded-xl border border-line bg-canvas p-4 phone:p-3">
                   <div class="flex items-start gap-3">
                     <div class="min-w-0 flex-1">
-                      <code class="wrap-anywhere">{{ draft.path }} · {{ draft.side }} line {{ draft.line }}</code>
+                      <code class="wrap-anywhere whitespace-pre-wrap">{{ draft.path }} · {{ draft.side }} line {{ draft.line }}</code>
                       <strong v-if="draft.stale" class="ml-2 text-warning">Outdated</strong>
                       <span v-else-if="draft.moved" class="ml-2 text-muted">Repositioned</span>
                       <pre class="my-2 rounded-lg bg-inset p-3 text-xs wrap-anywhere whitespace-pre-wrap"><ReviewCode :path="draft.path" :text="draft.excerpt" /></pre>
@@ -472,7 +472,7 @@ watch([
     @close="annotation = undefined"
   >
     <form class="grid min-w-0 gap-3 p-5" @submit.prevent="save">
-      <code class="wrap-anywhere">{{ annotation.path }} · {{ annotation.side }} line {{ annotation.line }}</code>
+      <code class="wrap-anywhere whitespace-pre-wrap">{{ annotation.path }} · {{ annotation.side }} line {{ annotation.line }}</code>
       <pre class="max-h-32 overflow-auto rounded-lg bg-inset p-3 text-xs whitespace-pre-wrap wrap-anywhere"><ReviewCode :path="annotation.path" :text="annotation.excerpt" /></pre>
       <label>Comment
         <textarea

@@ -723,6 +723,8 @@ test('opening code review stops dictation and keeps the transcript out of feedba
   await mockSpeech(page)
   const chat = await workspace.api('/api/chats', 'POST', {})
   await signIn(page, `/chats/${chat.id}`)
+  // The composer can mount before the conversation header moves the attachment button.
+  await expectChatReady(page)
   const message = page.getByRole('textbox', { name: 'Message', exact: true })
   await message.fill('Draft')
   const dialog = await openDictation(page)
