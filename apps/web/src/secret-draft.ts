@@ -168,6 +168,11 @@ export function secretDraft(detected: (count: number) => void) {
   }
 
   return {
+    replaceWithCaret(text: string, offset: number) {
+      const caret = { offset }
+      edit(text, undefined, caret)
+      return caret.offset
+    },
     draft: computed({ get: () => safe.value, set: edit }),
     detections,
     reviewItems,

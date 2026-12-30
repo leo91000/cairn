@@ -1,6 +1,7 @@
-import { createApp, ref } from 'vue'
+import { createApp, h, ref } from 'vue'
 import { createRouter, createWebHashHistory, RouterView } from 'vue-router'
 import { state } from '../../apps/web/src/api'
+import { provideDictations } from '../../apps/web/src/dictation-sessions'
 import { phoneLayoutKey } from '../../apps/web/src/settings-paths'
 import Chats from '../../apps/web/src/views/Chats.vue'
 import { MAIN_AGENT_ID } from '../../packages/contracts/constants'
@@ -36,4 +37,9 @@ const phone = ref(layout.matches)
 layout.addEventListener('change', () => {
   phone.value = layout.matches
 })
-createApp(RouterView).provide(phoneLayoutKey, phone).use(router).mount('#app')
+createApp({
+  setup() {
+    provideDictations()
+    return () => h(RouterView)
+  },
+}).provide(phoneLayoutKey, phone).use(router).mount('#app')

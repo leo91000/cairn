@@ -13,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 #[derive(Clone)]
 pub struct Service {
+    pub(crate) dictations: Arc<crate::dictation::Clips>,
     pub(crate) accepted_jobs: Arc<crate::authorization::Jobs>,
     pub(crate) comparison_preparations:
         Arc<crate::delegation::comparison_base::preparations::Preparations>,
@@ -74,6 +75,7 @@ impl Service {
             .await?;
         let vault = Vault::new(store.clone(), &config.data_dir)?;
         let service = Arc::new(Self {
+            dictations: Arc::default(),
             accepted_jobs: Arc::default(),
             comparison_preparations: Arc::default(),
             wait_checks: Arc::default(),

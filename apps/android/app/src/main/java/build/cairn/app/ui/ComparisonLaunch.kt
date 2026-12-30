@@ -130,6 +130,37 @@ internal fun ComparisonCandidate.description() =
 internal fun StartModelComparisonInput.safeComparisonText() =
     !sensitiveText.containsMatchIn(task) && tests.none { sensitiveText.containsMatchIn(it) }
 
+internal fun ComposerState.requireComparisonDraft(
+    vm: CairnViewModel,
+    key: String,
+    request: StartModelComparisonInput,
+) {
+    require(ready && request.safeComparisonText()) {
+        "Retirez les passages sensibles de la consigne et des tests."
+    }
+    val held = vm.chatDrafts[key]
+    require(
+        !vm.hasComposerTools(key) &&
+            attachments.isEmpty() &&
+            rejected.isEmpty() &&
+            editing == null &&
+            createdId == null &&
+            !planning &&
+            goalCommand(text) == null &&
+            text.trim() == request.task &&
+            agent == request.agentId &&
+            project == request.projectId &&
+            held != null &&
+            held.submissionId == submissionId &&
+            held.text == text &&
+            held.attachments.isEmpty() &&
+            held.rejected.isEmpty() &&
+            vm.receiptFor(key, submissionId) == null
+    ) {
+        "Le brouillon a changé. Vérifiez la consigne avant de comparer les modèles."
+    }
+}
+
 @Composable
 internal fun CompareModels(
     vm: CairnViewModel,
@@ -248,12 +279,13 @@ internal fun CompareModels(
                     onClick = {
                         vm.perform {
                             sendingDraft(draftKey) {
-                                require(launch.safeComparisonText()) {
-                                    "Retirez les passages sensibles de la consigne et des tests."
-                                }
+                                val receipt =
+                                    composer.reserveComparison(vm, draftKey, launch, open())
                                 val target = api
                                 val parent =
                                     comparisonReceipts.launch(vm.state.value, launch) { request ->
+                                        // A picker result can arrive during the request ID lookup.
+                                        composer.requireComparisonDraft(vm, draftKey, request)
                                         composer.comparison = request
                                         draftProgress(draftKey, open()) {
                                             it.copy(comparison = request)
@@ -275,8 +307,8 @@ internal fun CompareModels(
                                     launch.maxConcurrentTasks,
                                     launch.tests.size,
                                 )
-                                draftSent(draftKey, launch.task, open())
-                                composer.clear(files)
+                                draftSent(draftKey, receipt, open())
+                                composer.acknowledge(receipt)
                                 sheet = false
                                 if (open()) openChat(parent.chatId)
                                 else draftSentTo(draftKey, parent.chatId)

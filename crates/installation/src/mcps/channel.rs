@@ -41,7 +41,7 @@ const REQUEST_HEADERS: [&str; 6] = [
 ];
 
 const RESPONSE_HEADERS: [&str; 3] = ["content-type", "mcp-protocol-version", "cache-control"];
-/// Above the manager's own MCP body limit, which still applies once forwarded.
+/// The manager's own endpoint-specific body limits also apply once forwarded.
 const MAX_REQUEST_BYTES: usize = 1_000_000;
 
 /// One MCP request forwarded by a remote node to the manager.
@@ -203,7 +203,15 @@ async fn send(State(session): State<Arc<Session>>, request: Request) -> Response
 
 async fn send_request(session: &Session, request: Request) -> Result<Response> {
     let (parts, body) = request.into_parts();
-    let body = to_bytes(body, MAX_REQUEST_BYTES)
+    // A complete 30-second clip needs 1,280,000 base64 characters inside
+    // execute.input. Only the installation endpoint carries that operation.
+    // The manager still checks the run grant and the operation's own bounds.
+    let limit = if parts.method == "POST" && parts.uri.path() == "/mcp-installation" {
+        crate::dictation::MAX_BODY
+    } else {
+        MAX_REQUEST_BYTES
+    };
+    let body = to_bytes(body, limit)
         .await
         .map_err(|_| Error::too_large("Request body is too large."))?;
     let headers = REQUEST_HEADERS
@@ -268,7 +276,10 @@ mod tests {
         release: Notify,
     }
 
-    async fn answer_forwarded(State(master): State<Arc<Master>>) -> Json<Value> {
+    async fn answer_forwarded(
+        State(master): State<Arc<Master>>,
+        Json(_): Json<Forwarded>,
+    ) -> Json<Value> {
         let first = master.calls.fetch_add(1, Ordering::SeqCst) == 0;
         let _ = master.received.send(());
         if first {
@@ -303,6 +314,55 @@ mod tests {
             token: "node-token".into(),
             attempt: "attempt".into(),
         }
+    }
+
+    #[tokio::test]
+    async fn remote_installation_forwards_a_full_dictation_clip_only_within_its_bound() {
+        let (address, master, _calls) = master().await;
+        master.release.notify_one();
+        let session = session(address);
+        let rpc = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "execute",
+                "arguments": {
+                    "code": "return await cairn.dictate_chat(input)",
+                    "input": {
+                        "action": "transcribe",
+                        "chatId": crate::config::id(),
+                        "nodeId": crate::config::id(),
+                        "requestId": crate::config::id(),
+                        "consent": true,
+                        "audio": "AQID".repeat(320_000)
+                    }
+                }
+            }
+        })
+        .to_string();
+        let post = |path: &str, body: String| Request::post(path).body(Body::from(body)).unwrap();
+        let full = post("/mcp-installation", rpc.clone());
+        assert!(
+            send_request(&session, full)
+                .await
+                .unwrap()
+                .status()
+                .is_success()
+        );
+        for request in [
+            post(
+                "/mcp-installation",
+                " ".repeat(crate::dictation::MAX_BODY + 1),
+            ),
+            post("/mcp-workspace", rpc),
+        ] {
+            assert_eq!(
+                send_request(&session, request).await.unwrap_err().status,
+                413
+            );
+        }
+        assert_eq!(master.calls.load(Ordering::SeqCst), 1);
     }
 
     /// An agent's MCP call through the run socket, on a fresh connection.

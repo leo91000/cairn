@@ -31,8 +31,7 @@ export function projectOpen(id: string) {
 }
 
 /** Where the message kept under `draft` was going, while that agent can still receive it. */
-export function draftTarget(draft: string, usable: UsableAgents) {
-  const target = readDraftTarget(draft)
+export function draftTarget(draft: string, usable: UsableAgents, target = readDraftTarget(draft)) {
   const known = !state.agents.length || state.agents.some(agent => agent.id === target?.agentId)
   return target && known && canUseAgent(usable, target.agentId) ? target : undefined
 }

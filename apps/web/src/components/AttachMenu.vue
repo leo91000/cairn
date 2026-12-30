@@ -3,6 +3,8 @@ import type { ClassValue } from 'vue'
 import {
   Camera,
   Images,
+  Mic,
+  Monitor,
   Paperclip,
   Plus,
   Shield,
@@ -12,11 +14,18 @@ import MenuButton from './MenuButton.vue'
 
 defineProps<{
   disabled?: boolean
-  full?: boolean
+  live?: boolean
+  dictation?: boolean
   hiding?: boolean
+  full?: boolean
   triggerClass?: ClassValue
 }>()
-const emit = defineEmits<{ files: [files: File[]], hidePaste: [] }>()
+const emit = defineEmits<{
+  files: [files: File[]]
+  dictate: []
+  live: []
+  hidePaste: []
+}>()
 const pickers = [
   {
     name: 'Photos',
@@ -66,7 +75,7 @@ function picked(event: Event) {
   >
   <MenuButton
     label="Add images or files"
-    title="Add images or files · up to 8 files, 10 MB each · Hide next paste"
+    title="Dictate, hide the next paste or attach up to 8 files, 10 MB each"
     menu-label="Attach"
     :disabled="disabled"
     :trigger-class="triggerClass"
@@ -89,6 +98,27 @@ function picked(event: Event) {
         @click="select(() => inputs[picker.name]?.click())"
       >
         <Icon :name="picker.icon" :size="16" />{{ picker.name }}
+      </button>
+      <button
+        v-if="live"
+        type="button"
+        role="menuitem"
+        tabindex="-1"
+        class="menu-item"
+        :disabled="full"
+        @click="select(() => emit('live'))"
+      >
+        <Icon :name="Monitor" :size="16" />Live capture
+      </button>
+      <button
+        v-if="dictation"
+        type="button"
+        role="menuitem"
+        tabindex="-1"
+        class="menu-item"
+        @click="select(() => emit('dictate'))"
+      >
+        <Icon :name="Mic" :size="16" />French dictation
       </button>
       <button
         type="button"

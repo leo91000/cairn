@@ -1,6 +1,8 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import type { LiveFrame, VisualSource } from '../visual-context'
+import { onBeforeUnmount, onMounted, ref } from 'vue'
 import { apiOnce } from '../api'
+import { liveSource } from '../visual-context'
 import Modal from './Modal.vue'
 import UiButton from './UiButton.vue'
 import UiHelp from './UiHelp.vue'
@@ -15,8 +17,11 @@ interface Session {
   controlled: boolean
 }
 
-const props = defineProps<{ chatId: string }>()
-defineEmits<{ close: [] }>()
+const props = defineProps<{ chatId: string, canCapture: boolean }>()
+const emit = defineEmits<{ close: [], capture: [source: VisualSource] }>()
+const viewport = ref<Record<string, string>>({})
+const lifetime = new AbortController()
+onBeforeUnmount(() => lifetime.abort())
 const sessions = ref<Session[]>([])
 const disabled = ref(false)
 const busy = ref(false)
@@ -28,6 +33,35 @@ const names = {
   android: 'Android emulator',
   browser: 'Private browser on Beacon',
   nodeBrowser: 'Test browser on the machine',
+}
+
+async function capture(session: Session) {
+  if (busy.value || !props.canCapture || !session.ready || session.controlled)
+    return
+  busy.value = true
+  error.value = ''
+  const size = viewport.value[session.id]
+  const event = size ? { action: 'viewport', size } : undefined
+  try {
+    const frame = await apiOnce<LiveFrame>(`/chats/${props.chatId}/live`, {
+      method: 'POST',
+      signal: lifetime.signal,
+      body: JSON.stringify({
+        action: event ? 'input' : 'frame',
+        id: session.id,
+        chatId: props.chatId,
+        event,
+      }),
+    })
+    if (!lifetime.signal.aborted && props.canCapture)
+      emit('capture', liveSource(frame))
+  }
+  catch {
+    error.value = 'Capture unavailable. Refresh and check whether someone has control.'
+  }
+  finally {
+    busy.value = false
+  }
 }
 
 async function run(action: 'list' | 'open' | 'stop' | 'share' | 'revoke', session?: Session) {
@@ -133,6 +167,32 @@ onMounted(() => run('list'))
             @click="run('stop', session)"
           >
             Stop
+          </UiButton>
+        </div>
+        <div v-if="session.kind !== 'web' && canCapture" class="flex flex-wrap items-center gap-2">
+          <select
+            v-if="session.kind !== 'android'"
+            :value="viewport[session.id] || ''"
+            aria-label="Browser viewport"
+            class="rounded-lg border border-line p-2 text-sm"
+            :disabled="busy || !session.ready || session.controlled"
+            @change="viewport[session.id] = ($event.target as HTMLSelectElement).value"
+          >
+            <option value="">
+              Current viewport
+            </option>
+            <option value="phone">
+              Phone · 390 × 844
+            </option>
+            <option value="tablet">
+              Tablet · 768 × 1024
+            </option>
+            <option value="desktop">
+              Desktop · 1280 × 800
+            </option>
+          </select>
+          <UiButton size="small" :disabled="busy || !session.ready || session.controlled" @click="capture(session)">
+            {{ viewport[session.id] ? 'Resize and capture' : 'Capture for draft' }}
           </UiButton>
         </div>
         <div v-if="sharing?.id === session.id" class="grid gap-2">

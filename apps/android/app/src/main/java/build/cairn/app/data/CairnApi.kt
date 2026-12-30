@@ -156,6 +156,7 @@ class CairnApi(
 ) {
     val cacheScope = origin.toString() + installationId.orEmpty()
     val transport = DirectTransport(installationId) { restartSubscriptions() }
+    internal val transcriptions = NodeTranscriptions(this)
 
     private val cookies = SessionCookies(origin, vault)
     val hasSession: Boolean
@@ -465,6 +466,7 @@ internal fun longRequest(path: String, body: JsonElement? = null): Boolean {
         (route.startsWith("/accounts/") && route.endsWith("/api-key")) ||
         route == "/projects/import" ||
         route == "/hook-rules/try" ||
+        (route.startsWith("/chats/") && route.endsWith("/dictation")) ||
         route == "/skills/uploads" ||
         (route.startsWith("/skills/") &&
             (route.endsWith("/import") ||

@@ -36,11 +36,28 @@ pub enum Operation {
     },
     Frame {
         id: SessionId,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        event: Option<Map<String, Value>>,
     },
     Input {
         id: SessionId,
+        #[serde(deserialize_with = "input_event")]
         event: Map<String, Value>,
     },
+}
+
+// Input can return a fresh screen. Never forward a request for historical
+// annotations as input, even to a relay that predates annotation support.
+fn input_event<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Map<String, Value>, D::Error> {
+    let event = Map::<String, Value>::deserialize(deserializer)?;
+    if event.contains_key("reference") || event.contains_key("marks") {
+        return Err(serde::de::Error::custom(
+            "Annotations require a frame request",
+        ));
+    }
+    Ok(event)
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -100,12 +117,32 @@ mod tests {
     }
 
     #[test]
+    fn input_cannot_consume_a_historical_annotation() {
+        for field in ["reference", "marks"] {
+            let mut input = json!({
+                "action": "input",
+                "id": "a".repeat(32),
+                "event": { "action": "viewport", "size": "phone" }
+            });
+            input["event"][field] = Value::Null;
+            assert!(serde_json::from_value::<Operation>(input.clone()).is_err());
+            input["chatId"] = json!("chat");
+            assert!(serde_json::from_value::<Request>(input).is_err());
+        }
+    }
+
+    #[test]
     fn live_requests_preserve_the_http_wire_shape() {
         let id = "a".repeat(32);
         for mut body in [
             json!({ "action": "list" }),
             json!({ "action": "create", "kind": "nodeBrowser", "title": "Project" }),
             json!({ "action": "open", "id": id, "ownerId": "owner" }),
+            json!({ "action": "frame", "id": id }),
+            json!({
+                "action": "frame", "id": id,
+                "event": { "reference": "opaque", "marks": [] }
+            }),
             json!({ "action": "input", "id": id, "event": { "action": "key", "key": "Tab" } }),
         ] {
             body["chatId"] = json!("chat");

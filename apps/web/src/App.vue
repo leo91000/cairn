@@ -57,6 +57,7 @@ import NavRail from './components/NavRail.vue'
 import SettingsNav from './components/SettingsNav.vue'
 import ShortcutSheet from './components/ShortcutSheet.vue'
 import UiButton from './components/UiButton.vue'
+import { provideDictations } from './dictation-sessions'
 import { snoozeConversation } from './dismissals'
 import { filBadge } from './fil-home'
 import {
@@ -132,6 +133,8 @@ import { fullWidthPage, workspaceSection } from './workspace-section'
 const emit = defineEmits<{ newComposer: [] }>()
 
 useAgentPortraits()
+provideDictations()
+
 const router = useRouter()
 const route = useRoute()
 const ConversationOrganizer = defineAsyncComponent(() => import('./components/ConversationOrganizer.vue'))
@@ -714,7 +717,9 @@ const filPage = computed(() => route.path === '/')
 // A window narrowed to a phone over home keeps its hidden composer, with its files and choices.
 const composerKept = ref(false)
 watch([filPage, phone], ([home, narrow], [previousHome, previousNarrow]) => {
-  composerKept.value = home && narrow && (composerKept.value || (previousHome && !previousNarrow))
+  // The phone Fil is also the route between two conversations. Leave any
+  // pending reviews mounted, hidden, and scoped to their original draft.
+  composerKept.value = home && narrow && (composerKept.value || (previousHome && !previousNarrow) || !!conversationView.value?.hasDictations?.())
 }, { flush: 'sync' })
 const filWorkspace = computed(() => filPage.value || route.path.startsWith('/chats'))
 watch(() => route.path, async () => {

@@ -41,6 +41,7 @@ import build.cairn.contracts.listUsableAgents
 import build.cairn.contracts.markRead
 import build.cairn.contracts.snoozeChat
 import java.io.IOException
+import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -201,12 +202,29 @@ internal constructor(
         }
 
     val files = Files(application)
+    internal var visualDraft by mutableStateOf<VisualDraft?>(null)
+    internal val dictations = Dictations(application, viewModelScope)
     val chatDrafts = mutableMapOf<String, ChatDraft>()
+    private val receipts = androidx.compose.runtime.mutableStateMapOf<String, DraftReceipt>()
+
+    internal fun receiptFor(key: String, submissionId: String): DraftReceipt? =
+        receipts[key]?.takeIf { it.id == submissionId }
+
     // Retained pages may still try to save on disposal after deletion.
     private val deletedChatDrafts = mutableSetOf<String>()
 
+    internal fun hasComposerTools(key: String) =
+        dictations[key] != null || visualDraft?.draftKey == key
+
+    internal fun discardComposerTools(key: String) {
+        dictations.cancel(key)
+        if (visualDraft?.draftKey == key) visualDraft = null
+    }
+
     fun discardDeletedChatDraft(chatId: String) {
         deletedChatDrafts.add(chatId)
+        receipts.remove(chatId)
+        discardComposerTools(chatId)
         chatDrafts.remove(chatId)?.let { files.discard(it.attachments) }
     }
 
@@ -254,24 +272,14 @@ internal constructor(
         if (!open) draftRevision++
     }
 
-    /** Forgets the message just sent, whether or not its page is still open. */
-    fun draftSent(key: String, text: String, open: Boolean) {
-        val held = chatDrafts[key]?.takeIf { it.text.trim() == text } ?: return
+    /** A rotated page can still hold this reservation after its original writer finishes. */
+    internal fun draftSent(key: String, receipt: DraftReceipt, open: Boolean) {
+        val held = chatDrafts[key]?.takeIf { it.submissionId == receipt.id } ?: return
+        receipts[key] = receipt
+        // A text-only comparison cannot have submitted any pending capture or dictation.
+        if (!receipt.isComparison) discardComposerTools(key)
         chatDrafts[key] =
-            held.copy(
-                text = "",
-                attachments = emptyList(),
-                rejected = emptyList(),
-                editing = null,
-                submissionId = "",
-                submissionKey = "",
-                submissionProvider = "",
-                submissionModel = "",
-                submissionMovedKey = "",
-                page = held.page.takeIf { open }.orEmpty(),
-                created = null,
-                comparison = null,
-            )
+            receipt.remaining(held).copy(page = if (open || held.page == null) held.page else "")
         if (!open) draftRevision++
     }
 
@@ -316,18 +324,27 @@ internal constructor(
         if (key in shownDrafts) sentDrafts[key] = chatId
     }
 
-    private fun clearDrafts(scope: String? = null) {
+    private suspend fun retireWorkspace(scope: String? = null) {
+        val previous = connection
+        dictations.clear()
+        visualDraft = null
         // A sign-out that fails leaves the same pages open, still writing theirs.
         if (scope != null) draftScope = scope
         chatDrafts.values.forEach { files.discard(it.attachments) }
         chatDrafts.clear()
+        receipts.clear()
         deletedChatDrafts.clear()
         sentDrafts.clear()
+
+        previous?.transcriptions?.cancelAll()
+        previous?.closeStreams()
     }
 
     val notifications = NotificationPreferences(application)
 
     override fun onCleared() {
+        dictations.clear()
+        visualDraft = null
         Analytics.flushAsync()
         connection?.closeStreams()
         accountConnection?.closeStreams()
@@ -582,19 +599,20 @@ internal constructor(
         forgetSession: Boolean = false,
         scheduleNotifications: Boolean? = null,
     ) {
-        connection?.closeStreams()
+        val previous = connection
+        val account = accountConnection
         routeCollection?.cancel()
         routeCollection = null
         clearReads()
-        clearDrafts(notificationScope)
+        retireWorkspace(notificationScope)
         if (mcpSignIn.value != null) mcpSignIn.value = McpSignIn(null)
 
         if (forgetSession) {
             lastTrackedTransportRoute = null
             Analytics.setContext(installationRole = "none", transportRoute = "none")
             Analytics.reset()
-            connection?.clearSession()
-            accountConnection?.clearSession()
+            previous?.clearSession()
+            account?.clearSession()
             withContext(Dispatchers.IO) { ruleDrafts.clear() }
             clearShortcuts(getApplication())
             FollowService.stop(getApplication())
@@ -829,9 +847,8 @@ internal constructor(
         val origin = serverOrigin(input, BuildConfig.DEBUG)
         val next = withContext(Dispatchers.IO) { createApi(origin, null) }
         val wasBusy = state.value.busy
-        connection?.closeStreams()
+        retireWorkspace()
         accountConnection?.closeStreams()
-        clearDrafts()
         accountConnection = next
         emailChallenge = null
 
@@ -1572,6 +1589,39 @@ data class ChatDraft(
 ) {
     val kept
         get() = text.isNotBlank() || attachments.isNotEmpty()
+}
+
+/**
+ * Only the latest successful reservation for a draft is kept in memory. An older page can clear
+ * exactly the submitted files and unchanged text without retaining a second message body.
+ */
+internal class DraftReceipt(sent: ChatDraft) {
+    val id = sent.submissionId
+    val isComparison = sent.comparison != null
+    private val body = fingerprint(sent.text)
+    private val attachments = sent.attachments.mapTo(mutableSetOf()) { it.attachment.id }
+    private val rejected = sent.rejected.mapTo(mutableSetOf()) { it.id }
+    private val editing = sent.editing
+
+    private fun fingerprint(text: String) =
+        MessageDigest.getInstance("SHA-256").digest(text.toByteArray())
+
+    fun remaining(draft: ChatDraft): ChatDraft {
+        require(id.isNotBlank() && id == draft.submissionId)
+        return draft.copy(
+            text = if (body.contentEquals(fingerprint(draft.text))) "" else draft.text,
+            attachments = draft.attachments.filterNot { it.attachment.id in attachments },
+            rejected = draft.rejected.filterNot { it.id in rejected },
+            editing = draft.editing.takeUnless { it == editing },
+            submissionId = "",
+            submissionKey = "",
+            submissionProvider = "",
+            submissionModel = "",
+            submissionMovedKey = "",
+            created = null,
+            comparison = null,
+        )
+    }
 }
 
 /** Where a conversation starts: an agent, and a project or every project it may use. */

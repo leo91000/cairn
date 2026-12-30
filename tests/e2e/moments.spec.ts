@@ -1,7 +1,9 @@
 import type { Page } from '@playwright/test'
 import type {} from '../../scripts/fixtures/moments'
+import { Buffer } from 'node:buffer'
 import { expect, test } from '@playwright/test'
 import { useViteFixture } from './vite-fixture'
+import { mockSpeech, openDictation } from './voice-fixtures'
 
 const fixtureUrl = useViteFixture('moments.html')
 test.setTimeout(60_000)
@@ -482,6 +484,39 @@ test.describe('Model comparison', () => {
     await page.getByRole('textbox', { name: 'Message', exact: true }).fill(task)
     await expect(page.getByRole('button', { name: /Agent, model, reasoning and speed: ACP/ })).toBeVisible()
     await expect(page.getByRole('button', { name: 'Compare models' })).toHaveCount(0)
+  })
+
+  test('model comparison waits for reviewed dictation and stays separate from image comparison', async ({ page }) => {
+    const { task } = await simulate(page)
+    await mockSpeech(page)
+    await page.goto(`${comparisonUrl()}#/chats?project=project`)
+    const message = page.getByRole('textbox', { name: 'Message', exact: true })
+    await message.fill(task)
+    const compare = page.getByRole('button', { name: 'Compare models' })
+    const voice = await openDictation(page)
+    await voice.getByRole('button', { name: 'Dictate on this device' }).click()
+    await expect(compare).toBeDisabled()
+    await page.getByRole('button', { name: 'Stop dictation' }).click()
+    await page.evaluate(() => window.dispatchEvent(new Event('deliver-transcript')))
+    await page.getByRole('button', { name: 'Review', exact: true }).click()
+    await voice.getByLabel('Reviewed transcript').fill('Review the result')
+    await voice.getByRole('button', { name: 'Insert into draft' }).click()
+    await compare.click()
+    const dialog = page.getByRole('dialog', { name: 'Compare models' })
+    await expect(dialog).toContainText('Review the result')
+    await dialog.getByRole('button', { name: 'Cancel' }).click()
+
+    const text = await message.inputValue()
+    const png = await page.evaluate(() => document.createElement('canvas').toDataURL().split(',')[1])
+    await page.getByLabel('Attach files', { exact: true }).setInputFiles(['first.png', 'second.png'].map(name =>
+      ({ name, mimeType: 'image/png', buffer: Buffer.from(png, 'base64') })))
+    await expect(compare).toBeDisabled()
+    await page.getByRole('button', { name: 'Compare images' }).click()
+    const images = page.getByRole('dialog', { name: 'Compare draft images' })
+    await expect(images).toBeVisible()
+    await expect(dialog).toHaveCount(0)
+    await images.getByRole('button', { name: 'Close dialog' }).click()
+    await expect(message).toHaveValue(text)
   })
 
   test('comparisons keep reviewed task values hidden and redact common tests on input and paste', async ({ page }) => {

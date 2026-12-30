@@ -3,7 +3,7 @@ import type { ChatAttachment } from '../../../../packages/contracts/chats'
 import type { DraftState } from '../attachments'
 import { ref } from 'vue'
 import { isImage, subtitle } from '../attachments'
-import { X } from '../icons'
+import { Pencil, X } from '../icons'
 import AttachmentName from './AttachmentName.vue'
 import AttachmentThumb from './AttachmentThumb.vue'
 import AttachmentViewer from './AttachmentViewer.vue'
@@ -14,12 +14,13 @@ import Icon from './Icon.vue'
 // files 168 px cards. A': each item shows its own upload progress, failure or rejection.
 const props = defineProps<{
   attachments: ChatAttachment[]
+  editableImages: ChatAttachment[]
   /** Local object URLs for images picked on this device. */
   previews?: Record<string, string>
   states?: Record<string, DraftState>
   disabled?: boolean
 }>()
-const emit = defineEmits<{ remove: [id: string] }>()
+const emit = defineEmits<{ remove: [id: string], annotate: [id: string] }>()
 const viewing = ref<number>()
 const state = (attachment: ChatAttachment) => props.states?.[attachment.id]
 
@@ -129,6 +130,17 @@ function label(attachment: ChatAttachment) {
           @click="emit('remove', attachment.id)"
         >
           <Icon :name="X" :size="11" />
+        </button>
+        <button
+          v-if="editableImages.some(item => item.id === attachment.id)"
+          type="button"
+          class="absolute bottom-0 left-0 grid size-8 place-items-center rounded-tr-xl rounded-bl-xl border border-line bg-surface text-ink hover:bg-hover"
+          :aria-label="`Annotate ${attachment.name}`"
+          title="Annotate or redact"
+          :disabled="disabled"
+          @click="emit('annotate', attachment.id)"
+        >
+          <Icon :name="Pencil" :size="15" />
         </button>
       </li>
     </ul>

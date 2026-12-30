@@ -895,7 +895,12 @@ def terminate(child):
 
 
 def start_node(directory):
-    return subprocess.Popen([str(directory / 'cairn'), 'node-daemon', str(ROOT / 'data/node')], env=environment(directory))
+    env = environment(directory)
+    # Only the daemon needs the operator's decoder, never enrollment or tool probes.
+    for name in ('CAIRN_WHISPER_CLI', 'CAIRN_WHISPER_MODEL'):
+        if name in os.environ:
+            env[name] = os.environ[name]
+    return subprocess.Popen([str(directory / 'cairn'), 'node-daemon', str(ROOT / 'data/node')], env=env)
 
 
 def activate(candidate, child):

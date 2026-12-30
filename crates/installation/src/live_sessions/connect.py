@@ -255,6 +255,7 @@ async def proxy(ws, client, port):
 
 async def node_browser(ws, browser_factory):
     from playwright.async_api import Error as BrowserError
+    from playwright.async_api import TimeoutError as BrowserTimeout
 
     async with browser_factory(allow_local=True) as browser:
         address = None
@@ -272,15 +273,34 @@ async def node_browser(ws, browser_factory):
                     command = message.json()
                     reference = command["reference"]
                     try:
-                        await browser.dispatch(command["event"])
+                        if command["event"]["action"] != "snapshot":
+                            await browser.dispatch(command["event"])
+                    except (BrowserTimeout, TimeoutError):
+                        # A late commit can still change the page. Never send
+                        # a normal acknowledgement, even to an older relay.
+                        await ws.send_json({"timedOut": reference})
+                        return
                     except (BrowserError, KeyError, TypeError, ValueError):
                         failed = True
 
-                await ws.send_bytes(await browser.capture())
+                # Only collect geometry for an explicit snapshot request. Keep
+                # it paired with the image immediately preceding the acknowledgement.
+                if reference and command.get("includeElements") and not failed:
+                    frame, elements = await browser.capture_with_elements()
+                else:
+                    frame, elements = await browser.capture(), []
+                await ws.send_bytes(frame)
                 if address != browser.page.url or reference:
                     address = browser.page.url
                     await ws.send_json(
-                        {"address": address, "reference": reference, "failed": failed}
+                        {
+                            "address": address,
+                            "reference": reference,
+                            "failed": failed,
+                            "settled": True,
+                            "supportsElements": True,
+                            "elements": elements,
+                        }
                     )
         finally:
             pending.cancel()

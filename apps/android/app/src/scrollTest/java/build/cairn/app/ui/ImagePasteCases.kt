@@ -3,6 +3,9 @@ package build.cairn.app.ui
 import android.app.Application
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Color
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.*
@@ -18,6 +21,8 @@ import androidx.test.core.app.ApplicationProvider
 import build.cairn.app.data.*
 import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.flow.first
 import kotlinx.serialization.json.*
 import okhttp3.mockwebserver.*
@@ -166,6 +171,28 @@ abstract class ImagePasteCases {
 
     @Test fun resendingAnUnconfirmedImageKeepsTheDraft() = conversation(true)
 
+    @Test fun aSecondUploadLocksTheWholeAttachmentTray() = conversation(false, delayed = true)
+
+    @Test open fun reviewedVisualsSendFlattenedPixelsOnly() = conversation(false, visual = true)
+
+    @Test
+    fun aPrivateQuestionStopsTheMicrophoneAndLeavesReviewInTheComposer() {
+        val voice = VoiceDraft("project", null, null, "draft", 5)
+        var questions by mutableStateOf(emptyList<String>())
+        var stops = 0
+        voice.stopLocal = { stops++ }
+        compose.setContent { StopVoiceWhenCovered(voice, questions, covered = false) }
+        compose.runOnIdle {
+            assertEquals(VoicePhase.Listening, voice.phase)
+            questions = listOf("private")
+        }
+        compose.runOnIdle {
+            assertEquals(1, stops)
+            assertEquals(VoicePhase.Transcribing, voice.phase)
+            assertEquals(5, voice.position)
+        }
+    }
+
     @Test
     fun consecutiveSensitivePastesAreReviewedBeforeSending() = conversation(false, sensitive = true)
 
@@ -175,13 +202,18 @@ abstract class ImagePasteCases {
 
     private fun conversation(
         unconfirmed: Boolean,
+        visual: Boolean = false,
+        delayed: Boolean = false,
         sensitive: Boolean = false,
         undo: Boolean = false,
     ) {
         MockWebServer().use { server ->
             val app = ApplicationProvider.getApplicationContext<Application>()
             val uploads = CopyOnWriteArrayList<Pair<String, Long>>()
+            val uploadedIds = CopyOnWriteArrayList<String>()
+            val release = CountDownLatch(1)
             val sent = CopyOnWriteArrayList<JsonObject>()
+            val copies = CopyOnWriteArrayList<ByteArray>()
             val agent = mainAgentFixture("Agent principal")
             val execution = succeededExecutionFixture(agent)
             val resolutions = CopyOnWriteArrayList<JsonObject>()
@@ -231,7 +263,11 @@ abstract class ImagePasteCases {
                         ) {
                             val id = path.substringAfterLast('/')
                             val name = request.requestUrl!!.queryParameter("name")!!
+                            uploadedIds += id
                             uploads += name to request.bodySize
+                            if (delayed && uploads.size == 2)
+                                check(release.await(30, TimeUnit.SECONDS))
+                            if (visual) copies += request.body.readByteArray()
                             return MockResponse()
                                 .setBody(
                                     wireJson.encodeToString(
@@ -311,6 +347,97 @@ abstract class ImagePasteCases {
             compose.waitUntil(20000) {
                 compose.onAllNodesWithText("Votre message…").fetchSemanticsNodes().isNotEmpty() &&
                     !vm.state.value.busy
+            }
+            if (visual) {
+                val source = Bitmap.createBitmap(200, 120, Bitmap.Config.ARGB_8888)
+                source.eraseColor(Color.BLUE)
+                compose.onNodeWithContentDescription("Joindre").performClick()
+                compose.onNodeWithText("Dicter en français").performClick()
+                compose.waitUntil(15000) {
+                    compose
+                        .onAllNodes(hasTestTag("voice-lexicon") and isEnabled())
+                        .fetchSemanticsNodes()
+                        .isNotEmpty()
+                }
+                val vocabulary = compose.onNodeWithTag("voice-lexicon")
+                vocabulary.performScrollTo().performTextInput("kerne=ghp_0123456789abcdefghij")
+                compose.onNodeWithText("Secret possible.", substring = true).assertExists()
+                assertEquals(
+                    "",
+                    vocabulary
+                        .fetchSemanticsNode()
+                        .config[androidx.compose.ui.semantics.SemanticsProperties.EditableText]
+                        .text,
+                )
+                compose.onNodeWithText("Fermer").performClick()
+                compose.runOnIdle {
+                    vm.visualDraft =
+                        VisualDraft(
+                            "inaccessible",
+                            null,
+                            pinned = VisualFrame(source, comment = "private annotation"),
+                        )
+                }
+                compose.onNodeWithText("Oublier la capture d’un autre brouillon…").performClick()
+                compose.onNodeWithText("private annotation", substring = true).assertDoesNotExist()
+                compose.onNodeWithContentDescription("Capture annotée").assertDoesNotExist()
+                compose.onNodeWithText("Oublier la capture").performClick()
+                compose.runOnIdle {
+                    assertNull(vm.visualDraft)
+                    vm.openCapture(chat.id, vm.draftScope, null, VisualFrame(source))
+                }
+                compose.onNodeWithText("Masquer").performClick()
+                val canvas = compose.onNodeWithTag("visual-canvas").performScrollTo()
+                canvas.performTouchInput {
+                    down(androidx.compose.ui.geometry.Offset(1f, 1f))
+                    moveTo(center)
+                }
+                compose.onNodeWithTag("visual-attach").assertIsNotEnabled()
+                compose.onNodeWithText("Épingler pour comparer").assertIsNotEnabled()
+                canvas.performTouchInput { cancel() }
+                compose.onNodeWithTag("visual-attach").assertIsEnabled()
+                compose.onNodeWithText("Défaire").assertIsNotEnabled()
+                canvas.performTouchInput {
+                    swipe(
+                        androidx.compose.ui.geometry.Offset(width * 0.25f, height * 0.25f),
+                        androidx.compose.ui.geometry.Offset(width * 0.75f, height * 0.75f),
+                    )
+                }
+                compose.onNodeWithText("Défaire").assertIsEnabled()
+                compose
+                    .onNodeWithTag("visual-comment")
+                    .performScrollTo()
+                    .performTextInput("Zone cachée ghp_0123456789abcdefghij")
+                compose.runOnIdle {
+                    assertEquals("Zone cachée [secret retiré]", vm.visualDraft?.current?.comment)
+                }
+                assertTrue(uploads.isEmpty())
+                compose.onNodeWithTag("visual-attach").performClick()
+                compose.waitUntil(15000) {
+                    compose
+                        .onAllNodesWithContentDescription("Retirer capture-", substring = true)
+                        .fetchSemanticsNodes()
+                        .isNotEmpty()
+                }
+                assertTrue(uploads.isEmpty())
+                compose.onNodeWithTag("conversation-send").performClick()
+                compose.waitUntil(15000) {
+                    compose.onAllNodesWithText("Votre message…").fetchSemanticsNodes().isNotEmpty()
+                }
+                assertEquals(1, sent.size)
+                val name = uploads.single().first
+                assertTrue(name.matches(Regex("capture-[a-f0-9]{12}[.]png")))
+                assertEquals(
+                    "Capture ($name) · Zone cachée [secret retiré]",
+                    sent.single()["text"]?.jsonPrimitive?.content,
+                )
+                assertFalse("allowSensitiveText" in sent.single())
+                val png = copies.single()
+                val flattened = BitmapFactory.decodeByteArray(png, 0, png.size)
+                assertEquals(Color.BLUE, source.getPixel(100, 60))
+                assertEquals(Color.BLACK, flattened.getPixel(100, 60))
+                assertEquals(Color.BLUE, flattened.getPixel(10, 10))
+                return
             }
             if (sensitive) {
                 // Only the detail stream supplies this title here. Loading the target clears
@@ -425,6 +552,28 @@ abstract class ImagePasteCases {
                     .text,
             )
             compose.onNodeWithContentDescription("Retirer capture.png").assertExists()
+            if (delayed) {
+                val second =
+                    File(image.parentFile, "second.png").apply { writeBytes(ByteArray(512)) }
+                val secondUri = FileProvider.getUriForFile(app, "${app.packageName}.files", second)
+                compose.waitUntil(15000) {
+                    compose
+                        .onAllNodes(hasSetTextAction() and isEnabled())
+                        .fetchSemanticsNodes()
+                        .isNotEmpty()
+                }
+                compose.runOnIdle {
+                    app.getSystemService(ClipboardManager::class.java)
+                        .setPrimaryClip(ClipData.newUri(app.contentResolver, "Second", secondUri))
+                }
+                field.performSemanticsAction(SemanticsActions.PasteText)
+                compose.waitUntil(15000) {
+                    compose
+                        .onAllNodesWithContentDescription("Retirer second.png")
+                        .fetchSemanticsNodes()
+                        .isNotEmpty()
+                }
+            }
             compose.waitUntil(15000) {
                 compose
                     .onAllNodes(hasTestTag("conversation-send") and isEnabled())
@@ -432,15 +581,38 @@ abstract class ImagePasteCases {
                     .isNotEmpty()
             }
             compose.onNodeWithTag("conversation-send").performClick()
+            if (delayed) {
+                try {
+                    compose.waitUntil(15000) {
+                        compose.onAllNodesWithTag("composer-attachments").fetchSemanticsNodes()
+                        uploads.size == 2
+                    }
+                    val remove = compose.onNodeWithContentDescription("Retirer capture.png")
+                    remove.assertIsNotEnabled()
+                    compose.onNodeWithContentDescription("Retirer second.png").assertIsNotEnabled()
+                    remove.performTouchInput { click() }
+                    remove.assertExists()
+                    assertTrue(sent.isEmpty())
+                } finally {
+                    release.countDown()
+                }
+            }
             // The composer empties once the message is accepted; querying it keeps the UI loop
             // running.
             compose.waitUntil(15000) {
                 compose.onAllNodesWithText("Votre message…").fetchSemanticsNodes().isNotEmpty()
             }
             assertEquals(1, sent.size)
-            assertEquals(listOf("capture.png" to 2048L), uploads.toList())
+            val expected = listOf("capture.png" to 2048L)
+            assertEquals(
+                if (delayed) expected + ("second.png" to 512L) else expected,
+                uploads.toList(),
+            )
             assertEquals("Regarde cette capture", sent[0]["text"]?.jsonPrimitive?.content)
-            assertEquals(1, sent[0]["attachmentIds"]?.jsonArray?.size)
+            assertEquals(
+                uploadedIds.toList(),
+                sent[0]["attachmentIds"]?.jsonArray?.map { it.jsonPrimitive.content },
+            )
             // Plain text still pastes into the message.
             compose.runOnIdle {
                 app.getSystemService(ClipboardManager::class.java)

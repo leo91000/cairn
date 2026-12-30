@@ -61,9 +61,12 @@ class AttachSheetTest {
     @Test
     fun hiddenPasteIsAvailableWhenNoMoreAttachmentsFit() {
         compose.setContent {
-            CairnTheme { AttachSheet(0, attach = { _, _ -> }, hidePaste = {}, close = {}) }
+            CairnTheme {
+                AttachSheet(0, attach = { _, _ -> }, dictate = {}, hidePaste = {}, close = {})
+            }
         }
         compose.onNodeWithText("Coller en masquant le texte").assertIsEnabled()
+        compose.onNodeWithText("Dicter en français").assertIsEnabled()
         compose.onNodeWithText("Fichiers").assertDoesNotExist()
     }
 

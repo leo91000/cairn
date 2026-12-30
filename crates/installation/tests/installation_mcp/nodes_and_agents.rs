@@ -1343,6 +1343,7 @@ async fn installation_catalog_exposes_clock_rules_and_conversation_controls() {
         "get_chat_backend_migration",
         "migrate_chat_backend",
         "manage_live_session",
+        "dictate_chat",
     ]);
     let installed_names: std::collections::BTreeSet<_> = tools
         .iter()

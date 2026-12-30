@@ -14,6 +14,8 @@ import type { LiveWait } from '../chat-wait'
 import type { ConversationAction } from '../components/ConversationPanel.vue'
 import type { CachedHistory } from '../history-cache'
 import type { ResumeReasoningIntent } from '../speeds'
+import type { ImageExport } from '../use-chat-attachments'
+import type { VisualSource } from '../visual-context'
 import {
   computed,
   defineAsyncComponent,
@@ -103,6 +105,7 @@ import ChatSecretRequests from '../components/ChatSecretRequests.vue'
 import ChatSideQuestions from '../components/ChatSideQuestions.vue'
 import ChatSwitcher from '../components/ChatSwitcher.vue'
 import ComposerAttachments from '../components/ComposerAttachments.vue'
+import ComposerDictation from '../components/ComposerDictation.vue'
 import ComposerTarget from '../components/ComposerTarget.vue'
 import ConnectionSheet from '../components/ConnectionSheet.vue'
 import ConversationDeletion from '../components/ConversationDeletion.vue'
@@ -132,9 +135,12 @@ import SubagentPanel from '../components/SubagentPanel.vue'
 import UiAlert from '../components/UiAlert.vue'
 import UiButton from '../components/UiButton.vue'
 import UiNotice from '../components/UiNotice.vue'
+import VisualComparison from '../components/VisualComparison.vue'
+import VisualEditor from '../components/VisualEditor.vue'
 import { contextNeedsAttention, contextSummary } from '../context-usage'
 import { drawerSwipe } from '../conversation-drawers'
 import { useConversationSide } from '../conversation-side'
+import { useDictations } from '../dictation-sessions'
 import { takeTransferredConversationText } from '../draft-transfer'
 import { needsAnswer, recentPairs } from '../fil-home'
 import { launchMessage } from '../first-send'
@@ -222,6 +228,7 @@ import {
 import { iconButton } from '../ui'
 import { useChatAttachments } from '../use-chat-attachments'
 import { useLiveRun } from '../use-live-run'
+import { flatten } from '../visual-context'
 import { workspaceActionsKey, workspaceFilKey } from '../workspace-actions'
 import {
   activeWorkingDraftId,
@@ -229,6 +236,7 @@ import {
   migrateWorkspaceDraft,
   onDraftCleanup,
   prepareWorkspaceDraftSend,
+  projectVocabularyKey,
   readWorkspaceDraft,
   reconcileConversationDraft,
   saveDraftTarget,
@@ -708,6 +716,9 @@ const {
   attachmentStates,
   dragging,
   attachmentsBlocked,
+  editableImages,
+  imageSource,
+  saveImages,
   removeAttachment,
   clearAttachments,
   addFiles,
@@ -973,7 +984,9 @@ const targetReady = computed(() => {
     return !!agentId.value
   return draftAccess.value !== null && canUseAgent(draftAccess.value, agentId.value)
 })
-const canSend = computed(() => !detail.value?.isComparison && targetReady.value && !readOnly.value && !noAgent.value && !planBlocked.value && !draftGoal.value.blocked
+const dictation = ref<InstanceType<typeof ComposerDictation>>()
+const canSend = computed(() => !detail.value?.isComparison && !dictation.value?.active && targetReady.value
+  && !readOnly.value && !noAgent.value && !planBlocked.value && !draftGoal.value.blocked
   && !inactive.value && !live.error.value && (!!draft.value.trim() || attachments.value.length > 0) && !attachmentsBlocked.value)
 // A plan request cannot join a turn that can already change files.
 const steerBlocked = computed(() => currentProvider.value === 'acp' || (planning.value && !detail.value?.execution?.chatExecution?.plan))
@@ -1002,7 +1015,7 @@ const writing = ref(false)
 // A question open in the composer's place hides it, with its draft untouched.
 const questionPlaced = ref(false)
 let readingRevision = 0
-const canFoldComposer = computed(() => !!detail.value && timeline.value.length > 0
+const canFoldComposer = computed(() => !dictation.value?.active && !!detail.value && timeline.value.length > 0
   && !readOnly.value && !noAgent.value && !editing.value && !held.value && !pending.value.length
   && !responding.value && !quota.value && !detail.value.wakeup && !canStopRun(detail.value.execution) && !planning.value
   && !reviewItems.value.length && !hideNext.value && !attachments.value.length && !dragging.value && !submitting.value && !detail.value.codingAgentSwitch)
@@ -1090,20 +1103,171 @@ const projects = computed(() => [{
   label: 'All authorized projects',
 }, ...state.projects.filter(project => selectedAgent.value?.access.projects === null || selectedAgent.value?.access.projects.includes(project.id)).map(project => ({ value: project.id, label: project.name }))])
 const draftScope = captureWorkspaceDraftScope(state.accountId, state.installationId, state.installationSlug)
-const createdChat = shallowRef<Chat>()
+// The destination picker and the draft can have different identities. A plain
+// draft can target the same project as a separate deep-linked draft.
+const sessions = useDictations()
+const draftKey = ref('')
+const hasComposition = computed(() => hasDraft.value || sessions.has(draftKey.value))
+// A docked question leaves the main draft usable. Stop listening at the
+// handoff, but leave the review and discard actions beside that draft.
+watch(() => sideQuestions.value?.open, (open) => {
+  if (open)
+    dictation.value?.pause()
+})
+const dictationCovered = computed(() => reviewing.value || !!questionCard.value?.open || (!!sideQuestions.value?.open && !docked.value)
+  || !targetReady.value || (home.value && phone.value))
+const dictationTarget = computed(() => targetReady.value ? draftKey.value : '')
+const vocabularyKey = computed(() => projectVocabularyKey(draftScope, (detail.value ? detail.value.projectId : projectId.value) ?? ''))
+const suggestedTerms = computed(() => [...new Set([headerProject.value, ...skillNames.value])]
+  .filter((term): term is string => !!term && term.length <= 80 && !/[=\r\n]/.test(term) && redactSecrets(term) === term)
+  .slice(0, 12))
+
+const visual = shallowRef<VisualSource>()
 const comparing = ref(false)
+const canEditImage = computed(() => !busy.value && !inactive.value && targetReady.value && !readOnly.value && !noAgent.value && !state.signingOut)
+const canCapture = computed(() => canEditImage.value && state.installationRole === 'owner' && attachments.value.length < MAX_ATTACHMENTS)
+// Only reuse names issued by this composer. Imported filenames may contain
+// private information and must not survive the first flattened export.
+const flattened = new WeakSet<File>()
+
+// A removed image can still be cited in the draft. Reserve its name even
+// after navigation has recreated the composer with just the draft text.
+const issuedImageNames = new Set<string>()
+
+function reservedImageNames() {
+  const names = new Set(issuedImageNames)
+  for (const item of attachments.value)
+    names.add(item.name.toLowerCase())
+  for (const match of draft.value.matchAll(/(?:annotated|comparison|live)-\d+\.png/gi))
+    names.add(match[0].toLowerCase())
+  return names
+}
+
+function nextImageName(prefix: string, names: Set<string>) {
+  let number = 1
+  while (names.has(`${prefix}-${number}.png`))
+    number++
+  const name = `${prefix}-${number}.png`
+  names.add(name)
+  return name
+}
+
+const visualName = computed(() => {
+  if (visual.value && flattened.has(visual.value.file))
+    return visual.value.file.name
+  return nextImageName(visual.value?.id ? 'annotated' : 'live', reservedImageNames())
+})
+
+watch([dictationTarget, vocabularyKey, editing, canEditImage], () => {
+  visual.value = undefined
+  comparing.value = false
+})
+
+function annotate(id: string) {
+  const file = imageSource(id)
+  if (canEditImage.value && file)
+    visual.value = { file, id }
+}
+
+function capture(source: VisualSource) {
+  showLive.value = false
+  if (canCapture.value)
+    visual.value = source
+}
+
+function commitImages(images: ImageExport[], comment: string) {
+  const next = [draft.value, comment].filter(Boolean).join('\n\n')
+  if (!canEditImage.value || next.length > 50000)
+    return 'Check access and keep the draft under 50,000 characters.'
+  const problem = saveImages(images)
+  if (problem)
+    return problem
+  for (const { file } of images) {
+    flattened.add(file)
+    issuedImageNames.add(file.name)
+  }
+
+  draft.value = next
+}
+
+async function prepareComparison(chosen: string[], signal: AbortSignal) {
+  const names = reservedImageNames()
+  const images: ImageExport[] = []
+  for (const id of chosen) {
+    const file = imageSource(id)
+    if (!file || signal.aborted || !comparing.value || !canEditImage.value)
+      return 'Draft unavailable.'
+    const source = { id, file }
+    if (flattened.has(file)) {
+      images.push({ source, file })
+      continue
+    }
+
+    // Decode one import at a time. Never attach the original bytes or name.
+    const bitmap = await createImageBitmap(file)
+    try {
+      signal.throwIfAborted()
+      if (bitmap.width * bitmap.height > 16777216 || Math.max(bitmap.width, bitmap.height) > 8192)
+        return 'Use images up to 16 megapixels and 8192 pixels per side.'
+      images.push({ source, file: await flatten(bitmap, [], nextImageName('comparison', names)) })
+    }
+    finally {
+      bitmap.close()
+    }
+  }
+
+  if (signal.aborted || !comparing.value)
+    return 'Comparison closed.'
+  return images
+}
+
+function attachComparison(images: ImageExport[], comments: string[]) {
+  if (!comparing.value)
+    return 'Comparison closed.'
+  const labels = comments.map((comment, index) =>
+    `${index ? 'After' : 'Before'} (${images[index].file.name}) — ${comment}`)
+  return commitImages(images, labels.join('\n'))
+}
+
+function attachVisual(source: VisualSource, file: File, comment: string) {
+  if (!canEditImage.value || visual.value !== source || (!source.id && !canCapture.value))
+    return 'Draft unavailable.'
+  const line = comment && `${file.name} — ${comment}`
+  const problem = commitImages([{ source, file }], line)
+  if (problem)
+    return problem
+  visual.value = undefined
+  beginWriting()
+}
+
+function dictate() {
+  const field = composerForm.value?.querySelector('textarea')
+  dictation.value?.open(field?.selectionEnd ?? draft.value.length, { agentId: agentId.value, projectId: projectId.value })
+}
+
+function insertTranscript(text: string, offset: number) {
+  const caret = privacy.replaceWithCaret(text, offset)
+  beginWriting()
+  void nextTick(() => {
+    const field = composerForm.value?.querySelector('textarea')
+    field?.focus()
+    field?.setSelectionRange(caret, caret)
+  })
+}
+
+const createdChat = shallowRef<Chat>()
+const comparingModels = ref(false)
 // An ACP profile is tied to one instance, including when a draft retains another provider.
 const offersComparison = computed(() => !chatId.value && !createdChat.value && targetReady.value
   && selectedAgent.value?.access.delegation && selectedAgent.value.access.sandbox !== 'read-only' && panelProject.value
   && selectedAgent.value.provider !== 'acp' && chosenProvider.value !== 'acp'
   && worksIn(selectedAgent.value, panelProject.value.id))
 const canCompare = computed(() => offersComparison.value && canSend.value && !planning.value
-  && !attachments.value.length && !draftGoal.value.command)
+  && !visual.value && !attachments.value.length && !draftGoal.value.command)
 watch([canCompare, agentId, projectId], () => {
-  comparing.value = false
+  comparingModels.value = false
 })
 
-let draftKey = ''
 let restoringDraft = false
 let draftEdited = false
 let waitingForDraftAgent = draftAccess.value === null
@@ -1118,7 +1282,7 @@ function persistDraft(key: string, text: string | null, plan: string | null, opt
   rememberWorkingDraft(activeWorkingDraftId(), workspaceDraftStorageScope(draftScope))
 }
 
-function saveDraft(key = draftKey, text = draft.value, plan = planning.value) {
+function saveDraft(key = draftKey.value, text = draft.value, plan = planning.value) {
   if (key)
     persistDraft(key, text, String(plan))
 }
@@ -1136,7 +1300,8 @@ function validateProject() {
 let keptUnchecked = false
 
 function keepDraftTarget() {
-  const saved = draftTarget(draftKey, draftAccess.value)
+  const pending = sessions.get(draftKey.value)
+  const saved = draftTarget(draftKey.value, draftAccess.value, draft.value.trim() ? undefined : pending?.destination)
   const asked = startingTarget({ shown: false })
   const agent = !!draftAgent.value && draftAgent.value === asked.agentId
   const fits = !!saved && (!asked.projectId || !state.agents.length || mayWorkIn(saved.agentId, asked.projectId))
@@ -1157,20 +1322,20 @@ function keepDraftTarget() {
 }
 
 function saveTarget() {
-  if (!chatId.value && draftKey)
-    saveDraftTarget(draftKey, draft.value.trim() ? { agentId: agentId.value, projectId: projectId.value } : undefined)
+  if (!chatId.value && draftKey.value)
+    saveDraftTarget(draftKey.value, draft.value.trim() ? { agentId: agentId.value, projectId: projectId.value } : undefined)
 }
 
 // Words left by a link that asked for no project were picked up, then erased: what follows is a plain message.
 function leaveAside() {
   const { agentId, projectId } = started.draft
-  if (draft.value || chatId.value || linkedProject.value || projectId !== NO_PROJECT
-    || draftKey !== workspaceDraftKey(draftScope, undefined, agentId, projectId)) {
+  if (draft.value || sessions.has(draftKey.value) || chatId.value || linkedProject.value || projectId !== NO_PROJECT
+    || draftKey.value !== workspaceDraftKey(draftScope, undefined, agentId, projectId)) {
     return
   }
 
   started = { ...started, draft: { agentId, projectId: '' } }
-  draftKey = workspaceDraftKey(draftScope, undefined, agentId, '')
+  draftKey.value = workspaceDraftKey(draftScope, undefined, agentId, '')
 }
 
 function loadDraft({ keepPlanning = false, previousKey, afresh = false }: { keepPlanning?: boolean, previousKey?: string, afresh?: boolean } = {}) {
@@ -1183,17 +1348,18 @@ function loadDraft({ keepPlanning = false, previousKey, afresh = false }: { keep
 
     if (!selectedChatId.value && !linkedProject.value) {
       const { agentId } = started.draft
-      started = { ...started, draft: afresh ? { agentId, projectId: '' } : plainDraft(draftScope, agentId) }
+      const pending = sessions.has(workspaceDraftKey(draftScope, undefined, agentId, ''))
+      started = { ...started, draft: afresh || pending ? { agentId, projectId: '' } : plainDraft(draftScope, agentId) }
     }
 
     const target = asStarted ? started.draft : { agentId: agentId.value, projectId: projectId.value }
-    draftKey = workspaceDraftKey(draftScope, selectedChatId.value, target.agentId, target.projectId)
+    draftKey.value = workspaceDraftKey(draftScope, selectedChatId.value, target.agentId, target.projectId)
     if (previousKey)
-      migrateWorkspaceDraft(previousKey, draftKey, draftScope, draftEdited)
+      migrateWorkspaceDraft(previousKey, draftKey.value, draftScope, draftEdited)
     const slugKey = slugDraftKey()
     if (slugKey)
-      reconcileConversationDraft(slugKey, draftKey, draftScope)
-    const saved = readWorkspaceDraft(draftKey)
+      reconcileConversationDraft(slugKey, draftKey.value, draftScope)
+    const saved = readWorkspaceDraft(draftKey.value)
     rememberWorkingDraft(activeWorkingDraftId(), workspaceDraftStorageScope(draftScope))
     const conversationText = window.location.pathname === '/chats'
       ? takeTransferredConversationText(draftScope.accountId, draftScope.installationId)
@@ -1202,11 +1368,11 @@ function loadDraft({ keepPlanning = false, previousKey, afresh = false }: { keep
     if (saved.plan !== null || !keepPlanning)
       planning.value = saved.plan === 'true'
     if (conversationText !== undefined) {
-      persistDraft(draftKey, draft.value, String(planning.value))
-      saveDraftTarget(draftKey, undefined)
+      persistDraft(draftKey.value, draft.value, String(planning.value))
+      saveDraftTarget(draftKey.value, undefined)
     }
 
-    if (!selectedChatId.value && draft.value.trim())
+    if (!selectedChatId.value && (draft.value.trim() || sessions.has(draftKey.value)))
       keepDraftTarget()
   }
   finally {
@@ -1223,8 +1389,8 @@ const provisionalMainKey = !route.params.id && requestedMain && agentId.value &&
   : undefined
 loadDraft({ previousKey: provisionalMainKey })
 const stopDraftCleanup = onDraftCleanup((matches) => {
-  if (matches(draftKey)) {
-    draftKey = ''
+  if (matches(draftKey.value)) {
+    draftKey.value = ''
     draftEdited = false
     privacy.restore('')
     planning.value = false
@@ -1239,7 +1405,7 @@ watch([draftAccess, agents], ([usable]) => {
     // The words may have been found under an agent this member can no longer use.
     if (waitingForDraftAgent && !canUseAgent(usable, started.draft.agentId)) {
       applyTarget({ ...startingTarget(), agentId: agentId.value, projectId: projectId.value })
-      loadDraft({ previousKey: draftKey })
+      loadDraft({ previousKey: draftKey.value })
     }
 
     waitingForDraftAgent = false
@@ -1265,7 +1431,7 @@ watch([draftAccess, agents], ([usable]) => {
 
   // The initial agent can be a placeholder while a member's access is loading.
   if (waitingForDraftAgent && agent)
-    loadDraft({ previousKey: draftKey })
+    loadDraft({ previousKey: draftKey.value })
 
   if (agent)
     waitingForDraftAgent = false
@@ -1275,7 +1441,7 @@ watch([selectedChatId, resolvedChatSlug], ([id]) => {
 })
 watch([draft, planning], () => {
   // Save user changes before a navigation can change the destination key.
-  if (!restoringDraft && draftKey) {
+  if (!restoringDraft && draftKey.value) {
     draftEdited = true
     saveDraft()
     saveTarget()
@@ -1310,14 +1476,14 @@ watch([agentId, projectId], () => {
 watch([() => state.agents, () => listStatus.projects.phase], () => {
   if (chatId.value || busy.value || !state.agents.length)
     return
-  if (started.waiting && !hasDraft.value && keepsStart())
+  if (started.waiting && !hasComposition.value && keepsStart())
     applyTarget()
-  else if (keptUnchecked && keepsStart() && draft.value.trim())
+  else if (keptUnchecked && keepsStart() && (draft.value.trim() || sessions.has(draftKey.value)))
     keepDraftTarget()
 })
 // Showing another project moves a composer still empty there; words already written keep their place.
 watch(() => shownProject.value?.id, () => {
-  if (!chatId.value && !linkedProject.value && !hasDraft.value && !busy.value && !createdChat.value)
+  if (!chatId.value && !linkedProject.value && !hasComposition.value && !busy.value && !createdChat.value)
     applyTarget()
 })
 // A full list can repeat the previous conversation after a rename has
@@ -1403,13 +1569,13 @@ async function focusNewComposer(withContext = false) {
   if (withContext) {
     // Words already written only move for what the link itself asks.
     const target = startingTarget()
-    const moved = hasDraft.value
+    const moved = hasComposition.value
       ? agentId.value !== requestedAgent() || (linkedProject.value && projectId.value !== draftProject.value)
       : agentId.value !== target.agentId || projectId.value !== target.projectId
     if (moved)
       loadConversation(undefined, undefined)
   }
-  else if (!hasDraft.value && !busy.value && keepsStart()) {
+  else if (!hasComposition.value && !busy.value && keepsStart()) {
     // Emptied since the Fil shows another project: new work starts there.
     applyTarget()
   }
@@ -1424,7 +1590,7 @@ async function focusNewComposer(withContext = false) {
 }
 
 function replaceComposition() {
-  comparing.value = false
+  comparingModels.value = false
   privacy.forget()
   const generation = ++compositionGeneration
   busy.value = false
@@ -1443,12 +1609,14 @@ function forgetAttempt() {
 function newConversation(text = '', { focus = true } = {}) {
   const generation = replaceComposition()
   const afresh = !chatId.value
+  if (afresh)
+    dictation.value?.reset()
   if (chatId.value)
     saveDraft()
   else if (draft.value || planning.value)
-    saveDraft(draftKey, '', false)
+    saveDraft(draftKey.value, '', false)
   // The composer resets belong to the destination, not the previous draft.
-  draftKey = ''
+  draftKey.value = ''
   resetConversationTools()
   draft.value = ''
   clearAttachments()
@@ -1490,6 +1658,7 @@ const edgeSwipe = drawerSwipe((direction) => {
   && !openedSubagent.value && !document.querySelector('dialog:modal, :popover-open'))
 
 defineExpose({
+  hasDictations: () => sessions.size > 0,
   newConversation,
   focusNewComposer,
   /** Who would receive words that start a new conversation from here. */
@@ -1497,7 +1666,7 @@ defineExpose({
     if (chatId.value)
       return nextAgent()
     // This composer is emptied first, or receives them as it is.
-    return route.path.startsWith('/chats') || createdChat.value ? nextAgent(draftKey) : agentId.value || nextAgent()
+    return route.path.startsWith('/chats') || createdChat.value ? nextAgent(draftKey.value) : agentId.value || nextAgent()
   },
   newMessageAgent: computed(() => chatId.value || noAgent.value || createdChat.value ? undefined : agentId.value || undefined),
   addWords,
@@ -1509,7 +1678,7 @@ defineExpose({
 })
 
 async function compare(input: StartModelComparisonInput) {
-  if (busy.value || !comparing.value || !canCompare.value || draft.value.trim() !== input.task
+  if (busy.value || !comparingModels.value || !canCompare.value || draft.value.trim() !== input.task
     || agentId.value !== input.agentId || projectId.value !== input.projectId) {
     throw new Error('Review your draft before comparing models.')
   }
@@ -1519,7 +1688,7 @@ async function compare(input: StartModelComparisonInput) {
     throw new Error('Remove possible secrets from the task and common tests before comparing models.')
 
   const generation = compositionGeneration
-  const accept = prepareWorkspaceDraftSend(draftScope, draftKey, { text: draft.value, plan: false })
+  const accept = prepareWorkspaceDraftSend(draftScope, draftKey.value, { text: draft.value, plan: false })
   busy.value = true
   try {
     const result = await startModelComparison(api, input)
@@ -1530,7 +1699,7 @@ async function compare(input: StartModelComparisonInput) {
     if (generation === compositionGeneration) {
       if (draft.value.trim() === input.task)
         privacy.forget()
-      comparing.value = false
+      comparingModels.value = false
       await router.push(chatPath({ id: result.chatId }))
     }
   }
@@ -1543,8 +1712,9 @@ async function compare(input: StartModelComparisonInput) {
 async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId: string, revision: string }) {
   const originalDraft = draft.value
   const originalPlan = planning.value
+  // Editing a queued message keeps what it is: only a new message sets or changes the goal.
   const command = planApproval ? null : draftGoal.value.command
-  if (readOnly.value || noAgent.value || (!planApproval && !canSend.value) || busy.value)
+  if (dictation.value?.active || readOnly.value || noAgent.value || (!planApproval && !canSend.value) || busy.value)
     return
   const problem = command && goalProblem(command, !!detail.value?.goal, originalPlan)
   if (problem) {
@@ -1596,7 +1766,7 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
   const target = detail.value ?? retried
   const targetAgent = agentId.value
   const targetProject = projectId.value || null
-  const acceptDraftSend = prepareWorkspaceDraftSend(draftScope, draftKey, { text: originalDraft, plan: originalPlan }, target?.id, target?.slug)
+  const acceptDraftSend = prepareWorkspaceDraftSend(draftScope, draftKey.value, { text: originalDraft, plan: originalPlan }, target?.id, target?.slug)
   submitting.value = true
   const readingAtSend = readingRevision
   const direct = !editing.value && !held.value && (mode === 'steer' || (!responding.value && !pending.value.length))
@@ -1704,7 +1874,10 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
     acceptDraftSend()
     rememberWorkingDraft(activeWorkingDraftId(), workspaceDraftStorageScope(draftScope))
 
-    const sentDraft = currentComposition() && draft.value === originalDraft && planning.value === originalPlan
+    // The message and its attachments are already accepted. A failed queue
+    // resume must not leave the image behind for a second send without its text.
+    const sameComposer = currentComposition()
+    const sentDraft = sameComposer && draft.value === originalDraft && planning.value === originalPlan
     if (sentDraft) {
       restoringDraft = true
       try {
@@ -1713,15 +1886,30 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
       finally { restoringDraft = false }
     }
 
-    if (resumes)
-      await setChatPaused(api, { chatId: chat.id, paused: false })
+    if (sameComposer) {
+      editing.value = null
+      clearAttachments()
+      submission = undefined
+    }
+
+    if (resumes) {
+      try {
+        await setChatPaused(api, { chatId: chat.id, paused: false })
+      }
+      catch {
+        if (currentComposition()) {
+          outgoing.value = null
+          error.value = 'Message accepted. Check the queue and resume it if still paused.'
+        }
+
+        return
+      }
+    }
+
     // Another conversation was opened meanwhile; its composer is not this message's.
     if (!currentComposition())
       return
 
-    editing.value = null
-    clearAttachments()
-    submission = undefined
     if (!detail.value) {
       const key = workspaceDraftKey(draftScope, chat.id, agentId.value, projectId.value)
       persistDraft(key, draft.value, String(planning.value), { sent: sentDraft && !draft.value })
@@ -2075,7 +2263,7 @@ function action(name: 'pause' | 'stop' | 'compact', body?: { paused?: boolean })
 const followups = ref<InstanceType<typeof ChatFollowups>>()
 
 function scheduledDraft(chat: string, original: string) {
-  if (detail.value?.id === chat && draft.value === original && !editing.value)
+  if (detail.value?.id === chat && draft.value === original && !editing.value && !dictation.value?.active)
     draft.value = ''
 }
 
@@ -2262,7 +2450,7 @@ function editContents() {
 let originalEdit = ''
 
 function edit(message: ChatMessage) {
-  if (editing.value ? editContents() !== originalEdit : hasDraft.value) {
+  if (editing.value ? editContents() !== originalEdit : hasDraft.value || dictation.value?.active) {
     error.value = editing.value
       ? 'Save or cancel your changes before editing a queued message.'
       : 'Send or clear your draft before editing a queued message.'
@@ -2374,7 +2562,7 @@ watch([() => detail.value?.messages, () => state.accountId, readOnly, inactive, 
 // Leaving plan mode is explicit: this queues an ordinary turn in the same conversation,
 // with the agent's usual permissions.
 async function implementPlan(sourceId: string) {
-  if (hasDraft.value || editing.value || active.value || pending.value.length || delivery.value.sending.length)
+  if (dictation.value?.active || hasDraft.value || editing.value || active.value || pending.value.length || delivery.value.sending.length)
     return
   writing.value = true
   planning.value = false
@@ -2385,7 +2573,7 @@ async function implementPlan(sourceId: string) {
 function loadConversation(id: string | undefined, previousId: string | undefined) {
   // A pending action belongs to the chat it started in. A first send keeps its
   // composition while opening the conversation it created.
-  const replaceDraft = !id && (busy.value || (!previousId && draftKey))
+  const replaceDraft = !id && (busy.value || (!previousId && draftKey.value))
   if (replaceDraft || (id && !submitting.value))
     replaceComposition()
 
@@ -2447,14 +2635,14 @@ function key(event: KeyboardEvent) {
 
 <template>
   <ModelComparisonDialog
-    v-if="comparing && selectedAgent && panelProject"
+    v-if="comparingModels && selectedAgent && panelProject"
     :agent="selectedAgent"
     :project="panelProject"
     :task="draft.trim()"
     :initial-choice="{ provider: chosenProvider, model, reasoning, speed }"
     :scope="workspaceDraftStorageScope(draftScope)"
     :start="compare"
-    @close="comparing = false"
+    @close="comparingModels = false"
   />
   <Modal
     v-if="compacting"
@@ -2482,7 +2670,24 @@ function key(event: KeyboardEvent) {
     v-if="showLive && detail"
     :key="detail.id"
     :chat-id="detail.id"
+    :can-capture="canCapture"
+    @capture="capture"
     @close="showLive = false"
+  />
+  <VisualEditor
+    v-if="visual"
+    :source="visual"
+    :filename="visualName"
+    :attach="attachVisual"
+    @close="visual = undefined"
+  />
+  <VisualComparison
+    v-if="comparing && editableImages.length >= 2"
+    :images="editableImages"
+    :attachments="attachments"
+    :prepare="prepareComparison"
+    :attach="attachComparison"
+    @close="comparing = false"
   />
   <ConversationSharing
     v-if="sharing && detail"
@@ -2858,7 +3063,7 @@ function key(event: KeyboardEvent) {
             :files-docked="docked && fileFits"
             compact-toolbar
             chat
-            :can-implement="!readOnly && !hasDraft && !editing && !busy && !inactive && !active && !pending.length && !delivery.sending.length"
+            :can-implement="!readOnly && !dictation?.active && !hasDraft && !editing && !busy && !inactive && !active && !pending.length && !delivery.sending.length"
             @toggle-panel="togglePanel"
             @file-beside="fileBeside = $event"
             @fork="forking = { from: $event }"
@@ -3107,6 +3312,18 @@ function key(event: KeyboardEvent) {
               @update="updateGoal"
             />
             <PlanBar v-if="currentPlan" :key="streamPath" :plan="currentPlan" />
+            <ComposerDictation
+              ref="dictation"
+              :target="dictationTarget"
+              :chat-id="detail?.id"
+              :project-key="vocabularyKey"
+              :project-name="headerProject || undefined"
+              :suggestions="suggestedTerms"
+              :draft="draft"
+              :disabled="readOnly || noAgent || !!editing || state.signingOut"
+              :covered="dictationCovered"
+              @insert="insertTranscript"
+            />
             <form
               v-show="!questionPlaced"
               ref="composerForm"
@@ -3147,6 +3364,7 @@ function key(event: KeyboardEvent) {
                     type="button"
                     :class="iconButton"
                     aria-label="Cancel edit"
+                    :disabled="busy"
                     @click="editing = null; draft = ''; clearAttachments()"
                   >
                     <Icon :name="X" :size="14" />
@@ -3157,10 +3375,20 @@ function key(event: KeyboardEvent) {
                   :attachments="attachments"
                   :previews="previews"
                   :states="attachmentStates"
+                  :editable-images="canEditImage ? editableImages : []"
                   :disabled="busy"
                   class="mb-1.5"
+                  @annotate="annotate"
                   @remove="removeAttachment"
                 />
+                <UiButton
+                  v-if="editableImages.length >= 2"
+                  size="small"
+                  :disabled="!canEditImage"
+                  @click="comparing = true"
+                >
+                  Compare images
+                </UiButton>
                 <p
                   v-if="planBlocked"
                   role="status"
@@ -3247,6 +3475,10 @@ function key(event: KeyboardEvent) {
                       :disabled="busy || readOnly || noAgent"
                       :full="attachments.length >= MAX_ATTACHMENTS"
                       :hiding="hideNext"
+                      :dictation="!dictationCovered && !editing && !dictation?.active"
+                      :live="!!detail && state.installationRole === 'owner'"
+                      @dictate="dictate"
+                      @live="showLive = true"
                       @files="addFiles"
                       @hide-paste="hidePaste"
                     />
@@ -3283,7 +3515,7 @@ function key(event: KeyboardEvent) {
                         aria-haspopup="dialog"
                         :title="canCompare ? 'Compare models on separate copies of this project' : 'Write a text message without attachments, a goal or plan mode to compare models'"
                         :disabled="busy || !canCompare"
-                        @click="comparing = true"
+                        @click="comparingModels = true"
                       >
                         <Icon :name="GitFork" :size="15" /><span class="phone:hidden">Compare</span>
                       </button>
@@ -3313,7 +3545,7 @@ function key(event: KeyboardEvent) {
                       class="round-action text-muted hover:bg-hover"
                       aria-label="Schedule message"
                       title="Schedule message"
-                      :disabled="busy"
+                      :disabled="busy || !!dictation?.active"
                       @click="followups?.open(draft)"
                     >
                       <Icon :name="CalendarClock" :size="18" />
