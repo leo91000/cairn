@@ -406,6 +406,46 @@ async fn read_marks_survive_preview_limits_but_follow_mode_and_final_newline_cha
         .unwrap();
 }
 
+#[test]
+fn configured_secrets_mask_free_text_without_corrupting_review_metadata() {
+    let file = |path: &str| {
+        json!({
+            "kind": "modified",
+            "path": path,
+            "fingerprint": "8080".repeat(16),
+            "newMode": "100644",
+            "added": 1,
+            "removed": 0,
+            "binary": false,
+            "truncated": false,
+            "lines": [{"newLine": 1, "text": "local:8080"}],
+        })
+    };
+    let mut frame = json!({
+        "kind": "local",
+        "base": "8080".repeat(10),
+        "head": "b".repeat(40),
+        "warnings": ["local warning"],
+        "files": [file("visible"), file("local.txt"), file("nested/.ACP/private")],
+    });
+    frame["comparisons"] = json!([frame.clone()]);
+    let secrets = ["local", "8080", "100644", "modified"].map(String::from);
+    let views = comparisons(frame.clone(), &secrets).unwrap();
+    assert_eq!(views.len(), 4);
+    for kind in ["local", "turn"] {
+        let view = views.iter().find(|view| view.kind == kind).unwrap();
+        assert_eq!(view.files.len(), 1);
+        assert_eq!(view.files[0].file.path, "visible");
+        assert_eq!(view.files[0].file.kind, "modified");
+        assert_eq!(view.files[0].lines[0].text, "[redacted]:[redacted]");
+        assert_eq!(view.warnings[0], "[redacted] warning");
+        assert_eq!(view.base, Some("8080".repeat(10)));
+    }
+
+    let views = comparisons(frame, &["b".repeat(40)]).unwrap();
+    assert!(views.iter().all(|v| v.head.is_none() && v.files.is_empty()));
+}
+
 #[tokio::test]
 async fn expanding_redactions_retain_the_rest_of_every_comparison() {
     let root = tempfile::tempdir().unwrap();
@@ -451,7 +491,7 @@ async fn expanding_redactions_retain_the_rest_of_every_comparison() {
                 comparison("branch"),
                 comparison("commit")
             ]);
-            for view in comparisons(run_output::payload(&frame, &[]))? {
+            for view in comparisons(frame, &[])? {
                 save(db, "chat", "one", &project, "completed", view)?;
             }
 
@@ -646,7 +686,8 @@ async fn missed_and_failed_final_captures_preserve_evidence_without_authorizing_
     store
         .transaction(|db| {
             let project = fixture(db)?;
-            let unavailable = || comparisons(json!({"files": [], "warnings": ["No checkout"]}));
+            let unavailable =
+                || comparisons(json!({"files": [], "warnings": ["No checkout"]}), &[]);
             let sample = || Comparison {
                 kind: "local".into(),
                 base: Some("a".repeat(40)),

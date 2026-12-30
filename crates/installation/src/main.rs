@@ -867,7 +867,7 @@ mod tests {
         finish_review(&stop, None, failure, async {
             tokio::time::sleep(Duration::from_secs(1)).await;
             output.send_replace(Some(tokio::time::Instant::now()));
-            std::future::pending().await
+            std::future::pending::<()>().await;
         })
         .await;
         assert_eq!(started.elapsed(), Duration::from_secs(6));

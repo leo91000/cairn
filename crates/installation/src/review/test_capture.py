@@ -367,6 +367,26 @@ class Capture(unittest.TestCase):
         self.assertNotEqual(first["files"][4]["fingerprint"], changed["fingerprint"])
         self.assertEqual(first["files"][3]["fingerprint"], large["fingerprint"])
 
+    def test_provider_state_never_enters_the_baseline_or_any_comparison(self):
+        private = [directory + "/fixture.txt" for directory in
+                   (".acp", "nested/.KIRO", ".vibe", ".codex", ".antigravity", ".gemini")]
+        self.git("update-ref", "refs/remotes/origin/main", self.root)
+        for path in private:
+            self.write(path, "private baseline")
+        self.before()
+        snapshot = self.repo.parent / ".cairn-review" / (self.key + ".snapshot")
+        self.assertEqual({}, json.loads(snapshot.read_text())["contents"])
+        self.write("visible.txt", "visible addition")
+        for path in private:
+            self.write(path, "private change")
+        active = self.after("progress")
+        self.commit("Include provider fixtures")
+        final = self.after()
+        for view in (active, self.comparison(active, "local"), final,
+                     self.comparison(final, "branch"), self.comparison(final, "commit")):
+            self.assertEqual(["visible.txt"], [f["path"] for f in view["files"]])
+            self.assertNotIn("private change", str(view))
+
     def test_ignored_replacement_and_overlong_name_are_omitted(self):
         self.before()
         self.git("rm", "--cached", "a.txt")

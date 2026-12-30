@@ -109,6 +109,7 @@ fn invalid() -> Error {
 fn valid_path(path: &str) -> bool {
     !path.is_empty()
         && path.len() <= 256
+        && !path.contains('\\')
         && !path.chars().any(char::is_control)
         && path
             .split('/')
@@ -165,7 +166,7 @@ fn validate(view: &Comparison) -> Result<()> {
     Ok(())
 }
 
-fn comparisons(mut payload: Value) -> Result<Vec<Comparison>> {
+fn comparisons(mut payload: Value, secrets: &[String]) -> Result<Vec<Comparison>> {
     let mut views =
         serde_json::from_value::<Option<Vec<Comparison>>>(payload["comparisons"].take())?
             .unwrap_or_default();
@@ -196,34 +197,58 @@ fn comparisons(mut payload: Value) -> Result<Vec<Comparison>> {
     }
     views.reverse();
     views.push(net);
+    // Validate typed fields independently. A configured value such as
+    // "local" or a port number must not rewrite a kind, mode or fingerprint.
+    // Still protect credential-sized values embedded in public commit IDs.
+    let oid_secrets: Vec<_> = secrets.iter().filter(|s| s.len() >= 8).cloned().collect();
+    let visible_path = |path: &str| {
+        !path.contains("[redacted]")
+            && !path
+                .split('/')
+                .any(|part| crate::delegation::snapshot::private_component(part.as_bytes()))
+            && run_output::redact(path, secrets) == path
+    };
     for view in &mut views {
+        validate(view)?;
+        if view
+            .base
+            .iter()
+            .chain(&view.head)
+            .any(|oid| run_output::redact(oid, &oid_secrets) != *oid)
+        {
+            view.base = None;
+            view.head = None;
+            view.files.clear();
+            view.warnings = vec!["Commit identifiers were redacted.".into()];
+            continue;
+        }
+        for warning in &mut view.warnings {
+            *warning = run_output::redact(warning, secrets);
+        }
         // Redaction can expand otherwise legal lines or turn distinct
         // filenames into the same path. Never expose a partial secret or
         // let one unaddressable file discard the whole turn.
         let count = view.files.len();
         view.files.retain(|change| {
-            !change.file.path.contains("[redacted]")
-                && !change
-                    .file
-                    .old_path
-                    .as_deref()
-                    .is_some_and(|p| p.contains("[redacted]"))
+            visible_path(&change.file.path)
+                && change.file.old_path.as_deref().is_none_or(visible_path)
         });
         if view.files.len() != count {
             view.warnings
-                .push("Files with redacted paths were omitted.".into());
+                .push("Files with private or redacted paths were omitted.".into());
+        }
+        if view.warnings.len() > 16 || view.warnings.iter().map(String::len).sum::<usize>() > 2048 {
+            view.warnings = vec!["Some capture warnings were omitted after redaction.".into()];
         }
         for change in &mut view.files {
-            if let Some(first) = change
-                .lines
-                .iter()
-                .position(|line| line.text.len() > 8192 && line.text.contains("[redacted]"))
-            {
+            for line in &mut change.lines {
+                line.line.text = run_output::redact(&line.text, secrets);
+            }
+            if let Some(first) = change.lines.iter().position(|line| line.text.len() > 8192) {
                 change.lines.truncate(first);
                 change.file.truncated = true;
             }
         }
-        validate(view)?;
     }
 
     Ok(views)
@@ -251,7 +276,7 @@ pub(crate) async fn record(
         return Err(invalid());
     }
     let status = status.to_owned();
-    let views = comparisons(run_output::payload(&frame["capture"], secrets))?;
+    let views = comparisons(frame["capture"].clone(), secrets)?;
 
     s.store
         .transaction(move |db| {

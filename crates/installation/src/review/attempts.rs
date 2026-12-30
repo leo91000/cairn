@@ -25,10 +25,13 @@ fn reserve(
         )
         .optional()?;
 
-    for view in comparisons(json!({
-        "files": [],
-        "warnings": ["No verified turn comparison has arrived."],
-    }))? {
+    for view in comparisons(
+        json!({
+            "files": [],
+            "warnings": ["No verified turn comparison has arrived."],
+        }),
+        &[],
+    )? {
         save(db, chat, turn, project, "partial", view)?;
     }
     prune(db, chat)?;

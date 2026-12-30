@@ -43,7 +43,7 @@ GIT_ENV = {
 PRIVATE = set("""
 .git .codex .claude .agents .config .ssh .gnupg .aws .cache .local node_modules
 .git-credentials .netrc .npmrc .pypirc .env .gitconfig .opencode .gemini .antigravity
-.kube .docker .gcloud .secrets .password-store .cairn-review .authinfo .pgpass
+.acp .kiro .vibe .kube .docker .gcloud .secrets .password-store .cairn-review .authinfo .pgpass
 id_rsa id_dsa id_ed25519 id_ecdsa credentials credentials.json secrets.json .yarnrc
 """.split())
 TEMPLATES = {".env.example", ".env.sample", ".env.template"}
