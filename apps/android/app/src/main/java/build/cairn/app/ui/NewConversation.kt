@@ -2,6 +2,7 @@
 
 package build.cairn.app.ui
 
+import android.graphics.Bitmap
 import android.os.Build
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.SizeTransform
@@ -40,6 +41,7 @@ import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.layer.GraphicsLayer
 import androidx.compose.ui.graphics.layer.drawLayer
@@ -630,6 +632,10 @@ internal val LocalPageBackdrop = compositionLocalOf<ImageBitmap?> { null }
 @Composable
 internal fun BlurredPage(visible: Boolean) {
     val picture = LocalPageBackdrop.current ?: return
+    // A failed hardware capture can leave Compose's ImageBitmap without a native bitmap.
+    val bitmap: Bitmap? = picture.asAndroidBitmap()
+    if (bitmap == null || bitmap.isRecycled) return
+
     val alpha by animateFloatAsState(if (visible) .45f else 0f, label = "page backdrop")
     if (alpha == 0f) return
 
@@ -639,6 +645,6 @@ internal fun BlurredPage(visible: Boolean) {
             .graphicsLayer { this.alpha = alpha }
             .blur(18.dp)
     ) {
-        drawImage(picture)
+        if (!bitmap.isRecycled) drawImage(picture)
     }
 }
