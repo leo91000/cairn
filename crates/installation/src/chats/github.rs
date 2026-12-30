@@ -1440,6 +1440,11 @@ pub(crate) fn update(
                         if link.item.unavailable || !link.baseline.is_object() {
                             return Err(Error::conflict("Wait for a current GitHub observation."));
                         }
+                        // A stale editor must not replace a terminal alert
+                        // with a subscription that cannot run.
+                        if link.item.kind == "pull" && link.item.status != "open" {
+                            return Err(Error::conflict("This pull request is no longer open."));
+                        }
                         let person = link.reminders.entry(account()?.to_owned()).or_default();
                         let initial = initial_events(&link.item);
                         person.alerts.retain(|name| events.contains(name));

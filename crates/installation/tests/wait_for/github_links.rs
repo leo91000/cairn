@@ -142,6 +142,52 @@ async fn conflict(f: &Fixture) {
 }
 
 #[tokio::test]
+async fn stale_reminder_edits_preserve_terminal_alerts_but_allow_opt_out_and_closed_issues() {
+    for state in ["CLOSED", "MERGED"] {
+        let f = Fixture::new().await;
+        f.finish().await;
+        let mut pr = pr_checks::follow_pr();
+        f.github.state(&json!({"pr": pr}));
+        change(&f, "alice", item(&f, "link")).await;
+        poll_once(&f.s).await.unwrap();
+        let mut remind = item(&f, "remind");
+        remind["events"] = json!(["closed", "merged"]);
+        change(&f, "alice", remind.clone()).await;
+        pr["state"] = state.into();
+        f.github.state(&json!({"pr": pr}));
+        poll_once(&f.s).await.unwrap();
+
+        remind["events"] = json!(["comments"]);
+        let path = format!("/api/chats/{}/github-links", f.chat);
+        let (status, _) = http(&f.s, "alice", &path, Some(remind.clone())).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let inbox = list(&f.s, "alice", "alertsOnly=true").await;
+        assert_eq!(inbox["links"][0]["alerts"], json!([state.to_lowercase()]));
+        assert_eq!(inbox["links"][0]["events"], json!([]));
+        remind["events"] = json!([]);
+        change(&f, "alice", remind).await;
+        assert_eq!(
+            list(&f.s, "alice", "alertsOnly=true").await["links"],
+            json!([])
+        );
+    }
+
+    let f = Fixture::new().await;
+    f.finish().await;
+    let mut issue = pr_checks::follow_issue();
+    issue["state"] = "CLOSED".into();
+    f.github.state(&json!({"issue": issue}));
+    let mut link = item(&f, "link");
+    link["kind"] = "issue".into();
+    change(&f, "alice", link.clone()).await;
+    poll_once(&f.s).await.unwrap();
+    link["action"] = "remind".into();
+    link["events"] = json!(["reopened"]);
+    let view = change(&f, "alice", link).await;
+    assert_eq!(view["links"][0]["events"], json!(["reopened"]));
+}
+
+#[tokio::test]
 async fn reminders_never_touch_the_chat_or_another_account_and_do_not_repeat() {
     let f = Fixture::new().await;
     f.finish().await;
