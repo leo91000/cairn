@@ -156,7 +156,10 @@ pub async fn active_current(guest: bool) -> Result<bool> {
         };
     }
 
-    let runtime = Path::new(super::RUNTIME);
+    active_runtime(Path::new(super::RUNTIME), guest).await
+}
+
+async fn active_runtime(runtime: &Path, guest: bool) -> Result<bool> {
     // The workload cannot traverse the root-owned private socket directory.
     // The public proxy is safe only after a positive daemon-start marker;
     // otherwise even this read would start a lazy daemon.
@@ -238,6 +241,51 @@ mod tests {
             tokio::time::timeout(Duration::from_millis(30), listener.accept())
                 .await
                 .is_err()
+        );
+    }
+
+    /// The manager shows or logs only this message, so it names the check.
+    #[tokio::test]
+    async fn a_failed_activity_check_names_what_docker_did() {
+        use tokio::io::AsyncWriteExt;
+
+        for (reply, expected) in [
+            (
+                None,
+                "Docker did not answer the container activity check in time.",
+            ),
+            (
+                Some("HTTP/1.1 200 OK\r\ncontent-length: 1\r\n\r\n{"),
+                "Docker returned an incomplete or invalid container inventory.",
+            ),
+            (
+                Some("HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\n\r\n"),
+                "Container activity could not be observed.",
+            ),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            std::fs::write(root.path().join("daemon.started"), "").unwrap();
+            let listener = tokio::net::UnixListener::bind(root.path().join("docker.sock")).unwrap();
+            let daemon = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                if let Some(reply) = reply {
+                    stream.read_u8().await.unwrap();
+                    stream.write_all(reply.as_bytes()).await.unwrap();
+                }
+                std::future::pending::<()>().await;
+            });
+            let error = active_runtime(root.path(), false).await.unwrap_err();
+            assert_eq!(error.message, expected);
+            assert!(error.is_unavailable());
+            daemon.abort();
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("daemon.started"), "").unwrap();
+        let error = active_runtime(root.path(), false).await.unwrap_err();
+        assert_eq!(
+            error.message,
+            "Docker could not be reached for the container activity check."
         );
     }
 

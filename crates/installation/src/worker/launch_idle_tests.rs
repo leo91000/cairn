@@ -1572,6 +1572,42 @@ async fn an_unanswered_container_check_ends_a_finished_turn_hold_quietly() {
 }
 
 #[tokio::test]
+async fn an_unanswered_container_check_leaves_a_pending_wait_in_place() {
+    let fixture = fixture(Provider::Codex, WINDOW).await;
+    fixture.controller.containers.store(true, Ordering::SeqCst);
+    let id = fixture.id();
+    fixture
+        .service
+        .store
+        .transaction(move |db| {
+            let mut chat = db.conversation(&id)?.unwrap();
+            chat.wakeup = Some(serde_json::from_value(json!({
+                "id": "wake", "messageId": "first", "reason": "Wait",
+                "seconds": 600, "createdAt": now(), "wakeAt": now() + 600_000,
+            }))?);
+            db.save_conversation(&chat)
+        })
+        .await
+        .unwrap();
+    let resumed = fixture
+        .hold(async {
+            fixture.activity_after(1).await;
+            *fixture.controller.activity_refusal.lock().unwrap() = Some(INTERNAL);
+        })
+        .await;
+    assert!(!resumed);
+    fixture.assert_closed_quietly().await;
+    let id = fixture.id();
+    let wakeup = fixture
+        .service
+        .store
+        .read(move |db| Ok(db.conversation(&id)?.unwrap().wakeup))
+        .await
+        .unwrap();
+    assert_eq!(wakeup.unwrap().id, "wake");
+}
+
+#[tokio::test]
 async fn an_unanswered_container_check_ends_an_idle_rest_at_once() {
     let fixture = fixture(Provider::Codex, WINDOW).await;
     let mut before = 0;
