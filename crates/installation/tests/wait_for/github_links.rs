@@ -909,46 +909,66 @@ async fn rearming_after_a_launched_turn_does_not_repeat_a_conflict_across_an_out
 }
 
 #[tokio::test]
-async fn rearming_after_a_human_review_requirement_still_reports_unconfirmed_actions() {
+async fn rearming_after_a_human_review_requirement_only_reports_undelivered_actions() {
     for shared in [false, true] {
-        let f = Fixture::new().await;
-        f.finish().await;
-        let mut state = mixed_blockers(false);
-        state["pr"]["latestOpinionatedReviews"]["nodes"] = json!([]);
-        f.github.state(&state);
-        change(&f, "alice", item(&f, "link")).await;
-        poll_once(&f.s).await.unwrap();
-
-        state["pr"]["reviewDecision"] = "REVIEW_REQUIRED".into();
-        for unknown in [true, false] {
-            state["rules"] = if unknown {
-                json!([{"type":"workflows"}])
-            } else {
-                json!([])
-            };
-            f.github.state(&state);
-            let mut request = wait(&f).await;
-            request["events"] = json!(["approval_required"]);
-            change(&f, "alice", request).await;
-            if shared {
-                change(&f, "alice", item(&f, "refresh")).await;
-                poll_once(&f.s).await.unwrap();
-            } else {
-                conditions::poll_once(&f.s).await.unwrap();
-            }
-            let ready = f.s.chat_detail(&f.chat).await.unwrap();
-            let result = &ready["wakeup"]["observation"]["pluginResult"];
-            assert_eq!(
-                result["triggered"],
-                json!(["approval_required"]),
-                "{result}"
-            );
-            assert_eq!(
-                result["checks"],
-                if unknown { "unknown" } else { "failure" }
-            );
-            assert!(f.tick().await["wakeup"].is_null());
+        for already_delivered in [false, true] {
+            let f = Fixture::new().await;
             f.finish().await;
+            let mut state = mixed_blockers(false);
+            state["pr"]["latestOpinionatedReviews"]["nodes"] = json!([]);
+            f.github.state(&state);
+            change(&f, "alice", item(&f, "link")).await;
+            poll_once(&f.s).await.unwrap();
+
+            if already_delivered {
+                let mut request = wait(&f).await;
+                request["events"] = json!(["approval_required"]);
+                change(&f, "alice", request).await;
+                conditions::poll_once(&f.s).await.unwrap();
+                let ready = f.s.chat_detail(&f.chat).await.unwrap();
+                assert_eq!(
+                    ready["wakeup"]["observation"]["pluginResult"]["triggered"],
+                    json!(["approval_required"])
+                );
+                assert!(f.tick().await["wakeup"].is_null());
+                f.finish().await;
+            }
+            state["pr"]["reviewDecision"] = "REVIEW_REQUIRED".into();
+            for unknown in [true, false] {
+                state["rules"] = if unknown {
+                    json!([{"type":"workflows"}])
+                } else {
+                    json!([])
+                };
+                f.github.state(&state);
+                let mut request = wait(&f).await;
+                request["events"] = json!(["approval_required"]);
+                change(&f, "alice", request).await;
+                if shared {
+                    change(&f, "alice", item(&f, "refresh")).await;
+                    poll_once(&f.s).await.unwrap();
+                } else {
+                    conditions::poll_once(&f.s).await.unwrap();
+                }
+                let ready = f.s.chat_detail(&f.chat).await.unwrap();
+                if !unknown && already_delivered {
+                    assert!(ready["wakeup"].is_object());
+                    assert!(ready["wakeup"]["observation"].is_null(), "{ready}");
+                    continue;
+                }
+                let result = &ready["wakeup"]["observation"]["pluginResult"];
+                assert_eq!(
+                    result["triggered"],
+                    json!(["approval_required"]),
+                    "{result}"
+                );
+                assert_eq!(
+                    result["checks"],
+                    if unknown { "unknown" } else { "failure" }
+                );
+                assert!(f.tick().await["wakeup"].is_null());
+                f.finish().await;
+            }
         }
     }
 }

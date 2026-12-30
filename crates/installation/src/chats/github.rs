@@ -1729,7 +1729,12 @@ pub(crate) fn complete_delivery(db: &Db<'_>, run: &Value) -> Result<()> {
         }
         // A refresh after the launch claim may replace the staged input
         // for a retry. The successful turn consumed the earlier report.
-        link.reported.append(&mut link.ready_reports);
+        // The same selection can include both an observed review
+        // requirement and earlier check actions retained across an outage.
+        // publish has already pruned any confirmed recoveries.
+        for (event, ids) in std::mem::take(&mut link.ready_reports) {
+            link.reported.entry(event).or_default().extend(ids);
+        }
         db.set_as(&key, &link, None)?;
         break;
     }
