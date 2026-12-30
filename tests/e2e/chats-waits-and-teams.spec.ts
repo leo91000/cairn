@@ -48,8 +48,7 @@ isolatedWorkspaceTest('a durable scheduled wait stays out of Unread and resumes 
   isolatedWorkspaceTest.setTimeout(90000)
   await workspace.api('/api/chats')
   const chat = await workspace.api('/api/chats', 'POST', {})
-  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Check CI and finish the original task' })
-  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status).toBe('succeeded')
+  await sendMessageAndWaitForSuccess(workspace, chat.id, 'Check CI and finish the original task')
   const detail = await workspace.api(`/api/chats/${chat.id}`)
   const wakeup = scheduledWakeup(detail.execution.chatExecution.messageId, 'Wait for CI')
   workspace.service.store.put('chats', { ...workspace.service.store.get('chats', chat.id)!, wakeup })
@@ -89,7 +88,7 @@ isolatedWorkspaceTest('a durable scheduled wait stays out of Unread and resumes 
   await expect(page.getByRole('button', { name: 'Resume', exact: true })).toBeVisible()
   expect((await workspace.api(`/api/chats/${chat.id}`)).execution.status).toBe('succeeded')
   await page.getByRole('button', { name: 'Resume', exact: true }).click()
-  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.summary).toContain('Cairn resumed this conversation')
+  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.summary, { timeout: 30000 }).toContain('Cairn resumed this conversation')
   await expect(card).toContainText(/Scheduled time reached.*Wait for CI/)
   await expect(card.getByRole('button', { name: 'Pause wait' })).toHaveCount(0)
   await expect(waiting).toHaveCount(0)
@@ -105,8 +104,7 @@ isolatedWorkspaceTest('a durable scheduled wait stays out of Unread and resumes 
 for (const lateStart of [false, true]) {
   test(`a scheduled wait card follows its turn and clamps a long reason (late start: ${lateStart})`, async ({ page, workspace }) => {
     const chat = await workspace.api('/api/chats', 'POST', {})
-    await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Ship the batch and check CI' })
-    await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status).toBe('succeeded')
+    await sendMessageAndWaitForSuccess(workspace, chat.id, 'Ship the batch and check CI')
     const detail = await workspace.api(`/api/chats/${chat.id}`)
     const reason = Array.from({ length: 12 }).fill('Check Quality and Android on the PR, fix failures, then continue the next batch.').join(' ')
     const wakeup = scheduledWakeup(detail.execution.chatExecution.messageId, reason)
@@ -133,8 +131,7 @@ for (const lateStart of [false, true]) {
 
 test('stopping a scheduled wait cancels its wakeup and pauses the conversation', async ({ page, workspace }) => {
   const chat = await workspace.api('/api/chats', 'POST', {})
-  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Wait for a remote review' })
-  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status).toBe('succeeded')
+  await sendMessageAndWaitForSuccess(workspace, chat.id, 'Wait for a remote review')
   const detail = await workspace.api(`/api/chats/${chat.id}`)
   workspace.service.store.put('chats', {
     ...workspace.service.store.get('chats', chat.id)!,
@@ -371,8 +368,7 @@ test('a large grouped wait pages through every condition and resumes once all ar
   const agent = workspace.service.store.get('agents', '00000000-0000-4000-8000-000000000001')!
   workspace.service.store.put('agents', { ...agent, access: { ...agent.access, delegation: true } })
   const chat = await workspace.api('/api/chats', 'POST', {})
-  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Finish after all dependencies' })
-  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status).toBe('succeeded')
+  await sendMessageAndWaitForSuccess(workspace, chat.id, 'Finish after all dependencies')
   const detail = await workspace.api(`/api/chats/${chat.id}`)
   workspace.service.store.set('deployment-lease', 'grouped-wait-fixture', Date.now() + 120000)
   try {
