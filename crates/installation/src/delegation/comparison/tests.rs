@@ -310,6 +310,8 @@ async fn preparation_failure_after_a_cancelled_turn_can_retry_the_fresh_input() 
             let input = chats::parse_message(json!({"id": fresh, "text": "Updated task"}))?;
             chats::send(db, &chat, input, None, &Origin::Human("owner".into()))?;
             chats::pause_in(db, &chat, false)?;
+            // The scheduler settles the cancelled turn before it prepares new input.
+            chats::settle_turn(db, &chat, &db.run(&chat)?.unwrap())?;
             db.set(
                 &format!("chat-error:{chat}"),
                 &json!({"message":"No capacity", "at":now()}),
