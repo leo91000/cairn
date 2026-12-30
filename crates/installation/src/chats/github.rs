@@ -689,7 +689,7 @@ fn schedule(
     Ok(())
 }
 
-fn followed(condition: &WaitCondition) -> bool {
+pub(crate) fn followed(condition: &WaitCondition) -> bool {
     matches!(condition, WaitCondition::Plugin { plugin_id, condition_type, .. }
         if plugin_id == "github" && condition_type == "github_follow")
 }
@@ -1295,6 +1295,9 @@ pub(crate) fn authorized_input(db: &Db<'_>, run: &Value, wakeup: &ChatWakeup) ->
     let Some(condition) = &wakeup.condition else {
         return Ok(true);
     };
+    if !waits::github_results_authorized(db, run, wakeup) {
+        return Ok(false);
+    }
     if !wakeup.id.starts_with(WAKE) {
         // A settled any-group keeps null for the losing slots. Revoking
         // access to an unused source cannot cancel another member's result.

@@ -1075,6 +1075,43 @@ fn group_result(
     }
 }
 
+fn recorded_result(wakeup: &ChatWakeup, index: usize) -> Option<&WaitObservation> {
+    if !matches!(wakeup.condition, Some(WaitCondition::Group { .. })) {
+        return wakeup.progress.observation.as_ref();
+    }
+    if let Some(observation) = &wakeup.progress.observation {
+        return observation.members.as_ref()?.get(index)?.result.as_deref();
+    }
+    wakeup.members.as_ref()?.get(index)?.observation.as_ref()
+}
+
+/// A shared GitHub observation can depend on a second project. Check its
+/// recorded source before redaction replaces a denial with "unavailable".
+/// A frozen any-group has no result for a losing condition.
+pub(crate) fn github_results_authorized(db: &Db<'_>, run: &Value, wakeup: &ChatWakeup) -> bool {
+    let Some(condition) = &wakeup.condition else {
+        return true;
+    };
+    for (index, member) in sources(condition).into_iter().enumerate() {
+        if crate::chats::github::followed(member)
+            && let Some(result) = recorded_result(wakeup, index)
+            && result.plugin_result.is_some()
+            && authorize_observation_source(
+                db,
+                run,
+                &wakeup.id,
+                member,
+                result,
+                DisplaySource::Registration,
+            )
+            .is_err()
+        {
+            return false;
+        }
+    }
+    true
+}
+
 fn results(db: &Db<'_>, run: &Value, wakeup: &ChatWakeup) -> Vec<Option<WaitObservation>> {
     let Some(condition) = &wakeup.condition else {
         return Vec::new();
@@ -1084,21 +1121,8 @@ fn results(db: &Db<'_>, run: &Value, wakeup: &ChatWakeup) -> Vec<Option<WaitObse
         .into_iter()
         .enumerate()
         .map(|(index, condition)| {
-            let final_snapshot = wakeup.progress.observation.as_ref();
-            let recorded = if let Some(observation) = final_snapshot {
-                observation
-                    .members
-                    .as_ref()
-                    .and_then(|m| m.get(index))
-                    .and_then(|m| m.result.as_deref())
-            } else {
-                wakeup
-                    .members
-                    .as_ref()
-                    .and_then(|m| m.get(index))
-                    .and_then(|m| m.observation.as_ref())
-            };
-            if final_snapshot.is_some() && recorded.is_none() {
+            let recorded = recorded_result(wakeup, index);
+            if wakeup.progress.observation.is_some() && recorded.is_none() {
                 return None;
             }
             if let Some(recorded) = recorded {
@@ -1218,6 +1242,7 @@ pub(crate) fn record_group_completion(
     if wakeup.progress.observation.is_some()
         || !matches!(wakeup.condition, Some(WaitCondition::Group { .. }))
         || observed.state != "completed"
+        || !github_results_authorized(db, run, wakeup)
     {
         return Ok(false);
     }

@@ -2245,6 +2245,73 @@ async fn group_members_use_private_baselines_inside_and_beyond_the_initial_batch
 }
 
 #[tokio::test]
+async fn a_ready_result_from_a_repointed_alias_cannot_resume_a_link_or_group() {
+    for grouped in [false, true] {
+        let f = Fixture::new().await;
+        let alias = add_project(&f, "git@github.com:fixture/repo.git").await;
+        let mut node = pr_checks::follow_pr();
+        f.github.state(&json!({"pr": node}));
+        let task = if grouped {
+            let task = f.target().await;
+            let read = json!({
+                "type": "github_follow",
+                "kind": "pull",
+                "projectId": f.project,
+                "number": 7,
+            });
+            let finished = json!({"type": "task_finished", "chatId": task["chatId"]});
+            let group = f.group("all", vec![read, finished]).await.unwrap();
+            assert_eq!(group["deferred"], true);
+            f.finish().await;
+            node["headRefOid"] = "2".repeat(40).into();
+            Some(task)
+        } else {
+            f.finish().await;
+            change(&f, "alice", item(&f, "link")).await;
+            poll_once(&f.s).await.unwrap();
+            change(&f, "alice", wait(&f).await).await;
+            node["mergeable"] = "CONFLICTING".into();
+            None
+        };
+        f.github.state(&json!({"pr": node}));
+        let mut other = item(&f, "link");
+        other["projectId"] = alias.clone().into();
+        change(&f, "alice", other).await;
+        poll_once(&f.s).await.unwrap();
+        let ready = f.s.chat_detail(&f.chat).await.unwrap();
+        if grouped {
+            assert_eq!(
+                ready["wakeup"]["members"][0]["observation"]["state"], "superseded",
+                "{ready}"
+            );
+        } else {
+            assert_eq!(
+                ready["wakeup"]["observation"]["pluginResult"]["triggered"],
+                json!(["conflicts"]),
+                "{ready}"
+            );
+        }
+
+        f.s.store
+            .transaction(move |db| {
+                let mut project = db.project(&alias)?.unwrap();
+                project.origin = "https://github.com/team/next.git".into();
+                db.save_project(&project, Some(&project.revision))?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        if let Some(task) = task {
+            f.set_status(&task, "succeeded").await;
+            wait_for::tick_groups(&f.s, &HashSet::new()).await.unwrap();
+        }
+        let count = f.calls().len();
+        assert_eq!(f.tick().await["execution"]["status"], "succeeded");
+        assert_eq!(f.calls().len(), count);
+    }
+}
+
+#[tokio::test]
 async fn a_conflict_delivered_through_an_alias_is_not_replayed_on_the_original_link() {
     let f = Fixture::new().await;
     let alias = add_project(&f, "git@github.com:fixture/repo.git").await;
