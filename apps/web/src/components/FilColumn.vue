@@ -895,12 +895,12 @@ onBeforeUnmount(() => {
         </div>
       </div>
       <div
-        v-if="state.projects.length"
         ref="projectBar"
         class="mt-1.5 flex"
         :class="{ 'pl-2.5': embedded }"
       >
         <MenuButton
+          v-if="state.projects.length"
           ref="projectMenu"
           :label="`Show a project: ${shownProject?.name ?? 'All projects'}`"
           menu-label="Show a project"

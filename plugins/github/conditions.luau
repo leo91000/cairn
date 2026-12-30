@@ -415,7 +415,6 @@ local function evaluate(name: string, input: any, required: any, checks: { any }
             table.insert(missing, entry.name)
         end
     end
-    table.sort(missing)
     local failure, cancelled, pending = false, false, #missing
     for _, check in selected do
         if check.state == "failure" then
@@ -431,22 +430,22 @@ local function evaluate(name: string, input: any, required: any, checks: { any }
         elseif pending > 0 then "pending"
         elseif #selected == 0 and count(required) == 0 then "no_required_checks"
         else "success"
-    -- Follow and private pending reports use a single bounded list. An unposted requirement
-    -- competes for space with other pending checks, ahead of passes.
-    if input.follow or conclusion == "pending" then
-        for _, name in missing do
-            table.insert(selected, { name = name, type = "missing", state = "pending" })
-        end
+    -- Select the same window for checks and follow. Splitting out missing
+    -- names before truncation makes two reads of the same PR disagree.
+    for _, name in missing do
+        table.insert(selected, { name = name, type = "missing", state = "pending" })
     end
     table.sort(selected, function(a, b)
         if PRIORITY[a.state] ~= PRIORITY[b.state] then
             return PRIORITY[a.state] < PRIORITY[b.state]
         end
-        return a.name < b.name
+        if a.name ~= b.name then
+            return a.name < b.name
+        end
+        return a.type < b.type
     end)
-    local total, missingCount = #selected, #missing
+    local total = #selected
     local shown = table.move(selected, 1, math.min(total, 100), 1, {})
-    local shownMissing = table.move(missing, 1, math.min(missingCount, 100 - #shown), 1, {})
 
     if input.follow then
         table.sort(failedIds)
@@ -484,13 +483,21 @@ local function evaluate(name: string, input: any, required: any, checks: { any }
         end
         return table.concat(names, ", ")
     end
-    local requiredCount = total + missingCount
+    -- Preserve the checks-only wire format.
+    local posted, shownMissing = {}, {}
+    for _, check in shown do
+        if check.type == "missing" then
+            table.insert(shownMissing, check.name)
+        else
+            table.insert(posted, check)
+        end
+    end
     local display
     if conclusion == "success" then
         display = {
             tone = "ok",
             title = "Required checks passed",
-            detail = if requiredCount > 0 then requiredCount .. (if requiredCount == 1 then " check" else " checks") else "",
+            detail = if total > 0 then total .. (if total == 1 then " check" else " checks") else "",
         }
     elseif conclusion == "failure" then
         display = { tone = "error", title = "Required checks failed", detail = named("failure") }
@@ -505,11 +512,11 @@ local function evaluate(name: string, input: any, required: any, checks: { any }
         prNumber = input.prNumber,
         headSha = lower(input.headSha),
         conclusion = conclusion,
-        requiredCount = requiredCount,
+        requiredCount = total,
         pendingCount = pending,
-        checks = cairn.array(shown),
-        checksTruncated = requiredCount > 100,
-        missingCheckCount = missingCount,
+        checks = cairn.array(posted),
+        checksTruncated = total > #shown,
+        missingCheckCount = #missing,
         missingChecks = cairn.array(shownMissing),
         display = display,
     }

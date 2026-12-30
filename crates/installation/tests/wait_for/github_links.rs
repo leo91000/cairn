@@ -3390,6 +3390,65 @@ async fn transient_metadata_failures_after_identity_keep_pinned_polls_retryable(
 }
 
 #[tokio::test]
+async fn shared_refresh_matches_truncated_checks_until_a_visible_pass_fails() {
+    for rerun in [false, true] {
+        let f = Fixture::new().await;
+        let task = f.target().await;
+        let mut node = pr_checks::follow_pr();
+        let names = (0..100).map(|i| format!("CI-{i:02}")).collect::<Vec<_>>();
+        let mut required = names.iter().map(String::as_str).collect::<Vec<_>>();
+        required.push("Unposted");
+        let checks = names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let conclusion = if i == 0 { "FAILURE" } else { "SUCCESS" };
+                let mut check = pr_checks::check(name, "COMPLETED", Some(conclusion), true);
+                check["id"] = format!("run-{i}").into();
+                check
+            })
+            .collect::<Vec<_>>();
+        let pr = pr_checks::pr(&checks, &required);
+        node["baseRef"] = pr["baseRef"].clone();
+        node["commits"] = pr["commits"].clone();
+        f.github.state(&json!({"pr":node}));
+        let checks = json!({
+            "type": "github_pr_checks",
+            "projectId": f.project,
+            "prNumber": 7,
+            "headSha": SHA,
+        });
+        let finished = json!({"type": "task_finished", "chatId": task["chatId"]});
+        let group = f.group("all", vec![checks, finished]).await.unwrap();
+        let prior = &group["wakeup"]["members"][0]["observation"]["pluginResult"];
+        assert_eq!(prior["conclusion"], "failure");
+        assert_eq!(prior["requiredCount"], 101);
+        assert_eq!(prior["checksTruncated"], true);
+        assert_eq!(prior["checks"].as_array().unwrap().len(), 99);
+        assert_eq!(prior["missingChecks"], json!(["Unposted"]));
+        f.finish().await;
+        if rerun {
+            let contexts =
+                &mut node["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"];
+            contexts["nodes"][1]["conclusion"] = "FAILURE".into();
+            contexts["nodes"][1]["id"] = "new-run".into();
+            f.github.state(&json!({"pr":node}));
+        }
+        change(&f, "alice", item(&f, "refresh")).await;
+        poll_once(&f.s).await.unwrap();
+        f.set_status(&task, "succeeded").await;
+        wait_for::tick_groups(&f.s, &HashSet::new()).await.unwrap();
+        let ready = f.s.chat_detail(&f.chat).await.unwrap();
+        let result = &ready["wakeup"]["observation"]["members"][0]["result"];
+        if rerun {
+            assert_eq!(result["state"], "unavailable");
+        } else {
+            assert_eq!(&result["pluginResult"], prior);
+        }
+    }
+}
+
+#[tokio::test]
 async fn shared_refresh_matches_check_results_and_retracts_a_reopened_closure() {
     for state in ["OPEN", "CLOSED", "MERGED", "reopened"] {
         let f = Fixture::new().await;

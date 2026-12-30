@@ -97,7 +97,7 @@ function dismiss({
     aria-label="GitHub reminders and search"
     :aria-description="alerts.length ? `${alerts.length} links need attention` : undefined"
     data-responsive-nav="fil-github"
-    class="ml-auto flex shrink-0 items-center gap-1 rounded-full px-2 text-xs font-medium hover:bg-table-hover"
+    class="ml-auto flex h-7 shrink-0 items-center gap-1 rounded-full px-2 text-xs font-medium hover:bg-table-hover phone:h-9"
     :class="alerts.length ? 'bg-soft text-accent' : 'text-muted'"
     @click="show"
   >

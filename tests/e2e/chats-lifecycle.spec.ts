@@ -2244,6 +2244,8 @@ isolatedWorkspaceTest('GitHub links distinguish repositories and separate person
   const chat = await workspace.api('/api/chats', 'POST', {})
   await sendMessageAndWaitForSuccess(workspace, chat.id, 'Follow the project')
   await useRelayForHttpMocks(page)
+  // Linked conversations survive removal of the last available project.
+  await page.route('**/api/projects', route => route.fulfill({ json: { projects: [] } }))
   await signIn(page, `/chats/${chat.id}`)
   const open = async () => (await openChatDetails(page)).action('GitHub links').click()
   const modal = page.getByRole('dialog', { name: 'GitHub links' })
@@ -2390,6 +2392,7 @@ isolatedWorkspaceTest('GitHub links distinguish repositories and separate person
   })
 
   await page.setViewportSize({ width: 1440, height: 900 })
+  await expect(page.getByRole('button', { name: /^Show a project:/ })).toHaveCount(0)
   await page.getByRole('button', { name: 'GitHub reminders and search' }).click()
   const inbox = page.getByRole('dialog', { name: 'GitHub reminders and search' })
   await expect(inbox.getByRole('article')).toHaveCount(1)
