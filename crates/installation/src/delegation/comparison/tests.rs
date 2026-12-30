@@ -265,6 +265,53 @@ async fn partial_preparation_failure_retries_one_child_stop_fences_the_tree() {
     assert_eq!(resumed["candidates"][1]["state"], "queued");
 }
 
+#[tokio::test]
+async fn resuming_only_the_stopped_turn_exposes_new_questions_and_failures() {
+    let f = Fixture::new("local").await;
+    let started = launch(&f).await;
+    let parent = &started["chatId"];
+    let [a, b] = candidates(&started);
+    f.s.chat_tick(&HashSet::new()).await.unwrap();
+    for (chat, status) in [(&a, RunStatus::Succeeded), (&b, RunStatus::Failed)] {
+        finish(&f.s, chat, RunStatus::Failed, "").await;
+        call(
+            &f.s,
+            "update_model_comparison",
+            json!({"chatId":parent, "candidateId":chat, "action":"stop"}),
+        )
+        .await
+        .unwrap();
+        call(&f.s, "resume_chat", json!({"chatId":chat}))
+            .await
+            .unwrap();
+        f.s.store
+            .change_run(chat, RunChanges::finished(status, now()))
+            .await
+            .unwrap();
+    }
+
+    f.s.store
+        .transaction(move |db| {
+            db.save_question(&serde_json::from_value(json!({
+                "id": id(),
+                "chatId": a,
+                "runId": a,
+                "status": "pending",
+                "blocking": true,
+                "fields": [{"id":"field","title":"Question"}],
+            }))?)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let view = read(&f.s, parent).await;
+    assert_eq!(view["candidates"][0]["queuePaused"], true);
+    assert_eq!(view["candidates"][0]["state"], "question");
+    assert_eq!(view["candidates"][1]["queuePaused"], true);
+    assert_eq!(view["candidates"][1]["state"], "failed");
+    assert_eq!(view["candidates"][1]["canRetry"], true);
+}
+
 fn report() -> Value {
     json!({
         "summary": "Formatted the source",
@@ -284,7 +331,7 @@ async fn only_matching_reports_count_and_selection_freezes_the_result() {
     let [a, b] = candidates(&started);
     f.s.chat_tick(&HashSet::new()).await.unwrap();
     let mut duplicate = report();
-    duplicate["files"] = json!(["shared", "left", "shared", "left"]);
+    duplicate["files"] = json!(["./shared", "left", "shared", "left", "././left"]);
     finish(&f.s, &a, RunStatus::Succeeded, &duplicate.to_string()).await;
     f.s.store
         .change_run(

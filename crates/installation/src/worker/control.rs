@@ -923,6 +923,9 @@ pub(crate) fn requeue(
         patch.boundary.as_mut().unwrap()["chatExecution"] = serde_json::to_value(execution)?;
     }
     db.change_run(id, patch)?;
+    // Resuming a turn leaves follow-ups paused. The next question or failure
+    // belongs to the new attempt even while its queue remains on hold.
+    crate::delegation::comparison::mark_stop(db, id, false)?;
     let result = required(db.run(id)?, "Run not found")?;
     let previous_turn = json!({
         "status": state.status.as_str(),

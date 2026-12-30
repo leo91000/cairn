@@ -48,7 +48,9 @@ impl Authorization {
                 .scope(key, Box::pin(self.operation(s, name, args)))
                 .await;
         }
-        self.operation(s, name, args).await
+        // Keep the nested operation out of the code worker's dispatch future
+        // for ordinary calls too, including live authorization rechecks.
+        Box::pin(self.operation(s, name, args)).await
     }
 
     async fn operation(&self, s: &Arc<Service>, name: &str, args: Value) -> Result<Value> {

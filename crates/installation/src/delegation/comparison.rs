@@ -568,6 +568,17 @@ fn parse_report(raw: &str, plan: &[String]) -> Option<Report> {
     {
         return None;
     }
+    // Compare relative Git paths independently of each tool's "./" prefixes.
+    for file in &mut report.files {
+        *file = file
+            .split('/')
+            .filter(|part| !matches!(*part, "" | "."))
+            .collect::<Vec<_>>()
+            .join("/");
+        if file.is_empty() {
+            return None;
+        }
+    }
     let mut seen = std::collections::HashSet::new();
     report.files.retain(|file| seen.insert(file.clone()));
     Some(report)
