@@ -2876,6 +2876,7 @@ async fn rejected_registrations_withdraw_disproved_heads_from_an_earlier_wait() 
 #[tokio::test]
 async fn rejected_registrations_can_withdraw_checks_without_a_follow_grant() {
     let f = Fixture::new().await;
+    common::relay_fixture::claimed(&f.s).await.unwrap();
     let path = format!("/api/agents/{MAIN_AGENT_ID}/plugin-grants");
     let current = common::owner_api_route(&f.s, "GET", &path, json!({}))
         .await
@@ -2990,9 +2991,15 @@ async fn incomplete_head_changes_withdraw_success_on_all_project_aliases() {
                 assert_eq!(error.status, 409);
             }
             _ => {
-                let task = f.target().await;
-                let finished = json!({"type": "task_finished", "chatId": task["chatId"]});
-                let group = f.group("all", vec![read, finished]).await.unwrap();
+                f.github.state(&json!({
+                    "pr": node,
+                    "finalPr": final_pr,
+                    "response": workflow_response("in_progress", None),
+                }));
+                let group = f
+                    .group("all", vec![read, f.github_condition()])
+                    .await
+                    .unwrap();
                 assert_eq!(
                     group["wakeup"]["members"][0]["observation"]["state"],
                     "unavailable"
@@ -3134,7 +3141,11 @@ async fn shared_refresh_matches_check_results_and_retracts_a_reopened_closure() 
             assert_eq!(prior["conclusion"], "failure");
             assert_eq!(prior["missingChecks"], json!(["Unposted"]));
         } else {
-            assert_eq!(prior["state"], "closed");
+            assert_eq!(
+                group["wakeup"]["members"][0]["observation"]["state"],
+                "closed"
+            );
+            assert_eq!(prior["pullRequestState"], node["state"]);
         }
         f.finish().await;
         if state == "reopened" {
