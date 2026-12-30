@@ -2725,6 +2725,71 @@ async fn bot_history_rotation_is_silent_and_a_new_same_second_comment_is_deliver
 }
 
 #[tokio::test]
+async fn rejected_registrations_withdraw_disproved_heads_from_an_earlier_wait() {
+    for failed_sibling in [false, true] {
+        let f = Fixture::new().await;
+        let task = f.target().await;
+        let mut node = pr_checks::follow_pr();
+        node["reviewDecision"] = "APPROVED".into();
+        node["latestOpinionatedReviews"]["nodes"] = json!([{
+            "id": "approval", "state": "APPROVED", "commit": { "oid": SHA },
+        }]);
+        f.github.state(&json!({"pr": node}));
+        let mut read = json!({
+            "type": "github_follow",
+            "kind": "pull",
+            "projectId": f.project,
+            "number": 7,
+        });
+        let finished = json!({"type": "task_finished", "chatId": task["chatId"]});
+        let group = f.group("all", vec![read.clone(), finished]).await.unwrap();
+        let initial = &group["wakeup"]["members"][0]["observation"]["pluginResult"];
+        assert_eq!(initial["review"], "approved");
+
+        let other = "2".repeat(40);
+        let mut incomplete = node.clone();
+        incomplete["timelineItems"] = Value::Null;
+        node["headRefOid"] = other.clone().into();
+        node["commits"]["nodes"][0]["commit"]["oid"] = other.clone().into();
+        f.github.state(&json!({"pr": node, "finalPr": incomplete}));
+        if failed_sibling {
+            // The checks query confirms supersession. The workflow endpoint
+            // has no fixture, so the batch as a whole cannot register.
+            read["baseline"] = initial["baseline"].clone();
+            read["events"] = json!(["merged"]);
+            read["headSha"] = SHA.into();
+            let error = f
+                .group("all", vec![read, f.github_condition()])
+                .await
+                .unwrap_err();
+            assert_eq!(error, 502);
+        } else {
+            let input = json!({
+                "conditions": [read],
+                "reason": "Read the PR again",
+                "timeoutSeconds": 420,
+            });
+            let error = wait_for::schedule(&f.s, &f.token, &input)
+                .await
+                .unwrap_err();
+            assert_eq!(error.status, 409);
+        }
+
+        let view = list(&f.s, "alice", &format!("chatId={}", f.chat)).await;
+        assert_eq!(view["links"][0]["unavailable"], true, "{view}");
+        assert!(view["links"][0]["review"].is_null());
+        f.finish().await;
+        f.set_status(&task, "succeeded").await;
+        wait_for::tick_groups(&f.s, &HashSet::new()).await.unwrap();
+        assert!(f.tick().await["wakeup"].is_null());
+        let resumed = f.resumed_observation().await;
+        assert!(resumed.contains("superseded"), "{resumed}");
+        assert!(resumed.contains(&other), "{resumed}");
+        assert!(!resumed.contains("approved"), "{resumed}");
+    }
+}
+
+#[tokio::test]
 async fn incomplete_head_changes_withdraw_success_on_all_project_aliases() {
     for mode in ["shared", "direct", "group"] {
         let f = Fixture::new().await;

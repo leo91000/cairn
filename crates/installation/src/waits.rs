@@ -834,26 +834,8 @@ pub async fn schedule(s: &Service, bearer: &str, raw: &Value) -> Result<Value> {
     let checks = stream::iter(checks)
         .map(|(index, condition)| {
             let run = &run;
-            let request = &request;
             async move {
                 let observed = conditions::observe(s, run, &condition).await?;
-                if !grouped
-                    && let Some(value) = &observed.result
-                    && value["state"] == "unavailable"
-                {
-                    let message = text(value, "message").to_owned();
-                    if value["type"] == "github_follow" && value["headSha"].is_string() {
-                        let token = bearer.to_owned();
-                        let request = request.clone();
-                        s.store
-                            .transaction(move |db| {
-                                let (run, _) = registering(db, &token, &request)?;
-                                crate::chats::github::rejected_read(db, &run, &condition, &observed)
-                            })
-                            .await?;
-                    }
-                    return Err(Error::conflict(message));
-                }
                 Ok((index, observed))
             }
         })
@@ -863,17 +845,40 @@ pub async fn schedule(s: &Service, bearer: &str, raw: &Value) -> Result<Value> {
     let mut checked = std::iter::repeat_with(|| None)
         .take(count)
         .collect::<Vec<_>>();
+    let mut failure = None;
     for result in checks {
-        let (index, value) = result?;
-        checked[index] = Some(value);
+        match result {
+            Ok((index, observed)) => {
+                if !grouped
+                    && let Some(value) = &observed.result
+                    && value["state"] == "unavailable"
+                {
+                    failure = Some(Error::conflict(text(value, "message").to_owned()));
+                }
+                checked[index] = Some(observed);
+            }
+            Err(error) => {
+                failure.get_or_insert(error);
+            }
+        }
     }
+    let heads = members
+        .into_iter()
+        .zip(&checked)
+        .filter_map(|(member, checked)| {
+            crate::chats::github::ReadHead::capture(member, checked.as_ref()?)
+        })
+        .collect::<Vec<_>>();
     let token = bearer.to_owned();
-    let _receipt = if includes_job {
+    let _receipt = if includes_job || !heads.is_empty() {
         Some(s.worker.lock_job_receipts(text(&run, "chatId")).await.0)
     } else {
         None
     };
     let result = s.store.transaction(move |db| {
+        if let Some(error) = failure {
+            return Err(error);
+        }
         let (run, mut owner) = registering(db, &token, &request)?;
         let current_revision = input_revision(db, &run, &owner.conversation)?;
         if current_revision != revision {
@@ -995,7 +1000,23 @@ pub async fn schedule(s: &Service, bearer: &str, raw: &Value) -> Result<Value> {
             Some(&serde_json::to_value(&wakeup)?),
         )?;
         Ok(serde_json::to_value(cairn_contracts::WaitForOutput::waiting(wakeup))?)
-    }).await?;
+    }).await;
+    if result.is_err() && !heads.is_empty() {
+        // A failed sibling or registration conflict must not roll back a
+        // confirmed head change. Reauthorize after rollback and retain the
+        // receipt lock until any previous observation has been withdrawn.
+        let token = bearer.to_owned();
+        s.store
+            .transaction(move |db| {
+                let run = crate::project_workspaces::authorize_in(db, &token)?;
+                for head in heads {
+                    head.withdraw(db, &run)?;
+                }
+                Ok(())
+            })
+            .await?;
+    }
+    let result = result?;
     s.worker.notify();
     Ok(result)
 }

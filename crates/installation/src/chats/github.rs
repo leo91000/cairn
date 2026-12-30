@@ -244,6 +244,19 @@ fn create(
         return link.authorize(db, run);
     }
     db.delete(&hidden)?;
+    new_link(db, run, project, kind, number, repository, member)?.save(db, &key, Some(now()))
+}
+
+fn new_link(
+    db: &Db<'_>,
+    run: &Value,
+    project: &str,
+    kind: &str,
+    number: i32,
+    repository: String,
+    member: Option<&str>,
+) -> Result<Link> {
+    let chat = text(run, "chatId");
     let item = GithubLink {
         chat_id: chat.to_owned(),
         project_id: project.to_owned(),
@@ -261,7 +274,7 @@ fn create(
         events: Vec::new(),
         alerts: Vec::new(),
     };
-    Link {
+    Ok(Link {
         item,
         baseline: Value::Null,
         source: None,
@@ -274,8 +287,7 @@ fn create(
         pending: BTreeSet::from([member.unwrap_or_default().to_owned()]),
         refreshing: false,
         reported: BTreeMap::new(),
-    }
-    .save(db, &key, Some(now()))
+    })
 }
 
 /// Infer only from an explicit project-bound wait. A pasted URL in an untrusted
@@ -854,27 +866,84 @@ enum Evidence<'a> {
     Partial(&'a Value),
 }
 
-/// A direct read can be rejected before registration. Preserve only the
-/// withdrawal of disproved evidence, never create a link or arm a watch.
-pub(crate) fn rejected_read(
-    db: &Db<'_>,
-    run: &Value,
-    condition: &WaitCondition,
-    observed: &conditions::Observed,
-) -> Result<()> {
-    if !followed(condition) || newer_read(db, run, condition, observed.started_at)? {
-        return Ok(());
+/// A failed registration can still disprove the head of a previous wait.
+/// Keep only the evidence needed to withdraw it. Never publish a positive
+/// observation, create a link or arm a watch from a rejected request.
+pub(crate) struct ReadHead {
+    condition: WaitCondition,
+    source: ObservationSource,
+    started_at: i64,
+    partial: Value,
+}
+
+impl ReadHead {
+    pub(crate) fn capture(
+        condition: &WaitCondition,
+        observed: &conditions::Observed,
+    ) -> Option<Self> {
+        if !followed(condition) && !checks_only(condition) {
+            return None;
+        }
+        let raw = observed
+            .result
+            .as_ref()
+            .or(observed.github_snapshot.as_ref())?;
+        let head = if raw["state"] == "superseded" {
+            &raw["currentHeadSha"]
+        } else {
+            &raw["headSha"]
+        };
+        let number = raw.get("number").or_else(|| raw.get("prNumber"))?;
+        let head = head.as_str().filter(|value| {
+            value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })?;
+        Some(Self {
+            condition: condition.clone(),
+            source: observed.source.clone()?,
+            started_at: observed.started_at,
+            partial: json!({
+                "state": "unavailable",
+                "kind": "pull",
+                "number": number,
+                "repository": raw["repository"],
+                "headSha": head,
+                "intermediateHeadSha": raw["intermediateHeadSha"],
+            }),
+        })
     }
-    let request = waits::condition_wire(condition);
-    if let Some(source) = &observed.source
-        && let Some(result) = &observed.result
-        && result["state"] == "unavailable"
-        && result["headSha"].is_string()
-    {
-        source.authorize(db, run, &request)?;
-        refresh_aliases(db, run, &request, Evidence::Partial(result))?;
+
+    pub(crate) fn withdraw(&self, db: &Db<'_>, run: &Value) -> Result<()> {
+        let request = waits::condition_wire(&self.condition);
+        if newer_read(db, run, &self.condition, self.started_at)?
+            || self.source.authorize(db, run, &request).is_err()
+        {
+            return Ok(());
+        }
+        let Ok(repo) = repository(db, run, &request) else {
+            return Ok(());
+        };
+        let Some(number) = self.partial["number"]
+            .as_i64()
+            .and_then(|n| i32::try_from(n).ok())
+        else {
+            return Ok(());
+        };
+        let project = text(&request, "projectId");
+        // Even a hidden link can have a pinned workspace wait. Use a
+        // transient identity, never save it over a real subscription.
+        let mut identity = new_link(db, run, project, "pull", number, repo, None)?;
+        if !matches_item(&request, &identity.item)
+            || !text(&self.partial, "repository").eq_ignore_ascii_case(&identity.item.repository)
+        {
+            return Ok(());
+        }
+        if followed(&self.condition) {
+            identity.source = Some(self.source.clone());
+        }
+        let target = condition(project, "pull", number);
+        refresh_aliases(db, run, &target, Evidence::Partial(&self.partial))?;
+        reconcile_refresh(db, run, &mut identity, Some(&self.partial), self.started_at)
     }
-    Ok(())
 }
 
 /// A contradictory observation invalidates a second project's old summary.
