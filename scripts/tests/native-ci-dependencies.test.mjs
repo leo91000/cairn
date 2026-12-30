@@ -102,13 +102,27 @@ printf() {
 `
   const recordSpawn = `
 import childProcess from 'node:child_process'
-import { appendFileSync, readFileSync } from 'node:fs'
+import { appendFileSync, existsSync, readFileSync } from 'node:fs'
 import { syncBuiltinESMExports } from 'node:module'
 
 const fault = ${JSON.stringify(fault)}
 const record = call => appendFileSync(${JSON.stringify(history)}, JSON.stringify(call) + '\\n')
 if (['stalled-supervision', 'controller-crash'].includes(fault))
   record({ phase: 'controller', pid: process.pid })
+
+// Park the controller before entry-ready and its control connection. Wait
+// for the launcher's cancellation marker, not a guess at signal latency.
+if (fault === 'delayed-entry') {
+  const cancelPath = process.argv.at(-1) + '.cancel'
+  const deadline = performance.now() + 2000
+  record({ phase: 'entry-waiting', pid: process.pid })
+  while (!existsSync(cancelPath)) {
+    if (performance.now() >= deadline)
+      throw new Error('Missing privilege-entry cancellation marker')
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  record({ phase: 'entry-resumed', pid: process.pid })
+}
 
 const spawn = childProcess.spawn
 childProcess.spawn = function (command, args, ...options) {
@@ -170,10 +184,9 @@ const fault = ${JSON.stringify(fault)}
 // An update that outlasts the whole install budget, before a successful install.
 if (phase === 'update' && fault === 'slow-update')
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500)
-if (phase === 'entry' && fault === 'delayed-entry') {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 150)
-  appendFileSync(${JSON.stringify(history)}, JSON.stringify({ phase: 'entry-resumed', pid: process.pid }) + '\\n')
-}
+// Simulate startup taking longer than the 400 ms interruption fallback.
+if (phase === 'entry' && fault === 'delayed-entry')
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 450)
 if (phase === 'entry')
   args.splice(args.indexOf(process.execPath) + 1, 0, '--import', ${JSON.stringify(`data:text/javascript,${encodeURIComponent(recordSpawn)}`)})
 if (phase === 'entry' && ['closure-marker-failure', 'fail-update-without-closure'].includes(fault))
@@ -682,12 +695,22 @@ describe('native CI dependency setup', () => {
   })
 
   it.each([['SIGINT', 130], ['SIGTERM', 143]])('refuses APT after delayed privilege entry resumes following %s', async (interruptSignal, code) => {
-    const result = await executeSetup('delayed-entry', { interruptSignal, interruptPhase: 'entry', recordOwnerLimits: true })
+    const result = await executeSetup('delayed-entry', {
+      interruptSignal,
+      interruptPhase: 'entry-waiting',
+      recordOwnerLimits: true,
+    })
     expect(result.harnessKilled).toBe(false)
     expect(result.signalSent).toBe(true)
     expect(result.status).toBe(code)
-    expect(result.calls.filter(call => call.phase === 'entry-resumed')).toHaveLength(1)
+
+    const waiting = result.calls.filter(call => call.phase === 'entry-waiting')
+    expect(waiting).toHaveLength(1)
+    expect(result.calls.filter(call => call.phase === 'entry-resumed')).toEqual([
+      { phase: 'entry-resumed', pid: waiting[0].pid },
+    ])
     expect(result.output).toContain('phase=update event=entry-ready')
+    expect(result.output).toContain(`phase=update event=apt-end code=${code}`)
     expect(result.calls.filter(call => call.phase === 'owner-limit')).toHaveLength(0)
     expect(result.calls.filter(call => call.phase === 'update' || call.phase === 'install')).toHaveLength(0)
     expect(result.liveAtPublicExit).toEqual([])
