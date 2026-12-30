@@ -113,6 +113,7 @@ async function runInstallationSubdomainJourney(
   let frontPort = 0
   let paletteRequests: { url: string, referrer: string }[] | undefined
   const forwardHost = (host: string) => host.startsWith('localhost:') ? `cairn.localhost:${frontPort}` : host
+  const claimStatus = Promise.withResolvers<number>()
   const upgraded = new Set<Duplex>()
   const proxy = createServer((request, response) => {
     paletteRequests?.push({ url: request.url ?? '', referrer: request.headers.referer ?? '' })
@@ -134,6 +135,9 @@ async function runInstallationSubdomainJourney(
       response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ sub: 'fixture-owner', email: 'subdomain-owner@example.test', email_verified: true }))
       return
     }
+
+    if (request.method === 'POST' && provider.pathname === '/api/relay/claim')
+      response.once('finish', () => claimStatus.resolve(response.statusCode))
 
     const upstream = httpRequest({
       hostname: '127.0.0.1',
@@ -214,7 +218,7 @@ async function runInstallationSubdomainJourney(
     await signInWithEmail()
     await page.getByRole('button', { name: 'Add an installation', exact: true }).click()
     const code = await page.getByLabel('Installation claim code').inputValue()
-    fixture.start('target/debug/cairn', {
+    const installationProcess = fixture.start('target/debug/cairn', {
       DATA_DIR: join(fixture.root, 'data'),
       AGENT_HOME: join(fixture.root, 'home'),
       WORKSPACE_ROOTS: fixture.root,
@@ -225,10 +229,31 @@ async function runInstallationSubdomainJourney(
       CAIRN_INSTALLATION_CLAIM_CODE: code,
       CAIRN_INSTALLATION_NAME: 'Subdomain installation',
     })
-    await expect(async () => {
+
+    // Refresh reads the list once. Beacon commits the claim before responding,
+    // but the installation still needs to connect before a journey can send requests.
+    const startupTimeout = 20000
+    await test.step('Open the newly claimed installation', async () => {
+      installationProcess.once('error', claimStatus.reject)
+      installationProcess.once('exit', (code, signal) => {
+        if (!installationProcess.killed)
+          claimStatus.reject(new Error(`Installation exited before claiming: ${code ?? signal}`))
+      })
+      expect(await claimStatus.promise).toBe(201)
+
+      await expect.poll(() => page.evaluate(async () => {
+        const response = await fetch('/api/installations')
+        if (!response.ok)
+          throw new Error(`Installation status failed: ${response.status}`)
+
+        const [installation] = await response.json()
+        return installation?.online
+      }), { timeout: startupTimeout, message: 'Wait for the installation relay' }).toBe(true)
+
       await page.getByRole('button', { name: 'Refresh installations', exact: true }).click()
       await expect(page.getByRole('navigation', { name: 'Workspace navigation', exact: true })).toBeVisible()
-    }).toPass({ timeout: 20000 })
+    }, { timeout: startupTimeout })
+
     const hostedOrigin = new URL(page.url()).origin
     expect(hostedOrigin).toMatch(/http:\/\/[a-z]+-[a-z]+-[a-f0-9]{8}\.cairn\.localhost:/)
     await page.goto(`${hostedOrigin}/beacon.html`)
