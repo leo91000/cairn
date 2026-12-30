@@ -1719,7 +1719,8 @@ test('the Fil, sidebar and shortcuts lead through the workspace', async ({ page,
   await workspace.api(`/api/chats/${chat.id}/stop`, 'POST')
 })
 
-test('phones use the floating dock and read conversations full screen', async ({ page, workspace }, testInfo) => {
+// Give the phone journey its own request budget after the desktop navigation tests.
+isolatedWorkspaceTest('phones use the floating dock and read conversations full screen', async ({ page, workspace }, testInfo) => {
   test.setTimeout(120000)
   const { chat, audit } = await seed(workspace)
   await page.setViewportSize({ width: 390, height: 844 })
@@ -1751,7 +1752,6 @@ test('phones use the floating dock and read conversations full screen', async ({
   await expect(dock).toBeVisible()
 
   // A failed conversation opens full screen from the Fil and returns to it.
-  // Earlier journeys in this worker seeded the same mission name; open this journey's own card.
   await page.locator(`[data-fil-key="chat:${audit.id}"]`).getByRole('button', { name: 'Open “Nightly security audit”' }).click()
   await expect(page).toHaveURL(workspacePath(`/chats/${audit.slug}`))
   await expect(dock).toHaveCount(0)
@@ -1762,7 +1762,6 @@ test('phones use the floating dock and read conversations full screen', async ({
   await page.getByRole('link', { name: 'Back to the Fil' }).click()
   await expect(page).toHaveURL(workspacePath('/'))
   await expect(dock).toBeVisible()
-  // Free the runner for the next journey in this worker.
   await workspace.api(`/api/chats/${chat.id}/stop`, 'POST')
 })
 
