@@ -250,7 +250,9 @@ conversation; a connected account with exhausted usage may still queue normally.
 ## Comparing models
 
 On web or Android, start with a new text draft, one Git project and an agent
-with delegation and a writable managed Linux workspace. **Compare models**
+with delegation and a writable managed workspace. Each candidate uses normal
+node placement. The two environments can differ, so choose local test
+commands compatible with both. **Compare models**
 uses two distinct model or reasoning configurations. Choose one execution slot
 to run sequentially, or two to allow overlap. Each trial consumes its own
 provider quota and uses the agent's usual run limits. Choose Codex, Claude Code,

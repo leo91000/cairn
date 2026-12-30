@@ -1803,6 +1803,107 @@ async fn the_next_turn_restores_the_selected_edit_in_the_same_private_checkout()
 }
 
 #[tokio::test]
+async fn retry_rejects_a_hidden_saved_auto_parent_without_consuming_the_receipt() {
+    let mut f = Fixture::new("local").await;
+    Arc::make_mut(&mut f.s).config.opencode_bin =
+        crate::common::fixture("opencode-hidden-default.mjs");
+    f.s.accounts
+        .connect_api_key(
+            &f.s,
+            Provider::Opencode,
+            "OpenCode Zen",
+            "opencode",
+            "synthetic-trial-key",
+            None,
+        )
+        .await
+        .unwrap();
+
+    let started = launch(&f).await;
+    let [auto, pinned] = candidates(&started);
+    f.s.chat_tick(&HashSet::new()).await.unwrap();
+    // Model two saved sessions whose provider route has since been deprecated.
+    for (chat, model) in [
+        (&auto, "auto/retired-model"),
+        (&pinned, "opencode/retired-model"),
+    ] {
+        let mut run = f.s.store.run(chat).await.unwrap();
+        run["snapshot"]["agent"]["provider"] = "opencode".into();
+        run["snapshot"]["agent"]["model"] = model.into();
+        f.s.store
+            .change_run(
+                chat,
+                RunChanges::snapshot(serde_json::from_value(run["snapshot"].clone()).unwrap()),
+            )
+            .await
+            .unwrap();
+        finish(&f.s, chat, RunStatus::Failed, "").await;
+        f.s.store
+            .save_checkpoint_boundary(
+                chat,
+                json!({
+                    "launched": true,
+                    "launchedTurn": run["chatExecution"]["messageId"],
+                    "prepared": { "cwd": "/saved" },
+                }),
+            )
+            .await
+            .unwrap();
+        f.s.store
+            .change_run(
+                chat,
+                RunChanges {
+                    resume_available: Some(true),
+                    session_id: Some(Some("ses_saved".into())),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    let retry = |chat: &str| {
+        json!({
+            "action": "retry",
+            "chatId": started["chatId"],
+            "candidateId": chat,
+            "requestId": id(),
+        })
+    };
+    let args = retry(&auto);
+    let before = f.s.store.run(&auto).await.unwrap();
+    let trial = f.s.store.kv(&trial_key(&auto)).await.unwrap().unwrap();
+    let error = call(&f.s, "update_model_comparison", args.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(error.status, 400);
+    assert_eq!(f.s.store.run(&auto).await.unwrap(), before);
+    assert_eq!(
+        f.s.store.kv(&trial_key(&auto)).await.unwrap().unwrap(),
+        trial
+    );
+
+    call(&f.s, "update_model_comparison", retry(&pinned))
+        .await
+        .unwrap();
+    assert_eq!(
+        f.s.store.run(&pinned).await.unwrap()["status"],
+        RunStatus::Queued
+    );
+
+    // With no catalog evidence, the same request can proceed to account admission.
+    let service = Arc::make_mut(&mut f.s);
+    service.opencode = Arc::default();
+    service.config.opencode_bin = "/nonexistent-opencode".into();
+    assert!(f.s.opencode.models(&f.s).await.is_err());
+    call(&f.s, "update_model_comparison", args).await.unwrap();
+    assert_eq!(
+        f.s.store.run(&auto).await.unwrap()["status"],
+        RunStatus::Queued
+    );
+}
+
+#[tokio::test]
 async fn retry_replay_cannot_restart_a_candidate_that_immediately_failed_again() {
     let f = Fixture::new("local").await;
     let started = launch(&f).await;

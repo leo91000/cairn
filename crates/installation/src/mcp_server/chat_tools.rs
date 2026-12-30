@@ -407,7 +407,7 @@ pub(crate) async fn set_paused(
     commit_authority: crate::authorization::Authorization,
 ) -> Result<Value> {
     let check = authorize.clone();
-    let record = s
+    let replay = s
         .store
         .read({
             let chat_id = chat_id.clone();
@@ -417,22 +417,35 @@ pub(crate) async fn set_paused(
                 if chat.lifecycle != cairn_contracts::ConversationLifecycle::Active {
                     return Err(Error::conflict("This conversation has been deleted."));
                 }
-                let waiting = match db.run(&chat_id)? {
-                    Some(run) => chats::skips_replay(db, &chat_id, &run)?,
-                    None => false,
+
+                if paused || chat.cancelled_by_deletion {
+                    return Ok(None);
+                }
+                let Some(record) = db
+                    .run_record(&chat_id)?
+                    .filter(|r| r.state.status.is_resumable())
+                else {
+                    return Ok(None);
                 };
-                Ok((chat, db.run_state(&chat_id)?, waiting))
+
+                // A message written since the turn stopped starts the next turn instead of a replay.
+                let run = record.wire()?;
+                Ok((!chats::skips_replay(db, &chat_id, &run)?).then_some(run))
             }
         })
         .await?;
-    // A message written since the turn stopped starts the next turn instead of a replay.
-    if !paused
-        && !record.0.cancelled_by_deletion
-        && !record.2
-        && let Some(run) = record.1.filter(|run| run.status.is_resumable())
-    {
+    if let Some(run) = replay {
+        let mut resume = crate::worker::ResumeSelectionContext::default();
+        if run["snapshot"]["delegation"] == "comparison" {
+            // Bind catalog discovery to the failed trial turn that authorized the retry.
+            resume.expected_turn_id = run["chatExecution"]["messageId"]
+                .as_str()
+                .map(str::to_owned);
+            resume.saved_auto_catalog =
+                crate::resume_selection::saved_opencode_auto_catalog(s, &run).await;
+        }
         s.worker
-            .resume_live(s, &run.chat_id, commit_authority.clone())
+            .resume_selected_live(s, &chat_id, resume, commit_authority.clone())
             .await?;
     }
     let result = s

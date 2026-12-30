@@ -62,7 +62,7 @@ async fn source(
         || crate::execution::Sandbox::is_read_only(&access["sandbox"])
     {
         return Err(Error::bad(
-            "Model comparison requires a writable managed Linux workspace.",
+            "Model comparison requires a writable managed workspace.",
         ));
     }
 
