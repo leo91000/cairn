@@ -1595,9 +1595,6 @@ fn reconcile_refresh(
     current: Option<&Value>,
     started_at: i64,
 ) -> Result<()> {
-    let Some(source) = link.source.clone() else {
-        return Ok(());
-    };
     let head = link.item.head_sha.clone().unwrap_or_default();
     // The run can have advanced while this HTTP request was in flight.
     let Some(latest) = db.run(text(run, "chatId"))? else {
@@ -1816,7 +1813,29 @@ fn reconcile_refresh(
                             || latest["checks"] != "unknown"
                             || snapshot.status != "open"
                     });
-            let invalidated = new_blocker
+            // A replacement review or rerun can leave the summary unchanged.
+            // If already queued, coalesce its confirmed identity into this
+            // delivery so rearming does not deliver the same blocker again.
+            let previous_events = prior
+                .0
+                .get("previouslyTriggered")
+                .or_else(|| prior.0.get("triggered"))
+                .unwrap_or(&Value::Null);
+            let confirmed = initial_events(snapshot);
+            let triggered = previous_events
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter(|event| confirmed.contains(event))
+                .collect::<Vec<_>>();
+            let replacement = latest["triggered"].as_array().is_some_and(|events| {
+                triggered
+                    .iter()
+                    .any(|event| events.iter().any(|e| e == *event))
+            });
+            let invalidated = replacement
+                || new_blocker
                 || details_changed
                 || opinion_changed
                 || outdated_checks
@@ -1841,12 +1860,7 @@ fn reconcile_refresh(
             } else {
                 "A later GitHub read invalidated the earlier result. Verify the current state before acting."
             }.into();
-            result["previouslyTriggered"] = prior
-                .0
-                .get("previouslyTriggered")
-                .or_else(|| prior.0.get("triggered"))
-                .cloned()
-                .unwrap_or_default();
+            result["previouslyTriggered"] = previous_events.clone();
             result["review"] = json!(snapshot.review);
             result["checks"] = json!(snapshot.checks);
             result["mergeable"] = json!(snapshot.mergeable);
@@ -1863,16 +1877,6 @@ fn reconcile_refresh(
                 "title": format!("PR #{} changed before resumption", snapshot.number),
                 "detail": snapshot.blocking.join(", "),
             });
-            let triggered = result["previouslyTriggered"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .filter(|event| {
-                    matches!(*event, "failures" | "approval_required")
-                        && latest["checks"] != "unknown"
-                })
-                .collect::<Vec<_>>();
             if !triggered.is_empty() {
                 record_delivery(
                     db,
@@ -1906,6 +1910,12 @@ fn reconcile_refresh(
                 ..Default::default()
             }
         } else {
+            // The first follow read of an inferred checks link can fail
+            // before a source exists. Withdrawal above publishes no plugin
+            // data. Publishing a follow observation still requires its source.
+            let Some(source) = &link.source else {
+                continue;
+            };
             let observation = waits::observed_from_wire(&result)?;
             let source = if request["projectId"] == link.item.project_id {
                 source.clone()

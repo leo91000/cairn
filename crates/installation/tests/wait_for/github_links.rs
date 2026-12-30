@@ -2198,41 +2198,46 @@ async fn a_hidden_issue_read_fences_a_visible_alias_first_response() {
 
 #[tokio::test]
 async fn changed_protection_retracts_an_empty_required_set_before_group_dispatch() {
-    let f = Fixture::new().await;
-    let task = f.target().await;
-    let mut node = pr_checks::follow_pr();
-    f.github.state(&json!({"pr":node}));
-    let group = f
-        .group(
-            "all",
-            vec![
-                json!({"type":"github_pr_checks","projectId":f.project,"prNumber":7,"headSha":SHA}),
-                json!({"type":"task_finished","chatId":task["chatId"]}),
-            ],
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        group["wakeup"]["members"][0]["observation"]["pluginResult"]["conclusion"],
-        "no_required_checks"
-    );
-    f.finish().await;
+    for unavailable in [false, true] {
+        let f = Fixture::new().await;
+        let task = f.target().await;
+        let mut node = pr_checks::follow_pr();
+        f.github.state(&json!({"pr":node}));
+        let checks = json!({
+            "type": "github_pr_checks",
+            "projectId": f.project,
+            "prNumber": 7,
+            "headSha": SHA,
+        });
+        let finished = json!({"type": "task_finished", "chatId": task["chatId"]});
+        let group = f.group("all", vec![checks, finished]).await.unwrap();
+        assert_eq!(
+            group["wakeup"]["members"][0]["observation"]["pluginResult"]["conclusion"],
+            "no_required_checks"
+        );
+        f.finish().await;
 
-    node["baseRef"] = pr_checks::pr(&[], &["new-required"])["baseRef"].clone();
-    f.github.state(&json!({"pr":node}));
-    change(&f, "alice", item(&f, "refresh")).await;
-    poll_once(&f.s).await.unwrap();
-    let links = list(&f.s, "alice", &format!("chatId={}", f.chat)).await;
-    assert_eq!(links["links"][0]["checks"], "pending");
-    assert_eq!(links["links"][0]["headSha"], SHA);
+        node["baseRef"] = pr_checks::pr(&[], &["new-required"])["baseRef"].clone();
+        f.github
+            .state(&json!({"pr":node, "graphqlError":unavailable}));
+        change(&f, "alice", item(&f, "refresh")).await;
+        poll_once(&f.s).await.unwrap();
+        let links = list(&f.s, "alice", &format!("chatId={}", f.chat)).await;
+        if unavailable {
+            assert_eq!(links["links"][0]["unavailable"], true);
+        } else {
+            assert_eq!(links["links"][0]["checks"], "pending");
+            assert_eq!(links["links"][0]["headSha"], SHA);
+        }
 
-    f.set_status(&task, "succeeded").await;
-    wait_for::tick_groups(&f.s, &HashSet::new()).await.unwrap();
-    let ready = f.s.chat_detail(&f.chat).await.unwrap();
-    let members = &ready["wakeup"]["observation"]["members"];
-    assert_eq!(members[0]["result"]["state"], "unavailable", "{members}");
-    assert!(members[0]["result"]["pluginResult"].is_null());
-    assert!(members[1]["result"].is_object());
+        f.set_status(&task, "succeeded").await;
+        wait_for::tick_groups(&f.s, &HashSet::new()).await.unwrap();
+        let ready = f.s.chat_detail(&f.chat).await.unwrap();
+        let members = &ready["wakeup"]["observation"]["members"];
+        assert_eq!(members[0]["result"]["state"], "unavailable", "{members}");
+        assert!(members[0]["result"]["pluginResult"].is_null());
+        assert!(members[1]["result"].is_object());
+    }
 }
 
 #[tokio::test]
@@ -2326,6 +2331,59 @@ async fn a_second_blocker_keeps_confirmed_failure_details_on_the_same_head() {
     assert_eq!(result["checkDetails"][0]["name"], "CI");
     assert_eq!(result["checksTruncated"], false);
     assert_eq!(result["checks"], "failure");
+}
+
+#[tokio::test]
+async fn replacement_blockers_before_dispatch_are_not_repeated_when_rearmed() {
+    for event in ["conflicts", "reviews"] {
+        let f = Fixture::new().await;
+        f.finish().await;
+        conflict(&f).await;
+        let mut request = wait(&f).await;
+        request["events"] = json!([event]);
+        change(&f, "alice", request).await;
+
+        for index in 0..3 {
+            let mut node = pr_checks::follow_pr();
+            let blocker = match event {
+                "conflicts" if index == 0 => {
+                    node["mergeStateStatus"] = "BEHIND".into();
+                    "behind"
+                }
+                "conflicts" => {
+                    node["mergeable"] = "CONFLICTING".into();
+                    "conflicting"
+                }
+                _ => {
+                    node["reviewDecision"] = "CHANGES_REQUESTED".into();
+                    node["latestOpinionatedReviews"]["nodes"] = json!([{
+                        "id": format!("review-{index}"),
+                        "state": "CHANGES_REQUESTED",
+                        "commit": { "oid": SHA },
+                    }]);
+                    "changes_requested"
+                }
+            };
+            f.github.state(&json!({"pr":node}));
+            change(&f, "alice", item(&f, "refresh")).await;
+            poll_once(&f.s).await.unwrap();
+            let ready = f.s.chat_detail(&f.chat).await.unwrap();
+            let result = &ready["wakeup"]["observation"]["pluginResult"];
+            assert_eq!(result["blocking"], json!([blocker]), "{result}");
+            if index > 0 {
+                assert_eq!(result["previouslyTriggered"], json!([event]));
+            }
+        }
+
+        assert!(f.tick().await["wakeup"].is_null());
+        f.finish().await;
+        let mut again = wait(&f).await;
+        again["events"] = json!([event]);
+        change(&f, "alice", again).await;
+        conditions::poll_once(&f.s).await.unwrap();
+        let chat = f.s.chat_detail(&f.chat).await.unwrap();
+        assert!(chat["wakeup"]["observation"].is_null(), "{event}");
+    }
 }
 
 #[tokio::test]
