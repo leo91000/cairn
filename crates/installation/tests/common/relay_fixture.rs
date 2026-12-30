@@ -46,6 +46,18 @@ pub async fn grant(service: &Service, scopes: &[&str]) -> String {
     register_context(service, json!({ "scopes": scopes })).await
 }
 
+const NATIVE_ACCOUNTS: &str = "test-relay:native-accounts";
+
+/// Keep the initial account set independent of the installation's expiring cache.
+pub async fn serve_seeded_native_accounts(service: &Service) {
+    let proof = service.store.kv("native-authority").await.unwrap().unwrap();
+    service
+        .store
+        .set(NATIVE_ACCOUNTS, proof["accounts"].clone(), None)
+        .await
+        .unwrap();
+}
+
 pub async fn native_authority_unavailable(service: &Service) {
     service
         .store
@@ -296,6 +308,10 @@ async fn fixture_native_authority(
         return Err(Error::unavailable(
             "Fixture native authority is unavailable.",
         ));
+    }
+
+    if let Some(accounts) = service.store.kv(NATIVE_ACCOUNTS).await? {
+        return Ok(Json(accounts));
     }
 
     Ok(Json(json!({
