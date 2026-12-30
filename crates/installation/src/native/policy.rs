@@ -861,6 +861,17 @@ pub async fn authorize_request(s: &Service, input: &crate::http::Input) -> Resul
     {
         return Ok(());
     }
+    // Stored patches and personal review state remain available after a node
+    // is disabled. Sending comments still directs the agent and needs admission.
+    if input.method == "POST"
+        && matches!(parts.as_slice(), ["chats", _, "review"])
+        && matches!(
+            input.body["action"].as_str(),
+            Some("list" | "open" | "file" | "guide" | "mark" | "draft" | "remove")
+        )
+    {
+        return Ok(());
+    }
     // These operations validate their destination grant in their own writer
     // transaction, including explicit owner adoption of a revoked old lineage.
     // Requiring the old execution grant here would prevent that repair.

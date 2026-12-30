@@ -347,6 +347,51 @@ where
         &authorize,
     )
     .await?;
+    // A project may open after the turn begins. A local clone packs its
+    // other branches and tags without reflogs, so preserve the initial tips
+    // before the private checkout can receive any pushes. Match capture.py:
+    // peel annotated tags and record only commits, never URLs or ref names.
+    if let Ok(tips) = git_authorized(
+        config,
+        &[],
+        &[
+            "-C",
+            target,
+            "for-each-ref",
+            "--count=1024",
+            concat!(
+                "--format=%(if:equals=commit)%(objecttype)%(then)%(objectname)",
+                "%(else)%(if:equals=commit)%(*objecttype)%(then)%(*objectname)%(end)%(end)"
+            ),
+            "refs/remotes/origin",
+            "refs/tags",
+        ],
+        &authorize,
+    )
+    .await
+        && !tips.is_empty()
+    {
+        let tips = tips
+            .lines()
+            .filter(|tip| !tip.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let _ = git_authorized(
+            config,
+            &[],
+            &[
+                "-C",
+                target,
+                "config",
+                "--local",
+                "cairn.reviewInitialTips",
+                &tips,
+            ],
+            &authorize,
+        )
+        .await;
+    }
+
     if let Some(origin) = origin {
         if git_authorized(
             config,
@@ -589,6 +634,95 @@ mod tests {
             .unwrap()
             .replace("'\"'\"'", "'");
         assert!(!Path::new(&file).parent().unwrap().exists());
+    }
+
+    #[tokio::test]
+    async fn local_clone_records_initial_branch_and_tag_commits_only_in_private_checkout() {
+        let root = tempfile::tempdir().unwrap();
+        let config = config(root.path());
+        let target = root.path().join("client");
+        let source = root.path().join("source");
+        let repo = path(&source).unwrap();
+        git(&config, &[], &["init", "-b", "main", repo])
+            .await
+            .unwrap();
+        for args in [
+            vec!["config", "user.name", "Reviewer"],
+            vec!["config", "user.email", "review@example.test"],
+            vec!["commit", "--allow-empty", "-m", "Original"],
+            vec!["branch", "release"],
+            vec!["commit", "--allow-empty", "-m", "Main"],
+            vec!["checkout", "-b", "temporary"],
+            vec!["commit", "--allow-empty", "-m", "Version one"],
+            vec!["tag", "v1"],
+            vec!["commit", "--allow-empty", "-m", "Version two"],
+            vec!["tag", "-a", "v2", "-m", "Annotated"],
+            vec!["tag", "tree", "HEAD^{tree}"],
+            vec!["tag", "-a", "annotated-tree", "-m", "Tree", "HEAD^{tree}"],
+            vec!["checkout", "main"],
+            vec!["branch", "-D", "temporary"],
+        ] {
+            let mut command = vec!["-C", repo];
+            command.extend(args);
+            git(&config, &[], &command).await.unwrap();
+        }
+        let expected = git(
+            &config,
+            &[],
+            &[
+                "-C",
+                repo,
+                "rev-parse",
+                "main",
+                "release",
+                "v1",
+                "v2^{commit}",
+            ],
+        )
+        .await
+        .unwrap();
+        let project = serde_json::json!({
+            "sourceMode": "local",
+            "baseBranch": "main",
+        });
+        clone(&source, &target, &project, &config, &[])
+            .await
+            .unwrap();
+
+        let tips = git(
+            &config,
+            &[],
+            &[
+                "-C",
+                path(&target).unwrap(),
+                "config",
+                "--local",
+                "--get",
+                "cairn.reviewInitialTips",
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            tips.lines().collect::<std::collections::BTreeSet<_>>(),
+            expected.lines().collect::<std::collections::BTreeSet<_>>()
+        );
+        assert!(
+            git(
+                &config,
+                &[],
+                &[
+                    "-C",
+                    repo,
+                    "config",
+                    "--local",
+                    "--get",
+                    "cairn.reviewInitialTips"
+                ]
+            )
+            .await
+            .is_err()
+        );
     }
 
     #[tokio::test]

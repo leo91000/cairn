@@ -174,7 +174,7 @@ pub(super) fn validate_selection(paths: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn private_component(part: &[u8]) -> bool {
+pub(crate) fn private_component(part: &[u8]) -> bool {
     // Match Git path bytes the same way as the source filter, even for
     // committed paths that cannot be represented as UTF-8 working paths.
     let lowercase = part.to_ascii_lowercase();

@@ -634,6 +634,15 @@ async fn chat_routes(s: &Arc<Service>, input: &Input, route: Route<'_>) -> Resul
             )
             .await?
         }
+        ("POST", ["chats", id, "review"]) => {
+            let args = guarded_resume_input(&input.body, id)?;
+            let name = match args["action"].as_str() {
+                Some("send") => "send_chat_review",
+                Some("draft" | "remove" | "mark") => "update_chat_review",
+                _ => "read_chat_review",
+            };
+            chat_command(s, input, name, args).await?
+        }
         ("POST", ["chats", id, "side-questions"]) => {
             chat_command(
                 s,

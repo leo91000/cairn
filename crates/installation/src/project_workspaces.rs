@@ -254,6 +254,7 @@ async fn record_workspace(
                 .ok_or_else(|| Error::not_found("Run not found."))?;
             let mut entries = run["workspaces"].as_array().cloned().unwrap_or_default();
             if !entries.iter().any(|w| w["projectId"] == entry["projectId"]) {
+                crate::review::opened(db, &run, &entry)?;
                 entries.push(entry);
             }
             db.update_run_boundary(&id, &json!({ "workspaces": entries }))?;

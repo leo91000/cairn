@@ -2,6 +2,91 @@
 
 The composer lets you choose **Codex**, **Claude Code**, **OpenCode** or **Antigravity** per message. Changing coding agents preserves the same chat and files, and starts a fresh native session with the visible conversation context. Queued messages retain their coding agent; the current turn finishes before a switch. A conversation that moved to its agent's [fallback model](AGENT-ACCOUNTS.md#fallback-model) says why above the composer, with a button that sends the next message to the first model. Messages already queued for that model follow the conversation to the fallback; those that name another one keep it, and a plan keeps the first model when the fallback cannot plan. See [Claude Code](CLAUDE-CODE.md) for context limits and recovery behavior.
 
+## Review code changes
+
+Open **Review changes** in the conversation menu. Select a repository and turn.
+The turn view compares files as the agent found them with the files at the end,
+including edits it committed. Other views show changes left outside HEAD, the
+branch since its merge base with the configured origin branch, or the last
+commit against its first parent. All four are snapshots from the selected turn.
+Pushing the same commit does not change file fingerprints.
+
+![File navigation and the selected patch](screenshots/code-review/code-review-desktop.png)
+
+Choose a path to load its patch in pages. Check mode changes and missing
+final newlines on either side. Mark files read independently on
+each Cairn account. A changed patch opens unread. Wait for a stable comparison
+before commenting, as the next sample replaces the previous one. Select either line number
+to save a private comment. The same paste protection as other secondary chat
+fields masks likely credentials. Review comments have no override for false
+positives. The drafts for a repository and comparison follow
+you across revisions. Cairn moves a comment only when its excerpt matches exactly
+one line on that side of both complete files and the new match is visible
+in the patch. Excerpts with redaction markers stay outdated when the file
+changes. Review outdated comments and replace or remove them before sending. **Send review** queues the batch
+as one ordinary message with quoted excerpts and exact coordinates. Source
+lines flagged by the sensitive text detector are replaced with `[redacted]`
+in the sent message. The private anchor remains available for relocation. Like any
+message it can appear on a shared conversation link. The review and unsent
+drafts are never included on the link.
+
+[See three annotations ready to send on mobile](screenshots/code-review/code-review-mobile.png).
+
+**Generate review guide** builds a local checklist for the latest verified
+revision, prioritizing unread files, conflict resolution, removals, migrations
+and changes to error handling. It runs without a model or network access.
+After a new revision arrives, generate another checklist.
+
+### Capture and limits
+
+Capture runs with the working copy's permissions in non-Plan turns. It requires
+Git and Python 3.9 or later at the standard Linux paths. No fetch, checkout,
+reset or index write is performed. Ignored untracked files and common private
+paths are excluded. Files declared binary through Git attributes have no
+line preview, even for UTF-8 data. Checking historical attributes also
+requires Git with `check-attr --source` support. Capture normalizes text line endings, Git identifier
+expansion and common working-tree encodings. Unsupported encodings are
+omitted with a warning. External clean filters never run, so their checkout
+transformations may appear as changes. Review text passes through the agent output redactor.
+Workload reports describe observed changes, including concurrent edits. They
+cannot prove who wrote a line. Exact unique renames are detected by content.
+Submodule updates show the superproject's recorded commit pointers.
+Changes inside nested checkouts are outside the comparison.
+Recognizable unchanged imports are excluded after a merge or rebase. Mixed
+edits and incomplete history carry warnings. A squash merge can leave only
+staged changes with no verifiable parent. These appear as working edits.
+Missing parents and remote refs
+leave their comparisons unavailable. Deepen the private clone in a subsequent
+turn when authorized.
+
+Cairn checks for changes every 30 seconds. Unchanged samples are skipped.
+The combined transport budget per turn allows 2 MiB of provisional data and
+4 MiB of final comparisons. On a hard stop, the latest available sample
+may be the only available evidence. A stop before the first sample can leave
+no capture. Failed and interrupted adapters attempt a final capture.
+After a failure, the capture has up to five seconds from the first failure
+event across all repositories. A stop limits that work to leave time for
+the native pause receipt. The
+installation keeps the newest 128 comparisons per conversation, including
+the other Git views. Review access follows the active conversation, agent
+permissions and project configuration. Renaming a project or editing its
+description keeps comparisons, drafts and read marks. A deleted project or a
+change of checkout path, origin, source, source mode or base branch makes
+earlier comparisons and drafts unavailable.
+
+Each checkout is bounded to 25,000 paths, 256 MiB of working file reads,
+16 MiB per working file and 8 MiB of saved dirty text. The turn baseline is
+private to the workload home and checked by digest. Retries reuse it until a
+new turn replaces it. Cleanup also removes abandoned samples older than a day
+on subsequent starts. A lost baseline makes the comparison unavailable.
+Each report fits in
+1 MiB. A view lists up to 400 files. A file patch is limited to 128 KiB and
+text blobs to 512 KiB. Truncation, unavailable objects and binary files are
+identified. A draft batch accepts up to 32 annotations and 32 KiB of stored
+draft data. Each comment can contain up to 2,000 characters. To reject delayed
+retries, Cairn remembers the last 1,024 sent or removed comment IDs per
+reader, conversation, repository revision and comparison type.
+
 ## Fork a conversation
 
 Hover over a message or focus its actions with the keyboard. **Copy message**
