@@ -645,23 +645,40 @@ mod tests {
 
     #[tokio::test]
     async fn background_generation_releases_capacity_when_foreground_work_arrives() {
+        assert_foreground_preempts("turn").await;
+    }
+
+    #[tokio::test]
+    async fn foreground_work_reclaims_capacity_during_codex_initialization() {
+        assert_foreground_preempts("initialize").await;
+    }
+
+    async fn assert_foreground_preempts(phase: &str) {
         let root = tempfile::TempDir::new().unwrap();
-        let s = service(&root, "hang").await;
+        let mut s = service(&root, "hang").await;
         let account = s.store.account_fixtures().await.unwrap().remove(0);
-        let task = tokio::spawn({
-            let s = s.clone();
-            async move { tick(&s).await }
-        });
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while s
-                .accounts
-                .active(&s, text(&account, "id"))
-                .await
-                .unwrap()
-                .is_empty()
-            {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+
+        // Initialization precedes account login. Give this fixture its own executable
+        // so it can signal the requested phase without process-wide environment changes.
+        let ready = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = ready.local_addr().unwrap().port();
+        let fixture = root.path().join(format!("hold-{phase}-{port}.mjs"));
+        std::fs::copy(&s.config.codex_bin, &fixture).unwrap();
+        Arc::make_mut(&mut s).config.codex_bin = fixture.to_string_lossy().into_owned();
+
+        let generation = tick(&s);
+        tokio::pin!(generation);
+        tokio::select! {
+            result = &mut generation => panic!("Title generation ended before {phase}: {result:?}"),
+            connection = ready.accept() => {
+                connection.unwrap();
             }
+        }
+        let leases = s.accounts.active(&s, text(&account, "id")).await.unwrap();
+        assert_eq!(leases.len(), 1);
+
+        // Measure the response to foreground work independently of cold provider startup.
+        tokio::time::timeout(Duration::from_secs(5), async {
             let foreground = json!({
                 "id": "foreground",
                 "taskId": "other",
@@ -676,10 +693,10 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            task.await.unwrap().unwrap();
+            generation.await.unwrap();
         })
         .await
-        .unwrap();
+        .expect("Title generation did not yield to foreground work");
         assert!(
             s.accounts
                 .active(&s, text(&account, "id"))

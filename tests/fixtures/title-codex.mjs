@@ -1,11 +1,22 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict'
 import { existsSync } from 'node:fs'
+import { createConnection } from 'node:net'
 import path from 'node:path'
 import process from 'node:process'
 import { createInterface } from 'node:readline'
 
 const emit = value => process.stdout.write(`${JSON.stringify(value)}\n`)
+// Only the background session runs in the isolated work directory. Account
+// refresh and model discovery must still complete before the lease is acquired.
+const hold = process.cwd() === path.join(process.env.HOME, 'work')
+  ? /^hold-(initialize|turn)-(\d+)\.mjs$/.exec(path.basename(import.meta.filename))
+  : null
+
+function signalReady() {
+  createConnection(Number(hold[2]), '127.0.0.1').end()
+}
+
 let account = 'fixture'
 let thread
 let threads = 0
@@ -14,6 +25,11 @@ for await (const line of createInterface({ input: process.stdin })) {
   const { id, method, params } = JSON.parse(line)
   if (id === undefined)
     continue
+  if (method === 'initialize' && hold?.[1] === 'initialize') {
+    signalReady()
+    continue
+  }
+
   let result = {}
   if (method === 'account/read')
     result = { account: { type: 'chatgpt', email: 'fixture@example.test', planType: 'plus' } }
@@ -48,7 +64,9 @@ for await (const line of createInterface({ input: process.stdin })) {
     const summary = params.outputSchema.required[0] === 'summary'
     assert.deepEqual(params.outputSchema.required, [summary ? 'summary' : 'title'])
     if (account === 'hang') {
+      assert.equal(hold?.[1], 'turn')
       emit({ id, result: { turn: { id: 'title-turn' } } })
+      signalReady()
       continue
     }
 
