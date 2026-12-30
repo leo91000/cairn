@@ -248,7 +248,7 @@ fn content_read(path: &str) -> bool {
             "chats",
             _,
             "activity" | "event-content" | "timeline-content"
-        ]
+        ] | ["", "api", "chats", "search"]
     )
 }
 
@@ -813,7 +813,10 @@ async fn api(State(app): State<App>, request: Request) -> Result<Response> {
     let s = &app.service;
     if let Some(rest) = input.path.strip_prefix("/api/chats/") {
         let (key, tail) = rest.split_once('/').unwrap_or((rest, ""));
-        if key != "stream" && uuid(key).is_err() {
+        // Preserve GET/PUT/DELETE for a conversation whose slug is "search" or "organize".
+        let collection =
+            input.method == "POST" && tail.is_empty() && matches!(key, "search" | "organize");
+        if !collection && key != "stream" && uuid(key).is_err() {
             let id = resolve_chat_id(s, key).await?;
             input.path = if tail.is_empty() {
                 format!("/api/chats/{id}")
@@ -850,6 +853,7 @@ mod tests {
     fn opened_content_reads_do_not_use_the_accounts_writes() {
         let account = RateLimitSubject::Account("account".into());
         for path in [
+            "/api/chats/search",
             "/api/chats/c/activity",
             "/api/chats/c/event-content",
             "/api/chats/c/timeline-content",
@@ -857,6 +861,7 @@ mod tests {
             assert_eq!(general_limit(&account, "POST", path), ("content", 1200));
         }
         for path in [
+            "/api/chats/organize",
             "/api/chats/c/messages",
             "/api/chats/c/activity/x",
             "/api/x/c/activity",

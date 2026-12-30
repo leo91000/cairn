@@ -68,6 +68,10 @@ private fun HistoryCacheWriter.offerSnapshot(snapshot: LiveSnapshot, expectedGen
     )
 }
 
+/** Request the recent window on the first connection even when cached mid-conversation. */
+internal fun CachedHistory.openingCopy(joinLatest: Boolean): CachedHistory =
+    if (joinLatest) copy(position = ReadingPosition(follow = true)) else this
+
 @Composable
 fun rememberLive(
     vm: CairnViewModel,
@@ -122,6 +126,7 @@ fun rememberLive(
         }
     DisposableEffect(cacheWriter) { onDispose { cacheWriter?.close() } }
     val pages = remember(path, api) { OlderPages() }
+    val joinLatest = LocalJoinLatest.current
     var loadingOlder by remember(path, api) { mutableStateOf(false) }
     var olderError by remember(path, api) { mutableStateOf<String?>(null) }
 
@@ -131,7 +136,7 @@ fun rememberLive(
             val key = vm.historyCache.key(api.cacheScope, api.csrf, path)
             // A resumed session is already at least as recent as its cache.
             if (session.path != path)
-                vm.historyCache.read(key)?.let {
+                vm.historyCache.read(key)?.openingCopy(joinLatest)?.let {
                     session.restore(it, path, api.streamGeneration.get())
                     savedCopy = it.takeIf { streaming }
                     value = session.snapshot
@@ -153,7 +158,7 @@ fun rememberLive(
                             ahead.copyOrNull()
                         }
                     else ahead.copyOrNull()
-                copy?.let {
+                copy?.openingCopy(joinLatest)?.let {
                     session.restore(it, path, api.streamGeneration.get())
                     savedCopy = it.takeIf { streaming }
                     value = session.snapshot

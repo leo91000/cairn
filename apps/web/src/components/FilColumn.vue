@@ -53,6 +53,7 @@ import {
   Clock,
   CornerDownRight,
   FolderGit2,
+  FolderSearch,
   ListFilter,
   MoreHorizontal,
   Search,
@@ -315,6 +316,7 @@ function read(item: FilItem) {
       key: item.key,
       at: item.readAt,
       snoozedUntil: item.kind === 'snoozed' ? item.wakeAt : undefined,
+      snoozeTrigger: item.snoozeTrigger,
     }])
   }
 }
@@ -896,7 +898,7 @@ onBeforeUnmount(() => {
       </div>
       <div
         ref="projectBar"
-        class="mt-1.5 flex"
+        class="mt-1.5 flex items-center gap-1"
         :class="{ 'pl-2.5': embedded }"
       >
         <MenuButton
@@ -949,6 +951,17 @@ onBeforeUnmount(() => {
             </button>
           </template>
         </MenuButton>
+        <button
+          type="button"
+          class="flex h-7 shrink-0 items-center gap-1 rounded-full px-2 text-xs font-medium text-accent hover:bg-soft phone:h-9"
+          aria-label="Search and organize conversations"
+          title="Search messages, manage groups and work through the Fil"
+          data-responsive-nav="fil-organize"
+          @click="workspaceActions?.organize(filter, shownProject?.id)"
+        >
+          <Icon :name="FolderSearch" :size="15" />
+          {{ searching ? 'Find messages' : 'Organize' }}
+        </button>
         <GithubInbox :key="`${state.installationId}:${state.accountId}:${state.usableAgents?.join(',')}`" />
       </div>
       <div
@@ -1165,7 +1178,7 @@ onBeforeUnmount(() => {
                   role="menuitem"
                   tabindex="-1"
                   class="menu-item"
-                  @click="select(() => restoreConversation(item.chatId))"
+                  @click="select(() => restoreConversation(item.chatId, item.snoozeAt ?? item.at, item.wakeAt, item.snoozeTrigger))"
                 >
                   <Icon :name="Clock" :size="16" />Restore
                 </button>

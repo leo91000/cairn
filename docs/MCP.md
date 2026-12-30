@@ -600,8 +600,8 @@ consent from the owner.
 
 | Scope | Operations |
 | --- | --- |
-| `read` | `list_agents`, `list_agent_accounts`, `list_models`, `list_projects`, `list_chats`, `get_chat`, `read_chat_history`, `read_chat_timeline`, `read_chat_content`, `preview_schedule`, `list_skills`, `read_skill`, `list_mcps` |
-| `manage` | `save_agent`, `replace_agent`, `save_project`, `create_chat`, `create_hook_rule`, `replace_hook_rule`, `mark_read`, `snooze_chat`, `save_skill`, `edit_skill_files`, `create_mcp`, `update_mcp`, `probe_mcp`, `test_mcp`, `disconnect_mcp`, `delete_mcp` |
+| `read` | `list_agents`, `list_agent_accounts`, `list_models`, `list_projects`, `list_chats`, `search_chats`, `get_chat`, `read_chat_history`, `read_chat_timeline`, `read_chat_content`, `preview_schedule`, `list_skills`, `read_skill`, `list_mcps` |
+| `manage` | `save_agent`, `replace_agent`, `save_project`, `create_chat`, `create_hook_rule`, `replace_hook_rule`, `organize_chats`, `mark_read`, `snooze_chat`, `save_skill`, `edit_skill_files`, `create_mcp`, `update_mcp`, `probe_mcp`, `test_mcp`, `disconnect_mcp`, `delete_mcp` |
 | `run` | `send_chat_message`, `run_hook_rule`, `stop_chat`, `resume_chat` |
 
 `list_models` returns a coding agent's catalog as the app's picker shows it, including `connected` (also returned by `task_models`), which is false when runs need an account to be connected or resumed. Codex can also use an existing legacy host login. The apps direct owners to Connections and retain the conversation's or saved agent's selection. The catalog also includes each Codex model's `serviceTiers` (speed id, Codex's name and usage description, `limited` when some signed-in account able to run the model lacks it or cannot confirm it) and Codex's catalog `defaultServiceTier`, which Cairn does not apply. Agents (`save_agent`, `replace_agent`) and messages (`send_chat_message`, `edit_chat_message`) accept `speed`: a tier id, `standard`, or empty to inherit the agent's or conversation's speed, otherwise Standard. A message naming the coding agent of the conversation's latest turn keeps that turn's speed, as the apps show it, while an omitted model and reasoning come from the agent; an edit that omits `speed` keeps the queued one. Before each Codex turn with a faster speed, the run checks it against the model list of the Codex process running the turn; `read_chat_history` events then include a `status` event when its outcome changes for the message: `payload.speed.applied` is `standard` when the turn runs at Standard, `payload.speed.confirmed` is `true` when both the Codex process and the account's recent catalog list the tier for the model and the turn asks for it (a request: the account's plan decides), and `payload.speed.unconfirmed` is `true` when the speed cannot be confirmed for the account and model (a model list could not be read or does not name the model exactly, or the account's catalog is unknown or older than 30 minutes), as the apps show it. Use a `serviceTiers` id from `list_models` or `standard`; Cairn sends Standard for another id, such as Codex's own `fast` alias, since Codex's list does not name it for the model, and the notice says so. A speed is rejected when the turn runs with Claude Code or OpenCode, named by the message or inherited from the queue or conversation. `replace_agent` replaces every setting: send the agent's `speed` to keep it, since an omitted or empty one runs at Standard, and a speed is rejected for a Claude Code or OpenCode agent.
@@ -694,10 +694,17 @@ Neither operation accepts or returns credentials.
 
 `get_node_runtime_settings` (read) and `save_node_runtime_settings` (manage)
 read or save only the installation's disconnection and shutdown deadlines.
-`mark_read` and `snooze_chat` use manage and apply to the account that
+
+Use `search_chats` (read) to find and reopen exact passages. Personal group
+filters require an account. See [search and organization](CONVERSATION-SEARCH.md)
+for pagination, group membership, conditional reminders and guarded restoration.
+
+`organize_chats`, `mark_read` and `snooze_chat` use manage and apply to the account that
 authorized the connection. `snooze_chat` accepts
 `{chatId, action: {kind: "snooze", finishedAt, until}}` with an observed
-activity timestamp and a future deadline, or `{chatId, action: {kind: "restore"}}`.
+activity timestamp and a future deadline. Use `kind: "wait"` with the same
+timestamps and `trigger: "attention"` or `trigger: "quota"` for a conditional
+reminder. Use `{chatId, action: {kind: "restore"}}` to restore unconditionally.
 For `finishedAt`, use the later of `lastActivityAt` and `readAt`, falling back
 from `readAt` to `finishedAt` and then `updatedAt` when necessary.
 `list_chats` returns `unread`, `preview` and `snoozedUntil` for that account.

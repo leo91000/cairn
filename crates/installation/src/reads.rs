@@ -17,7 +17,7 @@ use crate::{
 };
 use cairn_contracts::{
     ConversationSnoozeAction, MarkReadInput, MarkReadOutput, ReadTarget,
-    SetConversationSnoozeInput, SetConversationSnoozeOutput,
+    SetConversationSnoozeInput, SetConversationSnoozeOutput, SnoozeTrigger,
 };
 use rusqlite::OptionalExtension;
 use serde_json::Value;
@@ -74,10 +74,10 @@ fn snooze_activity_at(chat: &Value) -> Option<i64> {
 pub(crate) fn detail_reminder(db: &Db<'_>, account: &str, chat: &mut Value) -> Result<()> {
     if chat["lifecycle"] == "active"
         && let Some(activity_at) = snooze_activity_at(chat)
-        && let Some(until) = db.snoozed_until(account, text(chat, "id"), activity_at)?
+        && let Some(until) = db.snoozed_until(account, text(chat, "id"), activity_at, true)?
         && until <= now()
     {
-        chat["readAt"] = until.into();
+        chat["readAt"] = activity_at.max(until).into();
     }
     Ok(())
 }
@@ -153,7 +153,9 @@ impl Reads {
 
             let activity_at = activity_at(chat);
             let matching_snooze = self.snoozes.get(&id).copied().filter(|snooze| {
-                snooze_activity_at(chat).is_some_and(|observed| observed <= snooze.finished_at)
+                snooze.trigger.is_some()
+                    || snooze_activity_at(chat)
+                        .is_some_and(|observed| observed <= snooze.finished_at)
             });
             chat["snoozedUntil"] =
                 matching_snooze.map_or(Value::Null, |snooze| snooze.until.into());
@@ -161,9 +163,15 @@ impl Reads {
             if let Some(snooze) = matching_snooze
                 && snooze.until > at
             {
-                // The row must acknowledge the exact observation that was snoozed,
-                // including a reminder that was snoozed again.
-                chat["readAt"] = snooze.finished_at.into();
+                // A conditional reminder can outlive ordinary activity. Expose the
+                // latest observation for a deliberate acknowledgement or reschedule.
+                let observed = snooze_activity_at(chat)
+                    .unwrap_or_default()
+                    .max(snooze.finished_at);
+                chat["readAt"] = observed.into();
+                if let Some(trigger) = snooze.trigger {
+                    chat["snoozeTrigger"] = serde_json::to_value(trigger)?;
+                }
                 chat["unread"] = false.into();
                 continue;
             }
@@ -319,7 +327,13 @@ pub(crate) async fn mark(
                 let ReadTarget::Chat { chat_id } = &item.target;
                 let id = chat_id.to_string();
                 db.mark_read(&account, &id, item.finished_at)?;
-                db.acknowledge_snooze(&account, &id, item.finished_at, item.snoozed_until)?;
+                db.acknowledge_snooze(
+                    &account,
+                    &id,
+                    item.finished_at,
+                    item.snoozed_until,
+                    item.snooze_trigger,
+                )?;
             }
             Ok(())
         })
@@ -334,9 +348,40 @@ pub(crate) async fn snooze(
     input: SetConversationSnoozeInput,
 ) -> Result<SetConversationSnoozeOutput> {
     let at = now();
+    let trigger = match &input.action {
+        ConversationSnoozeAction::Wait { trigger, .. } => Some(*trigger),
+        _ => None,
+    };
+    let observed = match &input.action {
+        ConversationSnoozeAction::Restore {
+            finished_at: Some(finished_at),
+            until: Some(until),
+            trigger,
+        } if (1..=at).contains(finished_at) && (1..=9_007_199_254_740_991).contains(until) => {
+            Some(StoredSnooze {
+                finished_at: *finished_at,
+                until: *until,
+                trigger: *trigger,
+            })
+        }
+        ConversationSnoozeAction::Restore {
+            finished_at: None,
+            until: None,
+            trigger: None,
+        } => None,
+        ConversationSnoozeAction::Restore { .. } => {
+            return Err(Error::bad(
+                "Include both the observed activity time and reminder deadline.",
+            ));
+        }
+        _ => None,
+    };
     let snooze = match input.action {
-        ConversationSnoozeAction::Restore => None,
-        ConversationSnoozeAction::Snooze { finished_at, until } => {
+        ConversationSnoozeAction::Restore { .. } => None,
+        ConversationSnoozeAction::Snooze { finished_at, until }
+        | ConversationSnoozeAction::Wait {
+            finished_at, until, ..
+        } => {
             if finished_at <= 0 || finished_at > at {
                 return Err(Error::bad(
                     "Include the observed activity time of the conversation you snooze.",
@@ -345,7 +390,11 @@ pub(crate) async fn snooze(
             if until <= at || until > at + MAX_SNOOZE_MS {
                 return Err(Error::bad("Snooze a conversation for up to 30 days."));
             }
-            Some(StoredSnooze { finished_at, until })
+            Some(StoredSnooze {
+                finished_at,
+                until,
+                trigger,
+            })
         }
     };
     let account = account.to_owned();
@@ -356,9 +405,25 @@ pub(crate) async fn snooze(
             db.start_reading(&account, at)?;
             if let Some(snooze) = snooze {
                 let conversation = crate::chats::conversation(db, &chat)?;
-                let finished_at = db
-                    .conversation_run(&conversation.id)?
-                    .and_then(|run| run["finishedAt"].as_i64());
+                if conversation.lifecycle != cairn_contracts::ConversationLifecycle::Active {
+                    return Err(Error::not_found("Conversation not found."));
+                }
+                let run = db.conversation_run(&conversation.id)?;
+                if trigger == Some(SnoozeTrigger::Quota)
+                    && !run.as_ref().is_some_and(|run| {
+                        matches!(text(run, "status"), "queued" | "running")
+                            && run["accountRequired"].is_null()
+                            && crate::chats::coding_agent::waiting_for_quota(text(
+                                run,
+                                "accountWaitReason",
+                            ))
+                    })
+                {
+                    return Err(Error::conflict(
+                        "This conversation is no longer waiting for quota.",
+                    ));
+                }
+                let finished_at = run.and_then(|run| run["finishedAt"].as_i64());
                 let question_at = db.latest_question_at(&chat)?;
                 let failure_at =
                     crate::chats::preparation_failure(db, &conversation)?.map(|failure| failure.at);
@@ -367,14 +432,34 @@ pub(crate) async fn snooze(
                     .max(failure_at)
                     .unwrap_or(conversation.updated_at)
                     .max(conversation.last_activity_at.unwrap_or(0));
-                if snooze.finished_at >= activity_at {
-                    db.set_snooze(&account, &chat, Some(snooze))?;
+                // A reminder can fire without advancing the conversation clock,
+                // for example when a queued execution regains quota. Compare
+                // the same due reminder exposed as readAt, inside this write.
+                let due = db
+                    .snoozed_until(&account, &chat, activity_at, true)?
+                    .filter(|until| *until <= now());
+                if snooze.finished_at >= activity_at.max(due.unwrap_or_default())
+                    && db.set_snooze(&account, &chat, Some(snooze))?
+                {
+                    return Ok(Some(snooze.until));
+                }
+                // A stale timed request historically returns the still-applicable
+                // timed deadline. Never report a different wake rule as applied,
+                // even if the two deadlines happen to be identical.
+                if trigger.is_some() {
+                    return Err(Error::conflict(
+                        "The conversation changed. Review it before snoozing.",
+                    ));
                 }
                 Ok(db
-                    .snoozed_until(&account, &chat, activity_at)?
+                    .snoozed_until(&account, &chat, activity_at, false)?
                     .filter(|until| *until > at))
             } else {
-                db.restore_snooze(&account, &chat, at)?;
+                if !db.restore_snooze(&account, &chat, at, observed)? && observed.is_some() {
+                    return Err(Error::conflict(
+                        "The reminder changed. Review it before restoring.",
+                    ));
+                }
                 Ok(None)
             }
         })
@@ -388,6 +473,34 @@ pub(crate) async fn snooze(
 #[cfg(test)]
 mod tests {
     use super::preview;
+
+    #[tokio::test]
+    async fn synchronized_read_preserves_work_after_a_conditional_reminder_woke() {
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(root.path()).unwrap();
+        store
+            .transaction(|db| {
+                let chat_id = crate::config::id();
+                let mut chat = serde_json::json!({
+                    "id": chat_id, "lifecycle": "active", "readAt": 3_000
+                });
+                db.save_conversation_boundary(&chat)?;
+                let snooze = super::StoredSnooze {
+                    finished_at: 1_000,
+                    until: 2_000,
+                    trigger: Some(super::SnoozeTrigger::Attention),
+                };
+                db.set_snooze("reader", &chat_id, Some(snooze))?;
+                super::detail_reminder(db, "reader", &mut chat)?;
+                assert_eq!(chat["readAt"], 3_000);
+                chat["readAt"] = 1_500.into();
+                super::detail_reminder(db, "reader", &mut chat)?;
+                assert_eq!(chat["readAt"], 2_000);
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
 
     #[tokio::test]
     async fn unread_previews_do_not_read_execution_snapshots() {

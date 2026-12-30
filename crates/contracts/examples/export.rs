@@ -875,6 +875,22 @@ fn main() {
     export!(Serialize, MarkReadOutput);
     export!(
         Deserialize,
+        SearchSource,
+        SearchAnchor,
+        SearchChatsInput,
+        OrganizationAction,
+        OrganizeChatsInput,
+        SnoozeTrigger
+    );
+    export!(
+        Serialize,
+        SearchHit,
+        SearchChatsOutput,
+        ConversationGroup,
+        OrganizeChatsOutput
+    );
+    export!(
+        Deserialize,
         ConversationSnoozeAction,
         SetConversationSnoozeInput
     );
@@ -921,6 +937,8 @@ fn main() {
         PUT "/settings/coding-agents" => saveCodingAgentConfiguration(EditCodingAgentConfigurationInput) -> CodingAgentConfiguration;
         POST "/reads" => markRead(MarkReadInput) -> MarkReadOutput;
         POST "/snoozes" => snoozeChat(SetConversationSnoozeInput) -> SetConversationSnoozeOutput;
+        POST "/chats/search" => searchChats(SearchChatsInput) -> SearchChatsOutput;
+        POST "/chats/organize" => organizeChats(OrganizeChatsInput) -> OrganizeChatsOutput;
         GET "/settings" => getInstallationSettings(GetInstallationSettingsInput) -> InstallationSettings;
         GET "/overview" => getInstallationOverview(GetInstallationOverviewInput) -> InstallationOverview;
         GET "/audit" => listAudit(ListAuditInput) -> ListAuditOutput;

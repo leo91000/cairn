@@ -42,8 +42,8 @@ WHERE e.chat_id=? AND (
 )
 ORDER BY e.id DESC";
 
-#[derive(Eq, Hash, PartialEq)]
-enum ItemId {
+#[derive(Clone, Eq, Hash, PartialEq)]
+pub(crate) enum ItemId {
     Text(Vec<u8>),
     Integer(i64),
     Real(u64),
@@ -52,7 +52,7 @@ enum ItemId {
 // Match SQLite equality on json_extract results. NULL never supersedes another
 // NULL. Integral reals compare equal to integers, but rounding an integer to a
 // double here could collapse distinct IDs above 2^53.
-fn item_id(value: ValueRef<'_>) -> Option<ItemId> {
+pub(crate) fn item_id(value: ValueRef<'_>) -> Option<ItemId> {
     match value {
         ValueRef::Null => None,
         ValueRef::Text(bytes) => Some(ItemId::Text(bytes.to_vec())),

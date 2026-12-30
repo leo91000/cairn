@@ -25,7 +25,31 @@ sealed interface ConversationSnoozeAction {
     @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
     @Serializable
     @SerialName("restore")
-    class B() : ConversationSnoozeAction {
-        init {}
+    data class B(
+        @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+        val finishedAt: Long? = null,
+        @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+        val trigger: SnoozeTrigger? = null,
+        @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+        val until: Long? = null,
+    ) : ConversationSnoozeAction {
+        init {
+            finishedAt?.let { require(it in 1L..9007199254740991L) }
+            until?.let { require(it in 1L..9007199254740991L) }
+        }
+    }
+
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @Serializable
+    @SerialName("wait")
+    data class C(
+        val finishedAt: Long,
+        val trigger: SnoozeTrigger,
+        val until: Long,
+    ) : ConversationSnoozeAction {
+        init {
+            require(finishedAt in 1L..9007199254740991L)
+            require(until in 1L..9007199254740991L)
+        }
     }
 }

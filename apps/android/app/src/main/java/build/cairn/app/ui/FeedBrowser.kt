@@ -106,14 +106,22 @@ internal fun rememberFeedBrowser(
         deletable(item)?.let { id -> { deletion.delete(id) } }
     fun markRead(items: List<FeedItem>) {
         val snoozed = items.singleOrNull()?.takeIf { it.kind == FeedKind.SNOOZED }
-        vm.markRead(items.map { it.read }, snoozedUntil = snoozed?.wakeAt)
+        vm.markRead(
+            items.map { it.read },
+            snoozedUntil = snoozed?.wakeAt,
+            snoozeTrigger = snoozed?.snoozeTrigger,
+        )
     }
 
     var snoozing by remember { mutableStateOf<FeedItem?>(null) }
     snoozing?.let { item ->
-        SnoozeConversationDialog(item.title, dismiss = { snoozing = null }) { until ->
+        SnoozeConversationDialog(
+            item.title,
+            dismiss = { snoozing = null },
+            quota = everyChat?.find { it.id == item.chatId }?.awaitingQuota() == true,
+        ) { until, trigger ->
             snoozing = null
-            item.chatId?.let { vm.snooze(it, item.snoozeAt, until) }
+            item.chatId?.let { vm.snooze(it, item.snoozeAt, until, trigger) }
         }
     }
     // A long press shows what a conversation holds and what can be done with it, unread.
@@ -127,7 +135,10 @@ internal fun rememberFeedBrowser(
             open = { item.chatId?.let(openChat) },
             markRead = { markRead(listOf(item)) },
             snooze = { snoozing = item },
-            restore = { item.chatId?.let(vm::restoreSnooze) },
+            restore = {
+                if (item.chatId != null && item.wakeAt != null)
+                    vm.restoreSnooze(item.chatId, item.snoozeAt, item.wakeAt, item.snoozeTrigger)
+            },
             delete = delete(item),
         )
     }

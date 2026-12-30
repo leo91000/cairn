@@ -35,7 +35,7 @@ use crate::{
     store::Db,
     validation::text,
 };
-pub(crate) use handoff::{handoff_context, manual_invocation, manual_mentions};
+pub(crate) use handoff::{ItemId, handoff_context, item_id, manual_invocation, manual_mentions};
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -388,6 +388,7 @@ fn conversation_view_with_run(
             .filter(|value| !value.is_null())
             .cloned(),
         snoozed_until: None,
+        snooze_trigger: None,
         provider,
         compaction,
         coding_agent_switch,
@@ -1727,6 +1728,7 @@ fn preparation_failed(db: &Db<'_>, prepared: &Conversation, error: Error) -> Res
         })?,
         None,
     )?;
+    db.wake_snoozes(id, cairn_contracts::SnoozeTrigger::Attention)?;
     pause_in(db, id, true)?;
     crate::notifications::turn_ended(db, id)
 }

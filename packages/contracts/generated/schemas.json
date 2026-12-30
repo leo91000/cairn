@@ -1590,6 +1590,16 @@
           "default": "",
           "type": "string"
         },
+        "snoozeTrigger": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SnoozeTrigger"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "snoozedUntil": {
           "description": "The calling account's snooze deadline, in epoch milliseconds, until it is acknowledged.",
           "format": "int64",
@@ -3834,7 +3844,7 @@
       "type": "object"
     },
     "ConversationSnoozeAction": {
-      "description": "How an account snoozes a conversation until a later time, or brings it back early.\nA snooze lasts until its deadline or until the conversation has later activity.",
+      "description": "How an account snoozes a conversation until a later time, or brings it back early.\nBefore the deadline, timed snoozes end on later activity and conditional ones on their trigger.",
       "oneOf": [
         {
           "additionalProperties": false,
@@ -3867,13 +3877,75 @@
         {
           "additionalProperties": false,
           "properties": {
+            "finishedAt": {
+              "description": "Send the observed activity time with until to protect a later turn's reminder.",
+              "format": "int64",
+              "maximum": 9007199254740991,
+              "minimum": 1,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
             "kind": {
               "const": "restore",
               "type": "string"
+            },
+            "trigger": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/SnoozeTrigger"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The observed trigger, omitted for a timed reminder."
+            },
+            "until": {
+              "description": "The observed deadline. Omit all fields for an unconditional restore.",
+              "format": "int64",
+              "maximum": 9007199254740991,
+              "minimum": 1,
+              "type": [
+                "integer",
+                "null"
+              ]
             }
           },
           "required": [
             "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "finishedAt": {
+              "format": "int64",
+              "maximum": 9007199254740991,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "kind": {
+              "const": "wait",
+              "type": "string"
+            },
+            "trigger": {
+              "$ref": "#/definitions/SnoozeTrigger"
+            },
+            "until": {
+              "format": "int64",
+              "maximum": 9007199254740991,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "finishedAt",
+            "until",
+            "trigger"
           ],
           "type": "object"
         }
@@ -8020,6 +8092,148 @@
         }
       ]
     },
+    "OrganizationAction": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "list",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "create",
+              "type": "string"
+            },
+            "name": {
+              "maxLength": 80,
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "name"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "groupId": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "rename",
+              "type": "string"
+            },
+            "name": {
+              "maxLength": 80,
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "groupId",
+            "name"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "groupId": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "delete",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "groupId"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "chatIds": {
+              "items": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "maxItems": 200,
+              "minItems": 1,
+              "type": "array"
+            },
+            "groupId": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "add",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "groupId",
+            "chatIds"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "chatIds": {
+              "items": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "maxItems": 200,
+              "minItems": 1,
+              "type": "array"
+            },
+            "groupId": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "remove",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "groupId",
+            "chatIds"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "OrganizeChatsInput": {
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "$ref": "#/definitions/OrganizationAction"
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "type": "object"
+    },
     "PendingQuestion": {
       "properties": {
         "blocking": {
@@ -9210,6 +9424,17 @@
           "maximum": 9007199254740991,
           "minimum": 1,
           "type": "integer"
+        },
+        "snoozeTrigger": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SnoozeTrigger"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Include the observed trigger when dismissing a conditional reminder."
         },
         "snoozedUntil": {
           "description": "The observed deadline when explicitly marking a snoozed conversation as read.",
@@ -10475,6 +10700,116 @@
       ],
       "type": "object"
     },
+    "SearchAnchor": {
+      "additionalProperties": false,
+      "properties": {
+        "chatId": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "entryId": {
+          "type": "string"
+        },
+        "occurrence": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "revision": {
+          "type": "string"
+        },
+        "source": {
+          "$ref": "#/definitions/SearchSource"
+        }
+      },
+      "required": [
+        "chatId",
+        "source",
+        "entryId",
+        "revision",
+        "occurrence"
+      ],
+      "type": "object"
+    },
+    "SearchChatsInput": {
+      "additionalProperties": false,
+      "properties": {
+        "agentId": {
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "chatId": {
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cursor": {
+          "maxLength": 4096,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "groupId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "open": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SearchAnchor"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Revalidate one occurrence and read its surrounding passage without marking it read."
+        },
+        "projectId": {
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "query": {
+          "description": "Require every term in the same record. Double quotes keep adjacent words together.",
+          "maxLength": 200,
+          "minLength": 1,
+          "type": "string"
+        },
+        "source": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SearchSource"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "query"
+      ],
+      "type": "object"
+    },
+    "SearchSource": {
+      "enum": [
+        "title",
+        "user",
+        "agent",
+        "plan"
+      ],
+      "type": "string"
+    },
     "SendChatMessageInput": {
       "additionalProperties": false,
       "properties": {
@@ -11478,6 +11813,13 @@
         "size"
       ],
       "type": "object"
+    },
+    "SnoozeTrigger": {
+      "enum": [
+        "attention",
+        "quota"
+      ],
+      "type": "string"
     },
     "StageSkillUploadInput": {
       "additionalProperties": false,
@@ -13212,6 +13554,7 @@
     "ConnectAccountOutput": "deserialize",
     "ContextUsage": "deserialize",
     "ConversationExecution": "serialize",
+    "ConversationGroup": "serialize",
     "ConversationId": "deserialize",
     "ConversationPlacement": "serialize",
     "ConversationRequester": "deserialize",
@@ -13364,6 +13707,9 @@
     "NodeUsage": "deserialize",
     "OrderAccountsInput": "deserialize",
     "OrderAccountsOutput": "deserialize",
+    "OrganizationAction": "deserialize",
+    "OrganizeChatsInput": "deserialize",
+    "OrganizeChatsOutput": "serialize",
     "PackageVersion": "serialize",
     "PendingQuestion": "deserialize",
     "PendingQuestionsOutput": "deserialize",
@@ -13431,6 +13777,11 @@
     "SaveSkillInput": "deserialize",
     "SchedulePreviewInput": "deserialize",
     "SchedulePreviewOutput": "serialize",
+    "SearchAnchor": "deserialize",
+    "SearchChatsInput": "deserialize",
+    "SearchChatsOutput": "serialize",
+    "SearchHit": "serialize",
+    "SearchSource": "deserialize",
     "SendChatMessageInput": "deserialize",
     "ServiceTier": "deserialize",
     "SetAgentAvatarInput": "deserialize",
@@ -13462,6 +13813,7 @@
     "SkillSourceStatus": "deserialize",
     "SkillSourceVersion": "deserialize",
     "SkillUpload": "deserialize",
+    "SnoozeTrigger": "deserialize",
     "StageSkillUploadInput": "deserialize",
     "StaleDiskCleanup": "deserialize",
     "StaleDisks": "deserialize",
@@ -15179,6 +15531,30 @@
         "nodeState",
         "pinnedNodeId",
         "preferredNodeId"
+      ],
+      "type": "object"
+    },
+    "ConversationGroup": {
+      "additionalProperties": false,
+      "properties": {
+        "chatIds": {
+          "items": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "chatIds"
       ],
       "type": "object"
     },
@@ -18730,6 +19106,21 @@
       ],
       "type": "object"
     },
+    "OrganizeChatsOutput": {
+      "additionalProperties": false,
+      "properties": {
+        "groups": {
+          "items": {
+            "$ref": "#/definitions/ConversationGroup"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "groups"
+      ],
+      "type": "object"
+    },
     "PackageVersion": {
       "additionalProperties": false,
       "properties": {
@@ -22165,6 +22556,114 @@
         "timezone"
       ],
       "type": "object"
+    },
+    "SearchAnchor": {
+      "additionalProperties": false,
+      "properties": {
+        "chatId": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "entryId": {
+          "type": "string"
+        },
+        "occurrence": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "revision": {
+          "type": "string"
+        },
+        "source": {
+          "$ref": "#/definitions/SearchSource"
+        }
+      },
+      "required": [
+        "chatId",
+        "source",
+        "entryId",
+        "revision",
+        "occurrence"
+      ],
+      "type": "object"
+    },
+    "SearchChatsOutput": {
+      "additionalProperties": false,
+      "properties": {
+        "hits": {
+          "items": {
+            "$ref": "#/definitions/SearchHit"
+          },
+          "type": "array"
+        },
+        "latestRevision": {
+          "description": "Latest assistant timeline revision during an open, for a stable reader following live work.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "nextCursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "stale": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "hits",
+        "nextCursor",
+        "stale"
+      ],
+      "type": "object"
+    },
+    "SearchHit": {
+      "additionalProperties": false,
+      "properties": {
+        "after": {
+          "type": "string"
+        },
+        "anchor": {
+          "$ref": "#/definitions/SearchAnchor"
+        },
+        "before": {
+          "type": "string"
+        },
+        "matched": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "updatedAt": {
+          "format": "int64",
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "anchor",
+        "title",
+        "before",
+        "matched",
+        "after",
+        "updatedAt"
+      ],
+      "type": "object"
+    },
+    "SearchSource": {
+      "enum": [
+        "title",
+        "user",
+        "agent",
+        "plan"
+      ],
+      "type": "string"
     },
     "SetConversationSnoozeOutput": {
       "additionalProperties": false,

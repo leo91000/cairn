@@ -267,6 +267,13 @@ it('marks keyboard settings destinations leaving central Account without marking
       hash: '',
     })
     expect(workspaceNavigationTarget(resolved, false)).toBe('/connections')
+    const conversation = { ...resolved, path: '/chats/slug', fullPath: '/chats/slug' }
+    expect(workspaceNavigationTarget(conversation, true, true)).toEqual({
+      path: '/chats/slug',
+      query: { cairn_workspace_keyboard: 'destination', cairn_join_latest: '1' },
+      hash: '',
+    })
+    expect(workspaceNavigationTarget(conversation, false)).toBe('/chats/slug')
   }
   finally {
     vi.doUnmock('../src/api')

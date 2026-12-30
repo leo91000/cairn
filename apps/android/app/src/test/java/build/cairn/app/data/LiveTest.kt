@@ -1,5 +1,6 @@
 package build.cairn.app.data
 
+import build.cairn.app.ui.openingCopy
 import build.cairn.app.ui.withOpenedSteps
 import build.cairn.contracts.TimelineChange
 import java.io.File
@@ -272,7 +273,8 @@ class LiveTest {
 
     @Test
     fun `a reader following the latest output resumes on the recent window`() = runBlocking {
-        for (follow in listOf(true, false)) {
+        for ((savedFollow, joinLatest) in listOf(true to false, false to false, false to true)) {
+            val follow = savedFollow || joinLatest
             MockWebServer().use { server ->
                 val revision = "v2:r1:1"
                 val state = executionState("c1", "succeeded")
@@ -302,13 +304,14 @@ class LiveTest {
                 val session = LiveSession()
                 session.restore(
                     CachedHistory(
-                        10,
-                        revision,
-                        state,
-                        (1L..10L).map { message(it, "saved", itemId = "m$it") },
-                        position = ReadingPosition(index = 3, follow = follow),
-                        oldest = 1,
-                    ),
+                            10,
+                            revision,
+                            state,
+                            (1L..10L).map { message(it, "saved", itemId = "m$it") },
+                            position = ReadingPosition(index = 3, follow = savedFollow),
+                            oldest = 1,
+                        )
+                        .openingCopy(joinLatest),
                     path,
                     api.streamGeneration.get(),
                 )

@@ -1365,6 +1365,7 @@ async fn installation_catalog_exposes_clock_rules_and_conversation_controls() {
         "set_conversation_retention",
         "get_chat_coding_agent_options",
         "switch_chat_coding_agent",
+        "search_chats",
         "list_chats",
         "get_chat",
         "create_chat",
@@ -1478,6 +1479,7 @@ async fn installation_catalog_exposes_clock_rules_and_conversation_controls() {
     ]);
     public_names.extend([
         "mark_read",
+        "organize_chats",
         "snooze_chat",
         "get_installation_settings",
         "get_coding_agent_configuration",
