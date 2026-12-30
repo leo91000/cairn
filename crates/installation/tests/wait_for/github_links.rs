@@ -2248,7 +2248,6 @@ async fn group_members_use_private_baselines_inside_and_beyond_the_initial_batch
 async fn a_ready_result_from_a_repointed_alias_cannot_resume_a_link_or_group() {
     for grouped in [false, true] {
         let f = Fixture::new().await;
-        let alias = add_project(&f, "git@github.com:fixture/repo.git").await;
         let mut node = pr_checks::follow_pr();
         f.github.state(&json!({"pr": node}));
         let task = if grouped {
@@ -2274,6 +2273,7 @@ async fn a_ready_result_from_a_repointed_alias_cannot_resume_a_link_or_group() {
             None
         };
         f.github.state(&json!({"pr": node}));
+        let alias = add_project(&f, "git@github.com:fixture/repo.git").await;
         let mut other = item(&f, "link");
         other["projectId"] = alias.clone().into();
         change(&f, "alice", other).await;
