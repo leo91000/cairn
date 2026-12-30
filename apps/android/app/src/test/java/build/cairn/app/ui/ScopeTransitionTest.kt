@@ -508,6 +508,34 @@ class ScopeTransitionTest {
     }
 
     @Test
+    fun comparisonRetriesAreScopedAndForgottenEvenWhenRemoteLogoutFails() {
+        val workspace = vm.state.value
+        val otherInstallation = workspace.copy(installation = second)
+        val otherAccount =
+            workspace.copy(
+                session = workspace.session.copy(account = CairnAccount("other", "b@example.test"))
+            )
+        val candidate = "51000000-0000-4000-8000-000000000003"
+        val receipts = vm.comparisonReceipts
+        lateinit var original: String
+        lateinit var other: String
+        action {
+            original = receipts.retry(workspace, candidate)
+            other = receipts.retry(otherInstallation, candidate)
+            assertNotEquals(original, other)
+            assertNotEquals(original, receipts.retry(otherAccount, candidate))
+            assertEquals(original, receipts.retry(workspace, candidate))
+        }
+
+        expectRefusedLogout()
+        action {
+            assertNotEquals(original, receipts.retry(workspace, candidate))
+            assertNotEquals(other, receipts.retry(otherInstallation, candidate))
+            receipts.clear()
+        }
+    }
+
+    @Test
     fun refusedLogoutStillForgetsSessionAndClearsPrivateState() {
         val generation = seed()
         expectRefusedLogout()

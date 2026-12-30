@@ -409,6 +409,9 @@ pub(super) fn unsent(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<Unsent> 
     let turn = execution["messageId"].as_str();
     let ended_at = turn_end(db, run)?;
     let mut unsent = Unsent::default();
+    // Generated trial prompts stay with their delegated checkout on admission
+    // failure. Returning one as a draft would make retry lose the common plan.
+    let trial_message = crate::delegation::comparison::initial_message(db, chat_id)?;
     let checkpoint = RunCheckpoint::load_in(db, text(run, "chatId"))?;
     let replay_refused = checkpoint
         .as_ref()
@@ -459,7 +462,10 @@ pub(super) fn unsent(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<Unsent> 
             unsent.cancelled.push(message);
             continue;
         }
-        let author = if message.question_id.is_some() || (uncertain && !replay_refused) {
+        let author = if message.question_id.is_some()
+            || (uncertain && !replay_refused)
+            || trial_message.as_deref() == Some(message.id.as_str())
+        {
             None
         } else {
             crate::conversation_writers::person(db, chat_id, &message.id)?
@@ -889,6 +895,11 @@ pub(super) fn continue_run(
         patch.summary = Some(String::new());
         let boundary = patch.boundary.as_mut().unwrap();
         boundary["outcome"] = Value::Null;
+        // A trial's latest turn may enter a new thread or finish without
+        // metering. Only show a total reported for this turn.
+        if run["snapshot"]["delegation"] == "comparison" {
+            boundary["usage"] = Value::Null;
+        }
 
         // Implicit completion retires questions asked before this turn (ADR-0099). A relaunch
         // of the same turn keeps its start (none for a first turn, so it retires nothing), and a
@@ -930,6 +941,12 @@ pub(super) fn launch_turn(
     };
     if !same_run {
         return Ok(());
+    }
+    if crate::delegation::comparison::trial(db, chat_id)? {
+        crate::delegation::comparison::restrict(&mut snapshot);
+    } else if chat.requested_by.is_some() && crate::delegation::comparison::selected(db, chat_id)? {
+        // Preserve the tree for scheduling, but the idle parent expects no report.
+        snapshot["snapshot"]["delegation"] = "selected".into();
     }
     let waking = message["wakeup"].is_object();
     if !waking
@@ -1095,6 +1112,11 @@ pub(super) fn launch_turn(
     };
     db.delete(&format!("turn-returned:{run_id}"))?;
     db.delete(&format!("turn-settled:{run_id}"))?;
+    if chat.paused {
+        // A fresh answer may start a new turn through a paused queue. Stop
+        // still holds older answers, but no longer describes this attempt.
+        crate::delegation::comparison::mark_stop(db, chat_id, false)?;
+    }
     match &launched_by {
         Some(message) => {
             crate::conversation_writers::record_turn(db, &run_id, message)?;

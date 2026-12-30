@@ -33,6 +33,27 @@ pub(crate) enum Authorization {
 
 impl Authorization {
     async fn invoke(&self, s: &Arc<Service>, name: &str, args: Value) -> Result<Value> {
+        if matches!(name, "preview_model_comparison" | "start_model_comparison") {
+            let caller = match self {
+                Self::Public(_, credential) => format!(
+                    "public:{}",
+                    crate::auth::digest(credential.as_deref().unwrap_or_default())
+                ),
+                Self::Installation(bearer) => {
+                    format!("installation:{}", crate::auth::digest(bearer))
+                }
+            };
+            let key = crate::auth::digest(&format!("{caller}:{name}:{args}"));
+            return crate::delegation::comparison_base::preparations::PREPARATION_REQUEST
+                .scope(key, Box::pin(self.operation(s, name, args)))
+                .await;
+        }
+        // Keep the nested operation out of the code worker's dispatch future
+        // for ordinary calls too, including live authorization rechecks.
+        Box::pin(self.operation(s, name, args)).await
+    }
+
+    async fn operation(&self, s: &Arc<Service>, name: &str, args: Value) -> Result<Value> {
         match self {
             Self::Public(scopes, credential) => {
                 let context =
@@ -249,19 +270,22 @@ impl CodeMode {
                                 if let Authorization::Public(granted, _) = auth
                                     && matches!(error.status, 401 | 403)
                                 {
-                                    let required = operations()
+                                    let missing = operations()
                                         .iter()
                                         .find(|op| op["name"] == name)
                                         .and_then(|op| {
-                                            op["_meta"]["securitySchemes"][0]["scopes"][0]
-                                                .as_str()
-                                                .map(str::to_owned)
-                                        });
-                                    if required
-                                        .as_ref()
-                                        .is_some_and(|scope| !granted.contains(scope))
-                                    {
-                                        *denied_scope = required;
+                                            op["_meta"]["securitySchemes"][0]["scopes"].as_array()
+                                        })
+                                        .and_then(|scopes| {
+                                            scopes.iter().filter_map(Value::as_str).find(|scope| {
+                                                !granted
+                                                    .iter()
+                                                    .any(|grant| grant.as_str() == *scope)
+                                            })
+                                        })
+                                        .map(str::to_owned);
+                                    if missing.is_some() {
+                                        *denied_scope = missing;
                                     }
                                 }
                                 Frame::Denied {

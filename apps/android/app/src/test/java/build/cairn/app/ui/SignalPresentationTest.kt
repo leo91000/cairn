@@ -12,6 +12,15 @@ import org.junit.Test
 
 class SignalPresentationTest {
     @Test
+    fun `idle comparison parents are distinct from empty conversations`() {
+        val pair = Chat(id = "pair", status = "idle", isComparison = true)
+        val empty = Chat(id = "empty", status = "idle")
+        val labels = buildFeed(listOf(pair, empty)).recent.associate { it.chatId to it.statusLabel }
+        assertEquals("Comparaison de modèles", labels["pair"])
+        assertEquals("Pas encore démarrée", labels["empty"])
+    }
+
+    @Test
     fun `exclusive suspension keeps active work visible without working animation and preserves attention`() {
         val reservation =
             ExclusiveReservation(

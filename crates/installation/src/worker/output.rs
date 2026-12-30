@@ -606,6 +606,14 @@ pub(super) async fn record(
             .await?;
         return Ok(false);
     }
+    if event["type"] == "comparison.accepted" {
+        let id = id.to_owned();
+        let message = text(&event, "messageId").to_owned();
+        s.store
+            .transaction(move |db| crate::delegation::comparison::delivered(db, &id, &message))
+            .await?;
+        return Ok(false);
+    }
     if event["type"] == "turn.speed" {
         let event = run_output::payload(&event, secrets);
         let (message, outcome) = speed_notice(s, id, &event).await?;
@@ -615,6 +623,7 @@ pub(super) async fn record(
                 if let Some(message) = message {
                     db.event(&id, &EventKind::Status, message, Some(&event))?;
                 }
+                crate::delegation::comparison::record_speed(db, &id, &event, &outcome)?;
                 db.set(
                     &format!("turn-speed:{id}"),
                     &outcome,

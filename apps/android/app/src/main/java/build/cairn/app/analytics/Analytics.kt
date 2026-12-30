@@ -251,6 +251,15 @@ class PostHogClient(
         enqueueEvent(event, properties, bypassEnabled = false)
     }
 
+    internal fun comparisonStarted(maxConcurrentTasks: Int, testCount: Int) {
+        track(
+            "model_comparison_started",
+            mapOf("max_concurrent_tasks" to maxConcurrentTasks, "test_count" to testCount),
+        )
+    }
+
+    internal fun comparisonChosen() = track("model_comparison_chosen")
+
     // Secret workflows emit only counts, closed actions and verification outcomes.
     internal fun secretDetected(count: Int) = track("secret_detected", mapOf("count" to count))
 

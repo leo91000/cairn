@@ -288,12 +288,27 @@ const PLAN_TOOLS: [&str; 6] = [
     "task_status",
 ];
 
+const TRIAL_TOOLS: [&str; 4] = [
+    "ask_questions",
+    "pending_questions",
+    "withdraw_question",
+    "report_outcome",
+];
+
 const PLAN_DENIED: &str = "This tool is unavailable during a plan turn because it has effects beyond exploring. Include the step in your plan; the user starts implementation explicitly.";
 
 async fn call_tool(s: &Service, bearer: &str, name: &str, args: &Value) -> Result<Value> {
     let summary = Value::to_string;
     let run = authorize(s, bearer).await?;
     let planning = crate::chats::planning(&run);
+    if run["snapshot"]["delegation"] == "comparison" && !TRIAL_TOOLS.contains(&name) {
+        return ToolResult::from_result(
+            Err(Error::forbidden(
+                "This tool is unavailable during a comparison trial.",
+            )),
+            summary,
+        );
+    }
     if planning && !PLAN_TOOLS.contains(&name) {
         return ToolResult::from_result(Err(Error::forbidden(PLAN_DENIED)), summary);
     }
@@ -477,6 +492,18 @@ pub async fn rpc(s: &Service, bearer: &str, method: &str, params: &Value) -> Res
     }
     // Conditions of granted plugins; listing without a live run offers Cairn's own.
     let (conditions, planning, live, followups, browser) = match authorize(s, bearer).await {
+        Ok(run) if run["snapshot"]["delegation"] == "comparison" => {
+            let mut tools = vec![
+                crate::chats::questions::ask_tool(),
+                crate::chats::questions::list_tool(),
+                crate::chats::questions::cancel_tool(),
+                crate::outcome::tool(),
+            ];
+            if crate::chats::planning(&run) {
+                tools.retain(|tool| PLAN_TOOLS.contains(&text(tool, "name")));
+            }
+            return Ok(json!({ "tools": tools }));
+        }
         Ok(run) => {
             let agent_id = text(&run["snapshot"]["agent"], "id");
             let conditions = crate::plugins::conditions::schemas(s, agent_id)

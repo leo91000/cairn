@@ -15,6 +15,8 @@ use tokio_util::sync::CancellationToken;
 pub struct Service {
     pub(crate) dictations: Arc<crate::dictation::Clips>,
     pub(crate) accepted_jobs: Arc<crate::authorization::Jobs>,
+    pub(crate) comparison_preparations:
+        Arc<crate::delegation::comparison_base::preparations::Preparations>,
     pub(crate) wait_checks: Arc<crate::chats::continuation::WaitChecks>,
     pub(crate) node_move_operations: Arc<crate::nodes::move_operations::Operations>,
     pub memberships: Arc<crate::memberships::Memberships>,
@@ -75,6 +77,7 @@ impl Service {
         let service = Arc::new(Self {
             dictations: Arc::default(),
             accepted_jobs: Arc::default(),
+            comparison_preparations: Arc::default(),
             wait_checks: Arc::default(),
             node_move_operations: Arc::default(),
             memberships: Arc::default(),
@@ -708,11 +711,28 @@ impl Service {
         } else {
             None
         };
-        let Some(selection) = self
-            .agent_skills_in_scope(&agent, chat["projectId"].as_str(), true, tick, previous)
+        // A comparison is based solely on a captured commit. Live skill discovery
+        // can create directories in the registered source, read private edits or
+        // fetch another branch tip between the two independent admissions.
+        let comparing = self
+            .store
+            .kv(&crate::delegation::comparison::trial_key(text(&chat, "id")))
             .await?
-        else {
-            return Ok(None);
+            .is_some();
+        let selection = if comparing {
+            SkillSelection {
+                items: Vec::new(),
+                empty_repositories: Vec::new(),
+                proofs: Vec::new(),
+            }
+        } else {
+            let Some(selection) = self
+                .agent_skills_in_scope(&agent, chat["projectId"].as_str(), true, tick, previous)
+                .await?
+            else {
+                return Ok(None);
+            };
+            selection
         };
         let mut available = selection
             .items

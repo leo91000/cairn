@@ -247,6 +247,112 @@ Only use a route's `provider/model` when a specific connection is requested.
 Delegation rejects models absent from connected accounts before creating a
 conversation; a connected account with exhausted usage may still queue normally.
 
+## Comparing models
+
+On web or Android, start with a new text draft, one Git project and an agent
+with delegation and a writable managed workspace. Each candidate uses normal
+node placement. The two environments can differ, so choose local test
+commands compatible with both. **Compare models**
+uses two distinct model or reasoning configurations. Choose one execution slot
+to run sequentially, or two to allow overlap. Each trial consumes its own
+provider quota and uses the agent's usual run limits. Choose Codex, Claude Code,
+OpenCode or Antigravity. ACP profiles and candidates are excluded because they
+require an instance-bound conversation.
+
+Both public MCP and `cairn_installation` expose the same operations. The
+public grant needs `manage` for preview, `read` for results, and all three
+scopes (`manage`, `run`, `read`) for launch and updates, which also return
+the complete results. Discover connected models with `list_models` first. Availability
+and quota can change after the preview.
+
+1. Call `preview_model_comparison` with `agentId`, `projectId` and two
+   `candidates`. Each needs `provider` and an explicit `model`. Supply
+   `reasoning` and `speed` when applicable. To compare reasoning on the
+   same model and speed, select two distinct explicit levels. Known Claude
+   aliases that resolve directly to the same model count as one model.
+   Hybrid modes remain separate choices. Explicit
+   efforts and nonstandard speeds require a matching catalog entry.
+   If a queued Antigravity trial loses its reviewed reasoning level on
+   the assigned account, launch fails without substituting another level.
+   Codex and Claude aliases with default settings can still be tried
+   when no catalog is available. Review the
+   returned `branch` and `revision` before launching.
+2. Call `start_model_comparison` with those same arguments, `revision`,
+   a fresh UUID `requestId`, `task` (up to 40,000 characters), `tests` (one
+   to eight ordered local commands of up to 500 characters each), and
+   `maxConcurrentTasks` (1 or 2). Repeat the identical request after a lost
+   response. If the original comparison was deleted, the receipt is retired
+   (HTTP 410). Preview again and use a new UUID only for an intentional
+   new launch. A changed branch tip before capture requires another preview.
+   Remove possible secrets from the task and local commands before launch.
+   Comparison inputs do not support sending reviewed values in clear text.
+3. Save the returned parent `chatId`. Call `get_model_comparison({chatId})`
+   to follow the two children. Open either child using its own `chatId` to
+   inspect activity or answer questions. Missing, invalid and blocked reports
+   are distinct from execution failures. A deleted child no longer exposes
+   its report. Cairn records the engine and resolved launch model at the
+   last input acknowledgement. Compare `observedSelection` to the requested
+   model ID. `observedModel` includes the route behind an OpenCode
+   automatic selection and the Antigravity model slug for the resolved
+   reasoning level. It cannot attest to internal routing at a provider.
+   Codex `observedSpeed` identifies Standard, an unconfirmed request or
+   a listed tier requested for the turn. The account plan still decides
+   whether a listed tier applies. `intervened` includes extra input and model
+   changes. `humanInput` marks additional messages attributed to a person.
+   The optional token count is the
+   latest cumulative Codex thread total. It excludes other sessions and
+   providers. Missing counts and monetary cost are unknown.
+4. Call `update_model_comparison` with the parent `chatId`, an `action`
+   and the child's chat ID as `candidateId`. Use `retry` on a failed
+   candidate to resume its own queue or turn. Supply a new UUID `requestId`
+   per intentional retry on that candidate. Reuse it if the response is lost,
+   even if the trial has already failed again. Use `stop` to stop one
+   candidate, or omit `candidateId` to stop both before selection.
+5. On explicit instruction, use `choose` once. The result is retained in
+   the parent. Send subsequent messages to the chosen child to continue
+   with its history, checkout and normal agent permissions. The other
+   candidate remains independent. Stop it individually if it is still busy.
+   Schedule follow-ups or start an automatic goal only after choosing the
+   conversation. The optional chat flag `isComparisonTrial` is true while
+   these actions are unavailable. Selection clears the flag on the chosen
+   child and future replies address the user directly. In `get_chat`,
+   `comparisonTaskId` identifies the generated message while it belongs
+   to a trial. You may withdraw it while queued. Only subsequent queued
+   messages can be edited.
+   Normal environment expiration rules apply.
+
+The relay and MCP execute deadlines still apply. When Git preparation
+takes more than 15 seconds, repeat the same preview or start action in
+the app or repeat the identical call in another execute request. Use the
+same authorization and request ID. The manager can finish preparing Git
+objects in the background. It retains up to four pending transfers and
+discards unclaimed results after two minutes.
+Only a live, reauthorized request can publish conversations. After a
+restart, an unpublished preparation starts over.
+
+The parent spends no model turn. Both children use the same immutable
+shallow Git snapshot of the configured base branch. The local source's
+uncommitted edits are excluded. The initial detached checkouts have no
+remote, including after selection. Each counts toward the delegated
+snapshot limits (128 MiB compressed per snapshot, 128 snapshots and 2 GiB
+per installation). A trial has no Cairn installation, browser, plugin,
+additional project or delegation tools. Trial preparation skips live skill
+discovery. Antigravity trials refuse repositories with automatic command
+hooks or MCP configuration in `.agents/hooks.json` or `.agents/mcp_config.json`.
+Committed files are available in the private checkout. Cairn neither
+publishes the changes nor runs test commands on the installation server.
+
+Use trusted repositories and local commands only. Each candidate executes
+the common plan in its own workspace and reports the test outcomes,
+test-harness changes and file statistics. A report must match the commands
+in order. Changed files use repository-relative Git paths with forward
+slashes, including on Windows. Drive prefixes, backslashes and parent
+traversal make a report invalid. Inspect the conversation to verify these
+claims before choosing.
+The trial instructions prohibit external actions. The selected engine and
+node retain their ordinary shell and network boundaries, including the
+privileges of a native administrator if admitted.
+
 ## Managing conversations
 
 Public MCP clients and agents with installation access share the same chat operations,

@@ -23,6 +23,21 @@ export function goalCommand(text: string): GoalCommand | null {
     : { kind: 'set', objective }
 }
 
+/** Offer guidance while typing, but only block a complete command in an unselected trial. */
+export function goalDraft(text: string, chat?: Pick<ChatDetail, 'goal' | 'isComparisonTrial'> | null) {
+  const command = goalCommand(text)
+  if (!command && !/^\/(?:g|go|goa)$/i.test(text.trimStart()))
+    return { command, hint: '', blocked: false }
+
+  if (chat?.isComparisonTrial)
+    return { command, hint: 'Choose this candidate in the model comparison before using /goal.', blocked: !!command }
+
+  const hint = chat?.goal
+    ? '/goal replaces the current goal. You can also type /goal pause, /goal resume or /goal clear.'
+    : '/goal followed by what to achieve: Cairn starts turn after turn until the agent has verified it is done.'
+  return { command, hint, blocked: false }
+}
+
 /** The text a returned message had when it was sent: one that set the goal gets its command back. */
 export function commandText(text: string, goal: Pick<ChatGoal, 'objective'> | null | undefined) {
   const written = text.trim()

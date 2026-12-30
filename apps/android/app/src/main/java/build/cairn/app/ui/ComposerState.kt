@@ -25,6 +25,7 @@ import build.cairn.contracts.EditChatMessageInput
 import build.cairn.contracts.PlanApproval
 import build.cairn.contracts.SendChatMessageInput
 import build.cairn.contracts.SetChatPausedInput
+import build.cairn.contracts.StartModelComparisonInput
 import build.cairn.contracts.createChat
 import build.cairn.contracts.editChatMessage
 import build.cairn.contracts.getChat
@@ -126,6 +127,7 @@ private constructor(
 
     /** The conversation created for a first message that has yet to reach it. */
     var createdId by mutableStateOf(draft.created)
+    var comparison by mutableStateOf(draft.comparison?.takeIf { it.safeComparisonText() })
 
     var provider by mutableStateOf(draft.provider)
     var model by mutableStateOf(draft.model)
@@ -293,6 +295,7 @@ private constructor(
             target = ConversationTarget(agent, project).takeIf { page != null },
             page = page,
             created = createdId.takeIf { page != null },
+            comparison = comparison.takeIf { page != null },
             agentProposed = agentProposed && page != null,
         )
 
@@ -323,7 +326,23 @@ private constructor(
         }
     }
 
-    private fun acknowledge(receipt: DraftReceipt) {
+    /** A rotation can happen while the durable comparison request ID is being looked up. */
+    fun reserveComparison(
+        vm: CairnViewModel,
+        key: String,
+        request: StartModelComparisonInput,
+        open: Boolean,
+    ): DraftReceipt {
+        requireComparisonDraft(vm, key, request)
+        forgetSubmission()
+        submissionId = UUID.randomUUID().toString()
+        comparison = request
+        val submitted = draft(page = "")
+        vm.draftProgress(key, open) { submitted.copy(page = it.page) }
+        return DraftReceipt(submitted)
+    }
+
+    fun acknowledge(receipt: DraftReceipt) {
         if (submissionId != receipt.id) return
         val remaining = receipt.remaining(draft(null))
         if (remaining.text.isEmpty()) field.clearText()
@@ -333,6 +352,7 @@ private constructor(
         rejected = remaining.rejected
         editing = remaining.editing
         createdId = null
+        comparison = null
         uploadErrors.clear()
         forgetSubmission()
     }
@@ -381,6 +401,7 @@ private constructor(
     }
 
     fun clear(files: Files) {
+        comparison = null
         files.discard(attachments)
         attachments = emptyList()
         rejected = emptyList()

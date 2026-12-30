@@ -29,6 +29,7 @@ fun ChatScreen(
     chooseFilProject: (String?) -> Unit = {},
     initialDraft: String = "",
     openDraft: (String) -> Unit = {},
+    openCandidate: (String) -> Unit = openChat,
 ) {
     val conversations = rememberFilConversations(vm, state)
     val (draftKey, page) =
@@ -66,6 +67,7 @@ fun ChatScreen(
                 draftKey = draftKey,
                 page = page,
                 openDraft = openDraft,
+                openCandidate = openCandidate,
             )
         }
     }

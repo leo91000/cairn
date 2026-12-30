@@ -2823,7 +2823,10 @@ async fn a_turn_moved_to_the_fallback_still_resumes_its_own_message() {
             "to": { "provider": "claude", "model": "opus", "reasoning": "", "speed": "" },
             "active": true,
         }))?;
+        let trial = crate::delegation::comparison::trial_key("chat");
+        db.set(&trial, &json!({ "messageId": "input" }), None)?;
         fallback::carry_queue(db, "chat", "input", &applied)?;
+        assert_eq!(db.kv(&trial)?.unwrap()["intervened"], true);
 
         let message = db.conversation_message("chat", "input")?.unwrap();
         assert_eq!(message.provider, "claude");

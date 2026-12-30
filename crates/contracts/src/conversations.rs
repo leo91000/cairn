@@ -395,6 +395,18 @@ pub struct ChatRuleOrigin {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct Chat {
+    /// This conversation groups two model trials. Fetch results separately.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub is_comparison: bool,
+    /// Unselected trial. Scheduled messages and automatic goals require selection first.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub is_comparison_trial: bool,
+    /// Detail only. The generated trial message may be withdrawn but cannot be edited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub comparison_task_id: Option<String>,
     /// Confirmed send times for the calendar. Message bodies are detail-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "number[]")]

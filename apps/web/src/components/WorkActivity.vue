@@ -56,7 +56,7 @@ function mark(item: FilItem): { icon: IconName, tone: string, label: string } {
     return { icon: CircleCheck, tone: 'text-success', label: 'Finished' }
   return item.kind === 'unread'
     ? { icon: Clock, tone: 'text-muted', label: item.subtitle }
-    : { icon: Circle, tone: 'text-muted', label: item.untouched ? 'Not started' : 'Stopped' }
+    : { icon: Circle, tone: 'text-muted', label: item.idleLabel ?? 'Stopped' }
 }
 </script>
 

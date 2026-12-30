@@ -8,6 +8,7 @@ import {
   continuesGoal,
   GOAL_CHARS,
   goalCommand,
+  goalDraft,
   goalProblem,
   goalView,
 } from '../src/goal'
@@ -54,6 +55,18 @@ describe('goal command', () => {
     expect(goalCommand('/goal resume the migration')).toEqual({ kind: 'set', objective: 'resume the migration' })
     for (const text of ['/goals are nice', 'Use /goal here', 'goal'])
       expect(goalCommand(text)).toBeNull()
+  })
+
+  it('blocks only goal commands until a comparison candidate is chosen', () => {
+    const trial = chat({ isComparisonTrial: true, goal: null })
+    expect(goalDraft('/go', trial)).toMatchObject({ blocked: false, hint: expect.stringContaining('Choose this candidate') })
+    expect(goalDraft('/goals are nice', trial)).toEqual({ command: null, blocked: false, hint: '' })
+    for (const text of [' /GOAL Ship it', '/goal resume', '/goal']) {
+      const draft = goalDraft(text, trial)
+      expect(draft.blocked).toBe(true)
+      expect(draft.hint).toContain('Choose this candidate')
+      expect(goalDraft(text, chat({ isComparisonTrial: false })).blocked).toBe(false)
+    }
   })
 
   it('explains what cannot be sent', () => {

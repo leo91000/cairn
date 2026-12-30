@@ -887,6 +887,7 @@ pub async fn authorize_request(s: &Service, input: &crate::http::Input) -> Resul
     let reduces_execution = input.method == "POST"
         && match parts.as_slice() {
             ["chats", _, "stop"] => true,
+            ["chats", _, "comparison"] => input.body["action"] == "stop",
             ["chats", _, "pause"] => input.body["paused"] == true,
             ["chats", _, "goal"] => {
                 input.body["action"] == "pause" || input.body["action"] == "clear"
@@ -897,6 +898,9 @@ pub async fn authorize_request(s: &Service, input: &crate::http::Input) -> Resul
         return Ok(());
     }
     let (agent, target, chat_target) = match parts.as_slice() {
+        // Like POST /chats these have no existing destination. The capability
+        // checks the selected agent and the caller again during publication.
+        ["chats", "comparison"] | ["chats", "comparison", "preview"] => return Ok(()),
         ["chats", id, ..] => (chat_agent(s, id).await?, *id, true),
         ["nodes", "placement", id, ..] => {
             let run = s.store.run(id).await?;

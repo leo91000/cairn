@@ -17,6 +17,45 @@ branch button in the Fil header. Native bottom sheets and filter chips replace
 the web dialogs and checkboxes. Both clients read reminders while visible.
 No background notification permission is needed.
 
+## Comparing models (2026-12-29)
+
+Both clients start two delegated tasks from one text draft, one Git project and
+an agent allowed to delegate. Both clients exclude ACP agents and candidates
+because ACP conversations stay on their assigned instance.
+They preview the same revision, model settings,
+test plan, per-task time limit and concurrency limit. Android uses its native model picker in a
+bottom sheet and stacks the candidate reports below a shared test summary.
+Web starts with two slots and copies candidate A into B for editing.
+Android starts with one slot and suggests a different connected provider
+for B when available. Both let the user review and change the candidates
+and slot count before launch. After a branch conflict, web clears the
+preview automatically. On Android, choose **Prepare another comparison**
+to preview the latest revision.
+
+The parent conversation reopens the comparison. Both clients show partial
+failures, partial results from blocked trials, skipped tests, changed,
+unchanged or unknown test setup, requested and observed
+models, human intervention and unavailable metrics. Test and file results are
+reported by the candidates. Readers can inspect either conversation, and
+authorized users can stop one or both tasks, retry an eligible candidate or
+choose a solution and continue in that conversation. Both clients allow ordinary
+messages in trials, hide scheduling and explain why `/goal` is unavailable.
+Choosing a solution restores scheduling and goals in that conversation only.
+While the generated task is queued, users can remove it but cannot edit it or
+send it into a running turn. Ordinary follow-ups keep their usual queue actions.
+
+Android keeps unconfirmed request IDs across process restarts until confirmation
+or local logout. Re-entering the same task and settings at the same revision
+reuses the launch ID. Reopening the comparison restores pending retry IDs.
+Only a digest of the launch input is saved alongside the scoped ID.
+
+Both clients keep hidden passages masked in both trials, even when the user has
+reviewed them for inclusion in an ordinary message. Common test inputs use
+the same protection as other secondary inputs. Canceling the preview leaves
+the ordinary draft and its review intact. On Android, finish or discard
+a pending dictation or image edit and remove attachments before launching.
+Confirmation clears the submitted text and preserves later draft edits.
+
 ## French dictation and visual context
 
 The + menu offers French dictation and an image editor. Dictation uses the

@@ -95,6 +95,14 @@ pub(crate) fn update(
     let chat_id = input.chat_id.to_string();
     let mut chat = conversation(db, &chat_id)?;
     require_live(&chat)?;
+    if crate::delegation::comparison::is_parent(db, &chat_id)?
+        || crate::delegation::comparison::trial(db, &chat_id)?
+    {
+        return Err(Error::conflict(
+            "Choose a candidate before scheduling follow-ups in its conversation.",
+        ));
+    }
+
     let key = format!("{}{}", prefix(&chat_id), input.id);
     let current = db.kv_as::<Pending>(&key)?;
     let previous = current.as_ref().map(|p| &p.item);

@@ -7,9 +7,16 @@ use serde_json::Value;
 /// Real invocations must still perform asynchronous resource authorization.
 pub(super) async fn authorize_metadata(s: &Service, bearer: &str) -> Result<Value> {
     let bearer = bearer.to_owned();
-    s.store
+    let run = s
+        .store
         .read(move |db| crate::project_workspaces::authorize_in(db, &bearer))
-        .await
+        .await?;
+    if run["snapshot"]["delegation"] == "comparison" {
+        return Err(crate::error::Error::forbidden(
+            "Plugin commands are unavailable during a model comparison.",
+        ));
+    }
+    Ok(run)
 }
 
 /// Match the command parser: flags take one value; `--` escapes one positional value.

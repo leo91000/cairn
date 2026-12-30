@@ -199,8 +199,11 @@ pub(crate) async fn for_turn(
     let Some(client) = Client::select(backend, mode, &access["sandbox"]) else {
         return Ok(None);
     };
+    // A trial cannot send its build outputs to an external cache. Without a
+    // project, only an administrator's existing local cache can be selected.
     let project = run["snapshot"]["task"]["projectId"]
         .as_str()
+        .filter(|_| run["snapshot"]["delegation"] != "comparison")
         .and_then(|id| id.parse().ok());
     let node = node.map(str::to_owned);
     let chat = run["chatId"]
@@ -389,6 +392,45 @@ mod tests {
             })
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn comparison_trials_never_receive_remote_cache_configuration() {
+        let root = tempfile::tempdir().unwrap();
+        let s = Service::new(crate::common::config(root.path()))
+            .await
+            .unwrap();
+        s.store
+            .transaction(|db| {
+                let mut input = view(db)?;
+                input.enabled = true;
+                input.publish = true;
+                input.server_url = "https://cache.internal".into();
+                input.virtual_machines = true;
+                save(db, input)
+            })
+            .await
+            .unwrap();
+        let mut run = json!({
+            "snapshot": {
+                "task": { "projectId": id() },
+                "agent": { "access": { "sandbox": "yolo" } },
+            },
+        });
+        let backend = json!("firecracker");
+        let normal = for_turn(&s, &run, &backend, &Value::Null, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(normal["remote"]["publish"], true);
+        run["snapshot"]["delegation"] = "comparison".into();
+        assert!(
+            for_turn(&s, &run, &backend, &Value::Null, None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        s.shutdown.cancel();
     }
 
     #[test]

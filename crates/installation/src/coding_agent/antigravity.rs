@@ -129,15 +129,17 @@ impl ExecutionAdapter for Antigravity {
                 .await?
                 .unwrap_or_default();
         }
-        let slug = s
-            .antigravity
-            .resolve(s, kind, &model, text(plan, "reasoning"))
-            .await?
-            .ok_or_else(|| {
-                Error::conflict(
-                    "This Antigravity account does not offer the selected model or reasoning level. Choose another model or connect another account.",
-                )
-            })?;
+        let effort = text(plan, "reasoning");
+        let slug = if plan["comparison"] == true && !effort.is_empty() {
+            s.antigravity.trial_slug(s, kind, &model, effort).await?
+        } else {
+            s.antigravity.resolve(s, kind, &model, effort).await?
+        }
+        .ok_or_else(|| {
+            Error::conflict(
+                "This Antigravity account does not offer the selected model or reasoning level. Choose another model or connect another account.",
+            )
+        })?;
         plan["antigravityModel"] = slug.into();
         Ok(())
     }

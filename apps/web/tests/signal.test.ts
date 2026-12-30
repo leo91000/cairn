@@ -568,7 +568,15 @@ describe('fil sections', () => {
   })
 })
 
-it('tells a conversation nobody wrote in from one that was stopped', () => {
-  const { recent } = filOf([chat('empty', { status: 'idle' }), chat('stopped', { status: 'cancelled' })], {})
-  expect(Object.fromEntries(recent.map(item => [item.title, !!item.untouched]))).toEqual({ empty: true, stopped: false })
+it('distinguishes comparison parents from empty and stopped conversations', () => {
+  const { recent } = filOf([
+    chat('empty', { status: 'idle' }),
+    chat('pair', { status: 'idle', isComparison: true }),
+    chat('stopped', { status: 'cancelled' }),
+  ], {})
+  expect(Object.fromEntries(recent.map(item => [item.title, item.idleLabel]))).toStrictEqual({
+    empty: 'Not started',
+    pair: 'Model comparison',
+    stopped: undefined,
+  })
 })

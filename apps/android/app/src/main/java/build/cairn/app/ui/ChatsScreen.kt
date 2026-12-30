@@ -159,6 +159,7 @@ internal fun ChatPage(
     /** Identifies a new conversation page as the writer of its draft. */
     page: String = "",
     openDraft: (String) -> Unit = {},
+    openCandidate: (String) -> Unit = openChat,
 ) {
     // A new conversation uses the Fil stream until it receives an id. Keep the
     // stream, reading position and activity reader on the same path for this page.
@@ -174,6 +175,7 @@ internal fun ChatPage(
                 current = { savedIsCurrent(it, conversations.state?.chats) },
             )
     val chat = live.state?.chat?.takeIf { it.id == id }
+    val comparisonTrial = chat?.isComparisonTrial == true
     val savedResumeExecution = chat?.execution
     val savedResumeAgent = savedResumeExecution?.snapshot?.agent
     val savedResumeTurnId = savedResumeExecution?.chatExecution?.messageId
@@ -454,7 +456,10 @@ internal fun ChatPage(
         }
 
     val canFork =
-        chat != null && chat.lifecycle == "active" && canUseAgent(state.usableAgents, chat.agentId)
+        chat != null &&
+            chat.isComparison != true &&
+            chat.lifecycle == "active" &&
+            canUseAgent(state.usableAgents, chat.agentId)
 
     LaunchedEffect(readOnly) {
         if (readOnly) compacting = false
@@ -889,6 +894,7 @@ internal fun ChatPage(
         val command =
             if (planApproval != null || composer.editing != null) null
             else goalCommand(composer.text)
+        if (comparisonTrial && command != null) return
         command
             ?.let { goalProblem(it, chat?.goal != null, plan) }
             ?.let {
@@ -1242,6 +1248,9 @@ internal fun ChatPage(
             ) {
                 val panelProjectId = if (id == null) composer.project else chat?.projectId
                 val panelProject = state.projects.find { it.id == panelProjectId }
+                val comparisonAgent = selectedAgent?.takeIf {
+                    it.access.delegation && panelProject != null && allows(it, panelProject.id)
+                }
                 val headerProject = chat?.projectName ?: panelProject?.name
                 val conversationTitle =
                     chat?.title
@@ -1554,7 +1563,7 @@ internal fun ChatPage(
                         val alive = chat?.lifecycle == "active"
                         SignalTiles(
                             buildList {
-                                if (alive && state.isOwner)
+                                if (alive && state.isOwner && chat?.isComparison != true)
                                     addTile("Partager", CairnIcons.Upload) {
                                         leavePanel { sharing = true }
                                     }
@@ -1568,7 +1577,12 @@ internal fun ChatPage(
                                 // Resuming needs access; reading and stopping do not. After a Stop
                                 // or failure with nothing waiting, the next message resumes the
                                 // conversation, as on the web.
-                                if (chat != null && !(readOnly && chat.paused) && !resumesOnSend)
+                                if (
+                                    chat != null &&
+                                        chat.isComparison != true &&
+                                        !(readOnly && chat.paused) &&
+                                        !resumesOnSend
+                                )
                                     addTile(
                                         if (chat.paused) "Reprendre" else "Pause",
                                         if (chat.paused) CairnIcons.Play else CairnIcons.Pause,
@@ -1697,7 +1711,7 @@ internal fun ChatPage(
                         ) {
                             leavePanel { connection = true }
                         }
-                        if (alive && state.isOwner) {
+                        if (alive && state.isOwner && chat?.isComparison != true) {
                             RowDivider()
                             SignalRow(
                                 "Sessions Live",
@@ -1754,6 +1768,17 @@ internal fun ChatPage(
                             Text(it, color = MaterialTheme.colorScheme.error)
                         }
                     }
+                } else if (chat?.isComparison == true) {
+                    ComparisonResults(
+                        vm,
+                        state,
+                        chat.id,
+                        readOnly || comparisonAgent == null,
+                        openCandidate,
+                        Modifier.weight(1f)
+                            .widthIn(max = 840.dp)
+                            .align(Alignment.CenterHorizontally),
+                    )
                 } else
                     Column(
                         Modifier.weight(1f)
@@ -2363,7 +2388,7 @@ internal fun ChatPage(
                             }
                             SideQuestionAnnouncement(sideStatus)
                         }
-                        if (chat != null) {
+                        if (chat != null && !comparisonTrial) {
                             ChatFollowups(
                                 chat,
                                 readOnly || noAgent,
@@ -2395,7 +2420,7 @@ internal fun ChatPage(
                         }
                         val goal = chat?.goal
                         val goalState = chat?.let(::goalState)
-                        if (goal != null && goalState != null)
+                        if (!comparisonTrial && goal != null && goalState != null)
                             GoalBar(goal, goalState, state.busy, !readOnly) { updateGoal(it) }
                         requestPlan?.let { PlanBar(it) }
                         val fallback = chat?.fallback
@@ -2499,6 +2524,7 @@ internal fun ChatPage(
                                             .filter { q -> q.fields.any { it.secret } }
                                             .map { it.id }
                                             .toSet(),
+                                        chat?.comparisonTaskId,
                                         queueExpanded,
                                         { queueExpanded = !queueExpanded },
                                         busy = state.busy,
@@ -2536,6 +2562,32 @@ internal fun ChatPage(
                                     ) {
                                         choosingTarget = it.takeIf { choosingTarget != it }
                                     }
+                                if (
+                                    id == null &&
+                                        !noAgent &&
+                                        !dictating &&
+                                        !reviewingDraft &&
+                                        vm.receiptFor(draftKey, composer.submissionId) == null &&
+                                        comparisonAgent != null &&
+                                        comparisonAgent.provider in comparisonProviders &&
+                                        chosenProvider in comparisonProviders &&
+                                        comparisonAgent.access.sandbox != "read-only" &&
+                                        panelProject != null &&
+                                        composer.createdId == null &&
+                                        composer.text.isNotBlank()
+                                ) {
+                                    CompareModels(
+                                        vm,
+                                        state,
+                                        comparisonAgent,
+                                        panelProject,
+                                        composer,
+                                        chosenProvider,
+                                        draftKey,
+                                        open::get,
+                                        openChat,
+                                    )
+                                }
                                 val voice = vm.dictations[draftKey]
                                 val voiceProject =
                                     dictationProject(id, chat, composer.project, voice)
@@ -2667,15 +2719,19 @@ internal fun ChatPage(
                                         }
                                     }
                                 if (composer.editing == null)
-                                    goalHint(composer.text, chat?.goal != null)?.let {
-                                        Text(
-                                            it,
-                                            Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                                                .testTag("goal-hint"),
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
-                                    }
+                                    goalHint(composer.text, chat?.goal != null, comparisonTrial)
+                                        ?.let {
+                                            Text(
+                                                it,
+                                                Modifier.padding(
+                                                        horizontal = 12.dp,
+                                                        vertical = 6.dp,
+                                                    )
+                                                    .testTag("goal-hint"),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
                                 SensitiveDraftReview(composer, composerEnabled)
                                 if (showSkills)
                                     SkillSuggestions(
@@ -2937,8 +2993,12 @@ internal fun ChatPage(
                                         val hasDraft =
                                             composer.text.isNotBlank() ||
                                                 composer.attachments.isNotEmpty()
+                                        val goalDraft =
+                                            composer.editing == null &&
+                                                goalCommand(composer.text) != null
                                         if (
                                             chat != null &&
+                                                !comparisonTrial &&
                                                 !compact &&
                                                 composer.editing == null &&
                                                 !readOnly &&
@@ -2946,7 +3006,7 @@ internal fun ChatPage(
                                                 !planRequested &&
                                                 composer.attachments.isEmpty() &&
                                                 !composer.review.needsConfirmation(composer.text) &&
-                                                goalCommand(composer.text) == null
+                                                !goalDraft
                                         )
                                             RoundAction(
                                                 "Programmer un message",
@@ -2960,7 +3020,8 @@ internal fun ChatPage(
                                                 followupEditor = FollowupEditor(composer.text)
                                             }
                                         val canSend =
-                                            !reviewingDraft &&
+                                            !(comparisonTrial && goalDraft) &&
+                                                !reviewingDraft &&
                                                 !planBlocked &&
                                                 !incompatibleAcp &&
                                                 composerEnabled &&

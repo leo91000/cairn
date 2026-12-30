@@ -24,8 +24,20 @@ import type { SnoozeTrigger } from './SnoozeTrigger'
 
 export interface Chat {
 /**
- * Confirmed send times for the calendar. Message bodies are detail-only.
+ * This conversation groups two model trials. Fetch results separately.
  */
+  isComparison?: boolean
+  /**
+   * Unselected trial. Scheduled messages and automatic goals require selection first.
+   */
+  isComparisonTrial?: boolean
+  /**
+   * Detail only. The generated trial message may be withdrawn but cannot be edited.
+   */
+  comparisonTaskId?: string
+  /**
+   * Confirmed send times for the calendar. Message bodies are detail-only.
+   */
   scheduledTimes?: number[]
   followups?: Array<ChatFollowup>
   id: string

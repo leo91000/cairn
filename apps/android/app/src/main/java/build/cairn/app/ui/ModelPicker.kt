@@ -277,16 +277,16 @@ internal fun ModelPicker(
     searchCatalog: (suspend (String) -> ModelCatalog?)? = null,
     openConnections: (() -> Unit)? = null,
     onOpen: () -> Unit = {},
+    offeredAgents: List<CodingAgent> =
+        when {
+            field && !fallback -> codingAgents
+            provider == ACP -> listOf(codingAgent(ACP))
+            else -> codingAgents.filterNot { it.provider == ACP }
+        },
     change: (String, String) -> Unit,
 ) {
     var open by rememberSaveable { mutableStateOf(false) }
     val acp = provider == ACP
-    val offeredAgents =
-        when {
-            field && !fallback -> codingAgents
-            acp -> listOf(codingAgent(ACP))
-            else -> codingAgents.filterNot { it.provider == ACP }
-        }
     val lastConnection = remember { mutableStateMapOf<String, ConnectionObservation>() }
     val verified = remember(open) { mutableStateMapOf<String, Boolean>() }
     var nextConnectionRequest by remember { mutableLongStateOf(0L) }

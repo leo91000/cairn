@@ -20,6 +20,7 @@ import Modal from './Modal.vue'
 // message can be sent now; any message opens its actions (send now, edit, pause, remove).
 const props = withDefaults(defineProps<{
   pending: ChatMessage[]
+  comparisonTaskId?: string
   paused: boolean
   working: boolean
   queueOnly?: boolean
@@ -39,8 +40,10 @@ const expanded = ref(false)
 const selected = ref<string | null>(null)
 const headline = computed(() => props.paused ? 'Queue paused · nothing is sent' : props.working ? 'Sent when the agent finishes' : 'Waiting to send')
 const chosen = computed(() => props.pending.find(message => message.id === selected.value))
+// Sending now also edits the message. A comparison's fixed task can only be removed.
+const editable = (message: ChatMessage) => !props.readOnly && message.status === 'queued' && !message.questionId && message.id !== props.comparisonTaskId
 // A plan request waits for its own turn: it cannot restrict a turn already running.
-const steerable = (message: ChatMessage) => !props.readOnly && !props.queueOnly && props.working && message.status === 'queued' && !message.questionId && message.mode !== 'steer' && !message.plan
+const steerable = (message: ChatMessage) => editable(message) && !props.queueOnly && props.working && message.mode !== 'steer' && !message.plan
 const preview = (message: ChatMessage) => message.text || message.attachments?.map(file => file.name).join(', ') || 'Attachments'
 
 function note(message: ChatMessage) {
@@ -151,7 +154,7 @@ function then(action: (message: ChatMessage) => void) {
         <Icon :name="Zap" :size="20" /><span><strong>Send now</strong><small>The agent reads it without waiting for the end of its task</small></span>
       </button>
       <button
-        v-if="chosen.status === 'queued' && !chosen.questionId && !readOnly"
+        v-if="editable(chosen)"
         type="button"
         class="queue-action"
         :disabled="busy"

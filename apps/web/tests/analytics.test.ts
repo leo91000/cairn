@@ -302,6 +302,8 @@ describe('analytics', () => {
     expect(order).toEqual(['capture', 'opt_out', 'write:false'])
 
     sdk.capture.mockClear()
+    runtimeWithOrder.track('model_comparison_started', { max_concurrent_tasks: 1, test_count: 2 })
+    runtimeWithOrder.track('model_comparison_chosen')
     runtimeWithOrder.track('agent_created', { coding_agent: 'claude' })
     expect(sdk.capture).not.toHaveBeenCalled()
 
