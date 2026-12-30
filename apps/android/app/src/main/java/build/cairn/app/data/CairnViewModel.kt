@@ -1236,6 +1236,8 @@ internal constructor(
         mutable.update { it.copy(session = it.session.copy(installations = installations)) }
 
         when {
+            // Clear a previous refresh error without dropping a pending sign-in or access notice.
+            previous == null && installations.isEmpty() -> mutable.update { it.copy(error = null) }
             selected == null || selected.role != previous?.role -> openAccount(state.value.session)
             else -> {
                 mutable.update { it.copy(installation = selected) }

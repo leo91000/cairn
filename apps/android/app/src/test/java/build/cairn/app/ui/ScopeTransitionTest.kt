@@ -18,8 +18,6 @@ import build.cairn.app.data.*
 import build.cairn.app.initializeSynchronousWorkManager
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit.SECONDS
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.*
@@ -59,8 +57,7 @@ class ScopeTransitionTest {
             Session(true, "csrf", CairnAccount("account", "a@example.test"), listOf(first, second))
         )
     @Volatile private var accountSessionStatus = 200
-    @Volatile private var holdInstallations = false
-    private val installationsReleased = CountDownLatch(1)
+    @Volatile private var installationListStatus = 200
     private lateinit var vm: CairnViewModel
     private lateinit var cachedFile: File
     private var mounted by mutableStateOf(false)
@@ -101,16 +98,14 @@ class ScopeTransitionTest {
         val status =
             when (path) {
                 "/api/account/session" -> accountSessionStatus
+                "/api/installations" -> installationListStatus
                 "/api/account/logout" -> 503.also { duringLogout() }
                 else -> 200
             }
         val body =
             when (path) {
                 "/api/account/session" -> wireJson.encodeToString(session.get())
-                "/api/installations" ->
-                    wireJson.encodeToString(session.get().installations).also {
-                        if (holdInstallations) installationsReleased.await(30, SECONDS)
-                    }
+                "/api/installations" -> wireJson.encodeToString(session.get().installations)
                 "/api/account/logout",
                 "/api/account/options",
                 "/api/account/methods" -> "{}"
@@ -135,7 +130,6 @@ class ScopeTransitionTest {
 
     @After
     fun cleanup() {
-        installationsReleased.countDown()
         try {
             fixtureUi.close()
         } finally {
@@ -289,9 +283,8 @@ class ScopeTransitionTest {
         }
         assertNull(vm.state.value.installation)
 
-        // Hold the page's first installation poll: its refresh would replace the account state
-        // before the notice could be inspected.
-        holdInstallations = true
+        // The next poll can finish before the account page shows the notice.
+        action { vm.refreshInstallations() }
         compose.runOnIdle { mounted = true }
         val notice = compose.onNodeWithText("Votre accès à cette installation a changé.")
         compose.waitUntil(20000) {
@@ -299,6 +292,40 @@ class ScopeTransitionTest {
             runCatching { notice.assertIsDisplayed() }.isSuccess
         }
         compose.onNodeWithText("Où vont travailler vos agents ?").assertIsDisplayed()
+    }
+
+    @Test
+    fun anEmptyInstallationListClearsThePreviousRefreshError() {
+        session.set(session.get().copy(installations = emptyList()))
+        action { vm.refreshInstallations() }
+        assertNull(vm.state.value.installation)
+
+        installationListStatus = 503
+        action {
+            try {
+                vm.refreshInstallations()
+                fail("Fixture refuses the installation list")
+            } catch (error: ApiException) {
+                assertEquals(503, error.status)
+                vm.report(error)
+            }
+        }
+        assertNotNull(vm.state.value.error)
+
+        installationListStatus = 200
+        action { vm.refreshInstallations() }
+        assertNull(vm.state.value.error)
+    }
+
+    @Test
+    fun anAccountWithoutAccessOpensItsFirstNewInstallation() {
+        session.set(session.get().copy(installations = emptyList()))
+        action { vm.refreshInstallations() }
+        assertNull(vm.state.value.installation)
+
+        session.set(session.get().copy(installations = listOf(second)))
+        action { vm.refreshInstallations() }
+        assertEquals(second, vm.state.value.installation)
     }
 
     @Test

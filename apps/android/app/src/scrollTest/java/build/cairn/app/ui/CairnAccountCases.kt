@@ -164,7 +164,6 @@ abstract class CairnAccountCases {
         MockWebServer().use { server ->
             val revoked = java.util.concurrent.atomic.AtomicBoolean(false)
             val refreshesAfterRevocation = java.util.concurrent.atomic.AtomicInteger(0)
-            val releasePoll = java.util.concurrent.CountDownLatch(1)
             val installations =
                 """[{"id":"revoked-home","name":"Maison","role":"member","online":false}]"""
             server.dispatcher =
@@ -182,15 +181,7 @@ abstract class CairnAccountCases {
                                 }
                                 "/api/installations" -> {
                                     if (revoked.get()) {
-                                        // Let the 403 recovery discover the removal. Later periodic
-                                        // polls must not replace its notice before we inspect it.
-                                        if (refreshesAfterRevocation.incrementAndGet() > 1)
-                                            check(
-                                                releasePoll.await(
-                                                    30,
-                                                    java.util.concurrent.TimeUnit.SECONDS,
-                                                )
-                                            )
+                                        refreshesAfterRevocation.incrementAndGet()
                                         "[]"
                                     } else installations
                                 }
@@ -231,7 +222,6 @@ abstract class CairnAccountCases {
                 assertTrue(refreshesAfterRevocation.get() >= 1)
                 captureRevokedAccess()
             } finally {
-                releasePoll.countDown()
                 ui.close()
             }
         }
