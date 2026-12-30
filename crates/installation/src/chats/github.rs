@@ -2115,7 +2115,10 @@ fn reconcile_refresh(
                 .or_else(|| prior.0.get("triggered"))
                 .unwrap_or(&Value::Null);
             let confirmed = initial_events(snapshot);
-            let triggered = previous_events
+            // The refreshed observation will deliver every current blocker.
+            // Remember only those selected by the mission, including a new
+            // category that appeared after the first result was queued.
+            let triggered = request["events"]
                 .as_array()
                 .into_iter()
                 .flatten()

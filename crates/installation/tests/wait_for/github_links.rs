@@ -2404,29 +2404,60 @@ async fn supersession_fences_initial_group_reads_even_without_a_visible_link() {
 
 #[tokio::test]
 async fn a_second_blocker_keeps_confirmed_failure_details_on_the_same_head() {
-    let f = Fixture::new().await;
-    f.finish().await;
-    conflict(&f).await;
-    let mut request = wait(&f).await;
-    request["events"] = json!(["failures"]);
-    change(&f, "alice", request).await;
+    for selected in [true, false] {
+        let f = Fixture::new().await;
+        f.finish().await;
+        f.github.state(&json!({"pr": pr_checks::follow_pr()}));
+        change(&f, "alice", item(&f, "link")).await;
+        poll_once(&f.s).await.unwrap();
+        let mut request = wait(&f).await;
+        request["events"] = if selected {
+            json!(["failures", "conflicts"])
+        } else {
+            json!(["failures"])
+        };
+        change(&f, "alice", request).await;
 
-    let mut node = pr_checks::follow_pr();
-    let mut check = pr_checks::check("CI", "COMPLETED", Some("FAILURE"), true);
-    check["id"] = "run-1".into();
-    node["commits"] = pr_checks::pr(&[check], &["CI"])["commits"].clone();
-    f.github.state(&json!({"pr":node}));
-    conditions::poll_once(&f.s).await.unwrap();
-    node["mergeStateStatus"] = "BEHIND".into();
-    f.github.state(&json!({"pr":node}));
-    change(&f, "alice", item(&f, "refresh")).await;
-    poll_once(&f.s).await.unwrap();
-    let ready = f.s.chat_detail(&f.chat).await.unwrap();
-    let result = &ready["wakeup"]["observation"]["pluginResult"];
-    assert_eq!(result["previouslyTriggered"], json!(["failures"]));
-    assert_eq!(result["checkDetails"][0]["name"], "CI");
-    assert_eq!(result["checksTruncated"], false);
-    assert_eq!(result["checks"], "failure");
+        let mut node = pr_checks::follow_pr();
+        let mut check = pr_checks::check("CI", "COMPLETED", Some("FAILURE"), true);
+        check["id"] = "run-1".into();
+        node["commits"] = pr_checks::pr(&[check], &["CI"])["commits"].clone();
+        f.github.state(&json!({"pr":node}));
+        conditions::poll_once(&f.s).await.unwrap();
+        node["mergeStateStatus"] = "BEHIND".into();
+        f.github.state(&json!({"pr":node}));
+        change(&f, "alice", item(&f, "refresh")).await;
+        poll_once(&f.s).await.unwrap();
+        let ready = f.s.chat_detail(&f.chat).await.unwrap();
+        let result = &ready["wakeup"]["observation"]["pluginResult"];
+        assert_eq!(result["previouslyTriggered"], json!(["failures"]));
+        assert_eq!(result["checkDetails"][0]["name"], "CI");
+        assert_eq!(result["checksTruncated"], false);
+        assert_eq!(result["checks"], "failure");
+        assert!(
+            result["blocking"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("behind"))
+        );
+        assert!(f.tick().await["wakeup"].is_null());
+        f.finish().await;
+
+        let mut again = wait(&f).await;
+        again["events"] = json!(["failures", "conflicts"]);
+        change(&f, "alice", again).await;
+        conditions::poll_once(&f.s).await.unwrap();
+        let chat = f.s.chat_detail(&f.chat).await.unwrap();
+        let observation = &chat["wakeup"]["observation"];
+        if selected {
+            assert!(observation.is_null(), "{observation}");
+        } else {
+            assert_eq!(
+                observation["pluginResult"]["triggered"],
+                json!(["conflicts"])
+            );
+        }
+    }
 }
 
 #[tokio::test]
