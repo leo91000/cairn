@@ -106,6 +106,62 @@ async fn five_links_survive_restart_and_reverse_lookup_never_crosses_repositorie
 }
 
 #[tokio::test]
+async fn reverse_lookup_after_restart_keeps_each_conversation_independent() {
+    let f = Fixture::new().await;
+    change(&f, "alice", item(&f, "link")).await;
+    let (other, _) =
+        f.s.chat_run_fixture(MAIN_AGENT_ID, None, "Track the same PR")
+            .await
+            .unwrap();
+    let mut second = item(&f, "link");
+    second["chatId"] = other["id"].clone();
+    let path = format!("/api/chats/{}/github-links", text(&other, "id"));
+    let (status, response) = http(&f.s, "alice", &path, Some(second)).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+
+    let s = f.restart().await;
+    let query = "repository=Fixture%2FRepo&number=7";
+    let both = list(&s, "alice", query).await;
+    let links = both["links"].as_array().unwrap();
+    assert_eq!(links.len(), 2);
+    assert!(links.iter().any(|link| link["chatId"] == f.chat));
+    assert!(links.iter().any(|link| link["chatId"] == other["id"]));
+
+    let path = format!("/api/chats/{}/github-links", f.chat);
+    let (status, _) = http(&s, "alice", &path, Some(item(&f, "unlink"))).await;
+    assert_eq!(status, StatusCode::OK);
+    let remaining = list(&s, "alice", query).await;
+    assert_eq!(remaining["links"].as_array().unwrap().len(), 1);
+    assert_eq!(remaining["links"][0]["chatId"], other["id"]);
+}
+
+#[tokio::test]
+async fn comparison_trials_do_not_offer_the_agents_github_grants() {
+    let f = Fixture::new().await;
+    let chat = f.chat.clone();
+    f.s.store
+        .transaction(move |db| {
+            db.update_run_boundary_fixture(
+                &chat,
+                &json!({
+                    "snapshot": {"delegation": "comparison"},
+                }),
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let query = format!("chatId={}", f.chat);
+    let links = list(&f.s, "alice", &query).await;
+    assert_eq!(links["projects"], json!([]));
+    let path = format!("/api/chats/{}/github-links", f.chat);
+    let (status, _) = http(&f.s, "alice", &path, Some(item(&f, "link"))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(list(&f.s, "alice", &query).await["links"], json!([]));
+    assert!(f.calls().is_empty());
+}
+
+#[tokio::test]
 async fn inferred_wait_links_can_be_removed_and_explicitly_restored() {
     let f = Fixture::new().await;
     let mut follow = item(&f, "link");

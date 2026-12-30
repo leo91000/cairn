@@ -207,6 +207,11 @@ pub async fn normalize(
 pub(crate) fn access(db: &Db<'_>, run: &Value, condition: &Value) -> Result<()> {
     let agent_id = text(&run["snapshot"]["agent"], "id");
     let plugin = text(condition, "pluginId");
+    if plugin == "github" && run["snapshot"]["delegation"] == "comparison" {
+        return Err(Error::forbidden(
+            "GitHub observations are unavailable during a comparison trial.",
+        ));
+    }
     let name = text(condition, "type")
         .strip_prefix(&format!("{plugin}_"))
         .unwrap_or("");

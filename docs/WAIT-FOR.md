@@ -175,7 +175,9 @@ condition also links the item when the agent has follow access. Removing
 an inferred link suppresses future inference until it is explicitly added
 again. This choice belongs to the repository. If a project changes origin,
 the same number at the new origin is a different item. Text in messages,
-reviews and tool output never creates links.
+reviews and tool output never creates links. Model comparison trials have
+no plugin access, so they offer no GitHub projects. A subsequent ordinary
+turn uses its own project and plugin grants.
 
 Linking or refreshing requests an asynchronous snapshot. An unknown state
 or unavailable source is never evidence of success. Links show the last
