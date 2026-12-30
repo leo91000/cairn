@@ -345,13 +345,16 @@ class Capture(unittest.TestCase):
             else:
                 self.write(xdg / "git/ignore", "visible.txt\n")
         self.write(config / "git/ignore", "*.private\na.txt\n")
-        # A Git command that reads either global configuration will fail.
+        # Invalid global files must not break capture or suppress XDG ignores.
         self.write(config / "git/config", "[invalid\n")
         self.write(home / ".gitconfig", "[invalid\n")
         self.env["GIT_CONFIG_GLOBAL"] = str(home / ".gitconfig")
+        self.assert_private_files_ignored()
+
+    def assert_private_files_ignored(self):
         self.write("original.private", "private baseline\n")
         self.before()
-        snapshot = home / ".cairn-review" / (self.key + ".snapshot")
+        snapshot = Path(self.env["HOME"]) / ".cairn-review" / (self.key + ".snapshot")
         self.assertNotIn("original.private", snapshot.read_text())
         self.assertEqual({}, json.loads(snapshot.read_text())["contents"])
 
@@ -373,6 +376,56 @@ class Capture(unittest.TestCase):
 
     def test_relative_xdg_directory_does_not_redirect_ignore_into_checkout(self):
         self.check_user_ignore(Path(".git/relative"))
+
+    def check_global_excludes(self, legacy):
+        home = Path(self.env["HOME"])
+        config = home / "workload config"
+        self.env["XDG_CONFIG_HOME"] = str(config)
+        self.write(config / "git/ignore", "visible.txt\n")
+        self.write(home / ".gitignore_global", "*.private\na.txt\n")
+        self.write(config / "git/config", "[include]\n path = settings\n")
+        self.write(config / "git/settings", "[core]\n excludesFile = ~/.gitignore_global\n")
+        if legacy:
+            self.write(config / "git/settings", "[core]\n excludesFile = ~/other.ignore\n")
+            self.write(home / "other.ignore", "visible.txt\n")
+            self.write(home / ".gitconfig", "[include]\n path = ~/profile.cfg\n")
+            self.write(home / "profile.cfg", "[core]\n excludesFile = ~/.gitignore_global\n")
+        self.write("original.private", "private baseline\n")
+        del self.env["GIT_CONFIG_GLOBAL"]
+        self.assertEqual("", self.git("ls-files", "--others", "--exclude-standard"))
+        # Global settings unrelated to exclusions must never apply to capture.
+        with (config / "git/config").open("a") as source:
+            source.write("[core]\n fileMode = invalid\n[diff \"external\"]\n command = touch ran\n")
+        self.assert_private_files_ignored()
+        self.assertFalse((self.repo / "ran").exists())
+
+    def test_explicit_home_excludes_override_xdg_and_other_config_stays_disabled(self):
+        self.check_global_excludes(legacy=True)
+
+    def test_explicit_xdg_excludes_follow_relative_includes_and_expand_home(self):
+        self.check_global_excludes(legacy=False)
+
+    def test_repository_excludes_override_global_excludes(self):
+        home = Path(self.env["HOME"])
+        self.write(home / ".gitconfig", "[core]\n excludesFile = ~/.gitignore_global\n")
+        self.write(home / ".gitignore_global", "visible.txt\n")
+        self.write(home / "project.ignore", "*.private\n")
+        self.git("config", "core.excludesFile", str(home / "project.ignore"))
+        self.before()
+        self.write("new.private", "private addition\n")
+        self.write("visible.txt", "visible addition\n")
+        view = self.after()
+        self.assertEqual(["visible.txt"], [f["path"] for f in view["files"]])
+        self.assertNotIn("private", str(view))
+
+    def test_repository_home_excludes_do_not_enable_other_home_includes(self):
+        home = Path(self.env["HOME"])
+        self.write(home / ".gitignore_global", "*.private\na.txt\n")
+        self.git("config", "core.excludesFile", "~/.gitignore_global")
+        self.git("config", "include.path", "~/unrelated.config")
+        # If repository config can expand HOME, every Git command will fail.
+        self.write(home / "unrelated.config", "[invalid\n")
+        self.assert_private_files_ignored()
 
     def prepare_pull(self):
         self.git("clone", "--local", ".", "../client")
@@ -1981,6 +2034,53 @@ class Capture(unittest.TestCase):
         view = self.after()
         self.assertEqual(["a.txt"], [f["path"] for f in view["files"]])
         self.assertIn("imports excluded", str(view["warnings"]))
+
+    def prepare_single_branch_clone(self):
+        self.git("checkout", "-b", "stable")
+        self.write("incoming.txt", "first import\n")
+        self.write("other.txt", "second import\n")
+        self.commit("Existing release")
+        self.git("checkout", "main")
+        self.git("clone", "--local", "--single-branch", "--branch", "main", ".", "../client")
+        self.repo = self.repo.parent / "client"
+        self.git("config", "user.name", "Reviewer")
+        self.git("config", "user.email", "review@example.test")
+
+    def check_fetch_into_local_branch(self, *operation):
+        self.prepare_single_branch_clone()
+        if operation[0] == "rebase":
+            self.write("topic.txt", "previous work\n")
+            self.commit("Earlier work")
+        self.before()
+        self.git("fetch", "origin", "stable:upstream")
+        self.assertEqual("", self.git("for-each-ref", "refs/remotes/origin/stable"))
+        self.git(*operation, "upstream")
+        self.assertEqual([], self.after("progress")["files"])
+        self.write("incoming.txt", "changed locally\n")
+        view = self.after()
+        self.assertEqual([("incoming.txt", "modified")], [(f["path"], f["kind"]) for f in view["files"]])
+        self.assertEqual(["first import", "changed locally"], [line["text"] for line in view["files"][0]["lines"]])
+        self.assertEqual(["Unchanged upstream imports excluded."], view["warnings"])
+
+    def test_fast_forward_after_fetch_into_local_branch(self):
+        self.check_fetch_into_local_branch("merge", "--ff-only")
+
+    def test_rebase_after_fetch_into_local_branch(self):
+        self.check_fetch_into_local_branch("rebase")
+
+    def test_fetch_into_local_branch_preserves_local_commit_after_push(self):
+        self.prepare_single_branch_clone()
+        self.before()
+        self.git("fetch", "origin", "stable:upstream")
+        self.git("worktree", "add", "-b", "work", "../linked", "upstream")
+        self.write("../linked/local.txt", "local change\n")
+        self.git("-C", "../linked", "add", "local.txt")
+        self.git("-C", "../linked", "commit", "-m", "Local work")
+        self.git("push", "origin", "work:stable")
+        self.git("fetch", "origin", "stable:upstream")
+        self.git("merge", "--ff-only", "upstream")
+        view = self.after()
+        self.assertEqual(["local.txt"], [f["path"] for f in view["files"]])
 
     def test_inherited_conflict_is_local_until_edited_this_turn(self):
         self.write("a.txt", "incoming\n")

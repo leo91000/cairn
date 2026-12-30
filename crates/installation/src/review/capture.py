@@ -26,6 +26,9 @@ OID = re.compile(r"(?:[a-f0-9]{40}|[a-f0-9]{64})")
 KEY = re.compile(r"(?:[a-f0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})")
 GIT_ENV = {
     "PATH": "/usr/bin:/bin",
+    # Git eagerly expands ~/ in repository settings, even for rev-parse.
+    # Use a non-directory so includes cannot reach the workload's home.
+    "HOME": "/dev/null",
     "LC_ALL": "C",
     "GIT_CONFIG_NOSYSTEM": "1",
     "GIT_CONFIG_GLOBAL": "/dev/null",
@@ -58,19 +61,53 @@ def encode(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
 
 
+def workload_config_home():
+    config = os.environ.get("XDG_CONFIG_HOME", "")
+    return config if os.path.isabs(config) else os.path.join(os.environ["HOME"], ".config")
+
+
+def workload_excludes():
+    local = git("config", "--null", "--get", "core.excludesFile", limit=4096, status=(0, 1))
+    if local:
+        # Expand only this specific local value. A non-home path already
+        # applies directly through Git's own repository configuration.
+        if not local.endswith(b"\0") or b"\0" in local[:-1]:
+            raise Unavailable
+        if local.startswith(b"~/"):
+            return os.fsencode(os.environ["HOME"]) + local[1:-1]
+        return None
+
+    # Read just this path, with Git's include and tilde handling. The legacy
+    # home file takes precedence over XDG, and repository settings win over
+    # both. An invalid optional global file must not disable standard ignores.
+    for path in (os.path.join(os.environ["HOME"], ".gitconfig"),
+                 os.path.join(workload_config_home(), "git", "config")):
+        if not os.path.isfile(path):
+            continue
+        value = git("config", "--file", path, "--includes", "--type=path", "--null",
+                    "--get", "core.excludesFile", limit=4096, status=(0, 1, 128))
+        if not value:
+            continue
+        if not value.endswith(b"\0") or b"\0" in value[:-1]:
+            raise Unavailable
+        return value[:-1]
+    return None
+
+
 def git(*args, limit=4 * MIB, cwd=None, descriptors=(), status=(0,)):
     command = ["/usr/bin/git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"]
     if cwd is None:
         command.extend(["--git-dir=.git", "--work-tree=."])
     environment = GIT_ENV
-    if args[0] == "ls-files":
-        # --exclude-standard needs the workload's git/ignore. Supply just
-        # its XDG location for this listing, keeping global config disabled
-        # and HOME unavailable to repository-supplied config includes.
-        config_home = os.environ.get("XDG_CONFIG_HOME", "")
-        if not os.path.isabs(config_home):
-            config_home = os.path.join(os.environ["HOME"], ".config")
-        environment = dict(GIT_ENV, XDG_CONFIG_HOME=config_home)
+    if args[:2] == ("config", "--file"):
+        environment = dict(GIT_ENV, HOME=os.environ["HOME"], XDG_CONFIG_HOME=workload_config_home())
+    elif args[0] == "ls-files":
+        # Never pass the global configuration to the checkout. Only this
+        # listing gets the excludes path or the default XDG git/ignore.
+        environment = dict(GIT_ENV, XDG_CONFIG_HOME=workload_config_home())
+        excludes = workload_excludes()
+        if excludes is not None:
+            command.extend(["-c", b"core.excludesFile=" + excludes])
     with subprocess.Popen(
         [*command, *args], env=environment, cwd=cwd, pass_fds=descriptors,
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -1408,6 +1445,11 @@ def turn_commits(start, log, boundary, shared):
     # tips explicitly recorded by clone, fetch or pull.
     fetched = {sha for sha, action in history("--remotes", 512)
                if re.match(rb"^(?:clone|fetch|pull)(?: |:)", action)}
+    # An explicit refspec can fetch directly into a local branch without
+    # touching any remote-tracking ref. A local commit remains local even
+    # if it later comes back through one of these fetches.
+    fetched.update(sha for sha, action, selector in shared
+                   if selector.startswith(b"refs/heads/") and action.startswith(b"fetch "))
     return local - known, known | fetched | initial
 
 
