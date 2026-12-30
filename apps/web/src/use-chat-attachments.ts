@@ -13,6 +13,7 @@ import { apiUpload } from './api'
 import { reuseAttachmentKey } from './attachment-media'
 import {
   isImage,
+  isRasterImport,
   MAX_ATTACHMENTS,
   MAX_MESSAGE_SIZE,
   validateSelection,
@@ -92,7 +93,7 @@ export function useChatAttachments({
         id,
         name: file.name || 'pasted-image.png',
         size: file.size,
-        kind: ['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(file.type) ? 'image' : 'file',
+        kind: isRasterImport(file) ? 'image' : 'file',
         mediaType: file.type,
         chatId: '',
         digest: '',

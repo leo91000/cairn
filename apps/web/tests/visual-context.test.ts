@@ -1,4 +1,5 @@
 import { expect, it, vi } from 'vitest'
+import { isRasterImport } from '../src/attachments'
 import {
   dragArea,
   imageOrdinal,
@@ -86,13 +87,57 @@ it('crops and redacts every fractional edge in natural image coordinates', () =>
   expect(ctx.fillStyle).toBe('#000')
 })
 
-it('numbers compared images after reused images and skips non-image attachments', () => {
+it('uses a raster extension only when the file provider has no specific media type', () => {
+  for (const type of ['', 'application/octet-stream']) {
+    for (const name of ['test.PNG', 'file.jpg', 'file.JPEG', 'input.webp', 'frame.GIF'])
+      expect(isRasterImport({ name, type })).toBe(true)
+    for (const name of ['test.svg', 'file', 'file.png.txt'])
+      expect(isRasterImport({ name, type })).toBe(false)
+  }
+
+  expect(isRasterImport({ name: 'image.png', type: 'text/plain' })).toBe(false)
+  expect(isRasterImport({ name: 'pasted', type: 'IMAGE/JPEG' })).toBe(true)
+})
+
+it('numbers compared images in mosaic order including reused images and generic files', () => {
   const attachments = [
-    { id: 'reused', kind: 'image' },
-    { id: 'note', kind: 'file' },
-    { id: 'before', kind: 'image' },
-    { id: 'after', kind: 'image' },
-  ]
-  expect(imageOrdinal(attachments, 'before')).toEqual(2)
-  expect(imageOrdinal(attachments, 'after')).toEqual(3)
+    {
+      id: 'reused',
+      kind: 'image',
+      name: 'reused',
+      mediaType: 'image/png',
+    },
+    {
+      id: 'note',
+      kind: 'file',
+      name: 'note.txt',
+      mediaType: 'text/plain',
+    },
+    {
+      id: 'generic',
+      kind: 'file',
+      name: 'image.PNG',
+      mediaType: 'application/octet-stream',
+    },
+    {
+      id: 'vector',
+      kind: 'file',
+      name: 'vector',
+      mediaType: 'image/svg+xml',
+    },
+    {
+      id: 'before',
+      kind: 'image',
+      name: 'before.jpg',
+      mediaType: 'image/jpeg',
+    },
+    {
+      id: 'after',
+      kind: 'image',
+      name: 'after.png',
+      mediaType: 'image/png',
+    },
+  ] as const
+  expect(imageOrdinal(attachments, 'before')).toEqual(4)
+  expect(imageOrdinal(attachments, 'after')).toEqual(5)
 })

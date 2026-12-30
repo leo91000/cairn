@@ -1,6 +1,9 @@
+import type { ChatAttachment } from '../../../packages/contracts/chats'
+import { isImage } from './attachments'
+
 // The recipient sees all images in attachment order, including reused ones.
-export function imageOrdinal(attachments: { id: string, kind: string }[], id: string) {
-  return attachments.filter(item => item.kind === 'image').findIndex(item => item.id === id) + 1
+export function imageOrdinal(attachments: readonly Pick<ChatAttachment, 'id' | 'kind' | 'mediaType' | 'name'>[], id: string) {
+  return attachments.filter(isImage).findIndex(item => item.id === id) + 1
 }
 
 export interface Region {

@@ -995,6 +995,36 @@ test('a failed queue resume never offers the accepted image for a second send', 
   expect(messages()).toHaveLength(2)
 })
 
+test('generic and missing file types allow image edits only until an upload attempt', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  await workspace.api(`/api/chats/${chat.id}/pause`, 'POST', { paused: true })
+  await signIn(page, `/chats/${chat.id}`)
+  await page.route(/\/attachments\/[^/?]+\?name=/, route =>
+    route.fulfill({ status: 503, json: { error: 'Unconfirmed image upload' } }))
+  const png = await syntheticImage(page, 'image/png')
+  const jpeg = await syntheticImage(page, 'image/jpeg')
+  await page.getByLabel('Attach files', { exact: true }).evaluate((input: HTMLInputElement, bytes) => {
+    const files = new DataTransfer()
+    const read = (data: string) => Uint8Array.from(atob(data), c => c.charCodeAt(0))
+    files.items.add(new File([read(bytes.png)], 'photo.PNG', { type: 'application/octet-stream' }))
+    files.items.add(new File([read(bytes.jpeg)], 'photo.jpg'))
+    input.files = files.files
+    input.dispatchEvent(new Event('change', { bubbles: true }))
+  }, { png, jpeg })
+  const annotate = page.getByRole('button', { name: /^Annotate photo\./ })
+  const compare = page.getByRole('button', { name: 'Compare images' })
+  await expect(annotate).toHaveCount(2)
+  await compare.click()
+  const modal = page.getByRole('dialog', { name: 'Compare draft images' })
+  await expect(modal.getByLabel('Before comment')).toBeEnabled()
+  await modal.getByRole('button', { name: 'Close dialog' }).click()
+  await page.getByRole('button', { name: 'Queue', exact: true }).click()
+  await expect(page.getByText('Unconfirmed image upload', { exact: true }).first()).toBeVisible()
+  await expect(annotate).toHaveCount(0)
+  await expect(compare).toHaveCount(0)
+})
+
 test('redacted images upload only flattened pixels and retry with the same attachment', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   const chat = await workspace.api('/api/chats', 'POST', {})
