@@ -3,7 +3,10 @@ import type { ChatMessage } from '../../packages/contracts/chats'
 import type { Workspace } from './fixtures'
 import type { ResumeDiagnosticRecord } from './resume-diagnostic'
 import { Buffer } from 'node:buffer'
+import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
+import { readFileSync, writeFileSync } from 'node:fs'
+import path from 'node:path'
 import { MAIN_AGENT_ID } from '../../packages/contracts/constants'
 import { fillSessionStorage } from './account-draft-journey'
 import { enableChatPlan } from './chat-plan-setup'
@@ -13,6 +16,7 @@ import {
   expectChatReady,
   expectSingleScroll,
   initializeRepository,
+  openChatDetails,
   signIn,
   isolatedWorkspaceTest as test,
   useRelayForHttpMocks,
@@ -1280,4 +1284,298 @@ test('sending with full session storage preserves the empty Plan composer on rel
   await page.reload()
   await expect(composer).toHaveValue('')
   await expect(plan).toHaveAttribute('aria-pressed', 'true')
+})
+
+async function createGitReviewChat({ projectPath, service, api }: Workspace) {
+  initializeRepository(projectPath)
+  const original = 'export const tone = \'red\'\n'
+  writeFileSync(path.join(projectPath, 'palette.ts'), original)
+  execFileSync('git', ['-C', projectPath, 'add', 'palette.ts'])
+  execFileSync('git', ['-C', projectPath, '-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '-m', 'Initial palette'])
+  const projectId = service.store.projects()[0]!.id
+  const chat = await api('/api/chats', 'POST', { projectId })
+  const endpoint = `/api/chats/${chat.id}/review`
+  const latestTurn = async () => {
+    const { revisions } = await api(endpoint, 'POST', { action: 'list' })
+    return revisions.find((item: { kind: string }) => item.kind === 'turn')
+  }
+
+  return {
+    chat,
+    projectId,
+    original,
+    endpoint,
+    latestTurn,
+  }
+}
+
+test('keeps the final Git turn diff when the adapter fails after editing files', async ({ workspace }) => {
+  test.setTimeout(60000)
+  const {
+    chat,
+    projectId,
+    endpoint,
+    latestTurn,
+  } = await createGitReviewChat(workspace)
+  const turnId = randomUUID()
+  const route = `/api/chats/${chat.id}`
+  await workspace.api(`${route}/messages`, 'POST', {
+    id: turnId,
+    text: 'Update the theme. fixture:review-changes fixture:fail',
+  })
+  await expect.poll(async () => (await workspace.api(route)).execution?.status, { timeout: 30000 }).toBe('failed')
+
+  const turn = await latestTurn()
+  expect(turn).toMatchObject({
+    turnId,
+    projectId,
+    status: 'failed',
+    count: 2,
+  })
+
+  // A provisional sample can inherit the failure status, but only a final capture is current.
+  const { revision } = turn
+  const detail = await workspace.api(endpoint, 'POST', { action: 'open', revision })
+  expect(detail.latest).toBe(true)
+  expect(detail.files).toMatchObject([
+    { path: 'palette.ts', kind: 'modified' },
+    { path: 'theme.ts', kind: 'added' },
+  ])
+  const { lines } = await workspace.api(endpoint, 'POST', {
+    action: 'file',
+    revision,
+    path: 'palette.ts',
+    offset: 0,
+  })
+  expect(lines).toEqual([
+    { oldLine: 1, newLine: null, text: 'export const tone = \'red\'' },
+    { oldLine: null, newLine: 1, text: 'export const tone = \'blue\'' },
+  ])
+
+  const events = JSON.stringify(workspace.service.store.events(chat.id))
+  expect(events).toContain('The fixture task failed.')
+  expect(events).not.toContain('@review')
+})
+
+test('a stopped Git turn keeps its diff and requires a final capture to guide or send a review', async ({ workspace }) => {
+  test.setTimeout(120000)
+  const {
+    chat,
+    projectId,
+    endpoint,
+    latestTurn,
+  } = await createGitReviewChat(workspace)
+  const route = `/api/chats/${chat.id}`
+  const { api } = workspace
+
+  // Carry a real draft into the next turn so the send check has a valid batch and anchor.
+  await sendMessageAndWaitForSuccess(workspace, chat.id, 'Update the theme. fixture:review-changes')
+  const { version } = await api(endpoint, 'POST', {
+    action: 'draft',
+    revision: (await latestTurn()).revision,
+    id: randomUUID(),
+    path: 'palette.ts',
+    side: 'new',
+    line: 1,
+    comment: 'Keep blue as the main tone',
+  })
+  const guide = (revision: string) => api(endpoint, 'POST', { action: 'guide', revision })
+  const send = (revision: string) => api(endpoint, 'POST', { action: 'send', revision, version })
+  const expectProvisional = async (revision: string) => {
+    await expect(guide(revision)).rejects.toThrow(/latest verified revision/)
+    await expect(send(revision)).rejects.toThrow(/latest verified revision/)
+    expect(workspace.service.chats.detail(chat.id).messages).toHaveLength(2)
+  }
+
+  const turnId = randomUUID()
+  await api(`${route}/messages`, 'POST', {
+    id: turnId,
+    text: 'Add an accent. fixture:review-accent fixture:hang',
+  })
+  // The first sample with an edit replaces the empty placeholder after 30 seconds.
+  const expected = { turnId, projectId, count: 1 }
+  await expect.poll(latestTurn, { timeout: 65000, intervals: [1000, 2000] })
+    .toMatchObject({ ...expected, status: 'partial' })
+  const sample = await latestTurn()
+  await expectProvisional(sample.revision)
+  await api(`${route}/stop`, 'POST', {})
+  await expect.poll(async () => (await api(route)).execution?.status, { timeout: 20000 }).toBe('cancelled')
+
+  const turn = await latestTurn()
+  expect(turn).toMatchObject({ ...expected, status: 'cancelled' })
+  const { revision } = turn
+  const detail = await api(endpoint, 'POST', { action: 'open', revision })
+  expect(detail.files).toMatchObject([{ path: 'palette.ts', added: 1, removed: 0 }])
+  expect(detail.drafts).toMatchObject([{ stale: false, line: 1 }])
+  const { lines } = await api(endpoint, 'POST', {
+    action: 'file',
+    revision,
+    path: 'palette.ts',
+    offset: 0,
+  })
+  expect(lines).toEqual([
+    { oldLine: 1, newLine: 1, text: 'export const tone = \'blue\'' },
+    { oldLine: null, newLine: 2, text: 'export const accent = \'green\'' },
+  ])
+
+  // If the final capture times out during Stop, settlement preserves the same sample ID.
+  if (revision === sample.revision) {
+    expect(detail.latest).toBe(false)
+    expect(turn.warnings).toContainEqual(expect.stringContaining('earlier sample'))
+    await expectProvisional(revision)
+  }
+  else {
+    expect(detail.latest).toBe(true)
+    expect((await guide(revision)).guide).toContain('palette.ts')
+    expect((await send(revision)).drafts).toEqual([])
+    expect(workspace.service.chats.detail(chat.id).messages.at(-1)).toMatchObject({
+      id: version,
+      text: expect.stringContaining('Keep blue as the main tone'),
+    })
+  }
+})
+
+test('reviews a Git turn on desktop and sends all saved comments together on mobile', async ({ page, workspace }) => {
+  test.setTimeout(60000)
+  const { projectPath, service } = workspace
+  const { chat, original } = await createGitReviewChat(workspace)
+  await sendMessageAndWaitForSuccess(workspace, chat.id, 'Update the theme. fixture:review-changes')
+  await useRelayForHttpMocks(page)
+  await signIn(page, `/chats/${chat.id}`)
+
+  const open = async () => {
+    const panel = await openChatDetails(page)
+    await panel.action('Review changes').click()
+  }
+
+  const review = page.getByRole('dialog', { name: 'Review changes' })
+  const comment = async (side: string, text: string) => {
+    await review.getByRole('button', { name: `Comment on ${side} line 1` }).click()
+    const editor = page.getByRole('dialog', { name: 'Add review comment' })
+    await editor.getByRole('textbox', { name: 'Comment' }).fill(text)
+    await editor.getByRole('button', { name: 'Save draft' }).click()
+    await expect(editor).toBeHidden()
+  }
+
+  // Hold the real patch in its provisional UI state independently of the
+  // worker's sampling timer. All file reads and mutations hit the installation.
+  const endpoint = `/api/chats/${chat.id}/review`
+  await page.route(`**${endpoint}`, async (route) => {
+    if (route.request().postDataJSON().action !== 'open')
+      return route.continue()
+    const response = await route.fetch()
+    expect(response.ok()).toBe(true)
+    const detail = await response.json()
+    detail.revision.status = 'partial'
+    detail.latest = false
+    for (const file of detail.files) {
+      if (file.path === 'palette.ts') {
+        file.oldMode = '100644'
+        file.newMode = '100755'
+        file.oldNoNewline = true
+        file.newNoNewline = false
+      }
+    }
+
+    return route.fulfill({ response, json: detail })
+  })
+  await open()
+  await review.getByRole('button', { name: 'palette.ts', exact: true }).click()
+  await expect(review).toContainText('Wait until the turn ends to add comments.')
+  await expect(review.getByRole('region', { name: 'File diff' })).toContainText('Mode 100644 → 100755 · No final newline on the old side')
+  for (const side of ['old', 'new'])
+    await expect(review.getByRole('button', { name: `Comment on ${side} line 1` })).toBeDisabled()
+  await page.unroute(`**${endpoint}`)
+  await review.getByRole('button', { name: 'Refresh review' }).click()
+  await expect(review).toContainText('Choose an old or new line number')
+  await expect(review.getByRole('region', { name: 'File diff' })).not.toContainText('No final newline')
+  await expect(review.getByRole('combobox', { name: 'Turn and comparison' }).locator('option:checked')).toContainText('Update the theme.')
+  await expect(review.getByRole('region', { name: 'File diff' })).toContainText('export const tone = \'blue\'')
+  await review.getByRole('button', { name: 'Mark read' }).click()
+  await expect(review).toContainText('1/2 read')
+  // Lose the first save acknowledgement, then fail the focus refresh while
+  // the editor is still open. Reconnecting must retry the exact same draft.
+  const retries: { id: string, revision: string }[] = []
+  let offline = false
+  await page.route(`**${endpoint}`, async (route) => {
+    const input = route.request().postDataJSON()
+    if (offline && input.action === 'list')
+      return route.fulfill({ status: 503, json: { error: 'Review unavailable while offline' } })
+    if (input.action !== 'draft')
+      return route.continue()
+    retries.push({ id: input.id, revision: input.revision })
+    const response = await route.fetch()
+    expect(response.ok()).toBe(true)
+    if (retries.length === 1)
+      return route.fulfill({ status: 503, json: { error: 'Review acknowledgement unavailable' } })
+    return route.fulfill({ response })
+  })
+  await review.getByRole('button', { name: 'Comment on old line 1' }).click()
+  const editor = page.getByRole('dialog', { name: 'Add review comment' })
+  const field = editor.getByRole('textbox', { name: 'Comment' })
+  const save = editor.getByRole('button', { name: 'Save draft' })
+  await field.fill('Check MY_SECRET=synthetic-password')
+  await expect(field).toHaveValue('Check MY_⟦hidden⟧')
+  await field.fill('Keep red for warnings')
+  await save.click()
+  await expect(editor.getByRole('alert')).toContainText('Review acknowledgement unavailable')
+  offline = true
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+  await expect(editor.getByRole('alert')).toContainText('Review unavailable while offline')
+  await expect(field).toHaveValue('Keep red for warnings')
+  await expect(save).toBeDisabled()
+  offline = false
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+  await expect(save).toBeEnabled()
+  await expect(field).toHaveValue('Keep red for warnings')
+  await save.click()
+  await expect(editor).toBeHidden()
+  expect(retries).toHaveLength(2)
+  expect(retries[1]).toEqual(retries[0])
+  await page.unroute(`**${endpoint}`)
+  await comment('new', 'Check the blue contrast')
+  await review.getByRole('button', { name: 'theme.ts', exact: true }).click()
+  await comment('new', 'Add a light option')
+  await review.getByRole('button', { name: 'Guide', exact: true }).click()
+  await review.getByRole('button', { name: 'Generate review guide' }).click()
+  await expect(review.getByRole('region', { name: 'Review guide' }).locator('pre')).not.toBeEmpty()
+  await review.getByRole('button', { name: 'Diff', exact: true }).click()
+  await page.screenshot({ path: test.info().outputPath('code-review-desktop.png'), animations: 'disabled' })
+  await review.getByRole('button', { name: 'Close dialog' }).click()
+
+  await page.setViewportSize({ width: 390, height: 844 })
+  await open()
+  await expect(review).toContainText('1/2 read')
+  await review.getByRole('button', { name: 'Drafts (3)' }).click()
+  await expect(review.getByRole('article')).toHaveCount(3)
+  await expect(review).toContainText('palette.ts · old line 1')
+  await expect(review).toContainText('export const tone = \'red\'')
+  await expect(review).toContainText('export const theme = \'dark\'')
+  await page.screenshot({ path: test.info().outputPath('code-review-mobile.png'), animations: 'disabled' })
+  // Drop only the response, after the real queue transaction has committed.
+  // Live reconciliation may clear the drafts first. Replay the exact original
+  // request, as another connection retrying the same batch would do.
+  const lost = page.waitForEvent('requestfailed', request => request.url().endsWith(endpoint) && request.postDataJSON().action === 'send')
+  await page.route(`**${endpoint}`, async (route) => {
+    if (route.request().postDataJSON().action !== 'send')
+      return route.continue()
+    const response = await route.fetch()
+    expect(response.ok()).toBe(true)
+    return route.abort('failed')
+  })
+  await review.getByRole('button', { name: 'Send review (3)' }).click()
+  const batch = (await lost).postDataJSON()
+  const replay = await workspace.api(endpoint, 'POST', batch)
+  expect(replay.drafts).toEqual([])
+  await page.reload()
+  await open()
+  await expect(review.getByRole('button', { name: 'Drafts (0)' })).toBeVisible()
+  await expect.poll(() => service.chats.detail(chat.id).messages.map(item => item.text))
+    .toEqual([expect.stringContaining('fixture:review-changes'), expect.stringMatching(/Keep red for warnings/)])
+  const message = service.chats.detail(chat.id).messages.at(-1)!
+  expect(message.id).toBe(batch.version)
+  const sent = message.text
+  expect(sent).toContain('Check the blue contrast')
+  expect(sent).toContain('Add a light option')
+  expect(readFileSync(path.join(projectPath, 'palette.ts'), 'utf8')).toBe(original)
 })
