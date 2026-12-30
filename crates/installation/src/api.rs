@@ -117,7 +117,7 @@ async fn dispatch_inner(s: &Arc<Service>, input: &Input) -> Result<Value> {
     if let Some(result) = run_routes(s, input, route).await? {
         return Ok(result);
     }
-    if let Some(result) = chat_routes(s, input, route).await? {
+    if let Some(result) = Box::pin(chat_routes(s, input, route)).await? {
         return Ok(result);
     }
     if let Some(result) = skill_routes(s, input, route).await? {
@@ -538,6 +538,24 @@ async fn chat_routes(s: &Arc<Service>, input: &Input, route: Route<'_>) -> Resul
                 s,
                 input,
                 "resume_chat_wait",
+                guarded_resume_input(&input.body, id)?,
+            )
+            .await?
+        }
+        ("POST", ["chats", "comparison", "preview"]) => {
+            chat_command(s, input, "preview_model_comparison", input.body.clone()).await?
+        }
+        ("POST", ["chats", "comparison"]) => {
+            chat_command(s, input, "start_model_comparison", input.body.clone()).await?
+        }
+        ("GET", ["chats", id, "comparison"]) => {
+            chat_command(s, input, "get_model_comparison", json!({ "chatId": id })).await?
+        }
+        ("POST", ["chats", id, "comparison"]) => {
+            chat_command(
+                s,
+                input,
+                "update_model_comparison",
                 guarded_resume_input(&input.body, id)?,
             )
             .await?

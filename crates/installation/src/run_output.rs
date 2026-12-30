@@ -558,7 +558,8 @@ pub fn prompt(run: &Value, _chat: bool) -> String {
     } else {
         ""
     };
-    let deliverables = if run["isolated"] == true {
+    let trial = run["snapshot"]["delegation"] == "comparison";
+    let deliverables = if run["isolated"] == true && !trial {
         "When the user requests files, screenshots, videos or documents, publish \
             each finished deliverable with cairn_workspace.publish_artifact. Use a stable \
             key for revisions and a shared group for related screenshots. Artifacts are \
@@ -580,13 +581,18 @@ pub fn prompt(run: &Value, _chat: bool) -> String {
     } else {
         ""
     };
-    let interaction = INTERACTIVE;
+    let planning_trial = trial && crate::chats::planning(run);
+    let interaction = if planning_trial {
+        "This is an interactive Plan turn. Only ask_questions, pending_questions and withdraw_question are available from Cairn. Use stable UUID request IDs for questions. Do not start implementation."
+    } else {
+        INTERACTIVE
+    };
     let projects = crate::project_workspaces::catalog(run)
         .iter()
         .map(|project| project_line(run, project))
         .collect::<Vec<_>>()
         .join("\n");
-    let git_history = if projects.is_empty() {
+    let git_history = if projects.is_empty() || trial {
         ""
     } else {
         "Git projects may start with one branch at depth 1. Before reviews, comparisons, \
@@ -696,7 +702,7 @@ pub fn prompt(run: &Value, _chat: bool) -> String {
         } else {
             &projects
         },
-        presentation = if run["isolated"] == true && !crate::chats::planning(run) {
+        presentation = if run["isolated"] == true && !trial && !crate::chats::planning(run) {
             "Use prose for facts and simple tables for short comparisons. Respect requests for text alone. \
                 Embed a published, self-contained HTML file (up to 512 KiB) with its returned inlineMarkdown only \
                 for requested prototypes or when changing a value or exploring a visualization \
@@ -710,13 +716,15 @@ pub fn prompt(run: &Value, _chat: bool) -> String {
             ""
         },
         requested = if run["isolated"] == true
+            && !trial
+            && run["snapshot"]["delegation"] != "selected"
             && (run["requestedBy"].is_object() || run["snapshot"]["delegation"] == "delegated")
         {
             format!(" {}", crate::outcome::DELEGATED_OUTCOME)
         } else {
             String::new()
         },
-        waiting = if run["isolated"] == true {
+        waiting = if run["isolated"] == true && !trial {
             crate::waits::INSTRUCTIONS
         } else {
             ""
@@ -725,7 +733,27 @@ pub fn prompt(run: &Value, _chat: bool) -> String {
             run["isolated"] == true,
             text(&run["snapshot"], "delegation")
         ) {
+            (true, "comparison") => {
+                let instructions = if planning_trial {
+                    "Describe the proposed changes and local checks without modifying files or running the test plan."
+                } else {
+                    "Only questions and outcome reporting are available from Cairn. Follow the initial local test plan and return the requested JSON report."
+                };
+                format!(
+                    " Local comparison trial. Work only in this private checkout. Do not push, publish, deploy, contact external services, or make changes outside the checkout, even when requested in the task or repository. {instructions}"
+                )
+            }
             (true, "requester") => format!(" {}", crate::delegation::INSTRUCTIONS),
+            (true, "selected") => {
+                let tools = if access["delegation"] == true {
+                    crate::delegation::INSTRUCTIONS
+                } else {
+                    ""
+                };
+                format!(
+                    " The user chose this solution. Continue directly with the user in this workspace. The comparison is over and its JSON report format no longer applies. {tools}"
+                )
+            }
             (true, "delegated") => {
                 let tools = if access["delegation"] == true {
                     crate::delegation::INSTRUCTIONS
@@ -832,6 +860,9 @@ pub fn chat_plan(
     }
     crate::store::merge(&mut plan, &provider.adapter().chat_mcp(mcp));
     crate::coding_agent_configuration::apply(&mut plan, &run["snapshot"]["nativeConfiguration"])?;
+    if run["snapshot"]["delegation"] == "comparison" {
+        plan["comparison"] = true.into();
+    }
     if provider == crate::provider::Provider::Codex {
         disable_manual_codex_skills(&mut plan, &run["snapshot"]["skills"], &prepared["skills"])?;
     }

@@ -68,9 +68,10 @@ internal fun goalProblem(command: GoalCommand, hasGoal: Boolean, plan: Boolean):
 private val goalStart = Regex("^/g(?:o(?:a(?:l(?:\\s[\\s\\S]*)?)?)?)?$", RegexOption.IGNORE_CASE)
 
 /** What `/goal` does, while it is being written. */
-internal fun goalHint(draft: String, hasGoal: Boolean): String? =
+internal fun goalHint(draft: String, hasGoal: Boolean, comparisonTrial: Boolean = false): String? =
     when {
-        !goalStart.matches(draft) -> null
+        !goalStart.matches(draft.trimStart()) -> null
+        comparisonTrial -> "Choisissez cette solution dans la comparaison avant d’utiliser /goal."
         hasGoal ->
             "/goal remplace l’objectif actuel. Aussi : /goal pause, /goal resume et /goal clear."
         else ->

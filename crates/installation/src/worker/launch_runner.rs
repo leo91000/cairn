@@ -947,6 +947,9 @@ impl Execution<'_> {
         adapter
             .configure_plan(s, &mut chat, self.account.as_ref())
             .await?;
+        if run["snapshot"]["delegation"] == "comparison" {
+            crate::delegation::comparison::stage_model(s, &run, &chat).await?;
+        }
         launch.binary = current_exe()?;
         launch.args = vec!["chat".into(), adapter.binary(&s.config).to_owned()];
         // Isolated launches attach the hint only to the final chat field,
@@ -2869,8 +2872,13 @@ pub(super) fn has_live_environment(
     saved.held_environment.is_some() || retained || env.contains_key("CAIRN_PROVIDER_TURN")
 }
 
-pub(super) fn can_reuse_environment(provider: Provider, run: &Value) -> Result<bool> {
-    Ok(provider == Provider::of_run(run)? && run["sessionId"].is_string())
+pub(super) fn can_reuse_environment(
+    provider: Provider,
+    was_trial: bool,
+    run: &Value,
+) -> Result<bool> {
+    let trial = run["snapshot"]["delegation"] == "comparison";
+    Ok(was_trial == trial && provider == Provider::of_run(run)? && run["sessionId"].is_string())
 }
 
 pub(super) fn controller_name(run: &Value) -> &'static str {

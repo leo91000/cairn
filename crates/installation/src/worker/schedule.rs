@@ -2223,6 +2223,8 @@ fn finish_recovery_in(
             || checkpoint.completed()
         {
             let summary = match checkpoint.last_message() {
+                // A manager notice would look like a malformed model report.
+                "" if crate::delegation::comparison::trial(db, id)? => "",
                 "" => {
                     "Conversation completed before worker restart. See Activity for the recorded result."
                 }

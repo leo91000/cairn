@@ -197,6 +197,9 @@ impl Turn<'_> {
             self.delivery_order.push(id.to_owned());
             self.proposal_request = Some(id.to_owned());
             self.emit(delivered(id)).await?;
+            if let Some(event) = super::comparison_accepted(self.plan, id) {
+                self.emit(event).await?;
+            }
         }
         Ok(())
     }

@@ -67,9 +67,28 @@ where
     F: Fn() -> Fut,
     Fut: std::future::Future<Output = Result<()>>,
 {
+    git_with_lazy_fetch(config, credentials, args, true, authorize).await
+}
+
+/// A read-only filesystem source must not fetch missing promisor objects into
+/// its registered repository while upload-pack is serving a comparison.
+pub(crate) async fn git_with_lazy_fetch<F, Fut>(
+    config: &Config,
+    credentials: &[GitAccess],
+    args: &[&str],
+    lazy_fetch: bool,
+    authorize: F,
+) -> Result<String>
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
     let mut env = codex_environment(config, &config.home.join(".codex"));
     env.insert("GIT_TERMINAL_PROMPT".into(), "0".into());
-    env.insert("GIT_NO_LAZY_FETCH".into(), "0".into());
+    env.insert(
+        "GIT_NO_LAZY_FETCH".into(),
+        if lazy_fetch { "0" } else { "1" }.into(),
+    );
     let (_store, file) = credential_store(credentials).await?;
     let helper = format!(
         "credential.helper=store --file='{}'",
@@ -257,7 +276,23 @@ where
         authorize().await?;
         return Ok(None);
     };
-    let remote = remote(&origin, credentials)?;
+    Ok(Some(
+        branch_tip(&origin, project, config, credentials, authorize).await?,
+    ))
+}
+
+pub(crate) async fn branch_tip<F, Fut>(
+    origin: &str,
+    project: &Value,
+    config: &Config,
+    credentials: &[GitAccess],
+    authorize: F,
+) -> Result<(String, String)>
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    let remote = remote(origin, credentials)?;
     let branch = format!("refs/heads/{}", text(project, "baseBranch"));
     git_authorized(
         config,
@@ -275,7 +310,7 @@ where
     .await?;
     let revision = advertised_branch(&result, &branch)
         .ok_or_else(|| Error::bad("Project branch is missing."))?;
-    Ok(Some((revision, remote)))
+    Ok((revision, remote))
 }
 
 pub async fn clone(

@@ -865,7 +865,17 @@ private fun WorkspaceApp(
                                         vm,
                                         state,
                                         entry.arguments?.getString("id"),
-                                        openChat = { nav.navigate("chat/$it") { popUpTo("fil") } },
+                                        openChat = {
+                                            val previous = nav.previousBackStackEntry
+                                            if (
+                                                previous?.destination?.route == "chat/{id}" &&
+                                                    previous.arguments?.getString("id") == it
+                                            ) {
+                                                nav.popBackStack()
+                                            } else nav.navigate("chat/$it") { popUpTo("fil") }
+                                        },
+                                        // Keep the comparison and its reading position on Back.
+                                        openCandidate = { nav.navigate("chat/$it") },
                                         back = { nav.popBackStack("fil", inclusive = false) },
                                         create = ::create,
                                         openConnections = ::openConnections,

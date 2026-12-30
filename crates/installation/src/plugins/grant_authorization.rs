@@ -113,6 +113,10 @@ impl Snapshot {
     }
 
     pub(crate) async fn for_run(s: &Service, run: &Value, package: &Package) -> Result<Self> {
+        if run["snapshot"]["delegation"] == "comparison" {
+            return Err(denied());
+        }
+
         let mut snapshot =
             Self::capture(s, text(&run["snapshot"]["agent"], "id"), None, package).await?;
         let caller = run.clone();

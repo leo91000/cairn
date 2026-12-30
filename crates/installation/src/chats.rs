@@ -337,6 +337,11 @@ fn conversation_view_with_run(
     }
     let goal = goals::view(db, &chat.id)?;
     let mut view = Chat {
+        is_comparison: crate::delegation::comparison::is_parent(db, &chat.id)?,
+        is_comparison_trial: chat.requested_by.is_some()
+            && crate::delegation::comparison::trial(db, &chat.id)?,
+        comparison_task_id: None,
+
         scheduled_times: followups::times(db, &chat.id)?,
         followups: None,
         next_selection: None,
@@ -633,6 +638,11 @@ fn detail_messages(db: &Db<'_>, id: &str, undelivered: bool) -> Result<Value> {
         result["pendingSideQuestions"] = 0.into();
         return Ok(result);
     }
+    if result["isComparisonTrial"] == true
+        && let Some(message) = crate::delegation::comparison::initial_message(db, id)?
+    {
+        result["comparisonTaskId"] = message.into();
+    }
     let followups = followups::list(db, id)?;
     if !followups.is_empty() {
         result["followups"] = serde_json::to_value(followups)?;
@@ -910,6 +920,10 @@ fn require_sendable(
     messages: &[Message],
     id: &str,
 ) -> Result<()> {
+    if crate::delegation::comparison::is_parent(db, &chat.id)? {
+        return Err(Error::conflict("Continue in a comparison candidate."));
+    }
+
     let undelivered = messages
         .iter()
         .filter(|message| {
@@ -1209,6 +1223,11 @@ pub(crate) fn send_with_delivery(
         crate::chat_plan_settings::require_enabled(db)?;
     }
     if goal {
+        if crate::delegation::comparison::trial(db, chat_id)? {
+            return Err(Error::conflict(
+                "Choose this candidate before starting an automatic goal.",
+            ));
+        }
         // The running turn answers another request: the goal starts with its own.
         values.mode = MessageMode::Queue;
     } else if delivery != Delivery::AsRequested {
@@ -1371,6 +1390,7 @@ fn withdraw(db: &Db<'_>, chat_id: &str, message: &Message) -> Result<Value> {
     db.delete(&format!("message-approval:{}", message.id))?;
     crate::admission_priority::forget_plugin_person(db, &message.id)?;
     goals::withdraw(db, chat_id, &message.id)?;
+    crate::delegation::comparison::withdrawn(db, chat_id, &message.id)?;
     db.0.execute(
         "DELETE FROM chat_messages WHERE chat_id=? AND id=?",
         rusqlite::params![chat_id, &message.id],
@@ -1427,6 +1447,13 @@ pub(crate) fn edit_as(
 ) -> Result<Value> {
     let mut chat = conversation(db, chat_id)?;
     if values.is_some() {
+        if crate::delegation::comparison::initial_message(db, chat_id)?.as_deref()
+            == Some(message_id)
+        {
+            return Err(Error::conflict(
+                "A comparison trial's initial task and settings are fixed.",
+            ));
+        }
         authorize_conversation(db, &mut chat, origin)?;
         db.save_conversation(&chat)?;
     }
@@ -1688,6 +1715,7 @@ pub(crate) fn pause_in(db: &Db<'_>, id: &str, paused: bool) -> Result<Value> {
     }
     if !paused {
         db.delete(&held_answers_key(id))?;
+        crate::delegation::comparison::mark_stop(db, id, false)?;
     }
     chat.paused = paused;
     chat.updated_at = now();

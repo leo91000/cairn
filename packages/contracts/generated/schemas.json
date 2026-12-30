@@ -1272,6 +1272,13 @@
           ],
           "default": null
         },
+        "comparisonTaskId": {
+          "description": "Detail only. The generated trial message may be withdrawn but cannot be edited.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "contextUsage": {
           "anyOf": [
             {
@@ -1381,6 +1388,14 @@
         },
         "id": {
           "type": "string"
+        },
+        "isComparison": {
+          "description": "This conversation groups two model trials. Fetch results separately.",
+          "type": "boolean"
+        },
+        "isComparisonTrial": {
+          "description": "Unselected trial. Scheduled messages and automatic goals require selection first.",
+          "type": "boolean"
         },
         "lastActivityAt": {
           "default": null,
@@ -3151,6 +3166,183 @@
           ]
         }
       },
+      "type": "object"
+    },
+    "ComparisonBase": {
+      "additionalProperties": false,
+      "properties": {
+        "branch": {
+          "type": "string"
+        },
+        "revision": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "branch",
+        "revision"
+      ],
+      "type": "object"
+    },
+    "ComparisonCandidate": {
+      "additionalProperties": false,
+      "properties": {
+        "model": {
+          "maxLength": 120,
+          "minLength": 1,
+          "type": "string"
+        },
+        "provider": {
+          "pattern": "^(codex|claude|opencode|antigravity)$",
+          "type": "string"
+        },
+        "reasoning": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "speed": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "provider",
+        "model"
+      ],
+      "type": "object"
+    },
+    "ComparisonResult": {
+      "additionalProperties": false,
+      "properties": {
+        "added": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "canChoose": {
+          "type": "boolean"
+        },
+        "canRetry": {
+          "type": "boolean"
+        },
+        "changedTests": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "chatId": {
+          "type": "string"
+        },
+        "durationMs": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "files": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "humanInput": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "intervened": {
+          "type": "boolean"
+        },
+        "observedModel": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "observedProvider": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "observedSelection": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "observedSpeed": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "queuePaused": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "removed": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "report": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "requested": {
+          "$ref": "#/definitions/ComparisonCandidate"
+        },
+        "state": {
+          "type": "string"
+        },
+        "tests": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "tokens": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "chatId",
+        "requested",
+        "state",
+        "tests",
+        "files",
+        "intervened",
+        "canRetry",
+        "canChoose"
+      ],
       "type": "object"
     },
     "ConfigurePlacementInput": {
@@ -7025,6 +7217,67 @@
       ],
       "type": "object"
     },
+    "ModelComparison": {
+      "additionalProperties": false,
+      "properties": {
+        "branch": {
+          "type": "string"
+        },
+        "candidates": {
+          "items": {
+            "$ref": "#/definitions/ComparisonResult"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": "array"
+        },
+        "chatId": {
+          "type": "string"
+        },
+        "maxConcurrentTasks": {
+          "format": "uint8",
+          "maximum": 2,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "revision": {
+          "type": "string"
+        },
+        "selectedId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "stopped": {
+          "type": "boolean"
+        },
+        "task": {
+          "maxLength": 40000,
+          "minLength": 1,
+          "type": "string"
+        },
+        "tests": {
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 8,
+          "minItems": 1,
+          "type": "array"
+        }
+      },
+      "required": [
+        "chatId",
+        "task",
+        "tests",
+        "branch",
+        "revision",
+        "maxConcurrentTasks",
+        "stopped",
+        "candidates"
+      ],
+      "type": "object"
+    },
     "ModelRoute": {
       "properties": {
         "billing": {
@@ -8681,6 +8934,33 @@
       "additionalProperties": true,
       "type": "object",
       "x-cairn-json-object": true
+    },
+    "PreviewModelComparisonInput": {
+      "additionalProperties": false,
+      "properties": {
+        "agentId": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "candidates": {
+          "items": {
+            "$ref": "#/definitions/ComparisonCandidate"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": "array"
+        },
+        "projectId": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "agentId",
+        "projectId",
+        "candidates"
+      ],
+      "type": "object"
     },
     "ProbeMcpInput": {
       "additionalProperties": false,
@@ -11746,6 +12026,64 @@
       ],
       "type": "object"
     },
+    "StartModelComparisonInput": {
+      "additionalProperties": false,
+      "properties": {
+        "agentId": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "candidates": {
+          "items": {
+            "$ref": "#/definitions/ComparisonCandidate"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": "array"
+        },
+        "maxConcurrentTasks": {
+          "format": "uint8",
+          "maximum": 2,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "projectId": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "requestId": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "revision": {
+          "type": "string"
+        },
+        "task": {
+          "maxLength": 40000,
+          "minLength": 1,
+          "type": "string"
+        },
+        "tests": {
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 8,
+          "minItems": 1,
+          "type": "array"
+        }
+      },
+      "required": [
+        "agentId",
+        "projectId",
+        "candidates",
+        "revision",
+        "requestId",
+        "task",
+        "tests",
+        "maxConcurrentTasks"
+      ],
+      "type": "object"
+    },
     "SwitchChatCodingAgentInput": {
       "additionalProperties": false,
       "properties": {
@@ -12481,6 +12819,35 @@
         "id",
         "revision",
         "connection"
+      ],
+      "type": "object"
+    },
+    "UpdateModelComparisonInput": {
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "pattern": "^(stop|retry|choose)$",
+          "type": "string"
+        },
+        "candidateId": {
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "chatId": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "requestId": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "chatId",
+        "action"
       ],
       "type": "object"
     },
@@ -13331,6 +13698,9 @@
     "CodingAgentSetting": "serialize",
     "CodingAgentSettingChange": "deserialize",
     "CodingAgentSwitch": "deserialize",
+    "ComparisonBase": "deserialize",
+    "ComparisonCandidate": "deserialize",
+    "ComparisonResult": "deserialize",
     "ConfigurePlacementInput": "deserialize",
     "ConfirmChatInput": "deserialize",
     "ConnectAccountInput": "deserialize",
@@ -13459,6 +13829,7 @@
     "MergeAgentsInput": "deserialize",
     "MergeAgentsOutput": "serialize",
     "ModelCatalog": "deserialize",
+    "ModelComparison": "deserialize",
     "ModelRoute": "deserialize",
     "MoveToNodeInput": "deserialize",
     "MoveToNodeOutput": "serialize",
@@ -13513,6 +13884,7 @@
     "PluginProjectPage": "deserialize",
     "PluginSetup": "serialize",
     "PluginWaitData": "deserialize",
+    "PreviewModelComparisonInput": "deserialize",
     "ProbeMcpInput": "deserialize",
     "ProbeMcpOutput": "serialize",
     "ProgramRelease": "serialize",
@@ -13596,6 +13968,7 @@
     "StageSkillUploadInput": "deserialize",
     "StaleDiskCleanup": "deserialize",
     "StaleDisks": "deserialize",
+    "StartModelComparisonInput": "deserialize",
     "SwitchChatCodingAgentInput": "deserialize",
     "TaskCancelInput": "deserialize",
     "TaskStatusInput": "deserialize",
@@ -13612,6 +13985,7 @@
     "UpdateChatFollowupInput": "deserialize",
     "UpdateChatGoalInput": "deserialize",
     "UpdateMcpInput": "deserialize",
+    "UpdateModelComparisonInput": "deserialize",
     "UpdateNodeInput": "deserialize",
     "UpdateNodeStorageInput": "deserialize",
     "UpdateSkillSourceInput": "deserialize",

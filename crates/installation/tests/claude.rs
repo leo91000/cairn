@@ -1396,9 +1396,11 @@ async fn steering_submitted_after_wait_started_needs_its_own_reply() {
 async fn streaming_tools_receipts_resume_and_no_replay_after_completion() {
     let root = TempDir::new().unwrap();
     let c = setup(&root);
-    let p = plan(&root, "Inspect the workspace");
+    let mut p = plan(&root, "Inspect the workspace");
+    p["comparison"] = true.into();
     let (result, events) = run_to_end(&c, p.clone()).await;
     result.unwrap();
+    assert!(events.iter().any(|e| e["type"] == "comparison.accepted"));
     assert!(events.iter().any(|e| e["type"] == "thread.started"));
     assert!(events.iter().any(|e| e["type"] == "item.updated"));
     assert!(
@@ -1411,7 +1413,11 @@ async fn streaming_tools_receipts_resume_and_no_replay_after_completion() {
             .iter()
             .any(|e| e["type"] == "chat.delivered" && e["messageId"] == "original")
     );
-    run_to_end(&c, p.clone()).await.0.unwrap();
+    let mut replacement = p.clone();
+    replacement["model"] = "sonnet".into();
+    let (result, replayed) = run_to_end(&c, replacement).await;
+    result.unwrap();
+    assert!(!replayed.iter().any(|e| e["type"] == "comparison.accepted"));
     let invocations = || std::fs::read_to_string(c.home.join(".claude/invocations.jsonl")).unwrap();
     assert_eq!(invocations().lines().count(), 1);
     let mut next = p;

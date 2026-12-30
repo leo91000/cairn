@@ -313,6 +313,13 @@ fn main() {
         ListChatsOutput,
         DeleteChatMessageOutput,
         ConversationId,
+        ComparisonCandidate,
+        PreviewModelComparisonInput,
+        ComparisonBase,
+        StartModelComparisonInput,
+        UpdateModelComparisonInput,
+        ModelComparison,
+        ComparisonResult,
         CreateChatInput,
         ChatInput,
         PlanApproval,
@@ -382,6 +389,10 @@ fn main() {
         POST "/chats/{chatId}/side-questions/{sideQuestionId}/cancel" => cancelChatSideQuestion(ChatSideQuestionInput) -> ChatSideQuestion;
         GET "/settings/conversations" => getConversationRetention(GetConversationRetentionInput) -> ConversationRetention;
         PUT "/settings/conversations" => setConversationRetention(SetConversationRetentionInput) -> ConversationRetention;
+        POST "/chats/comparison/preview" => previewModelComparison(PreviewModelComparisonInput) -> ComparisonBase;
+        POST "/chats/comparison" => startModelComparison(StartModelComparisonInput) -> ModelComparison;
+        GET "/chats/{chatId}/comparison" => getModelComparison(ChatInput) -> ModelComparison;
+        POST "/chats/{chatId}/comparison" => updateModelComparison(UpdateModelComparisonInput) -> ModelComparison;
         POST "/chats" => createChat(CreateChatInput) -> Chat;
         GET "/chats/{chatId}" => getChat(ChatInput) -> Chat;
         POST "/chats/{chatId}/messages" => sendChatMessage(SendChatMessageInput) -> ChatMessage, {"bodyField": "message"};

@@ -69,6 +69,10 @@ fn agent(run: &Value) -> (String, Value) {
 
 /// Prompt instructions from every package granting this run's agent, one paragraph each.
 pub async fn instructions(s: &Service, run: &Value) -> Result<String> {
+    if run["snapshot"]["delegation"] == "comparison" {
+        return Ok(String::new());
+    }
+
     let agent_id = text(&run["snapshot"]["agent"], "id");
     let packages = granted(s, agent_id, None, Some((Kind::Instructions, ""))).await?;
     let mut paragraphs = Vec::new();
@@ -325,6 +329,10 @@ pub async fn command(s: &Service, bearer: &str, input: &Value) -> Result<Value> 
 /// Tool definitions for the run's agent, as Cairn MCP lists them.
 pub async fn tools(s: &Service, bearer: &str) -> Result<Vec<Value>> {
     let run = authorize(s, bearer).await?;
+    if run["snapshot"]["delegation"] == "comparison" {
+        return Ok(Vec::new());
+    }
+
     let (agent_id, _) = agent(&run);
     let mut output = Vec::new();
     for (package, _) in granted(s, &agent_id, None, None).await? {
@@ -357,6 +365,12 @@ pub async fn call_tool(
     input: &Value,
 ) -> Result<Option<Value>> {
     let run = authorize(s, bearer).await?;
+    if run["snapshot"]["delegation"] == "comparison" {
+        return Err(Error::forbidden(
+            "Plugin tools are unavailable during a model comparison.",
+        ));
+    }
+
     let (agent_id, agent) = agent(&run);
     let Some((package, instances)) = granted(s, &agent_id, None, Some((Kind::Tool, name)))
         .await?

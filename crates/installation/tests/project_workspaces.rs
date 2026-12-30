@@ -652,6 +652,48 @@ fn tool_names(listing: &Value) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn comparison_plan_turns_only_offer_question_tools() {
+    let (_root, s, _) = fixture().await;
+    let (_, mut run) = run(&s, Value::Null, MAIN_AGENT_ID).await;
+    run["snapshot"]["delegation"] = "comparison".into();
+    patch_run(
+        &s,
+        &run,
+        json!({
+            "status": RunStatus::Running,
+            "snapshot": run["snapshot"],
+            "chatExecution": { "messageId": "trial-plan", "text": "Plan", "plan": true },
+        }),
+    )
+    .await;
+    let mut trial = s.store.run(text(&run, "chatId")).await.unwrap();
+    let token = run_token(&s, &trial).await;
+    let listing = workspace_rpc(&s, &token, "tools/list", json!({})).await;
+    assert_eq!(
+        tool_names(&listing),
+        ["ask_questions", "pending_questions", "withdraw_question"]
+    );
+
+    let denied = workspace_rpc(
+        &s,
+        &token,
+        "tools/call",
+        json!({ "name": "report_outcome", "arguments": { "status": "completed" } }),
+    )
+    .await;
+    assert_eq!(denied["result"]["isError"], true);
+    assert!(denied.to_string().contains("plan turn"));
+
+    trial["isolated"] = true.into();
+    let prompt = cairn_installation::run_output::prompt(&trial, true);
+    assert!(prompt.contains("without modifying files"));
+    assert!(!prompt.contains("outcome reporting"));
+    assert!(!prompt.contains("report blocked"));
+    trial["chatExecution"]["plan"] = false.into();
+    assert!(cairn_installation::run_output::prompt(&trial, true).contains("outcome reporting"));
+}
+
+#[tokio::test]
 async fn plan_turns_list_and_call_only_workspace_tools_without_effects() {
     let (_root, s, _) = fixture().await;
     let (chat, run) = run(&s, Value::Null, MAIN_AGENT_ID).await;

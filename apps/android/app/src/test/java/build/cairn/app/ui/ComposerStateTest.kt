@@ -9,7 +9,9 @@ import androidx.test.core.app.ApplicationProvider
 import build.cairn.app.data.*
 import build.cairn.app.initializeSynchronousWorkManager
 import build.cairn.contracts.ChatFallback
+import build.cairn.contracts.ComparisonCandidate
 import build.cairn.contracts.PlanApproval
+import build.cairn.contracts.StartModelComparisonInput
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -913,6 +915,81 @@ class ComposerStateTest {
         vm.claimDraftPage(KEY, "replacement")
         assertNull(vm.dictations[KEY])
         assertNull(vm.visualDraft)
+    }
+
+    @Test
+    fun `a comparison requires text alone and only acknowledges that text after rotation`() {
+        val request =
+            StartModelComparisonInput(
+                agentId = MAIN_AGENT_ID,
+                projectId = CREATED,
+                candidates =
+                    listOf(
+                        ComparisonCandidate("alpha", "codex"),
+                        ComparisonCandidate("beta", "claude"),
+                    ),
+                revision = "1".repeat(40),
+                requestId = QUEUED,
+                task = "Bonjour",
+                tests = listOf("test"),
+                maxConcurrentTasks = 1,
+            )
+        val original = composer(" Bonjour ").apply { project = CREATED }
+        original.persist(vm, KEY, vm.draftScope, PAGE)
+        fun blocked() {
+            assertThrows(IllegalArgumentException::class.java) {
+                original.reserveComparison(vm, KEY, request, open = true)
+            }
+            assertTrue(original.submissionId.isEmpty())
+        }
+
+        val voice = VoiceDraft(CREATED, null, null, original.text, 0)
+        vm.dictations.start(KEY, voice, "", { false }) { _, _ -> error("No audio") }
+        blocked()
+        vm.dictations.cancel(KEY)
+
+        val bitmap =
+            android.graphics.Bitmap.createBitmap(2, 2, android.graphics.Bitmap.Config.ARGB_8888)
+        val capture = VisualDraft(KEY, null, pinned = VisualFrame(bitmap))
+        vm.visualDraft = capture
+        blocked()
+        vm.visualDraft = null
+        val file = staged("new")
+        original.attachments = listOf(file)
+        blocked()
+        original.attachments = emptyList()
+        original.rejected = listOf(RejectedAttachment("id", "file", "text/plain", "invalid"))
+        blocked()
+        original.rejected = emptyList()
+
+        val receipt = original.reserveComparison(vm, KEY, request, open = true)
+        val rotated = ComposerState(vm.chatDrafts.getValue(KEY))
+        assertEquals(receipt.id, rotated.submissionId)
+        assertEquals(request, rotated.comparison)
+        vm.visualDraft = capture
+        assertThrows(IllegalArgumentException::class.java) {
+            original.requireComparisonDraft(vm, KEY, request)
+        }
+        vm.visualDraft = null
+        original.requireComparisonDraft(vm, KEY, request)
+
+        rotated.field.setTextAndPlaceCursorAtEnd("Bonsoir")
+        rotated.attachments = listOf(file)
+        rotated.persist(vm, KEY, vm.draftScope, PAGE)
+        vm.visualDraft = capture
+        vm.draftSent(KEY, receipt, open = false)
+        original.acknowledge(receipt)
+        rotated.persist(vm, KEY, vm.draftScope, PAGE)
+
+        assertTrue(original.isEmpty)
+        assertNull(original.comparison)
+        assertSame(capture, vm.visualDraft)
+        for (draft in listOf(rotated.draft(PAGE), vm.chatDrafts.getValue(KEY))) {
+            assertEquals("Bonsoir", draft.text)
+            assertEquals(listOf(file), draft.attachments)
+            assertNull(draft.comparison)
+            assertTrue(draft.submissionId.isEmpty())
+        }
     }
 
     @Test

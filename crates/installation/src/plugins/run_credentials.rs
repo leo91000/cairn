@@ -471,6 +471,14 @@ async fn for_run_with(
     } else {
         None
     };
+    // A trial starts from the manager's frozen seed. Do not even render a
+    // supplier's secrets (or trigger OAuth refresh) for its workspace.
+    if run.is_some_and(|run| run["snapshot"]["delegation"] == "comparison") {
+        if let Some((authority, _)) = fetch_authority {
+            authority.recheck(s).await?;
+        }
+        return Ok(credentials);
+    }
     for (package, owned) in instances(s).await? {
         let (agent, plugin) = (agent_id.to_owned(), package.manifest.id.clone());
         let supplier = s
@@ -699,11 +707,20 @@ pub(crate) async fn for_refresh(
     agent: &Value,
     project: &Value,
 ) -> Result<(Vec<GitAccess>, Authorization)> {
+    for_project(s, agent, project, Authority::default()).await
+}
+
+pub(crate) async fn for_project(
+    s: &Service,
+    agent: &Value,
+    project: &Value,
+    caller: Authority,
+) -> Result<(Vec<GitAccess>, Authorization)> {
     let agent_id = text(agent, "id").to_owned();
     let agent_revision = text(agent, "revision").to_owned();
     let id = text(project, "id").to_owned();
     let revision = text(project, "revision").to_owned();
-    let authority = Authority::default().with_guard(move |db| {
+    let authority = caller.with_guard(move |db| {
         if db
             .agent(&agent_id)?
             .is_none_or(|current| current.revision != agent_revision)
@@ -715,6 +732,14 @@ pub(crate) async fn for_refresh(
         }
         Ok(())
     });
+    if project["sourceMode"] == "local" {
+        // Reading the registered branch needs no supplier or OAuth refresh.
+        // Keep the caller, project and profile checks up to publication.
+        let authorization = Authorization::new(s, authority, &RunCredentials::default());
+        authorization.recheck().await?;
+        return Ok((Vec::new(), authorization));
+    }
+
     let credentials = for_run_with(
         s,
         text(agent, "id"),
@@ -758,6 +783,58 @@ mod tests {
             username: "x-access-token".into(),
             password: password.into(),
         }
+    }
+
+    #[tokio::test]
+    async fn local_comparison_does_not_prepare_granted_credential_suppliers() {
+        use crate::{common::git, config::MAIN_AGENT_ID, plugin_grant_fixture::Fixture};
+
+        let fixture = Fixture::new().await;
+        let s = &fixture.s;
+        let source = s.config.workspace_roots[0].join("comparison");
+        std::fs::create_dir(&source).unwrap();
+        git(&source, &["init", "-b", "main"]);
+        git(&source, &["commit", "--allow-empty", "-m", "Local"]);
+        let input = serde_json::from_value(json!({
+            "settings": { "name": "Local comparison", "path": source, "sourceMode": "local" },
+        }))
+        .unwrap();
+        let project = s.create_project(input, None, |_| Ok(())).await.unwrap();
+        let current = fixture.api("GET", json!({})).await.unwrap();
+        fixture
+            .api(
+                "PUT",
+                json!({
+                    "agentId": MAIN_AGENT_ID,
+                    "revision": current["revision"],
+                    "grants": [{
+                        "instanceId": fixture.instance,
+                        "access": { "type": "full" },
+                    }],
+                    "runCredentialInstances": [fixture.instance],
+                }),
+            )
+            .await
+            .unwrap();
+        let agent = s
+            .store
+            .read(|db| db.agent_snapshot(MAIN_AGENT_ID))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut selected = serde_json::to_value(project).unwrap();
+        let (git, local) = for_project(s, &agent, &selected, Authority::default())
+            .await
+            .unwrap();
+        assert!(git.is_empty());
+        assert!(local.credentials.authorizations.is_empty());
+
+        selected["sourceMode"] = "remote".into();
+        let (_, remote) = for_project(s, &agent, &selected, Authority::default())
+            .await
+            .unwrap();
+        assert!(!remote.credentials.authorizations.is_empty());
+        s.shutdown.cancel();
     }
 
     #[test]

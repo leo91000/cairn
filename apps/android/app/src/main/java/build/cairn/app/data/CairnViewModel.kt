@@ -276,7 +276,8 @@ internal constructor(
     internal fun draftSent(key: String, receipt: DraftReceipt, open: Boolean) {
         val held = chatDrafts[key]?.takeIf { it.submissionId == receipt.id } ?: return
         receipts[key] = receipt
-        discardComposerTools(key)
+        // A text-only comparison cannot have submitted any pending capture or dictation.
+        if (!receipt.isComparison) discardComposerTools(key)
         chatDrafts[key] =
             receipt.remaining(held).copy(page = if (open || held.page == null) held.page else "")
         if (!open) draftRevision++
@@ -303,6 +304,8 @@ internal constructor(
 
     /** Conversations whose first message left after another page of the same draft took over. */
     val sentDrafts = androidx.compose.runtime.mutableStateMapOf<String, String>()
+
+    internal val comparisonReceipts = ComparisonReceipts(application)
 
     fun showDraft(key: String) {
         shownDrafts[key] = (shownDrafts[key] ?: 0) + 1
@@ -1325,6 +1328,7 @@ internal constructor(
                 Analytics.reset()
                 connection = null
                 mutable.update { Workspace(ready = true, origin = it.origin, busy = it.busy) }
+                comparisonReceipts.clear()
             }
         }
     }
@@ -1578,6 +1582,8 @@ data class ChatDraft(
     val page: String? = null,
     /** The conversation already created for this first message, which has yet to reach it. */
     val created: String? = null,
+    /** An unacknowledged comparison launch, including its retry identity and pinned base. */
+    val comparison: build.cairn.contracts.StartModelComparisonInput? = null,
     /** Nobody chose the target's agent: it was only proposed, before the lists loaded. */
     val agentProposed: Boolean = false,
 ) {
@@ -1591,6 +1597,7 @@ data class ChatDraft(
  */
 internal class DraftReceipt(sent: ChatDraft) {
     val id = sent.submissionId
+    val isComparison = sent.comparison != null
     private val body = fingerprint(sent.text)
     private val attachments = sent.attachments.mapTo(mutableSetOf()) { it.attachment.id }
     private val rejected = sent.rejected.mapTo(mutableSetOf()) { it.id }
@@ -1612,6 +1619,7 @@ internal class DraftReceipt(sent: ChatDraft) {
             submissionModel = "",
             submissionMovedKey = "",
             created = null,
+            comparison = null,
         )
     }
 }

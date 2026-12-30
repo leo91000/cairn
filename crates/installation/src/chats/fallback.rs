@@ -341,6 +341,7 @@ pub(super) fn undo(db: &Db<'_>, chat: &str) -> Result<()> {
 /// model that stopped follows the conversation, as does the turn's own, which can still come
 /// back to its author. Any other choice stays, as does a plan the fallback cannot keep.
 pub(super) fn carry_queue(db: &Db<'_>, chat: &str, turn: &str, applied: &Applied) -> Result<()> {
+    crate::delegation::comparison::record_selection(db, chat)?;
     let from = &applied.from;
     let source = Provider::from(from.provider);
     let fallback = target(&applied.to)?;

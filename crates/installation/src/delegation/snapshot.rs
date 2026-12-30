@@ -38,6 +38,9 @@ pub(crate) struct Seed {
     revision: String,
     bytes: u64,
     extra: Vec<String>,
+    /// A comparison contains only the shallow commit pack, with no working edits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    commit: Option<String>,
 }
 
 pub(super) struct Pending {
@@ -60,11 +63,12 @@ impl Pending {
                 revision: revision.into(),
                 bytes,
                 extra: extra.to_vec(),
+                commit: None,
             },
         })
     }
 
-    pub(super) fn commit(self, db: &Db<'_>, chat: &str) -> Result<()> {
+    fn reserve(&self, db: &Db<'_>, count: usize) -> Result<PathBuf> {
         let parent = self.file.path().parent().ok_or_else(invalid)?.to_owned();
         let existing = db.keys(PREFIX)?;
         // A filesystem publication can precede a failed SQLite commit. Every
@@ -88,11 +92,46 @@ impl Pending {
             .iter()
             .map(|(_, seed)| seed["bytes"].as_u64().unwrap_or(MAX_BYTES))
             .sum::<u64>();
-        if existing.len() >= 128 || bytes + self.seed.bytes > 2 * 1024 * 1024 * 1024 {
+        if existing.len() + count > 128
+            || bytes + count as u64 * self.seed.bytes > 2 * 1024 * 1024 * 1024
+        {
             return Err(Error::too_large(
                 "This installation has reached its retained project snapshot limit (128 snapshots or 2 GiB).",
             ));
         }
+        Ok(parent)
+    }
+
+    /// The manager owns both immutable links. Workspace preparation imports
+    /// each pack into a new repository, never linking files into either guest.
+    pub(super) fn commit_comparison(
+        mut self,
+        db: &Db<'_>,
+        children: [&str; 2],
+        commit: String,
+    ) -> Result<()> {
+        let parent = self.reserve(db, children.len())?;
+        self.seed.commit = Some(commit);
+        for child in children {
+            uuid(child)?;
+            db.set_as(&key(child), &self.seed, None)?;
+        }
+        let [first, second] = children.map(|id| parent.join(id));
+        fs::hard_link(self.file.path(), &first)?;
+        if let Err(error) = fs::hard_link(self.file.path(), &second) {
+            fs::remove_file(first)?;
+            return Err(error.into());
+        }
+        if let Err(error) = crate::platform::fs::sync_directory(parent) {
+            fs::remove_file(first)?;
+            fs::remove_file(second)?;
+            return Err(error.into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn commit(self, db: &Db<'_>, chat: &str) -> Result<()> {
+        let parent = self.reserve(db, 1)?;
         self.file
             .persist_noclobber(parent.join(chat))
             .map_err(|error| Error::from(error.error))?;
@@ -110,13 +149,17 @@ pub(crate) async fn preparation_run<'a>(
     store: &Store,
     run: &'a serde_json::Value,
 ) -> Result<Cow<'a, serde_json::Value>> {
+    let comparing = run["snapshot"]["delegation"] == "comparison";
     let Some(marker) = run.get("delegatedProject") else {
+        if comparing {
+            return Err(invalid());
+        }
         return Ok(Cow::Borrowed(run));
     };
     let chat = crate::validation::text(run, "chatId");
     uuid(chat)?;
     let seed: Seed = store.kv_as(&key(chat)).await?.ok_or_else(invalid)?;
-    if marker["project"] != seed.project {
+    if marker["project"] != seed.project || (comparing && seed.commit.is_none()) {
         return Err(invalid());
     }
     let mut prepared = run.clone();
@@ -449,7 +492,7 @@ fn valid_link(target: &str) -> bool {
             .all(|part| part != ".." && !private_component(part.as_bytes()))
 }
 
-fn git_command(checkout: &Path, args: &[&str], stdin: Stdio) -> Command {
+pub(super) fn git_command(checkout: &Path, args: &[&str], stdin: Stdio) -> Command {
     let mut command = tokio::process::Command::new("git");
     command
         .args(args)
@@ -574,7 +617,15 @@ pub(super) async fn restore(file: File, target: &Path, extra: Vec<String>) -> Re
     .await
     .map_err(Error::internal)??;
     let (staging, (head, index)) = staging;
-    let checkout = staging.path().join("checkout");
+    let pack = File::open(staging.path().join("history.pack"))?;
+    let checkout = import_history(staging.path(), &head, pack).await?;
+    restore_index(&checkout, &head, &index).await?;
+    tokio::fs::rename(checkout, target).await?;
+    Ok(head)
+}
+
+async fn import_history(staging: &Path, head: &str, pack: File) -> Result<PathBuf> {
+    let checkout = staging.join("checkout");
     let format = if head.len() == 64 {
         "--object-format=sha256"
     } else {
@@ -589,11 +640,10 @@ pub(super) async fn restore(file: File, target: &Path, extra: Vec<String>) -> Re
     .await?;
     // Strict indexing must know which commit parents are deliberately absent.
     // Old captures omit this file and still require complete connectivity.
-    let shallow = staging.path().join("shallow");
+    let shallow = staging.join("shallow");
     if shallow.try_exists()? {
         tokio::fs::rename(shallow, checkout.join(".git/shallow")).await?;
     }
-    let pack = File::open(staging.path().join("history.pack"))?;
     git(
         &checkout,
         &[
@@ -616,14 +666,31 @@ pub(super) async fn restore(file: File, target: &Path, extra: Vec<String>) -> Re
     .await?;
     git(
         &checkout,
-        &["update-ref", "--no-deref", "HEAD", &head],
+        &["update-ref", "--no-deref", "HEAD", head],
         Stdio::null(),
         &[],
     )
     .await?;
-    restore_index(&checkout, &head, &index).await?;
+    Ok(checkout)
+}
+
+async fn restore_comparison(file: File, target: &Path, head: &str) -> Result<()> {
+    if !matches!(head.len(), 40 | 64) || !digest(head, head.len()) {
+        return Err(invalid());
+    }
+    let staging = tempfile::tempdir_in(target.parent().ok_or_else(invalid)?)?;
+    tokio::fs::create_dir(staging.path().join("checkout")).await?;
+    tokio::fs::write(staging.path().join("shallow"), format!("{head}\n")).await?;
+    let checkout = import_history(staging.path(), head, file).await?;
+    git(
+        &checkout,
+        &["read-tree", "--reset", "-u", head],
+        Stdio::null(),
+        &[],
+    )
+    .await?;
     tokio::fs::rename(checkout, target).await?;
-    Ok(head)
+    Ok(())
 }
 
 pub(crate) async fn materialize(
@@ -647,5 +714,10 @@ pub(crate) async fn materialize(
     if file.metadata()?.len() != seed.bytes || seed.bytes > MAX_BYTES {
         return Err(invalid());
     }
+    if let Some(head) = seed.commit {
+        restore_comparison(file, target, &head).await?;
+        return Ok(Some(head));
+    }
+
     Ok(Some(restore(file, target, seed.extra).await?))
 }

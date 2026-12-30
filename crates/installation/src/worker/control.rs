@@ -300,6 +300,9 @@ pub(crate) fn stop_descendants_in(
             || db.has_pending_messages(&child)?
             || crate::chats::followups::has_scheduled(db, &child)?
             || pending_continuation(db, &child)?
+            // A trial can finish its provider turn while still awaiting input.
+            || (crate::delegation::comparison::trial(db, &child)?
+                && db.pending_question_summary(&child)?.0 > 0)
             // Held by a question, a goal would start turns again once it closes.
             || crate::chats::goals::is_active(db, &child)?
         {
@@ -323,6 +326,7 @@ pub(crate) fn stop_chat_in(
     crate::chats::hold_queued_answers(db, id)?;
     crate::chats::goals::pause(db, id)?;
     let chat = crate::chats::pause_in(db, id, true)?;
+    crate::delegation::comparison::mark_stop(db, id, true)?;
     let chat_id = text(&chat, "id");
     stop_turn_in(db, chat_id, executing.contains(chat_id))?;
     required(db.conversation_boundary(id)?, "Chat not found")
@@ -771,6 +775,7 @@ pub(crate) fn requeue(
             ));
         }
         crate::resume_selection::validate_preserved_model(&run, selection)?;
+        crate::delegation::comparison::record_selection(db, id)?;
         let mut snapshot: ConversationSnapshot = serde_json::from_value(run["snapshot"].clone())?;
         if !selection.preserve_model {
             snapshot.agent.settings.model.clone_from(&selection.model);
@@ -918,6 +923,9 @@ pub(crate) fn requeue(
         patch.boundary.as_mut().unwrap()["chatExecution"] = serde_json::to_value(execution)?;
     }
     db.change_run(id, patch)?;
+    // Resuming a turn leaves follow-ups paused. The next question or failure
+    // belongs to the new attempt even while its queue remains on hold.
+    crate::delegation::comparison::mark_stop(db, id, false)?;
     let result = required(db.run(id)?, "Run not found")?;
     let previous_turn = json!({
         "status": state.status.as_str(),

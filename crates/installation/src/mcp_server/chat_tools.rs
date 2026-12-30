@@ -6,7 +6,6 @@ use crate::{
     config::now,
     conversation_lifecycle::require_active,
     error::{Error, Result, required},
-    installation_mcp::management_authorization,
     service::Service,
     store::Db,
     validation::text,
@@ -42,6 +41,9 @@ fn summary(chat: &Value) -> Result<Value> {
         "readAt",
         "turnReturned",
         "pendingQuestions",
+        "isComparison",
+        "isComparisonTrial",
+        "comparisonTaskId",
         "requestedBy",
         "requester",
         "contextUsage",
@@ -398,7 +400,7 @@ fn timeline(db: &Db<'_>, args: &Value) -> Result<Value> {
 }
 
 /// Pauses or resumes the conversation, replaying a stopped or failed turn when needed.
-async fn set_paused(
+pub(crate) async fn set_paused(
     s: &Arc<Service>,
     chat_id: String,
     paused: bool,
@@ -406,7 +408,7 @@ async fn set_paused(
     commit_authority: crate::authorization::Authorization,
 ) -> Result<Value> {
     let check = authorize.clone();
-    let record = s
+    let replay = s
         .store
         .read({
             let chat_id = chat_id.clone();
@@ -416,22 +418,35 @@ async fn set_paused(
                 if chat.lifecycle != cairn_contracts::ConversationLifecycle::Active {
                     return Err(Error::conflict("This conversation has been deleted."));
                 }
-                let waiting = match db.run(&chat_id)? {
-                    Some(run) => chats::skips_replay(db, &chat_id, &run)?,
-                    None => false,
+
+                if paused || chat.cancelled_by_deletion {
+                    return Ok(None);
+                }
+                let Some(record) = db
+                    .run_record(&chat_id)?
+                    .filter(|r| r.state.status.is_resumable())
+                else {
+                    return Ok(None);
                 };
-                Ok((chat, db.run_state(&chat_id)?, waiting))
+
+                // A message written since the turn stopped starts the next turn instead of a replay.
+                let run = record.wire()?;
+                Ok((!chats::skips_replay(db, &chat_id, &run)?).then_some(run))
             }
         })
         .await?;
-    // A message written since the turn stopped starts the next turn instead of a replay.
-    if !paused
-        && !record.0.cancelled_by_deletion
-        && !record.2
-        && let Some(run) = record.1.filter(|run| run.status.is_resumable())
-    {
+    if let Some(run) = replay {
+        let mut resume = crate::worker::ResumeSelectionContext::default();
+        if run["snapshot"]["delegation"] == "comparison" {
+            // Bind catalog discovery to the failed trial turn that authorized the retry.
+            resume.expected_turn_id = run["chatExecution"]["messageId"]
+                .as_str()
+                .map(str::to_owned);
+            resume.saved_auto_catalog =
+                crate::resume_selection::saved_opencode_auto_catalog(s, &run).await;
+        }
         s.worker
-            .resume_live(s, &run.chat_id, commit_authority.clone())
+            .resume_selected_live(s, &chat_id, resume, commit_authority.clone())
             .await?;
     }
     let result = s
@@ -450,7 +465,7 @@ pub(crate) async fn invoke(
     s: &Arc<Service>,
     operation: ChatOperationId,
     args: Value,
-    bearer: Option<&str>,
+    management: impl Future<Output = Result<crate::authorization::Authorization>>,
     reader: Option<String>,
     member_account: Option<String>,
     delivery: chats::Delivery,
@@ -465,7 +480,9 @@ pub(crate) async fn invoke(
         || (operation == ChatOperationId::UpdateChatGoal && args["action"] == "resume");
     if origin.known() {
         match operation {
-            ChatOperationId::CreateChat => {
+            ChatOperationId::CreateChat
+            | ChatOperationId::StartModelComparison
+            | ChatOperationId::PreviewModelComparison => {
                 crate::native::policy::refresh_agent(s, text(&args, "agentId")).await?;
             }
             ChatOperationId::ForkChat
@@ -487,7 +504,7 @@ pub(crate) async fn invoke(
             _ => {}
         }
     }
-    let management = management_authorization(s, bearer).await?;
+    let management = management.await?;
     let control_id = control.then(|| text(&args, "chatId").to_owned());
     let commit_id = control_id.clone();
     let control_origin = origin.clone();
@@ -500,7 +517,10 @@ pub(crate) async fn invoke(
     });
     let authorize = if let Some(account) = member_account {
         match operation {
-            ChatOperationId::CreateChat => {
+            ChatOperationId::UpdateModelComparison if args["action"] == "stop" => authorize,
+            ChatOperationId::CreateChat
+            | ChatOperationId::StartModelComparison
+            | ChatOperationId::PreviewModelComparison => {
                 let agent = args["agentId"]
                     .as_str()
                     .unwrap_or(crate::config::MAIN_AGENT_ID)
@@ -515,7 +535,8 @@ pub(crate) async fn invoke(
                     crate::agent_access::authorize_member_chat_agent_in(db, &account, &chat_id)
                 })
             }
-            ChatOperationId::UpdateChatFollowup
+            ChatOperationId::UpdateModelComparison
+            | ChatOperationId::UpdateChatFollowup
             | ChatOperationId::SendChatMessage
             | ChatOperationId::ResolveChatDelivery
             | ChatOperationId::ReadChatReview
@@ -566,6 +587,7 @@ pub(crate) async fn invoke(
             | ChatOperationId::SetChatShare
             | ChatOperationId::RevokeChatShare
             | ChatOperationId::UploadChatAttachment
+            | ChatOperationId::GetModelComparison
             | ChatOperationId::ManageSecretRequests
             | ChatOperationId::GetConversationRetention
             | ChatOperationId::SetConversationRetention => authorize,
@@ -585,6 +607,19 @@ pub(crate) async fn invoke(
             })
     };
     match operation {
+        ChatOperationId::StartModelComparison
+        | ChatOperationId::PreviewModelComparison
+        | ChatOperationId::GetModelComparison
+        | ChatOperationId::UpdateModelComparison => {
+            Box::pin(crate::delegation::comparison::invoke(
+                s,
+                operation,
+                args,
+                commit_authority,
+                origin,
+            ))
+            .await
+        }
         ChatOperationId::GetChatCodingAgentOptions => {
             chats::coding_agent::options_live(s, text(&args, "chatId"), authorize).await
         }

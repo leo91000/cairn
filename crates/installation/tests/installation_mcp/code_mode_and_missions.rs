@@ -142,6 +142,31 @@ async fn plan_turns_only_read_the_installation() {
 }
 
 #[tokio::test]
+async fn public_comparison_mutations_challenge_for_the_missing_run_scope() {
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    for operation in ["start_model_comparison", "update_model_comparison"] {
+        let denied = public_call(
+            &s,
+            &["read", "manage"],
+            "execute",
+            json!({
+                "code": format!("return await cairn.{operation}(input);"),
+                "input": {},
+            }),
+        )
+        .await;
+        assert_eq!(denied["result"]["isError"], true, "{operation}: {denied}");
+        assert!(
+            denied["result"]["_meta"]["mcp/www_authenticate"]
+                .as_str()
+                .is_some_and(|challenge| challenge.contains(r#"scope="run""#)),
+            "{operation}: {denied}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn code_mode_checks_each_operations_scopes_and_revocation_without_rolling_back_prior_effects()
 {
     let root = TempDir::new().unwrap();

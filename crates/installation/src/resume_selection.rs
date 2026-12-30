@@ -174,6 +174,24 @@ fn is_claude_direct_default_alias(row: &Value, resolved_model: &str) -> bool {
         .is_some_and(|family| strip_context_variant(&lower_model) == family)
 }
 
+/// Compare known direct aliases without rewriting the launch selection.
+/// A hybrid mode such as opusplan may also name its planning model here.
+pub(crate) fn claude_comparison_model<'a>(catalog: &'a Value, model: &'a str) -> &'a str {
+    let Some(row) = catalog["models"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["model"] == model))
+    else {
+        return model;
+    };
+    let resolved = text(row, "resolvedModel");
+    if !resolved.is_empty() && (model == "default" || is_claude_direct_default_alias(row, resolved))
+    {
+        resolved
+    } else {
+        model
+    }
+}
+
 fn model_row<'a>(
     catalog: &'a Value,
     provider: Provider,
@@ -201,6 +219,30 @@ fn model_row<'a>(
         .iter()
         .find(|row| row["hidden"] != true && is_claude_direct_default_alias(row, model));
     Some((direct_alias.unwrap_or(claude_default), None))
+}
+
+/// A new comparison can never rely on the saved-alias exception for a resume.
+pub(crate) fn validate_comparison_settings(
+    provider: Provider,
+    engine: &Value,
+    catalog: &Value,
+) -> Result<()> {
+    let mut selection = ResumeExecutionSelection {
+        model: text(engine, "model").into(),
+        reasoning: text(engine, "reasoning").into(),
+        speed: text(engine, "speed").into(),
+        preserve_model: false,
+    };
+    if !selection.speed.is_empty()
+        && selection.speed != crate::models::STANDARD_SPEED
+        && !model_row(catalog, provider, &selection.model)
+            .is_some_and(|(row, _)| row["serviceTiers"].is_array())
+    {
+        // Old cached rows without tier metadata can resume a saved turn
+        // but cannot establish a distinct speed for a new comparison.
+        return Err(Error::bad("Choose a speed offered for this model."));
+    }
+    validate_catalog(provider, &Value::Null, &mut selection, catalog)
 }
 
 fn validate_catalog(

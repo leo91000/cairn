@@ -1010,6 +1010,9 @@ impl Turn<'_> {
                 json!({ "type": "chat.delivered", "messageId": id }),
             )
             .await?;
+            if let Some(event) = crate::coding_agent::comparison_accepted(self.plan, id) {
+                emit(&self.events, event).await?;
+            }
         }
         Ok(())
     }
@@ -2026,7 +2029,7 @@ async fn execute(
         receipt.prepared_session = Some(conversation.clone());
         receipt.save(&receipt_path).await?;
     }
-    if mode == Mode::Plan
+    if (mode == Mode::Plan || plan["comparison"] == true)
         && let Some(path) = super::repository_commands(Path::new(text(&plan, "cwd")))
     {
         return Err(super::repository_commands_refusal(&path));

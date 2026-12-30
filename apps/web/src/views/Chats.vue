@@ -8,6 +8,7 @@ import type {
 import type { ChatGoalAction } from '../../../../packages/contracts/generated/typescript/ChatGoalAction'
 import type { ChatMessageInput } from '../../../../packages/contracts/generated/typescript/ChatMessageInput'
 import type { ResumeExecutionSelection } from '../../../../packages/contracts/generated/typescript/ResumeExecutionSelection'
+import type { StartModelComparisonInput } from '../../../../packages/contracts/generated/typescript/StartModelComparisonInput'
 import type { SeenMove } from '../chat-fallback'
 import type { LiveWait } from '../chat-wait'
 import type { ConversationAction } from '../components/ConversationPanel.vue'
@@ -39,6 +40,7 @@ import { resumeChat } from '../../../../packages/contracts/generated/resumeChat'
 import { resumeChatWait } from '../../../../packages/contracts/generated/resumeChatWait'
 import { sendChatMessage } from '../../../../packages/contracts/generated/sendChatMessage'
 import { setChatPaused } from '../../../../packages/contracts/generated/setChatPaused'
+import { startModelComparison } from '../../../../packages/contracts/generated/startModelComparison'
 import { stopChat } from '../../../../packages/contracts/generated/stopChat'
 import { updateChatGoal } from '../../../../packages/contracts/generated/updateChatGoal'
 import { sameReason } from '../activity'
@@ -119,6 +121,8 @@ import Icon from '../components/Icon.vue'
 import LiveSessions from '../components/LiveSessions.vue'
 import MessageAttachments from '../components/MessageAttachments.vue'
 import Modal from '../components/Modal.vue'
+import ModelComparison from '../components/ModelComparison.vue'
+import ModelComparisonDialog from '../components/ModelComparisonDialog.vue'
 import MotionCollapse from '../components/MotionCollapse.vue'
 import NewConversationLink from '../components/NewConversationLink.vue'
 import NodeExecution from '../components/NodeExecution.vue'
@@ -140,7 +144,12 @@ import { useDictations } from '../dictation-sessions'
 import { takeTransferredConversationText } from '../draft-transfer'
 import { needsAnswer, recentPairs } from '../fil-home'
 import { launchMessage } from '../first-send'
-import { commandText, goalCommand, goalProblem } from '../goal'
+import {
+  commandText,
+  goalCommand,
+  goalDraft,
+  goalProblem,
+} from '../goal'
 import { savedIsCurrent } from '../history-cache'
 import {
   ArrowUp,
@@ -728,13 +737,8 @@ const {
     void nextTick(() => textarea.value?.focus())
   },
 })
-const goalHint = computed(() => {
-  if (editing.value || !/^\/g(?:o(?:a(?:l(?:\s[\s\S]*)?)?)?)?$/i.test(draft.value))
-    return ''
-  return detail.value?.goal
-    ? '/goal replaces the current goal. You can also type /goal pause, /goal resume or /goal clear.'
-    : '/goal followed by what to achieve: Cairn starts turn after turn until the agent has verified it is done.'
-})
+// A queued message keeps its original kind when edited.
+const draftGoal = computed(() => goalDraft(editing.value ? '' : draft.value, detail.value))
 const hasDraft = computed(() => !!draft.value.trim() || attachments.value.length > 0)
 
 // As on Android, a run waiting on its background work is still active.
@@ -775,6 +779,8 @@ const liveWait = computed<LiveWait | undefined>(() => detail.value
   : undefined)
 const backgroundTasks = computed(() => detail.value?.execution?.status === 'running' ? backgroundWait(timeline.value)?.tasks.length ?? 0 : 0)
 const chatStatus = computed(() => {
+  if (detail.value?.isComparison)
+    return 'Model comparison'
   if (quota.value && !quota.value.refusalTitle && !quota.value.requiresFollowUp && !detail.value?.paused)
     return 'Waiting for quota'
   const status = detail.value?.execution?.status
@@ -827,11 +833,11 @@ const delivery = computed(() => chatDelivery(detail.value, timeline.value, outgo
 // The conversation scrolls beneath the composer, so its blur has the reply behind it.
 const dock = ref<HTMLElement>()
 const dockHeight = ref(0)
-const feedShown = computed(() => !(route.params.id && !detail.value) && !inactive.value
+const feedShown = computed(() => !detail.value?.isComparison && !(route.params.id && !detail.value) && !inactive.value
   && !!(detail.value?.execution || detail.value?.environmentExpired || timeline.value.length || delivery.value.sending.length))
 // Before its first message, a conversation is one centred page: who works, where, and the composer.
 const phone = inject(phoneLayoutKey, ref(false))
-const starting = computed(() => !(route.params.id && !detail.value) && !inactive.value && !feedShown.value)
+const starting = computed(() => !detail.value?.isComparison && !(route.params.id && !detail.value) && !inactive.value && !feedShown.value)
 const centred = computed(() => starting.value && !phone.value)
 // The Fil's own page adds what waits for the person below that composer.
 const home = computed(() => route.path === '/')
@@ -979,7 +985,8 @@ const targetReady = computed(() => {
   return draftAccess.value !== null && canUseAgent(draftAccess.value, agentId.value)
 })
 const dictation = ref<InstanceType<typeof ComposerDictation>>()
-const canSend = computed(() => !dictation.value?.active && targetReady.value && !readOnly.value && !noAgent.value && !planBlocked.value
+const canSend = computed(() => !detail.value?.isComparison && !dictation.value?.active && targetReady.value
+  && !readOnly.value && !noAgent.value && !planBlocked.value && !draftGoal.value.blocked
   && !inactive.value && !live.error.value && (!!draft.value.trim() || attachments.value.length > 0) && !attachmentsBlocked.value)
 // A plan request cannot join a turn that can already change files.
 const steerBlocked = computed(() => currentProvider.value === 'acp' || (planning.value && !detail.value?.execution?.chatExecution?.plan))
@@ -1249,6 +1256,18 @@ function insertTranscript(text: string, offset: number) {
 }
 
 const createdChat = shallowRef<Chat>()
+const comparingModels = ref(false)
+// An ACP profile is tied to one instance, including when a draft retains another provider.
+const offersComparison = computed(() => !chatId.value && !createdChat.value && targetReady.value
+  && selectedAgent.value?.access.delegation && selectedAgent.value.access.sandbox !== 'read-only' && panelProject.value
+  && selectedAgent.value.provider !== 'acp' && chosenProvider.value !== 'acp'
+  && worksIn(selectedAgent.value, panelProject.value.id))
+const canCompare = computed(() => offersComparison.value && canSend.value && !planning.value
+  && !visual.value && !attachments.value.length && !draftGoal.value.command)
+watch([canCompare, agentId, projectId], () => {
+  comparingModels.value = false
+})
+
 let restoringDraft = false
 let draftEdited = false
 let waitingForDraftAgent = draftAccess.value === null
@@ -1571,6 +1590,7 @@ async function focusNewComposer(withContext = false) {
 }
 
 function replaceComposition() {
+  comparingModels.value = false
   privacy.forget()
   const generation = ++compositionGeneration
   busy.value = false
@@ -1657,11 +1677,43 @@ defineExpose({
   sendingFirst: computed(() => submitting.value && !chatId.value),
 })
 
+async function compare(input: StartModelComparisonInput) {
+  if (busy.value || !comparingModels.value || !canCompare.value || draft.value.trim() !== input.task
+    || agentId.value !== input.agentId || projectId.value !== input.projectId) {
+    throw new Error('Review your draft before comparing models.')
+  }
+
+  // Only ordinary sends can restore reviewed values. Comparisons always use the marked draft.
+  if (redactSecrets(input.task) !== input.task || input.tests.some(test => redactSecrets(test) !== test))
+    throw new Error('Remove possible secrets from the task and common tests before comparing models.')
+
+  const generation = compositionGeneration
+  const accept = prepareWorkspaceDraftSend(draftScope, draftKey.value, { text: draft.value, plan: false })
+  busy.value = true
+  try {
+    const result = await startModelComparison(api, input)
+    analytics.track('model_comparison_started', { max_concurrent_tasks: input.maxConcurrentTasks, test_count: input.tests.length })
+    accept()
+    rememberWorkingDraft(activeWorkingDraftId(), workspaceDraftStorageScope(draftScope))
+
+    if (generation === compositionGeneration) {
+      if (draft.value.trim() === input.task)
+        privacy.forget()
+      comparingModels.value = false
+      await router.push(chatPath({ id: result.chatId }))
+    }
+  }
+  finally {
+    if (generation === compositionGeneration)
+      busy.value = false
+  }
+}
+
 async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId: string, revision: string }) {
   const originalDraft = draft.value
   const originalPlan = planning.value
   // Editing a queued message keeps what it is: only a new message sets or changes the goal.
-  const command = planApproval || editing.value ? null : goalCommand(originalDraft)
+  const command = planApproval ? null : draftGoal.value.command
   if (dictation.value?.active || readOnly.value || noAgent.value || (!planApproval && !canSend.value) || busy.value)
     return
   const problem = command && goalProblem(command, !!detail.value?.goal, originalPlan)
@@ -2115,7 +2167,9 @@ const conversationActions = computed(() => {
     })
   }
 
-  return actions
+  return chat?.isComparison
+    ? actions.filter(action => ['rename', 'delete', 'connection'].includes(action.id))
+    : actions
 })
 const shareAction = computed(() => conversationActions.value.find(item => item.id === 'share'))
 
@@ -2580,6 +2634,16 @@ function key(event: KeyboardEvent) {
 </script>
 
 <template>
+  <ModelComparisonDialog
+    v-if="comparingModels && selectedAgent && panelProject"
+    :agent="selectedAgent"
+    :project="panelProject"
+    :task="draft.trim()"
+    :initial-choice="{ provider: chosenProvider, model, reasoning, speed }"
+    :scope="workspaceDraftStorageScope(draftScope)"
+    :start="compare"
+    @close="comparingModels = false"
+  />
   <Modal
     v-if="compacting"
     title="Compact the agent context?"
@@ -2811,7 +2875,7 @@ function key(event: KeyboardEvent) {
           @click.capture="returnToReading"
         >
           <!-- A floating pill, as on Android: connection status never moves the conversation. -->
-          <p v-if="connectionNotice" role="status" class="pointer-events-none absolute top-[calc(var(--chat-head,0px)+12px)] left-[calc((100%-var(--scroll-extension))/2)] z-10 m-0! -translate-x-1/2 rounded-full border border-line bg-surface/95 px-3 py-1.5 text-xs whitespace-nowrap text-muted shadow-[0_4px_16px_#0000000f] backdrop-blur-sm">
+          <p v-if="connectionNotice && !detail?.isComparison" role="status" class="pointer-events-none absolute top-[calc(var(--chat-head,0px)+12px)] left-[calc((100%-var(--scroll-extension))/2)] z-10 m-0! -translate-x-1/2 rounded-full border border-line bg-surface/95 px-3 py-1.5 text-xs whitespace-nowrap text-muted shadow-[0_4px_16px_#0000000f] backdrop-blur-sm">
             {{ connectionNotice }}
           </p>
           <!-- As on Android, a conversation never read before opens on the outline of a
@@ -2835,6 +2899,13 @@ function key(event: KeyboardEvent) {
               {{ error || detail?.lifecycleError }}
             </UiAlert>
           </div>
+          <ModelComparison
+            v-else-if="detail?.isComparison"
+            :key="detail.id"
+            :chat-id="detail.id"
+            :scope="workspaceDraftStorageScope(draftScope)"
+            :read-only="readOnly || !selectedAgent?.access.delegation || !panelProject || !worksIn(selectedAgent, panelProject.id)"
+          />
           <div v-else-if="starting && phone" class="chat-chooser flex min-h-0 flex-1 flex-col overflow-auto px-6 pb-[8vh] pt-8 text-center phone:px-2 phone:py-5">
             <div class="m-auto flex w-full max-w-170 shrink-0 flex-col items-center">
               <AgentAvatar
@@ -3013,7 +3084,7 @@ function key(event: KeyboardEvent) {
             </template>
           </ActivityFeed>
           <div
-            v-if="!inactive"
+            v-if="!inactive && !detail?.isComparison"
             ref="dock"
             :class="[centred ? 'max-w-188' : 'max-w-205 pt-3', { 'chat-dock': feedShown, 'is-compact': compactComposer && !questionPlaced }]"
             class="mx-auto w-full shrink-0 px-5 pb-1 phone:px-0 phone:pt-2"
@@ -3224,7 +3295,7 @@ function key(event: KeyboardEvent) {
             </details>
             <!-- Each conversation shows its own bar: switching shows the next one at rest. -->
             <ChatFollowups
-              v-if="detail"
+              v-if="detail && !detail.isComparisonTrial"
               :key="`followups:${streamPath}`"
               ref="followups"
               :chat="detail"
@@ -3233,7 +3304,7 @@ function key(event: KeyboardEvent) {
               @scheduled="scheduledDraft"
             />
             <GoalBar
-              v-if="detail?.goal"
+              v-if="detail?.goal && !detail.isComparisonTrial"
               :key="`goal:${streamPath}`"
               :chat="detail"
               :busy="busy"
@@ -3271,6 +3342,7 @@ function key(event: KeyboardEvent) {
                 <QueueStrip
                   :read-only="readOnly"
                   :pending="pending"
+                  :comparison-task-id="detail?.comparisonTaskId"
                   :models="codexModels"
                   :paused="!!detail?.paused"
                   :working="active"
@@ -3325,8 +3397,13 @@ function key(event: KeyboardEvent) {
                 >
                   {{ planUnavailableMessage }}
                 </p>
-                <p v-if="goalHint" class="mb-1.5! px-2 text-xs text-muted" data-testid="goal-hint">
-                  {{ goalHint }}
+                <p
+                  v-if="draftGoal.hint"
+                  role="status"
+                  class="mb-1.5! px-2 text-xs text-muted"
+                  data-testid="goal-hint"
+                >
+                  {{ draftGoal.hint }}
                 </p>
                 <div v-if="reviewItems.length || hideNext" class="mb-2 grid max-h-36 gap-2 overflow-auto rounded-xl bg-soft p-2 text-xs">
                   <p role="status">
@@ -3431,6 +3508,18 @@ function key(event: KeyboardEvent) {
                         @reasoning-choice="resumeReasoningIntent = $event"
                       />
                       <button
+                        v-if="offersComparison"
+                        type="button"
+                        class="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full px-3 text-sm font-medium text-muted hover:bg-hover disabled:opacity-50 phone:px-2"
+                        aria-label="Compare models"
+                        aria-haspopup="dialog"
+                        :title="canCompare ? 'Compare models on separate copies of this project' : 'Write a text message without attachments, a goal or plan mode to compare models'"
+                        :disabled="busy || !canCompare"
+                        @click="comparingModels = true"
+                      >
+                        <Icon :name="GitFork" :size="15" /><span class="phone:hidden">Compare</span>
+                      </button>
+                      <button
                         v-if="planAllowed || planning"
                         type="button"
                         class="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full px-3 text-sm font-medium disabled:opacity-50"
@@ -3451,7 +3540,7 @@ function key(event: KeyboardEvent) {
                        leftover draft cannot be sent, so stopping stays offered. -->
                   <div class="flex shrink-0 items-center gap-1">
                     <button
-                      v-if="detail && !editing && !readOnly && !noAgent && !planning && !attachments.length && !detections.some(entry => entry.include) && !compactComposer && !goalCommand(draft)"
+                      v-if="detail && !detail.isComparisonTrial && !editing && !readOnly && !noAgent && !planning && !attachments.length && !detections.some(entry => entry.include) && !compactComposer && !draftGoal.command"
                       type="button"
                       class="round-action text-muted hover:bg-hover"
                       aria-label="Schedule message"
