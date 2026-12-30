@@ -1,4 +1,5 @@
 import type { Locator, Page } from '@playwright/test'
+import type { Workspace } from './fixtures'
 import { Buffer } from 'node:buffer'
 import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
@@ -54,6 +55,22 @@ test('unconfirmed deliveries preserve an image-only resend and leave the draft a
   expect((await workspace.api(`/api/chats/${chat.id}`)).messages).toEqual([])
 })
 
+async function expectAttachmentTurnReady(page: Page, workspace: Workspace, filename: string) {
+  // The message can already be visible while the worker is still finishing.
+  // Wait for this upload's turn, then check the panel's own refresh separately.
+  const chatId = page.url().split('/').at(-1)!
+  await expect.poll(async () => {
+    const { execution, messages } = await workspace.api(`/api/chats/${chatId}`)
+    const latest = messages.at(-1)
+    return {
+      filename: latest?.attachments?.[0]?.name,
+      current: !!latest && execution?.chatExecution?.messageId === latest.id,
+      status: execution?.status,
+    }
+  }, { timeout: 30000 }).toEqual({ filename, current: true, status: 'succeeded' })
+  await expectChatReady(page)
+}
+
 test('sent SVGs remain images in the mosaic, viewer and clipboard', async ({ page, workspace }) => {
   test.setTimeout(60000)
   await useRelayForHttpMocks(page)
@@ -85,7 +102,7 @@ test('sent SVGs remain images in the mosaic, viewer and clipboard', async ({ pag
   await expect(page).toHaveURL(/\/chats\/[a-z]+-[a-z]+-[a-f0-9]{8}$/)
   await page.reload() // Discard local draft object URLs; exercise the stored attachment.
   await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toBeVisible()
-  await expectChatReady(page)
+  await expectAttachmentTurnReady(page, workspace, 'logo.svg')
   const message = page.locator('.activity-message').filter({ hasText: 'Inspect the vector logo.' })
   const thumbnail = message.getByRole('button', { name: 'Preview logo.svg', exact: true })
   await thumbnail.scrollIntoViewIfNeeded() // Stored thumbnails load only when near the viewport.
@@ -124,7 +141,7 @@ test('download failures stay visible inside the attachment viewer', async ({ pag
   await page.getByRole('textbox', { name: 'Message', exact: true }).fill('Check the file download.')
   await page.getByRole('button', { name: 'Send', exact: true }).click()
   await expect(page).toHaveURL(/\/chats\/[a-z]+-[a-z]+-[a-f0-9]{8}$/)
-  await expectChatReady(page)
+  await expectAttachmentTurnReady(page, workspace, 'retry.txt')
   const message = page.locator('.activity-message').filter({ hasText: 'Check the file download.' })
   await message.getByRole('button', { name: 'Preview retry.txt', exact: true }).click()
   const viewer = page.getByRole('dialog', { name: 'Attachment viewer' })
@@ -317,7 +334,7 @@ test('uploads images and files, previews them and preserves attachments while ed
   await expect(singleMessage.getByRole('status')).toHaveCount(0)
   // Scrolling into view can resume following. Let the reply finish before revealing
   // the thumbnail so the growing reply cannot scroll it out of view.
-  await expectChatReady(page)
+  await expectAttachmentTurnReady(page, workspace, 'image-only.png')
   // The installation records the picture's 1440 × 1000 size, so the placeholder and the
   // picture take the same box: the conversation does not move when the preview loads.
   const box = /^width: 15rem; height: 10\.416\d*rem;$/
