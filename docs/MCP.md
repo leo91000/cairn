@@ -345,7 +345,10 @@ publishes the changes nor runs test commands on the installation server.
 Use trusted repositories and local commands only. Each candidate executes
 the common plan in its own workspace and reports the test outcomes,
 test-harness changes and file statistics. A report must match the commands
-in order. Inspect the conversation to verify these claims before choosing.
+in order. Changed files use repository-relative Git paths with forward
+slashes, including on Windows. Drive prefixes, backslashes and parent
+traversal make a report invalid. Inspect the conversation to verify these
+claims before choosing.
 The trial instructions prohibit external actions. The selected engine and
 node retain their ordinary shell and network boundaries, including the
 privileges of a native administrator if admitted.

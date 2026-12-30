@@ -461,6 +461,30 @@ fn report() -> Value {
 }
 
 #[test]
+fn report_paths_use_the_same_relative_git_syntax_on_every_node() {
+    let plan = ["git diff --check".to_owned()];
+    let mut data = report();
+    for path in [
+        r"C:\checkout\src\main.rs",
+        "c:/checkout/src/main.rs",
+        "./C:/file",
+        "D:file",
+        r"\\server\share\file",
+        r"..\outside.rs",
+        r"src\main.rs",
+        "src/../file",
+        "/absolute",
+    ] {
+        data["files"] = json!([path]);
+        assert!(parse_report(&data.to_string(), &plan).is_none(), "{path}");
+    }
+
+    data["files"] = json!(["./src/main.rs", "src/main.rs", "src//./main.rs"]);
+    let parsed = parse_report(&data.to_string(), &plan).unwrap();
+    assert_eq!(parsed.files, ["src/main.rs"]);
+}
+
+#[test]
 fn positional_reports_and_test_entries_are_invalid() {
     let plan = ["git diff --check".to_owned()];
     let positional = json!(["Done", report()["tests"], false, [], 0, 0]);

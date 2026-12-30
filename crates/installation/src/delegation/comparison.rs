@@ -428,7 +428,7 @@ Task:
 
 Run this exact ordered local test plan, skipping any unsafe command:
 {}
-Report any modification to the test harness or tests. Inspect the complete change from the starting commit, including new files. Return a single JSON object without markdown. Include one object per command, in order, copying each command exactly and using status passed, failed or skipped. Include all changed repository-relative paths. Example shape:
+Report any modification to the test harness or tests. Inspect the complete change from the starting commit, including new files. Return a single JSON object without markdown. Include one object per command, in order, copying each command exactly and using status passed, failed or skipped. Include all changed repository-relative Git paths, using forward slashes even on Windows. Example shape:
 {{"summary":"What changed and caveats","tests":[{{"command":"example","status":"skipped"}}],"changedTests":false,"files":["src/file"],"added":1,"removed":0}}"#,
         input.revision, input.task, tests
     );
@@ -636,6 +636,7 @@ fn parse_report(raw: &str, plan: &[String]) -> Option<Report> {
         || report.files.iter().any(|file| {
             file.is_empty()
                 || file.starts_with('/')
+                || file.contains('\\')
                 || file.split('/').any(|p| p == "..")
                 || file.contains(char::is_control)
         })
@@ -649,7 +650,9 @@ fn parse_report(raw: &str, plan: &[String]) -> Option<Report> {
             .filter(|part| !matches!(*part, "" | "."))
             .collect::<Vec<_>>()
             .join("/");
-        if file.is_empty() {
+        // Check the normalized prefix so "./C:/file" cannot pass as relative.
+        let drive = matches!(file.as_bytes(), [letter, b':', ..] if letter.is_ascii_alphabetic());
+        if file.is_empty() || drive {
             return None;
         }
     }
