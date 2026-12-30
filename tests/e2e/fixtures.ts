@@ -171,12 +171,16 @@ async function withWorkspace(
     clearTimeout(force)
   }
 
-  const ready = async () => {
+  const waitForHealth = async (timeout: number) => {
+    const signal = AbortSignal.timeout(timeout)
     await expect.poll(async () => {
       if (child.exitCode !== null)
         throw new Error(`Native backend exited: ${log}`)
-      return fetch(`${managerUrl}/health`).then(response => response.ok).catch(() => false)
-    }, { timeout: 15000 }).toBe(true)
+      if (child.signalCode !== null)
+        throw new Error(`Native backend terminated by ${child.signalCode}`)
+
+      return fetch(`${managerUrl}/health`, { signal }).then(response => response.ok).catch(() => false)
+    }, { timeout, message: 'Waiting for the native backend to answer /health' }).toBe(true)
   }
 
   let headers: Record<string, string> = { 'content-type': 'application/json', 'origin': url }
@@ -327,7 +331,10 @@ async function withWorkspace(
     claimCode = (await claim.json()).code
     child = start()
     closed = once(child, 'exit')
-    await ready()
+
+    // A fresh installation initializes its data directory and claims its identity
+    // before serving requests. Keep the relay's online check independent.
+    await waitForHealth(30000)
     await expect.poll(async () => {
       const response = await fetch(`${url}/api/installations`, { headers })
       const installations = await response.json()
@@ -383,7 +390,7 @@ async function withWorkspace(
         claimCode = ''
         child = start()
         closed = once(child, 'exit')
-        await ready()
+        await waitForHealth(15000)
         // Local readiness precedes reconnection to the beacon relay.
         await expect.poll(async () => {
           const response = await fetch(`${url}${apiPath('/api/agents')}`, { headers })
