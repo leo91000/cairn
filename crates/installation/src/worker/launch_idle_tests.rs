@@ -120,6 +120,7 @@ async fn fixture(provider: Provider, window: Duration) -> Fixture {
                             return (status, Json(json!({ "code": code }))).into_response();
                         }
                         let refusal = *state.activity_refusal.lock().unwrap();
+                        let _reply = state.replies.lock().await;
                         if let Some(message) = refusal {
                             let message = message.into();
                             return Json(Event::Refused {
@@ -128,7 +129,6 @@ async fn fixture(provider: Provider, window: Duration) -> Fixture {
                             })
                             .into_response();
                         }
-                        let _reply = state.replies.lock().await;
                         Ok(Json(Event::Activity {
                             request_id,
                             jobs: state.jobs.load(Ordering::SeqCst),
@@ -1569,6 +1569,66 @@ async fn an_unanswered_container_check_ends_a_finished_turn_hold_quietly() {
         .await
         .unwrap();
     assert_eq!(diagnostics, [DOCKER_UNANSWERED]);
+}
+
+#[tokio::test]
+async fn a_late_refusal_leaves_the_environment_to_a_queued_message() {
+    check_late_refusal(false).await;
+}
+
+#[tokio::test]
+async fn a_late_refusal_leaves_a_requested_stop_cancelled() {
+    check_late_refusal(true).await;
+}
+
+/// The last refusal of the grace period can arrive after the conversation moved on.
+async fn check_late_refusal(stop: bool) {
+    let fixture = fixture(Provider::Codex, WINDOW).await;
+    fixture.controller.containers.store(true, Ordering::SeqCst);
+    let id = fixture.id();
+    let resumed = fixture
+        .hold(async {
+            fixture.activity_after(1).await;
+            *fixture.controller.activity_refusal.lock().unwrap() = Some(INTERNAL);
+            fixture.activity_after(2).await;
+            let reply = fixture.controller.replies.lock().await;
+            fixture.activity_after(1).await;
+            // This refusal arrives after the grace period of the first one.
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            if stop {
+                let id = id.clone();
+                let request = move |db: &mut crate::store::Db<'_>| {
+                    db.change_run(
+                        &id,
+                        crate::runs::RunChanges {
+                            cancel_requested_at: Some(Some(now())),
+                            ..Default::default()
+                        },
+                    )
+                };
+                fixture.service.store.transaction(request).await.unwrap();
+            } else {
+                fixture.queue_follow_up(|_| {}).await;
+            }
+            drop(reply);
+        })
+        .await;
+    assert_eq!(resumed, !stop);
+    assert_eq!(fixture.controller.closed.load(Ordering::SeqCst), stop);
+    fixture.assert_no_error().await;
+    let events = fixture
+        .service
+        .store
+        .read(move |db| db.events_before(&id, i64::MAX));
+    let (events, _) = events.await.unwrap();
+    assert!(events.iter().all(|event| event.text != DOCKER_UNANSWERED));
+    let saved = fixture.checkpoint.snapshot().await;
+    if stop {
+        assert_eq!(saved.settled().unwrap().status, RunStatus::Cancelled);
+    } else {
+        assert_eq!(fixture.status().await, RunStatus::Running);
+        assert_eq!(saved.held_environment.unwrap().attempt, fixture.attempt);
+    }
 }
 
 #[tokio::test]
