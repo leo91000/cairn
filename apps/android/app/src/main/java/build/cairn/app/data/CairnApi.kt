@@ -156,6 +156,7 @@ class CairnApi(
 ) {
     val cacheScope = origin.toString() + installationId.orEmpty()
     val transport = DirectTransport(installationId) { restartSubscriptions() }
+    internal val transcriptions = NodeTranscriptions(this)
 
     private val cookies = SessionCookies(origin, vault)
     val hasSession: Boolean

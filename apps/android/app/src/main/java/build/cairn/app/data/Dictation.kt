@@ -22,6 +22,7 @@ import java.text.Normalizer
 import java.util.Base64
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
@@ -48,48 +49,66 @@ internal suspend fun CairnApi.dictationNodes(chatId: String): List<DictationNode
         )
         .nodes
 
-internal suspend fun CairnApi.transcribe(
-    chatId: String,
-    node: DictationNode,
-    audio: ByteArray,
-    sameAuthority: () -> Boolean,
-): String {
-    require(audio.isNotEmpty() && audio.size <= MAX_PCM_BYTES && audio.size % 2 == 0)
-    val requestId = UUID.randomUUID().toString()
-    val path = "/chats/${segment(chatId)}/dictation"
-    try {
-        return send<DictationReply>(
-                "POST",
-                path,
-                buildJsonObject {
-                    put("chatId", chatId)
-                    put("action", "transcribe")
-                    put("nodeId", node.id)
-                    put("requestId", requestId)
-                    put("consent", true)
-                    put("audio", Base64.getEncoder().encodeToString(audio))
-                },
-            )
-            .text
-    } catch (e: Exception) {
+/** Bound to the installation and session that accepted the audio, never the active page. */
+internal class NodeTranscriptions(private val api: CairnApi) {
+    private val active = ConcurrentHashMap.newKeySet<Job>()
+
+    /** Let Beacon receive cancellation before this connection or its credentials are retired. */
+    suspend fun cancelAll() {
+        val pending = active.toTypedArray()
+        if (pending.isEmpty()) return
+        pending.forEach { it.cancel() }
         withContext(NonCancellable) {
-            withTimeoutOrNull(2500L) {
-                runCatching {
-                    if (sameAuthority())
-                        request(
-                            "POST",
-                            path,
-                            buildJsonObject {
-                                put("chatId", chatId)
-                                put("action", "cancel")
-                                put("requestId", requestId)
-                            },
-                        )
+            withTimeoutOrNull(2500L) { joinAll(*pending) }
+        }
+    }
+
+    suspend fun transcribe(chatId: String, node: DictationNode, audio: ByteArray): String =
+        coroutineScope {
+            require(audio.isNotEmpty() && audio.size <= MAX_PCM_BYTES && audio.size % 2 == 0)
+            val session = api.csrf
+            check(session.isNotBlank())
+            val requestId = UUID.randomUUID().toString()
+            val path = "/chats/${segment(chatId)}/dictation"
+            val task = coroutineContext.job
+            active.add(task)
+            try {
+                api.send<DictationReply>(
+                        "POST",
+                        path,
+                        buildJsonObject {
+                            put("chatId", chatId)
+                            put("action", "transcribe")
+                            put("nodeId", node.id)
+                            put("requestId", requestId)
+                            put("consent", true)
+                            put("audio", Base64.getEncoder().encodeToString(audio))
+                        },
+                    )
+                    .text
+            } catch (e: Exception) {
+                // Closing the HTTP call alone does not stop work already dispatched through Beacon.
+                withContext(NonCancellable) {
+                    withTimeoutOrNull(2500L) {
+                        runCatching {
+                            if (api.csrf == session)
+                                api.request(
+                                    "POST",
+                                    path,
+                                    buildJsonObject {
+                                        put("chatId", chatId)
+                                        put("action", "cancel")
+                                        put("requestId", requestId)
+                                    },
+                                )
+                        }
+                    }
                 }
+                throw e
+            } finally {
+                active.remove(task)
             }
         }
-        throw e
-    }
 }
 
 private const val SAMPLE_RATE = 16000

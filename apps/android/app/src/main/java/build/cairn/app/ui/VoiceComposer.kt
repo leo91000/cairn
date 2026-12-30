@@ -158,11 +158,7 @@ internal fun VoiceComposer(
                     (api == null || vm.state.value.isOwner && vm.api === api)
             },
         ) { target, bytes ->
-            checkNotNull(api).transcribe(checkNotNull(chatId), target, bytes) {
-                vm.canSaveChatDraft(draftKey, draftScope) &&
-                    vm.state.value.isOwner &&
-                    vm.api === api
-            }
+            checkNotNull(api).transcriptions.transcribe(checkNotNull(chatId), target, bytes)
         }
         notice = ""
         show(false)

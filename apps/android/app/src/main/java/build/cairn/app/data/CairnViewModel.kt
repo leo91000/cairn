@@ -320,7 +320,8 @@ internal constructor(
         if (key in shownDrafts) sentDrafts[key] = chatId
     }
 
-    private fun clearDrafts(scope: String? = null) {
+    private suspend fun retireWorkspace(scope: String? = null) {
+        val previous = connection
         dictations.clear()
         visualDraft = null
         // A sign-out that fails leaves the same pages open, still writing theirs.
@@ -330,6 +331,9 @@ internal constructor(
         receipts.clear()
         deletedChatDrafts.clear()
         sentDrafts.clear()
+
+        previous?.transcriptions?.cancelAll()
+        previous?.closeStreams()
     }
 
     val notifications = NotificationPreferences(application)
@@ -591,19 +595,20 @@ internal constructor(
         forgetSession: Boolean = false,
         scheduleNotifications: Boolean? = null,
     ) {
-        connection?.closeStreams()
+        val previous = connection
+        val account = accountConnection
         routeCollection?.cancel()
         routeCollection = null
         clearReads()
-        clearDrafts(notificationScope)
+        retireWorkspace(notificationScope)
         if (mcpSignIn.value != null) mcpSignIn.value = McpSignIn(null)
 
         if (forgetSession) {
             lastTrackedTransportRoute = null
             Analytics.setContext(installationRole = "none", transportRoute = "none")
             Analytics.reset()
-            connection?.clearSession()
-            accountConnection?.clearSession()
+            previous?.clearSession()
+            account?.clearSession()
             withContext(Dispatchers.IO) { ruleDrafts.clear() }
             clearShortcuts(getApplication())
             FollowService.stop(getApplication())
@@ -810,9 +815,8 @@ internal constructor(
         val origin = serverOrigin(input, BuildConfig.DEBUG)
         val next = withContext(Dispatchers.IO) { createApi(origin, null) }
         val wasBusy = state.value.busy
-        connection?.closeStreams()
+        retireWorkspace()
         accountConnection?.closeStreams()
-        clearDrafts()
         accountConnection = next
         emailChallenge = null
 
