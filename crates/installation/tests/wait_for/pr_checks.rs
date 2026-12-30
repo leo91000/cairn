@@ -63,7 +63,7 @@ async fn failures_bound_check_details_and_missing_names_with_full_counts() {
     assert_eq!(observed["pluginResult"]["checks"][0]["name"], "CI");
 }
 
-fn check(name: &str, status: &str, conclusion: Option<&str>, required: bool) -> Value {
+pub(super) fn check(name: &str, status: &str, conclusion: Option<&str>, required: bool) -> Value {
     json!({
         "__typename": "CheckRun", "name": name, "status": status,
         "conclusion": conclusion, "isRequired": required,
@@ -71,7 +71,7 @@ fn check(name: &str, status: &str, conclusion: Option<&str>, required: bool) -> 
     })
 }
 
-fn pr(nodes: &[Value], required: &[&str]) -> Value {
+pub(super) fn pr(nodes: &[Value], required: &[&str]) -> Value {
     json!({
         "number": 7, "headRefOid": SHA, "state": "OPEN", "baseRefName": "main",
         "baseRef": { "branchProtectionRule": {
@@ -411,4 +411,359 @@ async fn pr_ids_and_commit_sha_are_canonical_and_invalid_sources_are_rejected() 
         .await;
         assert_eq!(result.unwrap_err().status, 400);
     }
+}
+
+pub(super) fn follow_issue() -> Value {
+    json!({
+        "number": 7,
+        "state": "OPEN",
+        "comments": { "nodes": [] },
+        "timelineItems": { "nodes": [] },
+    })
+}
+
+pub(super) fn follow_pr() -> Value {
+    let mut node = pr(&[], &[]);
+    node.as_object_mut()
+        .unwrap()
+        .extend(follow_issue().as_object().unwrap().clone());
+    node["baseRefOid"] = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into();
+    node["mergeable"] = "MERGEABLE".into();
+    node["isInMergeQueue"] = false.into();
+    node["latestOpinionatedReviews"] = json!({ "nodes": [], "pageInfo": { "hasNextPage": false } });
+    node["reviews"] = json!({ "nodes": [] });
+    node
+}
+
+fn follow(f: &Fixture, kind: &str) -> Value {
+    json!({
+        "type": "github_follow",
+        "projectId": f.project,
+        "kind": kind,
+        "number": 7,
+    })
+}
+
+#[tokio::test]
+async fn follow_shows_unposted_requirements_alongside_failures_and_counts_them_towards_the_limit() {
+    for count in [1, 100] {
+        let f = Fixture::new().await;
+        let mut node = follow_pr();
+        let mut failed = check("CI", "COMPLETED", Some("FAILURE"), true);
+        failed["id"] = "run-1".into();
+        let missing: Vec<_> = (0..count).map(|i| format!("missing-{i}")).collect();
+        let names = missing.iter().map(String::as_str).collect::<Vec<_>>();
+        let required = pr(&[failed], &names);
+        node["baseRef"] = required["baseRef"].clone();
+        node["commits"] = required["commits"].clone();
+        f.github.state(&json!({ "pr": node }));
+
+        let snapshot = f.schedule(follow(&f, "pull")).await;
+        let result = &snapshot["observation"]["pluginResult"];
+        assert_eq!(result["checks"], "failure", "{result}");
+        assert_eq!(result["checkDetails"][0]["name"], "CI");
+        assert_eq!(
+            result["checkDetails"][1],
+            json!({
+                "name": "missing-0", "type": "missing", "state": "pending",
+            })
+        );
+        assert_eq!(
+            result["checkDetails"].as_array().unwrap().len(),
+            (count + 1).min(100)
+        );
+        assert_eq!(result["checksTruncated"], count == 100);
+    }
+}
+
+#[tokio::test]
+async fn follow_combines_required_failures_and_a_conflict_once_across_restart() {
+    let f = Fixture::new().await;
+    let mut node = follow_pr();
+    f.github.state(&json!({ "pr": node }));
+    let mut wait = follow(&f, "pull");
+    let snapshot = f.schedule(wait.clone()).await;
+    let item = &snapshot["observation"]["pluginResult"];
+    assert_eq!(item["checks"], "no_required_checks");
+    assert_eq!(item["headSha"], SHA);
+    assert_eq!(item["triggered"], json!([]));
+
+    wait["events"] = json!(["failures", "conflicts", "success", "approval_required"]);
+    wait["baseline"] = item["baseline"].clone();
+    wait["headSha"] = SHA.into();
+    let registered = f.schedule(wait.clone()).await;
+    assert_eq!(registered["deferred"], true);
+    assert_eq!(
+        registered["wakeup"]["display"]["details"][0],
+        "fixture/repo"
+    );
+    assert_eq!(registered, f.schedule(wait).await);
+    f.finish().await;
+
+    let restarted = f.restart().await;
+    let checks = [
+        "FAILURE",
+        "CANCELLED",
+        "TIMED_OUT",
+        "ACTION_REQUIRED",
+        "SUCCESS",
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, state)| {
+        let mut run = check(&format!("CI {index}"), "COMPLETED", Some(state), true);
+        run["id"] = format!("check-{index}").into();
+        run
+    })
+    .collect::<Vec<_>>();
+    node["commits"] = pr(&checks, &[])["commits"].clone();
+    node["mergeable"] = "CONFLICTING".into();
+    f.github.state(&json!({ "pr": node }));
+    conditions::poll_once(&restarted).await.unwrap();
+    let ready = restarted.chat_detail(&f.chat).await.unwrap();
+    let result = &ready["wakeup"]["observation"]["pluginResult"];
+    assert_eq!(
+        result["triggered"],
+        json!(["failures", "conflicts", "approval_required"])
+    );
+    assert_eq!(result["checkDetails"].as_array().unwrap().len(), 5);
+    assert_eq!(result["baseline"]["failures"].as_array().unwrap().len(), 4);
+    let calls = f.calls().len();
+    for _ in 0..10 {
+        conditions::poll_once(&restarted).await.unwrap();
+    }
+    assert_eq!(f.calls().len(), calls);
+    restarted.chat_tick(&HashSet::new()).await.unwrap();
+    assert!(restarted.chat_detail(&f.chat).await.unwrap()["wakeup"].is_null());
+    assert!(f.resumed_observation().await.contains("conflicts"));
+}
+
+#[tokio::test]
+async fn follow_only_accepts_current_undismissed_reviews_and_fences_mid_read_pushes() {
+    let f = Fixture::new().await;
+    let other = "2222222222222222222222222222222222222222";
+    let mut node = follow_pr();
+    node["reviewDecision"] = "APPROVED".into();
+    node["latestOpinionatedReviews"]["nodes"] = json!([{
+        "id": "approval",
+        "state": "APPROVED",
+        "commit": { "oid": other },
+    }]);
+    let mut input = follow(&f, "pull");
+    for (state, sha, decision, events) in [
+        ("APPROVED", other, "unknown", json!([])),
+        ("APPROVED", SHA, "approved", json!(["reviews"])),
+        ("DISMISSED", SHA, "unknown", json!(["reviews"])),
+        ("DISMISSED", SHA, "unknown", json!([])),
+    ] {
+        node["latestOpinionatedReviews"]["nodes"][0]["state"] = state.into();
+        node["latestOpinionatedReviews"]["nodes"][0]["commit"]["oid"] = sha.into();
+        f.github.state(&json!({ "pr": node }));
+        let snapshot = f.schedule(input.clone()).await;
+        let item = &snapshot["observation"]["pluginResult"];
+        assert_eq!(item["review"], decision);
+        assert_eq!(item["triggered"], events);
+        input["baseline"] = item["baseline"].clone();
+    }
+    let mut current = node.clone();
+    current["headRefOid"] = other.into();
+    current["mergeable"] = "CONFLICTING".into();
+    input["headSha"] = SHA.into();
+    input["events"] = json!(["conflicts", "reviews"]);
+    for (first, last) in [(&node, &current), (&current, &node)] {
+        f.github.state(&json!({ "pr": first, "finalPr": last }));
+        let result = f.schedule(input.clone()).await;
+        assert_eq!(result["observation"]["state"], "superseded");
+        let item = &result["observation"]["pluginResult"];
+        assert_eq!(item["currentHeadSha"], other);
+        assert_eq!(item["triggered"], json!([]));
+        assert!(item["checks"].is_null());
+    }
+}
+
+#[tokio::test]
+async fn follow_reports_existing_conflict_once_and_preserves_known_edges_when_unknown() {
+    let f = Fixture::new().await;
+    let mut node = follow_pr();
+    let mut input = follow(&f, "pull");
+    input["baseline"] = json!({});
+    for (state, events) in [
+        ("CONFLICTING", json!(["conflicts"])),
+        ("CONFLICTING", json!([])),
+        ("UNKNOWN", json!([])),
+        ("CONFLICTING", json!([])),
+        ("MERGEABLE", json!([])),
+        ("CONFLICTING", json!(["conflicts"])),
+    ] {
+        node["mergeable"] = state.into();
+        f.github.state(&json!({
+            "pr": node,
+            "rules": [{ "type": "workflows" }],
+        }));
+        let snapshot = f.schedule(input.clone()).await;
+        let item = &snapshot["observation"]["pluginResult"];
+        assert_eq!(item["mergeable"], state.to_ascii_lowercase());
+        assert_eq!(item["checks"], "unknown");
+        assert_eq!(item["triggered"], events);
+        input["baseline"] = item["baseline"].clone();
+    }
+    input["headSha"] = SHA.into();
+    input["events"] = json!(["merged"]);
+    node["state"] = "MERGED".into();
+    f.github.state(&json!({ "pr": node }));
+    let result = f.schedule(input).await;
+    assert_eq!(result["observation"]["state"], "closed");
+    assert_eq!(
+        result["observation"]["pluginResult"]["triggered"],
+        json!(["merged"])
+    );
+}
+
+#[tokio::test]
+async fn follow_issues_ignores_progress_edits_and_groups_new_human_comments_with_reopening() {
+    let f = Fixture::new().await;
+    let mut issue = follow_issue();
+    let human = json!({
+        "id": "old",
+        "createdAt": "2026-03-01T10:00:00Z",
+        "author": { "__typename": "User" },
+    });
+    let bot = json!({
+        "id": "progress",
+        "createdAt": "2026-03-01T11:00:00Z",
+        "author": { "__typename": "Bot" },
+    });
+    issue["comments"]["nodes"] = json!([human]);
+    f.github.state(&json!({ "issue": issue }));
+    let mut input = follow(&f, "issue");
+    let first = f.schedule(input.clone()).await;
+    input["baseline"] = first["observation"]["pluginResult"]["baseline"].clone();
+    for edit in 1..=3 {
+        issue["comments"]["nodes"] = json!([human, bot]);
+        issue["comments"]["nodes"][1]["updatedAt"] = format!("2026-03-01T11:0{edit}:00Z").into();
+        f.github.state(&json!({ "issue": issue }));
+        let next = f.schedule(input.clone()).await;
+        assert_eq!(next["observation"]["pluginResult"]["triggered"], json!([]));
+    }
+
+    issue["state"] = "CLOSED".into();
+    f.github.state(&json!({ "issue": issue }));
+    input["events"] = json!(["comments", "reopened"]);
+    assert_eq!(f.schedule(input).await["deferred"], true);
+    f.finish().await;
+    issue["state"] = "OPEN".into();
+    issue["timelineItems"]["nodes"] = json!([{ "id": "reopened" }]);
+    issue["comments"]["nodes"][0]["id"] = "new-same-second".into();
+    f.github.state(&json!({ "issue": issue }));
+    conditions::poll_once(&f.s).await.unwrap();
+    let ready = f.s.chat_detail(&f.chat).await.unwrap();
+    let result = &ready["wakeup"]["observation"]["pluginResult"];
+    assert_eq!(result["triggered"], json!(["comments", "reopened"]));
+}
+
+#[tokio::test]
+async fn follow_filters_a_batch_and_does_not_repeat_an_acknowledged_outcome() {
+    let f = Fixture::new().await;
+    let mut node = follow_pr();
+    node["isInMergeQueue"] = true.into();
+    f.github.state(&json!({ "pr": node }));
+    let mut input = follow(&f, "pull");
+    let start = f.schedule(input.clone()).await;
+    let baseline = &start["observation"]["pluginResult"]["baseline"];
+
+    // One transition can satisfy multiple options. Only those selected wake the agent.
+    node["isInMergeQueue"] = false.into();
+    node["timelineItems"]["nodes"] = json!([{ "id": "removed" }]);
+    node["reviewDecision"] = "REVIEW_REQUIRED".into();
+    node["mergeStateStatus"] = "BEHIND".into();
+    node["commits"] =
+        pr(&[check("CI", "COMPLETED", Some("SUCCESS"), true)], &["CI"])["commits"].clone();
+    f.github.state(&json!({ "pr": node }));
+
+    input["headSha"] = SHA.into();
+    input["baseline"] = baseline.clone();
+    input["events"] = json!(["success", "queue"]);
+    let completed = f.schedule(input.clone()).await;
+    let result = &completed["observation"]["pluginResult"];
+    assert_eq!(result["triggered"], json!(["success", "queue"]));
+    assert_eq!(result["blocking"], json!(["behind", "review_required"]));
+
+    input["baseline"] = result["baseline"].clone();
+    assert_eq!(f.schedule(input).await["deferred"], true);
+}
+
+#[tokio::test]
+async fn follow_refuses_invalid_watches_before_contacting_github() {
+    let f = Fixture::new().await;
+    let calls = f.calls().len();
+    for (kind, events) in [
+        ("pull", json!(["reviews"])), // missing SHA
+        ("issue", json!(["merged"])),
+        ("issue", json!(["comments"])), // missing comments baseline
+    ] {
+        let mut input = follow(&f, kind);
+        input["baseline"] = json!({});
+        input["events"] = events;
+        let result = wait_for::schedule(
+            &f.s,
+            &f.token,
+            &json!({
+                "conditions": [input],
+                "reason": "Await a change",
+                "timeoutSeconds": 420,
+            }),
+        )
+        .await;
+        assert_eq!(result.unwrap_err().status, 409);
+    }
+    assert_eq!(f.calls().len(), calls);
+    assert!(f.s.chat_detail(&f.chat).await.unwrap()["wakeup"].is_null());
+}
+
+#[tokio::test]
+async fn follow_waits_for_confirmed_checks_before_consuming_activation() {
+    let f = Fixture::new().await;
+    let mut node = follow_pr();
+    let mut failure = check("CI", "COMPLETED", Some("FAILURE"), true);
+    failure["id"] = "run-1".into();
+    node["commits"] = pr(&[failure], &["CI"])["commits"].clone();
+    f.github.state(&json!({"pr":node}));
+    let mut request = follow(&f, "pull");
+    let snapshot = f.schedule(request.clone()).await;
+    request["baseline"] = snapshot["observation"]["pluginResult"]["baseline"].clone();
+    request["headSha"] = SHA.into();
+    request["events"] = json!(["failures"]);
+    f.github
+        .state(&json!({"pr":node,"rules":[{"type":"workflows"}]}));
+    let registration = f.schedule(request).await;
+    assert_eq!(registration["deferred"], true);
+    f.finish().await;
+    f.github.state(&json!({"pr":node}));
+    f.next_poll().await;
+    conditions::poll_once(&f.s).await.unwrap();
+    let chat = f.s.chat_detail(&f.chat).await.unwrap();
+    assert_eq!(
+        chat["wakeup"]["observation"]["pluginResult"]["triggered"],
+        json!(["failures"])
+    );
+}
+
+#[tokio::test]
+async fn follow_detects_individual_dismissal_even_if_another_review_is_still_required() {
+    let f = Fixture::new().await;
+    let mut node = follow_pr();
+    node["reviewDecision"] = "REVIEW_REQUIRED".into();
+    node["latestOpinionatedReviews"]["nodes"] = json!([{
+        "id":"a","state":"APPROVED","commit":{"oid":SHA}
+    }]);
+    let mut request = follow(&f, "pull");
+    f.github.state(&json!({"pr":node}));
+    let snapshot = f.schedule(request.clone()).await;
+    request["baseline"] = snapshot["observation"]["pluginResult"]["baseline"].clone();
+    node["latestOpinionatedReviews"]["nodes"] = json!([]);
+    f.github.state(&json!({"pr":node}));
+    let withdrawn = f.schedule(request).await;
+    let result = &withdrawn["observation"]["pluginResult"];
+    assert_eq!(result["review"], "review_required");
+    assert_eq!(result["triggered"], json!(["reviews"]));
 }

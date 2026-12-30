@@ -231,7 +231,10 @@ fn authorized_retired_outcomes(db: &Db<'_>, chat_id: &str, run: &Value, wakeup: 
                 None
             }
         });
-    if let Some(observation) = observation {
+    if let Some(mut observation) = observation {
+        // Keep the accepted dependency results, but respect GitHub evidence
+        // withdrawn while the explicit resume was paused.
+        super::github::revise_frozen(wakeup, &mut observation);
         if let Some(members) = &mut wakeup.members {
             for (index, member) in members.iter_mut().enumerate() {
                 member.observation = observation
@@ -716,7 +719,8 @@ pub(crate) fn ready(
     let Some(run) = run else {
         return Ok(false);
     };
-    if retirement_blocks_wait(db, chat, run)?
+    if !super::github::authorized_wait(db, chat, run)?
+        || retirement_blocks_wait(db, chat, run)?
         || !(taken_over(db, chat, run)? || wakeup_holds_queue(db, chat, run)?)
     {
         return Ok(false);
@@ -787,12 +791,18 @@ fn resume_prompt(reason: &str) -> String {
     )
 }
 
-fn wait_input(db: &Db<'_>, run: &Value) -> Result<Option<Value>> {
+pub(super) fn wait_input(db: &Db<'_>, run: &Value) -> Result<Option<Value>> {
     let Some(wakeup_id) = run["waitInputId"].as_str() else {
         return Ok(None);
     };
     if run["chatExecution"]["messageId"] != wakeup_id {
         return Ok(None);
+    }
+    if let Some(revised) = db.kv(&super::github::staged_key(crate::validation::text(
+        run, "chatId",
+    )))? && revised["id"] == wakeup_id
+    {
+        return Ok(Some(revised));
     }
     let payload: String =
         db.0.prepare_cached(
@@ -810,6 +820,11 @@ fn authorized_wait_input(db: &Db<'_>, run: &Value) -> Result<Option<(String, Opt
         return Ok(None);
     };
     let mut wakeup: ChatWakeup = serde_json::from_value(payload)?;
+    if !super::github::authorized_input(db, run, &wakeup)? {
+        return Err(crate::error::Error::conflict(
+            "GitHub wait authorization changed before launch.",
+        ));
+    }
     super::wait_for::revalidate_wait_observations(db, run, &mut wakeup);
     let observation = wakeup
         .progress

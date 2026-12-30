@@ -3,6 +3,7 @@ package build.cairn.app.analytics
 import android.os.Build
 import build.cairn.app.BuildConfig
 import build.cairn.contracts.ConversationExecution
+import build.cairn.contracts.UpdateGithubLinksInput
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
@@ -336,6 +337,18 @@ class PostHogClient(
                 ),
             )
         }
+    }
+
+    internal fun githubLinkUpdated(input: UpdateGithubLinksInput, success: Boolean) {
+        track(
+            "github_link_updated",
+            mapOf(
+                "action" to input.action,
+                "kind" to input.kind,
+                "event_count" to input.events.orEmpty().size,
+                "success" to success,
+            ),
+        )
     }
 
     fun trackScreen(route: String?, properties: Map<String, Any?> = emptyMap()) {

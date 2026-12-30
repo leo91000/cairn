@@ -991,7 +991,8 @@ The bundled GitHub package (`plugins/github/`) is an ordinary package built on t
   `github_pr_checks` (project, PR number, full head SHA), with the same results as
   before: required checks from classic branch protection and rulesets, `superseded`,
   `closed`, `no_required_checks`, limits of 500 checks. SSH remotes in every spelling
-  Cairn stores are recognized.
+  Cairn stores are recognized. See [Following a PR or issue](#following-a-pr-or-issue)
+  for the additional `github_follow` condition.
 - **Skills.** “GitHub repository” imports a folder at a branch, tag or commit;
   `repository` also accepts a `https://github.com/owner/name/tree/<ref>/<folder>`
   address. Large repositories need the folder: a recursive listing over 1 MB is
@@ -1061,6 +1062,52 @@ The bundled GitHub package (`plugins/github/`) is an ordinary package built on t
   ones before GitHub is asked. A rate limit or an unavailable GitHub answers
   `retryAfter`, which rules retry; a missing or unreadable repository or pull request
   fails.
+
+### Following a PR or issue
+
+The `github_follow` condition uses the authorized project's GitHub remote and the
+agent's grant for the **follow** condition. Read a snapshot with `wait_for` and
+one condition containing `type: "github_follow"`, `projectId`, `kind` (`pull`
+or `issue`) and `number`. Include the usual `timeoutSeconds` for an external
+condition. To wait for changes, repeat with the snapshot's
+`observation.pluginResult.baseline`, selected `events` and, for a PR, its full
+`headSha`. Use the baseline from the same item. The result groups the selected
+changes in `triggered` and includes an updated baseline. Reusing the new baseline
+suppresses duplicate reports. The read never writes to GitHub.
+
+| Event | Change observed |
+| --- | --- |
+| `comments` | New human conversation comments or submitted comment reviews. Edits and bot progress comments are ignored. |
+| `closed` | Issue closed or PR closed without merging. |
+| `reopened` | Issue reopened. |
+| `merged` | PR merged. |
+| `reviews` | A new current-head decision, approval granted or an approval lost. |
+| `approval_required` | GitHub requires review or a required check reports action required. |
+| `failures` | A required check failed or was cancelled. A new check run can fail again under the same name. |
+| `success` | All required checks are satisfied. No required checks is a separate state. |
+| `conflicts` | GitHub confirms a conflict or reports the branch behind its base. |
+| `queue` | A PR left the merge queue without merging. |
+
+Only comments, closure and reopening apply to issues. A changed PR head ends
+an agent wait with `superseded`, and a closed or merged PR ends it with
+`closed` even if closure was outside the selected events. Check `triggered`
+and the original mission before doing anything. Read the remote state again
+before retrying a write whose result was uncertain. Verify the exact head and
+all local prerequisites before a merge.
+
+The observer reads the latest 100 conversation comments and 100 submitted
+comment reviews, using creation time and IDs without fetching bodies. It
+consults up to 100 [latest review decisions](https://docs.github.com/en/graphql/reference/pulls)
+and only reports approval with complete, current-head evidence and GitHub's
+aggregate approval. The PR read checks the head and base again after observing
+required checks, with the same limits as `github_pr_checks`. At most 100
+results appear in `checkDetails`, failures first, subject to the 64 KiB
+observation limit. Required checks that have yet to report appear as
+`type: "missing"` with `state: "pending"`. `checksTruncated` flags omitted detail.
+When branch rules
+or checks are unreadable, `checks` stays `unknown` and other readable changes
+can still arrive. A lost webhook does not stop regular observation. A state
+that appears and disappears between reads may go unobserved.
 
 ### Resolving pull request conflicts
 

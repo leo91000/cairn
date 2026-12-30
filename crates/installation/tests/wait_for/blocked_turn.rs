@@ -128,7 +128,7 @@ impl Fixture {
         (target, wait)
     }
 
-    async fn disable_github(&self) {
+    pub(super) async fn disable_github(&self) {
         connections::set_enabled(
             &self.s,
             "github",
@@ -155,7 +155,7 @@ impl Fixture {
     }
 
     /// The wait was registered `IDLE_MS` ago, and the turn showed nothing since.
-    async fn age_wait(&self) {
+    pub(super) async fn age_wait(&self) {
         self.age_wait_by(IDLE_MS).await;
     }
 
@@ -229,7 +229,7 @@ impl Fixture {
             .unwrap();
     }
 
-    async fn event_payload(&self, kind: EventKind) -> Value {
+    pub(super) async fn event_payload(&self, kind: EventKind) -> Value {
         let run = self.run.clone();
         self.s
             .store
@@ -263,7 +263,7 @@ impl Fixture {
             .unwrap()
     }
 
-    async fn resume_wait(&self, wakeup: &Value) -> (StatusCode, Value) {
+    pub(super) async fn resume_wait(&self, wakeup: &Value) -> (StatusCode, Value) {
         self.post(
             &format!("/api/chats/{}/wait/resume", self.chat),
             json!({ "wakeupId": wakeup }),

@@ -554,7 +554,9 @@ pub(crate) async fn deliver(s: &Service, input: &Input) -> Result<Value> {
                 }
                 let event = json!({"id":delivery.id,"name":name,"repository":repository,"payload":payload,"sourceId":delivery.source_id,"configurationDigest":delivery.configuration_digest});
                 work::enqueue(db, &connection, "provider-webhook", &event, None)?;
-                false
+                // Beacon already sends a distinct CI hint for pull requests and workflows.
+                matches!(name.as_str(), "issues" | "issue_comment" | "pull_request_review")
+                    && super::conditions::github_webhook(db, &repository, &name, &payload)?
             }
             (Provider::Github { repository: authorized, .. }, Event::GithubHint { name, repository, payload })
                 if authorized.eq_ignore_ascii_case(&repository) => {

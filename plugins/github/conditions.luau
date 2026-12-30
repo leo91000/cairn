@@ -1,7 +1,8 @@
--- What agents wait for with wait_for: a workflow run, or the required checks of a pull
--- request, pinned to a commit. Returning nil means not complete yet; an error is
+-- What agents wait for with wait_for: workflow runs, required checks and changes
+-- to linked PRs and issues. Returning nil means not complete yet; an error is
 -- retried until the deadline; { state = "unavailable", message } ends the wait.
 local github = require("./lib/github")
+local follow = require("./follow")
 
 local shortSha = github.shortSha
 
@@ -10,7 +11,7 @@ local IDENTITY = [[
 query($owner:String!,$name:String!,$number:Int!) {
   repository(owner:$owner,name:$name) {
     pullRequest(number:$number) {
-      number headRefOid state baseRefName
+      number headRefOid state baseRefName baseRefOid
       baseRef { branchProtectionRule {
         requiresStatusChecks requiredStatusChecks { context app { databaseId } }
       } }
@@ -22,7 +23,7 @@ local CHECKS = [[
 query($owner:String!,$name:String!,$number:Int!,$cursor:String) {
   repository(owner:$owner,name:$name) {
     pullRequest(number:$number) {
-      number headRefOid state baseRefName
+      number headRefOid state baseRefName baseRefOid
       baseRef { branchProtectionRule {
         requiresStatusChecks requiredStatusChecks { context app { databaseId } }
       } }
@@ -32,11 +33,11 @@ query($owner:String!,$name:String!,$number:Int!,$cursor:String) {
           nodes {
             __typename
             ...on CheckRun {
-              name status conclusion isRequired(pullRequestNumber:$number)
+              id name status conclusion isRequired(pullRequestNumber:$number)
               checkSuite { commit { oid } app { databaseId } }
             }
             ...on StatusContext {
-              context state isRequired(pullRequestNumber:$number)
+              id context state isRequired(pullRequestNumber:$number)
             }
           }
         } }
@@ -337,6 +338,8 @@ local PRIORITY = { failure = 0, cancelled = 1, pending = 2, success = 3 }
 
 local function evaluate(name: string, input: any, required: any, checks: { any }): any?
     local selected = {}
+    local failedIds = {}
+    local needsAction = false
     local present = {}
     for _, check in checks do
         if type(check.isRequired) ~= "boolean" then
@@ -384,6 +387,14 @@ local function evaluate(name: string, input: any, required: any, checks: { any }
             if not bucket then
                 invalid()
             end
+            if input.follow and (bucket == "failure" or bucket == "cancelled") then
+                if type(check.id) ~= "string" or #check.id > 128 then
+                    invalid()
+                end
+                -- A re-run can fail again under the same name.
+                table.insert(failedIds, check.id .. ":" .. state)
+                needsAction = needsAction or state == "ACTION_REQUIRED"
+            end
             table.insert(selected, {
                 name = checkName,
                 type = if isRun then "check_run" else "status_context",
@@ -404,7 +415,6 @@ local function evaluate(name: string, input: any, required: any, checks: { any }
             table.insert(missing, entry.name)
         end
     end
-    table.sort(missing)
     local failure, cancelled, pending = false, false, #missing
     for _, check in selected do
         if check.state == "failure" then
@@ -415,22 +425,51 @@ local function evaluate(name: string, input: any, required: any, checks: { any }
             pending += 1
         end
     end
-    if not failure and not cancelled and pending > 0 then
-        return nil
-    end
     local conclusion = if failure then "failure"
         elseif cancelled then "cancelled"
+        elseif pending > 0 then "pending"
         elseif #selected == 0 and count(required) == 0 then "no_required_checks"
         else "success"
+    -- Select the same window for checks and follow. Splitting out missing
+    -- names before truncation makes two reads of the same PR disagree.
+    for _, name in missing do
+        table.insert(selected, { name = name, type = "missing", state = "pending" })
+    end
     table.sort(selected, function(a, b)
         if PRIORITY[a.state] ~= PRIORITY[b.state] then
             return PRIORITY[a.state] < PRIORITY[b.state]
         end
-        return a.name < b.name
+        if a.name ~= b.name then
+            return a.name < b.name
+        end
+        return a.type < b.type
     end)
-    local total, missingCount = #selected, #missing
+    local total = #selected
     local shown = table.move(selected, 1, math.min(total, 100), 1, {})
-    local shownMissing = table.move(missing, 1, math.min(missingCount, 100 - #shown), 1, {})
+
+    if input.follow then
+        table.sort(failedIds)
+        return {
+            headSha = lower(input.headSha),
+            conclusion = conclusion,
+            failures = cairn.array(failedIds),
+            needsAction = needsAction,
+            checks = shown,
+            truncated = total > #shown,
+        }
+    end
+
+    if conclusion == "pending" then
+        -- A rejected replacement must still disprove individual passes
+        -- held by a previous wait. Nothing here resolves a pending check.
+        while #shown > 0 and #cairn.json.encode(shown) > 63000 do
+            for _ = 1, math.min(10, #shown) do
+                table.remove(shown)
+            end
+        end
+        input.observed.pending = cairn.array(shown)
+        return nil
+    end
 
     local function named(state: string): string
         local names = {}
@@ -444,13 +483,21 @@ local function evaluate(name: string, input: any, required: any, checks: { any }
         end
         return table.concat(names, ", ")
     end
-    local requiredCount = total + missingCount
+    -- Preserve the checks-only wire format.
+    local posted, shownMissing = {}, {}
+    for _, check in shown do
+        if check.type == "missing" then
+            table.insert(shownMissing, check.name)
+        else
+            table.insert(posted, check)
+        end
+    end
     local display
     if conclusion == "success" then
         display = {
             tone = "ok",
             title = "Required checks passed",
-            detail = if requiredCount > 0 then requiredCount .. (if requiredCount == 1 then " check" else " checks") else "",
+            detail = if total > 0 then total .. (if total == 1 then " check" else " checks") else "",
         }
     elseif conclusion == "failure" then
         display = { tone = "error", title = "Required checks failed", detail = named("failure") }
@@ -465,11 +512,11 @@ local function evaluate(name: string, input: any, required: any, checks: { any }
         prNumber = input.prNumber,
         headSha = lower(input.headSha),
         conclusion = conclusion,
-        requiredCount = requiredCount,
+        requiredCount = total,
         pendingCount = pending,
-        checks = cairn.array(shown),
-        checksTruncated = requiredCount > 100,
-        missingCheckCount = missingCount,
+        checks = cairn.array(posted),
+        checksTruncated = total > #shown,
+        missingCheckCount = #missing,
         missingChecks = cairn.array(shownMissing),
         display = display,
     }
@@ -479,7 +526,14 @@ local function prChecks(event: any, instance: string?): any?
     local input = event.input
     local name = repository(event)
     local initial = query(name, input, CHECKS, nil, instance)
+    if input.follow and not input.headSha then
+        input.headSha = initial.headRefOid
+    end
     local result = identity(initial, name, input)
+    if input.observed then
+        -- Preserve the validated head even if reading protection rules fails.
+        input.observed.head = string.lower(initial.headRefOid)
+    end
     if result then
         return result
     end
@@ -500,7 +554,8 @@ local function prChecks(event: any, instance: string?): any?
         if result then
             return result
         end
-        if page.baseRefName ~= initial.baseRefName or signature(classic(page)) ~= initialClassic then
+        if page.baseRefName ~= initial.baseRefName or page.baseRefOid ~= initial.baseRefOid
+            or signature(classic(page)) ~= initialClassic then
             return nil
         end
         local commit = page.commits and page.commits.nodes and page.commits.nodes[1] and page.commits.nodes[1].commit
@@ -557,10 +612,30 @@ local function prChecks(event: any, instance: string?): any?
     if result then
         return result
     end
-    if current.baseRefName ~= initial.baseRefName or signature(classic(current)) ~= initialClassic then
+    if current.baseRefName ~= initial.baseRefName or current.baseRefOid ~= initial.baseRefOid
+        or signature(classic(current)) ~= initialClassic then
         return nil
     end
-    return evaluate(name, input, required, checks)
+    local evaluated = evaluate(name, input, required, checks)
+    if input.follow then
+        evaluated.baseRefName = current.baseRefName
+        evaluated.baseRefOid = current.baseRefOid
+    end
+    return evaluated
+end
+
+local function followItem(event: any, instance: string?): any
+    return follow.observe(event.input, repository(event), instance, function(observed)
+        return prChecks({
+            project = event.project,
+            input = {
+                prNumber = event.input.number,
+                headSha = event.input.headSha,
+                follow = true,
+                observed = observed,
+            },
+        }, instance)
+    end)
 end
 
 local function waiting(event: any, pr: number?): any
@@ -586,16 +661,40 @@ end
 return {
     condition = function(event)
         local instance = github.first(event.instances)
-        local observe = if event.condition == "pr_checks" then prChecks else workflow
+        local observe = if event.condition == "pr_checks" then prChecks
+            elseif event.condition == "follow" then followItem
+            else workflow
+        -- A rejected batch may still disprove the head of an earlier wait.
+        -- Keep a validated identity private even when no checks have settled.
+        local observed: any = {}
+        if event.condition == "pr_checks" then
+            event = table.clone(event)
+            event.input = table.clone(event.input)
+            event.input.observed = observed
+        end
         local ok, result, pr = pcall(observe, event, instance)
+        local snapshot = if observed.head then {
+            repository = repository(event),
+            prNumber = event.input.prNumber,
+            headSha = observed.head,
+            conclusion = if observed.pending then "pending" else "unknown",
+            checks = observed.pending,
+        } else nil
         if not ok then
             if getmetatable(result) == Unavailable then
-                return { state = "unavailable", message = result.message }
+                return { state = "unavailable", message = result.message, snapshot = snapshot }
+            end
+            if snapshot then
+                snapshot.retry = true
+                return { state = "waiting", snapshot = snapshot }
             end
             error(result, 0)
         end
         if result == nil then
-            return { state = "waiting", display = waiting(event, pr) }
+            return { state = "waiting", display = waiting(event, pr), snapshot = snapshot }
+        end
+        if snapshot and result.state == "superseded" and result.currentHeadSha ~= observed.head then
+            result.intermediateHeadSha = observed.head
         end
         return result
     end,

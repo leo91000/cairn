@@ -59,6 +59,7 @@ use tokio::sync::Notify;
 pub struct Plugins {
     pub host: Host,
     pub changed: Notify,
+    pub(crate) github_changed: Notify,
     pub(crate) conditions_changed: Notify,
     pub(crate) samples: samples::Samples,
     pub(crate) provider_sources_changed: Notify,
@@ -88,6 +89,7 @@ impl Default for Plugins {
         Self {
             host: Host::default(),
             changed: Notify::new(),
+            github_changed: Notify::new(),
             conditions_changed: Notify::new(),
             samples: samples::Samples::default(),
             provider_sources_changed: Notify::new(),

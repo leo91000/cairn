@@ -504,6 +504,41 @@ async fn chat_routes(s: &Arc<Service>, input: &Input, route: Route<'_>) -> Resul
         ("POST", ["chats", id, "compact"]) => {
             chat_command(s, input, "compact_chat", json!({ "chatId": id })).await?
         }
+        ("GET", ["github-links"]) => {
+            let number = input
+                .query
+                .get("number")
+                .map(|value| value.parse::<i32>())
+                .transpose()
+                .map_err(|_| Error::bad("Invalid GitHub number."))?;
+            let alerts = input
+                .query
+                .get("alertsOnly")
+                .map(|value| value.parse::<bool>())
+                .transpose()
+                .map_err(|_| Error::bad("Invalid alerts filter."))?;
+            chat_command(
+                s,
+                input,
+                "list_github_links",
+                json!({
+                    "chatId": input.query.get("chatId"),
+                    "repository": input.query.get("repository"),
+                    "number": number,
+                    "alertsOnly": alerts,
+                }),
+            )
+            .await?
+        }
+        ("POST", ["chats", id, "github-links"]) => {
+            chat_command(
+                s,
+                input,
+                "update_github_links",
+                guarded_resume_input(&input.body, id)?,
+            )
+            .await?
+        }
         ("POST", ["chats", id, "followups"]) => {
             let mut args = input.body.clone();
             if !args.is_object() {

@@ -1,6 +1,7 @@
 pub(crate) mod coding_agent;
 pub(crate) mod continuation;
 pub(crate) mod followups;
+pub mod github;
 pub(crate) mod goals;
 pub(crate) mod wait_activity;
 

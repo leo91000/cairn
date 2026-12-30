@@ -334,3 +334,54 @@ it('never pairs a failed member with another workflow’s link', async () => {
   expect(card).not.toContain('actions/runs/')
   expect(waitMembers(group)[1]?.links?.[0]?.url).toBe('https://github.com/fixture/repo/actions/runs/222')
 })
+
+it('links followed GitHub issues and PRs without treating them as workflows', async () => {
+  const condition = {
+    type: 'plugin' as const,
+    conditionType: 'github_follow',
+    pluginId: 'github',
+    input: { number: 13, kind: 'issue' },
+  }
+  const github = {
+    ...wakeup,
+    condition,
+    wakeAt: Date.now() + 60000,
+    display: { title: 'Following Issue #13', short: 'Issue #13', details: ['org/repo'] },
+  }
+  const html = await render({ wakeup: github }, { wakeup: github, paused: false })
+  expect(html).toContain('GitHub activity')
+  expect(html).toContain('https://github.com/org/repo/issues/13')
+  expect(githubWaitLinks(undefined, [], {
+    type: 'github_follow',
+    state: 'completed',
+    pluginResult: {
+      pluginId: 'github',
+      repository: 'org/repo',
+      kind: 'pull',
+      number: 13,
+    },
+  })).toEqual([{ repository: 'org/repo', label: 'PR #13', url: 'https://github.com/org/repo/pull/13' }])
+  expect(githubWaitLinks(condition, ['org/repo'], { state: 'unavailable' })).toEqual([])
+})
+
+it('shows shared GitHub failures and changed heads in resolved wait cards', async () => {
+  const follow: ChatWakeup = {
+    ...wakeup,
+    condition: {
+      type: 'plugin',
+      conditionType: 'github_follow',
+      pluginId: 'github',
+      input: { kind: 'pull', number: 7 },
+    },
+  }
+  for (const [state, tone, title, detail] of [
+    ['completed', 'error', 'PR #7 · open', 'failures'],
+    ['superseded', 'warning', 'PR #7 has a new head', '2222222'],
+  ] as const) {
+    const result = { state, type: 'github_follow', display: { tone, title, detail } }
+    const html = await render({ wakeup: follow, observation: result }, { wakeup: follow, paused: false })
+    expect(html).toContain(title)
+    expect(html).toContain(detail)
+    expect(html).not.toContain('Wait finished')
+  }
+})

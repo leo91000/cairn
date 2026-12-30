@@ -125,6 +125,8 @@ const focus = computed(() => {
   if (job.value)
     return target.value!.short
   const condition = polled.value?.condition
+  if (condition?.type === 'plugin' && condition.conditionType === 'github_follow')
+    return 'GitHub activity'
   return condition?.type === 'plugin' && condition.conditionType === 'github_pr_checks' ? 'Required checks' : 'GitHub Actions'
 })
 const summary = computed(() => {

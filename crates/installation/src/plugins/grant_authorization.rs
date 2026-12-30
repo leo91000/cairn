@@ -34,6 +34,8 @@ pub(crate) struct Snapshot {
     requester: Vec<(String, String)>,
     bearer: Option<(String, bool)>,
     run_id: Option<(String, Value)>,
+    pub(super) github_origin: Option<(String, String)>,
+    github_link: Option<crate::chats::github::Probe>,
     wait_owner: Option<Arc<crate::waits::Owner>>,
     environment_observation: Option<crate::worker::held::Observation>,
     package: Arc<Package>,
@@ -105,6 +107,8 @@ impl Snapshot {
                     bearer,
                     run_id: None,
                     wait_owner: None,
+                    github_origin: None,
+                    github_link: None,
                     environment_observation: None,
                     package,
                 })
@@ -133,6 +137,17 @@ impl Snapshot {
             text(run, "chatId").into(),
             crate::waits::execution_id(run).clone(),
         ));
+        Ok(snapshot)
+    }
+
+    pub(crate) async fn for_github_link(
+        s: &Service,
+        run: &Value,
+        package: &Package,
+        probe: crate::chats::github::Probe,
+    ) -> Result<Self> {
+        let mut snapshot = Self::for_run(s, run, package).await?;
+        snapshot.github_link = Some(probe);
         Ok(snapshot)
     }
 
@@ -230,16 +245,32 @@ impl Snapshot {
         }
         if let Some((run_id, execution)) = &self.run_id {
             let run = required(db.run(run_id)?, "Run not found")?;
-            if crate::waits::execution_id(&run) != execution || !run["cancelRequestedAt"].is_null()
+            // Stop fences the agent. Once cancellation is terminal, an
+            // independently authorized shared read can still serve people.
+            let stopped_link = self.github_link.is_some()
+                && run["status"] == cairn_contracts::RunStatus::Cancelled;
+            if crate::waits::execution_id(&run) != execution
+                || (!run["cancelRequestedAt"].is_null() && !stopped_link)
             {
                 return Err(denied());
             }
-            if let Some(expected) = &self.wait_owner {
+            if let Some((id, origin)) = &self.github_origin {
+                let current = required(db.project(id)?, "Project no longer exists.")?;
+                if crate::auth::hex_digest(&current.origin) != *origin {
+                    return Err(Error::conflict(
+                        "Project origin changed. Register a new wait.",
+                    ));
+                }
+            }
+            if let Some(probe) = &self.github_link {
+                probe.authorize(db, &run)?;
+            } else if let Some(expected) = &self.wait_owner {
                 let current = required(expected.reload(db)?, "Wait no longer exists")?;
                 if current.run_id() != run_id
                     || current.wakeup.as_ref().map(|wait| &wait.id)
                         != expected.wakeup.as_ref().map(|wait| &wait.id)
                     || !current.resumable(&run)
+                    || !current.github_authorized(db, &run)?
                 {
                     return Err(denied());
                 }

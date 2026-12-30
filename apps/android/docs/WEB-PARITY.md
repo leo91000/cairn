@@ -1,5 +1,22 @@
 # Android 0.6.0 / web parity
 
+## GitHub links (2026-12-29)
+
+Both clients link multiple pull requests and issues to a conversation. Each
+link opens GitHub and shows its last observation, review, required checks and
+blockers. An unavailable source hides stale state. The Fil offers private
+reminders and reverse lookup by `owner/repo#number` or GitHub URL. Dismissing a
+reminder leaves read marks alone. The optional one-time agent wait uses the
+same event choices, requires a deadline and pins the conversation revision
+and full pull request head. Both clients bind edits to the listed repository.
+Changing a project's origin resets the link draft. An unavailable link from
+the former repository can be removed independently.
+
+On Android, open **PR et tickets GitHub** in the conversation panel or the
+branch button in the Fil header. Native bottom sheets and filter chips replace
+the web dialogs and checkboxes. Both clients read reminders while visible.
+No background notification permission is needed.
+
 ## Comparing models (2026-12-29)
 
 Both clients start two delegated tasks from one text draft, one Git project and

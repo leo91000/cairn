@@ -7,6 +7,7 @@ mod blocked_turn;
 
 use crate::common;
 
+mod github_links;
 mod groups;
 mod pr_checks;
 
@@ -563,20 +564,16 @@ async fn already_finished_sources_return_results_without_scheduling_or_ending_th
     );
 }
 
-#[tokio::test]
-async fn signed_workflow_hint_advances_a_saved_wait_and_still_requires_the_live_check() {
-    use axum::{
-        body::Body,
-        extract::ConnectInfo,
-        http::{Request, StatusCode},
-    };
+async fn github_delivery_request(
+    f: &Fixture,
+    repo: &'static str,
+    provider: &'static str,
+) -> impl Fn(&str, &str, Value, i64) -> axum::http::Request<axum::body::Body> {
+    use axum::{body::Body, extract::ConnectInfo, http::Request};
     use cairn_installation::auth::{InstallationIdentity, InstallationRole};
     use cairn_protocol::provider_webhooks::{DELIVERY_PATH, Provider, Source};
     use sha2::{Digest, Sha256};
-    use tower::ServiceExt;
 
-    let f = Fixture::new().await;
-    let repo = "fixture/repo";
     let secret = "fixture-signing-secret";
     common::relay_fixture::claimed(&f.s).await.unwrap();
     let mut instance = connections::get(&f.s, "github", &f.instance).await.unwrap();
@@ -610,6 +607,141 @@ async fn signed_workflow_hint_advances_a_saved_wait_and_still_requires_the_live_
     };
     let fingerprint = hex::encode(Sha256::digest(serde_json::to_string(&source).unwrap()));
 
+    move |name: &str, id: &str, payload: Value, expires_at: i64| {
+        let delivery = json!({
+            "provider": provider,
+            "sourceId": source.source_id,
+            "connectionId": source.connection_id,
+            "configurationDigest": fingerprint,
+            "expiresAt": expires_at,
+            "id": id,
+            "name": name,
+            "repository": repo,
+            "payload": payload,
+        });
+        Request::post(DELIVERY_PATH)
+            .header("host", "localhost")
+            .header("content-type", "application/json")
+            .extension(ConnectInfo(
+                "127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap(),
+            ))
+            .extension(InstallationIdentity::trusted(InstallationRole::Owner, ""))
+            .body(Body::from(delivery.to_string()))
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn duplicate_follow_hints_recheck_only_the_linked_repository_once() {
+    use axum::http::StatusCode;
+    use tower::ServiceExt;
+
+    for repo in ["other/repo", "fixture/repo"] {
+        let f = Fixture::new().await;
+        let request = github_delivery_request(&f, repo, "github").await;
+        let mut issue = pr_checks::follow_issue();
+        f.github.state(&json!({"issue": issue}));
+        let mut condition = json!({
+            "type": "github_follow",
+            "kind": "issue",
+            "number": 7,
+            "projectId": f.project,
+        });
+        let snapshot = f.schedule(condition.clone()).await;
+        condition["events"] = json!(["closed"]);
+        condition["baseline"] = snapshot["observation"]["pluginResult"]["baseline"].clone();
+        assert_eq!(f.schedule(condition).await["deferred"], true);
+        f.finish().await;
+        conditions::poll_once(&f.s).await.unwrap();
+        let waiting = f.s.chat_detail(&f.chat).await.unwrap()["wakeup"].clone();
+        assert!(waiting["nextCheckAt"].as_i64().is_some_and(|at| at > now()));
+        let router = cairn_installation::http::router(f.s.clone()).await.unwrap();
+        let expires_at = now() + 600_000;
+        for _ in 0..10 {
+            let hint = request(
+                "issue_comment",
+                "github:duplicate",
+                json!({"action": "created", "issue": {"number": 7}}),
+                expires_at,
+            );
+            assert_eq!(
+                router.clone().oneshot(hint).await.unwrap().status(),
+                StatusCode::OK
+            );
+        }
+        let hinted = f.s.chat_detail(&f.chat).await.unwrap()["wakeup"].clone();
+        assert!(hinted["observation"].is_null());
+        if repo == "other/repo" {
+            assert_eq!(hinted["nextCheckAt"], waiting["nextCheckAt"]);
+            continue;
+        }
+        assert!(hinted["nextCheckAt"].as_i64().is_some_and(|at| at <= now()));
+        issue["state"] = "CLOSED".into();
+        f.github.state(&json!({"issue": issue}));
+        f.github.clear_calls();
+        conditions::poll_once(&f.s).await.unwrap();
+        conditions::poll_once(&f.s).await.unwrap();
+        assert_eq!(f.calls().len(), 1);
+        let ready = f.s.chat_detail(&f.chat).await.unwrap();
+        assert_eq!(
+            ready["wakeup"]["observation"]["pluginResult"]["triggered"],
+            json!(["closed"])
+        );
+        assert!(f.tick().await["wakeup"].is_null());
+    }
+}
+
+#[tokio::test]
+async fn paired_workflow_hint_and_hook_schedule_only_one_pending_read() {
+    use axum::http::StatusCode;
+    use tower::ServiceExt;
+
+    let f = Fixture::new().await;
+    let hint = github_delivery_request(&f, "fixture/repo", "github_hint").await;
+    let hook = github_delivery_request(&f, "fixture/repo", "github").await;
+    f.schedule(f.github_condition()).await;
+    f.finish().await;
+    conditions::poll_once(&f.s).await.unwrap();
+    f.github.clear_calls();
+
+    let router = cairn_installation::http::router(f.s.clone()).await.unwrap();
+    let expires_at = now() + 600_000;
+    let payload = json!({"workflow_run": {"id": 42, "head_sha": SHA}});
+    let delivery = hint(
+        "workflow_run",
+        "github:paired:ci",
+        payload.clone(),
+        expires_at,
+    );
+    assert_eq!(
+        router.clone().oneshot(delivery).await.unwrap().status(),
+        StatusCode::OK
+    );
+    conditions::poll_once(&f.s).await.unwrap();
+    let pending = f.s.chat_detail(&f.chat).await.unwrap()["wakeup"].clone();
+    assert!(pending["nextCheckAt"].as_i64().is_some_and(|at| at > now()));
+    assert_eq!(f.calls().len(), 1);
+
+    let mut payload = payload;
+    payload["action"] = json!("completed");
+    payload["workflow_run"]["conclusion"] = json!("success");
+    let delivery = hook("workflow_run", "github:paired", payload, expires_at);
+    assert_eq!(
+        router.oneshot(delivery).await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert_eq!(f.s.chat_detail(&f.chat).await.unwrap()["wakeup"], pending);
+    conditions::poll_once(&f.s).await.unwrap();
+    assert_eq!(f.calls().len(), 1);
+}
+
+#[tokio::test]
+async fn signed_workflow_hint_advances_a_saved_wait_and_still_requires_the_live_check() {
+    use axum::http::StatusCode;
+    use tower::ServiceExt;
+
+    let f = Fixture::new().await;
+    let request = github_delivery_request(&f, "fixture/repo", "github_hint").await;
     f.schedule(f.github_condition()).await;
     f.finish().await;
     conditions::poll_once(&f.s).await.unwrap();
@@ -617,13 +749,6 @@ async fn signed_workflow_hint_advances_a_saved_wait_and_still_requires_the_live_
     assert!(waiting["nextCheckAt"].as_i64().is_some_and(|at| at > now()));
     assert!(waiting["observation"].is_null());
     let router = cairn_installation::http::router(f.s.clone()).await.unwrap();
-    let request = |name: &str, id: &str, payload: Value, expires_at: i64| {
-        Request::post(DELIVERY_PATH).header("host", "localhost").header("content-type", "application/json")
-            .extension(ConnectInfo("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()))
-            .extension(InstallationIdentity::trusted(InstallationRole::Owner, ""))
-            .body(Body::from(json!({"provider":"github_hint","sourceId":source.source_id,"connectionId":f.instance,
-                "configurationDigest":fingerprint,"expiresAt":expires_at,"id":id,"name":name,"repository":repo,"payload":payload}).to_string())).unwrap()
-    };
     let expired = request(
         "workflow_run",
         "github:expired",

@@ -359,7 +359,14 @@ fn gate(
         ("POST", ["chats", id, "comparison"]) if body["action"] != "stop" => {
             require_chat(db, identity, id)
         }
-        ("POST", ["chats", id, "side-questions" | "followups" | "review"])
+        (
+            "POST",
+            [
+                "chats",
+                id,
+                "side-questions" | "followups" | "review" | "github-links",
+            ],
+        )
         | ("POST", ["chats", id, "messages"])
         | ("POST", ["chats", id, "messages", _, "resolve"])
         | ("PUT", ["chats", id, "messages", _])
@@ -404,6 +411,7 @@ pub(crate) fn reconcile(db: &Db<'_>, policy: Option<&TaskAuthorPolicy>) -> Resul
                 "DELETE FROM agent_account_access WHERE agent_id=?1 AND account_id=?2",
                 params![agent, account],
             )?;
+            crate::chats::github::revoke_member(db, &account)?;
             db.audit(
                 "agent.account_access_ended",
                 &json!({ "agentId": agent, "accountId": account }),
@@ -528,6 +536,7 @@ impl Service {
                     params![id, account],
                 )?;
                 if removed > 0 {
+                    crate::chats::github::revoke_member(db, &account)?;
                     db.audit(
                         "agent.account_access_revoked",
                         &json!({ "agentId": id, "accountId": account }),

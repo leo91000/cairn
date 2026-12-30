@@ -20,6 +20,9 @@ internal data class WaitLink(val label: String, val url: String, val repository:
 
 private val repositoryName = Regex("[a-zA-Z0-9_.-]{1,100}/[a-zA-Z0-9_.-]{1,100}")
 
+internal fun validGithubRepository(value: String) =
+    repositoryName.matches(value) && value.split('/').none { it == "." || it == ".." }
+
 /** Construct only github.com destinations from the authorized display or result. */
 internal fun githubWaitLinks(
     condition: JsonObject?,
@@ -30,14 +33,22 @@ internal fun githubWaitLinks(
     if (source.string("pluginId") != "github" || result.string("state") == "unavailable")
         return emptyList()
     val workflow = source.string("type") == "github_workflow"
-    if (!workflow && source.string("type") != "github_pr_checks") return emptyList()
+    val follow = source.string("type") == "github_follow"
+    if (!workflow && !follow && source.string("type") != "github_pr_checks") return emptyList()
     val repo = result.string("repository").ifBlank { details.firstOrNull { '/' in it }.orEmpty() }
-    if (!repositoryName.matches(repo) || repo.split('/').any { it == "." || it == ".." })
-        return emptyList()
+    if (!validGithubRepository(repo)) return emptyList()
 
     val base = "https://github.com/$repo"
     fun number(data: JsonObject?, key: String) =
         (data?.get(key) as? JsonPrimitive)?.takeUnless { it.isString }?.longOrNull
+    if (follow) {
+        val n = number(source, "number")?.takeIf { it in 1..Int.MAX_VALUE } ?: return emptyList()
+        return when (source.string("kind")) {
+            "pull" -> listOf(WaitLink("PR #$n", "$base/pull/$n", repo))
+            "issue" -> listOf(WaitLink("Ticket #$n", "$base/issues/$n", repo))
+            else -> emptyList()
+        }
+    }
     val pr =
         if (workflow)
             if (result.string("type") == "github_workflow") number(result, "prNumber")
@@ -119,6 +130,7 @@ internal fun WaitSummary(
             members.isNotEmpty() -> "${remaining.size} résultats attendus"
             wakeup.conditionJson.string("type") == "job_finished" -> waitTarget(wakeup, now).short
             wakeup.conditionJson.string("type") == "github_pr_checks" -> "Vérifications requises"
+            wakeup.conditionJson.string("type") == "github_follow" -> "Suivi GitHub"
             else -> "GitHub Actions"
         }
     val due = waitDue(wakeup, now)

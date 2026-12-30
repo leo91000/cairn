@@ -307,6 +307,7 @@ internal fun ChatPage(
     }
     var queueExpanded by rememberSaveable(id) { mutableStateOf(false) }
     var compacting by remember(id) { mutableStateOf(false) }
+    var github by rememberSaveable(id) { mutableStateOf(false) }
     var sharing by remember(id) { mutableStateOf(false) }
     var point by remember(id) { mutableStateOf<Long?>(null) }
     var forking by remember(id) { mutableStateOf(false) }
@@ -1474,6 +1475,17 @@ internal fun ChatPage(
                         },
                         live = isLive(),
                     )
+                if (github && chat?.lifecycle == "active" && !state.signingOut && !readOnly) {
+                    key(vm.api, chat.id) {
+                        ConversationGithubLinks(
+                            vm.api,
+                            chat,
+                            pending.isEmpty() && questions.isEmpty(),
+                        ) {
+                            github = false
+                        }
+                    }
+                }
                 if (panelOpen && !side.open) {
                     // Every action below leaves the panel for its own surface.
                     fun leavePanel(go: () -> Unit) {
@@ -1643,6 +1655,15 @@ internal fun ChatPage(
                                 headerProject,
                                 panelProject?.origin?.let(::githubRepositoryUrl),
                             )
+                            RowDivider()
+                        }
+                        if (alive && !readOnly && chat?.execution != null) {
+                            SignalRow(
+                                "PR et tickets GitHub",
+                                leading = { RowMark(CairnIcons.Branch) },
+                            ) {
+                                leavePanel { github = true }
+                            }
                             RowDivider()
                         }
                         conversationAssistant?.let { assistant ->

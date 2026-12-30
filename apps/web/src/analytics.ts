@@ -108,6 +108,8 @@ export type AnalyticsEventName
     | 'conversation_share_link_revoked'
     | 'conversation_wait_resumed'
     | 'conversation_followup_updated'
+    | 'github_links_opened'
+    | 'github_link_updated'
     | 'conversation_goal_set'
     | 'conversation_goal_updated'
     | 'artifact_opened'

@@ -197,6 +197,9 @@ pub(crate) fn delete(db: &Db<'_>, id: &str, confirmed: bool) -> Result<(Value, V
     cancel_pending_input(db, messages, questions)?;
     for child in delegated_chats {
         db.save_conversation(&child)?;
+        if child.requested_by.is_none() {
+            crate::chats::github::detached(db, &child.id)?;
+        }
     }
     // Even idle, an active goal could start turns again later. Pausing it can save the
     // conversation, so it follows the saves above.
@@ -228,6 +231,7 @@ pub(crate) fn delete(db: &Db<'_>, id: &str, confirmed: bool) -> Result<(Value, V
     db.revoke_mcp_run(id)?;
     remove_pending_notifications(db, id, id)?;
     crate::chats::followups::clear(db, id)?;
+    crate::chats::github::clear(db, id)?;
     chat.lifecycle = Lifecycle::Deleted;
     chat.paused = true;
     db.audit("chat.deleted", &json!({ "id": id }))?;

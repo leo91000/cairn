@@ -180,7 +180,10 @@ async fn answer(root: &Path, calls: &Mutex<Vec<Value>>, request: Request<Body>) 
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
-    while state["waitForRelease"] == true && !root.join("github-release").exists() {
+    while (state["waitForRelease"] == true
+        || (state["holdWorkflows"] == true && path.contains("/actions/runs/")))
+        && !root.join("github-release").exists()
+    {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     if let Some(delay) = state["delay"].as_u64().filter(|delay| *delay > 0) {
@@ -500,6 +503,19 @@ async fn answer(root: &Path, calls: &Mutex<Vec<Value>>, request: Request<Body>) 
             ),
         };
     }
+    let repository = || {
+        let variables = &body["variables"];
+        format!("{}/{}", text(variables, "owner"), text(variables, "name"))
+    };
+    if path == "graphql" && text(&body, "query").contains("CairnFollowIssue") {
+        return json_response(
+            StatusCode::OK,
+            &json!({ "data": { "repository": {
+                "nameWithOwner": repository(),
+                "issue": state["issue"],
+            } } }),
+        );
+    }
     if path == "graphql" && state.get("pr").is_some() {
         if state["graphqlError"] == true {
             return json_response(
@@ -521,7 +537,10 @@ async fn answer(root: &Path, calls: &Mutex<Vec<Value>>, request: Request<Body>) 
         };
         return json_response(
             StatusCode::OK,
-            &json!({ "data": { "repository": { "pullRequest": pr } } }),
+            &json!({ "data": { "repository": {
+                "nameWithOwner": repository(),
+                "pullRequest": pr,
+            } } }),
         );
     }
     if path.contains("/rules/branches/") {

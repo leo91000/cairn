@@ -409,9 +409,9 @@ freely composed ordinary messages.
 
 | Scope | Conversation operations |
 | --- | --- |
-| `read` | `list_chats`, `get_chat`, `read_chat_history`, `read_chat_timeline`, `read_chat_content`, `list_chat_questions`, `list_chat_side_questions`, `list_chat_artifacts`, `read_chat_artifact`, `list_chat_attachments`, `read_chat_attachment` |
+| `read` | `list_github_links`, `list_chats`, `get_chat`, `read_chat_history`, `read_chat_timeline`, `read_chat_content`, `list_chat_questions`, `list_chat_side_questions`, `list_chat_artifacts`, `read_chat_artifact`, `list_chat_attachments`, `read_chat_attachment` |
 | `manage` | `manage_secret_requests`, `create_chat`, `fork_chat`, `rename_chat`, `delete_chat`, `upload_chat_attachment`, `dictate_chat`, `set_chat_artifact_visibility`, `delete_chat_artifacts` |
-| `run` | `update_chat_followup`, `send_chat_message`, `edit_chat_message`, `delete_chat_message`, `resolve_chat_delivery`, `set_chat_paused`, `stop_chat`, `resume_chat`, `resume_chat_wait`, `compact_chat`, `update_chat_goal`, `answer_chat_question`, `cancel_chat_question`, `ask_chat_side_question`, `cancel_chat_side_question` |
+| `run` | `update_github_links`, `update_chat_followup`, `send_chat_message`, `edit_chat_message`, `delete_chat_message`, `resolve_chat_delivery`, `set_chat_paused`, `stop_chat`, `resume_chat`, `resume_chat_wait`, `compact_chat`, `update_chat_goal`, `answer_chat_question`, `cancel_chat_question`, `ask_chat_side_question`, `cancel_chat_side_question` |
 
 `list_chats` lists active conversations, with agent/project filters. Lists and
 `get_chat` take `offset` and `limit` (default 50, maximum 100); follow `nextOffset`
@@ -446,6 +446,40 @@ agent choices, leaving a paused queue paused. Questionnaire answers and plan
 approvals (`requiresPlanApproval`) can only be dismissed. Review the current plan
 and obtain fresh approval before submitting a new implementation request. Repeating the same decision returns the original `resentMessageId`
 (null for dismissal). A conflicting decision is refused.
+
+Use `list_github_links({chatId})` to see the project's GitHub repositories available
+to the conversation and the last observed state of linked pull requests and
+issues. A conversation needs a turn with an authorized GitHub project and
+the GitHub plugin's `follow` condition. For reverse lookup pass
+`{repository: "owner/name", number: 7}` instead. Use `{alertsOnly: true}`
+for your personal reminders across conversations.
+
+Both management interfaces accept `update_github_links`. Supply `chatId`,
+`projectId`, `repository` (`owner/name`), `kind` (`pull` or `issue`), `number` and an action.
+Use the repository returned by the listing. It may be omitted only if the
+project and item have a single known repository. After a project changes
+origin, old links can be removed separately. They do not authorize a read
+from the new repository.
+
+| Action | Effect |
+| --- | --- |
+| `link` | Attach the item and queue its initial read. Repeating the request preserves existing reminders. |
+| `refresh` | Request another read. Check `observedAt` and `unavailable` on a later listing. |
+| `unlink` | Remove this shared link, its reminders and any continuation scheduled through it. Keep it hidden from automatic linking. |
+| `remind` | Choose personal `events` or supply an empty array to disable. |
+| `ack` | Clear this account's pending alerts on the link. |
+| `wait` | Schedule one continuation after a successful turn outside Plan mode in an idle conversation. Compaction preserves Plan restrictions. Pass `expectedRevision` from the reviewed `get_chat` response, `events`, `timeoutSeconds` (1–86400) and, for a pull request, the full `headSha` from the last read. |
+
+After a failed read, a manual retry returns an unknown item with no
+`observedAt` and `unavailable: false` while the read is pending. Repeating
+the request from the same account leaves the active read in place. A failed
+attempt returns to `unavailable: true` without exposing a stale head.
+
+Personal actions require an account. Public MCP uses the authorizing account.
+Installation executions see no private alerts or subscriptions and cannot
+change them. A reminder never marks a conversation read or adds a message.
+Use the [GitHub wait contract](WAIT-FOR.md#following-linked-github-items)
+for event names and authorization limits.
 
 Use `update_chat_followup` (run) for a one-time message in an existing
 conversation. Use a fresh UUID `id`, `chatId`, `action: "schedule"`, `text`

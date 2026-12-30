@@ -809,7 +809,7 @@ export function activityEntries(events: ChatEvent[], chat = false, groups = new 
         const original = wait.wakeup
         const conditions = wakeup.condition.type === 'group' ? wakeup.condition.conditions : []
         const registered = (display: ChatWakeup['display'], condition?: WaitCondition) => {
-          if (display && condition?.type === 'plugin' && condition.pluginId === 'github' && ['github_workflow', 'github_pr_checks'].includes(condition.conditionType))
+          if (display && condition?.type === 'plugin' && condition.pluginId === 'github' && ['github_workflow', 'github_pr_checks', 'github_follow'].includes(condition.conditionType))
             return { ...display, details: [] }
           return display
         }

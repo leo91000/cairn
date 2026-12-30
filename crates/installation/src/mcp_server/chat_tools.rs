@@ -476,7 +476,9 @@ pub(crate) async fn invoke(
         ChatOperationId::ResumeChat
             | ChatOperationId::ResumeChatWait
             | ChatOperationId::SwitchChatCodingAgent
-    ) || (operation == ChatOperationId::SetChatPaused && args["paused"] != true)
+    ) || (operation == ChatOperationId::UpdateGithubLinks
+        && args["action"] == "wait")
+        || (operation == ChatOperationId::SetChatPaused && args["paused"] != true)
         || (operation == ChatOperationId::UpdateChatGoal && args["action"] == "resume");
     if origin.known() {
         match operation {
@@ -486,6 +488,7 @@ pub(crate) async fn invoke(
                 crate::native::policy::refresh_agent(s, text(&args, "agentId")).await?;
             }
             ChatOperationId::ForkChat
+            | ChatOperationId::UpdateGithubLinks
             | ChatOperationId::UpdateChatFollowup
             | ChatOperationId::SendChatMessage
             | ChatOperationId::EditChatMessage
@@ -515,6 +518,7 @@ pub(crate) async fn invoke(
         }
         Ok(())
     });
+    let member = member_account.clone();
     let authorize = if let Some(account) = member_account {
         match operation {
             ChatOperationId::UpdateModelComparison if args["action"] == "stop" => authorize,
@@ -536,6 +540,7 @@ pub(crate) async fn invoke(
                 })
             }
             ChatOperationId::UpdateModelComparison
+            | ChatOperationId::UpdateGithubLinks
             | ChatOperationId::UpdateChatFollowup
             | ChatOperationId::SendChatMessage
             | ChatOperationId::ResolveChatDelivery
@@ -574,6 +579,7 @@ pub(crate) async fn invoke(
             | ChatOperationId::DeleteChatMessage
             | ChatOperationId::CancelChatSideQuestion
             | ChatOperationId::GetChatCodingAgentOptions
+            | ChatOperationId::ListGithubLinks
             | ChatOperationId::SearchChats
             | ChatOperationId::ListChats
             | ChatOperationId::GetChat
@@ -685,6 +691,49 @@ pub(crate) async fn invoke(
                 commit_authority,
             )
             .await
+        }
+        ChatOperationId::ListGithubLinks => {
+            let input = serde_json::from_value(args)?;
+            if member.is_some() {
+                s.memberships
+                    .verify_membership(s, std::time::Duration::from_secs(30))
+                    .await?;
+            }
+            s.store
+                .read_snapshot(move |db| {
+                    authorize.authorize(db)?;
+                    Ok(serde_json::to_value(chats::github::list(
+                        db,
+                        &input,
+                        reader.as_deref(),
+                        member.as_deref(),
+                    )?)?)
+                })
+                .await
+        }
+        ChatOperationId::UpdateGithubLinks => {
+            let input: cairn_contracts::UpdateGithubLinksInput = serde_json::from_value(args)?;
+            commit_authority.recheck().await?;
+            let links = s
+                .store
+                .transaction(move |db| {
+                    if input.action == "wait" {
+                        // Recording provenance may itself advance the conversation.
+                        // Compare the revision the caller saw before publication.
+                        commit_authority.check_local(db)?;
+                        let chat = chats::conversation(db, &input.chat_id.to_string())?;
+                        if input.expected_revision.as_deref() != Some(chat.revision.as_str()) {
+                            return Err(Error::conflict("Conversation changed. Review the current turn before scheduling a wait."));
+                        }
+                    }
+                    commit_authority.authorize(db)?;
+                    chats::github::update(db, &input, reader.as_deref(), member.as_deref(), &origin)
+                })
+                .await?;
+            s.worker.notify();
+            s.plugins.github_changed.notify_one();
+            s.plugins.conditions_changed.notify_one();
+            Ok(serde_json::to_value(links)?)
         }
         ChatOperationId::UpdateChatFollowup => {
             let input = serde_json::from_value(args)?;

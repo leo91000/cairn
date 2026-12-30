@@ -372,7 +372,7 @@ pub(crate) fn condition_wire(condition: &WaitCondition) -> Value {
     }
 }
 
-fn sources(condition: &WaitCondition) -> Vec<&WaitCondition> {
+pub(crate) fn sources(condition: &WaitCondition) -> Vec<&WaitCondition> {
     match condition {
         WaitCondition::Group { conditions, .. } => conditions.iter().collect(),
         _ => vec![condition],
@@ -762,15 +762,38 @@ fn persisted_native_result(
 }
 
 pub async fn schedule(s: &Service, bearer: &str, raw: &Value) -> Result<Value> {
-    let request = input(s, bearer, raw).await?;
+    let mut request = input(s, bearer, raw).await?;
     let live_run = crate::project_workspaces::authorize(s, bearer).await?;
     crate::worker::jobs::refresh(s, &live_run).await?;
+
+    // The initial observer needs the original input. Use the same public
+    // condition for retries, source hashes and every persisted copy.
+    let members = request.condition.as_ref().map(sources).unwrap_or_default();
+    let checks = members
+        .into_iter()
+        .enumerate()
+        .filter(|(_, c)| matches!(c, WaitCondition::Plugin { .. }))
+        .take(INITIAL_PLUGIN_CHECKS)
+        .map(|(index, condition)| (index, condition.clone()))
+        .collect::<Vec<_>>();
+
+    let wakeup_id = id();
+    let cursors = match &mut request.condition {
+        Some(condition) => {
+            crate::chats::github::take_cursors(text(&live_run, "chatId"), &wakeup_id, condition)?
+        }
+        None => Vec::new(),
+    };
+
     let token = bearer.to_owned();
     let prepared = request.clone();
     let (run, existing, revision) = s
         .store
         .transaction(move |db| {
             let (run, owner) = registering(db, &token, &prepared)?;
+            if let Some(WaitCondition::Group { conditions, .. }) = &prepared.condition {
+                crate::chats::github::distinct_targets(db, &run, conditions)?;
+            }
             let revision = input_revision(db, &run, &owner.conversation)?;
             let existing = if same_request(owner.wakeup.as_ref(), &run, &prepared) {
                 let mut wakeup = owner.wakeup.unwrap();
@@ -808,24 +831,11 @@ pub async fn schedule(s: &Service, bearer: &str, raw: &Value) -> Result<Value> {
         }
     }
 
-    let checks = members
-        .into_iter()
-        .enumerate()
-        .filter(|(_, c)| matches!(c, WaitCondition::Plugin { .. }))
-        .take(INITIAL_PLUGIN_CHECKS)
-        .map(|(index, condition)| (index, condition.clone()))
-        .collect::<Vec<_>>();
     let checks = stream::iter(checks)
         .map(|(index, condition)| {
             let run = &run;
             async move {
                 let observed = conditions::observe(s, run, &condition).await?;
-                if !grouped
-                    && let Some(value) = &observed.result
-                    && value["state"] == "unavailable"
-                {
-                    return Err(Error::conflict(text(value, "message").to_owned()));
-                }
                 Ok((index, observed))
             }
         })
@@ -835,17 +845,42 @@ pub async fn schedule(s: &Service, bearer: &str, raw: &Value) -> Result<Value> {
     let mut checked = std::iter::repeat_with(|| None)
         .take(count)
         .collect::<Vec<_>>();
+    let mut failure = None;
     for result in checks {
-        let (index, value) = result?;
-        checked[index] = Some(value);
+        match result {
+            Ok((index, observed)) => {
+                if let Some(error) = observed.transient_error() {
+                    failure.get_or_insert(error);
+                } else if !grouped
+                    && let Some(value) = &observed.result
+                    && value["state"] == "unavailable"
+                {
+                    failure = Some(Error::conflict(text(value, "message").to_owned()));
+                }
+                checked[index] = Some(observed);
+            }
+            Err(error) => {
+                failure.get_or_insert(error);
+            }
+        }
     }
+    let heads = members
+        .into_iter()
+        .zip(&checked)
+        .filter_map(|(member, checked)| {
+            crate::chats::github::ReadHead::capture(member, checked.as_ref()?)
+        })
+        .collect::<Vec<_>>();
     let token = bearer.to_owned();
-    let _receipt = if includes_job {
+    let _receipt = if includes_job || !heads.is_empty() {
         Some(s.worker.lock_job_receipts(text(&run, "chatId")).await.0)
     } else {
         None
     };
     let result = s.store.transaction(move |db| {
+        if let Some(error) = failure {
+            return Err(error);
+        }
         let (run, mut owner) = registering(db, &token, &request)?;
         let current_revision = input_revision(db, &run, &owner.conversation)?;
         if current_revision != revision {
@@ -863,13 +898,29 @@ pub async fn schedule(s: &Service, bearer: &str, raw: &Value) -> Result<Value> {
             Some(TimeCondition::Delay { seconds }) => created + seconds * 1000,
             None => created + request.seconds.unwrap() * 1000,
         };
-        let wakeup_id = id();
+
+        // Seed even members beyond the initial batch. A waiting observation
+        // below may immediately replace its seed with a newer cursor.
+        for (key, baseline) in &cursors {
+            db.set(key, baseline, Some(deadline))?;
+        }
+
         let mut results = Vec::new();
         let mut slots = Vec::new();
         let condition_sources = request.condition.as_ref().map(sources).unwrap_or_default();
+        // Check the whole batch before any member can advance a shared link.
+        for (member, checked) in condition_sources.iter().zip(&checked) {
+            if let Some(checked) = checked
+                && crate::chats::github::newer_read(db, &run, member, checked.started_at)?
+            {
+                return Err(Error::conflict("A newer GitHub read was published. Check the current head and register again."));
+            }
+        }
         for (member, checked) in condition_sources.into_iter().zip(&checked) {
+            crate::chats::github::infer(db, &run, member)?;
             if let Some(checked) = checked.as_ref() {
                 record_observation_source(db, &run, &wakeup_id, member, checked)?;
+                crate::chats::github::observe_wait(db, &run, &wakeup_id, deadline, member, Some(checked))?;
             }
             let result = if is_native(member) {
                 native_result(db, &run, member, now())?
@@ -901,6 +952,10 @@ pub async fn schedule(s: &Service, bearer: &str, raw: &Value) -> Result<Value> {
             results.pop().flatten()
         };
         if let Some(mut observed) = observed {
+            // Immediate results never poll these seeds again.
+            for (key, _) in cursors {
+                db.delete(&key)?;
+            }
             label_immediate_jobs(&mut observed, &slots);
             owner.wakeup = None;
             owner.save(db)?;
@@ -935,6 +990,7 @@ pub async fn schedule(s: &Service, bearer: &str, raw: &Value) -> Result<Value> {
             members,
             progress,
         };
+        crate::chats::github::bind_wait(db, &run, &wakeup)?;
         owner.wakeup = Some(wakeup.clone());
         crate::nodes::exclusive::release_before_wait(db, text(&run, "chatId"))?;
         owner.touch(created);
@@ -946,7 +1002,23 @@ pub async fn schedule(s: &Service, bearer: &str, raw: &Value) -> Result<Value> {
             Some(&serde_json::to_value(&wakeup)?),
         )?;
         Ok(serde_json::to_value(cairn_contracts::WaitForOutput::waiting(wakeup))?)
-    }).await?;
+    }).await;
+    if result.is_err() && !heads.is_empty() {
+        // A failed sibling or registration conflict must not roll back a
+        // confirmed head change. Reauthorize after rollback and retain the
+        // receipt lock until any previous observation has been withdrawn.
+        let token = bearer.to_owned();
+        s.store
+            .transaction(move |db| {
+                let run = crate::project_workspaces::authorize_in(db, &token)?;
+                for head in heads {
+                    head.withdraw(db, &run)?;
+                }
+                Ok(())
+            })
+            .await?;
+    }
+    let result = result?;
     s.worker.notify();
     Ok(result)
 }
@@ -1003,6 +1075,43 @@ fn group_result(
     }
 }
 
+fn recorded_result(wakeup: &ChatWakeup, index: usize) -> Option<&WaitObservation> {
+    if !matches!(wakeup.condition, Some(WaitCondition::Group { .. })) {
+        return wakeup.progress.observation.as_ref();
+    }
+    if let Some(observation) = &wakeup.progress.observation {
+        return observation.members.as_ref()?.get(index)?.result.as_deref();
+    }
+    wakeup.members.as_ref()?.get(index)?.observation.as_ref()
+}
+
+/// A shared GitHub observation can depend on a second project. Check its
+/// recorded source before redaction replaces a denial with "unavailable".
+/// A frozen any-group has no result for a losing condition.
+pub(crate) fn github_results_authorized(db: &Db<'_>, run: &Value, wakeup: &ChatWakeup) -> bool {
+    let Some(condition) = &wakeup.condition else {
+        return true;
+    };
+    for (index, member) in sources(condition).into_iter().enumerate() {
+        if crate::chats::github::followed(member)
+            && let Some(result) = recorded_result(wakeup, index)
+            && result.plugin_result.is_some()
+            && authorize_observation_source(
+                db,
+                run,
+                &wakeup.id,
+                member,
+                result,
+                DisplaySource::Registration,
+            )
+            .is_err()
+        {
+            return false;
+        }
+    }
+    true
+}
+
 fn results(db: &Db<'_>, run: &Value, wakeup: &ChatWakeup) -> Vec<Option<WaitObservation>> {
     let Some(condition) = &wakeup.condition else {
         return Vec::new();
@@ -1012,21 +1121,8 @@ fn results(db: &Db<'_>, run: &Value, wakeup: &ChatWakeup) -> Vec<Option<WaitObse
         .into_iter()
         .enumerate()
         .map(|(index, condition)| {
-            let final_snapshot = wakeup.progress.observation.as_ref();
-            let recorded = if let Some(observation) = final_snapshot {
-                observation
-                    .members
-                    .as_ref()
-                    .and_then(|m| m.get(index))
-                    .and_then(|m| m.result.as_deref())
-            } else {
-                wakeup
-                    .members
-                    .as_ref()
-                    .and_then(|m| m.get(index))
-                    .and_then(|m| m.observation.as_ref())
-            };
-            if final_snapshot.is_some() && recorded.is_none() {
+            let recorded = recorded_result(wakeup, index);
+            if wakeup.progress.observation.is_some() && recorded.is_none() {
                 return None;
             }
             if let Some(recorded) = recorded {
@@ -1146,6 +1242,7 @@ pub(crate) fn record_group_completion(
     if wakeup.progress.observation.is_some()
         || !matches!(wakeup.condition, Some(WaitCondition::Group { .. }))
         || observed.state != "completed"
+        || !github_results_authorized(db, run, wakeup)
     {
         return Ok(false);
     }
@@ -1289,6 +1386,7 @@ pub(crate) fn validate_frozen_observation(
         return Ok(observed);
     };
     let mut observation = serde_json::from_value(observed)?;
+    crate::chats::github::revise_frozen(wakeup, &mut observation);
     let requester_error = crate::delegation::authorize_run(db, run)
         .err()
         .map(unavailable);
@@ -1739,6 +1837,10 @@ impl Owner {
 
     pub(crate) fn touch(&mut self, time: i64) {
         self.conversation.updated_at = time;
+    }
+
+    pub(crate) fn github_authorized(&self, db: &Db<'_>, run: &Value) -> Result<bool> {
+        crate::chats::github::authorized_wait(db, &self.conversation, run)
     }
 
     pub(crate) fn resumable(&self, run: &Value) -> bool {
