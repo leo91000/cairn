@@ -134,7 +134,26 @@ async fn native_capture_retry_report_child() {
             .finish(),
     )
     .unwrap();
-    actual_drain_reports(capture, false, None).await;
+    actual_drain_reports(capture.clone(), false, None).await;
+
+    // Reproduce a slow preparation without delaying the real database or HTTP peer.
+    capture.clear();
+    tokio::time::pause();
+    let timeout = Duration::from_secs(5);
+    let preparation = Duration::from_secs(2);
+    let mut drain = Drain::new();
+    drain.next(Phase::Preparation);
+    tokio::time::advance(preparation).await;
+    drain.next(Phase::PauseRequest);
+    drain.counters.pause_requests = 1;
+    tokio::time::advance(timeout - preparation).await;
+    drain.finish(Outcome::Deadline);
+    tokio::time::resume();
+
+    let report = drain_report(&capture);
+    assert_eq!(report["preparation_ms"], 2000);
+    assert_eq!(report["pause_request_ms"], 3000);
+    assert_deadline(&report, timeout, preparation);
 }
 
 struct Identity;
@@ -478,11 +497,15 @@ async fn actual_drain_reports(
         mode.store(2, Ordering::SeqCst);
         let (_, attempt, node) = add_attempt(&service, "native", false, false).await;
         let owner = service.clone();
-        let task =
-            tokio::spawn(async move { prepare(&owner, &node, Duration::from_secs(5)).await });
-        tokio::time::timeout(Duration::from_secs(3), pause_entered.notified())
-            .await
-            .unwrap();
+        let timeout = Duration::from_secs(5);
+        let started = tokio::time::Instant::now();
+        let mut task = tokio::spawn(async move { prepare(&owner, &node, timeout).await });
+        let until_pause = tokio::select! {
+            biased;
+            () = pause_entered.notified() => started.elapsed(),
+            _ = &mut task => panic!("Drain stopped before the peer saw the pause request"),
+        };
+
         if cancel {
             task.abort();
             assert!(task.await.unwrap_err().is_cancelled());
@@ -499,7 +522,7 @@ async fn actual_drain_reports(
         assert_eq!(stopped["pause_failures"], 0);
         assert_eq!(stopped["placement_releases"], 0);
         if !cancel {
-            assert!(stopped["pause_request_ms"].as_u64().unwrap() >= 4000);
+            assert_deadline(&stopped, timeout, until_pause);
         }
         assert!(
             !service
@@ -513,6 +536,22 @@ async fn actual_drain_reports(
     }
     service.shutdown.cancel();
     peer.abort();
+}
+
+fn assert_deadline(report: &Value, timeout: Duration, until_pause: Duration) {
+    // Inventory and preparation share the deadline. Once the peer sees the
+    // request it never replies, so all remaining time belongs to that pause.
+    let remaining = timeout.saturating_sub(until_pause);
+    let elapsed_ms = report["elapsed_ms"].as_u64().unwrap();
+    let pause_ms = report["pause_request_ms"].as_u64().unwrap();
+    assert!(
+        u128::from(elapsed_ms) >= timeout.as_millis(),
+        "Drain ended after {elapsed_ms} ms of {timeout:?}"
+    );
+    assert!(
+        u128::from(pause_ms) >= remaining.as_millis(),
+        "Pause lasted {pause_ms} ms with {remaining:?} remaining"
+    );
 }
 
 fn reports(capture: &Capture) -> Vec<Value> {
