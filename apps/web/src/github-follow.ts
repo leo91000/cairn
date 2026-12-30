@@ -25,8 +25,24 @@ export function githubEventNames(events: string[]) {
     : event.replaceAll('_', ' ')).join(' · ')
 }
 
-export function githubKey(item: Pick<GithubLink, 'chatId' | 'projectId' | 'kind' | 'number'>) {
-  return [item.chatId, item.projectId, item.kind, item.number].join(':')
+export function githubTarget({
+  chatId,
+  projectId,
+  repository,
+  kind,
+  number,
+}: GithubLink) {
+  return {
+    chatId,
+    projectId,
+    repository,
+    kind,
+    number,
+  }
+}
+
+export function githubKey(item: Pick<GithubLink, 'chatId' | 'projectId' | 'repository' | 'kind' | 'number'>) {
+  return [item.chatId, item.projectId, item.repository.toLowerCase(), item.kind, item.number].join(':')
 }
 
 export function githubItemUrl(repository: string, kind: unknown, number: unknown) {

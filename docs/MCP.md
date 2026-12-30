@@ -349,7 +349,11 @@ the GitHub plugin's `follow` condition. For reverse lookup pass
 for your personal reminders across conversations.
 
 Both management interfaces accept `update_github_links`. Supply `chatId`,
-`projectId`, `kind` (`pull` or `issue`), `number` and an action.
+`projectId`, `repository` (`owner/name`), `kind` (`pull` or `issue`), `number` and an action.
+Use the repository returned by the listing. It may be omitted only if the
+project and item have a single known repository. After a project changes
+origin, old links can be removed separately. They do not authorize a read
+from the new repository.
 
 | Action | Effect |
 | --- | --- |

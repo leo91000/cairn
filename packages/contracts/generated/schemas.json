@@ -12660,6 +12660,12 @@
         "projectId": {
           "type": "string"
         },
+        "repository": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "timeoutSeconds": {
           "format": "int32",
           "type": [

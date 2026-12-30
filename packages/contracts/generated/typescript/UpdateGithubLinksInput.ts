@@ -6,6 +6,7 @@ export interface UpdateGithubLinksInput {
   chatId: ConversationId
   action: string
   projectId: string
+  repository?: string
   kind: string
   number: number
   events?: Array<string>

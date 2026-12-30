@@ -18,6 +18,8 @@ data class UpdateGithubLinksInput(
     val number: Int,
     val projectId: String,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val repository: String? = null,
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val timeoutSeconds: Int? = null,
 ) {
     init {

@@ -1482,6 +1482,9 @@ pub struct UpdateGithubLinksInput {
     #[schemars(pattern("^(link|unlink|refresh|remind|ack|wait)$"))]
     pub action: String,
     pub project_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub repository: Option<String>,
     #[schemars(pattern("^(pull|issue)$"))]
     pub kind: String,
     pub number: i32,

@@ -130,6 +130,75 @@ async fn inferred_wait_links_can_be_removed_and_explicitly_restored() {
     assert_eq!(change(&f, "owner", follow).await["links"], json!([]));
 }
 
+#[tokio::test]
+async fn changing_a_project_origin_scopes_retained_and_hidden_links_to_their_repository() {
+    for hidden in [false, true] {
+        let f = Fixture::new().await;
+        f.github.state(&json!({"pr": pr_checks::follow_pr()}));
+        let input = json!({
+            "type": "github_follow",
+            "kind": "pull",
+            "number": 7,
+            "projectId": f.project,
+        });
+        f.schedule(input.clone()).await;
+        let mut unlink = item(&f, "unlink");
+        unlink["repository"] = "FiXtUrE/RePo".into();
+        if hidden {
+            change(&f, "alice", unlink.clone()).await;
+        }
+
+        // A later turn receives the updated catalog for the same project.
+        let (id, chat) = (f.project.clone(), f.chat.clone());
+        f.s.store
+            .transaction(move |db| {
+                let mut project = db.project(&id)?.unwrap();
+                project.origin = "https://github.com/team/next.git".into();
+                db.save_project(&project, Some(&project.revision))?;
+                let mut catalog = db.run(&chat)?.unwrap()["snapshot"]["availableProjects"].clone();
+                let entry = catalog
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|p| p["id"] == id)
+                    .unwrap();
+                entry["origin"] = project.origin.into();
+                db.update_run_boundary_fixture(
+                    &chat,
+                    &json!({
+                        "snapshot": {"availableProjects": catalog},
+                    }),
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        f.schedule(input).await;
+        let s = f.restart().await;
+        let path = format!("/api/chats/{}/github-links", f.chat);
+        let query = format!("chatId={}", f.chat);
+        let saved = list(&s, "alice", &query).await;
+        let links = saved["links"].as_array().unwrap();
+        assert_eq!(links.len(), if hidden { 1 } else { 2 }, "{saved}");
+        if !hidden {
+            assert!(links.iter().any(|link| link["repository"] == "fixture/repo" && link["unavailable"] == true));
+        }
+        let current = list(&s, "alice", "repository=team%2Fnext&number=7").await;
+        assert_eq!(current["links"].as_array().unwrap().len(), 1, "{current}");
+        let mut stale = unlink.clone();
+        stale["action"] = "link".into();
+        for unsafe_change in [stale, item(&f, "unlink")] {
+            assert_eq!(
+                http(&s, "alice", &path, Some(unsafe_change)).await.0,
+                StatusCode::CONFLICT
+            );
+        }
+        let (status, remaining) = http(&s, "alice", &path, Some(unlink)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(remaining["links"], current["links"]);
+    }
+}
+
 async fn conflict(f: &Fixture) {
     let mut pr = pr_checks::follow_pr();
     pr["mergeable"] = "CONFLICTING".into();

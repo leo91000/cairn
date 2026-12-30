@@ -5,7 +5,7 @@ import { listGithubLinks } from '../../../../packages/contracts/generated/listGi
 import { analytics } from '../analytics'
 import { api } from '../api'
 import { chatList } from '../chat-list'
-import { githubKey, githubLookup } from '../github-follow'
+import { githubKey, githubLookup, githubTarget } from '../github-follow'
 import { BellRing, GitBranch, Search } from '../icons'
 import { useGithubLinks } from '../use-github-links'
 import { chatPath } from '../workspace-links'
@@ -72,21 +72,6 @@ async function search() {
     if (request === id)
       searching.value = false
   }
-}
-
-function dismiss({
-  chatId,
-  kind,
-  number,
-  projectId,
-}: GithubLink) {
-  void change({
-    action: 'ack',
-    chatId,
-    kind,
-    number,
-    projectId,
-  })
 }
 </script>
 
@@ -156,7 +141,7 @@ function dismiss({
             v-if="!matches"
             size="small"
             :disabled="busy"
-            @click="dismiss(item)"
+            @click="change({ ...githubTarget(item), action: 'ack' })"
           >
             Dismiss
           </UiButton>

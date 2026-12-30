@@ -16,7 +16,10 @@ import { githubKey } from './github-follow'
 // The Fil only needs to know that its personal reminder count might have changed.
 const alertsRevision = ref(0)
 
-type Change = UpdateGithubLinksInput & { action: 'link' | 'unlink' | 'refresh' | 'ack' | 'wait' | 'remind' }
+type Change = UpdateGithubLinksInput & {
+  action: 'link' | 'unlink' | 'refresh' | 'ack' | 'wait' | 'remind'
+  repository: string
+}
 
 export function useGithubLinks(query: ListGithubLinksInput) {
   const result = shallowRef<GithubLinks>()

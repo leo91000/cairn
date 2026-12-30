@@ -84,6 +84,10 @@ abstract class GithubLinksCases {
                         )
                 }
             }
+        return startApi(server)
+    }
+
+    private fun startApi(server: MockWebServer): CairnApi {
         server.start()
         val vault =
             object : SessionVault {
@@ -141,7 +145,9 @@ abstract class GithubLinksCases {
             )
             assertTrue(
                 writes.all {
-                    it["projectId"] == JsonPrimitive(projectId) && it["number"] == JsonPrimitive(42)
+                    it["projectId"] == JsonPrimitive(projectId) &&
+                        it["repository"] == JsonPrimitive("org/one") &&
+                        it["number"] == JsonPrimitive(42)
                 }
             )
             assertEquals(JsonArray(listOf(JsonPrimitive("failures"))), writes[1]["events"])
@@ -198,6 +204,62 @@ abstract class GithubLinksCases {
             click("Lier")
             compose.waitUntil(10000) { requests.any { it.method == "POST" } }
             assertEquals(JsonPrimitive(secondProjectId), posts().single()["projectId"])
+        }
+    }
+
+    @Test
+    fun replacingTheRepositoryClearsTheDraftAndKeepsBothLinksIndependent() {
+        MockWebServer().use { server ->
+            fun link(repository: String, unavailable: Boolean) =
+                """{"chatId":"$chatId","projectId":"$projectId","repository":"$repository","number":42,"kind":"pull","status":"open","observedAt":12345,"unavailable":$unavailable,"blocking":[],"events":[],"alerts":[]}"""
+            server.dispatcher =
+                object : Dispatcher() {
+                    override fun dispatch(request: RecordedRequest): MockResponse {
+                        requests += request
+                        val writes = requests.count { it.method == "POST" }
+                        val repository = if (writes == 0) "org/one" else "Org/New"
+                        val links = buildList {
+                            if (writes < 3) add(link("org/one", unavailable = writes > 0))
+                            if (writes >= 2) add(link("org/new", unavailable = false))
+                        }
+                        return MockResponse()
+                            .setBody(
+                                """{"links":[${links.joinToString()}],"projects":[{"projectId":"$projectId","repository":"$repository"}]}"""
+                            )
+                    }
+                }
+            val api = startApi(server)
+            compose.setContent {
+                CairnTheme { ConversationGithubLinks(api, chat, true) {} }
+            }
+
+            waitFor("org/one · PR #42")
+            val number = compose.onNodeWithTag("github-number")
+            number.performTextInput("17")
+            click("Actualiser")
+            waitFor("Org/New")
+            compose.onNodeWithText("Lier").assertIsNotEnabled()
+            number.performTextInput("42")
+            click("Lier")
+            waitFor("org/new · PR #42")
+            compose.onNodeWithText("org/one · PR #42").assertExists()
+            number.performTextInput("42")
+            waitFor("Déjà lié à cette conversation.")
+            compose.onNodeWithText("Lier").assertIsNotEnabled()
+
+            compose.onAllNodesWithText("Délier")[0].performScrollTo().performClick()
+            compose.onNodeWithText("Délier org/one #42 ?").assertExists()
+            compose.onNodeWithText("Confirmer").performClick()
+            compose.waitUntil(10000) {
+                compose.onAllNodesWithText("org/one · PR #42").fetchSemanticsNodes().isEmpty()
+            }
+            compose.onNodeWithText("org/new · PR #42").assertExists()
+            assertEquals(
+                listOf("refresh" to "org/one", "link" to "Org/New", "unlink" to "org/one"),
+                posts().map {
+                    it["action"]!!.jsonPrimitive.content to it["repository"]!!.jsonPrimitive.content
+                },
+            )
         }
     }
 
@@ -277,6 +339,7 @@ abstract class GithubLinksCases {
             click("Effacer ce rappel")
             waitFor("Aucun rappel.")
             assertEquals(JsonPrimitive("ack"), posts().single()["action"])
+            assertEquals(JsonPrimitive("org/one"), posts().single()["repository"])
             compose.runOnIdle { assertNull(opened) }
             compose.onNodeWithTag("github-query").performTextInput("org/two#42")
             click("Rechercher")

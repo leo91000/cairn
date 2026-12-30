@@ -54,8 +54,22 @@ struct Link {
     ready_reports: BTreeMap<String, BTreeSet<String>>,
 }
 
-fn key(chat: &str, project: &str, kind: &str, number: i32) -> String {
-    format!("{LINKS}{chat}:{project}:{kind}:{number}")
+fn key(chat: &str, project: &str, kind: &str, number: i32, repository: &str) -> String {
+    format!(
+        "{LINKS}{chat}:{project}:{kind}:{number}:{}",
+        repository.to_ascii_lowercase()
+    )
+}
+
+fn request_key(db: &Db<'_>, run: &Value, request: &Value) -> Result<String> {
+    let repo = repository(db, run, request)?;
+    Ok(key(
+        text(run, "chatId"),
+        text(request, "projectId"),
+        text(request, "kind"),
+        request["number"].as_i64().unwrap_or_default() as i32,
+        &repo,
+    ))
 }
 
 fn condition(project: &str, kind: &str, number: i32) -> Value {
@@ -237,12 +251,12 @@ fn create(
     member: Option<&str>,
 ) -> Result<()> {
     let chat = text(run, "chatId");
-    let key = key(chat, project, kind, number);
+    let repository = repository(db, run, &condition(project, kind, number))?;
+    let key = key(chat, project, kind, number, &repository);
     let hidden = format!("{HIDDEN}{key}");
     if inferred && db.kv(&hidden)?.is_some() {
         return Ok(());
     }
-    let repository = repository(db, run, &condition(project, kind, number))?;
     if let Some(link) = db.kv_as::<Link>(&key)? {
         return link.authorize(db, run);
     }
@@ -1157,12 +1171,9 @@ pub(crate) fn observe_wait(
         return Ok(());
     }
     let request = waits::condition_wire(condition);
-    let key = key(
-        text(run, "chatId"),
-        text(&request, "projectId"),
-        text(&request, "kind"),
-        request["number"].as_i64().unwrap_or_default() as i32,
-    );
+    let Ok(key) = request_key(db, run, &request) else {
+        return Ok(());
+    };
     let snapshot = observed.and_then(|observation| {
         let value = observation
             .github_snapshot
@@ -1316,12 +1327,9 @@ pub(crate) fn authorized_input(db: &Db<'_>, run: &Value, wakeup: &ChatWakeup) ->
                 .all(|member| waits::access(db, run, &waits::condition_wire(member)).is_ok()));
     }
     let request = waits::condition_wire(condition);
-    let key = key(
-        chat_id,
-        text(&request, "projectId"),
-        text(&request, "kind"),
-        request["number"].as_i64().unwrap_or_default() as i32,
-    );
+    let Ok(key) = request_key(db, run, &request) else {
+        return Ok(false);
+    };
     Ok(db.kv_as::<Link>(&key)?.is_some_and(|link| {
         link.wakeup.as_ref() == Some(&wakeup.id)
             && link.waiting_member.as_ref().is_none_or(|account| {
@@ -1354,6 +1362,50 @@ pub(crate) async fn verify_wait_member(s: &Service, chat: &str, wakeup: &str) ->
     Ok(())
 }
 
+/// A project can change origin between turns. Keep both records so that
+/// removing a stale one cannot change the replacement's reminders or wait.
+fn update_key(db: &Db<'_>, chat: &str, input: &UpdateGithubLinksInput) -> Result<String> {
+    let project = &input.project_id;
+    let kind = &input.kind;
+    let number = input.number;
+    if let Some(repo) = &input.repository {
+        if input.action == "link" {
+            let run = required(db.run(chat)?, "Start the conversation first.")?;
+            let current = repository(db, &run, &condition(project, kind, number))?;
+            if !current.eq_ignore_ascii_case(repo) {
+                return Err(Error::conflict(
+                    "The GitHub repository changed. Refresh the project list.",
+                ));
+            }
+        }
+        return Ok(key(chat, project, kind, number, repo));
+    }
+
+    // Short requests are safe only if the project and number identify
+    // one repository across both visible links and dismissed suggestions.
+    let prefix = key(chat, project, kind, number, "");
+    let hidden = format!("{HIDDEN}{prefix}");
+    let mut repos = BTreeSet::new();
+    if let Some(project) = db.project(project)?
+        && let Some(repo) = conditions::github_repository(&project.origin)
+    {
+        repos.insert(repo);
+    }
+    for prefix in [&prefix, &hidden] {
+        for (stored, _) in db.keys(prefix)? {
+            if let Some(repo) = stored.strip_prefix(prefix) {
+                repos.insert(repo.to_owned());
+            }
+        }
+    }
+    if repos.len() > 1 {
+        return Err(Error::conflict(
+            "Specify the repository from list_github_links.",
+        ));
+    }
+    Ok(format!("{prefix}{}", repos.pop_first().unwrap_or_default()))
+}
+
 pub(crate) fn update(
     db: &Db<'_>,
     input: &UpdateGithubLinksInput,
@@ -1370,7 +1422,7 @@ pub(crate) fn update(
             "Choose a GitHub pull request or issue by number.",
         ));
     }
-    let key = key(&chat_id, &input.project_id, &input.kind, input.number);
+    let key = update_key(db, &chat_id, input)?;
     let account = || {
         reader
             .filter(|id| !id.is_empty())
@@ -1793,6 +1845,7 @@ fn stage_delivery(
                 text(request, "projectId"),
                 &link.item.kind,
                 link.item.number,
+                &link.item.repository,
             );
             if let Some(mut target) = db.kv_as::<Link>(&key)?
                 && target.wakeup.as_deref() == Some(wakeup)

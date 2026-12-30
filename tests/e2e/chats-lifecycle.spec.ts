@@ -2280,14 +2280,16 @@ isolatedWorkspaceTest('GitHub links distinguish repositories and separate person
       kind,
     } = input
     actions.push(input)
-    const index = links.findIndex(item => item.projectId === projectId && item.number === number && item.kind === kind)
+    const index = links.findIndex(item => item.projectId === projectId && item.number === number && item.kind === kind
+      && item.repository.toLowerCase() === input.repository?.toLowerCase())
     if (action === 'link') {
+      const current = projects.find(project => project.projectId === projectId)!
       links.push({
         chatId,
         projectId,
         kind,
         number,
-        repository: projects.find(project => project.projectId === projectId)!.repository,
+        repository: current.repository.toLowerCase(),
         status: 'open',
         alerts: [],
         events: [],
@@ -2332,6 +2334,7 @@ isolatedWorkspaceTest('GitHub links distinguish repositories and separate person
     await modal.getByRole('spinbutton', { name: 'Number' }).fill(String(number))
     await modal.getByRole('button', { name: 'Link', exact: true }).click()
     await expect(modal.getByRole('article', { name: `${projects[index].repository} #${number}` })).toBeVisible()
+    expect(actions.at(-1)).toMatchObject({ action: 'link', ...projects[index] })
   }
 
   await page.reload()
@@ -2348,6 +2351,8 @@ isolatedWorkspaceTest('GitHub links distinguish repositories and separate person
   await modal.getByRole('spinbutton', { name: 'Number' }).fill('42')
   await expect(modal.getByRole('button', { name: 'Link', exact: true })).toBeEnabled()
   await repository.selectOption(projects[0].projectId)
+  const numberField = modal.getByRole('spinbutton', { name: 'Number' })
+  await numberField.fill('42')
   await expect(modal.getByRole('button', { name: 'Link', exact: true })).toBeDisabled()
   await expect(pull).toContainText('Review · unknown')
   await pull.getByRole('button', { name: 'Remind me' }).click()
@@ -2362,12 +2367,29 @@ isolatedWorkspaceTest('GitHub links distinguish repositories and separate person
   await issue.getByRole('button', { name: 'Remind me' }).click()
   await expect(issue.getByRole('checkbox')).toHaveCount(3)
   await issue.getByRole('button', { name: 'Cancel' }).click()
+  await repository.selectOption(projects[1].projectId)
+  await modal.getByRole('combobox', { name: 'Type' }).selectOption('issue')
+  await numberField.fill('17')
+  projects[1].repository = 'Team/New'
   await issue.getByRole('button', { name: 'Refresh' }).click()
   await expect(issue).toContainText('Unavailable')
+  expect(actions.at(-1)).toMatchObject({ action: 'refresh', repository: 'team/mobile' })
   await expect(issue.getByRole('button', { name: 'Resume agent' })).toBeDisabled()
+  await expect(numberField).toHaveValue('')
+  await numberField.fill('42')
+  await modal.getByRole('button', { name: 'Link', exact: true }).click()
+  const replacement = modal.getByRole('article', { name: 'team/new #42' })
+  await expect(replacement).toBeVisible()
+  expect(actions.at(-1)).toMatchObject({ action: 'link', ...projects[1], number: 42 })
+  await numberField.fill('42')
+  await expect(modal).toContainText('Already linked to this conversation.')
+  await numberField.clear()
   await issue.getByRole('button', { name: 'Unlink' }).click()
+  await expect(replacement.getByRole('button', { name: 'Remove link' })).toHaveCount(0)
   await issue.getByRole('button', { name: 'Remove link' }).click()
   await expect(issue).toHaveCount(0)
+  expect(actions.at(-1)).toMatchObject({ action: 'unlink', repository: 'team/mobile' })
+  await expect(replacement).toBeVisible()
   await pull.getByRole('button', { name: 'Resume agent' }).click()
   sha = 'b'.repeat(40)
   links[0].headSha = sha
@@ -2387,6 +2409,7 @@ isolatedWorkspaceTest('GitHub links distinguish repositories and separate person
     expectedRevision: expect.any(String),
     headSha: sha,
     projectId: projects[0].projectId,
+    repository: 'team/web',
     number: 42,
     events: expect.arrayContaining(['conflicts']),
   })
@@ -2398,7 +2421,7 @@ isolatedWorkspaceTest('GitHub links distinguish repositories and separate person
   await expect(inbox.getByRole('article')).toHaveCount(1)
   await inbox.getByRole('button', { name: 'Dismiss' }).click()
   await expect(inbox).toContainText('No reminders.')
-  expect(actions.at(-1)?.action).toBe('ack')
+  expect(actions.at(-1)).toMatchObject({ action: 'ack', repository: 'team/web' })
   await inbox.getByRole('searchbox').fill('team/web#42')
   await inbox.getByRole('button', { name: 'Find' }).click()
   await expect(inbox.getByRole('article')).toHaveCount(1)

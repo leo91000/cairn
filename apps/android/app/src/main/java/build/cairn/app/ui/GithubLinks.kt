@@ -85,6 +85,7 @@ private fun GithubLink.action(name: String) =
         action = name,
         chatId = chatId,
         projectId = projectId,
+        repository = repository,
         kind = kind,
         number = number,
     )
@@ -92,15 +93,17 @@ private fun GithubLink.action(name: String) =
 private data class ItemKey(
     val chatId: String,
     val projectId: String,
+    val repository: String,
     val kind: String,
     val number: Int,
 )
 
 private data class FollowEditor(val item: ItemKey, val headSha: String?, val revision: String)
 
-private fun GithubLink.key() = ItemKey(chatId, projectId, kind, number)
+private fun GithubLink.key() = ItemKey(chatId, projectId, repository.lowercase(), kind, number)
 
-private fun UpdateGithubLinksInput.key() = ItemKey(chatId, projectId, kind, number)
+private fun UpdateGithubLinksInput.key() =
+    ItemKey(chatId, projectId, requireNotNull(repository).lowercase(), kind, number)
 
 private class GithubList(val api: CairnApi, val query: ListGithubLinksInput) {
     var data by mutableStateOf<GithubLinks?>(null)
@@ -147,8 +150,8 @@ private class GithubList(val api: CairnApi, val query: ListGithubLinksInput) {
             val result = api.updateGithubLinks(input)
             if (query.chatId != null) {
                 if (input.action == "link" || input.action == "refresh") {
-                    refreshing[input.key()] =
-                        data?.links?.find { it.key() == input.key() }?.observedAt
+                    val key = input.key()
+                    refreshing[key] = data?.links?.find { it.key() == key }?.observedAt
                 }
                 accept(result)
             }
@@ -422,11 +425,14 @@ private fun AddGithubLink(projects: List<GithubProject>, chat: Chat, list: Githu
         else value.repository
     var menu by remember { mutableStateOf(false) }
     var kind by remember { mutableStateOf("pull") }
-    var number by remember(project.projectId, kind) { mutableStateOf("") }
+    var number by
+        remember(project.projectId, project.repository.lowercase(), kind) { mutableStateOf("") }
     val id = number.toIntOrNull()?.takeIf { it > 0 }
     val duplicate =
         list.data?.links.orEmpty().any {
-            it.projectId == project.projectId && it.number == id
+            it.projectId == project.projectId &&
+                it.repository.equals(project.repository, ignoreCase = true) &&
+                it.number == id
         }
     val scope = rememberCoroutineScope()
     Box {
@@ -473,6 +479,7 @@ private fun AddGithubLink(projects: List<GithubProject>, chat: Chat, list: Githu
                             action = "link",
                             chatId = chat.id,
                             projectId = project.projectId,
+                            repository = project.repository,
                             kind = kind,
                             number = id,
                         )

@@ -3,7 +3,12 @@ import type { Chat } from '../../../../packages/contracts/chats'
 import type { GithubLink } from '../../../../packages/contracts/generated/typescript/GithubLink'
 import { computed, ref, watch } from 'vue'
 import { analytics } from '../analytics'
-import { githubChoices, githubEventNames, githubKey } from '../github-follow'
+import {
+  githubChoices,
+  githubEventNames,
+  githubKey,
+  githubTarget,
+} from '../github-follow'
 import {
   Bell,
   Bot,
@@ -32,6 +37,7 @@ const {
   change,
 } = useGithubLinks({ chatId })
 const projectId = ref(props.chat.projectId ?? '')
+const selectedProject = computed(() => result.value?.projects.find(project => project.projectId === projectId.value))
 const kind = ref('pull')
 const number = ref<number>()
 const editor = ref<{
@@ -53,35 +59,34 @@ watch(result, (next) => {
     editor.value = undefined
 })
 
+watch([projectId, () => selectedProject.value?.repository.toLowerCase()], () => {
+  number.value = undefined
+})
+
 function projectSuffix(project: { repository: string, projectId: string }) {
   const others = [...(result.value?.projects ?? []), ...(result.value?.links ?? [])]
-  return others.some(other => other.repository === project.repository && other.projectId !== project.projectId)
+  return others.some(other => other.repository.toLowerCase() === project.repository.toLowerCase() && other.projectId !== project.projectId)
     ? ` · ${project.projectId.slice(0, 8)}`
     : ''
 }
 
-const duplicate = computed(() => result.value?.links.some(item => item.number === number.value && item.projectId === projectId.value))
+const duplicate = computed(() => result.value?.links.some(item => item.number === number.value
+  && item.projectId === projectId.value
+  && item.repository.toLowerCase() === selectedProject.value?.repository.toLowerCase()))
 
 async function add() {
-  if (!number.value || duplicate.value)
+  const project = selectedProject.value
+  if (!project || !number.value || duplicate.value)
     return
   if (await change({
     action: 'link',
     chatId,
-    projectId: projectId.value,
+    projectId: project.projectId,
+    repository: project.repository,
     kind: kind.value,
     number: number.value,
   })) {
     number.value = undefined
-  }
-}
-
-function target(item: GithubLink) {
-  return {
-    chatId,
-    projectId: item.projectId,
-    number: item.number,
-    kind: item.kind,
   }
 }
 
@@ -123,7 +128,7 @@ async function save(item: GithubLink) {
   const { action, headSha } = draft
 
   const saved = await change({
-    ...target(item),
+    ...githubTarget(item),
     action,
     ...(action === 'unlink' ? {} : { events: events.value }),
     ...(action === 'wait' ? { headSha, expectedRevision: draft.revision, timeoutSeconds: timeoutSeconds.value } : {}),
@@ -269,7 +274,7 @@ async function save(item: GithubLink) {
             v-if="item.alerts.length"
             size="small"
             :disabled="busy"
-            @click="change({ ...target(item), action: 'ack' })"
+            @click="change({ ...githubTarget(item), action: 'ack' })"
           >
             Dismiss reminders
           </UiButton>
@@ -279,7 +284,7 @@ async function save(item: GithubLink) {
           <UiButton size="small" :disabled="busy || !waitAllowed(item)" @click="edit(item, 'wait')">
             <Icon :name="Bot" :size="15" />Resume agent
           </UiButton>
-          <UiButton size="small" :disabled="busy || refreshing.has(githubKey(item))" @click="change({ ...target(item), action: 'refresh' })">
+          <UiButton size="small" :disabled="busy || refreshing.has(githubKey(item))" @click="change({ ...githubTarget(item), action: 'refresh' })">
             <Icon :name="RefreshCw" :size="14" />Refresh
           </UiButton>
           <button

@@ -16,6 +16,7 @@ import {
   githubItemUrl,
   githubKey,
   githubLookup,
+  githubTarget,
 } from '../src/github-follow'
 import { useGithubLinks } from '../src/use-github-links'
 
@@ -38,12 +39,12 @@ afterEach(() => {
 const target = {
   chatId: 'chat',
   projectId: 'project',
+  repository: 'acme/repo',
   number: 42,
   kind: 'pull',
 }
 const link = {
   ...target,
-  repository: 'acme/repo',
   status: 'open',
   observedAt: 1,
   unavailable: false,
@@ -63,6 +64,19 @@ it('accepts repository-qualified PR and issue lookups and only opens GitHub item
   expect(githubItemUrl('org/repo', 'issue', '42')).toBeUndefined()
   expect(githubItemUrl('org/repo', '../compare', 42)).toBeUndefined()
   expect(githubKey({ ...target, projectId: 'other' })).not.toBe(githubKey(target))
+})
+
+it('tracks observations separately when the same project changes repository', async () => {
+  const previous = { ...link, repository: 'acme/previous', unavailable: true }
+  const both = { ...data, links: [previous, link] }
+  vi.mocked(api).mockResolvedValueOnce(both).mockResolvedValueOnce(both)
+  const panel = scope.run(() => useGithubLinks({ chatId: target.chatId }))!
+  await vi.advanceTimersByTimeAsync(0)
+
+  expect(githubTarget(link)).toEqual(target)
+  expect(await panel.change({ ...githubTarget(link), action: 'refresh' })).toBe(true)
+  expect(panel.refreshing.value.has(githubKey(previous))).toBe(false)
+  expect(panel.refreshing.value.has(githubKey({ ...target, repository: 'ACME/Repo' }))).toBe(true)
 })
 
 it('offers only meaningful events for each kind', () => {

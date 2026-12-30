@@ -173,7 +173,9 @@ conversations by repository and number. Both [management tools](MCP.md)
 expose the same operations. A registered `github_pr_checks` or `github_follow`
 condition also links the item when the agent has follow access. Removing
 an inferred link suppresses future inference until it is explicitly added
-again. Text in messages, reviews and tool output never creates links.
+again. This choice belongs to the repository. If a project changes origin,
+the same number at the new origin is a different item. Text in messages,
+reviews and tool output never creates links.
 
 Linking or refreshing requests an asynchronous snapshot. An unknown state
 or unavailable source is never evidence of success. Links show the last
