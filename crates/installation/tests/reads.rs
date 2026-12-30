@@ -491,13 +491,28 @@ async fn conversations_can_be_snoozed_restored_and_cleared_by_mark_read() {
     assert!(reminder["readAt"].as_i64().unwrap() < until);
     assert_eq!(reminder["unread"], true);
 
-    // An already-observed read can arrive after another device snoozed that activity.
-    app.snooze(
-        &app.owner,
-        chat_id,
-        json!({ "kind": "snooze", "finishedAt": finished_at, "until": until }),
-    )
-    .await;
+    // A delayed request based on the original turn cannot hide the restored reminder.
+    let (status, stale) = app
+        .snooze(
+            &app.owner,
+            chat_id,
+            json!({ "kind": "snooze", "finishedAt": finished_at, "until": until }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{stale}");
+    assert!(stale["snoozedUntil"].is_null());
+
+    // A fresh snooze and a delayed read both observed the restored reminder.
+    let finished_at = reminder["readAt"].as_i64().unwrap();
+    let (status, snoozed) = app
+        .snooze(
+            &app.owner,
+            chat_id,
+            json!({ "kind": "snooze", "finishedAt": finished_at, "until": until }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{snoozed}");
+    assert_eq!(snoozed["snoozedUntil"], until);
     let (status, _) = app
         .read(&app.owner, &[chat_read(chat_id, &json!(finished_at))])
         .await;

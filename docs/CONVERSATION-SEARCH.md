@@ -72,6 +72,10 @@ personal state. No account ID is accepted in a request body.
   as for a timed snooze. Use `restore` with the observed `finishedAt`, `until` and
   `trigger` (when present) to bring it back early. A changed reminder returns
   a conflict. Omitting all three fields restores the current reminder unconditionally.
+  After a reminder fires or is restored, refresh the list before rescheduling.
+  Its new `readAt` protects the reminder from an earlier request. A stale
+  conditional request returns a conflict. A stale timed request returns the
+  remaining active timed deadline or null.
 - To acknowledge an active reminder via `mark_read`, include its observed
   `snoozedUntil` and `snoozeTrigger` if present. This protects reminders
   rescheduled with a different trigger at the same time.
